@@ -1238,8 +1238,10 @@ private class KotlinFileImportSynthesizer(
     private fun isCoreOverloadableImport(line: String, activeCoreNs: String): Boolean {
         val afterImport = line.removePrefix("import ").trim()
         if (" as " in afterImport || !afterImport.startsWith("$activeCoreNs.")) return false
-        val simple = afterImport.substringAfterLast('.')
-        return simple.firstOrNull()?.isLowerCase() == true
+        val rel = afterImport.removePrefix("$activeCoreNs.")
+        val subpkg = rel.substringBeforeLast('.', missingDelimiterValue = "")
+        val simple = rel.substringAfterLast('.')
+        return simple.firstOrNull()?.isLowerCase() == true && subpkg in OVERLOADABLE_CORE_SUBPKGS
     }
 
     private fun String?.nonBlankNormalizedNs(): String? =
@@ -1247,6 +1249,8 @@ private class KotlinFileImportSynthesizer(
 
     private companion object {
         val EXPERIMENTAL_INFIX_BITWISE_OPS = listOf("and", "or", "xor")
+        val OVERLOADABLE_CORE_SUBPKGS =
+            setOf("ptr", "ptr.constptr", "ptr.mutptr", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }
 }
 
