@@ -371,10 +371,7 @@ class QuoteTranslatorGapsTest {
                 arrayOf(
                     "translate",
                     "--recursive",
-                    "--split-module-roots",
-                    "--source-root",
-                    "tmp/quote/src",
-                    "--namespace",
+                    "--package",
                     "io.github.kotlinmania.quote",
                     "--output",
                     "out",

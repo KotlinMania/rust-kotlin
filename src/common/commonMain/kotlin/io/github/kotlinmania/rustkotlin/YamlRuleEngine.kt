@@ -763,13 +763,11 @@ internal class DeclarativeReplacementAction(
     private val rawOrFinalTemplate: YamlTemplate? = null,
     private val importTemplates: List<YamlTemplate>,
     private val rawAbiImportTemplates: List<YamlTemplate>? = null,
-    val sideEffects: Set<String> = emptySet(),
 ) {
     fun render(
         rawAbi: Boolean = false,
         finalClasses: Boolean = false,
         onImport: (String) -> Unit = {},
-        onSideEffect: (String) -> Unit = {},
         lookup: (String) -> String?,
     ): String {
         val activeTemplate =
@@ -779,7 +777,6 @@ internal class DeclarativeReplacementAction(
                 else -> replaceTemplate
             }
         val activeImports = if (rawAbi && rawAbiImportTemplates != null) rawAbiImportTemplates else importTemplates
-        for (effect in sideEffects) onSideEffect(effect)
         for (imp in activeImports) {
             val renderedImp = imp.render(lookup)
             if (renderedImp.isNotEmpty()) onImport(renderedImp)
@@ -805,7 +802,6 @@ internal class DeclarativeReplacementAction(
                     } else {
                         null
                     },
-                sideEffects = node.optionalWordSet("sideEffect"),
             )
     }
 }
@@ -876,7 +872,6 @@ internal class DeclarativeMethodPatternRule(
     val maxArity: Int?,
     val noTurbofish: Boolean,
     val requireTypeArgs: Boolean,
-    val requireCore: Boolean,
     val requireRawAbi: Boolean,
     val unlessDeclaredTypes: Set<String>,
     val unlessDeclaredTraits: Set<String>,
@@ -889,9 +884,10 @@ internal class DeclarativeMethodPatternRule(
         rawMethod: String,
         argCount: Int,
         hasTurbofish: Boolean,
-        hasCoreCrate: Boolean = false,
         rawAbiMode: Boolean = false,
         coreNs: String = "",
+        ptrSubpkg: String = "",
+        ktMethod: String = "",
         currentPkgAndFn: String? = null,
         declaredTypeNames: Set<String> = emptySet(),
         declaredTraitsByName: Set<String> = emptySet(),
@@ -906,14 +902,21 @@ internal class DeclarativeMethodPatternRule(
         if (maxArity != null && argCount > maxArity) return false
         if (noTurbofish && hasTurbofish) return false
         if (requireTypeArgs && !hasTurbofish) return false
-        if (requireCore && !hasCoreCrate) return false
         if (requireRawAbi && !rawAbiMode) return false
         if (unlessDeclaredTypes.isNotEmpty() && unlessDeclaredTypes.any { it in declaredTypeNames }) return false
         if (unlessDeclaredTraits.isNotEmpty() && unlessDeclaredTraits.any { it in declaredTraitsByName }) return false
         if (unlessDeclaredTopFns.isNotEmpty() && unlessDeclaredTopFns.any { it in declaredTopLevelFnRawNames }) return false
         if (unlessAnyInstanceMethod != null && instanceMethodSets.any { unlessAnyInstanceMethod in it }) return false
         if (unlessSelfRecursive != null && currentPkgAndFn != null) {
-            val blocked = unlessSelfRecursive.render { if (it == "coreNs") coreNs else null }
+            val blocked =
+                unlessSelfRecursive.render { key ->
+                    when (key) {
+                        "coreNs" -> coreNs
+                        "ptrSubpkg" -> ptrSubpkg
+                        "ktMethod" -> ktMethod
+                        else -> null
+                    }
+                }
             if (currentPkgAndFn == blocked) return false
         }
         if (argGuard != null && !argPredicate(argGuard)) return false
@@ -939,7 +942,6 @@ internal class DeclarativeMethodPatternRule(
                 maxArity = node.optionalInt("maxArity"),
                 noTurbofish = node.bool("noTurbofish", default = false),
                 requireTypeArgs = node.bool("requireTypeArgs", default = false),
-                requireCore = node.bool("requireCore", default = false),
                 requireRawAbi = node.bool("requireRawAbi", default = false),
                 unlessDeclaredTypes = node.optionalWordSet("unlessDeclaredTypes"),
                 unlessDeclaredTraits = node.optionalWordSet("unlessDeclaredTraits"),
@@ -965,7 +967,6 @@ internal class DeclarativeCalleePatternRule(
     val minArity: Int?,
     val maxArity: Int?,
     val calleeGuard: String?,
-    val byteSwapKind: NumericKind?,
     val unlessDeclaredTypes: Set<String>,
     val unlessDeclaredTopFns: Set<String>,
     val unlessTopSignatures: Set<String>,
@@ -1007,7 +1008,6 @@ internal class DeclarativeCalleePatternRule(
                 minArity = node.optionalInt("minArity"),
                 maxArity = node.optionalInt("maxArity"),
                 calleeGuard = node.optionalString("calleeGuard"),
-                byteSwapKind = node.optionalString("byteSwapKind")?.let(NumericKind::valueOf),
                 unlessDeclaredTypes = node.optionalWordSet("unlessDeclaredTypes"),
                 unlessDeclaredTopFns = node.optionalWordSet("unlessDeclaredTopFns"),
                 unlessTopSignatures = node.optionalWordSet("unlessTopSignatures"),

@@ -134,29 +134,33 @@ class FfiPointerAndWidthRuntimeTest {
             }
             """.trimIndent()
         fs.writeString(rustFile, rustSource)
+        fs.writeString(
+            projDir.resolve("rustkotlin.properties"),
+            """
+            project.group=io.github.kotlinmania
+            project.name=libc-kotlin
+            project.namespace=io.github.kotlinmania.libc
+            project.rawAbi=$rawAbi
+            """.trimIndent() + "\n",
+        )
 
         val commonKtPath =
             projDir
                 .resolve("src/common/commonMain/kotlin/io/github/kotlinmania/libc/rt/FfiRt.kt")
                 .toString()
         val cliArgs =
-            buildList {
-                add("translate")
-                add("--force")
-                if (rawAbi) add("--raw-abi")
-                add("--source-root")
-                add(rustDir.toString())
-                add("--target-pointer-width")
-                add("64")
-                add("--target-arch")
-                add("aarch64")
-                add("--target-os")
-                add("macos")
-                add("-n")
-                add("io.github.kotlinmania.libc")
-                add(rustFile.toString())
-                add(commonKtPath)
-            }.toTypedArray()
+            arrayOf(
+                "translate",
+                "--force",
+                "--cfg",
+                "target_pointer_width=64",
+                "--cfg",
+                "target_arch=aarch64",
+                "--cfg",
+                "target_os=macos",
+                rustFile.toString(),
+                commonKtPath,
+            )
         val cliReport = mutableListOf<String>()
         runSingleFileCommand(cliArgs, report = { cliReport += it })
 

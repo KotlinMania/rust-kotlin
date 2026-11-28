@@ -50,14 +50,15 @@ class SingleFileTranslationTypesAndLoweringTest {
         val extraArgs =
             arrayOf(
                 "--force",
-                "--feature",
-                "tracing",
+                "--cfg",
+                "feature=tracing",
                 "--cfg",
                 "probe_flag",
                 "--cfg",
                 "flavor=\"mint\"",
-                "--cfg-closed-world",
-                "-n",
+                "--cfg",
+                "closed_world",
+                "-p",
                 "io.github.kotlinmania.probe",
                 "-o",
                 "out/Config.kt",
@@ -708,11 +709,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 "translate",
                 "-r",
                 "--force",
-                "--final-structs",
-                "--split-module-roots",
-                "--source-root",
-                "tmp/ws/src",
-                "-n",
+                "-p",
                 "io.github.kotlinmania.ws",
                 "-o",
                 "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws",
@@ -725,6 +722,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 dirRoot = "tmp/ws/src",
                 metadataStripPrefix = "tmp/ws/src/",
                 finalStructsOverride = true,
+                rustKotlinProperties = RustKotlinProperties(finalStructs = true),
             )
         val demoConsts = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/win32/devices/demo/DemoConstants.kt")
         assertContains(demoConsts, "import io.github.kotlinmania.ws.core.Pcwstr")
@@ -814,8 +812,10 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "y.toLeBytes()")
         assertContains(kt, "U128.fromBeBytes(((buf).subList(14, 30)).toUByteArray())")
         assertContains(kt, "(arr).sliceArray(0 until 2)")
-        assertContains(kt, "Float.fromBits(")
-        assertContains(kt, "Double.fromBits(")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f32.f32FromLeBytes")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.f64FromBeBytes")
+        assertContains(kt, "f32FromLeBytes(")
+        assertContains(kt, "f64FromBeBytes(")
         assertContains(kt, "var vendorId = UByteArray(12) { 0u.toUByte() }")
         assertContains(kt, ".copyInto(vendorId, destinationOffset = 0)")
         assertContains(kt, "AddressableArrayLocal.fromUByteArray(ubyteArrayOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte()))")

@@ -125,8 +125,13 @@ class RustTranspilerService(
                 projectGroup = inferred.projectGroup ?: rustKotlinProperties?.projectGroup,
                 projectNamespace = inferred.projectNamespace ?: rustKotlinProperties?.projectNamespace,
                 crateNamespaces = inferred.crateNamespaces,
+                projectFfiName = inferred.projectFfiName ?: rustKotlinProperties?.projectFfiName,
+                portLintDirective = inferred.portLintDirective,
                 crateMacroSources = macroSources,
                 crateFlatFileModules = flatModules,
+                rawAbiMode = inferred.rawAbiMode || rustKotlinProperties?.rawAbi == true,
+                finalClasses = inferred.finalClasses || rustKotlinProperties?.finalStructs == true,
+                rootProjectNamespace = inferred.rootProjectNamespace ?: rustKotlinProperties?.projectNamespace,
             )
         return renderSingleKotlinFile(source = source, headerContext = headerContext).text
     }
@@ -402,14 +407,55 @@ class RustTranspilerService(
                 val targetFile = parent.findOrCreateChildData(this, kotlinFileName)
                 VfsUtil.saveText(targetFile, kotlinSource)
                 for (companion in rendered.companionFiles) {
-                    val companionFile = parent.findOrCreateChildData(this, companion.relativePath)
+                    val companionPath = resolveCompanionOutputPath(targetPath, companion)
+                    val companionParentPath = companionPath.substringBeforeLast('/', missingDelimiterValue = "")
+                    val companionName = companionPath.substringAfterLast('/')
+                    val companionParent =
+                        if (companionParentPath.isEmpty() || companionParentPath == parent.path.trimEnd('/')) {
+                            parent
+                        } else {
+                            VfsUtil.createDirectoryIfMissing(parent.fileSystem, companionParentPath) ?: parent
+                        }
+                    val existingCompanion = companionParent.findChild(companionName)
+                    if (companion.kind is CompanionInteropKind.NapiDistFile && existingCompanion != null) {
+                        continue
+                    }
+                    if (existingCompanion != null && !existingCompanion.isDirectory) {
+                        val existingText = VfsUtilCore.loadText(existingCompanion)
+                        if (isManualProtectedContent(existingText)) continue
+                    }
+                    val companionFile = companionParent.findOrCreateChildData(this, companionName)
                     VfsUtil.saveText(companionFile, companion.content)
                 }
+                if (rendered.companionFiles.isNotEmpty()) {
+                    ensureProjectGradlePropertiesHasFfi(headerContext)
+                }
                 if (emittedKotlinImportsRustLang(kotlinSource)) {
-                    ensureProjectVersionCatalogHasRustLang(headerContext.projectNamespace)
+                    ensureProjectVersionCatalogHasRustLang(headerContext.rootProjectNamespace ?: headerContext.projectNamespace)
                 }
                 targetFile
             }
+    }
+
+    private fun ensureProjectGradlePropertiesHasFfi(headerContext: FileHeaderContext) {
+        val projectRoot = project.guessProjectDir() ?: return
+        val propsFile =
+            projectRoot
+                .findChild("gradle.properties")
+                ?.takeIf { it.isValid && !it.isDirectory && it.isWritable }
+                ?: return
+        val defaultFfiPascal =
+            headerContext.projectFfiName
+                ?: (headerContext.rootProjectNamespace ?: headerContext.projectNamespace)
+                    ?.substringAfterLast('.')
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = false) }
+        synchronizeProjectFfiGradleProperties(
+            existingProps = VfsUtilCore.loadText(propsFile),
+            defaultFfiNamePascal = defaultFfiPascal,
+            canUpdateProps = propsFile.isWritable,
+            writeProps = { updated -> VfsUtil.saveText(propsFile, updated) },
+        )
     }
 
     private fun ensureProjectVersionCatalogHasRustLang(projectNamespace: String?) {

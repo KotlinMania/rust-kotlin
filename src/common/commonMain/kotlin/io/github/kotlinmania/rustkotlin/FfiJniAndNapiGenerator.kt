@@ -168,7 +168,7 @@ private class JvmOrAndroidActualsEmitter(
 
     override fun prependPreambleBlocks(blocks: MutableList<String>) {
         if (jniExternalDecls.isEmpty()) return
-        val rawProjNs = collector.headerContext.projectNamespace
+        val rawProjNs = collector.headerContext.rootProjectNamespace ?: collector.headerContext.projectNamespace
         val projNs = rawProjNs?.trim()?.removeSuffix(".")?.takeIf { it.isNotEmpty() } ?: pkgName.orEmpty()
         val resourcePrefix = projNs.replace('.', '/')
         val useResourceLoader = includeJarResourceLoader && resourcePrefix.isNotEmpty()
@@ -460,7 +460,7 @@ internal fun FfiInteropCollector.buildNapiCppSourceContent(stemSnake: String): S
     NapiCppHostSourceEmitter(this, stemSnake).emit()
 
 private const val NAPI_ARG_HELPERS_CPP =
-    """static int64_t km_napi_arg_i64(const Napi::Value& v) {
+    """[[maybe_unused]] static inline int64_t km_napi_arg_i64(const Napi::Value& v) {
     if (v.IsNull() || v.IsUndefined()) return 0;
     if (v.IsString()) {
         std::string s = v.As<Napi::String>().Utf8Value();
@@ -470,7 +470,7 @@ private const val NAPI_ARG_HELPERS_CPP =
     return 0;
 }
 
-static uint64_t km_napi_arg_u64(const Napi::Value& v) {
+[[maybe_unused]] static inline uint64_t km_napi_arg_u64(const Napi::Value& v) {
     if (v.IsNull() || v.IsUndefined()) return 0;
     if (v.IsString()) {
         std::string s = v.As<Napi::String>().Utf8Value();

@@ -673,33 +673,34 @@ private class ExprTypeInferenceEngine(
                 }
             }
         }
-        if ("core" in headerContext.crateNamespaces) {
-            val calleePath = expr.func as? Expr.Path
-            val rawCalleeSegs = if (calleePath != null && calleePath.qself == null) calleePath.path.cleanIdentStrings() else emptyList()
-            val isFromRawPartsCall =
-                expr.args.len() == 2 &&
-                    (
-                        rawCalleeSegs == listOf("from_raw_parts") ||
-                            rawCalleeSegs == listOf("from_raw_parts_mut") ||
-                            rawCalleeSegs.takeLast(2) == listOf("slice", "from_raw_parts") ||
-                            rawCalleeSegs.takeLast(2) == listOf("slice", "from_raw_parts_mut")
-                    )
-            if (isFromRawPartsCall) {
-                val ptrTy = emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)
-                val elem = rawPointerPointeeType(ptrTy)
-                if (elem != null) {
-                    return if (rawCalleeSegs.last().endsWith("_mut")) "MutableList<$elem>" else "List<$elem>"
-                }
+        val calleePath = expr.func as? Expr.Path
+        val rawCalleeSegs = if (calleePath != null && calleePath.qself == null) calleePath.path.cleanIdentStrings() else emptyList()
+        val isFromRawPartsCall =
+            expr.args.len() == 2 &&
+                (
+                    rawCalleeSegs == listOf("from_raw_parts") ||
+                        rawCalleeSegs == listOf("from_raw_parts_mut") ||
+                        rawCalleeSegs.takeLast(2) == listOf("slice", "from_raw_parts") ||
+                        rawCalleeSegs.takeLast(2) == listOf("slice", "from_raw_parts_mut")
+                )
+        if (isFromRawPartsCall) {
+            val ptrTy = emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)
+            val elem = rawPointerPointeeType(ptrTy)
+            if (elem != null) {
+                return if (rawCalleeSegs.last().endsWith("_mut")) "MutableList<$elem>" else "List<$elem>"
             }
         }
-        emitter.parseStaticPrimitiveCallSpec(expr)?.let { spec ->
+        emitter.parseStaticPrimitiveCallSpec(expr, selfTypeName)?.let { spec ->
             when (spec.methodName) {
                 "from_bits" -> return emitter.numericKindToPureTypeName(spec.primKind)
-                "from_str_radix" ->
-                    if ("core" in headerContext.crateNamespaces) {
-                        val elem = emitter.numericKindToPureTypeName(spec.primKind)
-                        return if (emitter.usesTaggedCoreResult()) "${emitter.sourceResultName()}<$elem, ParseIntError>" else "Result<$elem>"
+                "from_str_radix" -> {
+                    val elem = emitter.numericKindToPureTypeName(spec.primKind)
+                    return if (emitter.usesTaggedCoreResult()) {
+                        "${emitter.sourceResultName()}<$elem, ParseIntError>"
+                    } else {
+                        "$coreNs.result.Result<$elem, ParseIntError>"
                     }
+                }
                 else ->
                     emitter
                         .inferPrimitiveOpReturnRenderedType(spec.primKind, spec.methodName, spec.turbofishType, selfTypeName)
@@ -892,7 +893,7 @@ private class ExprTypeInferenceEngine(
                 }
             }
         }
-        if ("core" in headerContext.crateNamespaces && expr.turbofish == null) {
+        if (expr.turbofish == null) {
             val recvRendered = lazyRecvType?.removeSuffix("?")?.trim()
             when {
                 rawMethod == "chars" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->

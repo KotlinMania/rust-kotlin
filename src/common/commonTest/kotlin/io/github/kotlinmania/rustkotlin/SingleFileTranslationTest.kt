@@ -34,9 +34,10 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source, FileHeaderContext(portLintSourcePath = "epoch.rs"))
-        assertContains(result.text, "(this.data + 2uL)")
-        assertContains(result.text, "(this.data - (rhs.data and 1uL.inv())).toLong() shr 1")
-        assertFalse(result.text.contains("wrappingAdd("))
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.num.wrappingAdd")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.num.wrappingSub")
+        assertContains(result.text, "this.data.wrappingAdd(2uL)")
+        assertContains(result.text, "this.data.wrappingSub(rhs.data and 1uL.inv()).toLong() shr 1")
     }
 
     @Test fun completeFunctionTranslationReadsAndWritesExactlyOneNamedFile() {
@@ -379,28 +380,26 @@ class SingleFileTranslationTest {
         assertEquals(emptyList(), versionRun.reads)
         assertContains(versionRun.messages.single(), "rust-kotlin 0.1.0")
 
-        val stdoutRun = TestFilesHarness("use serde_core::de::Visitor;\npub fn ping() -> i32 { 7 }")
+        val stdoutRun =
+            TestFilesHarness(
+                source = "use serde_core::de::Visitor;\npub fn ping() -> i32 { 7 }",
+                rustKotlinProperties = parseRustKotlinProperties("crate.serde_core=io.github.kotlinmania.serdecore"),
+            )
         stdoutRun.run(
             "--stdout",
             "-p",
             "io.github.kotlinmania.demo",
-            "-c",
-            "serde_core=io.github.kotlinmania.serdecore",
-            "--source-root",
-            "/repo/tests",
-            "--port-lint",
-            "tests",
             "/repo/tests/suite/ping_case.rs",
         )
         assertEquals(emptyMap(), stdoutRun.writes)
         val stdoutKt = stdoutRun.messages.single()
-        assertContains(stdoutKt, "// port-lint: tests suite/ping_case.rs")
+        assertContains(stdoutKt, "// port-lint: tests tests/suite/ping_case.rs")
         assertContains(stdoutKt, "package io.github.kotlinmania.demo")
         assertContains(stdoutKt, "import io.github.kotlinmania.serdecore.de.Visitor")
         assertContains(stdoutKt, "public fun ping(): Int")
 
         val noPortLintRun = TestFilesHarness("pub fn quiet_fn() -> bool { true }")
-        noPortLintRun.run("translate", "--in-place", "--port-lint=none", "-q", "dir/quiet_case.rs")
+        noPortLintRun.run("translate", "-o", "dir/QuietCase.kt", "-q", "dir/quiet_case.rs")
         assertEquals(setOf("dir/QuietCase.kt"), noPortLintRun.writes.keys)
         assertEquals(emptyList(), noPortLintRun.messages)
         assertFalse(noPortLintRun.writes.getValue("dir/QuietCase.kt").contains("// port-lint:"))
@@ -418,7 +417,11 @@ class SingleFileTranslationTest {
                         "crate/src/top_level.rs" to "pub fn top() -> i32 { 1 }",
                         "crate/src/private/inner_mod.rs" to "pub fn inner() -> i32 { 2 }",
                     ),
-                existingOutputs = setOf("out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/TopLevel.kt"),
+                existingOutputContents =
+                    mapOf(
+                        "out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/toplevel/TopLevel.kt" to
+                            "// rust-kotlin: manual\npackage io.github.kotlinmania.sample.toplevel\n",
+                    ),
                 directories =
                     mapOf(
                         "crate/src" to
@@ -431,18 +434,17 @@ class SingleFileTranslationTest {
         batchFiles.run(
             "translate",
             "-r",
-            "--skip-existing",
             "-o",
             "out/src/common/commonMain/kotlin/io/github/kotlinmania/sample",
             "crate/src",
         )
         assertEquals(
-            setOf("out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/priv/InnerMod.kt"),
+            setOf("out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/priv/innermod/InnerMod.kt"),
             batchFiles.writes.keys,
         )
-        val innerKt = batchFiles.writes.getValue("out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/priv/InnerMod.kt")
+        val innerKt = batchFiles.writes.getValue("out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/priv/innermod/InnerMod.kt")
         assertContains(innerKt, "// port-lint: source private/inner_mod.rs")
-        assertContains(innerKt, "package io.github.kotlinmania.sample.priv")
+        assertContains(innerKt, "package io.github.kotlinmania.sample.priv.innermod")
 
         val forceRun =
             TestFilesHarness(
@@ -635,9 +637,7 @@ class SingleFileTranslationTest {
                     arrayOf(
                         "-r",
                         "--force",
-                        "--raw-abi",
-                        "--split-module-roots",
-                        "-n",
+                        "-p",
                         "io.github.kotlinmania.windowssys",
                         "-o",
                         "proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys",
@@ -646,6 +646,7 @@ class SingleFileTranslationTest {
                 sources = files,
                 dirRoot = "tmp/windows-sys/src",
                 useCrateMetadata = false,
+                rustKotlinProperties = RustKotlinProperties(rawAbi = true),
             )
 
         assertFalse(written.keys.any { it.endsWith("/Lib.kt") || it.endsWith("/Mod.kt") })
@@ -674,6 +675,9 @@ class SingleFileTranslationTest {
         assertTrue("proj/src/android/jvm/androidMain/kotlin/io/github/kotlinmania/windowssys/win32/foundation/FoundationAndroidActuals.kt" in written)
         assertTrue("proj/src/js/jsMain/kotlin/io/github/kotlinmania/windowssys/win32/foundation/FoundationJsActuals.kt" in written)
         assertTrue("proj/src/js/node-windowssys/src/windowssys_win32_foundation_bindings.cpp" in written)
+        assertTrue("proj/src/js/node-windowssys/dist/package.json" in written)
+        assertTrue("proj/src/js/node-windowssys/dist/binding.gyp" in written)
+        assertTrue("proj/src/js/node-windowssys/dist/index.js" in written)
         assertTrue("proj/src/js/wasm/wasmJsMain/kotlin/io/github/kotlinmania/windowssys/win32/foundation/FoundationWasmJsActuals.kt" in written)
         assertTrue("proj/src/js/wasm/wasmWasiMain/kotlin/io/github/kotlinmania/windowssys/win32/foundation/FoundationWasmWasiActuals.kt" in written)
     }
@@ -751,9 +755,9 @@ class SingleFileTranslationTest {
                     ),
                 existingOutputContents =
                     mapOf(
-                        "out/First.kt" to protectedFirstLine,
-                        "out/Second.kt" to protectedSecondLine,
-                        "out/Third.kt" to "package io.github.kotlinmania.sample\npublic fun oldThird(): Int = 3\n",
+                        "out/first/First.kt" to protectedFirstLine,
+                        "out/second/Second.kt" to protectedSecondLine,
+                        "out/third/Third.kt" to "package io.github.kotlinmania.sample.third\npublic fun oldThird(): Int = 3\n",
                     ),
                 directories =
                     mapOf(
@@ -766,11 +770,11 @@ class SingleFileTranslationTest {
                     ),
             )
         files.run("translate", "-r", "--force", "-o", "out", "crate/src")
-        assertEquals(setOf("out/Third.kt"), files.forcedWrites.keys)
-        assertFalse("out/First.kt" in files.writes)
-        assertFalse("out/Second.kt" in files.writes)
-        assertTrue(files.messages.any { it == "skip manual out/First.kt" }, files.messages.toString())
-        assertTrue(files.messages.any { it == "skip manual out/Second.kt" }, files.messages.toString())
+        assertEquals(setOf("out/third/Third.kt"), files.forcedWrites.keys)
+        assertFalse("out/first/First.kt" in files.writes)
+        assertFalse("out/second/Second.kt" in files.writes)
+        assertTrue(files.messages.any { it == "skip manual out/first/First.kt" }, files.messages.toString())
+        assertTrue(files.messages.any { it == "skip manual out/second/Second.kt" }, files.messages.toString())
         assertTrue(isManualProtectedContent("# rust-kotlin: manual\nCFLAGS=-O2\n"))
         assertFalse(isManualProtectedContent("package demo\n// port-lint: source foo.rs\n"))
     }
@@ -814,8 +818,7 @@ class SingleFileTranslationTest {
         openWorldFiles.run(
             "translate",
             "-r",
-            "--split-module-roots",
-            "-n",
+            "-p",
             "io.github.kotlinmania.anstylequery",
             "-o",
             "out",
@@ -835,12 +838,11 @@ class SingleFileTranslationTest {
         windowsTargeted.run(
             "translate",
             "-r",
-            "--split-module-roots",
-            "--target-os",
-            "windows",
-            "--target-family",
-            "windows",
-            "-n",
+            "--cfg",
+            "target_os=windows",
+            "--cfg",
+            "target_family=windows",
+            "-p",
             "io.github.kotlinmania.anstylequery",
             "-o",
             "out",
@@ -870,8 +872,7 @@ class SingleFileTranslationTest {
         disjointRun.run(
             "translate",
             "-r",
-            "--split-module-roots",
-            "-n",
+            "-p",
             "io.github.kotlinmania.sample",
             "-o",
             "out",

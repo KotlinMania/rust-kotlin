@@ -126,6 +126,11 @@ externalReexportSearchCrates: [core, alloc, libm]
 coreRootPrimitiveWrapperSymbols: "U128 I128 F16 F128"
 coreMemSubpkgSymbols: "sizeOf sizeOfVal alignOf alignOfVal transmute transmuteUnchecked needsDrop forget drop"
 
+defaultKotlinmaniaCrateAliases:
+  proc_macro: procmacro2
+  serde_derive: serderive
+  serde_derive_internals: "serderive.internals"
+
 # Platform/architecture subpackage affinity token groups (`SubpackageAffinityScorer`).
 highArchSegs: "b64 aarch64 x8664 notx32"
 bsdFamilySegs: "freebsdlike netbsdlike freebsd"
@@ -205,7 +210,7 @@ coreAutoImportRoutes:
   - { condition: always, subpkg: "ptr", symbols: "ConstPtr MutPtr" }
   - { condition: always, subpkg: "mem", symbols: "TypeLayout PrimitiveLayouts PrimitiveArrayLayouts fixedListTypeLayout" }
   - { condition: always, subpkg: "", symbols: "U128 I128 F16 F128 RustAny RustTypeId" }
-  - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple" }
+  - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
 
   # External `core` crate types and memory/pointer helper functions
   - { condition: externalCore, subpkg: "cmp", symbols: "Ordering" }
@@ -409,8 +414,7 @@ macroCallPatternRules:
 
   - { match: "offset_of", macroGuard: rawAbiUnkinded, replace: "0uL" }
   - { match: "offset_of", replace: "{zeroIntLit}" }
-  - { match: "addr_of addr_of_mut", macroGuard: coreActive, imports: ["{coreNs}.mem.{macroKtName}"], replace: "{macroKtName}({expr})" }
-  - { match: "addr_of addr_of_mut", replace: "{macroKtName}({expr})" }
+  - { match: "addr_of addr_of_mut", imports: ["{coreNs}.mem.{macroKtName}"], replace: "{macroKtName}({expr})" }
   - { match: "asm naked_asm global_asm", replace: "Unit" }
 
 # Syn `Punctuated` parser methods that auto-forward implicit `Parse` / `Peek` type-param witnesses.

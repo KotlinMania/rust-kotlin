@@ -11,7 +11,25 @@ public data class RustKotlinProperties(
     public val projectName: String? = null,
     public val crateNamespaces: Map<String, String> = emptyMap(),
     public val projectFfiName: String? = null,
-)
+    public val rawAbi: Boolean = false,
+    public val finalStructs: Boolean = false,
+) {
+    public constructor(
+        projectGroup: String?,
+        projectNamespace: String?,
+        projectName: String?,
+        crateNamespaces: Map<String, String>,
+        projectFfiName: String? = null,
+    ) : this(
+        projectGroup = projectGroup,
+        projectNamespace = projectNamespace,
+        projectName = projectName,
+        crateNamespaces = crateNamespaces,
+        projectFfiName = projectFfiName,
+        rawAbi = false,
+        finalStructs = false,
+    )
+}
 
 public data class FolderPackageProperties(
     public val packageName: String? = null,
@@ -82,6 +100,8 @@ public fun parseRustKotlinProperties(content: String): RustKotlinProperties {
         projectName = name,
         crateNamespaces = extractCrateNamespaceOverrides(map),
         projectFfiName = map.firstNonEmpty("project.ffi.name"),
+        rawAbi = map.firstNonEmpty("project.rawAbi", "rawAbi")?.equals("true", ignoreCase = true) == true,
+        finalStructs = map.firstNonEmpty("project.finalStructs", "finalStructs")?.equals("true", ignoreCase = true) == true,
     )
 }
 
@@ -398,6 +418,7 @@ public data class FileHeaderContext(
     public val externalUnitEnumVariants: Set<String> = emptySet(),
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
+    public val rootProjectNamespace: String? = null,
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -514,6 +535,27 @@ public fun inferFileHeaderContext(
         packageProperties = packageProperties,
     )
 
+internal fun inferPortLintDirectiveFromPaths(
+    inputPath: String?,
+    outputPath: String?,
+): String {
+    val normIn = inputPath?.replace('\\', '/')
+    val fileName = normIn?.substringAfterLast('/')
+    if (fileName != null &&
+        (
+            fileName.equals("lib.rs", ignoreCase = true) ||
+                fileName.equals("mod.rs", ignoreCase = true) ||
+                fileName.equals("main.rs", ignoreCase = true)
+        )
+    ) {
+        return "none"
+    }
+    val normOut = outputPath?.replace('\\', '/')
+    val isTestInput = normIn != null && ("/tests/" in normIn || normIn.startsWith("tests/"))
+    val isTestOutput = normOut != null && ("Test/kotlin/" in normOut || normOut.endsWith("Tests.kt"))
+    return if (isTestInput || isTestOutput) "tests" else "source"
+}
+
 internal fun inferFileHeaderContextWithResolvers(
     inputPath: String?,
     outputPath: String?,
@@ -521,12 +563,14 @@ internal fun inferFileHeaderContextWithResolvers(
     packageProperties: FolderPackageProperties? = null,
     sourceRoot: String? = null,
     fallbackSourceRoot: String? = null,
-    portLintDirective: String = "source",
+    portLintDirective: String = "auto",
     resolveRustKotlinProperties: (String?) -> RustKotlinProperties? = ::findNearestRustKotlinProperties,
     resolvePackageProperties: (String?) -> FolderPackageProperties? = ::findNearestPackageProperties,
     resolveCrateMacroSources: (String?) -> List<String> = ::discoverCrateMacroSourcesFromDisk,
     resolveCrateFlatFileModules: (String?, String?) -> Set<String> = ::discoverCrateFlatFileModulesFromDisk,
 ): FileHeaderContext {
+    val resolvedDirective =
+        if (portLintDirective == "auto") inferPortLintDirectiveFromPaths(inputPath, outputPath) else portLintDirective
     val resolvedProps =
         rustKotlinProperties
             ?: resolveRustKotlinProperties(outputPath)
@@ -536,7 +580,7 @@ internal fun inferFileHeaderContextWithResolvers(
             ?: resolvePackageProperties(outputPath)
             ?: resolvePackageProperties(inputPath)
     val portLint =
-        if (portLintDirective == "none") {
+        if (resolvedDirective == "none") {
             null
         } else {
             inputPath?.let {
@@ -571,7 +615,7 @@ internal fun inferFileHeaderContextWithResolvers(
     val pkg =
         folderOverride?.packageName
             ?: outputPath?.let { inferKotlinPackageName(it) }
-            ?: inferPackageFromNamespaceAndSource(effectiveNamespace, portLint, portLintDirective)
+            ?: inferPackageFromNamespaceAndSource(effectiveNamespace, portLint, resolvedDirective)
     val crateMacros = resolveCrateMacroSources(inputPath)
     val crateFlatModules = resolveCrateFlatFileModules(inputPath, sourceRoot ?: fallbackSourceRoot).toList()
     val externalAbi = discoverExternalCrateAbiFromDisk(inputPath ?: outputPath, effectiveCrateNamespaces)
@@ -582,14 +626,17 @@ internal fun inferFileHeaderContextWithResolvers(
         projectNamespace = effectiveNamespace,
         crateNamespaces = effectiveCrateNamespaces,
         projectFfiName = resolvedProps?.projectFfiName,
-        portLintDirective = portLintDirective,
+        portLintDirective = resolvedDirective,
         crateMacroSources = crateMacros,
         crateFlatFileModules = crateFlatModules,
+        rawAbiMode = resolvedProps?.rawAbi == true,
+        finalClasses = resolvedProps?.finalStructs == true,
         externalCrateSymbolPackages = externalAbi.symbolPackages,
         externalCrateTwoFieldResultFns = externalAbi.twoFieldResultFns,
         externalCrateNullableReturnFns = externalAbi.nullableReturnFns,
         externalCrateFnConstParams = externalAbi.fnConstParams,
         sourceFilePath = inputPath,
+        rootProjectNamespace = resolvedProps?.projectNamespace,
     )
 }
 
@@ -664,13 +711,16 @@ internal fun inferPortLintRelativePath(
     extractAfterTmpRepoAndInside(normalized)?.let { (_, insideRepo) ->
         return insideRepo.removePrefix("src/")
     }
+    val testsIdx = normalized.lastIndexOf("/tests/")
+    if (testsIdx >= 0) return normalized.substring(testsIdx + 1)
+    if (normalized.startsWith("tests/")) return normalized
     return stripSourceRootPrefix(normalized, fallbackSourceRoot)
 }
 
 internal fun inferKotlinPackageName(outputPath: String): String? {
     val normalized = outputPath.replace('\\', '/')
     val marker = "/kotlin/"
-    val idx = normalized.indexOf(marker)
+    val idx = normalized.lastIndexOf(marker)
     if (idx < 0) return null
     val afterKotlin = normalized.substring(idx + marker.length)
     val dirPart = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
@@ -688,7 +738,7 @@ public fun extractProjectRootPrefixFromKotlinPath(kotlinPath: String): String? {
     for (marker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
         when {
             normalized.startsWith(marker) -> return ""
-            normalized.contains("/$marker") -> return normalized.substring(0, normalized.indexOf("/$marker") + 1)
+            normalized.contains("/$marker") -> return normalized.substring(0, normalized.lastIndexOf("/$marker") + 1)
         }
     }
     return null
@@ -1214,5 +1264,43 @@ public fun synchronizeRustLangProjectCatalog(
     val updatedToml = ensureRustLangInLibsVersionsToml(existingToml, commonMainBundleName = targetBundle)
     if (updatedToml == existingToml) return false
     writeToml(updatedToml)
+    return true
+}
+
+public fun ensureFfiEnabledInGradleProperties(
+    propsText: String,
+    defaultFfiNamePascal: String? = null,
+): String {
+    val lines = propsText.split('\n').toMutableList()
+    val requiredTrueKeys = setOf("project.ffi.native", "project.ffi.jvm", "project.ffi.napi")
+    val seenKeys = hashSetOf<String>()
+    for ((idx, rawLine) in lines.withIndex()) {
+        val trimmed = rawLine.trim()
+        if (trimmed.startsWith("#") || '=' !in trimmed) continue
+        val key = trimmed.substringBefore('=').trim()
+        val value = trimmed.substringAfter('=').trim()
+        val cr = if (rawLine.endsWith('\r')) "\r" else ""
+        if (key in requiredTrueKeys) {
+            seenKeys += key
+            if (!value.equals("true", ignoreCase = true)) {
+                lines[idx] = "$key=true$cr"
+            }
+        } else if (key == "project.ffi.name" && value.isEmpty() && !defaultFfiNamePascal.isNullOrBlank()) {
+            lines[idx] = "project.ffi.name=$defaultFfiNamePascal$cr"
+        }
+    }
+    return lines.joinToString("\n")
+}
+
+public fun synchronizeProjectFfiGradleProperties(
+    existingProps: String?,
+    defaultFfiNamePascal: String? = null,
+    canUpdateProps: Boolean = true,
+    writeProps: (String) -> Unit,
+): Boolean {
+    if (!canUpdateProps || existingProps == null || isManualProtectedContent(existingProps)) return false
+    val updated = ensureFfiEnabledInGradleProperties(existingProps, defaultFfiNamePascal)
+    if (updated == existingProps) return false
+    writeProps(updated)
     return true
 }

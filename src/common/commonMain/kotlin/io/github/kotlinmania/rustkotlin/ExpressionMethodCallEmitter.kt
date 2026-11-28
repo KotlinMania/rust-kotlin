@@ -274,7 +274,6 @@ private class MethodCallLoweringContext(
     val methodSubslicePre: MutableList<String> = mutableListOf()
     val methodSubslicePost: MutableList<String> = mutableListOf()
     var recvNumericKindForMethod: NumericKind? = null
-    var wrappingNumericKind: NumericKind? = null
     var renderedValueArgs: List<String> = emptyList()
 
     fun registerCoreSubpkgImport(subpkg: String, symbol: String) {
@@ -287,6 +286,27 @@ private class MethodCallLoweringContext(
     fun refCellInnerType(): String? = refCellGuardPointeeType(localOrInferredRecvTy)
 
     fun derefRefCellOrAtom(): String = if (refCellInnerType() != null) "$recvAtom.value" else recvAtom
+
+    private fun resolveEscapedDoubleUnderscoreSelfCall(): String {
+        val underlyingKt = rustMethodIdentToKotlin(rawMethod.removePrefix("__"))
+        val selfKey = selfTypeName?.simpleKotlinTypeName()
+        val boundTraits = if (selfKey != null) emitter.currentTypeParamTraitBounds[selfKey].orEmpty() else emptyList()
+        for (boundTrait in boundTraits) {
+            val impPath = emitter.scopeBuilder.resolveModuleBinding(boundTrait)?.importedPath ?: continue
+            if ('.' !in impPath) continue
+            val resolvedFull = emitter.resolveKotlinImportPath(impPath.split('.'), null, isSelfImport = false) ?: continue
+            val targetPkg = resolvedFull.substringBeforeLast('.', missingDelimiterValue = "")
+            if (targetPkg.isNotEmpty() && targetPkg != emitter.headerContext.packageName) {
+                val pkgTail = targetPkg.substringAfterLast('.')
+                val aliasKt = "$pkgTail${underlyingKt.replaceFirstChar { it.uppercase() }}"
+                emitter.aliasedUnderlyingSelfCalls[aliasKt] = "$targetPkg.$underlyingKt"
+                return aliasKt
+            }
+        }
+        val aliasKt = "underlying${underlyingKt.replaceFirstChar { it.uppercase() }}"
+        emitter.aliasedUnderlyingSelfCalls[aliasKt] = underlyingKt
+        return aliasKt
+    }
 
     fun renderOptionEagerEvaluation(
         isEager: Boolean,
@@ -314,16 +334,7 @@ private class MethodCallLoweringContext(
             rawMethod.startsWith("__") && rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName
         method =
             when {
-                isEscapedDoubleUnderscoreSelfCall && rawMethod == "__span" -> {
-                    emitter.usesQuoteUnderlyingSpan = true
-                    "quoteSpan"
-                }
-                isEscapedDoubleUnderscoreSelfCall -> {
-                    val underlyingKt = rustMethodIdentToKotlin(rawMethod.removePrefix("__"))
-                    val aliasKt = "underlying${underlyingKt.replaceFirstChar { it.uppercase() }}"
-                    emitter.aliasedUnderlyingSelfCalls[underlyingKt] = aliasKt
-                    aliasKt
-                }
+                isEscapedDoubleUnderscoreSelfCall -> resolveEscapedDoubleUnderscoreSelfCall()
                 cleanMethod == "assume_init" -> "assumeInit"
                 cleanMethod == "assume_init_read" -> "assumeInitRead"
                 (cleanMethod == "as_ptr" || cleanMethod == "as_mut_ptr") &&
@@ -379,21 +390,12 @@ private class MethodCallLoweringContext(
             } else {
                 null
             }
-        wrappingNumericKind =
-            if ((rawMethod == "wrapping_add" || rawMethod == "wrapping_sub" || rawMethod == "wrapping_mul") &&
-                allMethodArgs.size == 1 &&
-                typeArgs.isEmpty()
-            ) {
-                recvNumericKindForMethod?.takeIf { it.isIntegerNumericKind() && it != NumericKind.I128 && it != NumericKind.U128 }
-            } else {
-                null
-            }
         emitter.currentExpectedNumericKind =
             when {
                 rawMethod == "to_digit" -> NumericKind.U32
                 recvNumericKindForMethod == null -> null
                 rawMethod in U32_SHIFT_OR_EXP_METHODS -> NumericKind.U32
-                rawMethod == "powi" || rawMethod == "unchecked_shl" || rawMethod == "unchecked_shr" -> NumericKind.I32
+                rawMethod == "powi" -> NumericKind.I32
                 else -> recvNumericKindForMethod
             }
         emitter.currentExpectedParseTargetType =
@@ -506,8 +508,7 @@ private class MethodCallLoweringContext(
             }
             "charsIter" -> {
                 val recvTy = localOrInferredRecvTy
-                "core" in headerCtx.crateNamespaces &&
-                    (recvTy == "Chars" || recvTy?.endsWith(".Chars") == true) &&
+                (recvTy == "Chars" || recvTy?.endsWith(".Chars") == true) &&
                     !(headerCtx.packageName == "$coreNs.str.iter" && selfTypeName == "Chars")
             }
             "fmtBuilder" -> emitter.isFmtStringBuilderReceiver(expr.receiver, receiver, selfTypeName)
@@ -621,7 +622,6 @@ private class MethodCallLoweringContext(
                     rawMethod = rawMethod,
                     argCount = argCount,
                     hasTurbofish = hasTurbofish,
-                    hasCoreCrate = "core" in emitter.headerContext.crateNamespaces,
                     rawAbiMode = emitter.headerContext.rawAbiMode,
                     coreNs = coreNs,
                     currentPkgAndFn = currentPkgAndFn,
@@ -633,16 +633,11 @@ private class MethodCallLoweringContext(
                     receiverPredicate = ::matchesReceiverGuard,
                 )
             } ?: return null
+        val stdNs = CoreIntrinsicLowering.resolveStdNamespace(emitter.headerContext)
         return matched.action.render(
             rawAbi = emitter.headerContext.rawAbiMode,
             finalClasses = emitter.headerContext.finalClasses,
             onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
-            onSideEffect = { effect ->
-                when (effect) {
-                    "usesCurrentThreadToken" -> emitter.usesCurrentThreadToken = true
-                    else -> throw IllegalArgumentException("Unknown method sideEffect '$effect'")
-                }
-            },
         ) { key ->
             when (key) {
                 "recv" -> receiver
@@ -651,6 +646,7 @@ private class MethodCallLoweringContext(
                 "derefStrRecv" -> if (refCellInnerType() == "String") "$recvAtom.value" else recvAtom
                 "typeArgs" -> if (preArg) "" else typeArgs
                 "coreNs" -> coreNs
+                "stdNs" -> stdNs
                 "arg0" -> if (preArg) null else renderedValueArgs.getOrNull(0)
                 "arg1" -> if (preArg) null else renderedValueArgs.getOrNull(1)
                 "arg0U32" ->
@@ -734,65 +730,94 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
         val receiver = ctx.receiver
         val nonUnitArgs = ctx.nonUnitArgs
         val recvRawPtrRenderedTy = emitter.inferExprRenderedType(expr.receiver, ctx.selfTypeName)
-        val sourcePointee = rawPointerPointeeType(recvRawPtrRenderedTy)
-        if (sourcePointee != null) {
-            val ptrPkg = "${ctx.coreNs}.ptr"
-            val ptrCtor = if (isMutRawPointerRenderedType(recvRawPtrRenderedTy)) "MutPtr" else "ConstPtr"
-            if (nonUnitArgs.size == 1 && rawMethod in RAW_POINTER_ARITH_METHODS) {
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$ptrPkg.$ptrCtor")
-                val argument = emitter.renderExpr(nonUnitArgs.single(), ctx.indent, ctx.selfTypeName)
-                val deltaSign = if (rawMethod.endsWith("sub")) "-" else "+"
-                val byteDelta =
-                    if ("byte_" in rawMethod) {
-                        "($argument).toLong()"
-                    } else {
-                        "($argument).toLong() * (${emitter.resolveRawPointerPointeeLayout(expr.receiver, ctx.selfTypeName)}).strideBytes"
-                    }
-                return "$ptrCtor(($receiver).rawAddress $deltaSign ($byteDelta))"
+        val sourcePointee = rawPointerPointeeType(recvRawPtrRenderedTy) ?: return null
+        val isMutPtr = isMutRawPointerRenderedType(recvRawPtrRenderedTy)
+        val ptrSubpkg = if (isMutPtr) "mutptr" else "constptr"
+        val ptrMemberPkg = "${ctx.coreNs}.ptr.$ptrSubpkg"
+        val currentPkg = emitter.headerContext.packageName
+        val currentFn = emitter.currentEnclosingFunctionName
+        if (nonUnitArgs.isEmpty() && expr.turbofish == null) {
+            if (rawMethod == "cast_mut") {
+                if (isMutPtr) return receiver
+                if (currentPkg == ptrMemberPkg && currentFn == "castMut") return null
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$ptrMemberPkg.castMut")
+                return "${ctx.recvAtom}.castMut()"
             }
-            if (rawMethod == "cast" && nonUnitArgs.isEmpty()) {
-                val destination = expr.firstTurbofishTypeArg()
-                val returnDestination =
-                    when (val returnType = emitter.currentEnclosingReturnSynType) {
-                        is SynType.Ptr -> returnType.elem
-                        is SynType.Reference -> (returnType.elem as? SynType.Slice)?.elem ?: returnType.elem
-                        else -> null
-                    }
-                val destinationPointee =
-                    destination?.let { emitter.renderType(it, ctx.selfTypeName) }
-                        ?: rawPointerPointeeType(ctx.methodEntryParseTarget)
-                        ?: rawPointerPointeeType(emitter.currentEnclosingReturnRenderedType)
-                        ?: returnDestination?.let { emitter.renderType(it, ctx.selfTypeName) }
-                        ?: sourcePointee
-                if (sourcePointee == destinationPointee) return receiver
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$ptrPkg.$ptrCtor")
-                return "$ptrCtor<$destinationPointee>(($receiver).rawAddress)"
-            }
-            val ptrRule = activeRules().rawPtrMethodRulesByName[rawMethod]
-            if (ptrRule != null && ptrRule.matches(rawMethod, nonUnitArgs.size, expr.turbofish != null) { true }) {
-                var cachedLayout: String? = null
-                val renderedArgs = arrayOfNulls<String>(nonUnitArgs.size)
-                return ptrRule.action.render(
-                    rawAbi = emitter.headerContext.rawAbiMode,
-                    onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
-                ) { key ->
-                    when (key) {
-                        "recv" -> receiver
-                        "coreNs" -> ctx.coreNs
-                        "ptrCtor" -> ptrCtor
-                        "pointee" -> sourcePointee
-                        "pointeeLayout" ->
-                            cachedLayout ?: emitter.resolveRawPointerPointeeLayout(expr.receiver, ctx.selfTypeName).also { cachedLayout = it }
-                        "arg0" ->
-                            renderedArgs[0] ?: emitter.renderExpr(nonUnitArgs[0], ctx.indent, ctx.selfTypeName).also { renderedArgs[0] = it }
-                        "arg1" ->
-                            renderedArgs[1] ?: emitter.renderExpr(nonUnitArgs[1], ctx.indent, ctx.selfTypeName).also { renderedArgs[1] = it }
-                        else -> null
-                    }
-                }
+            if (rawMethod == "cast_const") {
+                if (!isMutPtr) return receiver
+                if (currentPkg == ptrMemberPkg && currentFn == "castConst") return null
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$ptrMemberPkg.castConst")
+                return "${ctx.recvAtom}.castConst()"
             }
         }
-        return null
+        if (rawMethod == "cast" && nonUnitArgs.isEmpty()) {
+            val destination = expr.firstTurbofishTypeArg()
+            val returnDestination =
+                when (val returnType = emitter.currentEnclosingReturnSynType) {
+                    is SynType.Ptr -> returnType.elem
+                    is SynType.Reference -> (returnType.elem as? SynType.Slice)?.elem ?: returnType.elem
+                    else -> null
+                }
+            val destinationPointee =
+                destination?.let { emitter.renderType(it, ctx.selfTypeName) }
+                    ?: rawPointerPointeeType(ctx.methodEntryParseTarget)
+                    ?: rawPointerPointeeType(emitter.currentEnclosingReturnRenderedType)
+                    ?: returnDestination?.let { emitter.renderType(it, ctx.selfTypeName) }
+                    ?: sourcePointee
+            if (sourcePointee == destinationPointee) return receiver
+            if (currentPkg == ptrMemberPkg && currentFn == "cast") return null
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$ptrMemberPkg.cast")
+            return "${ctx.recvAtom}.cast()"
+        }
+        val ptrRule = activeRules().rawPtrMethodRulesByName[rawMethod] ?: return null
+        val ktMethod = rustMethodIdentToKotlin(rawMethod)
+        val currentPkgAndFn = if (currentPkg != null && currentFn != null) "$currentPkg#$currentFn" else null
+        if (!ptrRule.matches(
+                rawMethod = rawMethod,
+                argCount = nonUnitArgs.size,
+                hasTurbofish = expr.turbofish != null,
+                rawAbiMode = emitter.headerContext.rawAbiMode,
+                coreNs = ctx.coreNs,
+                ptrSubpkg = ptrSubpkg,
+                ktMethod = ktMethod,
+                currentPkgAndFn = currentPkgAndFn,
+            ) { true }
+        ) {
+            return null
+        }
+        var cachedLayout: String? = null
+        val renderedArgs = arrayOfNulls<String>(nonUnitArgs.size)
+        fun rawArgAt(idx: Int): String =
+            renderedArgs[idx] ?: emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName).also { renderedArgs[idx] = it }
+        return ptrRule.action.render(
+            rawAbi = emitter.headerContext.rawAbiMode,
+            onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
+        ) { key ->
+            when (key) {
+                "recv" -> receiver
+                "recvAtom" -> ctx.recvAtom
+                "coreNs" -> ctx.coreNs
+                "ptrSubpkg" -> ptrSubpkg
+                "ktMethod" -> ktMethod
+                "pointee" -> sourcePointee
+                "pointeeLayout" ->
+                    cachedLayout ?: emitter.resolveRawPointerPointeeLayout(expr.receiver, ctx.selfTypeName).also { cachedLayout = it }
+                "arg0" -> rawArgAt(0)
+                "arg1" -> rawArgAt(1)
+                "arg0ConstPtr" -> {
+                    val a0 = rawArgAt(0)
+                    val a0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], ctx.selfTypeName)
+                    if (isMutRawPointerRenderedType(a0Ty)) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.ptr.ConstPtr")
+                    }
+                    coerceMutPtrArgToConstPtr(a0, a0Ty)
+                }
+                "arg0I32" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[0], rawArgAt(0), NumericKind.I32, ctx.selfTypeName)
+                "arg0U8" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[0], rawArgAt(0), NumericKind.U8, ctx.selfTypeName)
+                "arg1I32" -> emitter.coerceNumericArgIfNeeded(nonUnitArgs[1], rawArgAt(1), NumericKind.I32, ctx.selfTypeName)
+                else -> null
+            }
+        }
     }
 }
 
@@ -811,16 +836,14 @@ private object EarlyPrimitiveAndBitsMethodRule : MethodLoweringRule() {
             return emitter.renderIntToBytesMethodCall(receiver, expr.receiver, recvKind, rawMethod, ctx.selfTypeName)
         }
         if (rawMethod in ENDIAN_SWAP_METHODS && recvKind.isIntegerNumericKind()) {
-            emitter
-                .tryRender128BitEndianMethodCall(rawMethod, recvKind, expr.receiver, receiver, guardSelfRecursion = false)
-                ?.let { return it }
-            if (recvKind != NumericKind.U128 && recvKind != NumericKind.I128) {
-                return if (rawMethod == "to_le" || rawMethod == "from_le" || recvKind == NumericKind.I8 || recvKind == NumericKind.U8) {
-                    receiver
-                } else {
-                    renderPrimitiveByteSwapExpr(receiver, recvKind)
-                }
-            }
+            return emitter.tryRenderIntegerEndianCall(
+                rawMethod = rawMethod,
+                primKind = recvKind,
+                recvExpr = expr.receiver,
+                renderedRecv = receiver,
+                guardSelfRecursion = true,
+                selfTypeName = ctx.selfTypeName,
+            )
         }
         return null
     }
@@ -833,22 +856,17 @@ private object DeclarativePreArgMethodRule : MethodLoweringRule() {
         ctx.tryRenderDeclarativeMethodRules(activeRules().preArgMethodRulesByName, preArg = true)
 }
 
-private object SveIntoMethodRule : MethodLoweringRule() {
+private object DisambiguatedTraitArgMethodCallRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
-        if (ctx.rawMethod != "sve_into" || ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
+        if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val emitter = ctx.emitter
-        val recvSimple = ctx.inferredRecvTy?.simpleKotlinTypeName()
+        val recvSimple = ctx.inferredRecvTy?.simpleKotlinTypeName() ?: return null
         val targetRaw =
             ctx.methodEntryParseTarget
                 ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null
-        val targetSimple = targetRaw?.removeSuffix("?")?.simpleKotlinTypeName()
-        if (recvSimple != null && targetSimple != null) {
-            if (recvSimple == targetSimple) return ctx.receiver
-            if (recvSimple == "SvboolT" && (targetSimple == "Svbool4T" || targetSimple == "Svbool8T")) {
-                return "${ctx.receiver}.sveInto$targetSimple()"
-            }
-        }
-        return null
+        val targetSimple = targetRaw?.removeSuffix("?")?.simpleKotlinTypeName() ?: return null
+        val resolvedFn = emitter.resolveDisambiguatedTraitArgMethodName(recvSimple, targetSimple, ctx.rawMethod) ?: return null
+        return if (resolvedFn.isEmpty()) ctx.receiver else "${ctx.receiver}.$resolvedFn()"
     }
 }
 
@@ -1007,7 +1025,7 @@ private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
         RawPointerMethodCallRule,
         EarlyPrimitiveAndBitsMethodRule,
         DeclarativePreArgMethodRule,
-        SveIntoMethodRule,
+        DisambiguatedTraitArgMethodCallRule,
         TryIntoStdlibIntegerMethodRule,
         EarlyIntoIterAndCloneWitnessRule,
         SynAndStringParseMethodRule,
@@ -1015,27 +1033,7 @@ private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
 
 private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
-        val emitter = ctx.emitter
-        val wrappingKind = ctx.wrappingNumericKind
-        if (wrappingKind != null) {
-            val op =
-                when (ctx.rawMethod) {
-                    "wrapping_add" -> "+"
-                    "wrapping_sub" -> "-"
-                    else -> "*"
-                }
-            val coercedRhs = emitter.coerceRenderedNumericExpr(ctx.allMethodArgs[0], ctx.renderedValueArgs[0], wrappingKind)
-            val rhs = emitter.atomicRecvExpr(ctx.allMethodArgs[0], coercedRhs)
-            val arithmetic = "(${ctx.recvAtom} $op $rhs)"
-            return when (wrappingKind) {
-                NumericKind.I8 -> "$arithmetic.toByte()"
-                NumericKind.U8 -> "$arithmetic.toUByte()"
-                NumericKind.I16 -> "$arithmetic.toShort()"
-                NumericKind.U16 -> "$arithmetic.toUShort()"
-                else -> arithmetic
-            }
-        }
-        val hasherState = emitter.currentHasherStateParam
+        val hasherState = ctx.emitter.currentHasherStateParam
         if (hasherState != null &&
             ctx.rawMethod == "hash" &&
             ctx.renderedValueArgs.size == 1 &&
@@ -1152,36 +1150,9 @@ private object UncheckedShiftAndUnconstrainedCmpRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.typeArgs.isNotEmpty() || ctx.renderedValueArgs.size != 1) return null
         val emitter = ctx.emitter
-        val rawMethod = ctx.rawMethod
-        val args = ctx.renderedValueArgs
         val cleanRecvForCmp =
             ctx.inferredRecvTy ?: emitter.inferExprRenderedType(ctx.effectiveReceiverExpr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
-        if (rawMethod == "unchecked_shl" || rawMethod == "unchecked_shr") {
-            val intKind =
-                ctx.recvNumericKindForMethod
-                    ?: cleanRecvForCmp?.let(emitter::resolveNumericKind)
-                    ?: emitter.inferExprNumericKind(ctx.effectiveReceiverExpr, ctx.selfTypeName)
-            if (intKind != null && intKind.isIntegerNumericKind() && intKind != NumericKind.I128 && intKind != NumericKind.U128) {
-                val atomicRecv = ctx.recvAtom
-                val op = if (rawMethod == "unchecked_shl") "shl" else "shr"
-                val argKind = emitter.inferExprNumericKind(ctx.allMethodArgs[0], ctx.selfTypeName)
-                val argText = args[0].trim()
-                val shiftAmt =
-                    if (argKind == NumericKind.I32 || isDecimalOrHexLiteralDigits(argText)) {
-                        argText
-                    } else {
-                        "${emitter.atomicRecvExpr(ctx.allMethodArgs[0], argText)}.toInt()"
-                    }
-                return when (intKind) {
-                    NumericKind.I8 -> "(($atomicRecv).toInt() $op $shiftAmt).toByte()"
-                    NumericKind.I16 -> "(($atomicRecv).toInt() $op $shiftAmt).toShort()"
-                    NumericKind.U8 -> "(($atomicRecv).toUInt() $op $shiftAmt).toUByte()"
-                    NumericKind.U16 -> "(($atomicRecv).toUInt() $op $shiftAmt).toUShort()"
-                    else -> "($atomicRecv $op $shiftAmt)"
-                }
-            }
-        }
-        return emitter.tryRenderUnconstrainedCmpLowering(rawMethod, cleanRecvForCmp, ctx.receiver, args[0])
+        return emitter.tryRenderUnconstrainedCmpLowering(ctx.rawMethod, cleanRecvForCmp, ctx.receiver, ctx.renderedValueArgs[0])
     }
 }
 
@@ -1408,7 +1379,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         }
     val valueArgs = macroTypeArgs + adjustedRenderedValueArgs + explicitMethodConstArgs.ifEmpty { forwardedMethodConstArgs }
     val args = valueArgs.joinToString(", ")
-    if ("core" in emitter.headerContext.crateNamespaces && typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {
+    if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {
         val recvCheckExpr =
             (emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Reference)?.let { emitter.unwrapParenOrGroupExpr(it.expr) }
                 ?: expr.receiver
@@ -1458,6 +1429,24 @@ internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(
     selfTypeName: String? = null,
 ): String {
     val isBigEndian = rawMethod == "to_be_bytes" || (rawMethod == "to_ne_bytes" && activeCfgProfile.targetEndian == "big")
+    if (recvKind == NumericKind.F32 || recvKind == NumericKind.F64) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val floatSubpkg = PrimitiveNumericOpCatalog.floatSubpackage(recvKind)
+        val fPkg = "$coreNs.num.$floatSubpkg"
+        val fn =
+            when (rawMethod) {
+                "to_be_bytes" -> "toBeBytes"
+                "to_le_bytes" -> "toLeBytes"
+                else -> "toNeBytes"
+            }
+        if (headerContext.packageName != fPkg || currentEnclosingFunctionName != fn) {
+            if (headerContext.packageName != fPkg) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$fPkg.$fn")
+            }
+            val recvAtom = if (isAtomicPostfixReceiver(sourceReceiver, receiver)) receiver else "($receiver)"
+            return "$recvAtom.$fn()"
+        }
+    }
     if (recvKind == NumericKind.U128 || recvKind == NumericKind.I128 || recvKind == NumericKind.F16 || recvKind == NumericKind.F128) {
         val recvAtom = if (isAtomicPostfixReceiver(sourceReceiver, receiver)) receiver else "($receiver)"
         val fn = if (isBigEndian) "toBeBytes" else "toLeBytes"
@@ -1733,17 +1722,10 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
 ): String? {
     val rule = activeRules().unconstrainedCmpRulesByName[rawMethod] ?: return null
     val recvBase = cleanRecvTy?.simpleKotlinTypeName()
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val isCoreRuntimeActive =
-        "core" in headerContext.crateNamespaces ||
-            headerContext.packageName == coreNs ||
-            headerContext.packageName?.startsWith("$coreNs.") == true
-    if (!isCoreRuntimeActive ||
-        "PartialOrd" in inspector.declaredTypeNames ||
-        "Ord" in inspector.declaredTypeNames
-    ) {
+    if ("PartialOrd" in inspector.declaredTypeNames || "Ord" in inspector.declaredTypeNames) {
         return null
     }
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val isEligibleRecv =
         (recvBase != null && recvBase in activeTypeParamNames && currentTypeParamWitnessCalls.none { it.key.first == recvBase }) ||
             cleanRecvTy == "Any" ||

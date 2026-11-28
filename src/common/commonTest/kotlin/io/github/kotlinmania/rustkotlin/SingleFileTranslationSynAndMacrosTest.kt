@@ -310,7 +310,10 @@ class SingleFileTranslationSynAndMacrosTest {
             }
             """.trimIndent()
         val threadKt = renderSingleKotlinFile(threadSource, threadHeader).text
-        assertContains(threadKt, "internal expect fun currentThreadBoundToken(): Any")
+        assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.current.currentId")
+        assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.id.ThreadId")
+        assertContains(threadKt, "currentId()")
+        assertFalse(threadKt.contains("expect fun currentThreadBoundToken"))
         assertContains(threadKt, "internal fun <T> new(value: T): ThreadBound<T>")
         assertContains(threadKt, "public open fun clone(): ThreadBound<T>")
         assertContains(threadKt, "return ThreadBound(this.value, this.threadId)")

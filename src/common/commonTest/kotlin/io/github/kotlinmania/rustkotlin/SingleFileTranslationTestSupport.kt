@@ -6,6 +6,7 @@ internal class TestFilesHarness(
     val existingOutputs: Set<String> = emptySet(),
     val existingOutputContents: Map<String, String> = emptyMap(),
     val directories: Map<String, List<String>> = emptyMap(),
+    val rustKotlinProperties: RustKotlinProperties? = null,
 ) {
     val reads = mutableListOf<String>()
     val writes = linkedMapOf<String, String>()
@@ -33,7 +34,7 @@ internal class TestFilesHarness(
                 roots.flatMap { r -> directories[r].orEmpty() }
             },
             report = { messages += it },
-            resolveRustKotlinProperties = { null },
+            resolveRustKotlinProperties = { rustKotlinProperties },
             resolvePackageProperties = { null },
             resolveCrateMacroSources = { emptyList() },
             resolveCrateFlatFileModules = { _, _ -> emptySet() },
@@ -62,6 +63,7 @@ internal fun runSplitCrateCommand(
     finalStructsOverride: Boolean? = null,
     useCrateMetadata: Boolean = true,
     initialExistingFiles: Map<String, String> = emptyMap(),
+    rustKotlinProperties: RustKotlinProperties? = null,
 ): LinkedHashMap<String, String> {
     val written = linkedMapOf<String, String>()
     written.putAll(initialExistingFiles)
@@ -75,7 +77,7 @@ internal fun runSplitCrateCommand(
         isDirectory = { dirRoot != null && it == dirRoot },
         collectRustFiles = { sources.keys.toList() },
         report = {},
-        resolveRustKotlinProperties = { null },
+        resolveRustKotlinProperties = { rustKotlinProperties },
         resolvePackageProperties = { null },
         resolveCrateMacroSources = { macroSources },
         resolveCrateFlatFileModules = { _, _ -> flatFileModules },

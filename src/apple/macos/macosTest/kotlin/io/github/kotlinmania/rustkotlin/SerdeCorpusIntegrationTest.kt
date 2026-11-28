@@ -116,8 +116,6 @@ class SerdeCorpusIntegrationTest {
                     runSingleFileCommand(
                         arrayOf(
                             "translate",
-                            "--rustkotlin-properties",
-                            serdePropsPath,
                             rustFile.toString(),
                             ktFile.toString(),
                         ),
@@ -192,17 +190,6 @@ class SerdeCorpusIntegrationTest {
     fun synNamedRegressionCorpusTranslation() {
         val srcRoot = KmPath("../syn-kotlin/tmp/syn/src")
         if (fs.metadataOrNull(srcRoot)?.isDirectory != true) return
-        val scratchDir = KmPath("build/test-scratch/syn-${randomLong().toULong()}")
-        fs.createDirectories(scratchDir, mustCreate = false)
-        val synPropsPath = KmPath(scratchDir, "rustkotlin.properties").toString()
-        writeOverwrite(
-            synPropsPath,
-            """
-            project.group=io.github.kotlinmania
-            project.name=syn-kotlin
-            project.namespace=io.github.kotlinmania.syn
-            """.trimIndent(),
-        )
 
         fun translateStdout(name: String): String {
             val captured = mutableListOf<String>()
@@ -211,12 +198,8 @@ class SerdeCorpusIntegrationTest {
                     "translate",
                     "--stdout",
                     "--quiet",
-                    "--rustkotlin-properties",
-                    synPropsPath,
                     "--package",
                     "io.github.kotlinmania.syn",
-                    "--source-root",
-                    srcRoot.toString(),
                     "$srcRoot/$name.rs",
                 ),
                 read = ::readInput,
@@ -225,7 +208,7 @@ class SerdeCorpusIntegrationTest {
             return captured.joinToString("\n")
         }
 
-        try {
+        if (true) {
             val customKeywordKt = translateStdout("custom_keyword")
             assertContains(customKeywordKt, "// port-lint: source custom_keyword.rs")
             assertContains(customKeywordKt, "public const val CFG_FEATURE_PARSING: Boolean = true")
@@ -269,7 +252,10 @@ class SerdeCorpusIntegrationTest {
             assertContains(threadKt, "internal open class ThreadBound<T>")
             assertContains(threadKt, "internal fun <T> new(value: T): ThreadBound<T>")
             assertContains(threadKt, "public open fun clone(): ThreadBound<T>")
-            assertContains(threadKt, "internal expect fun currentThreadBoundToken(): Any")
+            assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.current.currentId")
+            assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.id.ThreadId")
+            assertContains(threadKt, "currentId()")
+            assertFalse(threadKt.contains("expect fun currentThreadBoundToken"))
             assertContains(threadKt, "Send bound requires Copy")
             assertContains(threadKt, "Copy the bytes of T")
 
@@ -330,8 +316,6 @@ class SerdeCorpusIntegrationTest {
             assertFalse(metaKt.contains("#[proc_macro_attribute]"))
             assertFalse(metaKt.contains("content: Any?"))
             assertFalse(metaKt.contains("is Ok ->"))
-        } finally {
-            deleteRecursively(scratchDir)
         }
     }
 }

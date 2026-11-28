@@ -47,9 +47,6 @@ internal object PrimitiveNumericOpCatalog {
     val endian128Methods: Map<String, String>
         get() = activeRules().map("endian128Methods")
 
-    val standaloneCheckedI32Ops: Map<String, String>
-        get() = activeRules().map("standaloneCheckedI32Ops")
-
     val floatStdlibBoolPredicates: Map<String, String>
         get() = activeRules().map("floatStdlibBoolPredicates")
 
@@ -126,13 +123,6 @@ internal object PrimitiveNumericOpCatalog {
         turbofishType: SynType?,
         selfTypeName: String?,
     ): String? {
-        if ("core" !in emitter.headerContext.crateNamespaces) {
-            return if (recvKind == NumericKind.I32 && rawMethod in standaloneCheckedI32Ops && turbofishType == null) {
-                "Int?"
-            } else {
-                null
-            }
-        }
         val primTy = emitter.numericKindToPureTypeName(recvKind)
         if (isFloatKind(recvKind)) {
             return when {
@@ -201,7 +191,10 @@ private class ConcretePrimitiveOpEmitter(
         }
 
     private fun emitCorePackageMemberCall(pkg: String, ktMethod: String, argsList: String): String? {
-        if (emitter.headerContext.packageName == pkg && emitter.currentEnclosingFunctionName == ktMethod) {
+        val recvTypeSimple = emitter.numericKindToPureTypeName(recvKind)
+        if ((emitter.headerContext.packageName == pkg || selfTypeName == recvTypeSimple) &&
+            emitter.currentEnclosingFunctionName == ktMethod
+        ) {
             return null
         }
         if (emitter.headerContext.packageName != pkg) {
@@ -320,6 +313,16 @@ private class ConcretePrimitiveOpEmitter(
 
         private fun renderUnaryFloatOp(rawMethod: String): String? {
             PrimitiveNumericOpCatalog.floatLibraryMethods[rawMethod]?.let { ktMethod ->
+                if (isWrapperFloat && rawMethod in PrimitiveNumericOpCatalog.floatCoreSelfMethods) {
+                    val fPkg = "$coreNs.num.$sfx"
+                    if (emitter.headerContext.packageName == fPkg && emitter.currentEnclosingFunctionName == ktMethod) {
+                        return null
+                    }
+                    if (emitter.headerContext.packageName != fPkg) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$fPkg.$ktMethod")
+                    }
+                    return wrapResult("$scalarAtom.$ktMethod()")
+                }
                 val fPkg = "$coreNs.num.${PrimitiveNumericOpCatalog.floatSubpackage(recvKind)}"
                 return emitCorePackageMemberCall(fPkg, ktMethod, "")
             }
@@ -337,11 +340,15 @@ private class ConcretePrimitiveOpEmitter(
             return when (rawMethod) {
                 "to_bits" -> if (isWrapperFloat) "$recvAtom.toBits()" else null
                 "fract" -> {
-                    val kmTrunc = "kmTrunc$sfx"
-                    registerIntrinsic(kmTrunc)
-                    "$recvAtom.let { v -> ${wrapResult("v$unwrapSuffix - $kmTrunc(v$unwrapSuffix)")} }"
+                    val fPkg = "$coreNs.num.$sfx"
+                    if (emitter.headerContext.packageName == fPkg && emitter.currentEnclosingFunctionName == "fract") {
+                        return null
+                    }
+                    if (emitter.headerContext.packageName != fPkg) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$fPkg.fract")
+                    }
+                    wrapResult("fract($scalarExpr)")
                 }
-                "recip" -> wrapResult("${if (useF32) "1.0f" else "1.0"} / $scalarAtom")
                 else -> null
             }
         }
@@ -474,18 +481,6 @@ internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String)
     return resolveStructOrUnresolvedTypeLayoutExpr(pointeeKt, memPkg)
 }
 
-internal fun renderPrimitiveByteSwapExpr(renderedOperand: String, kind: NumericKind): String {
-    val isSimpleLocal = renderedOperand.isNotEmpty() && renderedOperand.all { it.isLetterOrDigit() }
-    return if (isSimpleLocal) {
-        renderPrimitiveByteSwapBody(renderedOperand, kind)
-    } else {
-        "run { val swapVal0 = ($renderedOperand); ${renderPrimitiveByteSwapBody("swapVal0", kind)} }"
-    }
-}
-
-private fun renderPrimitiveByteSwapBody(v: String, kind: NumericKind): String =
-    activeRules().numericKindTemplates("primitiveByteSwapTemplates")[kind]?.render { if (it == "v") v else null } ?: v
-
 internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     argExpr: Expr,
     argIndex: Int,
@@ -578,9 +573,16 @@ internal fun KotlinJ2KEmitter.renderUnOpDerefPointerPunning(
         val elemSegs = elemPath.path.segments.toList()
         val elemLastIdent = elemSegs.lastOrNull()?.ident?.toString()
         val elemRaw = elemLastIdent?.removePrefix("r#")
-        if ((elemRaw == "u8" || elemRaw == "c_uchar") && "core" in headerContext.crateNamespaces) {
+        if (elemRaw == "u8" || elemRaw == "c_uchar") {
             val srcKind = inferExprNumericKind(srcInner, selfTypeName)
-            if (srcKind != null) {
+            if (srcKind != null &&
+                (
+                    PrimitiveNumericOpCatalog.isFloatKind(srcKind) ||
+                        srcKind == NumericKind.I128 ||
+                        srcKind == NumericKind.U128 ||
+                        "core" in headerContext.crateNamespaces
+                )
+            ) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                 val subPkg =
                     if (PrimitiveNumericOpCatalog.isFloatKind(srcKind)) {
@@ -620,27 +622,42 @@ internal fun KotlinJ2KEmitter.renderFloatToBitsExpr(
     return tmpl.render { if (it == "recv") recvAtom else null }
 }
 
-internal fun KotlinJ2KEmitter.tryRender128BitEndianMethodCall(
+internal fun KotlinJ2KEmitter.tryRenderIntegerEndianCall(
     rawMethod: String,
     primKind: NumericKind,
     recvExpr: Expr,
     renderedRecv: String,
     guardSelfRecursion: Boolean,
+    selfTypeName: String? = null,
 ): String? {
-    if ((primKind != NumericKind.U128 && primKind != NumericKind.I128) || "core" !in headerContext.crateNamespaces) {
-        return null
-    }
+    if (!primKind.isIntegerNumericKind()) return null
     val ktMethod = PrimitiveNumericOpCatalog.endian128Methods[rawMethod] ?: return null
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    if (guardSelfRecursion && headerContext.packageName == "$coreNs.num" && currentEnclosingFunctionName == ktMethod) {
+    val numPkg = "$coreNs.num"
+    val ktType = numericKindToPureTypeName(primKind)
+    if (ktMethod == "fromBe" || ktMethod == "fromLe") {
+        if (primKind == NumericKind.U128 || primKind == NumericKind.I128) {
+            if (guardSelfRecursion && headerContext.packageName == numPkg && currentEnclosingFunctionName == ktMethod) {
+                return null
+            }
+            registerCoreMemberImport("num", ktMethod, skipIfSamePackage = true)
+            registerCoreMemberImport("", ktType, skipIfSamePackage = true)
+            return "$ktType.$ktMethod($renderedRecv)"
+        }
+        val fnName = "$ktMethod$ktType"
+        if (guardSelfRecursion && headerContext.packageName == numPkg && currentEnclosingFunctionName == fnName) {
+            return null
+        }
+        registerCoreMemberImport("num", fnName, skipIfSamePackage = true)
+        return "$fnName($renderedRecv)"
+    }
+    if (guardSelfRecursion &&
+        (headerContext.packageName == numPkg || selfTypeName == ktType) &&
+        currentEnclosingFunctionName == ktMethod
+    ) {
         return null
     }
     registerCoreMemberImport("num", ktMethod, skipIfSamePackage = true)
-    if (ktMethod == "fromBe" || ktMethod == "fromLe") {
-        val ktType = if (primKind == NumericKind.U128) "U128" else "I128"
-        registerCoreMemberImport("", ktType, skipIfSamePackage = true)
-        return "$ktType.$ktMethod($renderedRecv)"
-    }
     val recvAtom = atomicRecvExpr(recvExpr, renderedRecv)
     return "$recvAtom.$ktMethod()"
 }
@@ -721,12 +738,20 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
     }
 }
 
-internal fun KotlinJ2KEmitter.parseStaticPrimitiveCallSpec(expr: Expr.Call): StaticPrimitiveCallSpec? {
+internal fun KotlinJ2KEmitter.parseStaticPrimitiveCallSpec(
+    expr: Expr.Call,
+    selfTypeName: String? = null,
+): StaticPrimitiveCallSpec? {
     val fnPath = expr.func as? Expr.Path ?: return null
     val segs = fnPath.path.segments.toList()
     if (segs.isEmpty()) return null
     val ownerRaw = PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(fnPath.path, fnPath.qself) ?: return null
-    val primKind = rustPrimitivePathNameToKind(ownerRaw) ?: return null
+    val primKind =
+        if (ownerRaw == "Self" && selfTypeName != null && (selfTypeName.startsWith("kotlin.") || selfTypeName !in inspector.declaredTypeNames)) {
+            resolveNumericKind(selfTypeName)
+        } else {
+            rustPrimitivePathNameToKind(ownerRaw)
+        } ?: return null
     val angleArgs = (segs.last().arguments as? PathArguments.AngleBracketed)?.args?.toList()
     val turbofishType = angleArgs?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
     val lastIdent = segs.last().ident.toString()
@@ -748,7 +773,7 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
     indent: String,
     selfTypeName: String?,
 ): String? {
-    val spec = parseStaticPrimitiveCallSpec(expr) ?: return null
+    val spec = parseStaticPrimitiveCallSpec(expr, selfTypeName) ?: return null
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     if (spec.methodName == "from_bits" && spec.turbofishType == null && nonUnitArgs.size == 1) {
         activeRules().floatFromBitsSpecsByKind[spec.primKind]?.let { fb ->
@@ -756,18 +781,15 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
             return renderFloatFromBitsArg(nonUnitArgs[0], fb.renderExpectKind, fb.castKind, owner, indent, selfTypeName)
         }
     }
-    if (spec.methodName == "from_str_radix" &&
-        spec.turbofishType == null &&
-        nonUnitArgs.size == 2 &&
-        "core" in headerContext.crateNamespaces
-    ) {
+    if (spec.methodName == "from_str_radix" && spec.turbofishType == null && nonUnitArgs.size == 2) {
         if (PrimitiveNumericOpCatalog.isFloatKind(spec.primKind)) return null
         val ktType = numericKindToPureTypeName(spec.primKind)
-        if (headerContext.packageName == "$coreNs.num" && currentEnclosingFunctionName == "fromStrRadix") {
+        val radixFn = "rustFromStrRadix$ktType"
+        if (headerContext.packageName == "$coreNs.num" && currentEnclosingFunctionName == radixFn) {
             return null
         }
         if (headerContext.packageName != "$coreNs.num") {
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.fromStrRadix")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.$radixFn")
         }
         if ((spec.primKind == NumericKind.I128 || spec.primKind == NumericKind.U128) && headerContext.packageName != coreNs) {
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.$ktType")
@@ -794,7 +816,7 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
                 currentExpectedParseTargetType = savedParse
             }
         val radixArg = coerceNumericArgIfNeeded(nonUnitArgs[1], radixRendered, NumericKind.U32, selfTypeName)
-        return "$ktType.fromStrRadix($srcRendered, $radixArg)"
+        return "$radixFn($srcRendered, $radixArg)"
     }
     if (nonUnitArgs.isEmpty()) return null
     val savedKind = currentExpectedNumericKind
@@ -820,15 +842,15 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
     if (spec.turbofishType == null &&
         extraExprs.isEmpty() &&
         spec.methodName in PrimitiveNumericOpCatalog.endian128Methods &&
-        (spec.primKind == NumericKind.U128 || spec.primKind == NumericKind.I128) &&
-        "core" in headerContext.crateNamespaces
+        spec.primKind.isIntegerNumericKind()
     ) {
-        return tryRender128BitEndianMethodCall(
+        return tryRenderIntegerEndianCall(
             rawMethod = spec.methodName,
             primKind = spec.primKind,
             recvExpr = nonUnitArgs[0],
             renderedRecv = recvRendered,
             guardSelfRecursion = true,
+            selfTypeName = selfTypeName,
         )
     }
     return renderConcretePrimitiveOp(
@@ -879,13 +901,6 @@ private fun KotlinJ2KEmitter.renderConcretePrimitiveOp(
     turbofishType: SynType?,
     selfTypeName: String?,
 ): String? {
-    if ("core" !in headerContext.crateNamespaces) {
-        val opSym = PrimitiveNumericOpCatalog.standaloneCheckedI32Ops[rawMethod]
-        if (recvKind == NumericKind.I32 && opSym != null && extraExprs.size == 1 && renderedExtras.size == 1 && turbofishType == null) {
-            return "(($renderedRecv).toLong() $opSym (${renderedExtras[0]}).toLong()).takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()"
-        }
-        return null
-    }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val recvAtom = if (isAtomicPostfixReceiver(recvExpr, renderedRecv)) renderedRecv else "($renderedRecv)"
     return ConcretePrimitiveOpEmitter(

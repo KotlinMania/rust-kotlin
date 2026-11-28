@@ -8,49 +8,26 @@ internal const val CLI_VERSION_TEXT: String =
 
 internal val CLI_USAGE_TEXT: String =
     """
-    rust-kotlin: deterministic Rust-to-Kotlin translator (1 .rs file -> 1 .kt file)
+    rust-kotlin: deterministic Rust-to-Kotlin translator
     Usage:
-      rust-kotlin inspect [options] <input.rs | dir...>
-      rust-kotlin translate [options] <input.rs> <output.kt>
-      rust-kotlin [translate] [options] <input.rs | dir...>
+      rust-kotlin inspect [-r] [-q] <input.rs | dir...>
+      rust-kotlin [translate] [options] <input.rs> <output.kt>
+      rust-kotlin [translate] [options] -o <file.kt | dir> <input.rs | dir...>
+      rust-kotlin [translate] [options] --stdout <input.rs | dir...>
       rust-kotlin --help | --version
 
     Options:
-      -r, --recursive                  Recursively translate/inspect .rs files in directories (skips lib.rs and mod.rs)
-      -o, --output <file.kt|dir>       Target .kt file (single input) or output root directory (batch/single)
-          --in-place                   Write sibling <PascalCase>.kt next to each input .rs file
-          --stdout                     Print translated Kotlin source to stdout without writing disk files
-          --dry-run                    Print planned <input.rs> -> <output.kt> actions without writing files
-      -f, --force, --overwrite         Overwrite existing target .kt files (default refuses existing; skips // rust-kotlin: manual files)
-          --skip-existing              Skip target .kt files that already exist
-      --rustkotlin-properties <file>   Explicit rustkotlin.properties file for group/namespace/crate inference
-          --package-properties <file>  Explicit package.properties file for package/crate overrides
-          --rules-dir <dir>            Load runtime `.yml` pattern/replacement rules from <dir>
-      -p, --package <pkg>              Explicit Kotlin package name (appends relative subpackages in recursive mode)
-      -n, --namespace <ns>             Explicit crate root Kotlin namespace (e.g. io.github.kotlinmania.serdejson)
-          --group <group>              Explicit project group (e.g. io.github.kotlinmania)
-      -c, --crate-namespace <k>=<ns>   Map external crate <k> to Kotlin namespace <ns> (repeatable)
-          --source-root <dir>          Base directory for computing relative // port-lint paths
-          --test-output <dir>          Destination root for inline #[cfg(test)] modules (required when present)
-          --port-lint <mode>           Port-lint header directive: source (default), tests, or none
-          --raw-abi                    Preserve raw C/Win32 ABI struct/constant/function identifiers
-          --final-structs              Emit final classes (non-open) for structs/unions
-          --split-module-roots         Split implementation mod.rs/lib.rs into focused files and place leaf modules in subpackages
-          --target-pointer-width <n>   Target pointer width in bits: 16, 32, or 64 (default: 64)
-          --target-endian <endian>     Target byte order: little or big (default: little)
-          --target-arch <arch>         Target CPU architecture for cfg predicates (e.g. x86_64, aarch64, wasm32)
-          --target-os <os>             Target OS for cfg predicates (e.g. macos, linux, windows, ios, wasi)
-          --target-env <env>           Target ABI/environment for cfg predicates (e.g. gnu, msvc, musl)
-          --target-vendor <vendor>     Target vendor for cfg predicates (e.g. apple, pc, unknown)
-          --target-family <family>     Target family for cfg predicates, repeatable (e.g. unix, windows, wasm)
-          --feature <name>             Enable Cargo feature <name> for cfg(feature = "...") (repeatable)
-          --cfg <spec>                 Enable custom cfg flag or key=value predicate (repeatable)
-          --cfg-closed-world           Treat unspecified cfg predicates/features as false instead of open-world
-          --scalar-char                Translate Rust `char` to `RustChar` (32-bit Unicode scalar) instead of `Char`
-          --timings                    Report lexer/parser/emitter stage timings
-      -q, --quiet                      Suppress progress summary lines
-      -v, --version                    Show version information
-      -h, --help                       Show this help message
+      -r, --recursive          Recursively translate or inspect Rust (.rs) directories
+      -o, --output <path>      Target .kt file, output directory, or KMP project root
+          --stdout             Print translated Kotlin source to stdout without writing files
+          --dry-run            Preview planned file actions without writing to disk
+      -f, --force              Overwrite existing generated files (skips // rust-kotlin: manual)
+      -p, --package <pkg>      Explicit Kotlin package or crate root namespace
+          --cfg <spec>         Configure target/feature cfg predicate, e.g. target_os=macos or feature=std (repeatable)
+          --rules-dir <dir>    Load runtime .yml rule files from <dir>
+      -q, --quiet              Suppress progress summary lines
+      -v, --version            Show version information
+      -h, --help               Show this help message
     """.trimIndent()
 
 private enum class CliActionKind {
@@ -66,27 +43,12 @@ private data class ParsedCliOptions(
     val classicOutputPath: String? = null,
     val outputTarget: String? = null,
     val recursive: Boolean = false,
-    val inPlace: Boolean = false,
     val toStdout: Boolean = false,
     val dryRun: Boolean = false,
     val forceOverwrite: Boolean = false,
-    val skipExisting: Boolean = false,
-    val rustKotlinPropertiesPath: String? = null,
-    val packagePropertiesPath: String? = null,
     val rulesDirOverride: String? = null,
     val packageOverride: String? = null,
-    val namespaceOverride: String? = null,
-    val groupOverride: String? = null,
-    val crateNamespaces: Map<String, String> = emptyMap(),
-    val sourceRoot: String? = null,
-    val portLintDirective: String = "source",
-    val testOutputTarget: String? = null,
-    val rawAbiMode: Boolean = false,
-    val finalStructs: Boolean = false,
-    val splitModuleRoots: Boolean = false,
-    val scalarChar: Boolean = false,
     val cfgTargetProfile: CfgTargetProfile = CfgTargetProfile(),
-    val timings: Boolean = false,
     val quiet: Boolean = false,
 )
 
@@ -148,26 +110,13 @@ internal fun runSingleFileCommand(
     }
 
     val effectiveCollectRustFiles: (List<String>) -> List<String> =
-        collectRustFiles
-            ?: if (parsed.splitModuleRoots) {
-                ::collectAllRustFilePathsIncludingModuleRoots
-            } else {
-                ::collectTranspilableRustFilePaths
-            }
+        collectRustFiles ?: ::collectAllRustFilePathsIncludingModuleRoots
 
-    val prevTimings = TranslationSession.timings
-    val prevRawAbi = TranslationSession.rawAbiMode
-    val prevFinalStructs = TranslationSession.finalStructs
     val prevSplitModRoots = TranslationSession.splitModuleRoots
     val prevRulesDir = TranslationSession.rulesDirOverride
     val prevRuleRegOverride = TranslationSession.activeRuleRegistryOverride
     val prevCfgProfile = TranslationSession.cfgTargetProfile
-    if (parsed.timings) {
-        TranslationSession.timings = true
-    }
-    TranslationSession.rawAbiMode = parsed.rawAbiMode
-    TranslationSession.finalStructs = parsed.finalStructs
-    TranslationSession.splitModuleRoots = parsed.splitModuleRoots
+    TranslationSession.splitModuleRoots = true
     TranslationSession.rulesDirOverride = parsed.rulesDirOverride
     TranslationSession.activeRuleRegistryOverride =
         parsed.rulesDirOverride?.let(RuntimeRuleRegistry::loadFromDirectory)
@@ -200,9 +149,6 @@ internal fun runSingleFileCommand(
             )
         }
     } finally {
-        TranslationSession.timings = prevTimings
-        TranslationSession.rawAbiMode = prevRawAbi
-        TranslationSession.finalStructs = prevFinalStructs
         TranslationSession.splitModuleRoots = prevSplitModRoots
         TranslationSession.rulesDirOverride = prevRulesDir
         TranslationSession.activeRuleRegistryOverride = prevRuleRegOverride
@@ -219,24 +165,11 @@ private class CliOptionBuilder(
     private var showVersion = false
     private var recursive = false
     private var outputTarget: String? = null
-    private var inPlace = false
     private var toStdout = false
     private var dryRun = false
     private var forceOverwrite = false
-    private var skipExisting = false
-    private var rustKotlinPropertiesPath: String? = null
-    private var packagePropertiesPath: String? = null
     private var rulesDirOverride: String? = null
     private var packageOverride: String? = null
-    private var namespaceOverride: String? = null
-    private var groupOverride: String? = null
-    private val crateNamespaces = linkedMapOf<String, String>()
-    private var sourceRoot: String? = null
-    private var portLintDirective = "source"
-    private var testOutputTarget: String? = null
-    private var rawAbiMode = false
-    private var finalStructs = false
-    private var splitModuleRoots = false
     private var targetPointerWidth = 64
     private var targetEndian = "little"
     private var targetArch: String? = null
@@ -247,9 +180,7 @@ private class CliOptionBuilder(
     private val enabledFeatures = linkedSetOf<String>()
     private val enabledCfgFlags = linkedSetOf<String>()
     private var cfgClosedWorld = false
-    private var scalarChar = false
     private var explicitTargetSelection = false
-    private var timings = false
     private var quiet = false
     private val positionals = mutableListOf<String>()
 
@@ -258,50 +189,41 @@ private class CliOptionBuilder(
         return true
     }
 
-    private fun applyTargetOrFeatureSetting(
+    private fun applyCfgSetting(
         key: String,
         rawVal: String,
-        fromCfg: Boolean,
     ): Boolean {
         when (key) {
             "target_pointer_width" -> {
                 val width = rawVal.trim().toIntOrNull()
                 require(width == 16 || width == 32 || width == 64) {
-                    if (fromCfg) {
-                        "invalid --cfg target_pointer_width='$rawVal'"
-                    } else {
-                        "invalid --target-pointer-width; expected 16, 32, or 64"
-                    }
+                    "invalid --cfg target_pointer_width='$rawVal'; expected 16, 32, or 64"
                 }
                 targetPointerWidth = width
                 explicitTargetSelection = true
             }
             "target_endian" -> {
-                val endian = if (fromCfg) rawVal else rawVal.trim().lowercase()
+                val endian = rawVal.trim().lowercase()
                 require(endian == "little" || endian == "big") {
-                    if (fromCfg) {
-                        "invalid --cfg target_endian='$endian'"
-                    } else {
-                        "invalid --target-endian '$endian'; expected little or big"
-                    }
+                    "invalid --cfg target_endian='$endian'; expected little or big"
                 }
                 targetEndian = endian
                 explicitTargetSelection = true
             }
             "target_arch" -> {
-                targetArch = if (fromCfg) rawVal else rawVal.trim().takeIf { it.isNotEmpty() }
+                targetArch = rawVal.trim().takeIf { it.isNotEmpty() }
                 explicitTargetSelection = true
             }
             "target_os" -> {
-                targetOs = if (fromCfg) rawVal else rawVal.trim().takeIf { it.isNotEmpty() }
+                targetOs = rawVal.trim().takeIf { it.isNotEmpty() }
                 explicitTargetSelection = true
             }
             "target_env" -> {
-                targetEnv = if (fromCfg) rawVal else rawVal.trim().takeIf { it.isNotEmpty() }
+                targetEnv = rawVal.trim().takeIf { it.isNotEmpty() }
                 explicitTargetSelection = true
             }
             "target_vendor" -> {
-                targetVendor = if (fromCfg) rawVal else rawVal.trim().takeIf { it.isNotEmpty() }
+                targetVendor = rawVal.trim().takeIf { it.isNotEmpty() }
                 explicitTargetSelection = true
             }
             "target_family" -> {
@@ -312,6 +234,9 @@ private class CliOptionBuilder(
             "feature" -> {
                 val feat = rawVal.trim()
                 if (feat.isNotEmpty()) enabledFeatures += feat
+            }
+            "closed_world" -> {
+                cfgClosedWorld = rawVal.trim().equals("true", ignoreCase = true)
             }
             else -> return false
         }
@@ -330,33 +255,18 @@ private class CliOptionBuilder(
             classicOutputPath = classicOutputPath,
             outputTarget = effectiveOutputTarget,
             recursive = if (classicOutputPath != null) false else recursive,
-            inPlace = if (classicOutputPath != null) false else inPlace,
             toStdout = if (classicOutputPath != null) false else toStdout,
             dryRun = if (classicOutputPath != null) false else dryRun,
             forceOverwrite = forceOverwrite,
-            skipExisting = skipExisting,
-            rustKotlinPropertiesPath = rustKotlinPropertiesPath,
-            packagePropertiesPath = packagePropertiesPath,
             rulesDirOverride = rulesDirOverride,
             packageOverride = packageOverride,
-            namespaceOverride = namespaceOverride,
-            groupOverride = groupOverride,
-            crateNamespaces = crateNamespaces,
-            sourceRoot = sourceRoot,
-            portLintDirective = portLintDirective,
-            testOutputTarget = testOutputTarget,
-            rawAbiMode = rawAbiMode,
-            finalStructs = finalStructs,
-            splitModuleRoots = splitModuleRoots,
-            scalarChar = scalarChar,
             cfgTargetProfile = builtCfgProfile,
-            timings = timings,
             quiet = quiet,
         )
 
     fun parse(): ParsedCliOptions {
         require(args.isNotEmpty()) {
-            "usage: rust-kotlin inspect input.rs | translate [options] input.rs [output.kt]; try --help"
+            "usage: rust-kotlin inspect input.rs | [translate] [options] input.rs [output.kt]; try --help"
         }
 
         var idx = 0
@@ -387,63 +297,19 @@ private class CliOptionBuilder(
             fun optValue(): String = inlineVal ?: nextValue(optName)
 
             when (optName) {
-                "--test-output" -> {
-                    val dir = optValue()
-                    require(dir.isNotBlank()) { "--test-output requires a non-empty directory" }
-                    testOutputTarget = dir
-                }
                 "-h", "--help" -> showHelp = true
                 "-v", "--version" -> showVersion = true
                 "-r", "--recursive" -> recursive = flagOnly(optName, inlineVal)
                 "-o", "--output" -> outputTarget = optValue()
-                "--in-place" -> inPlace = flagOnly(optName, inlineVal)
                 "--stdout" -> toStdout = flagOnly(optName, inlineVal)
                 "--dry-run" -> dryRun = flagOnly(optName, inlineVal)
-                "-f", "--force", "--overwrite" -> forceOverwrite = flagOnly(optName, inlineVal)
-                "--skip-existing" -> skipExisting = flagOnly(optName, inlineVal)
-                "--rustkotlin-properties" -> rustKotlinPropertiesPath = optValue()
-                "--package-properties" -> packagePropertiesPath = optValue()
+                "-f", "--force" -> forceOverwrite = flagOnly(optName, inlineVal)
                 "--rules-dir" -> {
                     val dir = optValue().trim()
                     require(dir.isNotEmpty()) { "--rules-dir requires a non-empty directory" }
                     rulesDirOverride = dir
                 }
                 "-p", "--package" -> packageOverride = optValue()
-                "-n", "--namespace" -> namespaceOverride = optValue()
-                "--group" -> groupOverride = optValue()
-                "-c", "--crate-namespace" -> {
-                    val spec = optValue()
-                    val sep = spec.indexOf('=')
-                    require(sep > 0 && sep < spec.lastIndex) {
-                        "invalid --crate-namespace '$spec'; expected <crate>=<kotlin.package>"
-                    }
-                    val crateKey = rustModuleIdentToKotlin(spec.substring(0, sep).trim())
-                    val cratePkg = spec.substring(sep + 1).trim()
-                    require(crateKey.isNotEmpty() && cratePkg.isNotEmpty()) {
-                        "invalid --crate-namespace '$spec'; expected <crate>=<kotlin.package>"
-                    }
-                    crateNamespaces[crateKey] = cratePkg
-                }
-                "--source-root" -> sourceRoot = optValue()
-                "--port-lint" -> {
-                    val mode = optValue().trim().lowercase()
-                    require(mode == "source" || mode == "tests" || mode == "none") {
-                        "invalid --port-lint '$mode'; expected source, tests, or none"
-                    }
-                    portLintDirective = mode
-                }
-                "--raw-abi" -> rawAbiMode = flagOnly(optName, inlineVal)
-                "--final-structs" -> finalStructs = flagOnly(optName, inlineVal)
-                "--split-module-roots" -> splitModuleRoots = flagOnly(optName, inlineVal)
-                "--target-pointer-width",
-                "--target-endian",
-                "--target-arch",
-                "--target-os",
-                "--target-env",
-                "--target-vendor",
-                "--target-family",
-                "--feature",
-                -> applyTargetOrFeatureSetting(optName.removePrefix("--").replace('-', '_'), optValue(), fromCfg = false)
                 "--cfg" -> {
                     val spec = optValue().trim()
                     require(spec.isNotEmpty()) { "--cfg requires a non-empty predicate" }
@@ -452,17 +318,18 @@ private class CliOptionBuilder(
                         val cfgKey = normalizeCliCfgKey(spec.substring(0, kvSep))
                         require(cfgKey.isNotEmpty()) { "--cfg requires a non-empty key before '='" }
                         val cfgVal = unquoteCliCfgValue(spec.substring(kvSep + 1))
-                        if (!applyTargetOrFeatureSetting(cfgKey, cfgVal, fromCfg = true)) {
+                        if (!applyCfgSetting(cfgKey, cfgVal)) {
                             enabledCfgFlags += "$cfgKey=$cfgVal"
                         }
                     } else {
                         val normFlag = normalizeCliCfgKey(spec)
-                        if (normFlag.isNotEmpty()) enabledCfgFlags += normFlag
+                        if (normFlag == "closed_world") {
+                            cfgClosedWorld = true
+                        } else if (normFlag.isNotEmpty()) {
+                            enabledCfgFlags += normFlag
+                        }
                     }
                 }
-                "--cfg-closed-world" -> cfgClosedWorld = flagOnly(optName, inlineVal)
-                "--scalar-char" -> scalarChar = flagOnly(optName, inlineVal)
-                "--timings" -> timings = flagOnly(optName, inlineVal)
                 "-q", "--quiet" -> quiet = flagOnly(optName, inlineVal)
                 else -> throw IllegalArgumentException("unknown option: $raw")
             }
@@ -472,11 +339,10 @@ private class CliOptionBuilder(
         if (showHelp) return ParsedCliOptions(action = CliActionKind.HELP)
         if (showVersion) return ParsedCliOptions(action = CliActionKind.VERSION)
 
-        val outputModesCount = listOf(outputTarget != null, inPlace, toStdout).count { it }
-        require(outputModesCount <= 1) { "--output, --in-place, and --stdout are mutually exclusive" }
-        require(!(forceOverwrite && skipExisting)) { "--force and --skip-existing are mutually exclusive" }
+        val outputModesCount = listOf(outputTarget != null, toStdout).count { it }
+        require(outputModesCount <= 1) { "--output and --stdout are mutually exclusive" }
         require(positionals.isNotEmpty()) {
-            "usage: rust-kotlin inspect input.rs | translate [options] input.rs [output.kt]; try --help"
+            "usage: rust-kotlin inspect input.rs | [translate] [options] input.rs [output.kt]; try --help"
         }
 
         val builtCfgProfile =
@@ -508,7 +374,7 @@ private class CliOptionBuilder(
         if (first == "inspect") {
             val inputs = positionals.drop(1)
             require(inputs.isNotEmpty()) { "inspect requires an input .rs file (or directory with -r)" }
-            require(outputModesCount == 0 && !dryRun && !forceOverwrite && !skipExisting && testOutputTarget == null) {
+            require(outputModesCount == 0 && !dryRun && !forceOverwrite) {
                 "inspect does not accept output write options"
             }
             if (!recursive) {
@@ -521,12 +387,7 @@ private class CliOptionBuilder(
                 inputs = inputs,
                 recursive = recursive,
                 rulesDirOverride = rulesDirOverride,
-                rawAbiMode = rawAbiMode,
-                finalStructs = finalStructs,
-                splitModuleRoots = splitModuleRoots,
-                scalarChar = scalarChar,
                 cfgTargetProfile = builtCfgProfile,
-                timings = timings,
                 quiet = quiet,
             )
         }
@@ -535,19 +396,19 @@ private class CliOptionBuilder(
             if (first == "translate") {
                 positionals.drop(1)
             } else {
-                require(outputModesCount > 0 || dryRun) {
-                    "unknown command '$first'; expected 'inspect' or 'translate' (or pass -o / --in-place / --stdout / --dry-run)"
+                require(outputModesCount > 0 || dryRun || positionals.size == 2) {
+                    "unknown command '$first'; expected 'inspect' or 'translate' (or pass -o / --stdout / --dry-run)"
                 }
                 positionals
             }
 
         if (outputModesCount == 0 && !dryRun) {
             require(!recursive && translatePositionals.size == 2) {
-                "usage: rust-kotlin inspect input.rs | translate input.rs output.kt; one input, one output (or pass -o / --in-place / --stdout / --dry-run)"
+                "usage: rust-kotlin inspect input.rs | [translate] input.rs output.kt; one input, one output (or pass -o / --stdout / --dry-run)"
             }
             val inputPath = translatePositionals[0]
             val outputPath = translatePositionals[1]
-            validateSingleRustInputPath(inputPath)
+            validateSingleLeafRustInputPath(inputPath)
             validateExplicitKotlinOutputPath(inputPath, outputPath)
             return buildTranslateOptions(listOf(inputPath), builtCfgProfile, classicOutputPath = outputPath)
         }
@@ -555,23 +416,23 @@ private class CliOptionBuilder(
         require(translatePositionals.isNotEmpty()) {
             "translate requires at least one input .rs file (or directory with -r)"
         }
+        val curOutTarget = outputTarget
+        val isExplicitKtTarget = curOutTarget != null && curOutTarget.endsWith(".kt", ignoreCase = true)
         if (!recursive) {
             for (inp in translatePositionals) {
-                if (splitModuleRoots && outputTarget?.endsWith(".kt", ignoreCase = true) != true) {
+                if (isExplicitKtTarget) {
+                    validateSingleLeafRustInputPath(inp)
+                } else {
                     require(inp.endsWith(".rs", ignoreCase = true)) {
                         "input must be a Rust .rs file: $inp (pass -r for directories)"
                     }
-                } else {
-                    validateSingleRustInputPath(inp)
                 }
             }
         }
-        val curOutTarget = outputTarget
-        if (curOutTarget != null && curOutTarget.endsWith(".kt", ignoreCase = true)) {
+        if (isExplicitKtTarget) {
             require(!recursive && translatePositionals.size == 1) {
                 "-o <file.kt> requires a single .rs input file; pass an output directory for batch/recursive translation"
             }
-            validateSingleRustInputPath(translatePositionals[0])
             validateExplicitKotlinOutputPath(translatePositionals[0], curOutTarget)
         }
 
@@ -579,13 +440,13 @@ private class CliOptionBuilder(
     }
 }
 
-private fun validateSingleRustInputPath(inputPath: String) {
+private fun validateSingleLeafRustInputPath(inputPath: String) {
     val fileName = inputPath.replace('\\', '/').substringAfterLast('/')
     require(inputPath.endsWith(".rs", ignoreCase = true)) {
         "input must be a Rust .rs file: $inputPath (pass -r for directories)"
     }
     require(!isRustModuleRootFileName(fileName)) {
-        "crate/module root files ($fileName) must never be emitted as Lib.kt or Mod.kt"
+        "crate/module root files ($fileName) must never be emitted as Lib.kt or Mod.kt; pass an output directory (-o <dir>) to split into focused files"
     }
 }
 
@@ -601,32 +462,37 @@ private fun validateExplicitKotlinOutputPath(inputPath: String, outputPath: Stri
 
 private val CARGO_TARGET_ROOT_DIR_NAMES = setOf("src", "tests", "benches", "examples")
 
+private fun inferCrateSourceRootForInput(inputPath: String): String? {
+    val norm = inputPath.replace('\\', '/')
+    val srcIdx = norm.lastIndexOf("/src/")
+    if (srcIdx >= 0) return norm.substring(0, srcIdx + 4)
+    if (norm.startsWith("src/")) return "src"
+    val testsIdx = norm.lastIndexOf("/tests/")
+    if (testsIdx >= 0) return norm.substring(0, testsIdx + 6)
+    if (norm.startsWith("tests/")) return "tests"
+    return null
+}
+
 private fun discoverInputs(
     rawInputs: List<String>,
     recursive: Boolean,
-    splitModuleRoots: Boolean,
-    sourceRoot: String?,
     isDirectory: (String) -> Boolean,
     collectRustFiles: (List<String>) -> List<String>,
 ): List<DiscoveredRustInput> {
-    val normSourceRoot = sourceRoot?.replace('\\', '/')?.trimEnd('/')?.takeIf { it.isNotEmpty() }
     if (!recursive) {
         return rawInputs.map { inp ->
-            if (!splitModuleRoots) {
-                validateSingleRustInputPath(inp)
-            }
             val normInp = inp.replace('\\', '/')
+            val inferredRoot = inferCrateSourceRootForInput(normInp)
             val fileName = normInp.substringAfterLast('/')
             val parent = normInp.substringBeforeLast('/', missingDelimiterValue = "")
             val lastSeg = parent.substringAfterLast('/', missingDelimiterValue = parent)
             val isCrateRootFile = fileName.equals("lib.rs", ignoreCase = true) || fileName.equals("main.rs", ignoreCase = true)
             val relDir =
-                if (normSourceRoot != null && normInp.startsWith("$normSourceRoot/")) {
-                    normInp.removePrefix("$normSourceRoot/").substringBeforeLast('/', missingDelimiterValue = "")
+                if (inferredRoot != null && normInp.startsWith("$inferredRoot/")) {
+                    normInp.removePrefix("$inferredRoot/").substringBeforeLast('/', missingDelimiterValue = "")
                 } else if (isCrateRootFile) {
                     ""
-                } else if (splitModuleRoots &&
-                    isRustModuleRootFileName(fileName) &&
+                } else if (isRustModuleRootFileName(fileName) &&
                     lastSeg !in CARGO_TARGET_ROOT_DIR_NAMES &&
                     lastSeg.isNotEmpty()
                 ) {
@@ -634,16 +500,23 @@ private fun discoverInputs(
                 } else {
                     ""
                 }
-            DiscoveredRustInput(inputPath = inp, relativeDir = relDir, discoveryRoot = normSourceRoot)
+            DiscoveredRustInput(inputPath = inp, relativeDir = relDir, discoveryRoot = inferredRoot)
         }
     }
     val discovered = mutableListOf<DiscoveredRustInput>()
     val seenPaths = hashSetOf<String>()
     for (rawInput in rawInputs) {
         if (rawInput.endsWith(".rs", ignoreCase = true) && !isDirectory(rawInput)) {
-            val fileName = rawInput.replace('\\', '/').substringAfterLast('/')
-            if ((splitModuleRoots || !isRustModuleRootFileName(fileName)) && seenPaths.add(rawInput.replace('\\', '/'))) {
-                discovered += DiscoveredRustInput(inputPath = rawInput, relativeDir = "", discoveryRoot = null)
+            val normInp = rawInput.replace('\\', '/')
+            if (seenPaths.add(normInp)) {
+                val inferredRoot = inferCrateSourceRootForInput(normInp)
+                val relDir =
+                    if (inferredRoot != null && normInp.startsWith("$inferredRoot/")) {
+                        normInp.removePrefix("$inferredRoot/").substringBeforeLast('/', missingDelimiterValue = "")
+                    } else {
+                        ""
+                    }
+                discovered += DiscoveredRustInput(inputPath = rawInput, relativeDir = relDir, discoveryRoot = inferredRoot)
             }
         } else {
             val normRoot = rawInput.replace('\\', '/').trimEnd('/')
@@ -680,7 +553,7 @@ private fun executeInspect(
     collectRustFiles: (List<String>) -> List<String>,
     report: (String) -> Unit,
 ) {
-    val discovered = discoverInputs(parsed.inputs, parsed.recursive, parsed.splitModuleRoots, parsed.sourceRoot, isDirectory, collectRustFiles)
+    val discovered = discoverInputs(parsed.inputs, parsed.recursive, isDirectory, collectRustFiles)
     val multiFile = discovered.size > 1
     for (entry in discovered) {
         val recognized = recognizeRust(read(entry.inputPath))
@@ -696,9 +569,31 @@ private fun executeInspect(
     }
 }
 
+private fun isDirectoryOutputMode(parsed: ParsedCliOptions): Boolean =
+    !parsed.toStdout &&
+        parsed.classicOutputPath == null &&
+        parsed.outputTarget != null &&
+        !parsed.outputTarget.endsWith(".kt", ignoreCase = true)
+
+private fun isKmpProjectRootDirectory(
+    dirPath: String,
+    isDirectory: (String) -> Boolean,
+    readExistingOrNull: (String) -> String?,
+): Boolean {
+    val norm = dirPath.replace('\\', '/').trimEnd('/')
+    if (norm.isEmpty() || norm.endsWith("/kotlin")) return false
+    val normSlash = "$norm/"
+    val srcKotlinSubpath = "/src/" in normSlash && "/kotlin/" in normSlash.substringAfterLast("/src/")
+    if (srcKotlinSubpath) return false
+    return isDirectory("$norm/src/common/commonMain/kotlin") ||
+        readExistingOrNull("$norm/gradle.properties") != null ||
+        readExistingOrNull("$norm/build.gradle.kts") != null ||
+        readExistingOrNull("$norm/rustkotlin.properties") != null
+}
+
 private fun computeEffectiveRelativePackageSegments(
     entry: DiscoveredRustInput,
-    parsed: ParsedCliOptions,
+    appendLeafStemSubpackage: Boolean,
     sharedInlineModuleRelFiles: Set<String> = emptySet(),
 ): List<String> {
     val dirSegs =
@@ -710,7 +605,7 @@ private fun computeEffectiveRelativePackageSegments(
                 .filter { it.isNotEmpty() }
                 .map { seg -> rustModuleIdentToKotlin(seg.replace('-', '_')) }
         }
-    if (!parsed.splitModuleRoots) return dirSegs
+    if (!appendLeafStemSubpackage) return dirSegs
     val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
     if (isRustModuleRootFileName(rustFileName)) return dirSegs
     val relFile = if (entry.relativeDir.isEmpty()) rustFileName else "${entry.relativeDir}/$rustFileName"
@@ -720,30 +615,56 @@ private fun computeEffectiveRelativePackageSegments(
     return dirSegs + rustModuleIdentToKotlin(stem.replace('-', '_'))
 }
 
+private fun normalizePackageOption(raw: String?): String? {
+    val clean = raw?.trim()?.removeSuffix(".") ?: return null
+    return clean.ifEmpty { null }
+}
+
+private fun computeEffectiveKotlinOutRoot(
+    parsed: ParsedCliOptions,
+    isProjectRootTarget: Boolean,
+    resolvedBaseNamespace: String?,
+    portLintDirective: String,
+): String? {
+    val outTarget = parsed.outputTarget ?: return null
+    val normOut = outTarget.replace('\\', '/').trimEnd('/')
+    if (!isProjectRootTarget) return normOut
+    val sourceSetSeg = if (portLintDirective == "tests") "commonTest" else "commonMain"
+    val nsPath = normalizePackageOption(resolvedBaseNamespace)?.replace('.', '/').orEmpty()
+    return if (nsPath.isEmpty()) {
+        "$normOut/src/common/$sourceSetSeg/kotlin"
+    } else {
+        "$normOut/src/common/$sourceSetSeg/kotlin/$nsPath"
+    }
+}
+
 private fun computeModuleRootOutputDirectory(
     entry: DiscoveredRustInput,
     parsed: ParsedCliOptions,
+    effectiveKotlinOutRoot: String?,
+    appendLeafStemSubpackage: Boolean,
     sharedInlineModuleRelFiles: Set<String> = emptySet(),
 ): String? {
     if (parsed.toStdout) return null
     val normInput = entry.inputPath.replace('\\', '/')
-    if (parsed.inPlace || (parsed.outputTarget == null && parsed.dryRun)) {
+    if (effectiveKotlinOutRoot == null && parsed.dryRun) {
         return normInput.substringBeforeLast('/', missingDelimiterValue = "")
     }
-    val outTarget = requireNotNull(parsed.outputTarget)
-    val normOutRoot = outTarget.replace('\\', '/').trimEnd('/')
+    val normOutRoot = requireNotNull(effectiveKotlinOutRoot)
     val outRelDir =
-        if (normOutRoot.contains("/kotlin/") || parsed.splitModuleRoots) {
-            computeEffectiveRelativePackageSegments(entry, parsed, sharedInlineModuleRelFiles).joinToString("/")
-        } else {
-            entry.relativeDir
-        }
+        computeEffectiveRelativePackageSegments(
+            entry = entry,
+            appendLeafStemSubpackage = appendLeafStemSubpackage,
+            sharedInlineModuleRelFiles = sharedInlineModuleRelFiles,
+        ).joinToString("/")
     return if (outRelDir.isEmpty()) normOutRoot else "$normOutRoot/$outRelDir"
 }
 
 private fun computeBatchOutputPath(
     entry: DiscoveredRustInput,
     parsed: ParsedCliOptions,
+    effectiveKotlinOutRoot: String?,
+    appendLeafStemSubpackage: Boolean,
     sharedInlineModuleRelFiles: Set<String> = emptySet(),
 ): String? {
     if (parsed.toStdout) return null
@@ -754,7 +675,14 @@ private fun computeBatchOutputPath(
     }
     val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
     val kotlinFileName = computeTargetKotlinFileName(rustFileName)
-    val outDir = computeModuleRootOutputDirectory(entry, parsed, sharedInlineModuleRelFiles) ?: return null
+    val outDir =
+        computeModuleRootOutputDirectory(
+            entry = entry,
+            parsed = parsed,
+            effectiveKotlinOutRoot = effectiveKotlinOutRoot,
+            appendLeafStemSubpackage = appendLeafStemSubpackage,
+            sharedInlineModuleRelFiles = sharedInlineModuleRelFiles,
+        ) ?: return null
     return if (outDir.isEmpty()) kotlinFileName else "$outDir/$kotlinFileName"
 }
 
@@ -767,6 +695,7 @@ private class CliArtifactWriter(
     private val report: (String) -> Unit,
 ) {
     private val rustLangImportingProjectRoots = linkedSetOf<String>()
+    private val ffiEmittingProjectRoots = linkedMapOf<String, String?>()
 
     fun isManualProtected(path: String): Boolean {
         val existing = readExistingOrNull(path) ?: return false
@@ -776,14 +705,9 @@ private class CliArtifactWriter(
     private fun writeOutputFile(
         path: String,
         content: String,
-        quietSkipExisting: Boolean = false,
     ): Boolean {
         if (isManualProtected(path)) {
             if (!parsed.quiet) report("skip manual $path")
-            return false
-        }
-        if (parsed.skipExisting && exists(path)) {
-            if (!quietSkipExisting && !parsed.quiet) report("skip existing $path")
             return false
         }
         if (parsed.forceOverwrite) writeForce(path, content) else write(path, content)
@@ -794,6 +718,7 @@ private class CliArtifactWriter(
         targetPath: String?,
         text: String,
         companionFiles: List<CompanionInteropFile>,
+        defaultFfiNamePascal: String? = null,
         dryRunSummary: String,
         writeSummary: String = dryRunSummary,
         stdoutHeader: String? = null,
@@ -815,12 +740,19 @@ private class CliArtifactWriter(
             else -> {
                 val targetOut = requireNotNull(targetPath)
                 val wrote = writeOutputFile(targetOut, text)
-                if (wrote && emittedKotlinImportsRustLang(text)) {
-                    extractProjectRootPrefixFromKotlinPath(targetOut)?.let { rustLangImportingProjectRoots += it }
+                val projRoot = extractProjectRootPrefixFromKotlinPath(targetOut)
+                if (wrote && emittedKotlinImportsRustLang(text) && projRoot != null) {
+                    rustLangImportingProjectRoots += projRoot
+                }
+                if (companionFiles.isNotEmpty() && projRoot != null && projRoot !in ffiEmittingProjectRoots) {
+                    ffiEmittingProjectRoots[projRoot] = defaultFfiNamePascal
                 }
                 for (companion in companionFiles) {
                     val companionOutPath = resolveCompanionOutputPath(targetOut, companion)
-                    writeOutputFile(companionOutPath, companion.content, quietSkipExisting = true)
+                    if (companion.kind is CompanionInteropKind.NapiDistFile && exists(companionOutPath)) {
+                        continue
+                    }
+                    writeOutputFile(companionOutPath, companion.content)
                 }
                 if (wrote && !parsed.quiet) {
                     report(writeSummary)
@@ -829,8 +761,20 @@ private class CliArtifactWriter(
         }
     }
 
-    fun syncRustLangCatalogs(projectNamespace: String?) {
+    fun syncProjectMetadata(projectNamespace: String?) {
         if (parsed.dryRun || parsed.toStdout) return
+        for ((projRootPrefix, defaultFfiPascal) in ffiEmittingProjectRoots) {
+            val propsPath = "${projRootPrefix}gradle.properties"
+            val updated =
+                synchronizeProjectFfiGradleProperties(
+                    existingProps = readExistingOrNull(propsPath),
+                    defaultFfiNamePascal = defaultFfiPascal,
+                    writeProps = { writeForce(propsPath, it) },
+                )
+            if (updated && !parsed.quiet) {
+                report("ffi -> $propsPath")
+            }
+        }
         for (projRootPrefix in rustLangImportingProjectRoots) {
             val catalogPath = "${projRootPrefix}gradle/libs.versions.toml"
             val existingToml = readExistingOrNull(catalogPath) ?: continue
@@ -872,6 +816,25 @@ private fun computeModuleRootPascalName(
     return if (isTestRoot && !baseName.endsWith("Test")) "${baseName}Test" else baseName
 }
 
+private fun resolveSiblingCommonTestDir(productPath: String?): String? {
+    val norm = productPath?.replace('\\', '/') ?: return null
+    val marker = "src/common/commonMain/kotlin/"
+    val idx =
+        when {
+            norm.startsWith(marker) -> 0
+            norm.contains("/$marker") -> norm.indexOf("/$marker") + 1
+            else -> return null
+        }
+    val prefix = norm.substring(0, idx)
+    val afterKotlin = norm.substring(idx + marker.length)
+    val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
+    return if (pkgDir.isEmpty()) {
+        "${prefix}src/common/commonTest/kotlin"
+    } else {
+        "${prefix}src/common/commonTest/kotlin/$pkgDir"
+    }
+}
+
 private fun executeTranslate(
     parsed: ParsedCliOptions,
     read: (String) -> String,
@@ -888,11 +851,12 @@ private fun executeTranslate(
     resolveCrateFlatFileModules: (String?, String?) -> Set<String>,
     resolveCrateRawAbiMetadata: (String?, String?, Boolean, Boolean) -> CrateRawAbiMetadata,
 ) {
-    val explicitRustKotlinProps = parsed.rustKotlinPropertiesPath?.let { parseRustKotlinProperties(read(it)) }
-    val explicitPkgProps = parsed.packagePropertiesPath?.let { parsePackageProperties(read(it)) }
-    val discovered = discoverInputs(parsed.inputs, parsed.recursive, parsed.splitModuleRoots, parsed.sourceRoot, isDirectory, collectRustFiles)
-    val effectiveCfgProfile =
-        if (parsed.portLintDirective != "tests") {
+    val discovered = discoverInputs(parsed.inputs, parsed.recursive, isDirectory, collectRustFiles)
+    val allTestInputs =
+        discovered.isNotEmpty() &&
+            discovered.all { inferPortLintDirectiveFromPaths(it.inputPath, parsed.classicOutputPath ?: parsed.outputTarget) == "tests" }
+    val baseCfgProfile =
+        if (!allTestInputs) {
             parsed.cfgTargetProfile.copy(
                 enabledCfgFlags = parsed.cfgTargetProfile.enabledCfgFlags - "test",
                 disabledCfgFlags = parsed.cfgTargetProfile.disabledCfgFlags + "test",
@@ -902,7 +866,7 @@ private fun executeTranslate(
         }
     val supportedDiscovered =
         if (parsed.recursive && discovered.size > 1) {
-            discovered.filterNot { isUnsupportedTargetRustRelPath(it.relativePathFromDiscoveryRoot(), effectiveCfgProfile) }
+            discovered.filterNot { isUnsupportedTargetRustRelPath(it.relativePathFromDiscoveryRoot(), baseCfgProfile) }
         } else {
             discovered
         }
@@ -918,8 +882,8 @@ private fun executeTranslate(
                 disabledByRoot[discRoot] =
                     collectCfgDisabledChildModuleRelPrefixes(
                         sourcesByRelPath = relTextMap,
-                        cfgProfile = effectiveCfgProfile,
-                        skipCfgTest = parsed.portLintDirective != "tests",
+                        cfgProfile = baseCfgProfile,
+                        skipCfgTest = !allTestInputs,
                     )
             }
             supportedDiscovered.filterNot { ent ->
@@ -930,30 +894,43 @@ private fun executeTranslate(
         } else {
             supportedDiscovered
         }
-    var resolvedProjectNamespaceForCatalog: String? = parsed.namespaceOverride ?: explicitRustKotlinProps?.projectNamespace
-    val isBatchOutput =
-        !parsed.toStdout &&
-            parsed.classicOutputPath == null &&
+
+    val dirOutputMode = isDirectoryOutputMode(parsed)
+    val isProjectRootTarget =
+        dirOutputMode &&
             parsed.outputTarget != null &&
-            !parsed.outputTarget.endsWith(".kt", ignoreCase = true) &&
-            (parsed.recursive || parsed.splitModuleRoots || filteredDiscovered.size > 1)
-    val shouldScanCrateMetadata =
-        parsed.rawAbiMode || parsed.splitModuleRoots || parsed.finalStructs || parsed.sourceRoot != null
+            isKmpProjectRootDirectory(parsed.outputTarget, isDirectory, readExistingOrNull)
+    val appendLeafStemSubpackage = dirOutputMode && (parsed.recursive || isProjectRootTarget)
+
+    var resolvedProjectNamespaceForCatalog: String? = normalizePackageOption(parsed.packageOverride)
+    val isBatchOutput = dirOutputMode
     var cachedMetadataKey: String? = null
     var cachedMetadata = CrateRawAbiMetadata()
     val artifactWriter = CliArtifactWriter(parsed, readExistingOrNull, write, writeForce, exists, report)
     val batchFailures = mutableListOf<String>()
 
-    fun obtainCrateMetadata(entry: DiscoveredRustInput, metadataRoot: String?): CrateRawAbiMetadata {
-        val metaKey = "${metadataRoot ?: entry.inputPath}|${parsed.rawAbiMode}|${parsed.splitModuleRoots}|$effectiveCfgProfile"
+    fun obtainCrateMetadata(
+        entry: DiscoveredRustInput,
+        metadataRoot: String?,
+        rawAbi: Boolean,
+        finalStructs: Boolean,
+        cfgProfile: CfgTargetProfile,
+    ): CrateRawAbiMetadata {
+        val metaKey = "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile"
         if (metaKey == cachedMetadataKey) return cachedMetadata
         val prevCfg = TranslationSession.cfgTargetProfile
-        TranslationSession.cfgTargetProfile = effectiveCfgProfile
+        val prevRaw = TranslationSession.rawAbiMode
+        val prevFinal = TranslationSession.finalStructs
+        TranslationSession.cfgTargetProfile = cfgProfile
+        TranslationSession.rawAbiMode = rawAbi
+        TranslationSession.finalStructs = finalStructs
         val resolved =
             try {
-                resolveCrateRawAbiMetadata(entry.inputPath, metadataRoot, parsed.rawAbiMode, parsed.splitModuleRoots)
+                resolveCrateRawAbiMetadata(entry.inputPath, metadataRoot, rawAbi, true)
             } finally {
                 TranslationSession.cfgTargetProfile = prevCfg
+                TranslationSession.rawAbiMode = prevRaw
+                TranslationSession.finalStructs = prevFinal
             }
         if (metadataRoot != null) {
             cachedMetadataKey = metaKey
@@ -963,81 +940,127 @@ private fun executeTranslate(
     }
 
     fun translateDiscoveredEntry(entry: DiscoveredRustInput) {
-        val metadataRoot = entry.discoveryRoot ?: parsed.sourceRoot
-        val crateMetadata = if (shouldScanCrateMetadata) obtainCrateMetadata(entry, metadataRoot) else CrateRawAbiMetadata()
-        val sharedInlineFiles = crateMetadata.sharedInlineModuleRelFiles
         val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
         val isModRoot = isRustModuleRootFileName(rustFileName)
+        val probeProps =
+            resolveRustKotlinProperties(parsed.classicOutputPath ?: parsed.outputTarget)
+                ?: resolveRustKotlinProperties(entry.inputPath)
+        val rawAbiMode = probeProps?.rawAbi == true
+        val finalStructs = probeProps?.finalStructs == true
+        val entryDirective =
+            if (isModRoot) {
+                "none"
+            } else {
+                inferPortLintDirectiveFromPaths(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
+            }
+        val entryCfgProfile =
+            if (entryDirective != "tests") {
+                parsed.cfgTargetProfile.copy(
+                    enabledCfgFlags = parsed.cfgTargetProfile.enabledCfgFlags - "test",
+                    disabledCfgFlags = parsed.cfgTargetProfile.disabledCfgFlags + "test",
+                )
+            } else {
+                parsed.cfgTargetProfile
+            }
+        val metadataRoot = entry.discoveryRoot
+        val crateMetadata =
+            if (metadataRoot != null || rawAbiMode || finalStructs || dirOutputMode) {
+                obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, entryCfgProfile)
+            } else {
+                CrateRawAbiMetadata()
+            }
+        val sharedInlineFiles = crateMetadata.sharedInlineModuleRelFiles
+
+        val subcrateName = extractTmpSubcrateName(entry.inputPath)
+        val subcrateNs =
+            subcrateName?.let { sub ->
+                val subKey = rustModuleIdentToKotlin(sub)
+                probeProps?.crateNamespaces?.get(subKey)
+                    ?: probeProps
+                        ?.projectGroup
+                        ?.trim()
+                        ?.removeSuffix(".")
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { "$it.$subKey" }
+            }
+        val prelimBaseNamespace =
+            normalizePackageOption(parsed.packageOverride)
+                ?: subcrateNs
+                ?: probeProps?.projectNamespace
+
+        val effectiveKotlinOutRoot =
+            computeEffectiveKotlinOutRoot(
+                parsed = parsed,
+                isProjectRootTarget = isProjectRootTarget,
+                resolvedBaseNamespace = prelimBaseNamespace,
+                portLintDirective = entryDirective,
+            )
         val modRootOutDir =
-            if (isModRoot && parsed.splitModuleRoots) {
-                computeModuleRootOutputDirectory(entry, parsed, sharedInlineFiles)
+            if (isModRoot) {
+                computeModuleRootOutputDirectory(entry, parsed, effectiveKotlinOutRoot, appendLeafStemSubpackage, sharedInlineFiles)
             } else {
                 null
             }
         val outputPath =
-            if (isModRoot && parsed.splitModuleRoots) {
+            if (isModRoot) {
                 modRootOutDir?.let { if (it.isEmpty()) "ModuleRoot.kt" else "$it/ModuleRoot.kt" }
             } else {
-                computeBatchOutputPath(entry, parsed, sharedInlineFiles)
+                computeBatchOutputPath(entry, parsed, effectiveKotlinOutRoot, appendLeafStemSubpackage, sharedInlineFiles)
             }
-        if (!isModRoot && outputPath != null && parsed.skipExisting && !parsed.dryRun && exists(outputPath)) {
-            if (!parsed.quiet) {
-                report("skip existing $outputPath")
-            }
-            return
-        }
 
         val source = read(entry.inputPath)
         val inferredHeader =
             inferFileHeaderContextWithResolvers(
                 inputPath = entry.inputPath,
                 outputPath = outputPath,
-                rustKotlinProperties = explicitRustKotlinProps,
-                packageProperties = explicitPkgProps,
-                sourceRoot = parsed.sourceRoot,
+                rustKotlinProperties = probeProps,
                 fallbackSourceRoot = entry.discoveryRoot,
-                portLintDirective = if (isModRoot) "none" else parsed.portLintDirective,
+                portLintDirective = entryDirective,
                 resolveRustKotlinProperties = resolveRustKotlinProperties,
                 resolvePackageProperties = resolvePackageProperties,
                 resolveCrateMacroSources = resolveCrateMacroSources,
                 resolveCrateFlatFileModules = resolveCrateFlatFileModules,
             )
 
-        val finalGroup = parsed.groupOverride ?: inferredHeader.projectGroup
+        val inferredGroupFromPkgOverride =
+            parsed.packageOverride
+                ?.trim()
+                ?.removeSuffix(".")
+                ?.takeIf { '.' in it }
+                ?.substringBeforeLast('.')
+                ?.takeIf { it.isNotEmpty() }
+        val finalGroup = inferredHeader.projectGroup ?: inferredGroupFromPkgOverride
         val finalNamespace =
-            parsed.namespaceOverride
-                ?: parsed.packageOverride
-                    ?.trim()
-                    ?.removeSuffix(".")
-                    ?.takeIf { it.isNotEmpty() }
+            parsed.packageOverride
+                ?.trim()
+                ?.removeSuffix(".")
+                ?.takeIf { it.isNotEmpty() }
                 ?: inferredHeader.projectNamespace
-        if (resolvedProjectNamespaceForCatalog == null && finalNamespace != null) {
-            resolvedProjectNamespaceForCatalog = finalNamespace
+        val rootCatalogNamespace = inferredHeader.rootProjectNamespace ?: finalNamespace
+        if (resolvedProjectNamespaceForCatalog == null && rootCatalogNamespace != null) {
+            resolvedProjectNamespaceForCatalog = rootCatalogNamespace
         }
-        val finalCrateNamespaces =
-            if (parsed.crateNamespaces.isEmpty()) {
-                inferredHeader.crateNamespaces
-            } else {
-                inferredHeader.crateNamespaces + parsed.crateNamespaces
-            }
-        val effectiveSegs = computeEffectiveRelativePackageSegments(entry, parsed, sharedInlineFiles)
+        val effectiveSegs = computeEffectiveRelativePackageSegments(entry, appendLeafStemSubpackage, sharedInlineFiles)
         val finalPackage =
             when {
                 parsed.packageOverride != null -> {
-                    val basePkg = parsed.packageOverride.trim().removeSuffix(".")
-                    val subPkg = effectiveSegs.joinToString(".")
-                    if (subPkg.isEmpty()) basePkg else "$basePkg.$subPkg"
+                    if (outputPath != null && !isProjectRootTarget) {
+                        inferKotlinPackageName(outputPath)
+                            ?: run {
+                                val basePkg = parsed.packageOverride.trim().removeSuffix(".")
+                                val subPkg = effectiveSegs.joinToString(".")
+                                if (subPkg.isEmpty()) basePkg else "$basePkg.$subPkg"
+                            }
+                    } else if (dirOutputMode || parsed.recursive || isModRoot) {
+                        val basePkg = parsed.packageOverride.trim().removeSuffix(".")
+                        val subPkg = effectiveSegs.joinToString(".")
+                        if (subPkg.isEmpty()) basePkg else "$basePkg.$subPkg"
+                    } else {
+                        parsed.packageOverride.trim().removeSuffix(".")
+                    }
                 }
-                parsed.namespaceOverride != null ->
-                    outputPath?.let { inferKotlinPackageName(it) }
-                        ?: run {
-                            val basePkg = parsed.namespaceOverride.trim().removeSuffix(".")
-                            val subPkg = effectiveSegs.joinToString(".")
-                            if (subPkg.isEmpty()) basePkg else "$basePkg.$subPkg"
-                        }
                 inferredHeader.packageName != null -> {
-                    if (parsed.splitModuleRoots &&
-                        effectiveSegs.isNotEmpty() &&
+                    if (effectiveSegs.isNotEmpty() &&
                         finalNamespace != null &&
                         inferredHeader.packageName == finalNamespace
                     ) {
@@ -1055,18 +1078,10 @@ private fun executeTranslate(
                 else -> null
             }
 
-        val effectiveFfiMeta =
-            when {
-                shouldScanCrateMetadata -> crateMetadata
-                metadataRoot != null && ("extern " in source || "c!" in source || "cpp!" in source) ->
-                    obtainCrateMetadata(entry, metadataRoot)
-                else -> null
-            }
-
         val externalCrateMeta =
             discoverExternalCrateAbiFromDisk(
                 anchorPath = metadataRoot ?: entry.inputPath,
-                crateNamespaces = finalCrateNamespaces,
+                crateNamespaces = inferredHeader.crateNamespaces,
             )
 
         val headerContext =
@@ -1076,21 +1091,21 @@ private fun executeTranslate(
                 packageName = finalPackage,
                 projectGroup = finalGroup,
                 projectNamespace = finalNamespace,
-                crateNamespaces = finalCrateNamespaces,
+                crateNamespaces = inferredHeader.crateNamespaces,
                 projectFfiName = inferredHeader.projectFfiName,
-                portLintDirective = if (isModRoot) "none" else parsed.portLintDirective,
+                portLintDirective = entryDirective,
                 crateMacroSources = inferredHeader.crateMacroSources,
                 crateFlatFileModules = inferredHeader.crateFlatFileModules,
-                rawAbiMode = parsed.rawAbiMode,
-                finalClasses = parsed.finalStructs,
+                rawAbiMode = rawAbiMode,
+                finalClasses = finalStructs,
                 selfCrateAliases = crateMetadata.selfCrateAliases,
                 includedSubdirModuleMap = crateMetadata.includedSubdirModuleMap,
                 rootSelfDirModuleAliases = crateMetadata.rootSelfDirModuleAliases,
                 rootExternalModuleReexports = crateMetadata.rootExternalModuleReexports,
                 crateTypeAliasDefaults = crateMetadata.typeAliasDefaults,
                 crateOptionFnTypes = crateMetadata.optionFnTypes,
-                crateNumericTypeKinds = effectiveFfiMeta?.numericTypeKinds.orEmpty(),
-                cratePointerTypeAliases = effectiveFfiMeta?.pointerTypeAliases.orEmpty(),
+                crateNumericTypeKinds = crateMetadata.numericTypeKinds,
+                cratePointerTypeAliases = crateMetadata.pointerTypeAliases,
                 crateStructFieldTypes = crateMetadata.structFieldTypes,
                 crateFnReturnTypes = crateMetadata.fnReturnTypes,
                 crateSymbolSubpackages = crateMetadata.symbolSubpackages,
@@ -1107,7 +1122,6 @@ private fun executeTranslate(
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
-                scalarChar = parsed.scalarChar,
                 externalCrateSymbolPackages = externalCrateMeta.symbolPackages,
                 externalCrateTwoFieldResultFns = externalCrateMeta.twoFieldResultFns,
                 externalCrateNullableReturnFns = externalCrateMeta.nullableReturnFns,
@@ -1115,11 +1129,11 @@ private fun executeTranslate(
                 externalCrateTupleStructArity = externalCrateMeta.tupleStructArity,
                 externalEnumVariantTypeArity = externalCrateMeta.enumVariantTypeArity,
                 externalUnitEnumVariants = externalCrateMeta.unitEnumVariants,
-                cfgTargetProfile = effectiveCfgProfile,
+                cfgTargetProfile = entryCfgProfile,
                 isBatchCrateOutput = isBatchOutput,
                 currentRelativeSourceDir = entry.relativeDir.ifEmpty { null },
                 testClassName =
-                    if (parsed.portLintDirective == "tests") {
+                    if (entryDirective == "tests") {
                         if (isModRoot) {
                             computeModuleRootPascalName(entry, finalNamespace, isTestRoot = true)
                         } else {
@@ -1133,11 +1147,19 @@ private fun executeTranslate(
                     } else {
                         null
                     },
+                rootProjectNamespace = inferredHeader.rootProjectNamespace,
             )
 
-        fun emitInlineTestsIfRequested() {
-            if (parsed.testOutputTarget == null || parsed.portLintDirective == "tests") return
-            val testRoot = parsed.testOutputTarget.replace('\\', '/').trimEnd('/')
+        val defaultFfiPascal =
+            headerContext.projectFfiName
+                ?: (headerContext.rootProjectNamespace ?: headerContext.projectNamespace)
+                    ?.substringAfterLast('.')
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = false) }
+
+        fun emitInlineTestsIfPresent() {
+            if (parsed.toStdout || entryDirective == "tests") return
+            val siblingTestDir = resolveSiblingCommonTestDir(outputPath) ?: return
             val normalizedInput = entry.inputPath.replace('\\', '/')
             val testStem = normalizedInput.substringAfterLast('/').substringBeforeLast('.')
             val baseSuiteName =
@@ -1158,69 +1180,69 @@ private fun executeTranslate(
                     headerContext.copy(testClassName = baseSuiteName)
                 }
             val inlineTests = renderInlineRustTests(source, inlineHeader) ?: return
-            require(!parsed.toStdout) { "inline Rust tests require file output and --test-output <dir>" }
-            val testName = "$baseSuiteName.kt"
-            val testRelDir =
-                if (testRoot.contains("/kotlin/") || parsed.splitModuleRoots) {
-                    effectiveSegs.joinToString("/")
-                } else {
-                    entry.relativeDir
-                }
-            val testPath = listOf(testRoot, testRelDir, testName).filter { it.isNotEmpty() }.joinToString("/")
-            require(testPath != outputPath) { "inline tests and product output must have distinct paths" }
+            val testPath = "$siblingTestDir/$baseSuiteName.kt"
+            if (testPath == outputPath) return
             artifactWriter.emitRenderedUnit(
                 targetPath = testPath,
                 text = inlineTests.text,
                 companionFiles = inlineTests.companionFiles,
+                defaultFfiNamePascal = defaultFfiPascal,
                 dryRunSummary = "${entry.inputPath} inline tests -> $testPath",
                 writeSummary = "${entry.inputPath} inline tests -> $testPath; ${inlineTests.summary}",
             )
         }
 
-        if (isModRoot && parsed.splitModuleRoots) {
-            val normEntryInput = entry.inputPath.replace('\\', '/')
-            val isTestRoot =
-                parsed.portLintDirective == "tests" ||
-                    "/tests/" in normEntryInput ||
-                    normEntryInput.startsWith("tests/")
-            val modulePascalName = computeModuleRootPascalName(entry, finalNamespace, isTestRoot = isTestRoot)
-            val chunks = translateModuleRootIntoFocusedChunks(source, modulePascalName, headerContext)
-            emitInlineTestsIfRequested()
-            if (chunks.isEmpty()) {
+        val prevRawAbi = TranslationSession.rawAbiMode
+        val prevFinalStructs = TranslationSession.finalStructs
+        TranslationSession.rawAbiMode = rawAbiMode
+        TranslationSession.finalStructs = finalStructs
+        try {
+            if (isModRoot) {
+                val isTestRoot = entryDirective == "tests"
+                val modulePascalName = computeModuleRootPascalName(entry, finalNamespace, isTestRoot = isTestRoot)
+                val chunks = translateModuleRootIntoFocusedChunks(source, modulePascalName, headerContext)
+                emitInlineTestsIfPresent()
+                if (chunks.isEmpty()) {
+                    return
+                }
+                for (chunk in chunks) {
+                    val chunkPath =
+                        modRootOutDir?.let { dir ->
+                            if (dir.isEmpty()) chunk.fileName else "$dir/${chunk.fileName}"
+                        }
+                    artifactWriter.emitRenderedUnit(
+                        targetPath = chunkPath,
+                        text = chunk.text,
+                        companionFiles = chunk.companionFiles,
+                        defaultFfiNamePascal = defaultFfiPascal,
+                        dryRunSummary = "${entry.inputPath} -> $chunkPath; ${chunk.itemCount} items translated",
+                        stdoutHeader = "// --- ${chunk.fileName} ---",
+                    )
+                }
                 return
             }
-            for (chunk in chunks) {
-                val chunkPath =
-                    modRootOutDir?.let { dir ->
-                        if (dir.isEmpty()) chunk.fileName else "$dir/${chunk.fileName}"
-                    }
-                artifactWriter.emitRenderedUnit(
-                    targetPath = chunkPath,
-                    text = chunk.text,
-                    companionFiles = chunk.companionFiles,
-                    dryRunSummary = "${entry.inputPath} -> $chunkPath; ${chunk.itemCount} items translated",
-                    stdoutHeader = "// --- ${chunk.fileName} ---",
-                )
-            }
-            return
-        }
 
-        val result = renderSingleKotlinFile(source, headerContext)
-        emitInlineTestsIfRequested()
-        if (isBatchOutput &&
-            !parsed.toStdout &&
-            !hasEmittedKotlinDeclarations(result.text) &&
-            result.companionFiles.isEmpty()
-        ) {
-            return
+            val result = renderSingleKotlinFile(source, headerContext)
+            emitInlineTestsIfPresent()
+            if (isBatchOutput &&
+                !parsed.toStdout &&
+                !hasEmittedKotlinDeclarations(result.text) &&
+                result.companionFiles.isEmpty()
+            ) {
+                return
+            }
+            artifactWriter.emitRenderedUnit(
+                targetPath = outputPath,
+                text = result.text,
+                companionFiles = result.companionFiles,
+                defaultFfiNamePascal = defaultFfiPascal,
+                dryRunSummary = "${entry.inputPath} -> $outputPath; ${result.summary}",
+            )
+            result.diagnostics.forEach(report)
+        } finally {
+            TranslationSession.rawAbiMode = prevRawAbi
+            TranslationSession.finalStructs = prevFinalStructs
         }
-        artifactWriter.emitRenderedUnit(
-            targetPath = outputPath,
-            text = result.text,
-            companionFiles = result.companionFiles,
-            dryRunSummary = "${entry.inputPath} -> $outputPath; ${result.summary}",
-        )
-        result.diagnostics.forEach(report)
     }
 
     for (entry in filteredDiscovered) {
@@ -1237,58 +1259,12 @@ private fun executeTranslate(
         }
     }
 
-    artifactWriter.syncRustLangCatalogs(resolvedProjectNamespaceForCatalog)
+    artifactWriter.syncProjectMetadata(resolvedProjectNamespaceForCatalog)
     if (batchFailures.isNotEmpty()) {
         throw IllegalStateException(
             "Batch translation failed on ${batchFailures.size} file(s):\n${batchFailures.joinToString("\n")}",
         )
     }
-}
-
-private fun resolveCompanionOutputPath(
-    targetKotlinPath: String,
-    companion: CompanionInteropFile,
-): String {
-    val normalizedTarget = targetKotlinPath.replace('\\', '/')
-    val commonMarker = "src/common/commonMain/kotlin/"
-    val markerIdx =
-        when {
-            normalizedTarget.startsWith(commonMarker) -> 0
-            normalizedTarget.contains("/$commonMarker") -> normalizedTarget.indexOf("/$commonMarker") + 1
-            else -> -1
-        }
-    if (markerIdx >= 0) {
-        val projectRootPrefix = normalizedTarget.substring(0, markerIdx)
-        val afterKotlin = normalizedTarget.substring(markerIdx + commonMarker.length)
-        val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
-        val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
-        return when (companion.kind) {
-            is CompanionInteropKind.CommonKotlinSupport -> "${projectRootPrefix}src/common/commonMain/kotlin/$relKtPath"
-            is CompanionInteropKind.CInteropDef,
-            is CompanionInteropKind.CHeader,
-            is CompanionInteropKind.CSource,
-            is CompanionInteropKind.CppSource,
-            is CompanionInteropKind.AsmSource,
-            -> "${projectRootPrefix}src/native/interop/cinterop/${companion.relativePath}"
-            is CompanionInteropKind.NativeKotlinActuals -> "${projectRootPrefix}src/native/nativeMain/kotlin/$relKtPath"
-            is CompanionInteropKind.JvmKotlinActuals -> "${projectRootPrefix}src/jvm/jvmMain/kotlin/$relKtPath"
-            is CompanionInteropKind.AndroidKotlinActuals -> "${projectRootPrefix}src/android/jvm/androidMain/kotlin/$relKtPath"
-            is CompanionInteropKind.JniCSource -> "${projectRootPrefix}src/jvm/jvmMain/c/${companion.relativePath}"
-            is CompanionInteropKind.JsKotlinActuals -> "${projectRootPrefix}src/js/jsMain/kotlin/$relKtPath"
-            is CompanionInteropKind.NapiCppSource -> {
-                val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
-                "${projectRootPrefix}src/js/node-$ffiMod/src/${companion.relativePath}"
-            }
-            is CompanionInteropKind.NapiDistFile -> {
-                val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
-                "${projectRootPrefix}src/js/node-$ffiMod/dist/${companion.relativePath}"
-            }
-            is CompanionInteropKind.WasmJsKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmJsMain/kotlin/$relKtPath"
-            is CompanionInteropKind.WasmWasiKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmWasiMain/kotlin/$relKtPath"
-        }
-    }
-    val parentDir = normalizedTarget.substringBeforeLast('/', missingDelimiterValue = "")
-    return if (parentDir.isEmpty()) companion.relativePath else "$parentDir/${companion.relativePath}"
 }
 
 private fun normalizeCliCfgKey(rawKey: String): String =

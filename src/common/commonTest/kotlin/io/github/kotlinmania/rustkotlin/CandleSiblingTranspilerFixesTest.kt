@@ -208,9 +208,11 @@ class CandleSiblingTranspilerFixesTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust))
         assertFalse(kt.contains("for (n in dst)"), "Mutable slice loop must use indexed iteration:\n$kt")
         assertContains(kt, "dst[idx] =")
-        assertFalse(kt.contains(".toBe()"), "Primitive UInt.to_be() must lower to bitwise shifts:\n$kt")
-        assertFalse(kt.contains(".swapBytes()"), "Primitive UShort.swap_bytes() must lower to bitwise shifts:\n$kt")
-        assertContains(kt, "shl 24")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.toBe")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.wrappingAdd")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.swapBytes")
+        assertContains(kt, ".toBe().wrappingAdd(scale)")
+        assertContains(kt, ".swapBytes()")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "mutableSliceForLoop")
     }
 
@@ -411,27 +413,24 @@ class CandleSiblingTranspilerFixesTest {
             """.trimIndent()
         val files = mapOf("src/lib.rs" to libRs)
         val written = linkedMapOf<String, String>()
+        val mainOut = "out/src/common/commonMain/kotlin/io/github/kotlinmania/samplecrate"
+        val testOut = "out/src/common/commonTest/kotlin/io/github/kotlinmania/samplecrate"
         runSingleFileCommand(
             args =
                 arrayOf(
                     "-r",
                     "-f",
-                    "--split-module-roots",
-                    "--source-root",
-                    "src",
-                    "-n",
+                    "-p",
                     "io.github.kotlinmania.samplecrate",
                     "-o",
-                    "out/main",
-                    "--test-output",
-                    "out/test",
+                    mainOut,
                     "src",
                 ),
             read = { path -> files[path] ?: error("unexpected read: $path") },
             write = { path, text -> written[path] = text },
             writeForce = { path, text -> written[path] = text },
             exists = { it in written },
-            isDirectory = { it == "src" || it == "out/main" || it == "out/test" },
+            isDirectory = { it == "src" || it == mainOut || it == testOut },
             collectRustFiles = { listOf("src/lib.rs") },
             report = {},
             resolveRustKotlinProperties = { null },
@@ -440,9 +439,9 @@ class CandleSiblingTranspilerFixesTest {
             resolveCrateFlatFileModules = { _, _ -> emptySet() },
             resolveCrateRawAbiMetadata = { _, _, _, _ -> CrateRawAbiMetadata() },
         )
-        assertFalse(written.keys.any { it.endsWith("/LibInlineTests.kt") || it == "out/test/LibInlineTests.kt" }, "Must not emit LibInlineTests.kt: ${written.keys}")
-        val inlineTestText = written["out/test/SamplecrateInlineTests.kt"]
-        assertTrue(inlineTestText != null, "Expected out/test/SamplecrateInlineTests.kt in ${written.keys}")
+        assertFalse(written.keys.any { it.endsWith("/LibInlineTests.kt") }, "Must not emit LibInlineTests.kt: ${written.keys}")
+        val inlineTestText = written["$testOut/SamplecrateInlineTests.kt"]
+        assertTrue(inlineTestText != null, "Expected $testOut/SamplecrateInlineTests.kt in ${written.keys}")
         assertFalse(inlineTestText.contains("port-lint: tests lib.rs"), "Must not emit port-lint for lib.rs:\n$inlineTestText")
         assertFalse(inlineTestText.contains("port-lint: source lib.rs"), "Must not emit port-lint for lib.rs:\n$inlineTestText")
         assertContains(inlineTestText, "public class SamplecrateInlineTests {")
