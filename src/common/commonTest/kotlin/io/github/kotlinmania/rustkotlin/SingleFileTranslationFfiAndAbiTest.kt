@@ -279,7 +279,7 @@ class SingleFileTranslationFfiAndAbiTest {
         val files = TestFilesHarness(rustSource)
         files.run(
             "translate",
-            "-n",
+            "-p",
             "io.github.kotlinmania.libc",
             "tmp/libc/src/new/common/posix/stdlib.rs",
             "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/libc/new/common/posix/Stdlib.kt",
@@ -357,10 +357,13 @@ class SingleFileTranslationFfiAndAbiTest {
         assertContains(result.text, "return computeScaledCpp(inputVal)")
         assertContains(result.text, "internal expect fun computeScaledCpp(inputVal: Int): Int")
 
-        assertEquals(11, result.companionFiles.size)
+        assertEquals(14, result.companionFiles.size)
         val byName = result.companionFiles.associateBy { it.relativePath }
         assertTrue(byName.containsKey("InlineMath.def"))
         assertTrue(byName.containsKey("inline_math_wrapper.h"))
+        assertTrue(byName.containsKey("package.json"))
+        assertTrue(byName.containsKey("binding.gyp"))
+        assertTrue(byName.containsKey("index.js"))
         val cppFile = requireNotNull(byName["inline_math_wrapper.cpp"])
         assertEquals(CompanionInteropKind.CppSource, cppFile.kind)
         assertContains(cppFile.content, "#include <cmath>")
@@ -592,9 +595,7 @@ class SingleFileTranslationFfiAndAbiTest {
                     arrayOf(
                         "-r",
                         "--force",
-                        "--final-structs",
-                        "--split-module-roots",
-                        "-n",
+                        "-p",
                         "io.github.kotlinmania.libc",
                         "-o",
                         "proj/src/common/commonMain/kotlin/io/github/kotlinmania/libc",
@@ -603,6 +604,7 @@ class SingleFileTranslationFfiAndAbiTest {
                 sources = files,
                 dirRoot = "tmp/libc/src",
                 useCrateMetadata = false,
+                rustKotlinProperties = RustKotlinProperties(finalStructs = true),
             )
 
         assertFalse(written.keys.any { it.endsWith("/Lib.kt") || it.endsWith("/Mod.kt") })
@@ -670,10 +672,7 @@ class SingleFileTranslationFfiAndAbiTest {
                 arrayOf(
                     "-r",
                     "--force",
-                    "--raw-abi",
-                    "--final-structs",
-                    "--split-module-roots",
-                    "-n",
+                    "-p",
                     "io.github.kotlinmania.windowssys",
                     "-o",
                     "proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys",
@@ -685,7 +684,7 @@ class SingleFileTranslationFfiAndAbiTest {
             isDirectory = { it == "tmp/windows-sys/src" },
             collectRustFiles = { fileMap.keys.toList() },
             report = {},
-            resolveRustKotlinProperties = { null },
+            resolveRustKotlinProperties = { RustKotlinProperties(rawAbi = true, finalStructs = true) },
             resolvePackageProperties = { null },
             resolveCrateMacroSources = { emptyList() },
             resolveCrateFlatFileModules = { _, _ -> emptySet() },
@@ -1154,24 +1153,28 @@ class SingleFileTranslationFfiAndAbiTest {
             arch: String,
             os: String,
         ): Map<String, String> {
-            val flags = mutableListOf<String>()
-            flags += "translate"
-            flags += "--force"
-            flags += "--split-module-roots"
-            flags += "--final-structs"
-            if (rawAbi) flags += "--raw-abi"
-            flags += listOf("--source-root", "tmp/libc/src")
-            flags += listOf("--target-pointer-width", pointerWidth)
-            flags += listOf("--target-arch", arch)
-            flags += listOf("--target-os", os)
-            flags += listOf("-n", "io.github.kotlinmania.libc")
-            flags += listOf("-o", "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/libc")
-            flags += modPath
+            val flags =
+                arrayOf(
+                    "translate",
+                    "--force",
+                    "--cfg",
+                    "target_pointer_width=$pointerWidth",
+                    "--cfg",
+                    "target_arch=$arch",
+                    "--cfg",
+                    "target_os=$os",
+                    "-p",
+                    "io.github.kotlinmania.libc",
+                    "-o",
+                    "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/libc",
+                    modPath,
+                )
             return runSplitCrateCommand(
-                args = flags.toTypedArray(),
+                args = flags,
                 sources = crateSources,
                 dirRoot = "tmp/libc/src",
                 metadataStripPrefix = "tmp/libc/src/",
+                rustKotlinProperties = RustKotlinProperties(rawAbi = rawAbi, finalStructs = true),
             )
         }
 
@@ -1374,17 +1377,13 @@ class SingleFileTranslationFfiAndAbiTest {
             arrayOf(
                 "translate",
                 "--force",
-                "--split-module-roots",
-                "--final-structs",
-                "--source-root",
-                "tmp/libc/src",
-                "--target-pointer-width",
-                "64",
-                "--target-arch",
-                "aarch64",
-                "--target-os",
-                "macos",
-                "-n",
+                "--cfg",
+                "target_pointer_width=64",
+                "--cfg",
+                "target_arch=aarch64",
+                "--cfg",
+                "target_os=macos",
+                "-p",
                 "io.github.kotlinmania.libc",
                 "-o",
                 "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/libc",
@@ -1396,6 +1395,7 @@ class SingleFileTranslationFfiAndAbiTest {
                 sources = crateSources,
                 dirRoot = "tmp/libc/src",
                 metadataStripPrefix = "tmp/libc/src/",
+                rustKotlinProperties = RustKotlinProperties(finalStructs = true),
             )
 
         val cSrc = out.getValue("/proj/src/native/interop/cinterop/platform_wrapper.c")
@@ -1584,17 +1584,13 @@ class SingleFileTranslationFfiAndAbiTest {
                 "translate",
                 "-r",
                 "--force",
-                "--final-structs",
-                "--split-module-roots",
-                "--source-root",
-                "tmp/windows-sys/src",
-                "--target-pointer-width",
-                "64",
-                "--target-arch",
-                "x86_64",
-                "--target-os",
-                "windows",
-                "-n",
+                "--cfg",
+                "target_pointer_width=64",
+                "--cfg",
+                "target_arch=x86_64",
+                "--cfg",
+                "target_os=windows",
+                "-p",
                 "io.github.kotlinmania.windowssys",
                 "-o",
                 "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/windowssys",
@@ -1608,6 +1604,7 @@ class SingleFileTranslationFfiAndAbiTest {
                 metadataStripPrefix = "tmp/windows-sys/src/",
                 macroSources = listOf(crateSources.getValue("tmp/windows-sys/src/core/literals.rs")),
                 flatFileModules = setOf("core/literals.rs"),
+                rustKotlinProperties = RustKotlinProperties(finalStructs = true),
                 initialExistingFiles =
                     mapOf(
                         "/proj/gradle/libs.versions.toml" to
@@ -1626,6 +1623,10 @@ class SingleFileTranslationFfiAndAbiTest {
                             project.name=windows-sys-kotlin
                             project.namespace=io.github.kotlinmania.windowssys
                             project.dependencies.commonMainBundle=windowssys-commonMain
+                            project.ffi.native=false
+                            project.ffi.jvm=false
+                            project.ffi.napi=false
+                            project.ffi.name=
                             """.trimIndent() + "\n",
                     ),
             )
@@ -1692,5 +1693,167 @@ class SingleFileTranslationFfiAndAbiTest {
         assertFalse(fsJs.contains("fsRtlDissectDbcs(") && fsJs.contains("): Unit ="), "Expected void unsupported actual to use block body without ': Unit':\n$fsJs")
         val fsWasmWasi = out.getValue("/proj/src/js/wasm/wasmWasiMain/kotlin/io/github/kotlinmania/windowssys/filesystem/FilesystemWasmWasiActuals.kt")
         assertContains(fsWasmWasi, "public actual fun fsRtlDissectDbcs(path: io.github.kotlinmania.windowssys.kernel.String, rest: MutPtr) {")
+        val updatedProps = out.getValue("/proj/gradle.properties")
+        assertContains(updatedProps, "project.ffi.native=true")
+        assertContains(updatedProps, "project.ffi.jvm=true")
+        assertContains(updatedProps, "project.ffi.napi=true")
+        assertContains(updatedProps, "project.ffi.name=Windowssys")
+    }
+
+    @Test
+    fun rustLangProjectRootEmitsInlineCHoistedLocalExternMutRefAndPreservesExistingNapiDist() {
+        val cmathAndInlineCSource =
+            """
+            c! {{
+                #include <math.h>
+                static int km_inline_triple(int x) { return x * 3; }
+            }}
+
+            unsafe extern "C" {
+                pub safe fn lgamma_r(n: f64, s: &mut i32) -> f64;
+            }
+
+            pub fn call_nested_extern_and_inline_c(seed: i32) -> i32 {
+                #[link(name = "iconv")]
+                extern "C" {
+                    fn abs(v: i32) -> i32;
+                    fn iconv_probe(v: i32) -> i32;
+                }
+                let pos = unsafe { abs(seed) + iconv_probe(seed) };
+                inline_c!([pos as "int32_t"] -> i32 as "int32_t" {
+                    return km_inline_triple(pos) + 1;
+                })
+            }
+            """.trimIndent()
+
+        val existingCustomGyp =
+            """
+            {
+              "targets": [
+                {
+                  "target_name": "kmcore_native",
+                  "sources": [ "../src/kmcore_bindings.cpp" ]
+                }
+              ]
+            }
+            """.trimIndent() + "\n"
+
+        val rustLangProps =
+            RustKotlinProperties(
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.rustlang",
+                projectName = "rust-lang-kotlin",
+                crateNamespaces =
+                    mapOf(
+                        "core" to "io.github.kotlinmania.rustlang.core",
+                        "alloc" to "io.github.kotlinmania.rustlang.alloc",
+                        "std" to "io.github.kotlinmania.rustlang.std",
+                    ),
+                projectFfiName = "KmCore",
+            )
+
+        val projRoot = "/Volumes/stuff/Projects/kotlinmania/rust-lang-kotlin"
+        val written = linkedMapOf<String, String>()
+        written["$projRoot/gradle.properties"] =
+            """
+            project.name=rust-lang-kotlin
+            project.namespace=io.github.kotlinmania.rustlang
+            project.ffi.native=true
+            project.ffi.jvm=true
+            project.ffi.napi=true
+            project.ffi.name=KmCore
+            """.trimIndent() + "\n"
+        written["$projRoot/src/js/node-kmcore/dist/binding.gyp"] = existingCustomGyp
+
+        runSingleFileCommand(
+            args =
+                arrayOf(
+                    "-f",
+                    "-o",
+                    projRoot,
+                    "$projRoot/tmp/rust/library/std/src/sys/cmath.rs",
+                ),
+            read = { cmathAndInlineCSource },
+            readExistingOrNull = { written[it] },
+            write = { p, c -> written[p] = c },
+            writeForce = { p, c -> written[p] = c },
+            exists = { it in written },
+            isDirectory = { it == projRoot || it == "$projRoot/src/common/commonMain/kotlin" },
+            report = {},
+            resolveRustKotlinProperties = { rustLangProps },
+            resolvePackageProperties = { null },
+            resolveCrateMacroSources = { emptyList() },
+            resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateRawAbiMetadata = { _, _, _, _ -> CrateRawAbiMetadata() },
+        )
+
+        val commonKt =
+            written.getValue(
+                "$projRoot/src/common/commonMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/Cmath.kt",
+            )
+        assertContains(commonKt, "// port-lint: source sys/cmath.rs")
+        assertContains(commonKt, "package io.github.kotlinmania.rustlang.std.sys.cmath")
+        assertContains(commonKt, "public expect fun lgammaR(n: Double, s: RustMutableReference<Int>): Double")
+        assertContains(commonKt, "internal expect fun callNestedExternAndInlineCExternAbs(v: Int): Int")
+        assertContains(commonKt, "internal expect fun callNestedExternAndInlineCC(pos: Int): Int")
+        assertContains(commonKt, "fun abs(v: Int): Int = callNestedExternAndInlineCExternAbs(v)")
+        assertFalse(commonKt.contains("fun abs(v: Int): Int = 0"), "Nested extern C must not be stubbed:\n$commonKt")
+
+        val defText = written.getValue("$projRoot/src/native/interop/cinterop/StdSysCmath.def")
+        assertContains(defText, "package = io.github.kotlinmania.rustlang.std.sys.cmath.cinterop")
+        assertContains(defText, "headers = std_sys_cmath_wrapper.h")
+        assertContains(defText, "staticLibraries = std_sys_cmath_wrapper.a")
+
+        val cHeader = written.getValue("$projRoot/src/native/interop/cinterop/std_sys_cmath_wrapper.h")
+        assertContains(cHeader, "double stdSysCmathLgammaR(double n, void* s);")
+        assertContains(cHeader, "int32_t stdSysCmathCallNestedExternAndInlineCExternAbs(int32_t v);")
+        assertContains(cHeader, "int32_t stdSysCmathInline0CallNestedExternAndInlineC(int32_t pos);")
+
+        val cWrapper = written.getValue("$projRoot/src/native/interop/cinterop/std_sys_cmath_wrapper.c")
+        assertContains(cWrapper, "static int km_inline_triple(int x) { return x * 3; }")
+        assertContains(cWrapper, "return (int32_t)abs(v);")
+        assertContains(cWrapper, "return km_inline_triple(pos) + 1;")
+        assertContains(cWrapper, "dlopen(\"/usr/lib/libiconv.dylib\", RTLD_LAZY | RTLD_LOCAL)")
+
+        val jniC = written.getValue("$projRoot/src/jvm/jvmMain/c/std_sys_cmath_jni.c")
+        assertContains(jniC, "Java_io_github_kotlinmania_rustlang_std_sys_cmath_StdSysCmathJniBridge_stdSysCmathLgammaR")
+        assertContains(jniC, "return km_inline_triple(pos) + 1;")
+
+        val napiCpp = written.getValue("$projRoot/src/js/node-kmcore/src/std_sys_cmath_bindings.cpp")
+        assertContains(napiCpp, "register_std_sys_cmath_napi")
+        assertContains(napiCpp, "return km_inline_triple(pos) + 1;")
+
+        // Existing custom binding.gyp in rust-lang-kotlin is preserved while missing dist files are scaffolded
+        assertEquals(existingCustomGyp, written.getValue("$projRoot/src/js/node-kmcore/dist/binding.gyp"))
+        assertTrue("$projRoot/src/js/node-kmcore/dist/package.json" in written)
+        assertTrue("$projRoot/src/js/node-kmcore/dist/index.js" in written)
+
+        val nativeActuals =
+            written.getValue(
+                "$projRoot/src/native/nativeMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathNativeActuals.kt",
+            )
+        assertContains(nativeActuals, "import io.github.kotlinmania.rustlang.core.mem.RustMutableReference")
+        assertContains(nativeActuals, "s.pointer.rawAddress.toCPointer<ByteVar>()")
+
+        val jvmActuals =
+            written.getValue(
+                "$projRoot/src/jvm/jvmMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathJvmActuals.kt",
+            )
+        assertContains(jvmActuals, "io/github/kotlinmania/rustlang/native/")
+        assertFalse(jvmActuals.contains("io/github/kotlinmania/rustlang/std/native/"))
+        assertContains(jvmActuals, "System.loadLibrary(\"kmcore_jni\")")
+
+        val androidPath =
+            "$projRoot/src/android/jvm/androidMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathAndroidActuals.kt"
+        val jsPath =
+            "$projRoot/src/js/jsMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathJsActuals.kt"
+        val wasmJsPath =
+            "$projRoot/src/js/wasm/wasmJsMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathWasmJsActuals.kt"
+        val wasmWasiPath =
+            "$projRoot/src/js/wasm/wasmWasiMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathWasmWasiActuals.kt"
+        assertTrue(androidPath in written)
+        assertTrue(jsPath in written)
+        assertTrue(wasmJsPath in written)
+        assertTrue(wasmWasiPath in written)
     }
 }

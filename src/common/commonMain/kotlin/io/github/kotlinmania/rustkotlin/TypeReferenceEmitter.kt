@@ -601,8 +601,30 @@ private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfType
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
             "RustMutableReference<${renderType(ty.elem, selfTypeName)}>"
         }
+        inExternAbiSignature && ty.mutability == null && !isSliceOrStrSynType(ty.elem) -> {
+            if (headerContext.rawAbiMode) {
+                "Long"
+            } else {
+                val prevParam = inExternParamType
+                inExternParamType = false
+                try {
+                    val pointee = renderType(ty.elem, selfTypeName)
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.ConstPtr")
+                    "ConstPtr<$pointee>"
+                } finally {
+                    inExternParamType = prevParam
+                }
+            }
+        }
         else -> renderType(ty.elem, selfTypeName)
     }
+}
+
+private fun isSliceOrStrSynType(ty: SynType): Boolean {
+    val unwrapped = unwrapSynType(ty)
+    if (unwrapped is SynType.Slice) return true
+    return unwrapped is SynType.Path && unwrapped.qself == null && unwrapped.path.isIdent("str")
 }
 
 private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: String?): String {

@@ -458,7 +458,7 @@ private object SynDelimiterOrTokenMacroRule : BuiltinMacroCallRule("Token", "par
     }
 }
 
-private object InlineHostMacroRule : BuiltinMacroCallRule("cpp", "c") {
+private object InlineHostMacroRule : BuiltinMacroCallRule("cpp", "c", "inline_c") {
     override fun render(ctx: MacroInvocationContext): String {
         val emitter = ctx.emitter
         val inlineCall =

@@ -417,9 +417,12 @@ internal class FfiInteropCollector(
     private val recordedImportLines = linkedSetOf<String>()
     internal val localDeclaredTypeNames = linkedSetOf<String>()
     private val usedWrapperSymbolNames = linkedSetOf<String>()
+    private val hoistedExpectDeclarations = mutableListOf<String>()
+    private val allocatedHoistedExpectNames = linkedSetOf<String>()
     internal var usesCppLanguage = false
     private var inlineCounter = 0
     private var renderedInlineExpectCount = 0
+    private var renderedHoistedExpectCount = 0
 
     init {
         extractHeaderCommentsFromSource(source, explicitHeaders)
@@ -662,7 +665,7 @@ internal class FfiInteropCollector(
     ): String? {
         val lastSeg = mac.path.segments.last() ?: return null
         val macroName = lastSeg.ident.toString()
-        if (macroName != "cpp" && macroName != "c") return null
+        if (macroName != "cpp" && macroName != "c" && macroName != "inline_c") return null
         val parsed = InlineCMacroTokenParser(source, mac.tokens).parse(isCpp = macroName == "cpp") ?: return null
         if (parsed.isCpp || looksLikeCppCode(parsed.rawBody)) {
             usesCppLanguage = true
@@ -728,14 +731,43 @@ internal class FfiInteropCollector(
         return "$helperKtName($callArgs)"
     }
 
+    fun allocateHoistedExpectName(
+        enclosingFnKotlinName: String?,
+        baseKotlinName: String,
+        existingScopeNames: Set<String>,
+    ): String {
+        val cleanBase = baseKotlinName.removePrefix("extern")
+        val pascalBase = cleanBase.replaceFirstChar { it.uppercaseChar() }
+        val prefix = enclosingFnKotlinName?.takeIf { it.isNotEmpty() }
+        val seed = if (prefix != null) "${prefix}Extern$pascalBase" else "extern$pascalBase"
+        var candidate = seed
+        var suffix = 2
+        while (candidate in existingScopeNames ||
+            candidate in localDeclaredTypeNames ||
+            !allocatedHoistedExpectNames.add(candidate)
+        ) {
+            candidate = "$seed$suffix"
+            suffix++
+        }
+        return candidate
+    }
+
+    fun recordHoistedExpectDeclaration(declaration: String) {
+        hoistedExpectDeclarations += declaration
+    }
+
     fun renderInlineExpectDeclarations(): List<String> {
+        val pendingHoisted = hoistedExpectDeclarations.subList(renderedHoistedExpectCount, hoistedExpectDeclarations.size).toList()
+        renderedHoistedExpectCount = hoistedExpectDeclarations.size
         val pending = inlineFunctions.subList(renderedInlineExpectCount, inlineFunctions.size)
         renderedInlineExpectCount = inlineFunctions.size
-        return pending.map { fn ->
-            val paramsStr = formatKotlinActualParamsSig(fn.params, isVariadic = false)
-            val retSuffix = if (fn.returnBridgeKind == CAbiBridgeKind.VOID) "" else ": ${fn.kotlinReturnType}"
-            "${fn.visibilityPrefix}expect fun ${fn.kotlinName}($paramsStr)$retSuffix"
-        }
+        val renderedInline =
+            pending.map { fn ->
+                val paramsStr = formatKotlinActualParamsSig(fn.params, isVariadic = false)
+                val retSuffix = if (fn.returnBridgeKind == CAbiBridgeKind.VOID) "" else ": ${fn.kotlinReturnType}"
+                "${fn.visibilityPrefix}expect fun ${fn.kotlinName}($paramsStr)$retSuffix"
+            }
+        return pendingHoisted + renderedInline
     }
 
     fun emitCompanionFiles(): List<CompanionInteropFile> {
@@ -791,6 +823,9 @@ internal class FfiInteropCollector(
                 buildJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName),
             ),
             file("${cSymbolPrefix}_bindings.cpp", CompanionInteropKind.NapiCppSource, buildNapiCppSourceContent(cinteropStemSnake)),
+            file("package.json", CompanionInteropKind.NapiDistFile, buildNapiPackageJsonContent(ffiModName)),
+            file("binding.gyp", CompanionInteropKind.NapiDistFile, buildNapiBindingGypContent(ffiModName, cSymbolPrefix)),
+            file("index.js", CompanionInteropKind.NapiDistFile, buildNapiIndexJsContent(ffiModName)),
             file(
                 "${localStemPascal}WasmJsActuals.kt",
                 CompanionInteropKind.WasmJsKotlinActuals,
@@ -991,6 +1026,11 @@ internal class FfiInteropCollector(
             buildList {
                 add("ConstPtr" to "$coreNs.ptr")
                 add("MutPtr" to "$coreNs.ptr")
+                add("RustMutableReference" to "$coreNs.mem")
+                add("F16" to coreNs)
+                add("F128" to coreNs)
+                add("I128" to coreNs)
+                add("U128" to coreNs)
                 add("CVoid" to cVoidPkg)
                 if (!headerContext.rawAbiMode) {
                     for (ffiSym in CoreIntrinsicLowering.STDLIB_CORE_FFI_SYMBOLS.values.distinct()) {
@@ -1124,6 +1164,10 @@ internal class FfiInteropCollector(
 
     internal fun renderPointerParamToLong(param: InteropParamSpec): String {
         val ktType = param.kotlinType
+        val simpleKt = ktType.substringAfterLast('.')
+        if (simpleKt.startsWith("RustMutableReference")) {
+            return "${param.kotlinName}.pointer.rawAddress"
+        }
         val nonNullNumeric = if (!ktType.endsWith("?")) resolveNumericKind(ktType) else null
         if (headerContext.rawAbiMode || ktType == "Long" || nonNullNumeric != null) {
             return if (ktType == "Long" || nonNullNumeric == NumericKind.I64) param.kotlinName else "${param.kotlinName}.toLong()"
@@ -1183,6 +1227,11 @@ internal class FfiInteropCollector(
                 val elemIdent = elem.unqualifiedPath()?.lastCleanIdent()
                 return pointeeBridgeKind(unwrapped.mutability is PointerMutability.Mut, elemIdent)
             }
+            if (unwrapped is SynType.Reference) {
+                val elem = unwrapTypeAliases(unwrapped.elem, resolveTypeAliasTarget, POINTEE_STOP_IDENTS)
+                val elemIdent = elem.unqualifiedPath()?.lastCleanIdent()
+                return pointeeBridgeKind(unwrapped.mutability != null, elemIdent)
+            }
             var unwrappedPathIdent: String? = null
             if (unwrapped is SynType.Path && unwrapped.qself == null) {
                 val lastSeg = unwrapped.path.segments.last()
@@ -1228,6 +1277,7 @@ internal class FfiInteropCollector(
                     when {
                         simpleType == "ConstPtr" || simpleType.startsWith("ConstPtr<") ||
                             simpleType == "MutPtr" || simpleType.startsWith("MutPtr<") ||
+                            simpleType.startsWith("RustMutableReference") ||
                             renderedKotlinType.endsWith("?") -> CAbiBridgeKind.OPAQUE_PTR
                         simpleType.startsWith("Cfn") ||
                             simpleType.endsWith("Callback") ||
@@ -1504,7 +1554,7 @@ internal fun looksLikeCppCode(code: String): Boolean =
     CHostPreambleTokenScanner(code).hasCppConstructs()
 
 internal fun computeStemSnake(headerContext: FileHeaderContext): String {
-    val rawRel = headerContext.portLintSourcePath
+    val rawRel = headerContext.portLintSourcePath ?: headerContext.sourceFilePath
     if (!rawRel.isNullOrBlank()) {
         val fileName = rawRel.replace('\\', '/').substringAfterLast('/')
         val stem = fileName.removeSuffix(".rs").removeSuffix(".RS")
@@ -1519,19 +1569,26 @@ internal fun computeStemSnake(headerContext: FileHeaderContext): String {
 
 internal fun computeCInteropStemSnake(headerContext: FileHeaderContext): String {
     val stem = computeStemSnake(headerContext)
-    if (headerContext.currentRelativeSourceDir.isNullOrEmpty() && !headerContext.portLintSourcePath.isNullOrBlank()) {
+    val rootNs = headerContext.rootProjectNamespace?.trim()?.removeSuffix(".")
+    val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+    val isMultiCrateSubproject = !rootNs.isNullOrEmpty() && !projNs.isNullOrEmpty() && projNs.startsWith("$rootNs.")
+    if (!isMultiCrateSubproject && !headerContext.isBatchCrateOutput && !headerContext.isModuleRootSource) {
         return stem
     }
-    val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+    val anchorNs = if (isMultiCrateSubproject) rootNs else projNs
     val pkg = headerContext.packageName?.trim()?.removeSuffix(".")
-    if (!projNs.isNullOrEmpty() && !pkg.isNullOrEmpty() && pkg.startsWith("$projNs.")) {
-        val relSnake =
+    if (!anchorNs.isNullOrEmpty() && !pkg.isNullOrEmpty() && pkg.startsWith("$anchorNs.")) {
+        val segs =
             pkg
-                .removePrefix("$projNs.")
+                .removePrefix("$anchorNs.")
                 .split('.')
                 .filter { it.isNotEmpty() }
-                .joinToString("_") { sanitizeCSymbolPart(it) }
-        if (relSnake.isNotEmpty()) {
+                .map { sanitizeCSymbolPart(it) }
+        if (segs.isNotEmpty()) {
+            if (stem.isNotEmpty() && segs.last().replace("_", "") == stem.replace("_", "")) {
+                return (segs.dropLast(1) + stem).joinToString("_")
+            }
+            val relSnake = segs.joinToString("_")
             return if (stem.isNotEmpty() && relSnake != stem && !relSnake.endsWith("_$stem")) "${relSnake}_$stem" else relSnake
         }
     }
@@ -1553,7 +1610,7 @@ internal fun computeFfiModuleNameLower(headerContext: FileHeaderContext): String
 internal fun computeCSymbolPrefix(headerContext: FileHeaderContext): String {
     val stem = computeCInteropStemSnake(headerContext)
     val cleanNs = sanitizeCSymbolPart(resolveNamespaceTailSegment(headerContext))
-    return if (cleanNs == stem) cleanNs else "${cleanNs}_$stem"
+    return if (cleanNs == stem || stem.startsWith("${cleanNs}_")) stem else "${cleanNs}_$stem"
 }
 
 private fun resolveNamespaceTailSegment(headerContext: FileHeaderContext): String =
@@ -1814,3 +1871,141 @@ internal fun sortImportsForKtlint(imports: Collection<String>): List<String> =
             { it.removePrefix("import ").trim().replace("`", "") },
         ),
     )
+
+internal fun buildNapiPackageJsonContent(ffiModName: String): String =
+    """
+    {
+      "name": "@kotlinmania/$ffiModName-native-bindings",
+      "version": "0.1.0",
+      "description": "N-API C++ addon providing native FFI bindings for Kotlin/JS and Kotlin/WASM targets",
+      "main": "index.js",
+      "dependencies": {
+        "node-addon-api": "^8.0.0"
+      },
+      "gypfile": false
+    }
+    """.trimIndent() + "\n"
+
+internal fun buildNapiBindingGypContent(
+    ffiModName: String,
+    cSymbolPrefix: String,
+): String =
+    """
+    {
+      "targets": [
+        {
+          "target_name": "${ffiModName}_native",
+          "sources": [
+            "../src/${cSymbolPrefix}_bindings.cpp"
+          ],
+          "include_dirs": [
+            "<!@(node -p \"require('node-addon-api').include\")"
+          ],
+          "dependencies": [
+            "<!(node -p \"require('node-addon-api').gyp\")"
+          ],
+          "cflags!": [ "-fno-exceptions" ],
+          "cflags_cc!": [ "-fno-exceptions" ],
+          "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
+          "conditions": [
+            [
+              "OS=='linux'",
+              {
+                "libraries": [ "-lm" ]
+              }
+            ]
+          ],
+          "xcode_settings": {
+            "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
+            "CLANG_CXX_LIBRARY": "libc++",
+            "MACOSX_DEPLOYMENT_TARGET": "11.0"
+          }
+        }
+      ]
+    }
+    """.trimIndent() + "\n"
+
+internal fun buildNapiIndexJsContent(ffiModName: String): String {
+    val binNames =
+        buildList {
+            add("${ffiModName}_native.node")
+            if (ffiModName.startsWith("lib") && ffiModName.length > 3) {
+                add("${ffiModName.substring(3)}_native.node")
+            }
+        }
+    val candidateLines =
+        listOf("Release", "Debug")
+            .flatMap { cfg -> binNames.map { bin -> "    './build/$cfg/$bin'," } }
+            .joinToString("\n")
+    return """
+        const candidates = [
+        $candidateLines
+        ];
+        let loaded = null;
+        let lastErr = null;
+        for (const candidate of candidates) {
+            try {
+                loaded = require(candidate);
+                break;
+            } catch (err) {
+                lastErr = err;
+            }
+        }
+        if (!loaded) {
+            throw new Error('Could not load ${ffiModName}_native addon: ' + (lastErr ? lastErr.message : 'not found'));
+        }
+        module.exports = loaded;
+        """.trimIndent() + "\n"
+}
+
+public fun resolveCompanionOutputPath(
+    targetKotlinPath: String,
+    companion: CompanionInteropFile,
+): String {
+    val normalizedTarget = targetKotlinPath.replace('\\', '/')
+    for (commonMarker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
+        val markerIdx =
+            when {
+                normalizedTarget.startsWith(commonMarker) -> 0
+                normalizedTarget.contains("/$commonMarker") -> normalizedTarget.lastIndexOf("/$commonMarker") + 1
+                else -> -1
+            }
+        if (markerIdx >= 0) {
+            val projectRootPrefix = normalizedTarget.substring(0, markerIdx)
+            val afterKotlin = normalizedTarget.substring(markerIdx + commonMarker.length)
+            val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
+            val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
+            return when (companion.kind) {
+                is CompanionInteropKind.CommonKotlinSupport -> "${projectRootPrefix}src/common/commonMain/kotlin/$relKtPath"
+                is CompanionInteropKind.CInteropDef,
+                is CompanionInteropKind.CHeader,
+                is CompanionInteropKind.CSource,
+                is CompanionInteropKind.CppSource,
+                is CompanionInteropKind.AsmSource,
+                -> "${projectRootPrefix}src/native/interop/cinterop/${companion.relativePath}"
+                is CompanionInteropKind.NativeKotlinActuals -> "${projectRootPrefix}src/native/nativeMain/kotlin/$relKtPath"
+                is CompanionInteropKind.JvmKotlinActuals -> "${projectRootPrefix}src/jvm/jvmMain/kotlin/$relKtPath"
+                is CompanionInteropKind.AndroidKotlinActuals -> "${projectRootPrefix}src/android/jvm/androidMain/kotlin/$relKtPath"
+                is CompanionInteropKind.JniCSource -> "${projectRootPrefix}src/jvm/jvmMain/c/${companion.relativePath}"
+                is CompanionInteropKind.JsKotlinActuals -> "${projectRootPrefix}src/js/jsMain/kotlin/$relKtPath"
+                is CompanionInteropKind.NapiCppSource -> {
+                    val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+                    "${projectRootPrefix}src/js/node-$ffiMod/src/${companion.relativePath}"
+                }
+                is CompanionInteropKind.NapiDistFile -> {
+                    val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+                    "${projectRootPrefix}src/js/node-$ffiMod/dist/${companion.relativePath}"
+                }
+                is CompanionInteropKind.WasmJsKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmJsMain/kotlin/$relKtPath"
+                is CompanionInteropKind.WasmWasiKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmWasiMain/kotlin/$relKtPath"
+            }
+        }
+    }
+    val parentDir = normalizedTarget.substringBeforeLast('/', missingDelimiterValue = "")
+    val subRel =
+        when (companion.kind) {
+            is CompanionInteropKind.NapiDistFile -> "node-${companion.ffiModuleName.ifEmpty { "ffi" }}/dist/${companion.relativePath}"
+            else -> companion.relativePath
+        }
+    return if (parentDir.isEmpty()) subRel else "$parentDir/$subRel"
+}

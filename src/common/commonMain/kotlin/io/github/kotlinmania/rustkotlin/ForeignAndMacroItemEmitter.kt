@@ -593,36 +593,43 @@ internal sealed class ForeignFnEmissionStrategy {
         }
     }
 
-    object LocalScope : ForeignFnEmissionStrategy() {
+    object HoistedLocalExtern : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
             if (!ctx.isLocalItem) return null
             val emitter = ctx.emitter
-            val localSig = ctx.sig.replaceFirst("expect fun ", "fun ")
+            val collector = emitter.ffiCollector
+            val hoistedName =
+                collector.allocateHoistedExpectName(
+                    enclosingFnKotlinName = emitter.currentEnclosingFunctionName,
+                    baseKotlinName = ctx.fnName,
+                    existingScopeNames = emitter.topLevelSignatureCounts.keys,
+                )
             val retSynTy = extractReturnSynType(ctx.foreign.sig.output)
-            val retBaseSimple = ctx.retRendered.simpleKotlinTypeName()
-            val isReturnStructWithFields =
-                ctx.retDefault.endsWith("()") &&
-                    (
-                        retBaseSimple in emitter.inspector.tupleStructArityByType ||
-                            emitter.inspector.structFieldSynTypesByType[retBaseSimple]?.isNotEmpty() == true ||
-                            retBaseSimple in emitter.headerContext.externalCrateTupleStructArity ||
-                            emitter.scopedAbiKeysForRenderedType(retBaseSimple).any { k ->
-                                "$k.value" in emitter.headerContext.crateStructFieldTypes ||
-                                    "$k.field0" in emitter.headerContext.crateStructFieldTypes
-                            }
-                    )
-            val localBody =
-                when {
-                    ctx.retRendered == "Unit" -> "{}"
-                    (ctx.retDefault.startsWith("null as ") || ctx.retDefault.startsWith("error(") || isReturnStructWithFields) &&
-                        retSynTy != null -> {
-                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                        val layoutExpr = CoreIntrinsicLowering.resolveTypeLayoutExpression(retSynTy, null, emitter)
-                        "= ${CoreIntrinsicLowering.renderZeroedLayoutReadExpression(layoutExpr, "$coreNs.intrinsics", emitter)}"
-                    }
-                    else -> "= ${ctx.retDefault}"
-                }
-            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$localSig $localBody"
+            collector.recordForeignFunction(
+                visibilityPrefix = "internal ",
+                kotlinName = hoistedName,
+                rawRustName = ctx.rawFnName,
+                attrs = ctx.foreign.attrs,
+                params = ctx.interopParams,
+                kotlinReturnType = ctx.retRendered,
+                returnSynType = retSynTy,
+                isVariadic = ctx.foreign.sig.variadic != null,
+                returnDefaultExpr = ctx.retDefault,
+                linkLibrary = ctx.modLinkLibrary,
+            )
+            val hoistedExpectDecl =
+                "internal " +
+                    ctx.sig
+                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $hoistedName(")
+                        .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
+            collector.recordHoistedExpectDeclaration(hoistedExpectDecl)
+            val localSig = ctx.sig.replaceFirst("expect fun ", "fun ")
+            val callArgs =
+                buildList {
+                    for (p in ctx.interopParams) add(p.kotlinName)
+                    if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
+                }.joinToString(", ")
+            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$localSig = $hoistedName($callArgs)"
         }
     }
 
@@ -647,7 +654,7 @@ internal sealed class ForeignFnEmissionStrategy {
 
     companion object {
         private val STRATEGIES: List<ForeignFnEmissionStrategy> =
-            listOf(RustAllocShim, LocalScope, CollectedExtern)
+            listOf(RustAllocShim, HoistedLocalExtern, CollectedExtern)
 
         fun emit(ctx: ForeignFnRenderContext): String =
             STRATEGIES.firstNotNullOf { it.tryRender(ctx) }
@@ -659,7 +666,7 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
     indent: String,
     isLocalItem: Boolean = false,
 ): String {
-    val modLinkLibrary = if (!isLocalItem) ffiCollector.recordForeignModAttributes(item.attrs) else null
+    val modLinkLibrary = ffiCollector.recordForeignModAttributes(item.attrs)
     val modComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
     val out = mutableListOf<String>()
     val localForeignSignatures = linkedMapOf<String, Int>()
@@ -766,20 +773,46 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
     val defaultExpr = renderFallbackDefaultForRenderedType(ty)
     val isUnstableAllocMarker =
         rawIdent == "__rust_no_alloc_shim_is_unstable" || rawIdent == "__rust_no_alloc_shim_is_unstable_v2"
-    return if (isUnstableAllocMarker || isLocalItem) {
-        "$stTrivia$doc$indent$vis$kw $name: $ty = $defaultExpr"
-    } else {
-        ffiCollector.recordForeignStatic(
-            visibilityPrefix = vis,
-            kotlinName = name,
-            rawRustName = rawIdent,
-            attrs = foreign.attrs,
-            synType = foreign.ty,
-            kotlinType = ty,
-            isMutable = isMut,
-            defaultExpr = defaultExpr,
-        )
-        "$stTrivia$doc$indent${vis}expect $kw $name: $ty"
+    return when {
+        isUnstableAllocMarker -> "$stTrivia$doc$indent$vis$kw $name: $ty = $defaultExpr"
+        isLocalItem -> {
+            val hoistedName =
+                ffiCollector.allocateHoistedExpectName(
+                    enclosingFnKotlinName = currentEnclosingFunctionName,
+                    baseKotlinName = name,
+                    existingScopeNames = topLevelSignatureCounts.keys,
+                )
+            ffiCollector.recordForeignStatic(
+                visibilityPrefix = "internal ",
+                kotlinName = hoistedName,
+                rawRustName = rawIdent,
+                attrs = foreign.attrs,
+                synType = foreign.ty,
+                kotlinType = ty,
+                isMutable = isMut,
+                defaultExpr = defaultExpr,
+            )
+            ffiCollector.recordHoistedExpectDeclaration("internal expect $kw $hoistedName: $ty")
+            if (isMut) {
+                inspector.declaredConstNames[rawIdent] = hoistedName
+                ""
+            } else {
+                "$stTrivia$doc${indent}val $name: $ty = $hoistedName"
+            }
+        }
+        else -> {
+            ffiCollector.recordForeignStatic(
+                visibilityPrefix = vis,
+                kotlinName = name,
+                rawRustName = rawIdent,
+                attrs = foreign.attrs,
+                synType = foreign.ty,
+                kotlinType = ty,
+                isMutable = isMut,
+                defaultExpr = defaultExpr,
+            )
+            "$stTrivia$doc$indent${vis}expect $kw $name: $ty"
+        }
     }
 }
 
