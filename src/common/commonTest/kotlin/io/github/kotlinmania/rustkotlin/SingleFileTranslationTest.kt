@@ -34,9 +34,10 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source, FileHeaderContext(portLintSourcePath = "epoch.rs"))
-        assertContains(result.text, "(this.data + 2uL)")
-        assertContains(result.text, "(this.data - (rhs.data and 1uL.inv())).toLong() shr 1")
-        assertFalse(result.text.contains("wrappingAdd("))
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.num.wrappingAdd")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.num.wrappingSub")
+        assertContains(result.text, "this.data.wrappingAdd(2uL)")
+        assertContains(result.text, "this.data.wrappingSub(rhs.data and 1uL.inv()).toLong() shr 1")
     }
 
     @Test fun completeFunctionTranslationReadsAndWritesExactlyOneNamedFile() {

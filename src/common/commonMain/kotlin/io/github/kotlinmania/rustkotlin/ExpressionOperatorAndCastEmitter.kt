@@ -398,7 +398,11 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                     currentEnclosingReturnSynType !is SynType.Reference &&
                     currentEnclosingReturnSynType !is SynType.Ptr &&
                     currentEnclosingReturnRenderedType == selfTypeName &&
-                    baseSelf.substringAfterLast('.') == "Span"
+                    baseSelf.substringAfterLast('.').let { selfSimple ->
+                        selfSimple !in inspector.declaredTypeNames &&
+                            selfSimple !in KOTLIN_JVM_VALUE_TYPES &&
+                            selfSimple != "String"
+                    }
                 ) {
                     return "this.clone()"
                 }
@@ -512,9 +516,7 @@ internal fun KotlinJ2KEmitter.renderExprRawAddr(expr: Expr.RawAddr, indent: Stri
         // value, just as for the addr_of!/addr_of_mut! macro forms.
         val callee = if (expr.mutability is PointerMutability.Mut) "addrOfMut" else "addrOf"
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        if (("core" in headerContext.crateNamespaces || headerContext.packageName?.startsWith(coreNs) == true) &&
-            headerContext.packageName != "$coreNs.mem"
-        ) {
+        if (headerContext.packageName != "$coreNs.mem") {
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.$callee")
         }
         "$callee(${renderExpr(expr.expr, indent, selfTypeName)})"

@@ -1606,19 +1606,15 @@ private class KotlinImportPathResolver(
     }
 
     private fun resolveEffectiveExternalCrateKey(root: String, rawCrateKey: String): String {
-        val pkg = headerContext.packageName
-        val isSelfProcMacro2 =
-            headerContext.projectNamespace == "io.github.kotlinmania.procmacro2" ||
-                pkg == "io.github.kotlinmania.procmacro2" ||
-                pkg?.startsWith("io.github.kotlinmania.procmacro2.") == true
         if (headerContext.projectGroup != "io.github.kotlinmania") return rawCrateKey
-        return when {
-            root == "proc_macro" && !isSelfProcMacro2 && headerContext.crateNamespaces["procmacro"] == null -> "procmacro2"
-            root == "serde_derive" && headerContext.crateNamespaces["serdederive"] == null -> "serderive"
-            root == "serde_derive_internals" && headerContext.crateNamespaces["serdederiveinternals"] == null ->
-                "serderive.internals"
-            else -> rawCrateKey
+        val aliasTarget = activeRules().map("defaultKotlinmaniaCrateAliases")[root] ?: return rawCrateKey
+        if (headerContext.crateNamespaces[rawCrateKey] != null) return rawCrateKey
+        val targetNs = "io.github.kotlinmania.$aliasTarget"
+        val pkg = headerContext.packageName
+        if (headerContext.projectNamespace == targetNs || pkg == targetNs || pkg?.startsWith("$targetNs.") == true) {
+            return rawCrateKey
         }
+        return aliasTarget
     }
 
     private fun resolveConfiguredExternalCrateUsePath(

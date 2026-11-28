@@ -1032,6 +1032,9 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
 }
 
 private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
+    private val FMT_DEBUG_BUILDER_TYPES: Set<String>
+        get() = activeRules().map("fmtDebugBuilderReturns").values.toSet()
+
     override fun tryRender(ctx: TypePathLoweringContext): String? {
         val emitter = ctx.emitter
         val rawName = ctx.rawName
@@ -1057,17 +1060,22 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                 (rawName == "Result" || rawName == "Error") &&
                     emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") != true ->
                     return "Unit"
-                (rawName == "DebugStruct" || rawName == "DebugTuple") && rawName !in emitter.inspector.declaredTypeNames ->
+                rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames ->
                     return rawName
             }
         }
         if (ctx.rawSegments.size == 1 && ctx.lastSeg.arguments is PathArguments.None) {
-            if ((rawName == "DebugStruct" || rawName == "DebugTuple") && rawName !in emitter.inspector.declaredTypeNames) {
+            if (rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames) {
                 return rawName
             }
         }
-        if (rawName == "ThreadId" && "ThreadId" !in emitter.inspector.declaredTypeNames) {
-            return "Any"
+        if (!emitter.headerContext.rawAbiMode &&
+            ctx.lastSeg.arguments is PathArguments.None &&
+            rawName == "ThreadId" &&
+            "ThreadId" !in emitter.inspector.declaredTypeNames
+        ) {
+            val stdNs = CoreIntrinsicLowering.resolveStdNamespace(emitter.headerContext)
+            return emitter.bindOrQualifyResolvedCrossSymbol("$stdNs.thread.id.ThreadId")
         }
         if (emitter.headerContext.rawAbiMode || ctx.lastSeg.arguments !is PathArguments.None) return null
 

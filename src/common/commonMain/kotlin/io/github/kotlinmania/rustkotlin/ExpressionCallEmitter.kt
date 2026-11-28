@@ -111,10 +111,6 @@ internal class CallLoweringContext(
     private fun registerPrimitiveConvertImportIfNeeded(plainCalleeBase: String) {
         if (nonUnitArgs.size != 1) return
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-        val hasCore =
-            "core" in emitter.headerContext.crateNamespaces ||
-                emitter.headerContext.packageName?.startsWith(coreNs) == true
-        if (!hasCore) return
         val cbParts = plainCalleeBase.split('.')
         val matchedPrimParts =
             when {
@@ -268,7 +264,11 @@ internal class CallLoweringContext(
         val isTransmuteOrDefaultCall = innerArgLeaf in setOf("transmute", "transmute_unchecked", "default")
         val isConversionMethodArg =
             unwrappedArg is Expr.MethodCall &&
-                unwrappedArg.method.toString().removePrefix("r#") in setOf("into", "try_into", "sve_into")
+                run {
+                    val mName = unwrappedArg.method.toString().removePrefix("r#")
+                    mName in setOf("into", "try_into") ||
+                        (unwrappedArg.args.isEmpty() && emitter.hasCollidingParameterizedTraitImpls(mName))
+                }
         val isTransmuteOrConversionArg = isTransmuteOrDefaultCall || isConversionMethodArg
         val paramParseTarget =
             resolveExplicitParamParseTarget(paramSynTy, unwrappedArg, rawCallSegs, isTransmuteOrConversionArg)
@@ -701,7 +701,6 @@ private fun tryRenderDeclarativeCalleeRules(
 
     fun checkGuard(guard: String): Boolean =
         when (guard) {
-            "coreActive" -> "core" in emitter.headerContext.crateNamespaces
             "taggedCoreResult" -> emitter.usesTaggedCoreResult()
             "fmtStringBuilderArg0" ->
                 argCount > 0 && emitter.isFmtStringBuilderReceiver(ctx.nonUnitArgs[0], neutralArg(0), ctx.selfTypeName)
@@ -777,11 +776,6 @@ private fun tryRenderDeclarativeCalleeRules(
                         val innerArg = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
                         val targetArg = if (innerArg is Expr.Reference) innerArg.expr else ctx.nonUnitArgs[0]
                         emitter.renderExpr(targetArg, ctx.indent, ctx.selfTypeName)
-                    }
-                    "byteSwapArg0" -> {
-                        val a0 = arg(0)
-                        val swapKind = rule.byteSwapKind
-                        if (swapKind == null) a0 else renderPrimitiveByteSwapExpr(a0, swapKind)
                     }
                     else -> null
                 }
@@ -1124,6 +1118,31 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
             currentExpectedParseTargetType = savedParseTarget
         }
     }
+    if (primRaw == "f32" || primRaw == "f64") {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val fPkg = "$coreNs.num.$primRaw"
+        val rawCallMethod =
+            (unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                ?.path
+                ?.segments
+                ?.last()
+                ?.ident
+                ?.toString()
+                ?.removePrefix("r#")
+        val fn =
+            when (rawCallMethod) {
+                "from_be_bytes" -> "${primRaw}FromBeBytes"
+                "from_le_bytes" -> "${primRaw}FromLeBytes"
+                else -> "${primRaw}FromNeBytes"
+            }
+        if (headerContext.packageName != fPkg || currentEnclosingFunctionName != fn) {
+            if (headerContext.packageName != fPkg) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$fPkg.$fn")
+            }
+            val argRendered = renderUByteArrayArg(argExpr)
+            return "$fn($argRendered)"
+        }
+    }
     if (primRaw in setOf("u128", "U128", "i128", "I128", "f16", "F16", "f128", "F128")) {
         val argRendered = renderUByteArrayArg(argExpr)
         val fn = if (isBigEndian) "fromBeBytes" else "fromLeBytes"
@@ -1410,4 +1429,67 @@ internal fun KotlinJ2KEmitter.tryRenderSimdLaneVectorStaticCall(
         }
         else -> null
     }
+}
+
+internal fun KotlinJ2KEmitter.hasCollidingParameterizedTraitImpls(rawMethod: String): Boolean {
+    val owners = HashMap<String, Int>()
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        val traitPath = impl.traitPath?.path ?: continue
+        val lastSeg = traitPath.segments.last() ?: continue
+        if (lastSeg.arguments !is PathArguments.AngleBracketed) continue
+        val hasMethod =
+            impl.items.any { implItem ->
+                implItem is ImplItem.Fn &&
+                    implItem.sig.ident
+                        .toString()
+                        .removePrefix("r#") == rawMethod &&
+                    implItem.sig.inputs.size == 1 &&
+                    implItem.sig.inputs.first() is FnArg.Receiver
+            }
+        if (!hasMethod) continue
+        val owner = renderType(impl.selfType, null).headKotlinTypePath()
+        val count = (owners[owner] ?: 0) + 1
+        if (count >= 2) return true
+        owners[owner] = count
+    }
+    return false
+}
+
+internal fun KotlinJ2KEmitter.resolveDisambiguatedTraitArgMethodName(
+    recvSimple: String,
+    targetSimple: String,
+    rawMethod: String,
+): String? {
+    if (recvSimple !in inspector.attachableTypeNames) return null
+    val matching = ArrayList<Pair<io.github.kotlinmania.syn.Path, ImplItem.Fn>>()
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        val traitPath = impl.traitPath?.path ?: continue
+        if (renderType(impl.selfType, null).headKotlinTypePath() != recvSimple) continue
+        val fnItem =
+            impl.items.firstOrNull { implItem ->
+                implItem is ImplItem.Fn &&
+                    implItem.sig.ident
+                        .toString()
+                        .removePrefix("r#") == rawMethod &&
+                    implItem.sig.inputs.size == 1 &&
+                    implItem.sig.inputs.first() is FnArg.Receiver
+            } as? ImplItem.Fn ?: continue
+        matching += (traitPath to fnItem)
+    }
+    if (matching.size < 2) return null
+    val baseFn = rustMethodIdentToKotlin(rawMethod)
+    for ((idx, entry) in matching.withIndex()) {
+        val (traitPath, fnItem) = entry
+        val retSimple =
+            extractReturnSynType(fnItem.sig.output)
+                ?.let { renderType(it, recvSimple) }
+                ?.removeSuffix("?")
+                ?.simpleKotlinTypeName()
+        if (retSimple == targetSimple) {
+            return if (idx == 0) baseFn else disambiguateTraitArgCollisionFnName(baseFn, traitPath)
+        }
+    }
+    return if (recvSimple == targetSimple) "" else null
 }

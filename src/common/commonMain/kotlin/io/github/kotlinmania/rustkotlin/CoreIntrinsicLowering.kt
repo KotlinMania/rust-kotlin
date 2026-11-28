@@ -703,6 +703,7 @@ private object SimdIntrinsicFamilyRule : CoreIntrinsicFamilyRule() {
 public object CoreIntrinsicLowering {
     public const val DEFAULT_CORE_NAMESPACE: String = "io.github.kotlinmania.rustlang.core"
     public const val DEFAULT_ALLOC_NAMESPACE: String = "io.github.kotlinmania.rustlang.alloc"
+    public const val DEFAULT_STD_NAMESPACE: String = "io.github.kotlinmania.rustlang.std"
 
     public val STDLIB_CORE_FFI_SYMBOLS: Map<String, String>
         get() = activeRules().map("stdlibCoreFfiSymbols")
@@ -772,6 +773,9 @@ public object CoreIntrinsicLowering {
 
     public fun resolveAllocNamespace(headerContext: FileHeaderContext): String =
         resolveStdlibNamespace(headerContext, "alloc", DEFAULT_ALLOC_NAMESPACE)
+
+    public fun resolveStdNamespace(headerContext: FileHeaderContext): String =
+        resolveStdlibNamespace(headerContext, "std", DEFAULT_STD_NAMESPACE)
 
     public fun layoutConsumingTypeArgIndices(
         intrinsicName: String,
@@ -946,7 +950,6 @@ public object CoreIntrinsicLowering {
                 rawName !in emitter.inspector.declaredTopLevelFnRawNames
         if (isLayoutNewOrArray || isStdlibMemOrPtrFn) {
             if (isStdlibMemOrPtrFn &&
-                "core" in emitter.headerContext.crateNamespaces &&
                 penultName != "ptr" &&
                 rawName in setOf("size_of", "align_of", "size_of_val", "align_of_val")
             ) {

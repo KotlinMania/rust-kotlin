@@ -224,7 +224,6 @@ private class MacroInvocationContext(
                 ) { guard ->
                     when (guard) {
                         "rawAbiUnkinded" -> headerCtx.rawAbiMode && emitter.currentExpectedNumericKind == null
-                        "coreActive" -> "core" in headerCtx.crateNamespaces || headerCtx.packageName?.startsWith(coreNs) == true
                         else -> false
                     }
                 }
@@ -2180,7 +2179,6 @@ private class ExprPathResolutionEmitter(
                 baseMethodKt in inspector.instanceMethodsByType[ownerKt].orEmpty() &&
                     baseMethodKt !in inspector.companionMethodsByType[ownerKt].orEmpty()
             ) ||
-                (ownerKt == "PoisonError" && baseMethodKt == "intoInner") ||
                 (baseMethodKt in VALUE_POS_INSTANCE_CONV_METHODS && ownerKt !in inspector.declaredTypeNames)
         if (isInstanceMethodRef) return "{ it.$methodKt() }"
         if ('<' in methodKt) return "{ $ownerPath.$methodKt(it) }"

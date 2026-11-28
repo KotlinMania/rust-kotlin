@@ -269,7 +269,10 @@ class SerdeCorpusIntegrationTest {
             assertContains(threadKt, "internal open class ThreadBound<T>")
             assertContains(threadKt, "internal fun <T> new(value: T): ThreadBound<T>")
             assertContains(threadKt, "public open fun clone(): ThreadBound<T>")
-            assertContains(threadKt, "internal expect fun currentThreadBoundToken(): Any")
+            assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.current.currentId")
+            assertContains(threadKt, "import io.github.kotlinmania.rustlang.std.thread.id.ThreadId")
+            assertContains(threadKt, "currentId()")
+            assertFalse(threadKt.contains("expect fun currentThreadBoundToken"))
             assertContains(threadKt, "Send bound requires Copy")
             assertContains(threadKt, "Copy the bytes of T")
 

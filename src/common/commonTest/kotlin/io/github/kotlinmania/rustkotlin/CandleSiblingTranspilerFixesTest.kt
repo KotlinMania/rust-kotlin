@@ -208,9 +208,11 @@ class CandleSiblingTranspilerFixesTest {
         val kt = translateRustSourceToKotlin(recognizeRust(rust))
         assertFalse(kt.contains("for (n in dst)"), "Mutable slice loop must use indexed iteration:\n$kt")
         assertContains(kt, "dst[idx] =")
-        assertFalse(kt.contains(".toBe()"), "Primitive UInt.to_be() must lower to bitwise shifts:\n$kt")
-        assertFalse(kt.contains(".swapBytes()"), "Primitive UShort.swap_bytes() must lower to bitwise shifts:\n$kt")
-        assertContains(kt, "shl 24")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.toBe")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.wrappingAdd")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.swapBytes")
+        assertContains(kt, ".toBe().wrappingAdd(scale)")
+        assertContains(kt, ".swapBytes()")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "mutableSliceForLoop")
     }
 

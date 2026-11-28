@@ -121,9 +121,12 @@ class YamlRuleEngineTest {
         assertContains(kt, "MutableMap<String, List<UByte>>")
         assertContains(kt, "OnceCell<Int>")
         assertContains(kt, "MaybeUninit<ULong>")
-        assertContains(kt, "((ptr).rawAddress == 0L)")
-        assertContains(kt, "kmWriteBytes((ptr).rawAddress, (0).toUByte(), (4).toLong() * ")
-        assertContains(kt, "(((ptr).rawAddress - (other).rawAddress) / ")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.isNull")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.writeBytes")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.offsetFrom")
+        assertContains(kt, "!ptr.isNull()")
+        assertContains(kt, "ptr.writeBytes(0.toUByte(), 4, PrimitiveLayouts.U32)")
+        assertContains(kt, "ptr.offsetFrom((other).asConstPtr(), PrimitiveLayouts.U32)")
         assertContains(kt, "if (cond) 10 else 20")
         assertContains(kt, "(bits).toRawBits().toUInt()")
     }
@@ -351,7 +354,8 @@ class YamlRuleEngineTest {
         assertContains(kt, "(if (flag) 1uL else 0uL)")
         assertContains(kt, "valF32.toRawBits().toUInt()")
         assertContains(kt, "kmFloatToU64Unchecked(valF32).toUInt()")
-        assertContains(kt, "shl 24")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.swapBytes")
+        assertContains(kt, "punned.swapBytes()")
         assertContains(kt, "swapped.countOnes()")
 
         val finalEnumKt =

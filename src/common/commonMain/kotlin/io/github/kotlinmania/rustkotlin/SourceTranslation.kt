@@ -212,8 +212,6 @@ internal class KotlinJ2KEmitter(
     internal var closureLabelCounter: Int = 0
     internal var inExternAbiSignature: Boolean = false
     internal var inExternParamType: Boolean = false
-    internal var usesCurrentThreadToken: Boolean = false
-    internal var usesQuoteUnderlyingSpan: Boolean = false
     internal val aliasedUnderlyingSelfCalls: MutableMap<String, String> = linkedMapOf()
     internal var currentReceiverIsSharedBorrow: Boolean = false
     internal var currentReceiverIsMutBorrow: Boolean = false
@@ -370,9 +368,6 @@ internal class KotlinJ2KEmitter(
             }
         }
 
-        if (usesCurrentThreadToken && topLevelSignatureCounts["currentThreadBoundToken()"] == null) {
-            renderedItems.add(0, "internal expect fun currentThreadBoundToken(): Any")
-        }
         renderedItems.addAll(ffiCollector.renderInlineExpectDeclarations())
 
         val preMacroBodyEmpty =
@@ -955,11 +950,13 @@ private class KotlinFileImportSynthesizer(
             combinedExtraTypeImports += if (macroImp.startsWith("import ")) macroImp else "import $macroImp"
         }
 
-        val usesExternalCore =
-            "core" in headerContext.crateNamespaces ||
-                headerContext.packageName == activeCoreNs ||
-                headerContext.packageName?.startsWith("$activeCoreNs.") == true
+        val usesExternalCore = !headerContext.isDocExample
         val stdlibOverloadExtImports = hashSetOf<String>()
+        for (imp in combinedExtraTypeImports) {
+            if (isCoreOverloadableImport(imp, activeCoreNs)) {
+                stdlibOverloadExtImports += imp
+            }
+        }
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
             if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) &&
@@ -1227,22 +1224,22 @@ private class KotlinFileImportSynthesizer(
                 }
             }
         }
-        if (emitter.usesQuoteUnderlyingSpan) {
-            val quoteNs =
-                headerContext.crateNamespaces["quote"].nonBlankNormalizedNs()
-                    ?: headerContext.projectGroup.nonBlankNormalizedNs()?.let { "$it.quote" }
-            if (quoteNs != null && headerContext.packageName != quoteNs) {
-                extraImports += "import $quoteNs.span as quoteSpan"
-            }
-        }
         if (emitter.aliasedUnderlyingSelfCalls.isNotEmpty()) {
             val fallbackPkg = projNs ?: headerContext.packageName.nonBlankNormalizedNs()
-            if (fallbackPkg != null) {
-                for ((methodKt, aliasKt) in emitter.aliasedUnderlyingSelfCalls) {
-                    extraImports += "import $fallbackPkg.$methodKt as $aliasKt"
+            for ((aliasKt, targetSpec) in emitter.aliasedUnderlyingSelfCalls) {
+                val fqcn = if ('.' in targetSpec) targetSpec else fallbackPkg?.let { "$it.$targetSpec" }
+                if (fqcn != null) {
+                    extraImports += "import $fqcn as $aliasKt"
                 }
             }
         }
+    }
+
+    private fun isCoreOverloadableImport(line: String, activeCoreNs: String): Boolean {
+        val afterImport = line.removePrefix("import ").trim()
+        if (" as " in afterImport || !afterImport.startsWith("$activeCoreNs.")) return false
+        val simple = afterImport.substringAfterLast('.')
+        return simple.firstOrNull()?.isLowerCase() == true
     }
 
     private fun String?.nonBlankNormalizedNs(): String? =
