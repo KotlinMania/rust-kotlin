@@ -1364,7 +1364,10 @@ public fun ensureRustLangInLibsVersionsToml(
         val eqIdx = view.tokens.indexOfFirst { it is TomlLexToken.Equals }
         val strTok =
             if (eqIdx >= 0) {
-                view.tokens.drop(eqIdx + 1).filterIsInstance<TomlLexToken.StringLit>().firstOrNull()
+                view.tokens
+                    .drop(eqIdx + 1)
+                    .filterIsInstance<TomlLexToken.StringLit>()
+                    .firstOrNull()
             } else {
                 null
             }
