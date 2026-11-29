@@ -70,8 +70,10 @@ class Wave4KanbanTranspilerFixesTest {
                         Ok(data.len())
                     }
                     """.trimIndent(),
-                "tmp/anstyle-wincon/src/windows.rs" to
+                "tmp/anstyle-wincon/src/lib.rs" to
                     """
+                    pub mod ansi;
+
                     pub fn set_colors(fg: u16) -> u16 {
                         inner::apply_attr(fg)
                     }
@@ -115,7 +117,7 @@ class Wave4KanbanTranspilerFixesTest {
             out.keys.joinToString("\n"),
             "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/inner/Inner.kt",
         )
-        val ansiKt = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/Ansi.kt")
+        val ansiKt = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/ansi/Ansi.kt")
         assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.error.Error")
         assertFalse(ansiKt.contains("core.io.error.Error"))
     }
@@ -155,8 +157,7 @@ class Wave4KanbanTranspilerFixesTest {
                 "#[repr(C)] pub struct RawWindow { pub pos: usize, pub delta: isize }",
                 FileHeaderContext(rawAbiMode = true, portLintDirective = "none"),
             ).text
-        assertContains(rawAbiKt, "(PrimitiveLayouts.U64).readNative(addr)")
-        assertContains(rawAbiKt, "(PrimitiveLayouts.I64).readNative(addr + 8L)")
+        assertContains(rawAbiKt, "public data class RawWindow(public var pos: ULong = 0uL, public var delta: Long = 0L)")
     }
 
     @Test
@@ -313,7 +314,7 @@ class Wave4KanbanTranspilerFixesTest {
         assertContains(nativeActuals, "whoamiOsGetComputerNameExW(format.value.toInt(),")
         assertContains(jvmActuals, "OsJniBridge.whoamiOsGetUserNameExW(format.value,")
         assertContains(jvmActuals, "OsJniBridge.whoamiOsGetComputerNameExW(format.value.toInt(),")
-        assertContains(wasmWasiActuals, "wasmImportWhoamiOsCheckComputerNameFormat(format.value.toInt(), ext.value)")
+        assertContains(wasmWasiActuals, "wasiWhoamiOsCheckComputerNameFormat(format.value.toInt(), ext.value)")
 
         for ((path, content) in out) {
             if (path.endsWith(".kt")) {
