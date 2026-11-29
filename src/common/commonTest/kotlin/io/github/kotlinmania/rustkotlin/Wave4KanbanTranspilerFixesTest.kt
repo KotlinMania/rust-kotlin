@@ -304,8 +304,8 @@ class Wave4KanbanTranspilerFixesTest {
         assertContains(cHeader, "int32_t whoamiOsGetComputerNameExW(int32_t format, char* buf,")
         assertContains(nativeActuals, "whoamiOsGetUserNameExW(format.value,")
         assertContains(nativeActuals, "whoamiOsGetComputerNameExW(format.value.toInt(),")
-        assertContains(jvmActuals, "WhoamiOsJniBridge.whoamiOsGetUserNameExW(format.value,")
-        assertContains(jvmActuals, "WhoamiOsJniBridge.whoamiOsGetComputerNameExW(format.value.toInt(),")
+        assertContains(jvmActuals, "OsJniBridge.whoamiOsGetUserNameExW(format.value,")
+        assertContains(jvmActuals, "OsJniBridge.whoamiOsGetComputerNameExW(format.value.toInt(),")
         assertContains(wasmWasiActuals, "wasmImportWhoamiOsGetUserNameExW(format.value,")
         assertContains(wasmWasiActuals, "wasmImportWhoamiOsGetComputerNameExW(format.value.toInt(),")
 
