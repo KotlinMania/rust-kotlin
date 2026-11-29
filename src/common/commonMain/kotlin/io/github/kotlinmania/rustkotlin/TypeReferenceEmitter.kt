@@ -197,7 +197,14 @@ internal class CastExpressionLowering(
         }
         if (!emitter.headerContext.rawAbiMode) {
             val cleanLocalBase = localTy?.removeSuffix("?")
-            if (inner in emitter.currentNullableLocals || localTy?.endsWith("?") == true) {
+            val isLocalNullable =
+                (inner in emitter.currentNullableLocals || localTy?.endsWith("?") == true) &&
+                    inner !in emitter.currentSmartCastNonNullLocals
+            if (isLocalNullable) {
+                val nonNullLocalKind = cleanLocalBase?.let(emitter::resolveNumericKind)
+                if (nonNullLocalKind != null) {
+                    return emitter.convertNumericReceiver("($atomicRecv!!)", canonicalNumericTarget, nonNullLocalKind)
+                }
                 error("Cannot expose an address for $inner ($localTy): the Rust pointer requires address-bearing storage")
             }
             if (cleanLocalBase != null &&
@@ -216,6 +223,10 @@ internal class CastExpressionLowering(
                 return emitter.convertNumericReceiver("$atomicRecv.rawAddress", canonicalNumericTarget, NumericKind.I64)
             }
             if (fieldTy != null && fieldTy.endsWith("?")) {
+                val nonNullFieldKind = fieldTy.removeSuffix("?").let(emitter::resolveNumericKind)
+                if (nonNullFieldKind != null) {
+                    return emitter.convertNumericReceiver("($atomicRecv!!)", canonicalNumericTarget, nonNullFieldKind)
+                }
                 error("Cannot expose an address for $inner ($fieldTy): the Rust field requires address-bearing storage")
             }
         }

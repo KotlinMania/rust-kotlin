@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.Group
+import io.github.kotlinmania.procmacro2.Punct
 import io.github.kotlinmania.procmacro2.Spacing
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
@@ -324,21 +325,27 @@ private class SupplementaryCharLiteralRewriter(
  * bindings (`if let A | B = expr`), whereas `syn`'s `Pat::parse_single` expects parenthesized
  * OR-patterns (`if let (A | B) = expr`). Normalizing at the token-tree level preserves spans.
  */
-internal fun normalizeLetOrPatternsForSyn(stream: TokenStream): TokenStream {
+internal fun normalizeLetOrPatternsForSyn(
+    stream: TokenStream,
+    insideTraitBody: Boolean = false,
+): TokenStream {
     val trees = stream.toList()
     if (trees.isEmpty()) return stream
-    return SynTokenStreamNormalizer(trees).normalize()
+    return SynTokenStreamNormalizer(trees, insideTraitBody = insideTraitBody).normalize()
 }
 
 private val FN_MODIFIER_KEYWORDS = setOf("default", "const", "async", "unsafe", "extern")
+private val RAW_VERBATIM_MACRO_NAMES = setOf("stringify", "quote", "quote_spanned", "parse_quote", "parse_quote_spanned", "macro_rules")
 private val COMPOUND_EQ_PREFIX_CHARS = charArrayOf('=', '!', '<', '>', '+', '-', '*', '/', '%', '^', '&', '|')
 
 /**
  * Extensible [RustTokenCursor] subclass normalizing Rust 2021 unparenthesized `let A | B = ...`
- * OR-patterns, `final fn`, `super let`, and `[const]` inline bracket modifiers before `syn` parsing.
+ * OR-patterns, Rust 2015 `try!(...)` macro invocations and anonymous trait method parameters,
+ * `final fn`, `super let`, and `[const]` inline bracket modifiers before `syn` parsing.
  */
 internal open class SynTokenStreamNormalizer(
     trees: List<TokenTree>,
+    private val insideTraitBody: Boolean = false,
 ) : RustTokenCursor(trees) {
     open fun normalize(): TokenStream {
         val out = ArrayList<TokenTree>(size)
@@ -346,6 +353,24 @@ internal open class SynTokenStreamNormalizer(
         while (i < size) {
             val tt = trees[i]
             val ident = identAt(i)
+            val tryMatch = matchRust2015TryMacroAt(i)
+            if (tryMatch != null) {
+                val (bangIdx, argGrp, afterTryIdx) = tryMatch
+                val rawArgs = argGrp.stream().toList()
+                val trimmedArgs =
+                    if (rawArgs.isNotEmpty() && (rawArgs.last() as? TokenTree.Punct)?.value?.asChar() == ',') {
+                        rawArgs.dropLast(1)
+                    } else {
+                        rawArgs
+                    }
+                val normalizedInner = normalizeLetOrPatternsForSyn(TokenStream.fromTokenTrees(trimmedArgs))
+                val parenGroup = Group(Delimiter.Parenthesis, normalizedInner).also { it.setSpan(trees[i].span()) }
+                val questionPunct = Punct('?', Spacing.Alone).also { it.setSpan(trees[bangIdx].span()) }
+                out.add(TokenTree.Group(parenGroup))
+                out.add(TokenTree.Punct(questionPunct))
+                i = afterTryIdx
+                continue
+            }
             if (ident == "final" && isFinalFnModifierAt(i)) {
                 i++
                 continue
@@ -368,6 +393,56 @@ internal open class SynTokenStreamNormalizer(
                     continue
                 }
             }
+            if (ident == "trait" && identAt(i + 1) != null) {
+                val traitBraceIdx = findTraitBodyBraceIndex(i + 2)
+                if (traitBraceIdx != null) {
+                    for (k in i until traitBraceIdx) {
+                        val headerTok = trees[k]
+                        if (headerTok is TokenTree.Group) {
+                            val rebuilt =
+                                Group(headerTok.value.delimiter(), normalizeLetOrPatternsForSyn(headerTok.value.stream()))
+                                    .also { it.setSpan(headerTok.value.span()) }
+                            out.add(TokenTree.Group(rebuilt))
+                        } else {
+                            out.add(headerTok)
+                        }
+                    }
+                    val traitGrp = (trees[traitBraceIdx] as TokenTree.Group).value
+                    val rebuiltTraitBody =
+                        Group(
+                            traitGrp.delimiter(),
+                            normalizeLetOrPatternsForSyn(traitGrp.stream(), insideTraitBody = true),
+                        ).also { it.setSpan(traitGrp.span()) }
+                    out.add(TokenTree.Group(rebuiltTraitBody))
+                    i = traitBraceIdx + 1
+                    continue
+                }
+            }
+            if (insideTraitBody && ident == "fn" && identAt(i + 1) != null) {
+                val afterGenIdx =
+                    if (punctCharAt(i + 2) == '<') {
+                        skipBalancedAngles(i + 2) ?: (i + 2)
+                    } else {
+                        i + 2
+                    }
+                val paramGrp = groupAt(afterGenIdx, Delimiter.Parenthesis)
+                if (paramGrp != null) {
+                    for (k in i until afterGenIdx) {
+                        val sigTok = trees[k]
+                        if (sigTok is TokenTree.Group) {
+                            val rebuilt =
+                                Group(sigTok.value.delimiter(), normalizeLetOrPatternsForSyn(sigTok.value.stream()))
+                                    .also { it.setSpan(sigTok.value.span()) }
+                            out.add(TokenTree.Group(rebuilt))
+                        } else {
+                            out.add(sigTok)
+                        }
+                    }
+                    out.add(normalizeTraitFnParamsGroup(paramGrp))
+                    i = afterGenIdx + 1
+                    continue
+                }
+            }
             if (ident == "let") {
                 out.add(tt)
                 val patInfo = findLetPatternEndAndTopLevelOr(i + 1)
@@ -382,14 +457,141 @@ internal open class SynTokenStreamNormalizer(
                 continue
             }
             if (tt is TokenTree.Group) {
-                val rebuiltGroup = Group(tt.value.delimiter(), normalizeLetOrPatternsForSyn(tt.value.stream())).also { it.setSpan(tt.value.span()) }
-                out.add(TokenTree.Group(rebuiltGroup))
+                val isVerbatimMacroGroup =
+                    (punctCharAt(i - 1) == '!' && cleanIdentAt(i - 2) in RAW_VERBATIM_MACRO_NAMES) ||
+                        (punctCharAt(i - 2) == '!' && cleanIdentAt(i - 3) == "macro_rules")
+                if (isVerbatimMacroGroup) {
+                    out.add(tt)
+                } else {
+                    val rebuiltGroup = Group(tt.value.delimiter(), normalizeLetOrPatternsForSyn(tt.value.stream())).also { it.setSpan(tt.value.span()) }
+                    out.add(TokenTree.Group(rebuiltGroup))
+                }
             } else {
                 out.add(tt)
             }
             i++
         }
         return TokenStream.fromTokenTrees(out)
+    }
+
+    private fun matchRust2015TryMacroAt(idx: Int): Triple<Int, Group, Int>? {
+        val prevCh = punctCharAt(idx - 1)
+        if (prevCh == '.' || prevCh == ':') return null
+        if (prevCh == '!' && cleanIdentAt(idx - 2) == "macro_rules") return null
+        var k = idx
+        if (isDoubleColonAt(k)) k += 2
+        if (identAt(k) in setOf("std", "core") && isDoubleColonAt(k + 1)) {
+            k += 3
+        } else if (k != idx) {
+            return null
+        }
+        if (identAt(k) != "try" || punctCharAt(k + 1) != '!') return null
+        val grp = groupAt(k + 2) ?: return null
+        if (grp.delimiter() == Delimiter.None) return null
+        return Triple(k + 1, grp, k + 3)
+    }
+
+    private fun findTraitBodyBraceIndex(startIdx: Int): Int? {
+        var k = startIdx
+        var angleDepth = 0
+        while (k < size) {
+            val ch = punctCharAt(k)
+            if (ch == '<' && !(punctSpacingAt(k) == Spacing.Joint && punctCharAt(k + 1) in setOf('=', '<', '-'))) {
+                angleDepth++
+            } else if (ch == '>' && !isRArrowEndAt(k) && !(k > 0 && punctSpacingAt(k - 1) == Spacing.Joint && punctCharAt(k - 1) in setOf('=', '>'))) {
+                if (angleDepth > 0) angleDepth--
+            } else if (angleDepth == 0) {
+                if (ch == ';' || ch == '=') return null
+                if (groupAt(k, Delimiter.Brace) != null) return k
+            }
+            k++
+        }
+        return null
+    }
+
+    private fun normalizeTraitFnParamsGroup(paramGrp: Group): TokenTree.Group {
+        val rawTokens = paramGrp.stream().toList()
+        if (rawTokens.isEmpty()) return TokenTree.Group(paramGrp)
+        val clauses = splitTopLevelParamClauses(rawTokens)
+        val rebuilt = ArrayList<TokenTree>(rawTokens.size + clauses.size * 2)
+        for ((clauseTokens, commaTok) in clauses) {
+            if (clauseTokens.isNotEmpty()) {
+                val normalizedClause = normalizeLetOrPatternsForSyn(TokenStream.fromTokenTrees(clauseTokens)).toList()
+                val clauseCursor = RustTokenCursor(normalizedClause)
+                val bodyStart = clauseCursor.copyLeadingOuterAttributes(0, rebuilt)
+                val bodySlice = normalizedClause.subList(bodyStart, normalizedClause.size)
+                if (isRust2015AnonymousTraitParam(bodySlice)) {
+                    val anchorSpan = bodySlice.first().span()
+                    rebuilt.add(identTree("_", anchorSpan))
+                    rebuilt.add(TokenTree.Punct(Punct(':', Spacing.Alone).also { it.setSpan(anchorSpan) }))
+                }
+                rebuilt.addAll(bodySlice)
+            }
+            if (commaTok != null) rebuilt.add(commaTok)
+        }
+        val group = Group(Delimiter.Parenthesis, TokenStream.fromTokenTrees(rebuilt)).also { it.setSpan(paramGrp.span()) }
+        return TokenTree.Group(group)
+    }
+
+    private fun splitTopLevelParamClauses(tokens: List<TokenTree>): List<Pair<List<TokenTree>, TokenTree?>> {
+        val out = mutableListOf<Pair<List<TokenTree>, TokenTree?>>()
+        val cursor = RustTokenCursor(tokens)
+        var angleDepth = 0
+        var start = 0
+        for (idx in tokens.indices) {
+            val ch = cursor.punctCharAt(idx)
+            if (ch == '<' && !(cursor.punctSpacingAt(idx) == Spacing.Joint && cursor.punctCharAt(idx + 1) in setOf('=', '<', '-'))) {
+                angleDepth++
+            } else if (ch == '>' && !cursor.isRArrowEndAt(idx)) {
+                if (angleDepth > 0) angleDepth--
+            } else if (angleDepth == 0 && ch == ',') {
+                out += tokens.subList(start, idx).toList() to tokens[idx]
+                start = idx + 1
+            }
+        }
+        if (start < tokens.size) {
+            out += tokens.subList(start, tokens.size).toList() to null
+        }
+        return out
+    }
+
+    private fun isRust2015AnonymousTraitParam(bodySlice: List<TokenTree>): Boolean {
+        if (bodySlice.isEmpty()) return false
+        val c = RustTokenCursor(bodySlice)
+        // Variadic `...`
+        if (bodySlice.size == 3 && (0..2).all { c.punctCharAt(it) == '.' }) return false
+        // Macro invocation `mac!(...)`
+        if (bodySlice.size >= 3 && c.punctCharAt(bodySlice.size - 2) == '!' && c.groupAt(bodySlice.size - 1) != null) {
+            return false
+        }
+        // Shorthand `self`, `mut self`, `&self`, `&mut self`, `&'lt self`, `&'lt mut self`
+        var selfCheck = 0
+        if (c.punctCharAt(selfCheck) == '&') {
+            selfCheck++
+            if (c.isLifetimeAt(selfCheck)) selfCheck += 2
+        }
+        if (c.identAt(selfCheck) == "mut") selfCheck++
+        if (selfCheck == bodySlice.size - 1 && c.identAt(selfCheck) == "self") return false
+
+        // Any explicit `pat: Type` parameter contains a top-level single `:` outside `<...>`.
+        var angleDepth = 0
+        var i = 0
+        while (i < bodySlice.size) {
+            if (c.isDoubleColonAt(i)) {
+                i += 2
+                continue
+            }
+            val ch = c.punctCharAt(i)
+            if (ch == '<' && !(c.punctSpacingAt(i) == Spacing.Joint && c.punctCharAt(i + 1) in setOf('=', '<', '-'))) {
+                angleDepth++
+            } else if (ch == '>' && !c.isRArrowEndAt(i)) {
+                if (angleDepth > 0) angleDepth--
+            } else if (angleDepth == 0 && ch == ':') {
+                return false
+            }
+            i++
+        }
+        return true
     }
 
     protected fun isFinalFnModifierAt(finalIdx: Int): Boolean {

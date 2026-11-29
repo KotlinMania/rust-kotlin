@@ -550,7 +550,12 @@ private fun tryAstTranslateAsFile(
     val emitted =
         translateRustSourceToKotlinArtifacts(
             recognized = recognized,
-            headerContext = FileHeaderContext(portLintDirective = "none", isDocExample = true),
+            headerContext =
+                FileHeaderContext(
+                    sourceFilePath = TranslationSession.sourceFilePath,
+                    portLintDirective = "none",
+                    isDocExample = true,
+                ),
         ).first
     val lines = emitted.trimEnd('\n').lines()
     if (lines.all { it.isBlank() }) return null

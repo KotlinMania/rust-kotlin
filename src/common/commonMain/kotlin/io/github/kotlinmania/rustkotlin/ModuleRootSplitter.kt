@@ -20,6 +20,7 @@ internal object TranslationSessionGuard {
         val prevAllowDestructors = TranslationSession.allowStdlibDestructors
         val prevRawAbi = TranslationSession.rawAbiMode
         val prevFinalStructs = TranslationSession.finalStructs
+        val prevSourcePath = TranslationSession.sourceFilePath
         val prevRelDir = TranslationSession.currentRelativeSourceDir
         val prevCfgProfile = TranslationSession.cfgTargetProfile
         val prevAliasDefaults = TranslationSession.crateTypeAliasDefaults
@@ -29,6 +30,9 @@ internal object TranslationSessionGuard {
         val prevSharedMod = TranslationSession.sharedModuleFile
         TranslationSession.rawAbiMode = headerContext.rawAbiMode
         TranslationSession.finalStructs = headerContext.finalClasses
+        if (headerContext.sourceFilePath != null) {
+            TranslationSession.sourceFilePath = headerContext.sourceFilePath
+        }
         TranslationSession.currentRelativeSourceDir = headerContext.currentRelativeSourceDir
         if (headerContext.cfgTargetProfile != null) {
             TranslationSession.cfgTargetProfile = headerContext.cfgTargetProfile
@@ -57,6 +61,7 @@ internal object TranslationSessionGuard {
             TranslationSession.allowStdlibDestructors = prevAllowDestructors
             TranslationSession.rawAbiMode = prevRawAbi
             TranslationSession.finalStructs = prevFinalStructs
+            TranslationSession.sourceFilePath = prevSourcePath
             TranslationSession.currentRelativeSourceDir = prevRelDir
             TranslationSession.cfgTargetProfile = prevCfgProfile
             TranslationSession.crateTypeAliasDefaults = prevAliasDefaults

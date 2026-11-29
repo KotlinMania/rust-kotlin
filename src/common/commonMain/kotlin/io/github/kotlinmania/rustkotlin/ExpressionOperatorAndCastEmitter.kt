@@ -3,11 +3,70 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
+
+private data class RawPointerFieldChainPlace(
+    val ptrExpr: Expr,
+    val targetAccessOnCurrentValue: String,
+    val leafFieldTy: String?,
+)
+
+private fun KotlinJ2KEmitter.extractRawPointerFieldChain(
+    expr: Expr,
+    selfTypeName: String?,
+): RawPointerFieldChainPlace? {
+    val stepsReversed = mutableListOf<Expr.Field>()
+    var cur = unwrapParenOrGroupExpr(expr)
+    while (cur is Expr.Field) {
+        stepsReversed += cur
+        cur = unwrapParenOrGroupExpr(cur.base)
+    }
+    if (stepsReversed.isEmpty()) return null
+    val deref = cur as? Expr.Unary ?: return null
+    if (deref.op !is UnOp.Deref) return null
+    if (classifyDerefPlaceKind(deref.expr, selfTypeName, includeRefCellGuard = false) != DerefPlaceKind.RAW_POINTER) {
+        return null
+    }
+    val steps = stepsReversed.asReversed()
+    var acc = "currentValue"
+    for ((idx, step) in steps.withIndex()) {
+        val memberName =
+            when (val m = step.member) {
+                is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
+                is Member.Unnamed -> tupleAccessMemberName(step.base, m.index.index.toInt(), selfTypeName)
+            }
+        acc =
+            if (idx < steps.lastIndex && resolveFieldRenderedType(step, selfTypeName)?.endsWith("?") == true) {
+                "$acc.$memberName!!"
+            } else {
+                "$acc.$memberName"
+            }
+    }
+    val leafFieldTy = resolveFieldRenderedType(steps.last(), selfTypeName)
+    return RawPointerFieldChainPlace(
+        ptrExpr = deref.expr,
+        targetAccessOnCurrentValue = acc,
+        leafFieldTy = leafFieldTy,
+    )
+}
+
+private fun KotlinJ2KEmitter.unwrapNullableScalarFieldOperand(
+    operand: Expr,
+    rendered: String,
+    selfTypeName: String?,
+): Pair<String, NumericKind>? {
+    val fieldExpr = unwrapParenOrGroupExpr(operand) as? Expr.Field ?: return null
+    val fieldTy = resolveFieldRenderedType(fieldExpr, selfTypeName) ?: return null
+    if (!fieldTy.endsWith("?") || rendered.endsWith("!!")) return null
+    val kind = resolveNumericKind(fieldTy.removeSuffix("?")) ?: return null
+    val atom = if (isAtomicPostfixReceiver(operand, rendered)) rendered else "($rendered)"
+    return "($atom!!)" to kind
+}
 
 private fun compoundBitwiseKotlinOp(op: BinOp): String? =
     when (op) {
@@ -216,6 +275,68 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             else -> false
         }
     val rawLeftOperand = expr.left
+    val rawPtrFieldChain =
+        if (isCompoundAssignOp(expr.op)) {
+            extractRawPointerFieldChain(rawLeftOperand, selfTypeName)
+        } else {
+            null
+        }
+    if (rawPtrFieldChain != null) {
+        val place = renderExpr(rawPtrFieldChain.ptrExpr, indent, selfTypeName)
+        val pointeeLayout = resolveRawPointerPointeeLayout(rawPtrFieldChain.ptrExpr, selfTypeName)
+        val leafKind = rawPtrFieldChain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
+        val rhs =
+            if (isShiftOp) {
+                val saved = currentExpectedNumericKind
+                val rawRhs =
+                    try {
+                        currentExpectedNumericKind = NumericKind.I32
+                        renderExpr(expr.right, indent, selfTypeName)
+                    } finally {
+                        currentExpectedNumericKind = saved
+                    }
+                val isPlainLit =
+                    (unwrapParenOrGroupExpr(expr.right) as? Expr.Lit)?.let {
+                        (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+                    } == true
+                if (!isPlainLit && inferExprNumericKind(expr.right, selfTypeName) != NumericKind.I32 && !rawRhs.endsWith(".toInt()")) {
+                    val recv = if (isAtomicPostfixReceiver(expr.right, rawRhs)) rawRhs else "($rawRhs)"
+                    "$recv.toInt()"
+                } else {
+                    rawRhs
+                }
+            } else if (leafKind != null) {
+                renderTypedNumericInitializer(expr.right, leafKind, indent, selfTypeName)
+            } else {
+                renderExpr(expr.right, indent, selfTypeName)
+            }
+        val targetAccess = rawPtrFieldChain.targetAccessOnCurrentValue
+        val isLeafNullable = rawPtrFieldChain.leafFieldTy?.endsWith("?") == true
+        val readAccess = if (isLeafNullable) "($targetAccess!!)" else targetAccess
+        val bitOp = compoundBitwiseKotlinOp(expr.op)
+        val update =
+            if (bitOp != null) {
+                val narrowAssign =
+                    if (expr.op is BinOp.ShlAssign || expr.op is BinOp.ShrAssign) {
+                        narrowWidenAndNarrowMethods(leafKind, allowUnsigned = true)
+                    } else {
+                        null
+                    }
+                val newVal =
+                    if (narrowAssign != null) {
+                        "($readAccess.${narrowAssign.first} $bitOp ($rhs)).${narrowAssign.second}"
+                    } else {
+                        "$readAccess $bitOp ($rhs)"
+                    }
+                "$targetAccess = $newVal"
+            } else if (isLeafNullable) {
+                val plainOp = renderBinOp(expr.op).removeSuffix("=")
+                "$targetAccess = $readAccess $plainOp ($rhs)"
+            } else {
+                "$targetAccess ${renderBinOp(expr.op)} ($rhs)"
+            }
+        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); $update; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
+    }
     val derefCompoundKind =
         if (isCompoundAssignOp(expr.op) && rawLeftOperand is Expr.Unary && rawLeftOperand.op is UnOp.Deref) {
             classifyDerefPlaceKind(rawLeftOperand.expr, selfTypeName, includeRefCellGuard = false)
@@ -253,15 +374,43 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     val rightOperand = expr.right
     val savedKind = currentExpectedNumericKind
-    val leftInferredKind = inferExprNumericKind(leftOperand, selfTypeName)
-    val rightInferredKind = inferExprNumericKind(rightOperand, selfTypeName)
+    val directLeftKind = inferExprNumericKind(leftOperand, selfTypeName)
+    val directRightKind = inferExprNumericKind(rightOperand, selfTypeName)
+    val isOrderingOp = expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge
+    val allowNullableScalarFieldUnwrap = !isCompoundAssignOp(expr.op) && (!isBoolOrCmpOp || isOrderingOp)
+    val rightIsNumericOrLit =
+        directRightKind != null || (unwrapParenOrGroupExpr(rightOperand) as? Expr.Lit)?.lit is Lit.Int
+    val leftNullableScalarKind =
+        if (allowNullableScalarFieldUnwrap && directLeftKind == null && (!isOrderingOp || rightIsNumericOrLit)) {
+            (unwrapParenOrGroupExpr(leftOperand) as? Expr.Field)
+                ?.let { resolveFieldRenderedType(it, selfTypeName) }
+                ?.takeIf { it.endsWith("?") }
+                ?.removeSuffix("?")
+                ?.let(this::resolveNumericKind)
+        } else {
+            null
+        }
+    val leftIsNumericOrLit =
+        (directLeftKind ?: leftNullableScalarKind) != null || (unwrapParenOrGroupExpr(leftOperand) as? Expr.Lit)?.lit is Lit.Int
+    val rightNullableScalarKind =
+        if (allowNullableScalarFieldUnwrap && directRightKind == null && (!isOrderingOp || leftIsNumericOrLit)) {
+            (unwrapParenOrGroupExpr(rightOperand) as? Expr.Field)
+                ?.let { resolveFieldRenderedType(it, selfTypeName) }
+                ?.takeIf { it.endsWith("?") }
+                ?.removeSuffix("?")
+                ?.let(this::resolveNumericKind)
+        } else {
+            null
+        }
+    val leftInferredKind = directLeftKind ?: leftNullableScalarKind
+    val rightInferredKind = directRightKind ?: rightNullableScalarKind
     val binarySharedKind =
         if (isShiftOp) {
             leftInferredKind ?: savedKind
         } else {
             leftInferredKind ?: rightInferredKind ?: savedKind
         }
-    val rawLeft =
+    val rawLeftRendered =
         try {
             currentExpectedNumericKind =
                 when {
@@ -278,6 +427,12 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } finally {
             currentExpectedNumericKind = savedKind
         }
+    val rawLeft =
+        if (leftNullableScalarKind != null) {
+            unwrapNullableScalarFieldOperand(leftOperand, rawLeftRendered, selfTypeName)?.first ?: rawLeftRendered
+        } else {
+            rawLeftRendered
+        }
     val prevSmartBeforeRhs = currentSmartCastNonNullLocals
     if (expr.op is BinOp.And) {
         extractNullCheckedIdent(rawLeft)?.let { (id, isEqNull) ->
@@ -288,7 +443,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             if (isEqNull) currentSmartCastNonNullLocals = currentSmartCastNonNullLocals + id
         }
     }
-    val rawRight =
+    val rawRightRendered =
         try {
             currentExpectedNumericKind =
                 when {
@@ -307,6 +462,12 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             if (expr.op is BinOp.And || expr.op is BinOp.Or) {
                 currentSmartCastNonNullLocals = prevSmartBeforeRhs
             }
+        }
+    val rawRight =
+        if (rightNullableScalarKind != null) {
+            unwrapNullableScalarFieldOperand(rightOperand, rawRightRendered, selfTypeName)?.first ?: rawRightRendered
+        } else {
+            rawRightRendered
         }
     val isEqOp = expr.op is BinOp.Eq || expr.op is BinOp.Ne
     val isMismatchedExplicitKinds =
@@ -713,6 +874,24 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
                 "run { val destructList = $rhs; ${assigns.joinToString("; ")} }"
             }
         }
+    }
+    extractRawPointerFieldChain(leftExpr, selfTypeName)?.let { chain ->
+        val place = renderExpr(chain.ptrExpr, indent, selfTypeName)
+        val pointeeLayout = resolveRawPointerPointeeLayout(chain.ptrExpr, selfTypeName)
+        val prevParseTarget = currentExpectedParseTargetType
+        currentExpectedParseTargetType = chain.leafFieldTy
+        val leafKind = chain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
+        val rhs =
+            try {
+                if (leafKind != null) {
+                    renderTypedNumericInitializer(expr.right, leafKind, indent, selfTypeName)
+                } else {
+                    renderExpr(expr.right, indent, selfTypeName)
+                }
+            } finally {
+                currentExpectedParseTargetType = prevParseTarget
+            }
+        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); ${chain.targetAccessOnCurrentValue} = $rhs; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
         when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = false)) {

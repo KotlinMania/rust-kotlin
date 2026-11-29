@@ -549,6 +549,20 @@ private class CrateAbiSessionScanner(
             "bool" -> "false" to null
             "()" -> "Unit" to null
             else -> {
+                if (isCPointerWidthSignedTypeName(leaf)) {
+                    return when (ptrWidth) {
+                        64 -> "0L" to "I64"
+                        16 -> "0" to "I16"
+                        else -> "0" to "I32"
+                    }
+                }
+                if (isCPointerWidthUnsignedTypeName(leaf)) {
+                    return when (ptrWidth) {
+                        64 -> "0uL" to "U64"
+                        16 -> "0u" to "U16"
+                        else -> "0u" to "U32"
+                    }
+                }
                 val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf]
                 val desc = kind?.let(SCANNER_SCALAR_DESCRIPTORS_BY_KIND::get)
                 if (desc != null) desc.defaultExpr to desc.kind else null to null

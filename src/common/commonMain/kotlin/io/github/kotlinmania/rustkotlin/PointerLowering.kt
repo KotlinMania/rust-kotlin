@@ -549,41 +549,47 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
 internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: String?): List<String> {
     val segment = path.segments.last() ?: return emptyList()
     val rawIdent = segment.cleanIdent()
-    val declaration = transparentDeclaration(rawIdent)
-    val enumDecl =
-        if (declaration == null) {
-            sameFileNestedItems(file.items)
-                .filterIsInstance<Item.Enum>()
-                .singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == rustTypeIdentToKotlin(rawIdent) }
-        } else {
-            null
-        }
-    val declGenerics = declaration?.generics ?: enumDecl?.generics
-    if (declGenerics == null) {
-        val rawFirstArgSyn = segment.arguments.firstAngleTypeArg()
-        val renderedFirst = rawFirstArgSyn?.let { renderType(it, selfType) }
-        return resolveStdlibAssociatedArgs(rustTypeIdentToKotlin(rawIdent), rawFirstArgSyn, renderedFirst)
-    }
-    val parameters = declGenerics.typeParamIdentNames()
-    val substitutions = parameters.zip(segment.arguments.angleTypeArgs()).toMap()
-    return sourceAssociatedParameters(declGenerics).map { parameter ->
-        val actual = substitutions[parameter.owner]
-        val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) }
-        when {
-            binding != null -> renderType(binding, selfType)
-            parameter.trait == "ToOwned" && parameter.associated == "Owned" && actual != null -> {
-                val unwrappedActual = unwrapSynType(actual)
-                val pathIdent = singleUnqualifiedPathIdent(unwrappedActual)?.removePrefix("r#")
-                when {
-                    pathIdent == "str" -> "String"
-                    unwrappedActual is SynType.Slice -> "MutableList<${renderType(unwrappedActual.elem, selfType)}>"
-                    pathIdent != null && rustTypeIdentToKotlin(pathIdent) !in activeTypeParamNames ->
-                        renderType(unwrappedActual, selfType)
-                    else -> parameter.associated
-                }
+    val cycleKey = "$rawIdent:${segment.arguments.toTokenStream()}"
+    if (!activeSourceAssocLookupKeys.add(cycleKey)) return emptyList()
+    return try {
+        val declaration = transparentDeclaration(rawIdent)
+        val enumDecl =
+            if (declaration == null) {
+                sameFileNestedItems(file.items)
+                    .filterIsInstance<Item.Enum>()
+                    .singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == rustTypeIdentToKotlin(rawIdent) }
+            } else {
+                null
             }
-            else -> parameter.associated
+        val declGenerics = declaration?.generics ?: enumDecl?.generics
+        if (declGenerics == null) {
+            val rawFirstArgSyn = segment.arguments.firstAngleTypeArg()
+            val renderedFirst = rawFirstArgSyn?.let { renderType(it, selfType) }
+            return resolveStdlibAssociatedArgs(rustTypeIdentToKotlin(rawIdent), rawFirstArgSyn, renderedFirst)
         }
+        val parameters = declGenerics.typeParamIdentNames()
+        val substitutions = parameters.zip(segment.arguments.angleTypeArgs()).toMap()
+        sourceAssociatedParameters(declGenerics).map { parameter ->
+            val actual = substitutions[parameter.owner]
+            val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) }
+            when {
+                binding != null -> renderType(binding, selfType)
+                parameter.trait == "ToOwned" && parameter.associated == "Owned" && actual != null -> {
+                    val unwrappedActual = unwrapSynType(actual)
+                    val pathIdent = singleUnqualifiedPathIdent(unwrappedActual)?.removePrefix("r#")
+                    when {
+                        pathIdent == "str" -> "String"
+                        unwrappedActual is SynType.Slice -> "MutableList<${renderType(unwrappedActual.elem, selfType)}>"
+                        pathIdent != null && rustTypeIdentToKotlin(pathIdent) !in activeTypeParamNames ->
+                            renderType(unwrappedActual, selfType)
+                        else -> parameter.associated
+                    }
+                }
+                else -> parameter.associated
+            }
+        }
+    } finally {
+        activeSourceAssocLookupKeys.remove(cycleKey)
     }
 }
 

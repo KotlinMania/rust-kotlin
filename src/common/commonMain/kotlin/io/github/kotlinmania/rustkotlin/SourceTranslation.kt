@@ -238,6 +238,7 @@ internal class KotlinJ2KEmitter(
     internal val computedStructLayoutCache: MutableMap<String, ComputedStructLayout?> = linkedMapOf()
     internal val requiredTypeLayoutParamsCache: MutableMap<String, List<Pair<String, String>>> = linkedMapOf()
     internal val inferExprRenderedTypeCache: MutableMap<InferExprCacheKey, String?> = hashMapOf()
+    internal val activeSourceAssocLookupKeys: MutableSet<String> = hashSetOf()
     internal var cachedFnLookupIndex: EmitterFnLookupIndex? = null
     internal val activeCfgProfile: CfgTargetProfile
         get() = headerContext.cfgTargetProfile ?: TranslationSession.cfgTargetProfile
