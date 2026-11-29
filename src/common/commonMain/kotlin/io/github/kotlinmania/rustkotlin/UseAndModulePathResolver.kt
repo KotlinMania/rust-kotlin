@@ -504,6 +504,21 @@ internal open class RustModulePathResolver(
         return if (validRoot) "$coreNs.mem.${rustFunctionIdentToKotlin(thirdClean)}" else null
     }
 
+    protected fun tryResolveStdlibErrorTrait(
+        firstClean: String,
+        secondClean: String?,
+        thirdClean: String?,
+    ): String? {
+        if (headerContext.rawAbiMode || secondClean != "error" || thirdClean != "Error") return null
+        if ("Error" in inspector.declaredTypeNames) return null
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val validRoot =
+            firstClean == "core" ||
+                firstClean == "std" ||
+                (firstClean == "crate" && isInRustLangCrate())
+        return if (validRoot) "$coreNs.error.Error" else null
+    }
+
     protected fun tryResolveStdlibRcOrArc(
         firstClean: String,
         secondClean: String?,
@@ -719,6 +734,9 @@ private class CrossModulePathTargetResolver(
         }
         if (rawSegStrings.size == 3) {
             tryResolveCoreMemIntrinsic(firstRaw, secondClean, thirdClean, requireCoreWhenCrateRoot = false)?.let {
+                return it to emptyList()
+            }
+            tryResolveStdlibErrorTrait(firstRaw, secondClean, thirdClean)?.let {
                 return it to emptyList()
             }
         }
@@ -1377,6 +1395,9 @@ private class KotlinImportPathResolver(
         }
         if (cleanSegs.size == 3) {
             tryResolveCoreMemIntrinsic(cleanSegs[0], cleanSegs[1], cleanSegs[2], requireCoreWhenCrateRoot = true)?.let {
+                return it
+            }
+            tryResolveStdlibErrorTrait(cleanSegs[0], cleanSegs[1], cleanSegs[2])?.let {
                 return it
             }
         }

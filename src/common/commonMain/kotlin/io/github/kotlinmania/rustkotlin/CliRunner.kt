@@ -746,10 +746,18 @@ private class CliArtifactWriter(
                 val projRoot =
                     extractProjectRootPrefixFromKotlinPath(targetOut)
                         ?: resolveAncestorKmpProjectRootPrefix(parsed.outputTarget ?: targetOut, readExistingOrNull)
-                if (wrote && emittedKotlinImportsRustLang(text) && projRoot != null) {
+                val importsRustLang =
+                    (wrote && emittedKotlinImportsRustLang(text)) ||
+                        companionFiles.any {
+                            it.kind is CompanionInteropKind.CommonKotlinSupport && emittedKotlinImportsRustLang(it.content)
+                        }
+                if (importsRustLang && projRoot != null) {
                     rustLangImportingProjectRoots += projRoot
                 }
-                if (companionFiles.isNotEmpty() && projRoot != null && projRoot !in ffiEmittingProjectRoots) {
+                if (companionFiles.any(CompanionInteropFile::isFfiChannelArtifact) &&
+                    projRoot != null &&
+                    projRoot !in ffiEmittingProjectRoots
+                ) {
                     ffiEmittingProjectRoots[projRoot] = defaultFfiNamePascal
                 }
                 for (companion in companionFiles) {
@@ -1154,6 +1162,7 @@ private fun executeTranslate(
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
+                crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,
                 externalCrateSymbolPackages = externalCrateMeta.symbolPackages,
                 externalCrateTwoFieldResultFns = externalCrateMeta.twoFieldResultFns,
                 externalCrateNullableReturnFns = externalCrateMeta.nullableReturnFns,

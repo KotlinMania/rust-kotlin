@@ -149,6 +149,10 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMethodNames(
     val visitedTraits = hashSetOf<String>()
     fun visitTraitByBaseName(baseName: String, traitPath: Path? = null) {
         if (!visitedTraits.add(baseName)) return
+        if (baseName == "Error" && "Error" !in inspector.declaredTraitsByName) {
+            names += listOf("source", "description", "cause", "provide")
+            return
+        }
         val traitDecl = lookupDeclaredTraitAst(baseName, traitPath) ?: return
         if (ownerIsPublic && renderVisibility(traitDecl.vis) != "public ") return
         for (tItem in traitDecl.items) {

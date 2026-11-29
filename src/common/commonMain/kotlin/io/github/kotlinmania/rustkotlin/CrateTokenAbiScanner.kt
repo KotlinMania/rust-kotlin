@@ -46,6 +46,7 @@ internal data class CrateRawAbiMetadata(
     val fnConstParamNames: Map<String, Pair<Int, List<String>>> = emptyMap(),
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
+    val simpleEnumReprs: Map<String, String> = emptyMap(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -448,6 +449,7 @@ private class CrateAbiSessionScanner(
             fnConstParamNames = fnConstParamNames,
             enumVariantTypeArity = enumVariantTypeArity,
             unitEnumVariants = unitEnumVariants,
+            simpleEnumReprs = simpleEnumReprs,
         )
     }
 

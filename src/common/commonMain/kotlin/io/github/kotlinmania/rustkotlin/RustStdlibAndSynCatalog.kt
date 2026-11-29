@@ -119,6 +119,15 @@ internal fun KotlinJ2KEmitter.isImplicitStdlibSupertraitPath(path: Path): Boolea
     val segs = path.cleanIdentStrings()
     val rawTrait = segs.lastOrNull() ?: return false
     val ktTrait = rustTypeIdentToKotlin(rawTrait)
+    if (ktTrait == "Error" && ktTrait !in inspector.declaredTraitsByName && !headerContext.rawAbiMode) {
+        val explicitlyQualifiedCoreOrStdError =
+            segs.size == 3 && (segs[0] == "core" || segs[0] == "std") && segs[1] == "error"
+        val importedCoreError =
+            scopeBuilder.resolveModuleBinding("Error")?.importedPath?.endsWith(".core.error.Error") == true
+        if ("core" in headerContext.crateNamespaces || explicitlyQualifiedCoreOrStdError || importedCoreError) {
+            return false
+        }
+    }
     if (segs.size >= 2) {
         val isStdRoot = segs.first() in STDLIB_CRATE_ROOTS
         val prefixSubmod = segs.dropLast(1).joinToString("::")

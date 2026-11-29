@@ -482,6 +482,7 @@ internal class CrateSymbolInspector(
     val allUseItems: MutableList<Item.Use> = mutableListOf()
     val enumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val importedEnumVariantSimpleNames: MutableSet<String> = linkedSetOf()
+    val cLikeReprEnumsByName: MutableMap<String, Item.Enum> = linkedMapOf()
     var hasImportedEnumGlob: Boolean = false
     var hasLocalNoneVariant: Boolean = false
     private var blockDepth: Int = 0
@@ -505,6 +506,7 @@ internal class CrateSymbolInspector(
         enumTypeNames.addAll(other.enumTypeNames)
         enumVariantSimpleNames.addAll(other.enumVariantSimpleNames)
         importedEnumVariantSimpleNames.addAll(other.importedEnumVariantSimpleNames)
+        cLikeReprEnumsByName.putAll(other.cLikeReprEnumsByName)
         ffiReferencedTypeNames.addAll(other.ffiReferencedTypeNames)
         referencedUnqualifiedTypeIdents.addAll(other.referencedUnqualifiedTypeIdents)
         referencedPathPrefixTypeIdents.addAll(other.referencedPathPrefixTypeIdents)
@@ -1000,7 +1002,23 @@ internal class CrateSymbolInspector(
             recordTypeDefaultArgs(name, i.generics)
         }
         val enumTypeParams = i.generics.kotlinTypeParamNames()
-        for (v in i.variants.toList()) {
+        val variantsList = i.variants.toList()
+        if (enumTypeParams.isEmpty() && variantsList.isNotEmpty() && variantsList.all { it.fields is Fields.Unit }) {
+            val hasScalarOrCRepr =
+                i.attrs.any { attr ->
+                    val meta = attr.meta as? Meta.List ?: return@any false
+                    if (!meta.path.isIdent("repr")) return@any false
+                    val cursor = RustTokenCursor(meta.tokens.clone().toList())
+                    (0 until cursor.size).any { idx ->
+                        val ident = cursor.identAt(idx)
+                        ident != null && ident != "transparent" && ident != "packed" && ident != "align"
+                    }
+                }
+            if (hasScalarOrCRepr) {
+                cLikeReprEnumsByName[name] = i
+            }
+        }
+        for (v in variantsList) {
             val vName = rustTypeIdentToKotlin(v.ident.toString())
             enumVariantSimpleNames += vName
             if (enumTypeParams.isNotEmpty()) {

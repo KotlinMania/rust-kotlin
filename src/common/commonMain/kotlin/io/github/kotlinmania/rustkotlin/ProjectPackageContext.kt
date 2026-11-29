@@ -485,6 +485,7 @@ public data class FileHeaderContext(
     public val crateFnConstParamNames: Map<String, Pair<Int, List<String>>> = emptyMap(),
     public val crateEnumVariantTypeArity: Map<String, Int> = emptyMap(),
     public val crateUnitEnumVariants: Set<String> = emptySet(),
+    public val crateSimpleEnumReprs: Map<String, String> = emptyMap(),
     public val scalarChar: Boolean = false,
     public val externalCrateSymbolPackages: Map<String, Map<String, List<String>>> = emptyMap(),
     public val externalCrateTwoFieldResultFns: Set<String> = emptySet(),

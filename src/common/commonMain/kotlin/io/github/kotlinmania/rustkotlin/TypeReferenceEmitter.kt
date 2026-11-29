@@ -1226,7 +1226,7 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                     val ioErr =
                         if (stdNs != null || "core" in emitter.headerContext.crateNamespaces || emitter.headerContext.packageName?.startsWith("$coreNs.") == true) {
-                            emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.Error")
+                            emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.error.Error")
                         } else {
                             "Error"
                         }

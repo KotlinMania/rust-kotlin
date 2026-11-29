@@ -285,8 +285,8 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "public class Captured internal constructor(valueCtorArg: ConstPtr) : PtrEvent()")
         assertFalse(Regex("""\b_[a-zA-Z0-9]|__""").containsMatchIn(kt), "Expected zero forbidden underscores in:\n$kt")
 
-        assertFalse(Comparable::class.isInstance(U128(0uL, 1uL)), "Expected U128 not to inherit Comparable<U128>")
-        assertFalse(Comparable::class.isInstance(I128(0L, 1uL)), "Expected I128 not to inherit Comparable<I128>")
+        assertTrue(Comparable::class.isInstance(U128(0uL, 1uL)), "Expected U128 to inherit Comparable<U128>")
+        assertTrue(Comparable::class.isInstance(I128(0L, 1uL)), "Expected I128 to inherit Comparable<I128>")
         assertTrue(U128(0uL, 2uL).compareTo(U128(0uL, 1uL)) > 0)
         assertTrue(I128(-1L, 0uL).compareTo(I128(0L, 1uL)) < 0)
     }
@@ -1008,7 +1008,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.error.Error")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.error.Error")
         assertContains(kt, "r: Result<Unit, Error>")
         assertContains(kt, "res.map({ Unit })")
         assertContains(kt, "public companion object {")

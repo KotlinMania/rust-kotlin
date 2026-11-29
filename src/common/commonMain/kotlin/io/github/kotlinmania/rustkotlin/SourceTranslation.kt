@@ -150,6 +150,7 @@ internal class KotlinJ2KEmitter(
                         ?: inspector.typeAliasTargets[simple]
                         ?: inspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
+                resolveParamEnumSpec = { ktType -> resolveSameFileEnumParamSpec(ktType) },
             )
     internal val scopeBuilder = ModuleScopeBuilder()
     internal val topLevelSignatureCounts = linkedMapOf<String, Int>()

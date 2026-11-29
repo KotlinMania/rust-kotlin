@@ -367,6 +367,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         ptrTypeDecl: String,
         castTargetType: String,
         cSymbolName: String,
+        preferredWin32Dll: String? = null,
         extraPosixFallback: ((StringBuilder) -> Unit)? = null,
     ) {
         val symEsc = escapeCString(cSymbolName)
@@ -380,23 +381,45 @@ internal abstract class NativeHostBridgeSourceEmitter(
         fun dlsymCast(expr: String): String =
             if (isCpp) "reinterpret_cast<$castTargetType>($expr)" else "($castTargetType)$expr"
 
-        fun appendWinDllLookup(dllName: String, indent: String) {
-            val handleVar = if (dllName.startsWith("msvcrt")) "km_h_msvcrt" else "km_h_ucrt"
-            sb.append("${indent}HMODULE $handleVar = GetModuleHandleA(\"$dllName\");\n")
-            sb.append("${indent}if ($handleVar == $nullLit) $handleVar = LoadLibraryA(\"$dllName\");\n")
+        fun winHandleVarForDll(dllName: String): String =
+            when {
+                dllName.startsWith("msvcrt", ignoreCase = true) -> "km_h_msvcrt"
+                dllName.startsWith("ucrtbase", ignoreCase = true) -> "km_h_ucrt"
+                else -> {
+                    val stem = if (dllName.endsWith(".dll", ignoreCase = true)) dllName.dropLast(4) else dllName
+                    "km_h_${sanitizeLinkLibraryHandleIdent(stem)}"
+                }
+            }
+
+        fun appendWinDllLookupChain(dllNames: List<String>, index: Int, indent: String) {
+            if (index >= dllNames.size) return
+            val dllName = dllNames[index]
+            val dllEsc = escapeCString(dllName)
+            val handleVar = winHandleVarForDll(dllName)
+            sb.append("${indent}HMODULE $handleVar = GetModuleHandleA(\"$dllEsc\");\n")
+            sb.append("${indent}if ($handleVar == $nullLit) $handleVar = LoadLibraryA(\"$dllEsc\");\n")
             sb.append("${indent}if ($handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"$symEsc\")")};\n")
             if (!cSymbolName.startsWith("_")) {
                 sb.append("${indent}if ($ptrVarName == $nullLit && $handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"_$symEsc\")")};\n")
             }
+            if (index + 1 < dllNames.size) {
+                sb.append("${indent}if ($ptrVarName == $nullLit) {\n")
+                appendWinDllLookupChain(dllNames, index + 1, "$indent    ")
+                sb.append("$indent}\n")
+            }
         }
+
+        val winDllChain =
+            buildList {
+                if (preferredWin32Dll != null) add(preferredWin32Dll)
+                add(windowsDlls.first)
+                add(windowsDlls.second)
+            }.distinctBy { it.lowercase() }
 
         sb.append("    static $ptrTypeDecl $ptrVarName = $nullLit;\n")
         sb.append("#ifdef _WIN32\n")
         sb.append("    if ($ptrVarName == $nullLit) {\n")
-        appendWinDllLookup(windowsDlls.first, "        ")
-        sb.append("        if ($ptrVarName == $nullLit) {\n")
-        appendWinDllLookup(windowsDlls.second, "            ")
-        sb.append("        }\n")
+        appendWinDllLookupChain(winDllChain, 0, "        ")
         sb.append("    }\n")
         sb.append("#else\n")
         sb.append("    if ($ptrVarName == $nullLit) {\n")
@@ -445,13 +468,22 @@ internal abstract class NativeHostBridgeSourceEmitter(
             }
             sb.append("#endif\n")
         } else {
-            sb.append("    typedef $cRet (*km_fn_t)($cParamTypes);\n")
+            if (fn.isSystemAbi && !fn.isVariadic) {
+                sb.append("#ifdef _WIN32\n")
+                sb.append("    typedef $cRet (__stdcall *km_fn_t)($cParamTypes);\n")
+                sb.append("#else\n")
+                sb.append("    typedef $cRet (*km_fn_t)($cParamTypes);\n")
+                sb.append("#endif\n")
+            } else {
+                sb.append("    typedef $cRet (*km_fn_t)($cParamTypes);\n")
+            }
             appendDynamicSymbolLookup(
                 sb = sb,
                 ptrVarName = "km_fn_ptr",
                 ptrTypeDecl = "km_fn_t",
                 castTargetType = "km_fn_t",
                 cSymbolName = fn.cSymbolName,
+                preferredWin32Dll = resolvePreferredWin32Dll(fn),
                 extraPosixFallback = { appendPosixDynamicLookupFallbacks(it, fn, isCpp = isCpp) },
             )
             appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr)

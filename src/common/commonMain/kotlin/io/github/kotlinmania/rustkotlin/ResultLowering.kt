@@ -118,7 +118,7 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
         val errName =
             when {
                 importsIoResult ->
-                    if (headerContext.packageName == "$coreNs.io.error") "Error" else "$coreNs.io.error.Error"
+                    if (headerContext.packageName == "$coreNs.error") "Error" else "$coreNs.error.Error"
                 "Error" in importedSimpleNameToPkg || "Error" in inspector.declaredTypeNames -> "Error"
                 else -> return null
             }
