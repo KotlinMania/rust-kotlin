@@ -8,6 +8,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
+import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
@@ -556,7 +557,8 @@ internal data class ForeignFnRenderContext(
     val doc: String,
     val indent: String,
     val isLocalItem: Boolean,
-    val modLinkLibrary: String?,
+    val modLinkSpec: ForeignLinkSpec?,
+    val isSystemAbi: Boolean,
 )
 
 internal sealed class ForeignFnEmissionStrategy {
@@ -615,7 +617,9 @@ internal sealed class ForeignFnEmissionStrategy {
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
-                linkLibrary = ctx.modLinkLibrary,
+                linkLibrary = ctx.modLinkSpec?.name,
+                linkKind = ctx.modLinkSpec?.kind,
+                isSystemAbi = ctx.isSystemAbi,
             )
             val hoistedExpectDecl =
                 "internal " +
@@ -646,7 +650,9 @@ internal sealed class ForeignFnEmissionStrategy {
                 returnSynType = retType,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
-                linkLibrary = ctx.modLinkLibrary,
+                linkLibrary = ctx.modLinkSpec?.name,
+                linkKind = ctx.modLinkSpec?.kind,
+                isSystemAbi = ctx.isSystemAbi,
             )
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig}"
         }
@@ -666,7 +672,9 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
     indent: String,
     isLocalItem: Boolean = false,
 ): String {
-    val modLinkLibrary = ffiCollector.recordForeignModAttributes(item.attrs)
+    val modLinkSpec = ffiCollector.recordForeignModAttributes(item.attrs)
+    val abiName = item.abi.name?.value()
+    val isSystemAbi = abiName == "system" || abiName == "stdcall"
     val modComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
     val out = mutableListOf<String>()
     val localForeignSignatures = linkedMapOf<String, Int>()
@@ -711,7 +719,8 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                             doc = renderKDocFromAttributes(foreign.attrs, indent),
                             indent = indent,
                             isLocalItem = isLocalItem,
-                            modLinkLibrary = modLinkLibrary,
+                            modLinkSpec = modLinkSpec,
+                            isSystemAbi = isSystemAbi,
                         ),
                     )
             }
@@ -903,4 +912,69 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
     } finally {
         inExternAbiSignature = prevExternAbi
     }
+}
+
+internal fun KotlinJ2KEmitter.resolveSameFileEnumParamSpec(
+    ktType: String,
+    fallbackInspector: CrateSymbolInspector? = null,
+): CAbiEnumParamSpec? {
+    val simple = ktType.substringAfterLast('.').removeSuffix("?")
+    val enumItem =
+        inspector.cLikeReprEnumsByName[simple]
+            ?: fallbackInspector?.cLikeReprEnumsByName?.get(simple)
+            ?: return null
+    val widths = TargetCWidthProfile.from(activeCfgProfile)
+    var reprBridge: CAbiBridgeKind? = null
+    for (attr in enumItem.attrs) {
+        val meta = attr.meta as? Meta.List ?: continue
+        if (!meta.path.isIdent("repr")) continue
+        val cursor = RustTokenCursor(meta.tokens.clone().toList())
+        for (idx in 0 until cursor.size) {
+            val ident = cursor.identAt(idx) ?: continue
+            reprBridge =
+                when (ident) {
+                    "i8" -> CAbiBridgeKind.I8
+                    "u8" -> CAbiBridgeKind.U8
+                    "i16" -> CAbiBridgeKind.I16
+                    "u16" -> CAbiBridgeKind.U16
+                    "i32", "C" -> CAbiBridgeKind.I32
+                    "u32" -> CAbiBridgeKind.U32
+                    "i64" -> CAbiBridgeKind.I64
+                    "u64" -> CAbiBridgeKind.U64
+                    "isize" -> widths.ptrSigned
+                    "usize" -> widths.ptrUnsigned
+                    else -> null
+                }
+            if (reprBridge != null) break
+        }
+        if (reprBridge != null) break
+    }
+    val bridgeKind = reprBridge ?: return null
+    val typeName = rustTypeIdentToKotlin(enumItem.ident.toString())
+    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses
+    val variants = enumItem.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
+    val hasVariantCollidingWithTypeName = variants.any { rustTypeIdentToKotlin(it.ident.toString()) == typeName }
+    val attachedImpls =
+        sameFileNestedItems(TranslationSession.sharedModuleFile?.items.orEmpty() + file.items)
+            .filterIsInstance<Item.Impl>()
+            .filter { extractAttachableDirectOwnerTypeName(it) == typeName }
+    val superTraits =
+        renderDistinctSuperTraits(
+            attachedImpls = attachedImpls,
+            selfTypeWithGenerics = typeName,
+            ownerIsPublic = renderVisibility(enumItem.vis) == "public ",
+        )
+    val usesValueProperty = (useFinalAbiLayout || hasVariantCollidingWithTypeName) && superTraits.isEmpty()
+    val valueNumericKind =
+        if (usesValueProperty) {
+            val reprKotlinType = extractEnumReprKotlinType(enumItem.attrs) ?: "UInt"
+            resolveNumericKind(reprKotlinType) ?: NumericKind.U32
+        } else {
+            null
+        }
+    return CAbiEnumParamSpec(
+        bridgeKind = bridgeKind,
+        usesValueProperty = usesValueProperty,
+        valueNumericKind = valueNumericKind,
+    )
 }

@@ -843,13 +843,14 @@ private class SourcePointerLayoutResolver(
             "f128", "F128" -> return primitiveLayouts("F128_LAYOUT")
             "char" -> return primitiveLayouts("CHAR")
             "isize", "usize" -> {
-                val width = emitter.activeCfgProfile.pointerWidth
-                val prefix =
-                    if (headerContext.rawAbiMode) {
-                        if (primitive == "isize") "I" else "U"
-                    } else {
-                        if (primitive == "isize") "ISIZE" else "USIZE"
-                    }
+                if (headerContext.rawAbiMode) {
+                    val width = emitter.activeCfgProfile.pointerWidth
+                    val prefix = if (primitive == "isize") "I" else "U"
+                    return primitiveLayouts("$prefix$width")
+                }
+                val wordKind = emitter.resolvePointerSizedNumericKind(signed = primitive == "isize")
+                val width = if (wordKind == NumericKind.I64 || wordKind == NumericKind.U64) 64 else 32
+                val prefix = if (primitive == "isize") "ISIZE" else "USIZE"
                 return primitiveLayouts("$prefix$width")
             }
             "i128" -> return primitiveLayouts("i128Layout(::I128, { it.high }, { it.low })")
@@ -1265,9 +1266,11 @@ internal fun KotlinJ2KEmitter.primitiveArrayLayoutFactory(
         } else {
             null
         }
-    if (!headerContext.rawAbiMode && pointerWidthBits == 64L) {
-        if (rawIdent == "usize") return "usize64Array"
-        if (rawIdent == "isize") return "isize64Array"
+    if (!headerContext.rawAbiMode && pointerWidthBits == 64L && (rawIdent == "usize" || rawIdent == "isize")) {
+        val wordKind = resolvePointerSizedNumericKind(signed = rawIdent == "isize")
+        if (wordKind == NumericKind.I64 || wordKind == NumericKind.U64) {
+            return if (rawIdent == "usize") "usize64Array" else "isize64Array"
+        }
     }
     return PrimitiveArrayTypeCatalog.layoutFactoryForKind(resolveNumericKind(clean))
 }

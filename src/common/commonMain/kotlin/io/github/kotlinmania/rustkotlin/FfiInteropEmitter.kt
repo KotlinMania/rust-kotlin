@@ -40,6 +40,9 @@ public sealed class CompanionInteropKind {
     public data object WasmJsKotlinActuals : CompanionInteropKind()
 
     public data object WasmWasiKotlinActuals : CompanionInteropKind()
+
+    public val isFfiChannelArtifact: Boolean
+        get() = this !is CommonKotlinSupport
 }
 
 public data class CompanionInteropFile(
@@ -47,6 +50,20 @@ public data class CompanionInteropFile(
     public val kind: CompanionInteropKind,
     public val content: String,
     public val ffiModuleName: String = "ffi",
+) {
+    public val isFfiChannelArtifact: Boolean
+        get() = kind.isFfiChannelArtifact
+}
+
+internal data class ForeignLinkSpec(
+    val name: String,
+    val kind: String? = null,
+)
+
+internal data class CAbiEnumParamSpec(
+    val bridgeKind: CAbiBridgeKind,
+    val usesValueProperty: Boolean,
+    val valueNumericKind: NumericKind? = null,
 )
 
 internal enum class CAbiBridgeKind {
@@ -98,6 +115,8 @@ internal data class ForeignFnInteropSpec(
     val returnDefaultExpr: String = "0",
     val dllName: String? = null,
     val linkLibrary: String? = null,
+    val linkKind: String? = null,
+    val isSystemAbi: Boolean = false,
 )
 
 internal data class ForeignStaticInteropSpec(
@@ -407,6 +426,7 @@ internal class FfiInteropCollector(
     internal val headerContext: FileHeaderContext,
     internal val resolveNumericKind: (String) -> NumericKind? = { null },
     private val resolveTypeAliasTarget: (String) -> SynType? = { null },
+    private val resolveParamEnumSpec: (String) -> CAbiEnumParamSpec? = { null },
 ) {
     internal val preambles = mutableListOf<String>()
     internal val foreignFunctions = mutableListOf<ForeignFnInteropSpec>()
@@ -507,25 +527,61 @@ internal class FfiInteropCollector(
         }
     }
 
-    private fun classifyScopedAbiBridge(synType: SynType?, renderedKotlinType: String): CAbiBridgeKind {
+    private fun lookupScopedEnumParamSpec(renderedKotlinType: String): CAbiEnumParamSpec? {
+        if (renderedKotlinType.endsWith("?")) return null
+        val clean = renderedKotlinType.trim()
+        val simple = clean.substringAfterLast('.')
+        resolveParamEnumSpec(clean)?.let { return it }
+        if (simple != clean) resolveParamEnumSpec(simple)?.let { return it }
+        val reprMap = headerContext.crateSimpleEnumReprs
+        if (reprMap.isEmpty()) return null
+        val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+        val matchedRepr =
+            when {
+                '.' in clean && !clean.startsWith("kotlin.") -> {
+                    val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
+                    reprMap[relKey]
+                }
+                else -> {
+                    val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
+                    val curSub = currentSubpackageKey()
+                    listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { reprMap["$it.$simple"] }
+                        ?: reprMap[simple]
+                }
+            } ?: return null
+        val numKind = NumericKind.entries.firstOrNull { it.name == matchedRepr } ?: NumericKind.U32
+        val bridgeKind = NUMERIC_KIND_TO_BRIDGE_KIND[numKind] ?: CAbiBridgeKind.I32
+        return CAbiEnumParamSpec(bridgeKind = bridgeKind, usesValueProperty = true, valueNumericKind = numKind)
+    }
+
+    private fun classifyScopedAbiBridge(
+        synType: SynType?,
+        renderedKotlinType: String,
+        allowEnumParamBridge: Boolean = false,
+    ): CAbiBridgeKind {
         if (!renderedKotlinType.endsWith("?") && isScopedStructType(renderedKotlinType)) {
             return CAbiBridgeKind.BY_VALUE_OBJECT
         }
-        return classifyAbiBridge(
-            synType = synType,
-            renderedKotlinType = renderedKotlinType,
-            cfgProfile = activeCfgProfile,
-            resolveNumericKind = resolveNumericKind,
-            resolveTypeAliasTarget = resolveTypeAliasTarget,
-            resolvePointerAlias = ::lookupCrossFilePointerAlias,
-        )
+        val baseBridge =
+            classifyAbiBridge(
+                synType = synType,
+                renderedKotlinType = renderedKotlinType,
+                cfgProfile = activeCfgProfile,
+                resolveNumericKind = resolveNumericKind,
+                resolveTypeAliasTarget = resolveTypeAliasTarget,
+                resolvePointerAlias = ::lookupCrossFilePointerAlias,
+            )
+        if (allowEnumParamBridge && baseBridge == CAbiBridgeKind.BY_VALUE_OBJECT) {
+            lookupScopedEnumParamSpec(renderedKotlinType)?.let { return it.bridgeKind }
+        }
+        return baseBridge
     }
 
     fun classifyParamAbiBridge(synType: SynType?, renderedKotlinType: String): CAbiBridgeKind =
-        classifyScopedAbiBridge(synType, renderedKotlinType)
+        classifyScopedAbiBridge(synType, renderedKotlinType, allowEnumParamBridge = true)
 
     fun classifyReturnAbiBridge(synType: SynType?, renderedKotlinType: String): CAbiBridgeKind =
-        classifyScopedAbiBridge(synType, renderedKotlinType)
+        classifyScopedAbiBridge(synType, renderedKotlinType, allowEnumParamBridge = false)
 
     fun hasInteropContent(): Boolean =
         preambles.isNotEmpty() || foreignFunctions.isNotEmpty() || foreignStatics.isNotEmpty() || inlineFunctions.isNotEmpty()
@@ -541,26 +597,26 @@ internal class FfiInteropCollector(
         localDeclaredTypeNames.addAll(names)
     }
 
-    fun recordForeignModAttributes(attrs: List<Attribute>): String? {
-        val modLibs = linkedSetOf<String>()
+    fun recordForeignModAttributes(attrs: List<Attribute>): ForeignLinkSpec? {
+        val modSpecs = mutableListOf<ForeignLinkSpec>()
         for (attr in attrs) {
             val meta = attr.meta
             if (meta is Meta.List && meta.path.isIdent("link")) {
-                extractLinkLibraryNamesFromLinkArgs(meta.tokens, modLibs)
+                extractLinkSpecsFromLinkArgs(meta.tokens, modSpecs)
             } else if (meta is Meta.List && meta.path.isIdent("cfg_attr")) {
                 for (part in RustTokenCursor.splitMacroArguments(meta.tokens.clone()).drop(1)) {
                     val partCursor = RustTokenCursor(part)
                     val linkGroup = partCursor.groupAt(1, Delimiter.Parenthesis)
                     if (partCursor.size == 2 && partCursor.identAt(0) == "link" && linkGroup != null) {
-                        extractLinkLibraryNamesFromLinkArgs(linkGroup.stream(), modLibs)
+                        extractLinkSpecsFromLinkArgs(linkGroup.stream(), modSpecs)
                     }
                 }
             }
         }
-        for (libName in modLibs) {
-            if (libName != "c") linkLibraries += libName
+        for (spec in modSpecs) {
+            if (spec.name != "c") linkLibraries += spec.name
         }
-        return modLibs.firstOrNull { it !in UMBRELLA_LINK_LIBRARIES }
+        return modSpecs.firstOrNull { it.name !in UMBRELLA_LINK_LIBRARIES }
     }
 
     fun recordTopLevelInlineMacro(mac: Macro): Boolean {
@@ -603,6 +659,8 @@ internal class FfiInteropCollector(
         returnDefaultExpr: String = defaultKotlinFallbackForBridge(classifyReturnAbiBridge(returnSynType, kotlinReturnType), kotlinReturnType),
         dllName: String? = null,
         linkLibrary: String? = null,
+        linkKind: String? = null,
+        isSystemAbi: Boolean = false,
     ) {
         val linkName = extractLinkNameAttribute(attrs) ?: rawRustName.removePrefix("r#")
         val retBridge = classifyReturnAbiBridge(returnSynType, kotlinReturnType)
@@ -620,6 +678,8 @@ internal class FfiInteropCollector(
                 returnDefaultExpr = returnDefaultExpr,
                 dllName = dllName,
                 linkLibrary = linkLibrary,
+                linkKind = linkKind,
+                isSystemAbi = isSystemAbi,
             )
     }
 
@@ -1159,7 +1219,15 @@ internal class FfiInteropCollector(
         convMethod: String,
     ): String {
         val paramKind = if (!param.kotlinType.endsWith("?")) resolveNumericKind(param.kotlinType) else null
-        return if (paramKind == targetKind) param.kotlinName else "${param.kotlinName}.$convMethod()"
+        if (paramKind != null) {
+            return if (paramKind == targetKind) param.kotlinName else "${param.kotlinName}.$convMethod()"
+        }
+        val enumSpec = lookupScopedEnumParamSpec(param.kotlinType)
+        if (enumSpec != null && enumSpec.usesValueProperty) {
+            val valExpr = "${param.kotlinName}.value"
+            return if (enumSpec.valueNumericKind == targetKind) valExpr else "$valExpr.$convMethod()"
+        }
+        return "${param.kotlinName}.$convMethod()"
     }
 
     internal fun renderPointerParamToLong(param: InteropParamSpec): String {
@@ -1374,16 +1442,40 @@ private fun extractImportLocalName(imp: String): String {
 internal val UMBRELLA_LINK_LIBRARIES: Set<String>
     get() = activeRules().words("umbrellaLinkLibraries")
 
-internal fun extractLinkLibraryNamesFromLinkArgs(
+private val WIN32_SYMBOL_DLLS: Map<String, String>
+    get() = activeRules().groupedMap("win32SymbolDlls")
+
+internal fun resolvePreferredWin32Dll(fn: ForeignFnInteropSpec): String? {
+    val linkLib = fn.linkLibrary
+    if (!linkLib.isNullOrEmpty() && fn.linkKind != "framework") {
+        return if (linkLib.endsWith(".dll", ignoreCase = true)) linkLib else "$linkLib.dll"
+    }
+    WIN32_SYMBOL_DLLS[fn.cSymbolName]?.let { return it }
+    if (fn.isSystemAbi && fn.linkKind != "framework") return "kernel32.dll"
+    return null
+}
+
+internal fun extractLinkSpecsFromLinkArgs(
     tokens: TokenStream,
-    out: MutableSet<String>,
+    out: MutableList<ForeignLinkSpec>,
 ) {
+    var linkName: String? = null
+    var linkKind: String? = null
     for (part in RustTokenCursor.splitMacroArguments(tokens.clone())) {
         val cursor = RustTokenCursor(part)
-        if (cursor.size >= 3 && cursor.identAt(0) == "name" && cursor.punctCharAt(1) == '=') {
-            val libName = cursor.stringLiteralAt(2)?.trim().orEmpty()
-            if (libName.isNotEmpty()) out += libName
+        if (cursor.size >= 3 && cursor.punctCharAt(1) == '=') {
+            val key = cursor.identAt(0)
+            val strVal = cursor.stringLiteralAt(2)?.trim().orEmpty()
+            if (strVal.isNotEmpty()) {
+                when (key) {
+                    "name" -> linkName = strVal
+                    "kind" -> linkKind = strVal
+                }
+            }
         }
+    }
+    if (!linkName.isNullOrEmpty()) {
+        out += ForeignLinkSpec(name = linkName, kind = linkKind)
     }
 }
 
@@ -1442,9 +1534,14 @@ internal fun appendPosixDynamicLookupFallbacks(
         sb.append("            if (km_h_$libIdent != $nullLit) km_fn_ptr = ${castFnPtr("dlsym(km_h_$libIdent, \"$symEsc\")")};\n")
         sb.append("        }\n")
     }
-    appendLibDlopen("#ifdef __APPLE__", "/usr/lib/lib$libEsc.dylib")
-    appendLibDlopen("#elif defined(__linux__) && !defined(__ANDROID__)", "lib$libEsc.so")
-    sb.append("#endif\n")
+    if (fn.linkKind == "framework") {
+        appendLibDlopen("#ifdef __APPLE__", "/System/Library/Frameworks/$libEsc.framework/$libEsc")
+        sb.append("#endif\n")
+    } else {
+        appendLibDlopen("#ifdef __APPLE__", "/usr/lib/lib$libEsc.dylib")
+        appendLibDlopen("#elif defined(__linux__) && !defined(__ANDROID__)", "lib$libEsc.so")
+        sb.append("#endif\n")
+    }
 }
 
 internal fun cFailureReturnExpr(

@@ -239,7 +239,8 @@ coreAutoImportRoutes:
       - "isAsciiDigit isAsciiHexdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
       - "isAsciiControl toAsciiLowercase toAsciiUppercase"
 
-  # Managed-ABI `core` hint, layout, unaligned pointer, and `cmp` free functions
+  # Managed-ABI `core` hint, layout, unaligned pointer, `error`, and `cmp` symbols
+  - { condition: coreManagedAbi, subpkg: "error", symbols: "Error" }
   - { condition: coreManagedAbi, subpkg: "hint", symbols: "unreachableUnchecked assertUnchecked" }
   - { condition: coreManagedAbi, subpkg: "mem", symbols: "sizeOf alignOf sizeOfVal alignOfVal" }
   - { condition: coreManagedAbi, subpkg: "ptr", symbols: "readUnaligned writeUnaligned" }
@@ -253,9 +254,7 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "clone", symbols: "clone" }
   - condition: always
     subpkg: "slice"
-    symbols:
-      - "len iter iterMut splitAt splitFirst splitFirstMut splitLast splitLastMut"
-      - "splitAtMut chunksExact chunksExactMut"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary splitAt" }
   - condition: atomicIdent
     subpkg: "sync.atomic"

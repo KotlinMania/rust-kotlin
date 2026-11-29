@@ -641,6 +641,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                         ?: fullInspector.typeAliasTargets[simple]
                         ?: fullInspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
+                resolveParamEnumSpec = { ktType -> latestEmitter?.resolveSameFileEnumParamSpec(ktType, fullInspector) },
             )
         fun headerForChunk(chunkFileName: String): FileHeaderContext =
             if (chunkHeader.testClassName != null) {

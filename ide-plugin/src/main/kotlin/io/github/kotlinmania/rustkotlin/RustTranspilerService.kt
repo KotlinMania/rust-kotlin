@@ -427,10 +427,15 @@ class RustTranspilerService(
                     val companionFile = companionParent.findOrCreateChildData(this, companionName)
                     VfsUtil.saveText(companionFile, companion.content)
                 }
-                if (rendered.companionFiles.isNotEmpty()) {
+                if (rendered.companionFiles.any(CompanionInteropFile::isFfiChannelArtifact)) {
                     ensureProjectGradlePropertiesHasFfi(headerContext)
                 }
-                if (emittedKotlinImportsRustLang(kotlinSource)) {
+                val importsRustLang =
+                    emittedKotlinImportsRustLang(kotlinSource) ||
+                        rendered.companionFiles.any {
+                            it.kind is CompanionInteropKind.CommonKotlinSupport && emittedKotlinImportsRustLang(it.content)
+                        }
+                if (importsRustLang) {
                     ensureProjectVersionCatalogHasRustLang(headerContext.rootProjectNamespace ?: headerContext.projectNamespace)
                 }
                 targetFile

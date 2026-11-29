@@ -617,7 +617,14 @@ public object StructLayoutComputer {
         val numKind = emitter.resolveNumericKind(renderedFieldKt) ?: return null
         if (numKind == NumericKind.I32 && (rustLeafIdent == "isize" || rustLeafIdent == "usize")) {
             val prefix = if (rustLeafIdent == "isize") "ISIZE" else "USIZE"
-            return fixed(ptrBytes, "$prefix${if (ptrBytes == 8L) "64" else "32"}")
+            val wordKind = emitter.resolvePointerSizedNumericKind(signed = rustLeafIdent == "isize")
+            val wordBytes =
+                if (!emitter.headerContext.rawAbiMode && (wordKind == NumericKind.I32 || wordKind == NumericKind.U32)) {
+                    4L
+                } else {
+                    ptrBytes
+                }
+            return fixed(wordBytes, "$prefix${if (wordBytes == 8L) "64" else "32"}")
         }
         return when (numKind) {
             NumericKind.I8 -> fixed(1L, "I8")
