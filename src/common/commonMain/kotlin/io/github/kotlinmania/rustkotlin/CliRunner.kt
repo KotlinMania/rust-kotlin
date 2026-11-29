@@ -587,7 +587,9 @@ private fun isKmpProjectRootDirectory(
     if (srcKotlinSubpath) return false
     return isDirectory("$norm/src/common/commonMain/kotlin") ||
         readExistingOrNull("$norm/gradle.properties") != null ||
+        readExistingOrNull("$norm/gradle/libs.versions.toml") != null ||
         readExistingOrNull("$norm/build.gradle.kts") != null ||
+        readExistingOrNull("$norm/settings.gradle.kts") != null ||
         readExistingOrNull("$norm/rustkotlin.properties") != null
 }
 
@@ -688,6 +690,7 @@ private fun computeBatchOutputPath(
 
 private class CliArtifactWriter(
     private val parsed: ParsedCliOptions,
+    private val batchOutputRoot: String?,
     private val readExistingOrNull: (String) -> String?,
     private val write: (String, String) -> Unit,
     private val writeForce: (String, String) -> Unit,
@@ -740,7 +743,9 @@ private class CliArtifactWriter(
             else -> {
                 val targetOut = requireNotNull(targetPath)
                 val wrote = writeOutputFile(targetOut, text)
-                val projRoot = extractProjectRootPrefixFromKotlinPath(targetOut)
+                val projRoot =
+                    extractProjectRootPrefixFromKotlinPath(targetOut)
+                        ?: resolveAncestorKmpProjectRootPrefix(parsed.outputTarget ?: targetOut, readExistingOrNull)
                 if (wrote && emittedKotlinImportsRustLang(text) && projRoot != null) {
                     rustLangImportingProjectRoots += projRoot
                 }
@@ -748,7 +753,12 @@ private class CliArtifactWriter(
                     ffiEmittingProjectRoots[projRoot] = defaultFfiNamePascal
                 }
                 for (companion in companionFiles) {
-                    val companionOutPath = resolveCompanionOutputPath(targetOut, companion)
+                    val companionOutPath =
+                        resolveCompanionOutputPath(
+                            targetKotlinPath = targetOut,
+                            companion = companion,
+                            batchOutputRoot = batchOutputRoot,
+                        )
                     if (companion.kind is CompanionInteropKind.NapiDistFile && exists(companionOutPath)) {
                         continue
                     }
@@ -904,9 +914,24 @@ private fun executeTranslate(
 
     var resolvedProjectNamespaceForCatalog: String? = normalizePackageOption(parsed.packageOverride)
     val isBatchOutput = dirOutputMode
+    val batchOutputRoot =
+        if (dirOutputMode) {
+            parsed.outputTarget?.replace('\\', '/')?.trimEnd('/')
+        } else {
+            null
+        }
     var cachedMetadataKey: String? = null
     var cachedMetadata = CrateRawAbiMetadata()
-    val artifactWriter = CliArtifactWriter(parsed, readExistingOrNull, write, writeForce, exists, report)
+    val artifactWriter =
+        CliArtifactWriter(
+            parsed = parsed,
+            batchOutputRoot = batchOutputRoot,
+            readExistingOrNull = readExistingOrNull,
+            write = write,
+            writeForce = writeForce,
+            exists = exists,
+            report = report,
+        )
     val batchFailures = mutableListOf<String>()
 
     fun obtainCrateMetadata(
@@ -1060,9 +1085,16 @@ private fun executeTranslate(
                     }
                 }
                 inferredHeader.packageName != null -> {
+                    val hasExplicitOutputOrFolderPkg =
+                        (outputPath != null && inferKotlinPackageName(outputPath) != null) ||
+                            resolvePackageProperties(outputPath)?.packageName != null ||
+                            resolvePackageProperties(entry.inputPath)?.packageName != null
                     if (effectiveSegs.isNotEmpty() &&
                         finalNamespace != null &&
-                        inferredHeader.packageName == finalNamespace
+                        (
+                            inferredHeader.packageName == finalNamespace ||
+                                (appendLeafStemSubpackage && !hasExplicitOutputOrFolderPkg)
+                        )
                     ) {
                         val basePkg = finalNamespace.trim().removeSuffix(".")
                         "$basePkg.${effectiveSegs.joinToString(".")}"

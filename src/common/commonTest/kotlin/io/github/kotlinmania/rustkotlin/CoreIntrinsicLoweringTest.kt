@@ -1,5 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.io.files.SystemFileSystem
+import io.github.kotlinmania.io.files.writeString
 import io.github.kotlinmania.rustlang.core.F128
 import io.github.kotlinmania.rustlang.core.F16
 import io.github.kotlinmania.rustlang.core.intrinsics.kmAlloc
@@ -20,9 +22,11 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.TimeSource
+import io.github.kotlinmania.io.files.Path as KmPath
 
 class CoreIntrinsicLoweringTest {
     @Test
@@ -744,11 +748,135 @@ class CoreIntrinsicLoweringTest {
               "km-io",
             ]
             """.trimIndent() + "\n"
+        assertEquals("0.3.0", DEFAULT_RUST_LANG_KOTLIN_VERSION)
         val updated = ensureRustLangInLibsVersionsToml(initialToml, commonMainBundleName = "demo-commonMain")
-        assertContains(updated, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
+        assertContains(updated, """rustLang = "0.3.0"""")
         assertContains(updated, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updated, "demo-commonMain = [\n  \"km-io\",\n  \"rust-lang-kotlin\",\n]")
         assertContains(updated, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
         assertEquals(updated, ensureRustLangInLibsVersionsToml(updated, commonMainBundleName = "demo-commonMain"))
+
+        val staleToml =
+            """
+            [versions]
+            kotlin = "2.4.21"
+            rustLang = "0.2.0" # pin comment
+
+            [libraries]
+            rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }
+
+            [bundles]
+            demo-commonMain = ["rust-lang-kotlin"]
+            rust-lang-commonMain = ["rust-lang-kotlin"]
+            """.trimIndent() + "\n"
+        val upgradedFrom020 = ensureRustLangInLibsVersionsToml(staleToml, commonMainBundleName = "demo-commonMain")
+        assertContains(upgradedFrom020, """rustLang = "0.3.0" # pin comment""")
+        assertFalse(upgradedFrom020.contains("0.2.0"))
+        assertEquals(upgradedFrom020, ensureRustLangInLibsVersionsToml(upgradedFrom020, commonMainBundleName = "demo-commonMain"))
+
+        val veryOldToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.1.4"""")
+        val upgradedFrom014 = ensureRustLangInLibsVersionsToml(veryOldToml, commonMainBundleName = "demo-commonMain")
+        assertContains(upgradedFrom014, """rustLang = "0.3.0" # pin comment""")
+
+        val newerToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.4.0"""")
+        assertEquals(newerToml, ensureRustLangInLibsVersionsToml(newerToml, commonMainBundleName = "demo-commonMain"))
+    }
+
+    @Test
+    fun gradlePropertiesNavigatorOverlayAndTemplateFfiPlaceholderResolution() {
+        val scratchRoot = KmPath("build/tmp-gradle-props-navigator-test")
+        fun deleteTree(target: KmPath) {
+            val meta = SystemFileSystem.metadataOrNull(target) ?: return
+            if (meta.isDirectory) {
+                for (child in SystemFileSystem.list(target)) {
+                    deleteTree(child)
+                }
+            }
+            SystemFileSystem.delete(target, mustExist = false)
+        }
+        deleteTree(scratchRoot)
+        try {
+            val outerDir = KmPath(scratchRoot, "outer")
+            val repoDir = KmPath(outerDir, "whoami-kotlin")
+            val srcDir = KmPath(repoDir, "tmp/whoami/src/os")
+            SystemFileSystem.createDirectories(srcDir, mustCreate = true)
+
+            SystemFileSystem.writeString(
+                KmPath(outerDir, "package.properties"),
+                "package=org.leaked.outer\n",
+            )
+            SystemFileSystem.writeString(
+                KmPath(repoDir, "gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=whoami-kotlin
+                crate.libc=io.github.kotlinmania.libc
+                project.ffi.native=false
+                project.ffi.jvm=false
+                project.ffi.napi=false
+                project.ffi.name=Ffi
+                """.trimIndent() + "\n",
+            )
+            val rustInputPath = KmPath(srcDir, "unix.rs")
+            SystemFileSystem.writeString(rustInputPath, "pub fn probe() -> i32 { 1 }\n")
+
+            val gradleOnlyProps = assertNotNull(findNearestRustKotlinProperties(rustInputPath.toString()))
+            assertEquals("io.github.kotlinmania", gradleOnlyProps.projectGroup)
+            assertEquals("whoami-kotlin", gradleOnlyProps.projectName)
+            assertEquals("io.github.kotlinmania.whoami", gradleOnlyProps.projectNamespace)
+            assertNull(gradleOnlyProps.projectFfiName)
+            assertEquals("io.github.kotlinmania.rustlang.core", gradleOnlyProps.crateNamespaces["core"])
+            assertEquals("io.github.kotlinmania.rustlang.alloc", gradleOnlyProps.crateNamespaces["alloc"])
+            assertEquals("io.github.kotlinmania.rustlang.std", gradleOnlyProps.crateNamespaces["std"])
+            assertEquals("io.github.kotlinmania.libc", gradleOnlyProps.crateNamespaces["libc"])
+
+            // Upward package.properties traversal stops at gradle.properties and must not read outer/package.properties.
+            assertNull(findNearestPackageProperties(rustInputPath.toString()))
+
+            // Adding rustkotlin.properties in the same directory overlays non-empty entries on top of gradle.properties.
+            SystemFileSystem.writeString(
+                KmPath(repoDir, "rustkotlin.properties"),
+                """
+                crate.custom_dep=io.github.kotlinmania.customdep
+                project.finalStructs=true
+                """.trimIndent() + "\n",
+            )
+            val overlaidProps = assertNotNull(findNearestRustKotlinProperties(rustInputPath.toString()))
+            assertEquals("io.github.kotlinmania.whoami", overlaidProps.projectNamespace)
+            assertEquals("io.github.kotlinmania.libc", overlaidProps.crateNamespaces["libc"])
+            assertEquals("io.github.kotlinmania.customdep", overlaidProps.crateNamespaces["customdep"])
+            assertEquals("io.github.kotlinmania.rustlang.core", overlaidProps.crateNamespaces["core"])
+            assertTrue(overlaidProps.finalStructs)
+            assertNull(overlaidProps.projectFfiName)
+
+            // Template project itself and explicitly enabled FFI projects retain project.ffi.name=Ffi.
+            val templateProps =
+                parseRustKotlinProperties(
+                    """
+                    project.group=io.github.kotlinmania
+                    project.name=template
+                    project.ffi.native=false
+                    project.ffi.jvm=false
+                    project.ffi.napi=false
+                    project.ffi.name=Ffi
+                    """.trimIndent(),
+                )
+            assertEquals("Ffi", templateProps.projectFfiName)
+
+            val enabledFfiProps =
+                parseRustKotlinProperties(
+                    """
+                    project.group=io.github.kotlinmania
+                    project.name=rust-kotlin
+                    project.ffi.native=true
+                    project.ffi.jvm=false
+                    project.ffi.napi=false
+                    project.ffi.name=Ffi
+                    """.trimIndent(),
+                )
+            assertEquals("Ffi", enabledFfiProps.projectFfiName)
+        } finally {
+            deleteTree(scratchRoot)
+        }
     }
 }
