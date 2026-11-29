@@ -339,6 +339,22 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
         val equality = "($lhs).rustEquals($rhs)"
         return if (negate) "!$equality" else equality
     }
+    val taggedOptionEquality =
+        !hasDeclaredOptionEnum() &&
+            (isTaggedCoreOptionRenderedType(leftType) || isTaggedCoreOptionRenderedType(rightType))
+    if (taggedOptionEquality) {
+        val lhs =
+            withExpectedTargetIfUnconstrained(left, rightType) {
+                renderExpr(left, indent, selfType)
+            }
+        val rhs =
+            withExpectedTargetIfUnconstrained(right, leftType) {
+                renderExpr(right, indent, selfType)
+            }
+        sourceOptionName()
+        val equality = "($lhs).eq($rhs)"
+        return if (negate) "!$equality" else equality
+    }
     val leftKind = inferExprNumericKind(left, selfType) ?: leftType?.let(this::resolveNumericKind)
     val rightKind = inferExprNumericKind(right, selfType) ?: rightType?.let(this::resolveNumericKind)
     val leftSomeArg = unwrapUnqualifiedOptionSomeArg(left)
@@ -434,7 +450,12 @@ private inline fun KotlinJ2KEmitter.withExpectedTargetIfUnconstrained(
 ): String {
     if (otherRenderedType == null) return render()
     val core = unwrapParenOrGroupExpr(expr)
-    if (core !is Expr.Array && core !is Expr.Repeat && !isSourceResultConstructor(core) && unwrapUnqualifiedOptionSomeArg(core) == null) {
+    if (core !is Expr.Array &&
+        core !is Expr.Repeat &&
+        !isSourceResultConstructor(core) &&
+        unwrapUnqualifiedOptionSomeArg(core) == null &&
+        !isStdlibOptionNoneExpr(core, inspector.hasLocalNoneVariant)
+    ) {
         return render()
     }
     val savedTarget = currentExpectedParseTargetType
@@ -566,4 +587,235 @@ internal fun KotlinJ2KEmitter.coerceTailFmtUnitToResultOk(
         clean.contains('\n') -> "run {\n$rendered\n$okVal\n}"
         else -> "run { $clean; $okVal }"
     }
+}
+
+internal fun KotlinJ2KEmitter.hasConflictingOptionBinding(): Boolean {
+    if (hasDeclaredOptionEnum()) return false
+    if ("Option" in inspector.declaredTypeNames || "Option" in inspector.typeAliasTargets) {
+        return true
+    }
+    importedSimpleNameToPkg["Option"]?.let { pkg ->
+        if (!pkg.endsWith(".option")) return true
+    }
+    for (useItem in inspector.allUseItems) {
+        val leaves = mutableListOf<UseLeaf>()
+        collectUseLeaves(useItem.tree, emptyList(), leaves)
+        for (leaf in leaves) {
+            val bound = (leaf.alias ?: leaf.segments.lastOrNull())?.removePrefix("r#")
+            if (bound == "Option") {
+                val cleanSegs = leaf.segments.map { it.removePrefix("r#") }
+                val tail2 = cleanSegs.takeLast(2)
+                if (tail2 != listOf("option", "Option") && cleanSegs != listOf("Option")) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+internal fun KotlinJ2KEmitter.peekSourceOptionName(): String =
+    if (hasConflictingOptionBinding()) "RustOption" else "Option"
+
+internal fun KotlinJ2KEmitter.sourceOptionName(): String {
+    if (!hasDeclaredOptionEnum()) usesSourceOption = true
+    return peekSourceOptionName()
+}
+
+internal fun isTaggedCoreOptionRenderedType(rendered: String?): Boolean {
+    val parsed = rendered.asKotlinRenderedType()?.takeIf { !it.isNullable } ?: return false
+    return parsed.arity == 1 &&
+        (parsed.matchesSimple("Option", "RustOption") || parsed.headPath.endsWith(".option.Option"))
+}
+
+internal fun taggedOptionPayloadType(rendered: String?): String? {
+    val parsed = rendered.asKotlinRenderedType()?.takeIf { !it.isNullable } ?: return null
+    return if (parsed.arity == 1 &&
+        (parsed.matchesSimple("Option", "RustOption") || parsed.headPath.endsWith(".option.Option"))
+    ) {
+        parsed.singleTypeArg
+    } else {
+        null
+    }
+}
+
+internal fun containsTaggedCoreOptionType(rendered: String?): Boolean {
+    if (rendered.isNullOrBlank()) return false
+    if (isTaggedCoreOptionRenderedType(rendered)) return true
+    val parsed = rendered.asKotlinRenderedType() ?: return false
+    return parsed.typeArgs.any(::containsTaggedCoreOptionType)
+}
+
+internal fun KotlinJ2KEmitter.requiresTaggedOptionForInnerType(
+    innerRendered: String,
+    visitedAliases: Set<String> = emptySet(),
+): Boolean {
+    val clean = innerRendered.trim()
+    if (clean.isEmpty()) return false
+    if (isAlreadyNullableRenderedType(clean) || isTaggedCoreOptionRenderedType(clean)) {
+        return true
+    }
+    if (clean !in visitedAliases) {
+        val aliasSyn = inspector.typeAliasTargets[clean]
+        if (aliasSyn != null) {
+            val resolved = renderType(aliasSyn, null).trim()
+            if (resolved.isNotEmpty() && resolved != clean) {
+                return requiresTaggedOptionForInnerType(resolved, visitedAliases + clean)
+            }
+        }
+    }
+    return false
+}
+
+internal fun isStdlibOptionNoneExpr(expr: Expr, hasLocalNoneVariant: Boolean = false): Boolean {
+    val pathExpr =
+        when (expr) {
+            is Expr.Paren -> return isStdlibOptionNoneExpr(expr.expr, hasLocalNoneVariant)
+            is Expr.Group -> return isStdlibOptionNoneExpr(expr.expr, hasLocalNoneVariant)
+            is Expr.Path -> expr
+            else -> return false
+        }
+    if (pathExpr.qself != null) return false
+    val parts =
+        pathExpr.path.segments
+            .toList()
+            .map { it.ident.toString().removePrefix("r#") }
+    return (!hasLocalNoneVariant && parts == listOf("None")) ||
+        parts == listOf("Option", "None") ||
+        parts == listOf("core", "option", "Option", "None") ||
+        parts == listOf("std", "option", "Option", "None")
+}
+
+internal fun KotlinJ2KEmitter.isStdlibOptionSomeCallExpr(expr: Expr): Expr.Call? {
+    if ("Some" in inspector.declaredTypeNames || hasDeclaredOptionEnum()) return null
+    val call = unwrapParenOrGroupExpr(expr) as? Expr.Call ?: return null
+    val path = (unwrapParenOrGroupExpr(call.func) as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return null
+    val parts = path.segments.toList().map { it.ident.toString().removePrefix("r#") }
+    val matches =
+        parts == listOf("Some") ||
+            parts == listOf("Option", "Some") ||
+            parts == listOf("core", "option", "Option", "Some") ||
+            parts == listOf("std", "option", "Option", "Some")
+    return call.takeIf { matches && call.args.size == 1 }
+}
+
+internal fun KotlinJ2KEmitter.explicitOptionTurbofishInnerType(path: Path, selfTypeName: String?): String? {
+    for (seg in path.segments.toList()) {
+        val clean = seg.ident.toString().removePrefix("r#")
+        if (clean == "Option" || clean == "Some" || clean == "None") {
+            val angle = seg.arguments as? PathArguments.AngleBracketed ?: continue
+            val typeArg =
+                angle.args
+                    .toList()
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .singleOrNull()
+                    ?.type ?: continue
+            val rendered = renderType(typeArg, selfTypeName).trim()
+            if (rendered.isNotEmpty() && rendered != "_") return rendered
+        }
+    }
+    return null
+}
+
+internal fun KotlinJ2KEmitter.shouldRenderTaggedOptionSome(
+    callExpr: Expr.Call,
+    argExpr: Expr,
+    selfTypeName: String?,
+): Boolean {
+    if ("Some" in inspector.declaredTypeNames || hasDeclaredOptionEnum()) return false
+    val callPath = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+    val explicitInner = callPath?.let { explicitOptionTurbofishInnerType(it, selfTypeName) }
+    if (explicitInner != null) {
+        return requiresTaggedOptionForInnerType(explicitInner)
+    }
+    val expected = currentExpectedParseTargetType?.trim()
+    if (expected != null) {
+        if (taggedOptionPayloadType(expected) != null) return true
+        if (isAlreadyNullableRenderedType(expected) && !isTaggedCoreOptionRenderedType(expected)) return false
+    }
+    if (isStdlibOptionNoneExpr(argExpr, inspector.hasLocalNoneVariant)) return true
+    if (isStdlibOptionSomeCallExpr(argExpr) != null) return true
+    val argTy = inferExprRenderedType(argExpr, selfTypeName)?.trim()
+    if (argTy != null && argTy !in setOf("Any?", "Nothing?") && requiresTaggedOptionForInnerType(argTy)) {
+        return true
+    }
+    return isKnownNullableOptionExpr(argExpr, "", selfTypeName)
+}
+
+internal fun KotlinJ2KEmitter.renderTaggedOptionSomeConstructor(
+    callExpr: Expr.Call,
+    argExpr: Expr,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    val callPath = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+    val explicitInner = callPath?.let { explicitOptionTurbofishInnerType(it, selfTypeName) }
+    val inferredArgType =
+        inferExprRenderedType(argExpr, selfTypeName)
+            ?.trim()
+            ?.takeIf { it !in setOf("Any?", "Nothing?", "Any", "Nothing") }
+    val expectedPayload = explicitInner ?: taggedOptionPayloadType(currentExpectedParseTargetType) ?: inferredArgType
+    val payloadKind = expectedPayload?.removeSuffix("?")?.let(this::resolveNumericKind) ?: currentExpectedNumericKind
+    val savedParseTarget = currentExpectedParseTargetType
+    currentExpectedParseTargetType = expectedPayload
+    val renderedPayload =
+        try {
+            if (argExpr is Expr.Tuple && argExpr.elems.isEmpty()) {
+                "Unit"
+            } else {
+                renderTypedNumericInitializer(argExpr, payloadKind, indent, selfTypeName)
+            }
+        } finally {
+            currentExpectedParseTargetType = savedParseTarget
+        }
+    val optName = sourceOptionName()
+    val explicitTypeSuffix =
+        when {
+            expectedPayload != null && isUsableExplicitResultTypeArg(expectedPayload) -> "<$expectedPayload>"
+            renderedPayload == "null" -> "<Any?>"
+            else -> ""
+        }
+    return "$optName.Some$explicitTypeSuffix($renderedPayload)"
+}
+
+internal fun KotlinJ2KEmitter.inferTaggedOptionSiblingElementType(
+    elems: List<Expr>,
+    selfTypeName: String?,
+): String? {
+    var fallbackTagged: String? = null
+    for (elem in elems) {
+        val ty = inferExprRenderedType(elem, selfTypeName)?.trim() ?: continue
+        if (isTaggedCoreOptionRenderedType(ty)) {
+            val payload = taggedOptionPayloadType(ty)
+            if (payload != null && payload !in setOf("Any?", "Nothing?", "Any", "Nothing")) {
+                return ty
+            }
+            if (fallbackTagged == null) fallbackTagged = ty
+        }
+    }
+    return fallbackTagged
+}
+
+internal fun KotlinJ2KEmitter.renderTaggedOptionTry(
+    expression: String,
+    returnKeyword: String,
+    sourceType: String?,
+    enclosingRet: String?,
+): String {
+    val optName = sourceOptionName()
+    val enclosingPayload = taggedOptionPayloadType(enclosingRet)
+    val noneReturnExpr =
+        if (enclosingPayload != null || isTaggedCoreOptionRenderedType(enclosingRet)) {
+            val typeArg = if (enclosingPayload != null && isUsableExplicitResultTypeArg(enclosingPayload)) "<$enclosingPayload>" else ""
+            "$optName.None$typeArg()"
+        } else {
+            "null"
+        }
+    if (!isTaggedCoreOptionRenderedType(sourceType)) {
+        return "($expression ?: $returnKeyword $noneReturnExpr)"
+    }
+    val payloadTy = taggedOptionPayloadType(sourceType)
+    val checkSuffix = if (payloadTy != null && payloadTy != "*" && payloadTy != "out Any?") "" else "<*>"
+    val valueAccess = if (checkSuffix.isEmpty()) "tryResult.value" else "tryResult.unwrap()"
+    return "when (val tryResult = $expression) { is $optName.Some$checkSuffix -> $valueAccess; is $optName.None$checkSuffix -> $returnKeyword $noneReturnExpr }"
 }

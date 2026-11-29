@@ -16,6 +16,7 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
@@ -75,6 +76,7 @@ internal class IndexedFnEntry(
     val ktDecl: String,
     val isForeign: Boolean,
     val typedParams: List<FnArg.Typed>,
+    val sig: Signature? = null,
 )
 
 internal class EmitterFnLookupIndex(
@@ -210,6 +212,7 @@ internal class KotlinJ2KEmitter(
     internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
+    internal var currentClosureSingleParamType: String? = null
     internal var closureLabelCounter: Int = 0
     internal var inExternAbiSignature: Boolean = false
     internal var inExternParamType: Boolean = false
@@ -217,6 +220,7 @@ internal class KotlinJ2KEmitter(
     internal var currentReceiverIsSharedBorrow: Boolean = false
     internal var currentReceiverIsMutBorrow: Boolean = false
     internal var usesRustChar: Boolean = false
+    internal var usesSourceOption: Boolean = false
     internal var usesSourceResult: Boolean = false
     internal var usesSourceResultResidual: Boolean = false
     internal var currentEnclosingReturnsFmtResult: Boolean = false
@@ -937,6 +941,18 @@ private class KotlinFileImportSynthesizer(
                 .filter(String::isNotEmpty)
 
         val extraImports = mutableListOf<String>()
+        if (emitter.usesSourceOption && !emitter.hasDeclaredOptionEnum() && headerContext.packageName != "$activeCoreNs.option") {
+            val conflict = emitter.hasConflictingOptionBinding()
+            val optIdent = if (conflict) "RustOption" else "Option"
+            if (bodyTokens.hasIdent(optIdent)) {
+                extraImports +=
+                    if (conflict) {
+                        "import $activeCoreNs.option.Option as RustOption"
+                    } else {
+                        "import $activeCoreNs.option.Option"
+                    }
+            }
+        }
         if (emitter.usesSourceResult && emitter.usesTaggedCoreResult() && !emitter.hasDeclaredResultEnum()) {
             extraImports +=
                 if (emitter.hasConflictingResultBinding()) {

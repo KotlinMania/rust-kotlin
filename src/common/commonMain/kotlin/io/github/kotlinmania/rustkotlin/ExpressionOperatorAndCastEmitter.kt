@@ -164,7 +164,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         (
             isSourceResultConstructor(expr.left) || isSourceResultConstructor(expr.right) ||
                 rustResultTypeArguments(inferExprRenderedType(expr.left, selfTypeName)) != null ||
-                rustResultTypeArguments(inferExprRenderedType(expr.right, selfTypeName)) != null
+                rustResultTypeArguments(inferExprRenderedType(expr.right, selfTypeName)) != null ||
+                isKnownTaggedOptionExpr(expr.left, "", selfTypeName) ||
+                isKnownTaggedOptionExpr(expr.right, "", selfTypeName)
         )
     ) {
         return renderSourceEquality(expr.left, expr.right, expr.op is BinOp.Ne, indent, selfTypeName)

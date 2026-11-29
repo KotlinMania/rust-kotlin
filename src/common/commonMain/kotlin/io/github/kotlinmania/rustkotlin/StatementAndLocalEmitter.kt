@@ -372,9 +372,11 @@ private class BlockEmissionScope(
         val prevLocalForeignRenames = emitter.activeLocalForeignFnRenames
         val blockEntryExpectedKind = emitter.currentExpectedNumericKind
         val blockEntryTailExpectsUnitResultOk = emitter.currentTailExpectsUnitResultOk
+        val blockEntryExpectedParseTarget = emitter.currentExpectedParseTargetType
 
         emitter.currentExpectedNumericKind = null
         emitter.currentTailExpectsUnitResultOk = false
+        emitter.currentExpectedParseTargetType = null
         emitter.activeLocalBlockItems = localScopeItems + prevLocalBlockItems
         emitter.scopeBuilder.enterCompr()
         try {
@@ -389,6 +391,7 @@ private class BlockEmissionScope(
                 effectiveLastExecIdx = lastExecutableIdx,
                 blockEntryExpectedKind = blockEntryExpectedKind,
                 blockEntryTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk,
+                blockEntryExpectedParseTarget = blockEntryExpectedParseTarget,
             )
             if (closeBraceTrivia.isNotBlank()) lines += closeBraceTrivia.trimEnd('\n')
             lines.addAll(trailingInjectedLines)
@@ -407,6 +410,7 @@ private class BlockEmissionScope(
             }
             emitter.currentExpectedNumericKind = blockEntryExpectedKind
             emitter.currentTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk
+            emitter.currentExpectedParseTargetType = blockEntryExpectedParseTarget
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
@@ -427,6 +431,7 @@ private class BlockEmissionScope(
         effectiveLastExecIdx: Int,
         blockEntryExpectedKind: NumericKind?,
         blockEntryTailExpectsUnitResultOk: Boolean,
+        blockEntryExpectedParseTarget: String? = null,
     ) {
         var idx = startIdx
         while (idx < endIdx) {
@@ -466,9 +471,11 @@ private class BlockEmissionScope(
                     if (isValueTailExpr) {
                         emitter.currentExpectedNumericKind = blockEntryExpectedKind
                         emitter.currentTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk
+                        emitter.currentExpectedParseTargetType = blockEntryExpectedParseTarget
                     } else {
                         emitter.currentExpectedNumericKind = null
                         emitter.currentTailExpectsUnitResultOk = false
+                        emitter.currentExpectedParseTargetType = null
                     }
                     emitter.renderStmt(
                         stmt = stmt,
@@ -483,6 +490,7 @@ private class BlockEmissionScope(
                 } finally {
                     emitter.currentExpectedNumericKind = null
                     emitter.currentTailExpectsUnitResultOk = false
+                    emitter.currentExpectedParseTargetType = null
                 }
             if (rendered.isNotBlank()) lines += rendered
             idx++
@@ -964,7 +972,9 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val savedTailOk = currentTailExpectsUnitResultOk
     val savedParseTarget = currentExpectedParseTargetType
     currentTailExpectsUnitResultOk = (rustResultOkPayloadType(currentEnclosingReturnRenderedType) == "Unit")
-    if (unwrapParenOrGroupExpr(expr) is Expr.Macro && currentExpectedParseTargetType == null) {
+    if (currentExpectedParseTargetType == null &&
+        (unwrapParenOrGroupExpr(expr) is Expr.Macro || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+    ) {
         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
     }
     val rawRendered =
@@ -974,7 +984,8 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
             currentTailExpectsUnitResultOk = savedTailOk
             currentExpectedParseTargetType = savedParseTarget
         }
-    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName) else rawRendered
+    val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(expr, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
+    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedTrait, selfTypeName) else coercedTrait
     if (rendered.isBlank()) return ""
     if ((headerContext.isBatchCrateOutput && rendered.trimStart().startsWith("error(")) || blockEndsWithUnconditionalDiverge(expr)) {
         return "$indent$rendered"
@@ -1314,10 +1325,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val inferredTaggedOptionTarget =
+        if (explicitLocalAnnotation == null && diverge == null) {
+            inferUntypedTaggedOptionLocalTargetFromRemainingStmts(pat, unwrappedInitExpr, remainingStmts, selfTypeName)
+        } else {
+            null
+        }
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
-    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget
+    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1375,7 +1392,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             }
         }
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
-    var typeAnnotation = rawTypeAnnotation
+    var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
         val inferredElem =
             inferEmptyListElementTypeFromReturn(currentEnclosingReturnRenderedType)
@@ -1396,6 +1413,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     if (typeAnnotation == "RustAny" && inferExprRenderedType(initExpr, selfTypeName) != "RustAny" && !rhs.startsWith("RustAny.from(")) {
         rhs = "RustAny.from($rhs)"
     }
+    if (typeAnnotation != null && typeAnnotation in inspector.declaredTraitsByName) {
+        rhs = coerceExprViaConditionalTraitAdapterIfNeeded(initExpr, rhs, typeAnnotation, selfTypeName)
+    }
     if (rhs == "null" && typeAnnotation == null && !patText.startsWith("(")) {
         val inferredNullTy = inferExprRenderedType(initExpr, selfTypeName)?.trim()
         if (!inferredNullTy.isNullOrEmpty() && inferredNullTy !in setOf("Nothing?", "Nothing", "Any?", "Any")) {
@@ -1405,7 +1425,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     if (rhs == "null" && typeAnnotation != null && !typeAnnotation.endsWith("?")) {
         typeAnnotation = "$typeAnnotation?"
     }
-    val somePayload = if (!hasDeclaredOptionEnum() && diverge == null) unwrapUnqualifiedOptionSomeArg(unwrappedInitExpr) else null
+    val isTaggedOptionInit =
+        isTaggedCoreOptionRenderedType(typeAnnotation) ||
+            rhs.startsWith("${peekSourceOptionName()}.Some") ||
+            rhs.startsWith("${peekSourceOptionName()}.None")
+    val somePayload =
+        if (!hasDeclaredOptionEnum() && diverge == null && !isTaggedOptionInit) {
+            unwrapUnqualifiedOptionSomeArg(unwrappedInitExpr)
+        } else {
+            null
+        }
     if (somePayload != null && typeAnnotation == null && !patText.startsWith("(")) {
         val unwrappedLitExpr =
             when (val corePayload = unwrapParenOrGroupExpr(somePayload)) {
@@ -1455,25 +1484,46 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             currentMutableListLocals = currentMutableListLocals + patText
             currentDequeLocals = currentDequeLocals - patText
         }
-        if (typeAnnotation?.endsWith("?") == true || rhs == "null" || somePayload != null) {
+        if (!isTaggedOptionInit && (typeAnnotation?.endsWith("?") == true || rhs == "null" || somePayload != null)) {
             currentNullableLocals = currentNullableLocals + patText
+        } else {
+            currentNullableLocals = currentNullableLocals - patText
         }
     }
+    val initRenderedForLetElse = inferExprRenderedType(initExpr, selfTypeName)?.trim()
+    val taggedOptionLetElseInfo =
+        if (divergeBody != null &&
+            unwrappedPat is Pat.TupleStruct &&
+            !patText.startsWith("(") &&
+            !hasDeclaredOptionEnum() &&
+            isTaggedCoreOptionRenderedType(initRenderedForLetElse) &&
+            MatchPatternTraversal.isStdlibOptionVariantPath(unwrappedPat.path, "Some")
+        ) {
+            "${sourceOptionName()}.Some" to "value"
+        } else {
+            null
+        }
     val coreResultLetElseInfo =
-        if (divergeBody != null && unwrappedPat is Pat.TupleStruct && !patText.startsWith("(")) {
+        if (divergeBody != null && unwrappedPat is Pat.TupleStruct && !patText.startsWith("(") && taggedOptionLetElseInfo == null) {
             coreResultVariantMatchInfo(unwrappedPat) ?: controlFlowVariantMatchInfo(unwrappedPat)
         } else {
             null
         }
     if (divergeBody != null && !patText.startsWith("(")) {
-        if (coreResultLetElseInfo == null) {
+        if (taggedOptionLetElseInfo != null) {
+            val payloadTy = taggedOptionPayloadType(initRenderedForLetElse)
+            if (isUsableExplicitResultTypeArg(payloadTy)) {
+                currentTypedLocals = currentTypedLocals + (patText to payloadTy!!)
+                if (payloadTy.endsWith("?")) currentNullableLocals = currentNullableLocals + patText
+            }
+        } else if (coreResultLetElseInfo == null) {
             val prevLocalTy = currentTypedLocals[patText]
             if (prevLocalTy != null && prevLocalTy.endsWith("?")) {
                 currentTypedLocals = currentTypedLocals + (patText to prevLocalTy.removeSuffix("?"))
             }
             currentNullableLocals = currentNullableLocals - patText
         } else {
-            val resTy = inferExprRenderedType(initExpr, selfTypeName)?.removeSuffix("?")?.trim()
+            val resTy = initRenderedForLetElse?.removeSuffix("?")?.trim()
             val payloadTy =
                 when {
                     coreResultLetElseInfo.first.endsWith(".Ok") -> rustResultOkPayloadType(resTy)
@@ -1485,6 +1535,14 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
     return when {
+        taggedOptionLetElseInfo != null && divergeBody != null -> {
+            val optBase = sourceOptionName()
+            val payloadTy = taggedOptionPayloadType(initRenderedForLetElse)
+            val checkSuffix = if (payloadTy != null && payloadTy != "*" && payloadTy != "out Any?") "" else "<*>"
+            val tryVar = scopeBuilder.bindLocal("_try", "tryOpt", initExpr.span()).kotlinName
+            val valueAccess = if (checkSuffix.isEmpty()) "$tryVar.value" else "$tryVar.unwrap()"
+            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $optBase.Some$checkSuffix -> $valueAccess; is $optBase.None$checkSuffix -> $divergeBody }"
+        }
         coreResultLetElseInfo != null && divergeBody != null -> {
             val divergeVariant =
                 when {
@@ -2293,4 +2351,69 @@ internal fun KotlinJ2KEmitter.renderTupleStructDestructuringLocal(
         }
     }
     return lines.joinToString("\n")
+}
+
+private fun KotlinJ2KEmitter.inferUntypedTaggedOptionLocalTargetFromRemainingStmts(
+    pat: Pat,
+    unwrappedInitExpr: Expr,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    if (hasDeclaredOptionEnum() || remainingStmts.isEmpty()) return null
+    val isInitNone = isStdlibOptionNoneExpr(unwrappedInitExpr, inspector.hasLocalNoneVariant)
+    val initSomeCall = isStdlibOptionSomeCallExpr(unwrappedInitExpr)
+    val isInitSomeNone = initSomeCall != null && isStdlibOptionNoneExpr(initSomeCall.args[0], inspector.hasLocalNoneVariant)
+    if (!isInitNone && !isInitSomeNone) return null
+    val identPat = (unwrapTransparentPat(pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
+    val rawLocal = identPat.ident.toString().removePrefix("r#")
+    if (rawLocal.isEmpty() || rawLocal == "_") return null
+
+    var inferredTagged: String? = null
+    val visitor =
+        object : Visit() {
+            override fun visitExprAssign(e: Expr.Assign) {
+                if (inferredTagged == null && singlePlainPathCleanIdent(e.left) == rawLocal) {
+                    val rhsTy = inferExprRenderedType(e.right, selfTypeName)?.trim()
+                    if (isTaggedCoreOptionRenderedType(rhsTy)) {
+                        val payload = taggedOptionPayloadType(rhsTy)
+                        if (payload != null && payload !in setOf("Any?", "Nothing?", "Any", "Nothing")) {
+                            inferredTagged = rhsTy
+                            return
+                        } else if (inferredTagged == null) {
+                            inferredTagged = rhsTy
+                        }
+                    }
+                }
+                super.visitExprAssign(e)
+            }
+
+            override fun visitExprReturn(e: Expr.Return) {
+                if (inferredTagged == null &&
+                    e.expr != null &&
+                    singlePlainPathCleanIdent(e.expr) == rawLocal &&
+                    isTaggedCoreOptionRenderedType(currentEnclosingReturnRenderedType)
+                ) {
+                    inferredTagged = currentEnclosingReturnRenderedType
+                    return
+                }
+                super.visitExprReturn(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        visitor.visitStmt(stmt)
+        if (inferredTagged != null && taggedOptionPayloadType(inferredTagged) !in setOf(null, "Any?", "Nothing?")) {
+            return inferredTagged
+        }
+    }
+    if (inferredTagged == null) {
+        val lastExec = remainingStmts.lastOrNull { it !is Stmt.ItemStmt } as? Stmt.ExprStmt
+        if (lastExec != null &&
+            lastExec.semiToken == null &&
+            singlePlainPathCleanIdent(lastExec.expr) == rawLocal &&
+            isTaggedCoreOptionRenderedType(currentEnclosingReturnRenderedType)
+        ) {
+            return currentEnclosingReturnRenderedType
+        }
+    }
+    return inferredTagged
 }

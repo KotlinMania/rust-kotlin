@@ -11,6 +11,7 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
@@ -328,7 +329,17 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                 "run { val $repeatElemName = $elemRendered; MutableList($countInt) { $repeatElemName } }"
             }
         }
-        val targetArgType = elemTarget ?: emitter.currentExpectedParseTargetType
+        val inferredSiblingTarget =
+            if (elemTarget == null && ctx.emitter.currentExpectedParseTargetType == null) {
+                val parsedElems =
+                    ctx.splitArgs().mapNotNull { seg ->
+                        if (seg.isEmpty()) null else parse2(ExprParse::parse, TokenStream.fromTokenTrees(seg)).getOrNull()
+                    }
+                ctx.emitter.inferTaggedOptionSiblingElementType(parsedElems, ctx.selfTypeName)
+            } else {
+                null
+            }
+        val targetArgType = elemTarget ?: inferredSiblingTarget ?: emitter.currentExpectedParseTargetType
         val targetArgKind = elemTarget?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
         val args = emitter.withExpectedTargetAndKind(targetArgType, targetArgKind) { ctx.renderCommaExprs() }
         return "mutableListOf(${args.joinToString(", ")})"
@@ -1612,8 +1623,33 @@ private class ExprPathResolutionEmitter(
             }
         }
         if (!emitter.hasDeclaredOptionEnum() && !inspector.hasLocalNoneVariant) {
-            if (filtered.size == 1 && filtered[0].ident.toString() == "None") return "null"
-            if (filtered.size == 2 && filtered[0].ident.toString() == "Option" && filtered[1].ident.toString() == "None") return "null"
+            val isPlainNone = filtered.size == 1 && filtered[0].ident.toString() == "None"
+            val isQualifiedOptionNone = filtered.size == 2 && filtered[0].ident.toString() == "Option" && filtered[1].ident.toString() == "None"
+            if (isPlainNone || isQualifiedOptionNone) {
+                val explicitInner =
+                    if (isQualifiedOptionNone) {
+                        val angle = filtered[0].arguments as? PathArguments.AngleBracketed
+                        val tfTy =
+                            angle
+                                ?.args
+                                ?.toList()
+                                ?.filterIsInstance<GenericArgument.TypeArg>()
+                                ?.singleOrNull()
+                                ?.type
+                        tfTy?.let { emitter.renderType(it, selfTypeName).trim() }?.takeIf { it.isNotEmpty() && it != "_" }
+                    } else {
+                        null
+                    }
+                val expectedPayload =
+                    explicitInner?.takeIf { emitter.requiresTaggedOptionForInnerType(it) }
+                        ?: taggedOptionPayloadType(emitter.currentExpectedParseTargetType)
+                return if (expectedPayload != null) {
+                    val typeArg = if (isUsableExplicitResultTypeArg(expectedPayload)) "<$expectedPayload>" else ""
+                    "${emitter.sourceOptionName()}.None$typeArg()"
+                } else {
+                    "null"
+                }
+            }
         }
         if (filtered.size == 1 && filtered[0].ident.toString() == "PhantomData" && "PhantomData" !in inspector.declaredTypeNames) {
             return "Unit"

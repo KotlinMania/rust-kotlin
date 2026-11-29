@@ -132,7 +132,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     if (resolvedArrayTy != null) {
         return renderStructPrimitiveArrayFieldInit(containerExpr, resolvedArrayTy, indent, selfTypeName)
     }
-    val elemParseTarget = targetTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+    val elemParseTarget =
+        targetTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            ?: elems?.let { inferTaggedOptionSiblingElementType(it, selfTypeName) }
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
@@ -207,6 +209,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     castEarlyPayloadTo = cfFirstArg?.takeIf(::isUsableExplicitResultTypeArg),
                     isUntypedScrutinee = exprInferredTy != null && exprBase != "ControlFlow",
                 )
+            } else if (!hasDeclaredOptionEnum() &&
+                (
+                    isTaggedCoreOptionRenderedType(exprInferredTy) ||
+                        (
+                            isTaggedCoreOptionRenderedType(enclosingRet) &&
+                                !enclosingParsed!!.matchesSimple("Result", "RustResult") &&
+                                rustResultTypeArguments(exprInferredTy) == null
+                        )
+                )
+            ) {
+                renderTaggedOptionTry(inner, retKw, exprInferredTy, enclosingRet)
             } else if (enclosingParsed != null &&
                 enclosingParsed.isNullable &&
                 !enclosingParsed.matchesSimple("Result", "RustResult")
@@ -452,7 +465,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val savedRetTarget = currentExpectedParseTargetType
                     val savedInLocalInit = inLocalInitializerPosition
                     inLocalInitializerPosition = false
-                    if (unwrapParenOrGroupExpr(retArg) is Expr.Macro && currentExpectedParseTargetType == null) {
+                    if (currentExpectedParseTargetType == null &&
+                        (unwrapParenOrGroupExpr(retArg) is Expr.Macro || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+                    ) {
                         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
                     }
                     val rawRendered =
@@ -462,7 +477,8 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             currentExpectedParseTargetType = savedRetTarget
                             inLocalInitializerPosition = savedInLocalInit
                         }
-                    coerceTailFmtUnitToResultOk(retArg, rawRendered, selfTypeName)
+                    val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(retArg, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
+                    coerceTailFmtUnitToResultOk(retArg, coercedTrait, selfTypeName)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw
@@ -858,8 +874,10 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val prevExpectedParseTarget = currentExpectedParseTargetType
     val prevTypedLocals = currentTypedLocals
     val prevTupleElemType = currentClosureTupleElemType
+    val prevSingleParamType = currentClosureSingleParamType
     val prevInLocalInit = inLocalInitializerPosition
     currentClosureTupleElemType = null
+    currentClosureSingleParamType = null
     inLocalInitializerPosition = false
     val assignedLabel =
         if (hasDirectReturn) {
@@ -900,6 +918,13 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             }
                     if (boundNames.isNotEmpty()) {
                         currentTypedLocals = currentTypedLocals + boundNames.associateWith { prevTupleElemType }
+                    }
+                } else if (prevSingleParamType != null && expr.inputs.size == 1 && renderedParam != null && ':' !in renderedParam) {
+                    currentTypedLocals = currentTypedLocals + (renderedParam to prevSingleParamType)
+                    if (prevSingleParamType.endsWith("?")) {
+                        currentNullableLocals = currentNullableLocals + renderedParam
+                    } else {
+                        currentNullableLocals = currentNullableLocals - renderedParam
                     }
                 }
                 renderedParam
@@ -962,6 +987,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentExpectedParseTargetType = prevExpectedParseTarget
         currentTypedLocals = prevTypedLocals
         currentClosureTupleElemType = prevTupleElemType
+        currentClosureSingleParamType = prevSingleParamType
         inLocalInitializerPosition = prevInLocalInit
     }
 }

@@ -775,9 +775,21 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
         activeTypeParamNames = activeTypeParamNames + liftedAssocs
         currentTraitAssocParamNames = currentTraitAssocParamNames + liftedAssocs
     }
+    val activeWhereClauses =
+        buildList {
+            if (includeOwner) {
+                ownerGenerics?.whereClause?.let(::add)
+                if (implGenerics !== ownerGenerics) implGenerics?.whereClause?.let(::add)
+            }
+            sig.generics.whereClause?.let(::add)
+        }
     val baseTypeParamsRendered =
-        renderTypeParametersFromParams(combinedParams, selfTypeName, excludeNames = excludedParams)
-            .removePrefix("<")
+        renderTypeParametersFromParams(
+            params = combinedParams,
+            selfTypeName = selfTypeName,
+            excludeNames = excludedParams,
+            whereClauses = activeWhereClauses,
+        ).removePrefix("<")
             .removeSuffix(">")
     val fullTypeParamParts =
         buildList {
@@ -1067,20 +1079,8 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
     currentTailExpectsUnitResultOk = false
     val retTypeStr = if (renderedReturnType == "Unit") "" else ": $renderedReturnType"
 
-    val effectiveOwnerWhere =
-        if (includeOwner) {
-            val ownerWhereClause = ownerGenerics?.whereClause
-            val implWhereClause = if (implGenerics !== ownerGenerics) implGenerics?.whereClause else null
-            val ownerPreds = ownerWhereClause?.predicates?.toList().orEmpty()
-            val implPreds = implWhereClause?.predicates?.toList().orEmpty()
-            if (ownerPreds.isEmpty() && implPreds.isEmpty()) {
-                null
-            } else {
-                ownerWhereClause?.takeIf { implPreds.isEmpty() } ?: implWhereClause
-            }
-        } else {
-            null
-        }
+    val effectiveOwnerWhere = if (includeOwner) ownerGenerics?.whereClause else null
+    val effectiveImplWhere = if (includeOwner && implGenerics !== ownerGenerics) implGenerics?.whereClause else null
     val liftedAssocNames =
         liftedAssocs.mapNotNullTo(linkedSetOf()) { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
     val whereClause =
@@ -1091,6 +1091,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
             selfTypeName = selfTypeName,
             excludeNames = excludedParams,
             extraDeclaredNames = liftedAssocNames,
+            implWhere = effectiveImplWhere,
         )
     val attachedTraitBase = currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)
     val isKotlinAnyOverride =
