@@ -132,8 +132,8 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     if (resolvedArrayTy != null) {
         return renderStructPrimitiveArrayFieldInit(containerExpr, resolvedArrayTy, indent, selfTypeName)
     }
-    val elemKind = targetTy?.let(::primitiveArrayElementNumericKind)
     val elemParseTarget = targetTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+    val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
     val isMutableList = targetTy?.startsWith("MutableList<") == true

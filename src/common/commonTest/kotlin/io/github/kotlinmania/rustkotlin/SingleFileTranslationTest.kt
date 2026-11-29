@@ -1309,4 +1309,107 @@ class SingleFileTranslationTest {
         assertContains(result.text, "map.get(k)")
         assertFalse(result.text.contains("map.getOrNull("), "HashMap.get must not become getOrNull:\n${result.text}")
     }
+
+    @Test fun usizeMaxSwarDivisionRemainderAndShiftPreserveAllOnesBitmaskSemantics() {
+        val source =
+            """
+            pub const fn splat(b: u8) -> usize {
+                (b as usize) * (usize::MAX / 255)
+            }
+
+            pub fn swar_ops(divisor: usize, shift: u32) -> (usize, usize, usize, bool) {
+                let quotient = usize::MAX / divisor;
+                let rem = usize::MAX % 255;
+                let shifted = usize::MAX >> shift;
+                let within_bounds = divisor < usize::MAX;
+                (quotient, rem, shifted, within_bounds)
+            }
+            """.trimIndent()
+        val result = renderSingleKotlinFile(source)
+        ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "UsizeMaxSwar.kt")
+        assertContains(result.text, "return (b.toInt()) * ((UInt.MAX_VALUE / 255u).toInt())")
+        assertContains(result.text, "(UInt.MAX_VALUE / 255u).toInt()")
+        assertContains(result.text, "(UInt.MAX_VALUE / divisor.toUInt()).toInt()")
+        assertContains(result.text, "(UInt.MAX_VALUE % 255u).toInt()")
+        assertContains(result.text, "(UInt.MAX_VALUE shr shift.toInt()).toInt()")
+        assertContains(result.text, "val withinBounds = divisor < Int.MAX_VALUE")
+        assertFalse(Regex("""\bInt\.MAX_VALUE\s*/""").containsMatchIn(result.text), "Signed Int.MAX_VALUE division corrupts SWAR lanes:\n${result.text}")
+
+        val defaultReg = RuntimeRuleRegistry.default()
+        val overriddenEntries = LinkedHashMap(defaultReg.root.entries)
+        for (mapKey in listOf("builtinScalarTypes", "primitiveAndBuiltinTypes")) {
+            val origMap = (overriddenEntries[mapKey] as YamlNode.Mapping).entries
+            val updated = LinkedHashMap(origMap)
+            updated["usize"] = YamlNode.Scalar("Long")
+            updated["isize"] = YamlNode.Scalar("Long")
+            overriddenEntries[mapKey] = YamlNode.Mapping(updated)
+        }
+        val prevReg = TranslationSession.activeRuleRegistryOverride
+        TranslationSession.activeRuleRegistryOverride =
+            RuntimeRuleRegistry(YamlNode.Mapping(overriddenEntries), defaultReg.loadedFileNames)
+        val result64 =
+            try {
+                renderSingleKotlinFile(source)
+            } finally {
+                TranslationSession.activeRuleRegistryOverride = prevReg
+            }
+        ZeroUnderscoreIdentifierValidator.requireZeroViolations(result64.text, "UsizeMaxSwar64.kt")
+        assertContains(result64.text, "return (b.toLong()) * ((ULong.MAX_VALUE / 255uL).toLong())")
+        assertContains(result64.text, "(ULong.MAX_VALUE / 255uL).toLong()")
+        assertContains(result64.text, "(ULong.MAX_VALUE / divisor.toULong()).toLong()")
+        assertContains(result64.text, "(ULong.MAX_VALUE % 255uL).toLong()")
+        assertContains(result64.text, "(ULong.MAX_VALUE shr shift.toInt()).toLong()")
+        assertContains(result64.text, "val withinBounds = divisor < Long.MAX_VALUE")
+        assertFalse(Regex("""\bLong\.MAX_VALUE\s*/""").containsMatchIn(result64.text), "Signed Long.MAX_VALUE division corrupts SWAR lanes:\n${result64.text}")
+    }
+
+    @Test fun unsignedBitwiseNotIntLiteralLowersWithExactUnsignedWidthUnderTypeAliasAndInference() {
+        val source =
+            """
+            type Mask = u16;
+
+            pub struct Finder {
+                masks: Box<[Mask; 256]>,
+                needle_len: usize,
+            }
+
+            impl Finder {
+                pub fn find(&self, haystack: &[u8]) -> Option<usize> {
+                    let needle_mask: Mask = 1 << (self.needle_len - 1);
+                    let mut result = !1;
+                    for (i, &byte) in haystack.iter().enumerate() {
+                        result |= self.masks[usize::from(byte)];
+                        result <<= 1;
+                        if (result & needle_mask) == 0 {
+                            return Some(i + 1 - self.needle_len);
+                        }
+                    }
+                    None
+                }
+
+                pub fn direct_masks(&self) -> (Mask, Mask, u8, u32, u64) {
+                    let mut annotated: Mask = !1;
+                    annotated |= self.masks[0];
+                    let mut inferred = !1;
+                    inferred |= self.masks[0];
+                    let b: u8 = !1;
+                    let w: u32 = !1;
+                    let q: u64 = !1;
+                    (annotated, inferred, b, w, q)
+                }
+            }
+            """.trimIndent()
+        val result = renderSingleKotlinFile(source)
+        ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "ShiftOrUnsignedNot.kt")
+        assertContains(result.text, "var result = (1u.toUShort()).inv()")
+        assertContains(result.text, "var annotated: Mask = (1u.toUShort()).inv()")
+        assertContains(result.text, "var inferred = (1u.toUShort()).inv()")
+        assertContains(result.text, "val b: UByte = (1u.toUByte()).inv()")
+        assertContains(result.text, "val w: UInt = 1u.inv()")
+        assertContains(result.text, "val q: ULong = 1uL.inv()")
+        assertContains(result.text, "((1u.toUShort()).toUInt() shl (this.needleLen - 1)).toUShort()")
+        assertFalse(result.text.contains("(0u.toUShort()).inv()"), "Bitwise !1 must never emit 0u.inv():\n${result.text}")
+        assertFalse(result.text.contains("= 1.inv()"), "Unsigned bitwise !1 must not emit signed Int 1.inv():\n${result.text}")
+        assertFalse(result.text.contains("= (1).inv()"), "Unsigned bitwise !1 must not emit signed Int (1).inv():\n${result.text}")
+    }
 }
