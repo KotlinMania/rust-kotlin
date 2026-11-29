@@ -405,7 +405,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
             if (index + 1 < dllNames.size) {
                 sb.append("${indent}if ($ptrVarName == $nullLit) {\n")
                 appendWinDllLookupChain(dllNames, index + 1, "$indent    ")
-                sb.append("${indent}}\n")
+                sb.append("$indent}\n")
             }
         }
 
