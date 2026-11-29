@@ -599,7 +599,7 @@ internal class CrateSymbolInspector(
         super.visitExprPath(e)
     }
 
-    private val attachableGenericsByName: MutableMap<String, Generics> = linkedMapOf()
+    internal val attachableGenericsByName: MutableMap<String, Generics> = linkedMapOf()
     private val pendingImplChecks: MutableList<Pair<Item.Impl, QuadImplConstSpec>> = mutableListOf()
 
     override fun visitFile(f: File) {

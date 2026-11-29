@@ -84,35 +84,78 @@ internal fun declaresExtraNonImplicitImplTraitBounds(
     ownerDeclGenerics: Generics,
     isImplicitTraitPath: (Path) -> Boolean,
 ): Boolean {
-    fun hasNonImplicitBound(bounds: List<TypeParamBound>): Boolean =
-        bounds.any { b ->
-            if (b !is TypeParamBound.Trait || b.maybe != null) return@any false
-            val rawName = b.path.lastCleanIdent() ?: return@any false
-            rawName !in IGNORED_TRAIT_BOUNDS && !isImplicitTraitPath(b.path)
+    fun nonImplicitBoundKeys(bounds: List<TypeParamBound>): Set<String> =
+        bounds.mapNotNullTo(linkedSetOf()) { b ->
+            if (b !is TypeParamBound.Trait || b.maybe != null) return@mapNotNullTo null
+            val rawName = b.path.lastCleanIdent() ?: return@mapNotNullTo null
+            if (rawName in IGNORED_TRAIT_BOUNDS || isImplicitTraitPath(b.path)) return@mapNotNullTo null
+            val baseKt = rustTypeIdentToKotlin(rawName)
+            val lastSeg = b.path.segments.last()
+            val angle = lastSeg?.arguments as? PathArguments.AngleBracketed
+            val typeArgKeys =
+                angle
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.mapNotNull { it.type.singleUnqualifiedIdent()?.let(::rustTypeIdentToKotlin) }
+                    .orEmpty()
+            if (typeArgKeys.isEmpty()) baseKt else "$baseKt<${typeArgKeys.joinToString(",")}>"
         }
 
-    fun collectBoundedTypeParams(generics: Generics): Set<String> {
-        val bounded = hashSetOf<String>()
+    fun collectBoundsByTypeParam(generics: Generics): Pair<Map<String, Set<String>>, Set<String>> {
+        val byParam = linkedMapOf<String, MutableSet<String>>()
+        val compoundPreds = linkedSetOf<String>()
+        val knownParams = generics.typeParamIdentNames().mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
         for (gp in generics.params.toList()) {
-            if (gp is GenericParam.TypeParam && hasNonImplicitBound(gp.bounds.toList())) {
-                bounded += rustTypeIdentToKotlin(gp.ident.toString())
+            if (gp is GenericParam.TypeParam) {
+                val tpKt = rustTypeIdentToKotlin(gp.ident.toString())
+                val keys = nonImplicitBoundKeys(gp.bounds.toList())
+                if (keys.isNotEmpty()) byParam.getOrPut(tpKt, ::linkedSetOf).addAll(keys)
             }
         }
-        val whereClause = generics.whereClause
-        val predicates = whereClause?.predicates?.toList().orEmpty()
-        for (pred in predicates) {
-            if (pred is WherePredicate.TypePredicate && hasNonImplicitBound(pred.bounds.toList())) {
+        for (pred in generics.whereClause
+            ?.predicates
+            ?.toList()
+            .orEmpty()) {
+            if (pred is WherePredicate.TypePredicate) {
+                val keys = nonImplicitBoundKeys(pred.bounds.toList())
+                if (keys.isEmpty()) continue
                 val tpRaw = unwrapSynType(pred.boundedTy).singleUnqualifiedIdent()
-                if (tpRaw != null) bounded += rustTypeIdentToKotlin(tpRaw)
+                val tpKt = tpRaw?.let(::rustTypeIdentToKotlin)
+                if (tpKt != null && tpKt in knownParams) {
+                    byParam.getOrPut(tpKt, ::linkedSetOf).addAll(keys)
+                } else {
+                    val tyKey = tpKt ?: pred.boundedTy.toString()
+                    for (k in keys) compoundPreds += "$tyKey:$k"
+                }
             }
         }
-        return bounded
+        return byParam to compoundPreds
     }
 
-    val ownerTypeParams = ownerDeclGenerics.typeParamIdentNames().mapTo(linkedSetOf(), ::rustTypeIdentToKotlin)
-    if (ownerTypeParams.isEmpty()) return false
-    val unboundedOwnerParams = ownerTypeParams - collectBoundedTypeParams(ownerDeclGenerics)
-    return unboundedOwnerParams.isNotEmpty() && collectBoundedTypeParams(impl.generics).any { it in unboundedOwnerParams }
+    val ownerParams = ownerDeclGenerics.typeParamIdentNames().map(::rustTypeIdentToKotlin)
+    val (ownerBoundsByParam, ownerCompoundPreds) = collectBoundsByTypeParam(ownerDeclGenerics)
+    val (implBoundsByParam, implCompoundPreds) = collectBoundsByTypeParam(impl.generics)
+    if ((implCompoundPreds - ownerCompoundPreds).isNotEmpty()) return true
+    if (ownerParams.isEmpty()) return implBoundsByParam.values.any { it.isNotEmpty() }
+
+    val selfSeg = unwrapSynType(impl.selfType).unqualifiedPath()?.singleSegment()
+    val suppliedIdents =
+        (selfSeg?.arguments as? PathArguments.AngleBracketed)
+            ?.args
+            ?.toList()
+            ?.filterIsInstance<GenericArgument.TypeArg>()
+            ?.take(ownerParams.size)
+            ?.map { it.type.singleUnqualifiedIdent()?.let(::rustTypeIdentToKotlin) }
+            .orEmpty()
+
+    for ((idx, ownerTp) in ownerParams.withIndex()) {
+        val implTp = suppliedIdents.getOrNull(idx) ?: ownerTp
+        val ownerBounds = ownerBoundsByParam[ownerTp].orEmpty()
+        val implBounds = implBoundsByParam[implTp].orEmpty()
+        if ((implBounds - ownerBounds).isNotEmpty()) return true
+    }
+    return false
 }
 
 internal fun KotlinJ2KEmitter.isImplicitStdlibSupertraitPath(path: Path): Boolean {

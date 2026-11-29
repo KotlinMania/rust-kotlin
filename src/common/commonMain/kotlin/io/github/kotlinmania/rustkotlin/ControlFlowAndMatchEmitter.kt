@@ -20,13 +20,16 @@ import io.github.kotlinmania.syn.span
 private inline fun <T> KotlinJ2KEmitter.withNeutralConditionContext(block: () -> T): T {
     val savedKind = currentExpectedNumericKind
     val savedTailOk = currentTailExpectsUnitResultOk
+    val savedParseTarget = currentExpectedParseTargetType
     currentExpectedNumericKind = null
     currentTailExpectsUnitResultOk = false
+    currentExpectedParseTargetType = null
     return try {
         block()
     } finally {
         currentExpectedNumericKind = savedKind
         currentTailExpectsUnitResultOk = savedTailOk
+        currentExpectedParseTargetType = savedParseTarget
     }
 }
 
@@ -94,6 +97,12 @@ internal abstract class MatchPatternTraversal(
     protected fun resultOrControlFlowInfo(pat: Pat.TupleStruct): Pair<String, String>? =
         emitter.coreResultVariantMatchInfo(pat) ?: emitter.controlFlowVariantMatchInfo(pat)
 
+    protected fun taggedOptionPayloadAccess(
+        subjectText: String,
+        info: Pair<String, String>,
+        alreadySmartCast: Boolean,
+    ): String = emitter.taggedOptionPayloadAccess(subjectText, info, alreadySmartCast, selfTypeName)
+
     protected fun resultOrControlFlowPayloadAccess(
         subjectText: String,
         info: Pair<String, String>,
@@ -146,8 +155,17 @@ internal abstract class MatchPatternTraversal(
         asCallee: Boolean,
     ): String {
         val segs = path.segments.toList()
-        if (segs.size == 1 && segs[0].ident.toString() == "None" && !emitter.inspector.hasLocalNoneVariant) {
-            return if (includeSubjectReceiver) "$subjectText == null" else "null"
+        val isStdNonePath =
+            !emitter.inspector.hasLocalNoneVariant &&
+                MatchPatternTraversal.isStdlibOptionVariantPath(path, "None")
+        if (isStdNonePath) {
+            if (emitter.isTaggedOptionScrutinee(subjectText, selfTypeName)) {
+                val noneCheck = "is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectText, selfTypeName)}"
+                return if (includeSubjectReceiver) "$subjectText $noneCheck" else noneCheck
+            }
+            if (segs.size == 1 && segs[0].ident.toString() == "None") {
+                return if (includeSubjectReceiver) "$subjectText == null" else "null"
+            }
         }
         val patType = qualifiedVariantType(path, subjectText)
         if (emitter.lookupEnumVariantTypeArity(patType) > 0) {
@@ -275,10 +293,10 @@ internal class PatternPredicateInspector(
                     u.elems.toList().any { it !is Pat.Rest && !(it is Pat.Ident && it.subpat is Pat.Rest) }
             is Pat.TupleStruct -> {
                 val elems = u.elems.toList()
-                if (emitter.isOptionSomeTupleStructPat(u)) {
-                    elems.firstOrNull()?.let(::requiresBooleanCondition) ?: false
-                } else {
-                    elems.any(::isDiscriminatingSubpattern)
+                when {
+                    emitter.isSyntacticallyNestedSomePat(u) -> true
+                    emitter.isOptionSomeTupleStructPat(u) -> elems.firstOrNull()?.let(::requiresBooleanCondition) ?: false
+                    else -> elems.any(::isDiscriminatingSubpattern)
                 }
             }
             is Pat.Struct -> u.fields.toList().any { isDiscriminatingSubpattern(it.pat) }
@@ -369,8 +387,10 @@ internal class SubjectMatchConditionEmitter(
             is Pat.Path -> renderPathMatchCondition(pat.path, subjectText, includeSubjectReceiver = false, asCallee = true)
             is Pat.Ident -> renderSubjectArmIdent(pat, subjectText, indent, isLastArm)
             is Pat.TupleStruct -> {
-                val coreResultInfo = resultOrControlFlowInfo(pat)
+                val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, subjectText, selfTypeName)
+                val coreResultInfo = if (taggedOptionInfo == null) resultOrControlFlowInfo(pat) else null
                 when {
+                    taggedOptionInfo != null -> "is ${emitter.taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectText, selfTypeName)}"
                     emitter.isOptionSomeTupleStructPat(pat) -> {
                         val firstSub = pat.elems.toList().firstOrNull()
                         if (firstSub != null) renderSubjectArm(firstSub, subjectText, indent, isLastArm = false) else "else"
@@ -397,7 +417,12 @@ internal class SubjectMatchConditionEmitter(
         return when {
             subpat != null -> renderSubjectArm(subpat, subjectText, indent, isLastArm)
             raw == "_" -> "else"
-            raw == "None" && !emitter.inspector.hasLocalNoneVariant -> "null"
+            raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+                if (emitter.isTaggedOptionScrutinee(subjectText, selfTypeName)) {
+                    "is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectText, selfTypeName)}"
+                } else {
+                    "null"
+                }
             cleanRaw in emitter.inspector.declaredConstNames -> emitter.inspector.declaredConstNames.getValue(cleanRaw)
             emitter.isScreamingSnakeIdent(raw) -> rustConstIdentToKotlin(raw)
             raw.first().isUpperCase() -> {
@@ -416,8 +441,15 @@ internal class SubjectMatchConditionEmitter(
     ): String =
         when (pat) {
             is Pat.TupleStruct -> {
-                val coreResultInfo = resultOrControlFlowInfo(pat)
+                val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, rhs, selfTypeName, subjectExpr)
+                val coreResultInfo = if (taggedOptionInfo == null) resultOrControlFlowInfo(pat) else null
                 when {
+                    taggedOptionInfo != null ->
+                        if (predicates.requiresBooleanCondition(pat)) {
+                            PatternBooleanConditionEmitter(emitter, selfTypeName).render(pat, rhs, indent)
+                        } else {
+                            "$rhs is ${emitter.taggedOptionIsVariantCheckType(taggedOptionInfo.first, rhs, selfTypeName, subjectExpr)}"
+                        }
                     emitter.isOptionSomeTupleStructPat(pat) -> {
                         val firstSub = pat.elems.toList().firstOrNull()
                         if (firstSub != null && predicates.isDiscriminatingOptionInnerPattern(firstSub)) {
@@ -451,7 +483,12 @@ internal class SubjectMatchConditionEmitter(
                 val subpat = pat.subpat
                 when {
                     subpat != null -> renderIfLetAgainstRhs(subpat, rhs, indent, subjectExpr)
-                    raw == "None" && !emitter.inspector.hasLocalNoneVariant -> "$rhs == null"
+                    raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+                        if (emitter.isTaggedOptionScrutinee(rhs, selfTypeName, subjectExpr)) {
+                            "$rhs is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", rhs, selfTypeName, subjectExpr)}"
+                        } else {
+                            "$rhs == null"
+                        }
                     cleanRaw.firstOrNull()?.isUpperCase() == true &&
                         !emitter.isScreamingSnakeIdent(cleanRaw) &&
                         cleanRaw !in emitter.inspector.declaredConstNames -> {
@@ -556,7 +593,12 @@ internal class PatternBooleanConditionEmitter(
         val selfCond =
             when {
                 raw == "_" -> "true"
-                raw == "None" && !emitter.inspector.hasLocalNoneVariant -> "$subjectExpr == null"
+                raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+                    if (emitter.isTaggedOptionScrutinee(subjectExpr, selfTypeName)) {
+                        "$subjectExpr is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectExpr, selfTypeName)}"
+                    } else {
+                        "$subjectExpr == null"
+                    }
                 raw in emitter.inspector.declaredConstNames -> "$subjectExpr == ${emitter.inspector.declaredConstNames.getValue(raw)}"
                 emitter.isScreamingSnakeIdent(raw) -> "$subjectExpr == ${rustConstIdentToKotlin(raw)}"
                 raw.first().isUpperCase() && pat.subpat == null -> {
@@ -580,6 +622,19 @@ internal class PatternBooleanConditionEmitter(
         allowSmartCast: Boolean,
     ): String {
         val elems = pat.elems.toList()
+        val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, subjectExpr, selfTypeName)
+        if (taggedOptionInfo != null) {
+            val checkType = emitter.taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectExpr, selfTypeName)
+            val isSmartCastSubject = allowSmartCast && emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectExpr)
+            val access = taggedOptionPayloadAccess(subjectExpr, taggedOptionInfo, isSmartCastSubject)
+            val parts = mutableListOf("$subjectExpr is $checkType")
+            elems.firstOrNull()?.let { sub ->
+                if (sub !is Pat.Rest) {
+                    parts += render(sub, access, indent, allowSmartCast)
+                }
+            }
+            return emitter.combineAndConditions(parts)
+        }
         if (emitter.isOptionSomeTupleStructPat(pat)) {
             val innerCond = elems.firstOrNull()?.let { render(it, subjectExpr, indent, allowSmartCast) } ?: "true"
             return emitter.combineAndConditions(listOf("$subjectExpr != null", innerCond))
@@ -708,8 +763,24 @@ internal class PatternGuardAccessCollector(
         allowSmartCast: Boolean,
     ) {
         val elems = pat.elems.toList()
+        val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, subjectText, selfTypeName)
+        if (taggedOptionInfo != null && elems.size == 1 && elems[0] !is Pat.Rest) {
+            val isSmartCastSubject = allowSmartCast && emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectText)
+            val access = taggedOptionPayloadAccess(subjectText, taggedOptionInfo, isSmartCastSubject)
+            collect(elems[0], access, out, allowSmartCast)
+            return
+        }
         if (emitter.isOptionSomeTupleStructPat(pat) && elems.size == 1) {
-            collect(elems[0], subjectText, out, allowSmartCast)
+            val needsBang = !allowSmartCast || subjectText.endsWith(".value")
+            val erasedAccess =
+                if (!needsBang || subjectText.endsWith("!!")) {
+                    subjectText
+                } else if (subjectText.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
+                    "$subjectText!!"
+                } else {
+                    "($subjectText)!!"
+                }
+            collect(elems[0], erasedAccess, out, allowSmartCast)
             return
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
@@ -821,8 +892,21 @@ internal class MatchArmBindingExtractor(
                         rustValueIdentToKotlin(raw)
                     }
                 if (bindToScope) {
-                    emitter.currentTypedLocals[subjectText]?.let {
-                        emitter.currentTypedLocals = emitter.currentTypedLocals + (ktName to it.removeSuffix("?"))
+                    val cleanSubjectKey = subjectText.removeSuffix("!!")
+                    val resolvedSubjectTy = emitter.resolveScrutineeRenderedType(cleanSubjectKey, selfTypeName, fallbackToSelf = false)
+                    if (resolvedSubjectTy != null) {
+                        val boundTy =
+                            if (subjectText.endsWith("!!") || (cleanSubjectKey == subjectText && '.' !in subjectText && !subjectText.startsWith("("))) {
+                                resolvedSubjectTy.removeSuffix("?")
+                            } else {
+                                resolvedSubjectTy
+                            }
+                        emitter.currentTypedLocals = emitter.currentTypedLocals + (ktName to boundTy)
+                        if (boundTy.endsWith("?")) {
+                            emitter.currentNullableLocals = emitter.currentNullableLocals + ktName
+                        } else {
+                            emitter.currentNullableLocals = emitter.currentNullableLocals - ktName
+                        }
                     }
                 }
                 if (ktName == subjectText) emptyList() else listOf("${indent}val $ktName = $subjectText")
@@ -842,8 +926,21 @@ internal class MatchArmBindingExtractor(
         writebackLinesOut: MutableList<String>?,
     ): List<String> {
         val elems = pat.elems.toList()
+        val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, subjectText, selfTypeName)
+        if (taggedOptionInfo != null && elems.size == 1) {
+            val access = taggedOptionPayloadAccess(subjectText, taggedOptionInfo, subjectAlreadySmartCast)
+            return extract(elems[0], access, indent, subjectAlreadySmartCast = false)
+        }
         if (emitter.isOptionSomeTupleStructPat(pat) && elems.size == 1) {
-            return extract(elems[0], subjectText, indent, subjectAlreadySmartCast = false)
+            val erasedAccess =
+                if (subjectAlreadySmartCast || emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectText) || subjectText.endsWith("!!")) {
+                    subjectText
+                } else if (subjectText.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
+                    "$subjectText!!"
+                } else {
+                    "($subjectText)!!"
+                }
+            return extract(elems[0], erasedAccess, indent, subjectAlreadySmartCast = false)
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
         if (coreResultInfo != null && elems.size == 1) {
@@ -1123,19 +1220,32 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
 ): String? {
     val unwrappedPat = unwrapTransparentPat(cond.pat)
     val firstTupleSub = (unwrappedPat as? Pat.TupleStruct)?.elems?.toList()?.firstOrNull()
+    val taggedOptionInfo =
+        if (unwrappedPat is Pat.TupleStruct) {
+            coreOptionVariantMatchInfo(unwrappedPat, null, selfTypeName, cond.expr)
+        } else {
+            null
+        }
     val isPlainSome =
-        unwrappedPat is Pat.TupleStruct &&
+        taggedOptionInfo == null &&
+            unwrappedPat is Pat.TupleStruct &&
             isOptionSomeTupleStructPat(unwrappedPat) &&
             firstTupleSub?.let { !isDiscriminatingOptionInnerPattern(it) } != false
     val coreResultInfo =
-        if (unwrappedPat is Pat.TupleStruct) {
+        if (unwrappedPat is Pat.TupleStruct && taggedOptionInfo == null) {
             coreResultVariantMatchInfo(unwrappedPat) ?: controlFlowVariantMatchInfo(unwrappedPat)
         } else {
             null
         }
-    val requiresBoolCond = !isPlainSome && patRequiresBooleanCondition(unwrappedPat)
+    val requiresBoolCond =
+        !isPlainSome &&
+            (
+                patRequiresBooleanCondition(unwrappedPat) ||
+                    (taggedOptionInfo != null && firstTupleSub != null && isDiscriminatingSubpattern(firstTupleSub))
+            )
     val isSupportedPat =
         isPlainSome ||
+            taggedOptionInfo != null ||
             coreResultInfo != null ||
             unwrappedPat is Pat.TupleStruct ||
             unwrappedPat is Pat.Struct
@@ -1163,6 +1273,7 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
         val typeCheckTarget =
             when {
                 isPlainSome -> null
+                taggedOptionInfo != null -> taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectVar, selfTypeName, cond.expr)
                 coreResultInfo != null -> "${coreResultInfo.first}<*, *>"
                 unwrappedPat is Pat.TupleStruct ->
                     starProjectedVariantIsType(qualifyShadowedPatternVariantType(renderPathAsType(unwrappedPat.path, selfTypeName), subjectVar, selfTypeName))
@@ -1363,6 +1474,47 @@ internal fun KotlinJ2KEmitter.recordOptionLetPatternLocalTypes(pat: Pat, expr: E
         }
         else -> {}
     }
+}
+
+internal fun KotlinJ2KEmitter.isSyntacticallyNestedSomePat(pat: Pat.TupleStruct): Boolean {
+    if ("Some" in inspector.declaredTypeNames || hasDeclaredOptionEnum()) return false
+    if (!MatchPatternTraversal.isStdlibOptionVariantPath(pat.path, "Some")) return false
+    val firstSub =
+        pat.elems
+            .toList()
+            .singleOrNull()
+            ?.let(this::unwrapTransparentPat) ?: return false
+    return isOptionNonePat(firstSub) ||
+        (firstSub is Pat.TupleStruct && MatchPatternTraversal.isStdlibOptionVariantPath(firstSub.path, "Some"))
+}
+
+internal fun KotlinJ2KEmitter.isTaggedOptionScrutinee(
+    subjectText: String?,
+    selfTypeName: String?,
+    subjectExpr: Expr? = null,
+): Boolean {
+    if (hasDeclaredOptionEnum()) return false
+    if (!subjectText.isNullOrEmpty()) {
+        val resolved = resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+        if (isTaggedCoreOptionRenderedType(resolved)) return true
+    }
+    if (subjectExpr != null) {
+        if (isKnownTaggedOptionExpr(subjectExpr, subjectText.orEmpty(), selfTypeName)) return true
+    }
+    return false
+}
+
+internal fun KotlinJ2KEmitter.coreOptionVariantMatchInfo(
+    pat: Pat.TupleStruct,
+    subjectText: String?,
+    selfTypeName: String?,
+    subjectExpr: Expr? = null,
+): Pair<String, String>? {
+    if ("Some" in inspector.declaredTypeNames || hasDeclaredOptionEnum()) return null
+    if (!MatchPatternTraversal.isStdlibOptionVariantPath(pat.path, "Some")) return null
+    val isTagged = isTaggedOptionScrutinee(subjectText, selfTypeName, subjectExpr) || isSyntacticallyNestedSomePat(pat)
+    if (!isTagged) return null
+    return "${sourceOptionName()}.Some" to "value"
 }
 
 internal fun KotlinJ2KEmitter.coreResultVariantMatchInfo(pat: Pat.TupleStruct): Pair<String, String>? {
@@ -1567,8 +1719,16 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
     }
     val isSimpleSubject = subject.all { it.isLetterOrDigit() || it == '_' }
     tryRenderStdlibResultMatch(expr, subject, isSimpleSubject, indent, selfTypeName)?.let { return it }
+    val hasNestedOptionArmPat =
+        arms.any { arm ->
+            val p = unwrapTransparentPat(armPattern(arm))
+            p is Pat.TupleStruct && isSyntacticallyNestedSomePat(p)
+        }
+    val isTaggedScrutinee =
+        isTaggedCoreOptionRenderedType(inferExprRenderedType(expr.expr, selfTypeName)) || hasNestedOptionArmPat
     val reorderedOptionArms =
-        if (arms.size == 2 &&
+        if (!isTaggedScrutinee &&
+            arms.size == 2 &&
             arms.all { armGuardExpr(it) == null } &&
             isPlainIrrefutableSomePat(armPattern(arms[0])) &&
             isOptionNonePat(armPattern(arms[1]))
@@ -1578,10 +1738,20 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
             arms
         }
     val useBooleanWhen =
-        reorderedOptionArms.any { armGuardExpr(it) != null || patRequiresBooleanCondition(armPattern(it)) } ||
-            reorderedOptionArms.dropLast(1).any { isPlainIrrefutableSomePat(armPattern(it)) }
+        reorderedOptionArms.any { arm ->
+            val p = unwrapTransparentPat(armPattern(arm))
+            armGuardExpr(arm) != null ||
+                patRequiresBooleanCondition(p) ||
+                (
+                    isTaggedScrutinee &&
+                        p is Pat.TupleStruct &&
+                        MatchPatternTraversal.isStdlibOptionVariantPath(p.path, "Some") &&
+                        p.elems.toList().any(::isDiscriminatingSubpattern)
+                )
+        } ||
+            (!isTaggedScrutinee && reorderedOptionArms.dropLast(1).any { isPlainIrrefutableSomePat(armPattern(it)) })
     if (useBooleanWhen) {
-        return renderBooleanExprMatch(expr, subject, isSimpleSubject, indent, selfTypeName)
+        return renderBooleanExprMatch(expr, subject, isSimpleSubject, indent, selfTypeName, forceTaggedOptionScrutinee = isTaggedScrutinee)
     }
 
     val effectiveArms = expandOrArmsWithBindings(reorderedOptionArms)
@@ -1828,10 +1998,14 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
     isSimpleSubject: Boolean,
     indent: String,
     selfTypeName: String?,
+    forceTaggedOptionScrutinee: Boolean = false,
 ): String {
     val arms = expandOrArmsWithBindings(deduplicateComplementaryCfgArms(expr.arms))
     val wrapInRun = !isSimpleSubject
     return withMatchScrutineeScope(expr.expr, subject, bindFreshSubject = wrapInRun, selfTypeName = selfTypeName) { subjectVar ->
+        if (forceTaggedOptionScrutinee && currentTypedLocals[subjectVar] == null) {
+            currentTypedLocals = currentTypedLocals + (subjectVar to "${sourceOptionName()}<Any?>")
+        }
         val whenIndent = if (wrapInRun) "$indent    " else indent
         val armIndent = "$whenIndent    "
 
@@ -2232,6 +2406,16 @@ internal fun KotlinJ2KEmitter.resolveScrutineeRenderedType(
     if (dotIdx > 0) {
         val baseName = subjectText.substring(0, dotIdx)
         val memberName = subjectText.substring(dotIdx + 1)
+        if (memberName == "value" || memberName == "unwrap()") {
+            val unwrappedBase =
+                if (baseName.startsWith("(") && baseName.endsWith(")") && " as " in baseName) {
+                    baseName.removePrefix("(").substringBefore(" as ").trim()
+                } else {
+                    baseName
+                }
+            val baseType = resolveScrutineeRenderedType(unwrappedBase, selfTypeName, fallbackToSelf = false)
+            taggedOptionPayloadType(baseType)?.let { return it }
+        }
         val compIdx =
             when (memberName) {
                 "first" -> 0
@@ -2304,6 +2488,48 @@ internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
         }
     }
     return variantType
+}
+
+internal fun KotlinJ2KEmitter.taggedOptionIsVariantCheckType(
+    variantFq: String,
+    subjectText: String,
+    selfTypeName: String?,
+    subjectExpr: Expr? = null,
+): String {
+    val scrutineeTy =
+        resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+            ?: subjectExpr?.let { inferExprRenderedType(it, selfTypeName) }
+    val payloadTy = taggedOptionPayloadType(scrutineeTy)
+    return if (payloadTy != null && payloadTy != "*" && payloadTy != "out Any?") {
+        variantFq
+    } else {
+        "$variantFq<*>"
+    }
+}
+
+internal fun KotlinJ2KEmitter.taggedOptionPayloadAccess(
+    subjectText: String,
+    variantInfo: Pair<String, String>,
+    alreadySmartCast: Boolean,
+    selfTypeName: String?,
+): String {
+    val scrutineeTy = resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+    val payloadTy = taggedOptionPayloadType(scrutineeTy)
+    val subjectAtom =
+        if (subjectText.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
+            subjectText
+        } else {
+            "($subjectText)"
+        }
+    return when {
+        alreadySmartCast &&
+            scopeBuilder.isSmartCastableLocalKotlinName(subjectText) &&
+            payloadTy != null &&
+            payloadTy != "*" &&
+            payloadTy != "out Any?" -> "$subjectAtom.${variantInfo.second}"
+        payloadTy != null -> "$subjectAtom.unwrap()"
+        else -> "($subjectText as ${variantInfo.first}<*>).${variantInfo.second}"
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderMatchPatternCondition(

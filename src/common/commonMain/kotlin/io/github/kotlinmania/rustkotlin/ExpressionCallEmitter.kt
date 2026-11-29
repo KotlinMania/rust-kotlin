@@ -286,10 +286,17 @@ internal class CallLoweringContext(
             } finally {
                 emitter.currentExpectedParseTargetType = null
             }
+        val requiredTrait = emitter.resolveCalleeRequiredTraitForArg(expr.func, argIdx, selfTypeName)
+        val adapterCoerced =
+            if (requiredTrait != null) {
+                emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, requiredTrait, selfTypeName)
+            } else {
+                renderedArg
+            }
         return if (isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx)) {
-            coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+            coerceMutPtrArgToConstPtr(adapterCoerced, emitter.inferExprRenderedType(argExpr, selfTypeName))
         } else {
-            renderedArg
+            adapterCoerced
         }
     }
 
@@ -300,7 +307,11 @@ internal class CallLoweringContext(
         isTransmuteOrConversionArg: Boolean,
     ): String? {
         if (paramSynTy == null) return null
-        val renderedParamTy = emitter.renderType(paramSynTy, selfTypeName).removeSuffix("?").trim()
+        val fullRenderedParamTy = emitter.renderType(paramSynTy, selfTypeName).trim()
+        if (containsTaggedCoreOptionType(fullRenderedParamTy)) {
+            return fullRenderedParamTy
+        }
+        val renderedParamTy = fullRenderedParamTy.removeSuffix("?").trim()
         val castTy = (unwrappedArg as? Expr.Cast)?.ty
         val isInferCastArg = castTy is SynType.Infer || (castTy is SynType.Ptr && castTy.elem is SynType.Infer)
         val isCalleeGenericPlaceholder =
@@ -850,8 +861,14 @@ private object OptionAndResultCtorCallRule : CalleeDispatchRule() {
         val emitter = ctx.emitter
         val callee = ctx.callee
         val args = ctx.nonUnitArgs
-        if (callee == "Some" && "Some" !in emitter.inspector.declaredTypeNames && !emitter.hasDeclaredOptionEnum()) {
+        if (callee in setOf("Some", "Option.Some", "RustOption.Some") &&
+            "Some" !in emitter.inspector.declaredTypeNames &&
+            !emitter.hasDeclaredOptionEnum()
+        ) {
             if (args.size == 1) {
+                if (emitter.shouldRenderTaggedOptionSome(ctx.expr, args[0], ctx.selfTypeName)) {
+                    return emitter.renderTaggedOptionSomeConstructor(ctx.expr, args[0], ctx.indent, ctx.selfTypeName)
+                }
                 val enclosingOpt = emitter.currentEnclosingReturnRenderedType?.takeIf { it.endsWith("?") }?.removeSuffix("?")
                 val optKind = enclosingOpt?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
                 val savedParseTarget = emitter.currentExpectedParseTargetType
@@ -862,7 +879,13 @@ private object OptionAndResultCtorCallRule : CalleeDispatchRule() {
                     emitter.currentExpectedParseTargetType = savedParseTarget
                 }
             }
-            if (ctx.rawArgs.size == 1 && args.isEmpty()) return "Unit"
+            if (ctx.rawArgs.size == 1 && args.isEmpty()) {
+                return if (taggedOptionPayloadType(emitter.currentExpectedParseTargetType) != null) {
+                    "${emitter.sourceOptionName()}.Some(Unit)"
+                } else {
+                    "Unit"
+                }
+            }
         }
         val calleeTail = callee.substringAfterLast('.')
         if (callee in setOf("Ok", "Result.Ok", "RustResult.Ok", "Err", "Result.Err", "RustResult.Err") &&
@@ -1245,7 +1268,14 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
     if (rawLast in inspector.declaredConstNames || rawLast in inspector.unitStructNames) return renderedArg
     if (KotlinNamingPolicy.Default.isScreamingSnakeCase(rawLast)) return renderedArg
     if (!hasDeclaredOptionEnum() && rawLast in setOf("Some", "None")) {
-        return if (rawLast == "Some") "{ it }" else renderedArg
+        if (rawLast == "Some") {
+            return if (taggedOptionPayloadType(currentExpectedParseTargetType) != null) {
+                "{ ${sourceOptionName()}.Some(it) }"
+            } else {
+                "{ it }"
+            }
+        }
+        return renderedArg
     }
     return "{ $trimmed(it) }"
 }

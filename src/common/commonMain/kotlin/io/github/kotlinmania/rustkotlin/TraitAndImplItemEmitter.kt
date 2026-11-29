@@ -1257,6 +1257,16 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                 instanceMembers = renderedMembers,
                 instanceSignatures = scopeSignatures,
             ).emitItems(item.items)
+            if (!isLocalItem && traitPath != null && closureRecv == null) {
+                renderedMembers +=
+                    synthesizeConditionalTraitImplCapability(
+                        item = item,
+                        traitPath = traitPath,
+                        selfTypeRendered = selfTypeRendered,
+                        indent = indent,
+                        scopeSignatures = scopeSignatures,
+                    )
+            }
             if (implComments.isNotBlank()) {
                 if (renderedMembers.isNotEmpty()) renderedMembers[0] = "$implComments\n${renderedMembers[0]}" else renderedMembers += implComments
             }
@@ -1268,6 +1278,255 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         currentStandaloneImplSelfSynType = prevStandaloneSelfTy
         substitutedTypeParamTypes = prevSubst
     }
+}
+
+internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
+    impl: Item.Impl,
+    scopeItems: List<Item> = (TranslationSession.sharedModuleFile?.items ?: file.items),
+): Pair<String, String>? {
+    if (isDocOnlyCfgAttribute(impl.attrs)) return null
+    val traitPath = impl.traitPath?.path ?: return null
+    if (unwrapSynType(impl.selfType) is SynType.Reference) return null
+    val ownerBase = extractDirectOwnerTypeName(impl.selfType, impl.generics, scopeItems) ?: return null
+    if (ownerBase !in inspector.attachableTypeNames) return null
+    val ownerDeclGenerics = inspector.attachableGenericsByName[ownerBase] ?: return null
+    if (!declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, this::isImplicitStdlibSupertraitPath)) {
+        return null
+    }
+    val traitKt = traitPath.lastKotlinTypeName() ?: return null
+    if (traitKt !in inspector.declaredTraitsByName) return null
+    val traitDecl = inspector.declaredTraitsByName[traitKt] ?: return null
+    if (!traitDecl.generics.params.isEmpty() ||
+        isSelfParameterizedTraitName(traitKt) ||
+        lookupTraitDefaultlessAssocTypes(traitKt, traitPath).isEmpty().not()
+    ) {
+        return null
+    }
+    if (impl.generics.params
+            .toList()
+            .any { it is GenericParam.ConstParam }
+    ) {
+        return null
+    }
+
+    val implFnKtNames =
+        impl.items
+            .filterIsInstance<ImplItem.Fn>()
+            .filterNot { implItemHasDocOnlyCfg(it) }
+            .filter { it.sig.hasSelfReceiver() }
+            .mapTo(hashSetOf()) { rustFunctionIdentToKotlin(it.sig.ident.toString()) }
+    val attachedOwnerMethods = inspector.instanceMethodsByType[ownerBase].orEmpty()
+
+    val visitedTraits = hashSetOf<String>()
+    fun checkTraitHierarchy(decl: Item.Trait, tName: String): Boolean {
+        if (!visitedTraits.add(tName)) return true
+        val instRawNames =
+            decl.items
+                .filterIsInstance<TraitItem.Fn>()
+                .filter { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() }
+                .mapTo(linkedSetOf()) { it.sig.cleanFnName() }
+        for (tItem in decl.items) {
+            if (traitItemHasDocOnlyCfg(tItem)) continue
+            when (tItem) {
+                is TraitItem.Const -> if (tItem.default == null) return false
+                is TraitItem.AssocType -> if (tItem.default == null) return false
+                is TraitItem.Fn -> {
+                    if (!tItem.sig.hasSelfReceiver()) {
+                        if (tItem.default == null) return false
+                        continue
+                    }
+                    if (!tItem.sig.generics.params
+                            .isEmpty()
+                    ) {
+                        return false
+                    }
+                    val fnKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                    if (fnKt in implFnKtNames || fnKt in attachedOwnerMethods) continue
+                    val defBlock = tItem.default ?: return false
+                    val bodyPreview =
+                        withSignatureInspectionDefScope {
+                            renderBlock(defBlock, "", selfTypeName = tName, returnType = extractReturnSynType(tItem.sig.output), allowExpressionBody = true)
+                        }
+                    if (hasInvalidDefaultBodyOnErasedInterface(defBlock, tItem.sig, bodyPreview, null, tName, instRawNames)) {
+                        return false
+                    }
+                }
+                else -> return false
+            }
+        }
+        for (bound in decl.supertraits.toList()) {
+            val bPath = (bound as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: continue
+            if (isImplicitStdlibSupertraitPath(bPath)) continue
+            val superKt = bPath.lastKotlinTypeName() ?: return false
+            val superDecl = inspector.declaredTraitsByName[superKt] ?: return false
+            if (!superDecl.generics.params.isEmpty() || isSelfParameterizedTraitName(superKt)) return false
+            if (!checkTraitHierarchy(superDecl, superKt)) return false
+        }
+        return true
+    }
+    if (!checkTraitHierarchy(traitDecl, traitKt)) return null
+    return ownerBase to traitKt
+}
+
+internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(ownerBase: String, traitKt: String): String? {
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val matching =
+        scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+            isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to traitKt)
+        }
+    return if (matching) "as$traitKt" else null
+}
+
+private fun KotlinJ2KEmitter.computeConditionalAdapterVisibility(
+    ownerBase: String,
+    traitDecl: Item.Trait,
+    implGenerics: Generics,
+): String {
+    if (renderVisibility(traitDecl.vis) != "public ") return "internal "
+    val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+    val ownerVis =
+        scopeItems.firstNotNullOfOrNull { item ->
+            when {
+                item is Item.Struct && rustTypeIdentToKotlin(item.ident.toString()) == ownerBase -> renderVisibility(item.vis)
+                item is Item.Enum && rustTypeIdentToKotlin(item.ident.toString()) == ownerBase -> renderVisibility(item.vis)
+                item is Item.Union && rustTypeIdentToKotlin(item.ident.toString()) == ownerBase -> renderVisibility(item.vis)
+                else -> null
+            }
+        } ?: "public "
+    if (ownerVis != "public ") return "internal "
+
+    fun checkSupertraitsPublic(decl: Item.Trait, seen: MutableSet<String>): Boolean {
+        val name = rustTypeIdentToKotlin(decl.ident.toString())
+        if (!seen.add(name)) return true
+        if (renderVisibility(decl.vis) != "public ") return false
+        for (b in decl.supertraits.toList()) {
+            val p = (b as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: continue
+            val sk = p.lastKotlinTypeName() ?: continue
+            val sd = inspector.declaredTraitsByName[sk] ?: continue
+            if (!checkSupertraitsPublic(sd, seen)) return false
+        }
+        return true
+    }
+    if (!checkSupertraitsPublic(traitDecl, hashSetOf())) return "internal "
+
+    fun boundsAllPublic(bounds: List<TypeParamBound>): Boolean =
+        bounds.all { b ->
+            val p = (b as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: return@all true
+            val bk = p.lastKotlinTypeName() ?: return@all true
+            val bd = inspector.declaredTraitsByName[bk] ?: return@all true
+            renderVisibility(bd.vis) == "public "
+        }
+    for (gp in implGenerics.params.toList()) {
+        if (gp is GenericParam.TypeParam && !boundsAllPublic(gp.bounds.toList())) return "internal "
+    }
+    for (pred in implGenerics.wherePredicatesList()) {
+        if (pred is WherePredicate.TypePredicate && !boundsAllPublic(pred.bounds.toList())) return "internal "
+    }
+    return "public "
+}
+
+private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
+    item: Item.Impl,
+    traitPath: Path,
+    selfTypeRendered: String,
+    indent: String,
+    scopeSignatures: MutableMap<String, Int>,
+): List<String> {
+    val (ownerBase, traitKt) = isEligibleConditionalTraitImplForAdapter(item) ?: return emptyList()
+    val traitDecl = inspector.declaredTraitsByName[traitKt] ?: return emptyList()
+    val baseAdapterName = "${ownerBase}${traitKt}Adapter"
+    val adapterName =
+        if (baseAdapterName in inspector.declaredTypeNames) "${baseAdapterName}Bridge" else baseAdapterName
+    if (!reserveUniqueSignature(scopeSignatures, "type:$adapterName")) return emptyList()
+
+    val adapterVis = computeConditionalAdapterVisibility(ownerBase, traitDecl, item.generics)
+    val typeParams = renderTypeParameters(item.generics, selfTypeName = selfTypeRendered)
+    val typeArgs = renderTypeArgumentsFromGenerics(item.generics)
+    val whereClause = renderWhereClause(item.generics.whereClause, selfTypeName = selfTypeRendered, ownerGenerics = item.generics)
+    val extTypePrefix = if (typeParams.isEmpty()) "" else "$typeParams "
+
+    val prevStandaloneTrait = currentStandaloneImplTraitPath
+    val prevAttachedTrait = currentAttachedImplTraitPath
+    currentStandaloneImplTraitPath = null
+    currentAttachedImplTraitPath = null
+    val adapterMethods = mutableListOf<String>()
+    val defaultForwarders = mutableListOf<String>()
+    try {
+        val adapterSigs = linkedMapOf<String, Int>()
+        val implFnKtNames = hashSetOf<String>()
+        for (implItem in item.items) {
+            if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem) || !implItem.sig.hasSelfReceiver()) continue
+            val fnKt = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
+            implFnKtNames += fnKt
+            val sigHeader =
+                withSignatureInspectionDefScope {
+                    renderFunctionSignature(
+                        sig = implItem.sig,
+                        visPrefix = "public ",
+                        openPrefix = "override ",
+                        selfTypeName = selfTypeRendered,
+                        ownerGenerics = item.generics,
+                        implGenerics = null,
+                        scopeSignatures = adapterSigs,
+                        isInterfaceMethod = false,
+                        asTopLevelExtension = false,
+                        isCompanionMember = false,
+                        fnBlock = null,
+                    )
+                } ?: continue
+            val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
+            adapterMethods += "$indent    $sigHeader = this.value.$fnKt(${forwardArgs.joinToString(", ")})"
+        }
+
+        val attachedOwnerMethods = inspector.instanceMethodsByType[ownerBase].orEmpty()
+        for (tItem in traitDecl.items) {
+            if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || !tItem.sig.hasSelfReceiver() || tItem.default == null) continue
+            val defaultFnKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+            if (defaultFnKt in implFnKtNames || defaultFnKt in attachedOwnerMethods) continue
+            currentStandaloneImplTraitPath = traitPath
+            val extHeader =
+                try {
+                    withSignatureInspectionDefScope {
+                        renderFunctionSignature(
+                            sig = tItem.sig,
+                            visPrefix = adapterVis,
+                            openPrefix = "",
+                            selfTypeName = selfTypeRendered,
+                            ownerGenerics = item.generics,
+                            implGenerics = item.generics,
+                            scopeSignatures = scopeSignatures,
+                            isInterfaceMethod = false,
+                            asTopLevelExtension = true,
+                            isCompanionMember = false,
+                            fnBlock = null,
+                        )
+                    }
+                } finally {
+                    currentStandaloneImplTraitPath = null
+                } ?: continue
+            val forwardArgs = extractSigHeaderForwardArgs(extHeader)
+            defaultForwarders += "$indent$extHeader = this.as$traitKt().$defaultFnKt(${forwardArgs.joinToString(", ")})"
+        }
+    } finally {
+        currentStandaloneImplTraitPath = prevStandaloneTrait
+        currentAttachedImplTraitPath = prevAttachedTrait
+    }
+
+    val out = mutableListOf<String>()
+    out += defaultForwarders
+    val adapterHeader = "${indent}${adapterVis}class $adapterName$typeParams(\n$indent    ${adapterVis}val value: $selfTypeRendered,\n$indent) : $traitKt$whereClause"
+    out +=
+        if (adapterMethods.isEmpty()) {
+            adapterHeader
+        } else {
+            "$adapterHeader {\n${adapterMethods.joinToString("\n\n")}\n$indent}"
+        }
+    val asMethodName = "as$traitKt"
+    val recvKey = computeReceiverSignatureKey("$selfTypeRendered.")
+    if (reserveUniqueSignature(scopeSignatures, "$recvKey$asMethodName()")) {
+        out += "${indent}${adapterVis}fun $extTypePrefix$selfTypeRendered.$asMethodName(): $traitKt$whereClause = $adapterName$typeArgs(this)"
+    }
+    return out
 }
 
 internal fun KotlinJ2KEmitter.renderImplItemConst(

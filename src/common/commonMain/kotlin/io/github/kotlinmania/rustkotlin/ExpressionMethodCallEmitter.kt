@@ -374,6 +374,7 @@ private class MethodCallLoweringContext(
                 }.orEmpty()
         val savedKind = emitter.currentExpectedNumericKind
         val savedTupleElemType = emitter.currentClosureTupleElemType
+        val savedSingleParamType = emitter.currentClosureSingleParamType
         val zipElemType =
             if ((cleanMethod == "all" || cleanMethod == "any") &&
                 effectiveReceiverExpr is Expr.MethodCall &&
@@ -381,6 +382,16 @@ private class MethodCallLoweringContext(
             ) {
                 val zipBase = unwrapTrailingIterReceiver(effectiveReceiverExpr.receiver)
                 emitter.inferExprRenderedType(zipBase, selfTypeName)?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+            } else {
+                null
+            }
+        val iterSingleElemType =
+            if (zipElemType == null &&
+                !emitter.isKnownTaggedOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
+                !emitter.isKnownNullableOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
+                cleanMethod in setOf("filter", "map", "flat_map", "filter_map", "find", "find_map", "any", "all", "for_each", "inspect", "position", "rposition", "take_while", "skip_while", "partition")
+            ) {
+                emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
             } else {
                 null
             }
@@ -405,6 +416,7 @@ private class MethodCallLoweringContext(
                 null
             }
         emitter.currentClosureTupleElemType = zipElemType
+        emitter.currentClosureSingleParamType = iterSingleElemType
         val recvOwnerSimple = inferredRecvTy?.simpleKotlinTypeName()
         renderedValueArgs =
             try {
@@ -446,6 +458,7 @@ private class MethodCallLoweringContext(
                 emitter.currentExpectedNumericKind = savedKind
                 emitter.currentExpectedParseTargetType = methodEntryParseTarget
                 emitter.currentClosureTupleElemType = savedTupleElemType
+                emitter.currentClosureSingleParamType = savedSingleParamType
             }
     }
 
@@ -473,15 +486,20 @@ private class MethodCallLoweringContext(
             "any", "fmtOrQueue" -> true
             "potentialOption" ->
                 !emitter.hasDeclaredOptionEnum() &&
+                    !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
                     !emitter.isKnownNonNullableNonOptionReceiver(expr.receiver, receiver, selfTypeName)
             "nullableOption" ->
-                emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName)
+                !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
+                    emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName)
             "erasedOption" ->
                 !emitter.hasDeclaredOptionEnum() &&
+                    !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
                     emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName) &&
-                    !(rawMethod == "map" && allMethodArgs.size == 1 && emitter.isTransparentWrapperOrIdentityMapArg(allMethodArgs[0]))
+                    !(rawMethod == "map" && allMethodArgs.size == 1 && emitter.isTransparentWrapperOrIdentityMapArg(allMethodArgs[0])) &&
+                    !(rawMethod == "map" && allMethodArgs.size == 1 && emitter.erasedOptionMapProducesTaggedOption(this))
             "erasedOptionPlace" ->
                 !emitter.hasDeclaredOptionEnum() &&
+                    !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
                     emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName) &&
                     receiver.all { it.isLetterOrDigit() || it == '_' || it == '.' } &&
                     (expr.receiver is Expr.Field || (expr.receiver is Expr.Path && receiver != "cell"))
@@ -1020,10 +1038,168 @@ private object SynAndStringParseMethodRule : MethodLoweringRule() {
             target.all { it.isLetterOrDigit() || it == '_' || it == '.' }
 }
 
+private object TaggedOptionMethodRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        val emitter = ctx.emitter
+        if (emitter.hasDeclaredOptionEnum() || ctx.expr.turbofish != null) return null
+        val receiver = ctx.receiver
+        if (!emitter.isKnownTaggedOptionExpr(ctx.expr.receiver, receiver, ctx.selfTypeName)) return null
+        val recvTy =
+            (emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName))?.trim()
+        val payloadTy = taggedOptionPayloadType(recvTy)
+        val rawMethod = ctx.rawMethod
+        val args = ctx.allMethodArgs
+        val recvAtom = ctx.recvAtom
+        val optName = emitter.sourceOptionName()
+        val isPlace =
+            receiver.all { it.isLetterOrDigit() || it == '_' || it == '.' } &&
+                (ctx.expr.receiver is Expr.Field || (ctx.expr.receiver is Expr.Path && receiver != "cell"))
+
+        fun renderArgWithTarget(argExpr: Expr, targetTy: String?): String =
+            emitter.withExpectedTargetAndKind(targetTy, targetTy?.removeSuffix("?")?.let(emitter::resolveNumericKind)) {
+                emitter.renderExpr(argExpr, ctx.indent, ctx.selfTypeName)
+            }
+
+        fun renderClosureWithPayloadBinding(argExpr: Expr, targetTy: String? = null): String {
+            val unwrapped = emitter.unwrapParenOrGroupExpr(argExpr)
+            if (unwrapped is Expr.Closure && payloadTy != null) {
+                val singlePat =
+                    unwrapped.inputs
+                        .toList()
+                        .singleOrNull()
+                        ?.let(emitter::unwrapTransparentPat) as? Pat.Ident
+                val rawParam =
+                    singlePat
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                        ?.takeIf { it.isNotEmpty() && it != "_" }
+                if (rawParam != null) {
+                    val ktParam = rustValueIdentToKotlin(rawParam)
+                    val prevTyped = emitter.currentTypedLocals
+                    val prevNullable = emitter.currentNullableLocals
+                    emitter.currentTypedLocals = prevTyped + (ktParam to payloadTy)
+                    if (payloadTy.endsWith("?")) {
+                        emitter.currentNullableLocals = prevNullable + ktParam
+                    }
+                    return try {
+                        renderArgWithTarget(argExpr, targetTy)
+                    } finally {
+                        emitter.currentTypedLocals = prevTyped
+                        emitter.currentNullableLocals = prevNullable
+                    }
+                }
+            }
+            val rawRendered = renderArgWithTarget(argExpr, targetTy)
+            return emitter.wrapMapCallbackArg(argExpr, rawRendered)
+        }
+
+        return when {
+            rawMethod == "is_some" && args.isEmpty() -> "$recvAtom.isSome()"
+            rawMethod == "is_none" && args.isEmpty() -> "$recvAtom.isNone()"
+            rawMethod == "is_some_and" && args.size == 1 -> "$recvAtom.isSomeAnd(${renderClosureWithPayloadBinding(args[0], "Boolean")})"
+            rawMethod == "is_none_or" && args.size == 1 -> "$recvAtom.isNoneOr(${renderClosureWithPayloadBinding(args[0], "Boolean")})"
+            rawMethod == "unwrap" && args.isEmpty() -> "$recvAtom.unwrap()"
+            rawMethod == "unwrap_unchecked" && args.isEmpty() -> "$recvAtom.unwrapUnchecked()"
+            rawMethod == "expect" && args.size == 1 -> "$recvAtom.expect(${renderArgWithTarget(args[0], "String")})"
+            rawMethod == "unwrap_or" && args.size == 1 -> "$recvAtom.unwrapOr(${renderArgWithTarget(args[0], payloadTy)})"
+            rawMethod == "unwrap_or_else" && args.size == 1 -> "$recvAtom.unwrapOrElse(${renderArgWithTarget(args[0], payloadTy)})"
+            (rawMethod == "or" || rawMethod == "xor" || rawMethod == "and") && args.size == 1 ->
+                "$recvAtom.$rawMethod(${renderArgWithTarget(args[0], recvTy)})"
+            rawMethod == "or_else" && args.size == 1 -> "$recvAtom.orElse(${renderArgWithTarget(args[0], recvTy)})"
+            rawMethod == "filter" && args.size == 1 -> "$recvAtom.filter(${renderClosureWithPayloadBinding(args[0], "Boolean")})"
+            rawMethod == "as_ref" && args.isEmpty() -> "$recvAtom.asRef()"
+            rawMethod == "as_mut" && args.isEmpty() -> "$recvAtom.asMut()"
+            (rawMethod == "copied" || rawMethod == "cloned" || rawMethod == "clone") && args.isEmpty() -> recvAtom
+            rawMethod == "take" && args.isEmpty() -> {
+                val noneTypeArg = if (payloadTy != null && isUsableExplicitResultTypeArg(payloadTy)) "<$payloadTy>" else ""
+                if (isPlace) "$receiver.also { $receiver = $optName.None$noneTypeArg() }" else "$recvAtom.take()"
+            }
+            rawMethod == "replace" && args.size == 1 -> {
+                val renderedVal = renderArgWithTarget(args[0], payloadTy)
+                val someTypeArg =
+                    if (payloadTy != null && isUsableExplicitResultTypeArg(payloadTy)) {
+                        "<$payloadTy>"
+                    } else if (renderedVal == "null") {
+                        "<Any?>"
+                    } else {
+                        ""
+                    }
+                if (isPlace) "$receiver.also { $receiver = $optName.Some$someTypeArg($renderedVal) }" else "$recvAtom.replace($renderedVal)"
+            }
+            rawMethod == "flatten" && args.isEmpty() -> {
+                if (isTaggedCoreOptionRenderedType(payloadTy)) {
+                    val innerPayload = taggedOptionPayloadType(payloadTy)
+                    val innerArg = if (innerPayload != null && isUsableExplicitResultTypeArg(innerPayload)) "<$innerPayload>" else ""
+                    "$recvAtom.unwrapOr($optName.None$innerArg())"
+                } else {
+                    "$recvAtom.unwrapOr(null)"
+                }
+            }
+            rawMethod == "map" && args.size == 1 -> {
+                val expectedOuter = ctx.methodEntryParseTarget
+                val expectedCbTarget = taggedOptionPayloadType(expectedOuter)
+                val cb = renderClosureWithPayloadBinding(args[0], expectedCbTarget)
+                val closureExpr = emitter.unwrapParenOrGroupExpr(args[0]) as? Expr.Closure
+                val inferredCbTy =
+                    if (closureExpr != null && payloadTy != null) {
+                        emitter.inferTaggedOptionClosureReturnType(closureExpr, payloadTy, ctx.selfTypeName)
+                    } else {
+                        null
+                    }
+                val keepsTaggedOption =
+                    expectedCbTarget != null ||
+                        (inferredCbTy != null && emitter.requiresTaggedOptionForInnerType(inferredCbTy))
+                if (keepsTaggedOption) {
+                    "$recvAtom.map($cb)"
+                } else {
+                    "$recvAtom.mapOr(null, $cb)"
+                }
+            }
+            rawMethod == "and_then" && args.size == 1 -> {
+                val expectedOuter = ctx.methodEntryParseTarget
+                val cb = renderClosureWithPayloadBinding(args[0], expectedOuter)
+                val closureExpr = emitter.unwrapParenOrGroupExpr(args[0]) as? Expr.Closure
+                val inferredCbTy =
+                    if (closureExpr != null && payloadTy != null) {
+                        emitter.inferTaggedOptionClosureReturnType(closureExpr, payloadTy, ctx.selfTypeName)
+                    } else {
+                        null
+                    }
+                if (isTaggedCoreOptionRenderedType(expectedOuter) || isTaggedCoreOptionRenderedType(inferredCbTy)) {
+                    "$recvAtom.andThen($cb)"
+                } else {
+                    "$recvAtom.mapOr(null, $cb)"
+                }
+            }
+            rawMethod == "map_or" && args.size == 2 -> {
+                val defText = renderArgWithTarget(args[0], ctx.methodEntryParseTarget)
+                val cb = renderClosureWithPayloadBinding(args[1], ctx.methodEntryParseTarget)
+                "$recvAtom.mapOr($defText, $cb)"
+            }
+            rawMethod == "map_or_else" && args.size == 2 -> {
+                val defFn = renderArgWithTarget(args[0], ctx.methodEntryParseTarget)
+                val cb = renderClosureWithPayloadBinding(args[1], ctx.methodEntryParseTarget)
+                "$recvAtom.mapOrElse($defFn, $cb)"
+            }
+            rawMethod == "ok_or" && args.size == 1 && emitter.usesTaggedCoreResult() -> {
+                val expectedErr = emitter.resolveEnclosingResultTypeArguments(ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.second
+                "$recvAtom.okOr(${renderArgWithTarget(args[0], expectedErr)})"
+            }
+            rawMethod == "ok_or_else" && args.size == 1 && emitter.usesTaggedCoreResult() -> {
+                val expectedErr = emitter.resolveEnclosingResultTypeArguments(ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.second
+                "$recvAtom.okOrElse(${renderArgWithTarget(args[0], expectedErr)})"
+            }
+            else -> null
+        }
+    }
+}
+
 private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         RawPointerMethodCallRule,
         EarlyPrimitiveAndBitsMethodRule,
+        TaggedOptionMethodRule,
         DeclarativePreArgMethodRule,
         DisambiguatedTraitArgMethodCallRule,
         TryIntoStdlibIntegerMethodRule,
@@ -1170,6 +1346,34 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
         val args = ctx.renderedValueArgs
         val atomicRecv = ctx.recvAtom
         return when {
+            rawMethod == "map" && args.size == 1 && emitter.erasedOptionMapProducesTaggedOption(ctx) -> {
+                val optName = emitter.sourceOptionName()
+                val argExpr = ctx.allMethodArgs[0]
+                val expectedOuter = ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
+                val expectedPayload =
+                    taggedOptionPayloadType(expectedOuter)
+                        ?: run {
+                            val closureExpr = emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Closure
+                            closureExpr?.let { emitter.inferExprRenderedType(it.body, ctx.selfTypeName)?.trim() }
+                        }
+                        ?: ctx.inferredRecvTy?.let { "$it?" }
+                val typeSuffix = if (expectedPayload != null && isUsableExplicitResultTypeArg(expectedPayload)) "<$expectedPayload>" else ""
+                val argPathLast =
+                    (emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Path)
+                        ?.takeIf { it.qself == null }
+                        ?.path
+                        ?.lastCleanIdent()
+                if (argPathLast == "Some" && "Some" !in emitter.inspector.declaredTypeNames) {
+                    val idx = emitter.closureLabelCounter++
+                    val recvTmp = "optRecv$idx"
+                    "run { val $recvTmp = $receiver; if ($recvTmp != null) $optName.Some$typeSuffix($recvTmp) else $optName.None$typeSuffix() }"
+                } else {
+                    val callback = emitter.wrapMapCallbackArg(argExpr, args[0])
+                    val idx = emitter.closureLabelCounter++
+                    val recvTmp = "optRecv$idx"
+                    "run { val $recvTmp = $receiver; if ($recvTmp != null) $optName.Some$typeSuffix($recvTmp.let($callback)) else $optName.None$typeSuffix() }"
+                }
+            }
             (rawMethod == "ok_or" || rawMethod == "ok_or_else") && args.size == 1 -> renderOkOr(ctx)
             rawMethod == "map_or" && args.size == 2 -> {
                 val callback = emitter.wrapMapCallbackArg(ctx.allMethodArgs[1], args[1])
@@ -1747,4 +1951,24 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
             else -> null
         }
     }
+}
+
+private fun KotlinJ2KEmitter.erasedOptionMapProducesTaggedOption(ctx: MethodCallLoweringContext): Boolean {
+    if (ctx.allMethodArgs.size != 1) return false
+    val expectedOuter = ctx.methodEntryParseTarget
+    if (taggedOptionPayloadType(expectedOuter) != null) return true
+    val arg0 = unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+    if (arg0 is Expr.Path && arg0.qself == null && arg0.path.lastCleanIdent() == "Some" && "Some" !in inspector.declaredTypeNames) {
+        return true
+    }
+    if (arg0 is Expr.Closure) {
+        val cbTy = inferExprRenderedType(arg0.body, ctx.selfTypeName)?.trim()
+        if (cbTy != null && cbTy !in setOf("Any?", "Nothing?") && requiresTaggedOptionForInnerType(cbTy)) {
+            return true
+        }
+        if (isStdlibOptionNoneExpr(arg0.body, inspector.hasLocalNoneVariant) || isStdlibOptionSomeCallExpr(arg0.body) != null) {
+            return true
+        }
+    }
+    return false
 }
