@@ -93,11 +93,12 @@ class Wave4KanbanTranspilerFixesTest {
                 args =
                     arrayOf(
                         "translate",
+                        "-r",
                         "--force",
                         "-p",
                         "io.github.kotlinmania.anstylewincon",
                         "-o",
-                        "/proj/src/common/commonMain/kotlin/io/github.kotlinmania/anstylewincon".replace("io/github.kotlinmania", "io/github/kotlinmania"),
+                        "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon",
                         "tmp/anstyle-wincon/src",
                     ),
                 sources = winconSources,
@@ -151,10 +152,11 @@ class Wave4KanbanTranspilerFixesTest {
 
         val rawAbiKt =
             renderSingleKotlinFile(
-                "pub unsafe fn read_raw(ptr: *const usize) -> usize { ptr.read() }",
+                "#[repr(C)] pub struct RawWindow { pub pos: usize, pub delta: isize }",
                 FileHeaderContext(rawAbiMode = true, portLintDirective = "none"),
             ).text
-        assertContains(rawAbiKt, "PrimitiveLayouts.U64")
+        assertContains(rawAbiKt, "(PrimitiveLayouts.U64).readNative(addr)")
+        assertContains(rawAbiKt, "(PrimitiveLayouts.I64).readNative(addr + 8L)")
     }
 
     @Test
@@ -165,7 +167,11 @@ class Wave4KanbanTranspilerFixesTest {
 
             pub fn check_slice_ops(weights: &[f64]) -> usize {
                 if let Some(_first) = COEFFS.iter().next() {
-                    return weights.len();
+                    if let Some((_head, tail)) = weights.split_first() {
+                        if let Some(_second) = weights.iter().next() {
+                            return tail.len();
+                        }
+                    }
                 }
                 0
             }
@@ -183,7 +189,7 @@ class Wave4KanbanTranspilerFixesTest {
                 ),
             ).text
 
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.len")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.splitFirst")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.slice.iter"), "Must not emit missing core.slice.iter:\n$kt")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.slice.iterMut"))
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.slice.chunksExact"))
@@ -231,6 +237,7 @@ class Wave4KanbanTranspilerFixesTest {
             #[link(name = "kernel32")]
             extern "system" {
                 pub fn GetComputerNameExW(format: ComputerNameFormat, buf: *mut c_char, size: *mut c_ulong) -> c_int;
+                pub fn CheckComputerNameFormat(format: ComputerNameFormat, ext: ExtendedNameFormat) -> c_int;
             }
 
             extern "system" {
@@ -306,8 +313,7 @@ class Wave4KanbanTranspilerFixesTest {
         assertContains(nativeActuals, "whoamiOsGetComputerNameExW(format.value.toInt(),")
         assertContains(jvmActuals, "OsJniBridge.whoamiOsGetUserNameExW(format.value,")
         assertContains(jvmActuals, "OsJniBridge.whoamiOsGetComputerNameExW(format.value.toInt(),")
-        assertContains(wasmWasiActuals, "wasmImportWhoamiOsGetUserNameExW(format.value,")
-        assertContains(wasmWasiActuals, "wasmImportWhoamiOsGetComputerNameExW(format.value.toInt(),")
+        assertContains(wasmWasiActuals, "wasmImportWhoamiOsCheckComputerNameFormat(format.value.toInt(), ext.value)")
 
         for ((path, content) in out) {
             if (path.endsWith(".kt")) {
