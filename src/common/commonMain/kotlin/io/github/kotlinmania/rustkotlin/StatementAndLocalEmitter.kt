@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
@@ -1073,6 +1074,163 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     }
 }
 
+private fun patBindsRawIdent(pat: Pat, rawIdent: String): Boolean =
+    when (pat) {
+        is Pat.Ident ->
+            pat.ident.toString().removePrefix("r#") == rawIdent ||
+                (pat.subpat?.let { patBindsRawIdent(it, rawIdent) } == true)
+        is Pat.TypeAscription -> patBindsRawIdent(pat.pat, rawIdent)
+        is Pat.Reference -> patBindsRawIdent(pat.pat, rawIdent)
+        is Pat.PatParen -> patBindsRawIdent(pat.pat, rawIdent)
+        is Pat.Guard -> patBindsRawIdent(pat.pat, rawIdent)
+        is Pat.Tuple -> pat.elems.toList().any { patBindsRawIdent(it, rawIdent) }
+        is Pat.TupleStruct -> pat.elems.toList().any { patBindsRawIdent(it, rawIdent) }
+        is Pat.Struct -> pat.fields.toList().any { patBindsRawIdent(it.pat, rawIdent) }
+        is Pat.Slice -> pat.elems.toList().any { patBindsRawIdent(it, rawIdent) }
+        is Pat.Or -> pat.cases.toList().any { patBindsRawIdent(it, rawIdent) }
+        else -> false
+    }
+
+private class UntypedLocalNumericKindInferrer(
+    private val emitter: KotlinJ2KEmitter,
+    private val rawLocalIdent: String,
+    private val selfTypeName: String?,
+) : Visit() {
+    var shadowedAtTopLevel: Boolean = false
+    private var inferred: NumericKind? = null
+    private var shadowed: Boolean = false
+    private var blockDepth: Int = 0
+
+    fun infer(remainingStmts: List<Stmt>): NumericKind? {
+        for (stmt in remainingStmts) {
+            if (inferred != null || shadowedAtTopLevel) break
+            visitStmt(stmt)
+        }
+        return inferred
+    }
+
+    override fun visitItem(i: Item) {
+        // Nested item declarations introduce an independent scope.
+    }
+
+    override fun visitBlock(b: Block) {
+        val prevShadowed = shadowed
+        blockDepth++
+        try {
+            for (stmt in b.stmts) {
+                if (inferred != null || shadowed) break
+                visitStmt(stmt)
+            }
+        } finally {
+            blockDepth--
+            shadowed = prevShadowed
+        }
+    }
+
+    override fun visitLocal(l: Stmt.Local) {
+        if (inferred != null || shadowed) return
+        val localInit = l.init
+        localInit?.expr?.let(::visitExpr)
+        localInit?.diverge?.expr?.let(::visitExpr)
+        if (patBindsRawIdent(l.pat, rawLocalIdent)) {
+            shadowed = true
+            if (blockDepth == 0) shadowedAtTopLevel = true
+        }
+    }
+
+    override fun visitExprClosure(e: Expr.Closure) {
+        if (inferred != null || shadowed) return
+        if (e.inputs.toList().any { patBindsRawIdent(it, rawLocalIdent) }) return
+        super.visitExprClosure(e)
+    }
+
+    override fun visitExprAssign(e: Expr.Assign) {
+        if (inferred != null || shadowed) return
+        if (emitter.extractAssignedRootIdent(e.left) == rawLocalIdent) {
+            emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                inferred = it
+                return
+            }
+        } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
+            emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                inferred = it
+                return
+            }
+        }
+        super.visitExprAssign(e)
+    }
+
+    override fun visitExprBinary(e: Expr.Binary) {
+        if (inferred != null || shadowed) return
+        val op = e.op
+        if (emitter.isCompoundAssignOp(op)) {
+            if (op !is BinOp.ShlAssign && op !is BinOp.ShrAssign) {
+                if (emitter.extractAssignedRootIdent(e.left) == rawLocalIdent) {
+                    emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                        inferred = it
+                        return
+                    }
+                } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
+                    emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                        inferred = it
+                        return
+                    }
+                }
+            }
+        } else if (op !is BinOp.Shl && op !is BinOp.Shr && op !is BinOp.And && op !is BinOp.Or) {
+            if (emitter.singlePlainPathCleanIdent(e.left) == rawLocalIdent) {
+                emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                    inferred = it
+                    return
+                }
+            } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
+                emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                    inferred = it
+                    return
+                }
+            }
+        }
+        super.visitExprBinary(e)
+    }
+
+    override fun visitExprCall(e: Expr.Call) {
+        if (inferred != null || shadowed) return
+        for ((argIdx, argExpr) in e.args.toList().withIndex()) {
+            if (emitter.singlePlainPathCleanIdent(argExpr) == rawLocalIdent) {
+                val paramSynTy = emitter.resolveCalleeExprParamSynType(e.func, argIdx, selfTypeName)
+                val paramKind =
+                    paramSynTy
+                        ?.let { emitter.renderType(it, selfTypeName) }
+                        ?.let(emitter::resolveNumericKind)
+                        ?.takeIf { it.isIntegerNumericKind() }
+                if (paramKind != null) {
+                    inferred = paramKind
+                    return
+                }
+            }
+        }
+        super.visitExprCall(e)
+    }
+
+    override fun visitExprReturn(e: Expr.Return) {
+        if (inferred != null || shadowed) return
+        val retExpr = e.expr
+        if (retExpr != null &&
+            emitter.currentClosureLabel == null &&
+            emitter.singlePlainPathCleanIdent(retExpr) == rawLocalIdent
+        ) {
+            emitter.currentEnclosingReturnRenderedType
+                ?.let(emitter::resolveNumericKind)
+                ?.takeIf { it.isIntegerNumericKind() }
+                ?.let {
+                    inferred = it
+                    return
+                }
+        }
+        super.visitExprReturn(e)
+    }
+}
+
 internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
     pat: Pat,
     initExpr: Expr,
@@ -1081,27 +1239,26 @@ internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
 ): NumericKind? {
     if (remainingStmts.isEmpty()) return null
     val unwrappedPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
-    if (unwrappedPat.mutability == null) return null
-    val rawLocalIdent = unwrappedPat.ident.toString().removePrefix("r#")
     val coreInit = unwrapParenOrGroupExpr(initExpr)
+    val isBitwiseNotInit = coreInit is Expr.Unary && coreInit.op is UnOp.NotOp
+    if (unwrappedPat.mutability == null && !isBitwiseNotInit) return null
+    val rawLocalIdent = unwrappedPat.ident.toString().removePrefix("r#")
     val intLitExpr =
         when {
             coreInit is Expr.Lit -> coreInit
-            coreInit is Expr.Unary && coreInit.op is UnOp.Neg -> unwrapParenOrGroupExpr(coreInit.expr) as? Expr.Lit
+            coreInit is Expr.Unary && (coreInit.op is UnOp.Neg || coreInit.op is UnOp.NotOp) ->
+                unwrapParenOrGroupExpr(coreInit.expr) as? Expr.Lit
             else -> null
         }
     if ((intLitExpr?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() != true) return null
-    for (stmt in remainingStmts) {
-        val expr = (stmt as? Stmt.ExprStmt)?.expr ?: continue
-        when {
-            expr is Expr.Assign && extractAssignedRootIdent(expr.left) == rawLocalIdent ->
-                inferExprNumericKind(expr.right, selfTypeName)?.let { return it }
-            expr is Expr.Binary && isCompoundAssignOp(expr.op) && extractAssignedRootIdent(expr.left) == rawLocalIdent ->
-                inferExprNumericKind(expr.right, selfTypeName)?.let { return it }
-        }
-    }
+    val visitor = UntypedLocalNumericKindInferrer(this, rawLocalIdent, selfTypeName)
+    visitor.infer(remainingStmts)?.let { return it }
     val lastStmt = remainingStmts.lastOrNull() as? Stmt.ExprStmt
-    if (lastStmt != null && lastStmt.semiToken == null && singlePlainPathCleanIdent(lastStmt.expr) == rawLocalIdent) {
+    if (!visitor.shadowedAtTopLevel &&
+        lastStmt != null &&
+        lastStmt.semiToken == null &&
+        singlePlainPathCleanIdent(lastStmt.expr) == rawLocalIdent
+    ) {
         return currentEnclosingReturnRenderedType?.let(this::resolveNumericKind)
     }
     return null

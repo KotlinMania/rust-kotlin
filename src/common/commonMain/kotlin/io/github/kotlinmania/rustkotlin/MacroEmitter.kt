@@ -1210,28 +1210,34 @@ internal open class RustLiteralKotlinEmitter(
             "u16" -> "${clean}u.toUShort()"
             "u32" -> "${clean}u"
             "usize" ->
-                if (useRawPointerInt || expected == NumericKind.U64) {
-                    when (pointerWidth) {
-                        16 -> "${clean}u.toUShort()"
-                        32 -> "${clean}u"
-                        else -> "${clean}uL"
-                    }
-                } else {
-                    clean
+                when {
+                    useRawPointerInt ->
+                        when (pointerWidth) {
+                            16 -> "${clean}u.toUShort()"
+                            32 -> "${clean}u"
+                            else -> "${clean}uL"
+                        }
+                    expected == NumericKind.U64 -> "${clean}uL"
+                    expected == NumericKind.U32 -> if (low64 != null && low64 > 0xFFFFFFFFuL) "${clean}uL.toUInt()" else "${clean}u"
+                    expected == NumericKind.I64 -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
+                    else -> clean
                 }
             "u64" -> "${clean}uL"
             "i8" -> if (low64 != null && low64 in 0x80uL..0xFFuL) "$clean.toByte()" else clean
             "i16" -> if (low64 != null && low64 in 0x8000uL..0xFFFFuL) "$clean.toShort()" else clean
             "i32" -> if (low64 != null && low64 in 0x80000000uL..0xFFFFFFFFuL) "$clean.toInt()" else clean
             "isize" ->
-                if (useRawPointerInt || expected == NumericKind.I64) {
-                    when (pointerWidth) {
-                        16 -> "($clean).toShort()"
-                        32 -> clean
-                        else -> "${clean}L"
-                    }
-                } else {
-                    clean
+                when {
+                    useRawPointerInt ->
+                        when (pointerWidth) {
+                            16 -> "($clean).toShort()"
+                            32 -> clean
+                            else -> "${clean}L"
+                        }
+                    expected == NumericKind.I64 -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
+                    expected == NumericKind.U64 -> "${clean}uL"
+                    expected == NumericKind.U32 -> if (low64 != null && low64 > 0xFFFFFFFFuL) "${clean}uL.toUInt()" else "${clean}u"
+                    else -> clean
                 }
             "i64" -> if (low64 != null && low64 >= 0x8000000000000000uL) "${clean}uL.toLong()" else "${clean}L"
             "f16" -> renderIntAsFloatKind(clean, nonDecAtom, NumericKind.F16)!!
@@ -2055,11 +2061,17 @@ private class ExprPathResolutionEmitter(
             } else {
                 mappedSelfSegs
             }
-        val norm =
+        val afterStdRoot =
             if (withImportedPrefix.size >= 3 && (withImportedPrefix[0] == "core" || withImportedPrefix[0] == "std")) {
                 withImportedPrefix.drop(1)
             } else {
                 withImportedPrefix
+            }
+        val norm =
+            if (afterStdRoot.size >= 3 && afterStdRoot[0] == "primitive") {
+                afterStdRoot.drop(1)
+            } else {
+                afterStdRoot
             }
         if (norm.size == 2) {
             val prim = norm[0]
@@ -2084,12 +2096,20 @@ private class ExprPathResolutionEmitter(
                 if (c == "MIN" || c == "MAX") {
                     return when (prim) {
                         "usize" ->
-                            when {
-                                headerContext.rawAbiMode -> "ULong.${c}_VALUE"
-                                c == "MIN" -> "0"
-                                else -> "Int.MAX_VALUE"
+                            when (emitter.resolvePointerSizedNumericKind(signed = false)) {
+                                NumericKind.U64 -> "ULong.${c}_VALUE"
+                                NumericKind.U32 -> "UInt.${c}_VALUE"
+                                NumericKind.U16 -> "UShort.${c}_VALUE"
+                                NumericKind.I64 -> if (c == "MIN") "0L" else "Long.MAX_VALUE"
+                                NumericKind.I16 -> if (c == "MIN") "0.toShort()" else "Short.MAX_VALUE"
+                                else -> if (c == "MIN") "0" else "Int.MAX_VALUE"
                             }
-                        "isize" -> if (headerContext.rawAbiMode) "Long.${c}_VALUE" else "Int.${c}_VALUE"
+                        "isize" ->
+                            when (emitter.resolvePointerSizedNumericKind(signed = true)) {
+                                NumericKind.I64 -> "Long.${c}_VALUE"
+                                NumericKind.I16 -> "Short.${c}_VALUE"
+                                else -> "Int.${c}_VALUE"
+                            }
                         "u128" -> "U128.${c}_VALUE"
                         "i128" -> "I128.${c}_VALUE"
                         else -> "${rustTypeIdentToKotlin(prim)}.${c}_VALUE"

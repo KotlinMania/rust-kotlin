@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
@@ -66,7 +67,99 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
     }
 }
 
+private fun KotlinJ2KEmitter.isUsizeMaxExpr(expr: Expr): Boolean {
+    val leftPath = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return false
+    val lastSeg =
+        leftPath.path.segments
+            .toList()
+            .lastOrNull() ?: return false
+    if (lastSeg.arguments !is PathArguments.None || lastSeg.cleanIdent() != "MAX") return false
+    var cur =
+        PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(
+            path = leftPath.path,
+            qself = leftPath.qself,
+            requirePlainQSelfArgs = true,
+        ) ?: return false
+    val visited = hashSetOf<String>()
+    repeat(5) {
+        if (cur == "usize") return true
+        val ktIdent = rustTypeIdentToKotlin(cur)
+        if (ktIdent in activeTypeParamNames) return false
+        if (!visited.add(cur)) return false
+        val aliasSyn =
+            inspector.typeAliasTargets[cur]
+                ?: inspector.typeAliasTargets[ktIdent]
+                ?: return false
+        val pathTy = unwrapSynType(aliasSyn) as? SynType.Path ?: return false
+        if (pathTy.qself != null || pathTy.path.segments.len() != 1) return false
+        val nextSeg = pathTy.path.segments.first() ?: return false
+        if (nextSeg.arguments !is PathArguments.None) return false
+        cur = nextSeg.ident.toString().removePrefix("r#")
+    }
+    return false
+}
+
+private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
+    expr: Expr.Binary,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val isSwarOp = expr.op is BinOp.Div || expr.op is BinOp.Rem || expr.op is BinOp.Shr
+    if (!isSwarOp || !isUsizeMaxExpr(expr.left)) return null
+    val (unsignedKind, unsignedMax, backCast) =
+        when (resolvePointerSizedNumericKind(signed = false)) {
+            NumericKind.I32 -> Triple(NumericKind.U32, "UInt.MAX_VALUE", "toInt()")
+            NumericKind.I64 -> Triple(NumericKind.U64, "ULong.MAX_VALUE", "toLong()")
+            else -> return null
+        }
+    val rightCore = unwrapParenOrGroupExpr(expr.right)
+    if (rightCore is Expr.Unary && rightCore.op is UnOp.Neg) return null
+    val rightInferredKind = inferExprNumericKind(expr.right, selfTypeName)
+    if (rightInferredKind != null && !rightInferredKind.isIntegerNumericKind()) return null
+    val savedKind = currentExpectedNumericKind
+    return if (expr.op is BinOp.Shr) {
+        val rawRight =
+            try {
+                currentExpectedNumericKind = NumericKind.I32
+                renderExpr(expr.right, indent, selfTypeName)
+            } finally {
+                currentExpectedNumericKind = savedKind
+            }
+        val isPlainIntLitRight =
+            (rightCore as? Expr.Lit)?.let { (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true } == true
+        val shiftRight =
+            when {
+                !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()") -> {
+                    val recv = if (isAtomicPostfixReceiver(expr.right, rawRight)) rawRight else "($rawRight)"
+                    "$recv.toInt()"
+                }
+                KotlinTokenWalker.hasTopLevelBinaryOperator(rawRight) && !hasOuterBalancedParens(rawRight.trim()) ->
+                    "($rawRight)"
+                else -> rawRight
+            }
+        "($unsignedMax shr $shiftRight).$backCast"
+    } else {
+        val rawRight =
+            try {
+                currentExpectedNumericKind = unsignedKind
+                renderExpr(expr.right, indent, selfTypeName)
+            } finally {
+                currentExpectedNumericKind = savedKind
+            }
+        val coercedRight = coerceRenderedNumericExpr(expr.right, rawRight, unsignedKind)
+        val safeRight =
+            if (KotlinTokenWalker.hasTopLevelBinaryOperator(coercedRight) && !hasOuterBalancedParens(coercedRight.trim())) {
+                "($coercedRight)"
+            } else {
+                coercedRight
+            }
+        val opToken = if (expr.op is BinOp.Div) "/" else "%"
+        "($unsignedMax $opToken $safeRight).$backCast"
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
+    tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
     if ((expr.op is BinOp.Eq || expr.op is BinOp.Ne) &&
         (
             isSourceResultConstructor(expr.left) || isSourceResultConstructor(expr.right) ||
@@ -160,7 +253,12 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     val savedKind = currentExpectedNumericKind
     val leftInferredKind = inferExprNumericKind(leftOperand, selfTypeName)
     val rightInferredKind = inferExprNumericKind(rightOperand, selfTypeName)
-    val binarySharedKind = leftInferredKind ?: rightInferredKind ?: savedKind
+    val binarySharedKind =
+        if (isShiftOp) {
+            leftInferredKind ?: savedKind
+        } else {
+            leftInferredKind ?: rightInferredKind ?: savedKind
+        }
     val rawLeft =
         try {
             currentExpectedNumericKind =

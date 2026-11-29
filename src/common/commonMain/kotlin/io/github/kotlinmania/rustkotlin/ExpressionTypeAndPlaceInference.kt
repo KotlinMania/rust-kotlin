@@ -1154,7 +1154,14 @@ internal fun KotlinJ2KEmitter.resolvePointerSizedNumericKind(signed: Boolean): N
             else -> if (signed) NumericKind.I64 else NumericKind.U64
         }
     } else {
-        NumericKind.I32
+        when (activeRules().map("builtinScalarTypes")[if (signed) "isize" else "usize"]) {
+            "Long" -> NumericKind.I64
+            "ULong" -> NumericKind.U64
+            "UInt" -> NumericKind.U32
+            "Short" -> NumericKind.I16
+            "UShort" -> NumericKind.U16
+            else -> NumericKind.I32
+        }
     }
 
 internal fun unwrapExprParens(expr: Expr): Expr =
