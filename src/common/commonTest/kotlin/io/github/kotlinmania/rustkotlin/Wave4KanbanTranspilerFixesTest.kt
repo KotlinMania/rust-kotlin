@@ -115,7 +115,7 @@ class Wave4KanbanTranspilerFixesTest {
         assertContains(updatedProps, "project.ffi.napi=false")
         assertContains(
             out.keys.joinToString("\n"),
-            "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/inner/Inner.kt",
+            "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/AnstylewinconFunctions.kt",
         )
         val ansiKt = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/ansi/Ansi.kt")
         assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.error.Error")
