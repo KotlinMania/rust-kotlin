@@ -82,8 +82,10 @@ private fun extractCrateNamespaceOverrides(map: Map<String, String>): Map<String
     return overrides
 }
 
-public fun parseRustKotlinProperties(content: String): RustKotlinProperties {
-    val (map, _) = parsePropertiesMap(content)
+private fun parseRustKotlinPropertiesFromMap(
+    map: Map<String, String>,
+    preserveExplicitFfiName: Boolean = false,
+): RustKotlinProperties {
     val group = map.firstNonEmpty("project.group", "group")
     val name = map.firstNonEmpty("project.name", "name")
     val explicitNamespace = map.firstNonEmpty("project.namespace", "namespace")
@@ -94,15 +96,70 @@ public fun parseRustKotlinProperties(content: String): RustKotlinProperties {
         } else {
             explicitNamespace
         }
+    val normNs = derivedNamespace?.trim()?.removeSuffix(".")
+    val isSelfRustLang =
+        name == "rust-lang-kotlin" ||
+            normNs == "io.github.kotlinmania.rustlang" ||
+            normNs?.startsWith("io.github.kotlinmania.rustlang.") == true
+    val explicitCrateOverrides = extractCrateNamespaceOverrides(map)
+    val mergedCrateNamespaces =
+        if (isSelfRustLang) {
+            explicitCrateOverrides
+        } else {
+            buildMap {
+                put("core", CoreIntrinsicLowering.DEFAULT_CORE_NAMESPACE)
+                put("alloc", CoreIntrinsicLowering.DEFAULT_ALLOC_NAMESPACE)
+                put("std", CoreIntrinsicLowering.DEFAULT_STD_NAMESPACE)
+                putAll(explicitCrateOverrides)
+            }
+        }
+    val rawFfiName = map.firstNonEmpty("project.ffi.name")
+    val anyFfiEnabled =
+        listOf("project.ffi.native", "project.ffi.jvm", "project.ffi.napi").any { key ->
+            map[key]?.equals("true", ignoreCase = true) == true
+        }
+    val isTemplateFfiPlaceholder =
+        !preserveExplicitFfiName &&
+            rawFfiName == "Ffi" &&
+            !anyFfiEnabled &&
+            name != "template"
     return RustKotlinProperties(
         projectGroup = group,
         projectNamespace = derivedNamespace,
         projectName = name,
-        crateNamespaces = extractCrateNamespaceOverrides(map),
-        projectFfiName = map.firstNonEmpty("project.ffi.name"),
+        crateNamespaces = mergedCrateNamespaces,
+        projectFfiName = if (isTemplateFfiPlaceholder) null else rawFfiName,
         rawAbi = map.firstNonEmpty("project.rawAbi", "rawAbi")?.equals("true", ignoreCase = true) == true,
         finalStructs = map.firstNonEmpty("project.finalStructs", "finalStructs")?.equals("true", ignoreCase = true) == true,
     )
+}
+
+internal fun parseMergedRustKotlinProperties(
+    gradlePropsContent: String?,
+    rustKotlinPropsContent: String?,
+): RustKotlinProperties? {
+    if (gradlePropsContent == null && rustKotlinPropsContent == null) return null
+    if (gradlePropsContent == null) {
+        return parseRustKotlinProperties(requireNotNull(rustKotlinPropsContent))
+    }
+    if (rustKotlinPropsContent == null) {
+        return parseRustKotlinProperties(gradlePropsContent)
+    }
+    val (baseMap, _) = parsePropertiesMap(gradlePropsContent)
+    val (overlayMap, _) = parsePropertiesMap(rustKotlinPropsContent)
+    val merged = LinkedHashMap(baseMap)
+    for ((key, value) in overlayMap) {
+        if (value.isNotEmpty()) {
+            merged[key] = value
+        }
+    }
+    val overlaySetsFfiName = !overlayMap["project.ffi.name"].isNullOrEmpty()
+    return parseRustKotlinPropertiesFromMap(merged, preserveExplicitFfiName = overlaySetsFfiName)
+}
+
+public fun parseRustKotlinProperties(content: String): RustKotlinProperties {
+    val (map, _) = parsePropertiesMap(content)
+    return parseRustKotlinPropertiesFromMap(map)
 }
 
 public fun parsePackageProperties(content: String): FolderPackageProperties {
@@ -157,17 +214,34 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
     public fun findNearestRustKotlinPropertiesNode(startNode: Node?): Node? {
         var current = startingDirectory(startNode)
         while (current != null) {
-            val candidate = childNamed(current, "rustkotlin.properties")
-            if (candidate != null && isRegularFile(candidate)) {
-                return candidate
+            val rustKotlinCandidate = childNamed(current, "rustkotlin.properties")
+            if (rustKotlinCandidate != null && isRegularFile(rustKotlinCandidate)) {
+                return rustKotlinCandidate
+            }
+            val gradleCandidate = childNamed(current, "gradle.properties")
+            if (gradleCandidate != null && isRegularFile(gradleCandidate)) {
+                return gradleCandidate
             }
             current = parentOf(current)
         }
         return null
     }
 
-    public fun findNearestRustKotlinProperties(startNode: Node?): RustKotlinProperties? =
-        findNearestRustKotlinPropertiesNode(startNode)?.let { parseRustKotlinProperties(readText(it)) }
+    public fun findNearestRustKotlinProperties(startNode: Node?): RustKotlinProperties? {
+        var current = startingDirectory(startNode)
+        while (current != null) {
+            val gradleCandidate = childNamed(current, "gradle.properties")?.takeIf(::isRegularFile)
+            val rustKotlinCandidate = childNamed(current, "rustkotlin.properties")?.takeIf(::isRegularFile)
+            if (gradleCandidate != null || rustKotlinCandidate != null) {
+                return parseMergedRustKotlinProperties(
+                    gradlePropsContent = gradleCandidate?.let(::readText),
+                    rustKotlinPropsContent = rustKotlinCandidate?.let(::readText),
+                )
+            }
+            current = parentOf(current)
+        }
+        return null
+    }
 
     public fun resolveLayeredPackageProperties(startNode: Node?): FolderPackageProperties? {
         var current: Node? = startingDirectory(startNode) ?: return null
@@ -181,7 +255,10 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
                 foundLayers += parsed to traversedDirs.reversed()
             }
             val rustKotlinCandidate = childNamed(current, "rustkotlin.properties")
-            if (rustKotlinCandidate != null && isRegularFile(rustKotlinCandidate)) {
+            val gradleCandidate = childNamed(current, "gradle.properties")
+            if ((rustKotlinCandidate != null && isRegularFile(rustKotlinCandidate)) ||
+                (gradleCandidate != null && isRegularFile(gradleCandidate))
+            ) {
                 break
             }
             val dirName = nameOf(current)
@@ -728,18 +805,67 @@ internal fun inferKotlinPackageName(outputPath: String): String? {
     return dirPart.split('/').filter { it.isNotEmpty() }.joinToString(".")
 }
 
-public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.2.0"
+public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.3.0"
 
 public fun emittedKotlinImportsRustLang(kotlinSource: String): Boolean =
     kotlinSource.lineSequence().any { it.trimStart().startsWith("import io.github.kotlinmania.rustlang.") }
 
 public fun extractProjectRootPrefixFromKotlinPath(kotlinPath: String): String? {
     val normalized = kotlinPath.replace('\\', '/')
-    for (marker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
+    val markers =
+        listOf(
+            "src/common/commonMain/kotlin/",
+            "src/common/commonTest/kotlin/",
+            "src/commonMain/kotlin/",
+            "src/commonTest/kotlin/",
+        )
+    for (marker in markers) {
         when {
             normalized.startsWith(marker) -> return ""
             normalized.contains("/$marker") -> return normalized.substring(0, normalized.lastIndexOf("/$marker") + 1)
         }
+    }
+    return null
+}
+
+internal fun resolveAncestorKmpProjectRootPrefix(
+    candidatePath: String?,
+    readExistingOrNull: (String) -> String?,
+): String? {
+    if (candidatePath.isNullOrBlank()) return null
+    extractProjectRootPrefixFromKotlinPath(candidatePath)?.let { return it }
+    val rawNorm = candidatePath.replace('\\', '/').trimEnd('/')
+    val startDir =
+        if (rawNorm.endsWith(".kt", ignoreCase = true)) {
+            rawNorm.substringBeforeLast('/', missingDelimiterValue = "")
+        } else {
+            rawNorm
+        }
+    if (startDir.isEmpty()) return null
+    val slashWrapped = "$startDir/"
+    if (startDir == "build" ||
+        startDir.startsWith("build/") ||
+        "/build/" in slashWrapped ||
+        startDir.startsWith(".gradle/") ||
+        "/.gradle/" in slashWrapped
+    ) {
+        return null
+    }
+    var cur = startDir
+    var depth = 0
+    while (depth < 16) {
+        val prefix = if (cur == ".") "" else "$cur/"
+        val hasProjectMarker =
+            readExistingOrNull("${prefix}gradle.properties") != null ||
+                readExistingOrNull("${prefix}gradle/libs.versions.toml") != null ||
+                readExistingOrNull("${prefix}build.gradle.kts") != null ||
+                readExistingOrNull("${prefix}rustkotlin.properties") != null
+        if (hasProjectMarker) return prefix
+        if ('/' !in cur || cur == "/") break
+        val parent = cur.substringBeforeLast('/')
+        if (parent.isEmpty() || parent == cur) break
+        cur = parent
+        depth++
     }
     return null
 }
@@ -1157,6 +1283,32 @@ internal class TomlManifestEditor(
     }
 }
 
+private fun parseSemverComparisonKey(ver: String): List<Int>? {
+    val clean = ver.trim()
+    if (clean.isEmpty()) return null
+    val core = clean.substringBefore('-')
+    val parts = core.split('.')
+    if (parts.isEmpty() || parts.any { it.isEmpty() || it.any { ch -> !ch.isDigit() } }) return null
+    val nums = parts.map { it.toIntOrNull() ?: return null }
+    val isRelease = if ('-' in clean) 0 else 1
+    return listOf(
+        nums.getOrElse(0) { 0 },
+        nums.getOrElse(1) { 0 },
+        nums.getOrElse(2) { 0 },
+        isRelease,
+    )
+}
+
+private fun isSemverOlderThan(existing: String, target: String): Boolean {
+    if (existing == target) return false
+    val existingKey = parseSemverComparisonKey(existing) ?: return false
+    val targetKey = parseSemverComparisonKey(target) ?: return false
+    for (idx in existingKey.indices) {
+        if (existingKey[idx] != targetKey[idx]) return existingKey[idx] < targetKey[idx]
+    }
+    return false
+}
+
 public fun ensureRustLangInLibsVersionsToml(
     tomlText: String,
     commonMainBundleName: String? = null,
@@ -1186,12 +1338,18 @@ public fun ensureRustLangInLibsVersionsToml(
     }
 
     var versionKey = existingVerRef
-    val verBounds = if (versionKey == null) editor.findSectionBounds("versions") else null
-    if (verBounds != null) {
+    var versionLineIdx = -1
+    editor.findSectionBounds("versions")?.let { verBounds ->
         for (i in (verBounds.first + 1)..verBounds.last) {
             val k = editor.analyze(i).assignmentKey() ?: continue
-            if (k == "rustLang" || k == "rustLangKotlin") {
+            if (versionKey != null) {
+                if (k == versionKey) {
+                    versionLineIdx = i
+                    break
+                }
+            } else if (k == "rustLang" || k == "rustLangKotlin") {
                 versionKey = k
+                versionLineIdx = i
                 break
             }
         }
@@ -1199,6 +1357,26 @@ public fun ensureRustLangInLibsVersionsToml(
     if (versionKey == null) {
         versionKey = "rustLang"
         editor.appendLineToSection("versions", """$versionKey = "$version"""")
+    } else if (versionLineIdx < 0) {
+        editor.appendLineToSection("versions", """$versionKey = "$version"""")
+    } else {
+        val view = editor.analyze(versionLineIdx)
+        val eqIdx = view.tokens.indexOfFirst { it is TomlLexToken.Equals }
+        val strTok =
+            if (eqIdx >= 0) {
+                view.tokens
+                    .drop(eqIdx + 1)
+                    .filterIsInstance<TomlLexToken.StringLit>()
+                    .firstOrNull()
+            } else {
+                null
+            }
+        if (strTok != null && isSemverOlderThan(strTok.value, version)) {
+            val rawLine = editor.lines[versionLineIdx]
+            val quote = strTok.rawText.firstOrNull()?.takeIf { it == '"' || it == '\'' } ?: '"'
+            editor.lines[versionLineIdx] =
+                rawLine.substring(0, strTok.start) + "$quote$version$quote" + rawLine.substring(strTok.end)
+        }
     }
 
     val libKey = existingLibKey ?: "rust-lang-kotlin"
@@ -1273,7 +1451,19 @@ public fun ensureFfiEnabledInGradleProperties(
 ): String {
     val lines = propsText.split('\n').toMutableList()
     val requiredTrueKeys = setOf("project.ffi.native", "project.ffi.jvm", "project.ffi.napi")
-    val seenKeys = hashSetOf<String>()
+    var anyFfiPreviouslyEnabled = false
+    var projectName: String? = null
+    for (rawLine in lines) {
+        val trimmed = rawLine.trim()
+        if (trimmed.startsWith("#") || '=' !in trimmed) continue
+        val key = trimmed.substringBefore('=').trim()
+        val value = trimmed.substringAfter('=').trim()
+        if (key in requiredTrueKeys && value.equals("true", ignoreCase = true)) {
+            anyFfiPreviouslyEnabled = true
+        } else if (key == "project.name" && value.isNotEmpty()) {
+            projectName = value
+        }
+    }
     for ((idx, rawLine) in lines.withIndex()) {
         val trimmed = rawLine.trim()
         if (trimmed.startsWith("#") || '=' !in trimmed) continue
@@ -1281,12 +1471,14 @@ public fun ensureFfiEnabledInGradleProperties(
         val value = trimmed.substringAfter('=').trim()
         val cr = if (rawLine.endsWith('\r')) "\r" else ""
         if (key in requiredTrueKeys) {
-            seenKeys += key
             if (!value.equals("true", ignoreCase = true)) {
                 lines[idx] = "$key=true$cr"
             }
-        } else if (key == "project.ffi.name" && value.isEmpty() && !defaultFfiNamePascal.isNullOrBlank()) {
-            lines[idx] = "project.ffi.name=$defaultFfiNamePascal$cr"
+        } else if (key == "project.ffi.name" && !defaultFfiNamePascal.isNullOrBlank()) {
+            val isTemplatePlaceholder = value == "Ffi" && !anyFfiPreviouslyEnabled && projectName != "template"
+            if (value.isEmpty() || isTemplatePlaceholder) {
+                lines[idx] = "project.ffi.name=$defaultFfiNamePascal$cr"
+            }
         }
     }
     return lines.joinToString("\n")

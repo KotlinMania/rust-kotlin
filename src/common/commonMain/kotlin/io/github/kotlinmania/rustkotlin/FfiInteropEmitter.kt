@@ -1958,9 +1958,63 @@ internal fun buildNapiIndexJsContent(ffiModName: String): String {
         """.trimIndent() + "\n"
 }
 
+private fun extractDeclaredPackageDirectory(kotlinSource: String): String? {
+    for (rawLine in kotlinSource.lineSequence()) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) {
+            continue
+        }
+        if (trimmed.startsWith("@file:")) continue
+        if (trimmed.startsWith("package ")) {
+            val pkg =
+                trimmed
+                    .removePrefix("package ")
+                    .trim()
+                    .removeSuffix(";")
+                    .trim()
+            return pkg.takeIf { it.isNotEmpty() }?.replace('.', '/')
+        }
+        break
+    }
+    return null
+}
+
+private fun renderStructuredKmpCompanionPath(
+    projectRootPrefix: String,
+    pkgDir: String,
+    companion: CompanionInteropFile,
+): String {
+    val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
+    return when (companion.kind) {
+        is CompanionInteropKind.CommonKotlinSupport -> "${projectRootPrefix}src/common/commonMain/kotlin/$relKtPath"
+        is CompanionInteropKind.CInteropDef,
+        is CompanionInteropKind.CHeader,
+        is CompanionInteropKind.CSource,
+        is CompanionInteropKind.CppSource,
+        is CompanionInteropKind.AsmSource,
+        -> "${projectRootPrefix}src/native/interop/cinterop/${companion.relativePath}"
+        is CompanionInteropKind.NativeKotlinActuals -> "${projectRootPrefix}src/native/nativeMain/kotlin/$relKtPath"
+        is CompanionInteropKind.JvmKotlinActuals -> "${projectRootPrefix}src/jvm/jvmMain/kotlin/$relKtPath"
+        is CompanionInteropKind.AndroidKotlinActuals -> "${projectRootPrefix}src/android/jvm/androidMain/kotlin/$relKtPath"
+        is CompanionInteropKind.JniCSource -> "${projectRootPrefix}src/jvm/jvmMain/c/${companion.relativePath}"
+        is CompanionInteropKind.JsKotlinActuals -> "${projectRootPrefix}src/js/jsMain/kotlin/$relKtPath"
+        is CompanionInteropKind.NapiCppSource -> {
+            val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+            "${projectRootPrefix}src/js/node-$ffiMod/src/${companion.relativePath}"
+        }
+        is CompanionInteropKind.NapiDistFile -> {
+            val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+            "${projectRootPrefix}src/js/node-$ffiMod/dist/${companion.relativePath}"
+        }
+        is CompanionInteropKind.WasmJsKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmJsMain/kotlin/$relKtPath"
+        is CompanionInteropKind.WasmWasiKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmWasiMain/kotlin/$relKtPath"
+    }
+}
+
 public fun resolveCompanionOutputPath(
     targetKotlinPath: String,
     companion: CompanionInteropFile,
+    batchOutputRoot: String? = null,
 ): String {
     val normalizedTarget = targetKotlinPath.replace('\\', '/')
     for (commonMarker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
@@ -1974,32 +2028,24 @@ public fun resolveCompanionOutputPath(
             val projectRootPrefix = normalizedTarget.substring(0, markerIdx)
             val afterKotlin = normalizedTarget.substring(markerIdx + commonMarker.length)
             val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
-            val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
-            return when (companion.kind) {
-                is CompanionInteropKind.CommonKotlinSupport -> "${projectRootPrefix}src/common/commonMain/kotlin/$relKtPath"
-                is CompanionInteropKind.CInteropDef,
-                is CompanionInteropKind.CHeader,
-                is CompanionInteropKind.CSource,
-                is CompanionInteropKind.CppSource,
-                is CompanionInteropKind.AsmSource,
-                -> "${projectRootPrefix}src/native/interop/cinterop/${companion.relativePath}"
-                is CompanionInteropKind.NativeKotlinActuals -> "${projectRootPrefix}src/native/nativeMain/kotlin/$relKtPath"
-                is CompanionInteropKind.JvmKotlinActuals -> "${projectRootPrefix}src/jvm/jvmMain/kotlin/$relKtPath"
-                is CompanionInteropKind.AndroidKotlinActuals -> "${projectRootPrefix}src/android/jvm/androidMain/kotlin/$relKtPath"
-                is CompanionInteropKind.JniCSource -> "${projectRootPrefix}src/jvm/jvmMain/c/${companion.relativePath}"
-                is CompanionInteropKind.JsKotlinActuals -> "${projectRootPrefix}src/js/jsMain/kotlin/$relKtPath"
-                is CompanionInteropKind.NapiCppSource -> {
-                    val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
-                    "${projectRootPrefix}src/js/node-$ffiMod/src/${companion.relativePath}"
-                }
-                is CompanionInteropKind.NapiDistFile -> {
-                    val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
-                    "${projectRootPrefix}src/js/node-$ffiMod/dist/${companion.relativePath}"
-                }
-                is CompanionInteropKind.WasmJsKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmJsMain/kotlin/$relKtPath"
-                is CompanionInteropKind.WasmWasiKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmWasiMain/kotlin/$relKtPath"
-            }
+            return renderStructuredKmpCompanionPath(projectRootPrefix, pkgDir, companion)
         }
+    }
+    if (batchOutputRoot != null) {
+        if (companion.kind is CompanionInteropKind.CommonKotlinSupport) {
+            val parentDir = normalizedTarget.substringBeforeLast('/', missingDelimiterValue = "")
+            return if (parentDir.isEmpty()) companion.relativePath else "$parentDir/${companion.relativePath}"
+        }
+        val normBatchRoot = batchOutputRoot.replace('\\', '/').trimEnd('/')
+        val rootPrefix = if (normBatchRoot.isEmpty() || normBatchRoot == ".") "" else "$normBatchRoot/"
+        val fallbackRelDir =
+            if (rootPrefix.isNotEmpty() && normalizedTarget.startsWith(rootPrefix)) {
+                normalizedTarget.removePrefix(rootPrefix).substringBeforeLast('/', missingDelimiterValue = "")
+            } else {
+                normalizedTarget.substringBeforeLast('/', missingDelimiterValue = "")
+            }
+        val pkgDir = extractDeclaredPackageDirectory(companion.content) ?: fallbackRelDir
+        return renderStructuredKmpCompanionPath(rootPrefix, pkgDir, companion)
     }
     val parentDir = normalizedTarget.substringBeforeLast('/', missingDelimiterValue = "")
     val subRel =

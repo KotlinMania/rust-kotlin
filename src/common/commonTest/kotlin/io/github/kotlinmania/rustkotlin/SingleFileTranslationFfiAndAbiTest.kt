@@ -1856,4 +1856,144 @@ class SingleFileTranslationFfiAndAbiTest {
         assertTrue(wasmJsPath in written)
         assertTrue(wasmWasiPath in written)
     }
+
+    @Test
+    fun whoamiTemplateGradlePropertiesReplacesFfiPlaceholderAndStagingBatchPreservesKmpLayout() {
+        val whoamiUnixSource =
+            """
+            use core::ffi::c_char;
+
+            #[repr(C)]
+            pub struct Passwd {
+                pub pw_name: *mut c_char,
+            }
+
+            extern "C" {
+                pub fn whoami_getlogin() -> *const c_char;
+                pub fn whoami_fill_passwd(out: *mut Passwd) -> i32;
+            }
+            """.trimIndent()
+
+        val templateGradleProps =
+            """
+            project.group=io.github.kotlinmania
+            project.name=whoami-kotlin
+            project.dependencies.commonMainBundle=whoami-commonMain
+            project.ffi.native=false
+            project.ffi.jvm=false
+            project.ffi.napi=false
+            project.ffi.name=Ffi
+            """.trimIndent() + "\n"
+
+        val parsedWhoamiProps = parseRustKotlinProperties(templateGradleProps)
+        val projRoot = "/Volumes/stuff/Projects/kotlinmania/whoami-kotlin"
+        val projWritten = linkedMapOf<String, String>()
+        projWritten["$projRoot/gradle.properties"] = templateGradleProps
+        projWritten["$projRoot/gradle/libs.versions.toml"] =
+            """
+            [versions]
+            kotlin = "2.4.21"
+            rustLang = "0.2.0"
+
+            [libraries]
+            rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }
+
+            [bundles]
+            whoami-commonMain = ["rust-lang-kotlin"]
+            rust-lang-commonMain = ["rust-lang-kotlin"]
+            """.trimIndent() + "\n"
+
+        val inputPath = "$projRoot/tmp/whoami/src/os/unix.rs"
+        runSingleFileCommand(
+            args = arrayOf("-r", "-f", "-o", projRoot, "$projRoot/tmp/whoami/src"),
+            read = { path ->
+                require(path == inputPath) { "unexpected read: $path" }
+                whoamiUnixSource
+            },
+            readExistingOrNull = { projWritten[it] },
+            write = { p, c -> projWritten[p] = c },
+            writeForce = { p, c -> projWritten[p] = c },
+            exists = { it in projWritten },
+            isDirectory = { it == projRoot || it == "$projRoot/tmp/whoami/src" },
+            collectRustFiles = { listOf(inputPath) },
+            report = {},
+            resolveRustKotlinProperties = { parsedWhoamiProps },
+            resolvePackageProperties = { null },
+            resolveCrateMacroSources = { emptyList() },
+            resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateRawAbiMetadata = { _, _, _, _ -> CrateRawAbiMetadata() },
+        )
+
+        val updatedProps = projWritten.getValue("$projRoot/gradle.properties")
+        assertContains(updatedProps, "project.ffi.native=true")
+        assertContains(updatedProps, "project.ffi.jvm=true")
+        assertContains(updatedProps, "project.ffi.napi=true")
+        assertContains(updatedProps, "project.ffi.name=Whoami")
+        assertFalse(updatedProps.contains("project.ffi.name=Ffi"), updatedProps)
+
+        val updatedToml = projWritten.getValue("$projRoot/gradle/libs.versions.toml")
+        assertContains(updatedToml, """rustLang = "0.3.0"""")
+        assertFalse(updatedToml.contains("0.2.0"), updatedToml)
+
+        assertTrue("$projRoot/src/js/node-whoami/src/whoami_os_unix_bindings.cpp" in projWritten)
+        assertTrue("$projRoot/src/js/node-whoami/dist/binding.gyp" in projWritten)
+        assertContains(
+            projWritten.getValue(
+                "$projRoot/src/jvm/jvmMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixJvmActuals.kt",
+            ),
+            "System.loadLibrary(\"whoami_jni\")",
+        )
+
+        // Uninitialized staging directory (`-o build/kexe-candidates`) still emits canonical KMP FFI subtrees.
+        val stagingRoot = "build/kexe-candidates"
+        val stagingWritten = linkedMapOf<String, String>()
+        runSingleFileCommand(
+            args = arrayOf("-r", "-f", "-o", stagingRoot, "tmp/whoami/src"),
+            read = { path ->
+                require(path == "tmp/whoami/src/os/unix.rs") { "unexpected read: $path" }
+                whoamiUnixSource
+            },
+            readExistingOrNull = { stagingWritten[it] },
+            write = { p, c -> stagingWritten[p] = c },
+            writeForce = { p, c -> stagingWritten[p] = c },
+            exists = { it in stagingWritten },
+            isDirectory = { it == "tmp/whoami/src" || it == stagingRoot },
+            collectRustFiles = { listOf("tmp/whoami/src/os/unix.rs") },
+            report = {},
+            resolveRustKotlinProperties = { parsedWhoamiProps },
+            resolvePackageProperties = { null },
+            resolveCrateMacroSources = { emptyList() },
+            resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateRawAbiMetadata = { _, _, _, _ -> CrateRawAbiMetadata() },
+        )
+
+        val stagingCommon = stagingWritten.getValue("$stagingRoot/os/unix/Unix.kt")
+        assertContains(stagingCommon, "public expect fun whoamiGetlogin(): ConstPtr")
+        assertContains(stagingCommon, "public expect fun whoamiFillPasswd(out: MutPtr): Int")
+
+        val expectedStagingCompanions =
+            listOf(
+                "$stagingRoot/src/native/interop/cinterop/OsUnix.def",
+                "$stagingRoot/src/native/interop/cinterop/os_unix_wrapper.h",
+                "$stagingRoot/src/native/interop/cinterop/os_unix_wrapper.c",
+                "$stagingRoot/src/native/nativeMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixNativeActuals.kt",
+                "$stagingRoot/src/jvm/jvmMain/c/whoami_os_unix_jni.c",
+                "$stagingRoot/src/jvm/jvmMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixJvmActuals.kt",
+                "$stagingRoot/src/android/jvm/androidMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixAndroidActuals.kt",
+                "$stagingRoot/src/js/node-whoami/src/whoami_os_unix_bindings.cpp",
+                "$stagingRoot/src/js/node-whoami/dist/package.json",
+                "$stagingRoot/src/js/node-whoami/dist/binding.gyp",
+                "$stagingRoot/src/js/node-whoami/dist/index.js",
+                "$stagingRoot/src/js/jsMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixJsActuals.kt",
+                "$stagingRoot/src/js/wasm/wasmJsMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixWasmJsActuals.kt",
+                "$stagingRoot/src/js/wasm/wasmWasiMain/kotlin/io/github/kotlinmania/whoami/os/unix/UnixWasmWasiActuals.kt",
+            )
+        for (expectedPath in expectedStagingCompanions) {
+            assertTrue(expectedPath in stagingWritten, "Missing structured companion $expectedPath in ${stagingWritten.keys}")
+        }
+        assertFalse(
+            stagingWritten.keys.any { it.startsWith("$stagingRoot/os/unix/") && it != "$stagingRoot/os/unix/Unix.kt" },
+            "FFI companions must not be dumped flat under $stagingRoot/os/unix/: ${stagingWritten.keys}",
+        )
+    }
 }

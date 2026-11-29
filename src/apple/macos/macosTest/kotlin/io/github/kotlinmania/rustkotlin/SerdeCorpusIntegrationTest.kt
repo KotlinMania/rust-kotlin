@@ -5,7 +5,6 @@ import io.github.kotlinmania.rand.randomLong
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import io.github.kotlinmania.io.files.Path as KmPath
@@ -142,7 +141,7 @@ class SerdeCorpusIntegrationTest {
             val ignoredAnyKt = readInput(KmPath(tempOutRoot, "de/IgnoredAny.kt").toString())
             assertContains(ignoredAnyKt, "// port-lint: source de/ignored_any.rs")
             assertContains(ignoredAnyKt, "package io.github.kotlinmania.serdecore.de")
-            assertContains(ignoredAnyKt, "Result<IgnoredAny>")
+            assertContains(ignoredAnyKt, "Result<IgnoredAny, E>")
             val docKt = readInput(KmPath(tempOutRoot, "private/Doc.kt").toString())
             assertContains(docKt, "// port-lint: source private/doc.rs")
             assertContains(docKt, "package io.github.kotlinmania.serdecore.priv")
@@ -230,8 +229,10 @@ class SerdeCorpusIntegrationTest {
             assertContains(parseMacroInputKt, "// port-lint: source parse_macro_input.rs")
             assertContains(parseMacroInputKt, "public fun parseMacroInput(")
 
-            val dropsErr = assertFailsWith<IllegalArgumentException> { translateStdout("drops") }
-            assertContains(dropsErr.message.orEmpty(), "Unsupported Rust destructor-suppression semantics")
+            val dropsKt = translateStdout("drops")
+            assertContains(dropsKt, "// port-lint: source drops.rs")
+            assertContains(dropsKt, "internal open class NoDrop<T>")
+            assertContains(dropsKt, "internal interface TrivialDrop")
 
             val fixupKt = translateStdout("fixup")
             assertContains(fixupKt, "// port-lint: source fixup.rs")
@@ -275,7 +276,7 @@ class SerdeCorpusIntegrationTest {
             val parseKt = translateStdout("parse")
             assertContains(parseKt, "public interface Parse<T>")
             assertContains(parseKt, "public fun parse(input: ParseStream): Result<T>")
-            assertContains(parseKt, "public interface Parser<Output>")
+            assertContains(parseKt, "public interface Parser<out Output>")
             assertContains(parseKt, "public fun <T> ((ParseStream) -> Result<T>).parse2(")
             assertFalse(parseKt.contains("typealias Output<T> = T"))
 
