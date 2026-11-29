@@ -107,6 +107,14 @@ class Wave4KanbanTranspilerFixesTest {
                 dirRoot = "tmp/anstyle-wincon/src",
                 metadataStripPrefix = "tmp/anstyle-wincon/src/",
                 initialExistingFiles = mapOf("/proj/gradle.properties" to initialGradleProps),
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        crateNamespaces =
+                            mapOf(
+                                "core" to "io.github.kotlinmania.rustlang.core",
+                                "std" to "io.github.kotlinmania.rustlang.std",
+                            ),
+                    ),
             )
 
         val updatedProps = out.getValue("/proj/gradle.properties")
