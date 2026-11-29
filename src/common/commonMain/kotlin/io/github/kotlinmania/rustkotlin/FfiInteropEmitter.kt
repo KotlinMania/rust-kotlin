@@ -201,7 +201,7 @@ internal data class BridgeReturnConversionProfile(
     val fallbackNonScalar: String,
 )
 
-private data class TargetCWidthProfile(
+internal data class TargetCWidthProfile(
     val ptrSigned: CAbiBridgeKind,
     val ptrUnsigned: CAbiBridgeKind,
     val cLongSigned: CAbiBridgeKind,
