@@ -186,11 +186,31 @@ internal abstract class MatchPatternTraversal(
         val guardAccess = linkedMapOf<String, String>()
         PatternGuardAccessCollector(emitter, selfTypeName).collect(basePat, subjectText, guardAccess, allowSmartCast)
         val prevSubstitutions = emitter.activeGuardBindingSubstitutions
+        val prevTypedLocals = emitter.currentTypedLocals
+        val prevNullableLocals = emitter.currentNullableLocals
+        val prevSmartCastLocals = emitter.currentSmartCastNonNullLocals
+        val unwrappedPat = unwrapTransparent(basePat)
+        val narrowsErasedSomeSubject =
+            allowSmartCast &&
+                unwrappedPat is Pat.TupleStruct &&
+                emitter.isOptionSomeTupleStructPat(unwrappedPat) &&
+                emitter.coreOptionVariantMatchInfo(unwrappedPat, subjectText, selfTypeName) == null &&
+                emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectText)
+        if (narrowsErasedSomeSubject) {
+            emitter.currentTypedLocals[subjectText]?.takeIf { it.endsWith("?") }?.let { nullableTy ->
+                emitter.currentTypedLocals = emitter.currentTypedLocals + (subjectText to nullableTy.removeSuffix("?"))
+            }
+            emitter.currentNullableLocals = emitter.currentNullableLocals - subjectText
+            emitter.currentSmartCastNonNullLocals = emitter.currentSmartCastNonNullLocals + subjectText
+        }
         emitter.activeGuardBindingSubstitutions = prevSubstitutions + guardAccess
         return try {
             emitter.renderExpr(guardExpr, indent, selfTypeName)
         } finally {
             emitter.activeGuardBindingSubstitutions = prevSubstitutions
+            emitter.currentTypedLocals = prevTypedLocals
+            emitter.currentNullableLocals = prevNullableLocals
+            emitter.currentSmartCastNonNullLocals = prevSmartCastLocals
         }
     }
 

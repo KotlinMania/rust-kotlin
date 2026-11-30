@@ -151,7 +151,15 @@ private class MacroInvocationContext(
     fun renderFormat(stream: TokenStream = tokens): String {
         val parts = RustTokenCursor.splitMacroArguments(stream)
         if (parts.isEmpty()) return "\"\""
-        val rawFormatBody = CompileTimeMacroStringEvaluator(parts[0]).evaluate()
+        val rawFormatBody =
+            CompileTimeMacroStringEvaluator(
+                rawTrees = parts[0],
+                sourceFilePath = emitter.headerContext.sourceFilePath,
+                profile = emitter.activeCfgProfile,
+            ).takeIf { !it.evaluate().isNullOrEmpty() || parts[0].size == 1 }?.let { ev ->
+                val text = ev.evaluate()
+                if (ev.referencesUnresolvedBuildEnv) null else text
+            }
         if (rawFormatBody != null) {
             val positional = mutableListOf<String>()
             val named = linkedMapOf<String, String>()
@@ -392,20 +400,66 @@ private object CompileTimeTextMacroRule : BuiltinMacroCallRule("cfg", "stringify
             "cfg" -> evalCfgExpressionTokens(ctx.tokens.clone().toList()).toString()
             "stringify" -> renderKotlinDoubleQuotedString(CompileTimeMacroStringEvaluator.stringifyStream(ctx.tokens))
             else ->
-                CompileTimeMacroStringEvaluator.evaluateConcat(ctx.tokens)?.let(::renderKotlinDoubleQuotedString) ?: run {
+                CompileTimeMacroStringEvaluator
+                    .evaluateConcat(
+                        tokens = ctx.tokens,
+                        sourceFilePath = ctx.emitter.headerContext.sourceFilePath,
+                        profile = ctx.emitter.activeCfgProfile,
+                    )?.first
+                    ?.let(::renderKotlinDoubleQuotedString) ?: run {
                     val parts = ctx.renderCommaExprs()
                     if (parts.isEmpty()) "\"\"" else parts.joinToString(" + ")
                 }
         }
 }
 
+private object EnvMacroRule : BuiltinMacroCallRule("env", "option_env") {
+    override fun render(ctx: MacroInvocationContext): String {
+        val firstPart = ctx.splitArgs().firstOrNull { it.isNotEmpty() }
+        val varName =
+            firstPart?.let {
+                CompileTimeMacroStringEvaluator(
+                    rawTrees = it,
+                    sourceFilePath = ctx.emitter.headerContext.sourceFilePath,
+                    profile = ctx.emitter.activeCfgProfile,
+                ).evaluate()
+            } ?: error("${ctx.macroName}! expects a compile-time environment variable name")
+        val resolved =
+            resolveCompileTimeCargoEnv(
+                varName = varName,
+                sourceFilePath = ctx.emitter.headerContext.sourceFilePath,
+                profile = ctx.emitter.activeCfgProfile,
+            )
+        return when (ctx.macroName) {
+            "option_env" -> resolved?.let(::renderKotlinDoubleQuotedString) ?: "null"
+            else -> renderKotlinDoubleQuotedString(resolved.orEmpty())
+        }
+    }
+}
+
 private object IncludeFileMacroRule : BuiltinMacroCallRule("include_bytes", "include_str") {
     override fun render(ctx: MacroInvocationContext): String {
-        val singlePart = ctx.splitArgs().singleOrNull { it.isNotEmpty() }
-        val relPath =
-            singlePart?.let { CompileTimeMacroStringEvaluator(it).evaluate() }
+        val singlePart =
+            ctx.splitArgs().singleOrNull { it.isNotEmpty() }
                 ?: error("${ctx.macroName}! expects a compile-time string path argument")
-        val resolvedPath = resolveIncludeTargetPath(ctx.emitter.headerContext.sourceFilePath, relPath)
+        val sourceFilePath = ctx.emitter.headerContext.sourceFilePath
+        val evaluator =
+            CompileTimeMacroStringEvaluator(
+                rawTrees = singlePart,
+                sourceFilePath = sourceFilePath,
+                profile = ctx.emitter.activeCfgProfile,
+            )
+        val relPath =
+            evaluator.evaluate()
+                ?: error("${ctx.macroName}! expects a compile-time string path argument")
+        if (evaluator.referencesUnresolvedBuildEnv) {
+            return when (ctx.macroName) {
+                "include_bytes" -> "byteArrayOf()"
+                "include_str" -> "\"\""
+                else -> error("unsupported include macro: ${ctx.macroName}")
+            }
+        }
+        val resolvedPath = resolveIncludeTargetOnDisk(sourceFilePath, relPath)
         val kmPath = KmPath(resolvedPath)
         val meta = SystemFileSystem.metadataOrNull(kmPath)
         require(meta != null && meta.isRegularFile) {
@@ -499,6 +553,7 @@ private val BUILTIN_MACRO_CALL_RULES: List<BuiltinMacroCallRule> =
         VecMacroRule,
         EqualityAssertMacroRule,
         CompileTimeTextMacroRule,
+        EnvMacroRule,
         IncludeFileMacroRule,
         MatchesMacroRule,
         SynDelimiterOrTokenMacroRule,
@@ -753,7 +808,12 @@ private class QuoteMacroTokenEmitter(
 
 private class CompileTimeMacroStringEvaluator(
     rawTrees: List<TokenTree>,
+    private val sourceFilePath: String? = null,
+    private val profile: CfgTargetProfile = CfgTargetProfile(),
 ) : RustTokenCursor(unwrapNoneGroupSlice(rawTrees)) {
+    var referencesUnresolvedBuildEnv: Boolean = false
+        private set
+
     fun evaluate(): String? {
         if (size == 0) return null
         if (size == 1) {
@@ -789,12 +849,29 @@ private class CompileTimeMacroStringEvaluator(
         val lastGrp = if (size >= 3 && punctCharAt(size - 2) == '!') groupAt(size - 1) else null
         if (lastGrp != null) {
             val validPath = (0 until size - 2).all { idx -> identAt(idx) != null || punctCharAt(idx) == ':' }
-            val macroIdent = identAt(size - 3)
+            val macroIdent = identAt(size - 3)?.removePrefix("r#")
             if (validPath && macroIdent != null) {
                 val argStream = lastGrp.stream()
                 return when (macroIdent) {
                     "stringify" -> stringifyStream(argStream)
-                    "concat" -> evaluateConcat(argStream)
+                    "concat" -> {
+                        val res = evaluateConcat(argStream, sourceFilePath, profile) ?: return null
+                        if (res.second) referencesUnresolvedBuildEnv = true
+                        res.first
+                    }
+                    "env" -> {
+                        val firstArg = splitMacroArguments(argStream).firstOrNull { it.isNotEmpty() } ?: return null
+                        val varEval = CompileTimeMacroStringEvaluator(firstArg, sourceFilePath, profile)
+                        val varName = varEval.evaluate() ?: return null
+                        if (varEval.referencesUnresolvedBuildEnv) referencesUnresolvedBuildEnv = true
+                        val resolved = resolveCompileTimeCargoEnv(varName, sourceFilePath, profile)
+                        if (resolved != null) {
+                            resolved
+                        } else {
+                            referencesUnresolvedBuildEnv = true
+                            ""
+                        }
+                    }
                     else -> null
                 }
             }
@@ -809,15 +886,127 @@ private class CompileTimeMacroStringEvaluator(
             return TokenStream.fromTokenTrees(flat).toString()
         }
 
-        fun evaluateConcat(tokens: TokenStream): String? {
+        fun evaluateConcat(
+            tokens: TokenStream,
+            sourceFilePath: String? = null,
+            profile: CfgTargetProfile = CfgTargetProfile(),
+        ): Pair<String, Boolean>? {
             val sb = StringBuilder()
+            var hasUnresolvedEnv = false
             for (part in splitMacroArguments(tokens)) {
                 if (part.isEmpty()) continue
-                val piece = CompileTimeMacroStringEvaluator(part).evaluate() ?: return null
+                val child = CompileTimeMacroStringEvaluator(part, sourceFilePath, profile)
+                val piece = child.evaluate() ?: return null
+                if (child.referencesUnresolvedBuildEnv) hasUnresolvedEnv = true
                 sb.append(piece)
             }
-            return sb.toString()
+            return sb.toString() to hasUnresolvedEnv
         }
+    }
+}
+
+private fun toAbsoluteLexicalIfAnchorExists(path: String): String {
+    val norm = normalizeLexicalPath(path)
+    if (norm.startsWith("/") || (norm.length >= 3 && norm[0].isLetter() && norm[1] == ':' && norm[2] == '/')) {
+        return norm
+    }
+    if (SystemFileSystem.exists(KmPath(norm))) {
+        return normalizeLexicalPath(SystemFileSystem.resolve(KmPath(norm)).toString())
+    }
+    val slashIdx = norm.lastIndexOf('/')
+    if (slashIdx > 0) {
+        val parent = norm.substring(0, slashIdx)
+        val tail = norm.substring(slashIdx + 1)
+        if (SystemFileSystem.exists(KmPath(parent))) {
+            val resolvedParent = normalizeLexicalPath(SystemFileSystem.resolve(KmPath(parent)).toString())
+            return normalizeLexicalPath("$resolvedParent/$tail")
+        }
+    }
+    return norm
+}
+
+private fun findCargoManifestDirectory(sourceFilePath: String?): String? {
+    val raw = sourceFilePath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    var dir = toAbsoluteLexicalIfAnchorExists(raw)
+    val lastSlash = dir.lastIndexOf('/')
+    if (lastSlash < 0) return null
+    dir = if (lastSlash == 0) "/" else dir.substring(0, lastSlash)
+    while (dir.isNotEmpty()) {
+        val candidate = if (dir == "/") "/Cargo.toml" else "$dir/Cargo.toml"
+        val meta = SystemFileSystem.metadataOrNull(KmPath(candidate))
+        if (meta != null && meta.isRegularFile) return dir
+        val parentSlash = dir.lastIndexOf('/')
+        if (parentSlash < 0 || dir == "/") break
+        dir = if (parentSlash == 0) "/" else dir.substring(0, parentSlash)
+    }
+    return null
+}
+
+private fun parseCargoPackageMetadata(manifestDir: String): Map<String, String> {
+    val cargoPath = KmPath(if (manifestDir == "/") "/Cargo.toml" else "$manifestDir/Cargo.toml")
+    val meta = SystemFileSystem.metadataOrNull(cargoPath)
+    if (meta == null || !meta.isRegularFile) return emptyMap()
+    val text = SystemFileSystem.readBytes(cargoPath).decodeToString()
+    val out = linkedMapOf<String, String>()
+    var inPackage = false
+    for (rawLine in text.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith('#')) continue
+        if (line.startsWith('[') && line.endsWith(']')) {
+            inPackage = line == "[package]"
+            continue
+        }
+        if (!inPackage) continue
+        val eqIdx = line.indexOf('=')
+        if (eqIdx <= 0) continue
+        val key = line.substring(0, eqIdx).trim()
+        val rhs = line.substring(eqIdx + 1).trim()
+        if (rhs.startsWith('"') && rhs.indexOf('"', 1) > 0) {
+            out[key] = rhs.substring(1, rhs.indexOf('"', 1))
+        }
+    }
+    return out
+}
+
+internal fun resolveCompileTimeCargoEnv(
+    varName: String,
+    sourceFilePath: String?,
+    profile: CfgTargetProfile,
+): String? {
+    if (varName == "TARGET") {
+        val arch = profile.targetArch ?: return null
+        val os = profile.targetOs ?: return null
+        val vendor = profile.targetVendor ?: "unknown"
+        val envSuffix =
+            profile.targetEnv
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { "-$it" }
+                .orEmpty()
+        return "$arch-$vendor-$os$envSuffix"
+    }
+    val manifestDir = findCargoManifestDirectory(sourceFilePath) ?: return null
+    if (varName == "CARGO_MANIFEST_DIR") return manifestDir
+    if (varName == "OUT_DIR") {
+        val outDir = if (manifestDir == "/") "/out" else "$manifestDir/out"
+        return outDir.takeIf { SystemFileSystem.metadataOrNull(KmPath(it))?.isDirectory == true }
+    }
+    val pkg = parseCargoPackageMetadata(manifestDir)
+    return when (varName) {
+        "CARGO_PKG_NAME" -> pkg["name"]
+        "CARGO_CRATE_NAME" -> pkg["name"]?.replace('-', '_')
+        "CARGO_PKG_VERSION" -> pkg["version"]
+        "CARGO_PKG_VERSION_MAJOR" -> pkg["version"]?.split('.')?.getOrNull(0)
+        "CARGO_PKG_VERSION_MINOR" -> pkg["version"]?.split('.')?.getOrNull(1)
+        "CARGO_PKG_VERSION_PATCH" ->
+            pkg["version"]
+                ?.split('.')
+                ?.getOrNull(2)
+                ?.substringBefore('-')
+                ?.substringBefore('+')
+        "CARGO_PKG_DESCRIPTION" -> pkg["description"]
+        "CARGO_PKG_HOMEPAGE" -> pkg["homepage"]
+        "CARGO_PKG_REPOSITORY" -> pkg["repository"]
+        else -> null
     }
 }
 
@@ -843,6 +1032,33 @@ internal fun resolveIncludeTargetPath(
             if (slashIdx >= 0) "${normBase.substring(0, slashIdx)}/$normalizedInclude" else normalizedInclude
         }
     return normalizeLexicalPath(combined)
+}
+
+internal fun resolveIncludeTargetOnDisk(
+    sourceFilePath: String?,
+    relativeIncludePath: String,
+): String {
+    val primary = resolveIncludeTargetPath(sourceFilePath, relativeIncludePath)
+    if (SystemFileSystem.metadataOrNull(KmPath(primary))?.isRegularFile == true) {
+        return primary
+    }
+    if (!sourceFilePath.isNullOrBlank() && relativeIncludePath.replace('\\', '/').startsWith("../")) {
+        val manifestDir = findCargoManifestDirectory(sourceFilePath)
+        val manifestParent = manifestDir?.substringBeforeLast('/', "")
+        val resolvedPrimary = toAbsoluteLexicalIfAnchorExists(primary)
+        if (!manifestDir.isNullOrEmpty() &&
+            !manifestParent.isNullOrEmpty() &&
+            resolvedPrimary.startsWith("$manifestParent/") &&
+            !resolvedPrimary.startsWith("$manifestDir/")
+        ) {
+            val escapedTail = resolvedPrimary.removePrefix("$manifestParent/")
+            val packagedCrateRootCandidate = normalizeLexicalPath("$manifestDir/$escapedTail")
+            if (SystemFileSystem.metadataOrNull(KmPath(packagedCrateRootCandidate))?.isRegularFile == true) {
+                return packagedCrateRootCandidate
+            }
+        }
+    }
+    return primary
 }
 
 internal fun normalizeLexicalPath(path: String): String {

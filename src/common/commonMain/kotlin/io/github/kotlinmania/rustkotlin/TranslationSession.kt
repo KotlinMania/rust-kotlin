@@ -58,6 +58,7 @@ internal object TranslationSession {
     var splitModuleRoots = false
     var rulesDirOverride: String? = null
     var activeRuleRegistryOverride: RuntimeRuleRegistry? = null
+    var sourceFilePath: String? = null
     var currentRelativeSourceDir: String? = null
     var cfgTargetProfile: CfgTargetProfile = CfgTargetProfile()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
@@ -75,6 +76,7 @@ internal object TranslationSession {
         splitModuleRoots = false
         rulesDirOverride = null
         activeRuleRegistryOverride = null
+        sourceFilePath = null
         currentRelativeSourceDir = null
         cfgTargetProfile = CfgTargetProfile()
         crateTypeAliasDefaults = emptyMap()

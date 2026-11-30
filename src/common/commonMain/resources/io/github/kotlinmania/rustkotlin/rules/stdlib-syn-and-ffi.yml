@@ -304,6 +304,25 @@ scannerCAliasToScalarKind:
   c_ulonglong: U64
   c_float: F32
   c_double: F64
+  int8_t: I8
+  uint8_t: U8
+  int16_t: I16
+  uint16_t: U16
+  int32_t: I32
+  uint32_t: U32
+  int64_t: I64
+  uint64_t: U64
+  pid_t: I32
+  clockid_t: I32
+  wchar_t: I32
+  suseconds_t: I32
+  uid_t: U32
+  gid_t: U32
+  mode_t: U32
+  socklen_t: U32
+  off_t: I64
+  off64_t: I64
+  time_t: I64
 
 # ==============================================================================
 # Native Cinterop Header & POSIX/Win32 Symbol Guards (`FfiNativeCinteropGenerator.kt`)
