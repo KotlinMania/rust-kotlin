@@ -473,11 +473,12 @@ internal class CallLoweringContext(
             )?.takeIf { (arity, _) -> arity == rawArgs.size }
         if (calleeShape != null) {
             val arrayBindings =
-                emitter.inspector.fnConstArrayParamBindings[plainCalleeBase]
-                    ?: emitter.inspector.fnConstArrayParamBindings[calleeSimple]
-                    ?: emitter.headerContext.crateFnConstArrayParamBindings[plainCalleeBase]
-                    ?: emitter.headerContext.crateFnConstArrayParamBindings[calleeSimple]
-                    ?: emptyMap()
+                (
+                    emitter.inspector.fnConstArrayParamBindings[plainCalleeBase]
+                        ?: emitter.inspector.fnConstArrayParamBindings[calleeSimple]
+                        ?: emitter.headerContext.crateFnConstArrayParamBindings[plainCalleeBase]
+                        ?: emitter.headerContext.crateFnConstArrayParamBindings[calleeSimple]
+                ).orEmpty()
             val resolved = emitter.resolveCalleeConstParamArgs(calleeShape.second, arrayBindings, rawArgs, indent, selfTypeName)
             if (resolved.isNotEmpty()) return resolved
         }
