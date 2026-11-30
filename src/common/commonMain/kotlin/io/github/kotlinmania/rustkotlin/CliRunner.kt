@@ -1160,6 +1160,7 @@ private fun executeTranslate(
                 crateTraitSupertraits = crateMetadata.traitSupertraits,
                 crateTraitAstRegistryKey = crateMetadata.traitAstRegistryKey,
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
+                crateFnConstArrayParamBindings = crateMetadata.fnConstArrayParamBindings,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
                 crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,

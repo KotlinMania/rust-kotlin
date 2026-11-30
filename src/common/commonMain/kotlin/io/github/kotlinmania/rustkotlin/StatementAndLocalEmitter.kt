@@ -730,7 +730,14 @@ internal fun KotlinJ2KEmitter.sanitizeBatchBlockLocals(lines: MutableList<String
         val afterText = if (i + 1 < lines.size) lines.subList(i + 1, lines.size).joinToString("\n") else ""
         val afterWalker = KotlinTokenWalker(afterText)
         if (!afterWalker.containsIdentifier(decl.ident)) {
-            if (triviaPart.isNotEmpty()) lines[i] = triviaPart else lines.removeAt(i)
+            val keptLine =
+                if (isSideEffectFreeRenderedKotlinRhs(decl.rhs)) {
+                    triviaPart
+                } else {
+                    val exprStmt = "${decl.indent}${decl.rhs}"
+                    if (triviaPart.isNotEmpty()) "$triviaPart\n$exprStmt" else exprStmt
+                }
+            if (keptLine.isNotEmpty()) lines[i] = keptLine else lines.removeAt(i)
             continue
         }
         if (decl.keyword == "var" && !afterWalker.isIdentifierMutated(decl.ident)) {
@@ -1349,6 +1356,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     Triple(initExpr, "run $blockBody", blockBody)
                 }
             }
+        if (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
+            return if (singleExpr != null && isSideEffectFreeExpr(singleExpr)) "" else "$indent$renderedBlockRhs"
+        }
         val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
         recordLocalInferredType(patText, typeAnnotation, recordedExpr, rawRhsForRecord, selfTypeName, pat = pat)
         val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
@@ -1369,7 +1379,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }
     }
-    if (pat is Pat.Wild) return if (isSideEffectFreeExpr(initExpr)) "" else "$indent$rhs"
+    if (pat is Pat.Wild || (headerContext.isBatchCrateOutput && diverge == null && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))) {
+        return renderDiscardedLocalInitStmt(initExpr, rhs, indent)
+    }
 
     val unwrappedPat = unwrapTransparentPat(pat)
     if (unwrappedPat is Pat.Struct && diverge == null) {
@@ -1690,14 +1702,147 @@ private class EmptyListLocalElemTypeInferrer(
 
 internal fun KotlinJ2KEmitter.isSideEffectFreeExpr(expr: Expr): Boolean =
     when (expr) {
-        is Expr.Path, is Expr.Lit -> true
+        is Expr.Path, is Expr.Lit, is Expr.Closure -> true
         is Expr.Reference -> isSideEffectFreeExpr(expr.expr)
+        is Expr.RawAddr -> isSideEffectFreeExpr(expr.expr)
         is Expr.Paren -> isSideEffectFreeExpr(expr.expr)
         is Expr.Group -> isSideEffectFreeExpr(expr.expr)
         is Expr.Field -> isSideEffectFreeExpr(expr.base)
         is Expr.Tuple -> expr.elems.toList().all(::isSideEffectFreeExpr)
         else -> false
     }
+
+private fun KotlinJ2KEmitter.renderDiscardedLocalInitStmt(
+    initExpr: Expr,
+    renderedRhs: String,
+    indent: String,
+): String {
+    if (isSideEffectFreeExpr(initExpr)) return ""
+    val core = unwrapParenOrGroupExpr(initExpr)
+    if (core is Expr.Binary && isComparisonOrLogicalBinOp(core.op)) {
+        return "${indent}if ($renderedRhs) Unit"
+    }
+    return "$indent$renderedRhs"
+}
+
+private fun isComparisonOrLogicalBinOp(op: BinOp): Boolean =
+    op is BinOp.Eq ||
+        op is BinOp.Ne ||
+        op is BinOp.Lt ||
+        op is BinOp.Le ||
+        op is BinOp.Gt ||
+        op is BinOp.Ge ||
+        op is BinOp.And ||
+        op is BinOp.Or
+
+private val PURE_KOTLIN_CONVERSION_CALL_NAMES =
+    setOf(
+        "toByte",
+        "toUByte",
+        "toShort",
+        "toUShort",
+        "toInt",
+        "toUInt",
+        "toLong",
+        "toULong",
+        "toFloat",
+        "toDouble",
+        "toChar",
+        "toString",
+        "listOf",
+        "emptyList",
+        "mutableListOf",
+        "setOf",
+        "emptySet",
+        "mutableSetOf",
+        "mapOf",
+        "emptyMap",
+        "mutableMapOf",
+    )
+
+private fun isSideEffectFreeRenderedKotlinRhs(rhs: String): Boolean {
+    val trimmed = rhs.trim()
+    if (trimmed.isEmpty() || trimmed.startsWith("{")) return true
+    val walker = KotlinTokenWalker(trimmed)
+    val toks = walker.tokens
+    var hasImpureCallOrJump = false
+    for (idx in toks.indices) {
+        val word = walker.anyIdentAt(idx)
+        if (word in setOf("return", "throw", "break", "continue")) {
+            hasImpureCallOrJump = true
+            break
+        }
+        val ch = walker.anyPunctAt(idx)
+        if (ch == '+' || ch == '-') {
+            if (idx + 1 < toks.size && walker.anyPunctAt(idx + 1) == ch && toks[idx].end == toks[idx + 1].start) {
+                hasImpureCallOrJump = true
+                break
+            }
+        }
+        if (ch == '(') {
+            val prevTok = walker.previousNonTriviaToken(idx)
+            val prevIdent = (prevTok as? KotlinLexToken.Ident)?.rawText
+            val isCallOpen =
+                prevIdent != null ||
+                    (prevTok as? KotlinLexToken.Punct)?.ch in setOf('>', ')', ']')
+            if (isCallOpen && prevIdent !in PURE_KOTLIN_CONVERSION_CALL_NAMES) {
+                hasImpureCallOrJump = true
+                break
+            }
+        }
+    }
+    return !hasImpureCallOrJump
+}
+
+private fun KotlinJ2KEmitter.isUnusedUnderscoreIdentLocalPat(
+    pat: Pat,
+    remainingStmts: List<Stmt>,
+): Boolean {
+    val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return false
+    if (identPat.subpat != null) return false
+    val raw = identPat.ident.toString().removePrefix("r#")
+    if (!raw.startsWith('_') || raw.length <= 1) return false
+    return !isRawIdentReferencedInStmts(raw, remainingStmts)
+}
+
+private fun isRawIdentReferencedInStmts(
+    rawIdent: String,
+    stmts: List<Stmt>,
+): Boolean {
+    if (stmts.isEmpty()) return false
+    var referenced = false
+    val fmtNeedle = "{$rawIdent"
+    val visitor =
+        object : Visit() {
+            override fun visitExprPath(e: Expr.Path) {
+                if (!referenced) {
+                    val seg = e.unqualifiedPath()?.singleSegment()
+                    if (seg != null && seg.cleanIdent() == rawIdent) {
+                        referenced = true
+                        return
+                    }
+                }
+                super.visitExprPath(e)
+            }
+
+            override fun visitMacro(m: Macro) {
+                if (!referenced) {
+                    if (RustTokenCursor.containsAnyIdentRecursive(m.tokens, setOf(rawIdent)) ||
+                        fmtNeedle in m.tokens.toString()
+                    ) {
+                        referenced = true
+                        return
+                    }
+                }
+                super.visitMacro(m)
+            }
+        }
+    for (s in stmts) {
+        visitor.visitStmt(s)
+        if (referenced) return true
+    }
+    return referenced
+}
 
 internal fun KotlinJ2KEmitter.isMutablePattern(pat: Pat): Boolean =
     when (pat) {

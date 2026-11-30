@@ -460,19 +460,30 @@ internal class CallLoweringContext(
                     else -> null
                 }
             }
-        if (explicitConstValueArgs.isNotEmpty() || emitter.activeConstParamNames.isEmpty()) {
+        if (explicitConstValueArgs.isNotEmpty()) {
             return explicitConstValueArgs
         }
         val calleeSimple = plainCalleeBase.substringAfterLast('.')
-        val sameFileOrCrateConsts =
+        val calleeShape =
             (
                 emitter.inspector.fnConstParamNames[plainCalleeBase]
                     ?: emitter.inspector.fnConstParamNames[calleeSimple]
                     ?: emitter.headerContext.crateFnConstParamNames[plainCalleeBase]
                     ?: emitter.headerContext.crateFnConstParamNames[calleeSimple]
-            )?.takeIf { (arity, consts) -> arity == rawArgs.size && consts.all { it in emitter.activeConstParamNames } }
-                ?.second
-        if (sameFileOrCrateConsts != null) return sameFileOrCrateConsts
+            )?.takeIf { (arity, _) -> arity == rawArgs.size }
+        if (calleeShape != null) {
+            val arrayBindings =
+                emitter.inspector.fnConstArrayParamBindings[plainCalleeBase]
+                    ?: emitter.inspector.fnConstArrayParamBindings[calleeSimple]
+                    ?: emitter.headerContext.crateFnConstArrayParamBindings[plainCalleeBase]
+                    ?: emitter.headerContext.crateFnConstArrayParamBindings[calleeSimple]
+                    ?: emptyMap()
+            val resolved = emitter.resolveCalleeConstParamArgs(calleeShape.second, arrayBindings, rawArgs, indent, selfTypeName)
+            if (resolved.isNotEmpty()) return resolved
+        }
+        if (emitter.activeConstParamNames.isEmpty()) {
+            return emptyList()
+        }
         val extKeys =
             buildList {
                 if ('.' in plainCalleeBase) {
@@ -1522,4 +1533,76 @@ internal fun KotlinJ2KEmitter.resolveDisambiguatedTraitArgMethodName(
         }
     }
     return if (recvSimple == targetSimple) "" else null
+}
+
+internal fun KotlinJ2KEmitter.resolveCalleeConstParamArgs(
+    constNames: List<String>,
+    arrayBindings: Map<String, Pair<Int, String>>,
+    callArgs: List<Expr>,
+    indent: String,
+    selfTypeName: String?,
+): List<String> {
+    if (constNames.isEmpty()) return emptyList()
+    val resolved = mutableListOf<String>()
+    for (cName in constNames) {
+        val binding = arrayBindings[cName]
+        val fromArray =
+            if (binding != null && binding.first in callArgs.indices) {
+                inferFixedArrayLengthArgForConstParam(callArgs[binding.first], binding.second, indent, selfTypeName)
+            } else {
+                null
+            }
+        when {
+            fromArray != null -> resolved += fromArray
+            cName in activeConstParamNames -> resolved += cName
+            else -> break
+        }
+    }
+    return resolved
+}
+
+private fun KotlinJ2KEmitter.unwrapReferenceAndParenArgExpr(expr: Expr): Expr {
+    var cur = unwrapParenOrGroupExpr(expr)
+    while (cur is Expr.Reference) {
+        cur = unwrapParenOrGroupExpr(cur.expr)
+    }
+    return cur
+}
+
+private fun KotlinJ2KEmitter.lookupDeclaredConstSynType(expr: Expr): SynType? {
+    val core = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return null
+    if (core.qself != null) return null
+    val rawLast = core.path.lastIdentText()?.removePrefix("r#") ?: return null
+    val ktConst = KotlinNamingPolicy.Default.toConstIdentifier(rawLast)
+    return inspector.declaredConstTypes[rawLast] ?: inspector.declaredConstTypes[ktConst]
+}
+
+internal fun KotlinJ2KEmitter.inferFixedArrayLengthArgForConstParam(
+    argExpr: Expr,
+    constRustScalarIdent: String,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val targetNumKind = resolveNumericKind(constRustScalarIdent)
+    val targetKtType = targetNumKind?.let(this::numericKindToPureTypeName) ?: "Int"
+    val unwrappedVal = unwrapReferenceAndParenArgExpr(argExpr)
+    when (unwrappedVal) {
+        is Expr.Repeat -> return renderTypedNumericInitializer(unwrappedVal.len, targetNumKind, indent, selfTypeName)
+        is Expr.Array -> return convertKotlinIntExprToScalarType(unwrappedVal.elems.size.toString(), targetKtType)
+        is Expr.Lit -> {
+            val byteStr = unwrappedVal.lit as? Lit.ByteStr
+            if (byteStr != null) {
+                val rawBytes = byteStr.value.value()
+                return convertKotlinIntExprToScalarType(rawBytes.size.toString(), targetKtType)
+            }
+        }
+        else -> {}
+    }
+    val synTy =
+        sourceInitializerType(argExpr)
+            ?: sourceInitializerType(unwrappedVal)
+            ?: lookupDeclaredConstSynType(unwrappedVal)
+            ?: return null
+    val lenExpr = extractDirectArrayLengthExprFromSynType(synTy, inspector.typeAliasTargets) ?: return null
+    return renderTypedNumericInitializer(lenExpr, targetNumKind, indent, selfTypeName)
 }

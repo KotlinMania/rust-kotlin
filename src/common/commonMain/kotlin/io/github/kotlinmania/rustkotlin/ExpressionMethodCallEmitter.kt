@@ -1570,14 +1570,22 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 ?: emitter.scopedAbiKeysForRenderedType("$owner.$method").firstNotNullOfOrNull { emitter.headerContext.crateFnConstParamNames[it] }
                 ?: emitter.headerContext.externalCrateFnConstParams["$owner.$method"]
         }
+    val methodArrayBindings =
+        (
+            inferredRecvOwnerSimple?.let { owner ->
+                emitter.inspector.methodConstArrayParamBindings["$owner.$method"]
+                    ?: emitter.headerContext.crateFnConstArrayParamBindings["$owner.$method"]
+                    ?: emitter.scopedAbiKeysForRenderedType("$owner.$method").firstNotNullOfOrNull {
+                        emitter.headerContext.crateFnConstArrayParamBindings[it]
+                    }
+            }
+        ).orEmpty()
     val forwardedMethodConstArgs =
         if (explicitMethodConstArgs.isEmpty() &&
-            emitter.activeConstParamNames.isNotEmpty() &&
             methodConstEntry != null &&
-            methodConstEntry.first == allMethodArgs.size &&
-            methodConstEntry.second.all { it in emitter.activeConstParamNames }
+            methodConstEntry.first == allMethodArgs.size
         ) {
-            methodConstEntry.second
+            emitter.resolveCalleeConstParamArgs(methodConstEntry.second, methodArrayBindings, allMethodArgs, indent, selfTypeName)
         } else {
             emptyList()
         }

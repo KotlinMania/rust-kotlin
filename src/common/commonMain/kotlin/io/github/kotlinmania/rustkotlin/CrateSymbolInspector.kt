@@ -281,6 +281,70 @@ internal fun Generics.kotlinConstParamNames(): List<String> =
         rustValueIdentToKotlin(raw)
     }
 
+internal fun extractDirectArrayLengthExprFromSynType(
+    ty: SynType,
+    typeAliases: Map<String, SynType> = emptyMap(),
+    depth: Int = 0,
+): Expr? {
+    if (depth > 8) return null
+    return when (val u = unwrapSynType(ty)) {
+        is SynType.Reference -> extractDirectArrayLengthExprFromSynType(u.elem, typeAliases, depth + 1)
+        is SynType.Array -> u.len
+        is SynType.Path -> {
+            val seg = u.unqualifiedPath()?.singleSegment() ?: return null
+            if (seg.arguments !is PathArguments.None) return null
+            val rawName = seg.ident.cleanIdent()
+            val ktName = rustTypeIdentToKotlin(rawName)
+            val aliasTarget = typeAliases[rawName] ?: typeAliases[ktName] ?: return null
+            extractDirectArrayLengthExprFromSynType(aliasTarget, typeAliases, depth + 1)
+        }
+        else -> null
+    }
+}
+
+internal fun extractDirectArrayLengthIdentFromSynType(
+    ty: SynType,
+    typeAliases: Map<String, SynType> = emptyMap(),
+): String? {
+    val lenExpr = extractDirectArrayLengthExprFromSynType(ty, typeAliases) ?: return null
+    val core = unwrapExprParens(lenExpr)
+    if (core is Expr.Path && core.qself == null && core.path.segments.size == 1) {
+        return core.path.lastIdentText()?.removePrefix("r#")
+    }
+    return null
+}
+
+internal fun extractSimpleConstScalarIdent(ty: SynType): String {
+    val u = unwrapSynType(ty)
+    if (u is SynType.Path && u.qself == null) {
+        return u.path.lastIdentText()?.removePrefix("r#") ?: "usize"
+    }
+    return "usize"
+}
+
+internal fun extractConstArrayParamBindings(
+    constParams: List<GenericParam.ConstParam>,
+    typedInputs: List<FnArg.Typed>,
+    typeAliases: Map<String, SynType> = emptyMap(),
+): Map<String, Pair<Int, String>> {
+    if (constParams.isEmpty() || typedInputs.isEmpty()) return emptyMap()
+    val result = linkedMapOf<String, Pair<Int, String>>()
+    for (gp in constParams) {
+        val rawConst = gp.ident.cleanIdent()
+        val ktConst = rustValueIdentToKotlin(rawConst)
+        if (ktConst in result) continue
+        val scalarIdent = extractSimpleConstScalarIdent(gp.ty)
+        val matchedIdx =
+            typedInputs.indexOfFirst { arg ->
+                extractDirectArrayLengthIdentFromSynType(arg.patType.ty, typeAliases) == rawConst
+            }
+        if (matchedIdx >= 0) {
+            result[ktConst] = matchedIdx to scalarIdent
+        }
+    }
+    return result
+}
+
 internal fun String.simpleKotlinTypeName(): String = asKotlinRenderedType()?.simpleName.orEmpty()
 
 internal fun File.findStructByKotlinName(ownerName: String): Item.Struct? =
@@ -466,6 +530,8 @@ internal class CrateSymbolInspector(
     val externFnKotlinNames: MutableSet<String> = linkedSetOf()
     val fnConstParamNames: MutableMap<String, Pair<Int, List<String>>> = linkedMapOf()
     val methodConstParamNames: MutableMap<String, Pair<Int, List<String>>> = linkedMapOf()
+    val fnConstArrayParamBindings: MutableMap<String, Map<String, Pair<Int, String>>> = linkedMapOf()
+    val methodConstArrayParamBindings: MutableMap<String, Map<String, Pair<Int, String>>> = linkedMapOf()
     val collidingInlineForeignFnRenames: MutableMap<Pair<String, String>, String> = linkedMapOf()
     val collidingTopLevelForeignFnRenames: MutableMap<String, String> = linkedMapOf()
     private val inlineModStack: ArrayDeque<String> = ArrayDeque()
@@ -498,6 +564,10 @@ internal class CrateSymbolInspector(
         structFieldSynTypesByType.putAll(other.structFieldSynTypesByType)
         declaredTopLevelFnRawNames.addAll(other.declaredTopLevelFnRawNames)
         externFnKotlinNames.addAll(other.externFnKotlinNames)
+        fnConstParamNames.putAll(other.fnConstParamNames)
+        methodConstParamNames.putAll(other.methodConstParamNames)
+        fnConstArrayParamBindings.putAll(other.fnConstArrayParamBindings)
+        methodConstArrayParamBindings.putAll(other.methodConstArrayParamBindings)
         topLevelFnReturnSynTypes.putAll(other.topLevelFnReturnSynTypes)
         implMethodReturnSynTypes.putAll(other.implMethodReturnSynTypes)
         localInlineModuleNames.addAll(other.localInlineModuleNames)
@@ -673,6 +743,10 @@ internal class CrateSymbolInspector(
                     if (key !in methodConstParamNames) {
                         methodConstParamNames[key] = spec.valueArity to combinedConsts
                     }
+                    val activeBindings = spec.arrayBindings.filterKeys { it in combinedConsts }
+                    if (activeBindings.isNotEmpty() && key !in methodConstArrayParamBindings) {
+                        methodConstArrayParamBindings[key] = activeBindings
+                    }
                 }
             }
             pendingImplMethodConsts.clear()
@@ -695,6 +769,7 @@ internal class CrateSymbolInspector(
         val valueArity: Int,
         val fnConsts: List<String>,
         val implConsts: List<String>,
+        val arrayBindings: Map<String, Pair<Int, String>> = emptyMap(),
     )
 
     private fun recordForeignFnReferencedTypes(sig: Signature) {
@@ -772,11 +847,19 @@ internal class CrateSymbolInspector(
             }
             val constParams = i.sig.generics.kotlinConstParamNames()
             if (constParams.isNotEmpty()) {
-                val valueArity = i.sig.inputs.count { it is FnArg.Typed }
+                val typedInputs = i.sig.inputs.filterIsInstance<FnArg.Typed>()
+                val valueArity = typedInputs.size
                 fnConstParamNames.putIfMissingKey(cleanRaw, ktFn, valueArity, constParams)
+                val fnGenParams = i.sig.generics.params
+                val constParamDecls = fnGenParams.filterIsInstance<GenericParam.ConstParam>()
+                val arrBindings = extractConstArrayParamBindings(constParamDecls, typedInputs, typeAliasTargets)
+                if (arrBindings.isNotEmpty()) {
+                    fnConstArrayParamBindings.putIfAbsentKey(cleanRaw, arrBindings)
+                    fnConstArrayParamBindings.putIfAbsentKey(ktFn, arrBindings)
+                }
             }
             val out = i.sig.output
-            if (i.sig.hasNoGenericParams() && out is ReturnType.TypeReturn) {
+            if (!i.sig.hasTypeParams() && out is ReturnType.TypeReturn) {
                 topLevelFnReturnSynTypes.putIfAbsentKey(cleanRaw, out.ty)
                 topLevelFnReturnSynTypes.putIfAbsentKey(ktFn, out.ty)
             }
@@ -1161,12 +1244,18 @@ internal class CrateSymbolInspector(
             } else if (implItem is ImplItem.Fn && ownerName != null) {
                 if (isDocOnlyCfgAttribute(implItem.attrs)) continue
                 val fnKt = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
-                val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
+                val typedInputs = implItem.sig.inputs.filterIsInstance<FnArg.Typed>()
+                val valueArity = typedInputs.size
                 val fnConsts = implItem.sig.generics.kotlinConstParamNames()
+                val implParamList = i.generics.params.toList()
+                val fnGen = implItem.sig.generics
+                val fnParamList = fnGen.params.toList()
+                val combinedConstDecls = (implParamList + fnParamList).filterIsInstance<GenericParam.ConstParam>()
                 if (implItem.sig.inputs.firstOrNull() is FnArg.Receiver) {
                     instanceMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
                     if (fnConsts.isNotEmpty() || implConsts.isNotEmpty()) {
-                        val spec = QuadImplConstSpec(ownerName, fnKt, valueArity, fnConsts, implConsts)
+                        val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
+                        val spec = QuadImplConstSpec(ownerName, fnKt, valueArity, fnConsts, implConsts, arrBindings)
                         pendingImplMethodConsts += spec
                         pendingImplChecks += i to spec
                     }
@@ -1174,7 +1263,12 @@ internal class CrateSymbolInspector(
                     companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
                     val combinedConsts = (implConsts + fnConsts).distinct()
                     if (combinedConsts.isNotEmpty()) {
-                        fnConstParamNames.putIfAbsentKey("$ownerName.$fnKt", valueArity to combinedConsts)
+                        val assocKey = "$ownerName.$fnKt"
+                        fnConstParamNames.putIfAbsentKey(assocKey, valueArity to combinedConsts)
+                        val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
+                        if (arrBindings.isNotEmpty()) {
+                            fnConstArrayParamBindings.putIfAbsentKey(assocKey, arrBindings)
+                        }
                     }
                 }
                 val fnHasTypeParams = implItem.sig.hasTypeParams()

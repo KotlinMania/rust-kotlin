@@ -850,9 +850,11 @@ internal class ModuleTokenTreeScanner(
             if (pLists != null || retTy != null) {
                 sink.registerFnSig(subpkg, ktFn, pLists, retTy, insideExternBlock)
             }
-            val constParams = cursor.extractFnConstParamNamesFromHeader(qualStartIdx)
-            if (pLists != null && constParams.isNotEmpty()) {
-                sink.registerFnConstParams(subpkg, ktFn, pLists.size, constParams)
+            val constSpecs = cursor.extractFnConstParamSpecsFromHeader(qualStartIdx)
+            if (pLists != null && constSpecs.isNotEmpty()) {
+                val constNames = constSpecs.map { it.second }
+                val arrayBindings = computeScannerConstArrayBindings(constSpecs, pLists)
+                sink.registerFnConstParams(subpkg, ktFn, pLists.size, constNames, arrayBindings)
             }
         }
         return endFnIdx
@@ -1503,28 +1505,42 @@ internal class RustItemHeaderTokenScanner(
         return paramTypes
     }
 
-    fun extractConstParamNamesFromGenericBrackets(ltIdx: Int): List<String> {
+    fun extractConstParamSpecsFromGenericBrackets(ltIdx: Int): List<Triple<String, String, String>> {
         val closeIdx = skipBalancedAngles(ltIdx) ?: return emptyList()
         if (closeIdx <= ltIdx + 1) return emptyList()
         val inner = trees.subList(ltIdx + 1, closeIdx - 1)
-        val constNames = mutableListOf<String>()
+        val specs = mutableListOf<Triple<String, String, String>>()
         for (clause in RustTokenCursor(inner).splitByTopLevelPunct(',')) {
             val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
             val c = RustTokenCursor(stripped)
             if (c.identAt(0) == "const") {
                 val identRaw = c.cleanIdentAt(1) ?: continue
-                constNames += rustValueIdentToKotlin(identRaw)
+                val scalarIdent =
+                    if (c.punctCharAt(2) == ':' && stripped.size > 3) {
+                        val afterColon = stripped.subList(3, stripped.size)
+                        val typeTokens = afterColon.takeWhile { (it as? TokenTree.Punct)?.value?.asChar() != '=' }
+                        RustTokenCursor(typeTokens).simplePathLeafIdent() ?: "usize"
+                    } else {
+                        "usize"
+                    }
+                specs += Triple(identRaw, rustValueIdentToKotlin(identRaw), scalarIdent)
             }
         }
-        return constNames
+        return specs
     }
 
-    fun extractFnConstParamNamesFromHeader(startIdx: Int): List<String> {
+    fun extractConstParamNamesFromGenericBrackets(ltIdx: Int): List<String> =
+        extractConstParamSpecsFromGenericBrackets(ltIdx).map { it.second }
+
+    fun extractFnConstParamSpecsFromHeader(startIdx: Int): List<Triple<String, String, String>> {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx, allowBareLiteral = true) ?: return emptyList()
         val afterIdent = fnIdx + 2
         if (punctCharAt(afterIdent) != '<') return emptyList()
-        return extractConstParamNamesFromGenericBrackets(afterIdent)
+        return extractConstParamSpecsFromGenericBrackets(afterIdent)
     }
+
+    fun extractFnConstParamNamesFromHeader(startIdx: Int): List<String> =
+        extractFnConstParamSpecsFromHeader(startIdx).map { it.second }
 
     fun scanInherentImplAssociatedFunctions(
         implKwIdx: Int,
@@ -1542,12 +1558,12 @@ internal class RustItemHeaderTokenScanner(
                 beforeCursor.punctCharAt(it) == '<' || beforeCursor.identAt(it) == "for"
             }
         var scanIdx = 0
-        val implConsts =
+        val implConstSpecs =
             if (beforeCursor.punctCharAt(0) == '<') {
                 val closeIdx = beforeCursor.skipBalancedAngles(0) ?: return
-                val consts = beforeCursor.extractConstParamNamesFromGenericBrackets(0)
+                val specs = beforeCursor.extractConstParamSpecsFromGenericBrackets(0)
                 scanIdx = closeIdx
-                consts
+                specs
             } else {
                 emptyList()
             }
@@ -1590,9 +1606,13 @@ internal class RustItemHeaderTokenScanner(
                             sink.registerFnSig(subpkg, "$ownerKt.$ktMethod", pLists, retTy, false)
                         }
                     }
-                    val combinedConsts = (implConsts + bodyScanner.extractFnConstParamNamesFromHeader(kwIdx)).distinct()
-                    if (pLists != null && combinedConsts.isNotEmpty()) {
-                        sink.registerFnConstParams(subpkg, "$ownerKt.$ktMethod", pLists.size, combinedConsts)
+                    val combinedSpecs =
+                        (implConstSpecs + bodyScanner.extractFnConstParamSpecsFromHeader(kwIdx))
+                            .distinctBy { it.second }
+                    if (pLists != null && combinedSpecs.isNotEmpty()) {
+                        val combinedConsts = combinedSpecs.map { it.second }
+                        val arrBindings = computeScannerConstArrayBindings(combinedSpecs, pLists)
+                        sink.registerFnConstParams(subpkg, "$ownerKt.$ktMethod", pLists.size, combinedConsts, arrBindings)
                     }
                 }
                 i = endFnIdx
@@ -1860,4 +1880,50 @@ private class InlineModulePatternTokenScanner(
             i++
         }
     }
+}
+
+private fun computeScannerConstArrayBindings(
+    constSpecs: List<Triple<String, String, String>>,
+    paramTypeLists: List<List<TokenTree>>,
+): Map<String, Pair<Int, String>> {
+    if (constSpecs.isEmpty() || paramTypeLists.isEmpty()) return emptyMap()
+    val result = linkedMapOf<String, Pair<Int, String>>()
+    for ((rawConst, ktConst, scalarIdent) in constSpecs) {
+        if (ktConst in result) continue
+        val matchedIdx =
+            paramTypeLists.indexOfFirst { paramTokens ->
+                extractDirectArrayLengthIdentFromParamTokens(paramTokens) == rawConst
+            }
+        if (matchedIdx >= 0) {
+            result[ktConst] = matchedIdx to scalarIdent
+        }
+    }
+    return result
+}
+
+private fun extractDirectArrayLengthIdentFromParamTokens(rawTokens: List<TokenTree>): String? {
+    var tokens = rawTokens
+    while (tokens.size == 1 && (tokens[0] as? TokenTree.Group)?.value?.delimiter() == Delimiter.Parenthesis) {
+        tokens = (tokens[0] as TokenTree.Group).value.stream().toList()
+    }
+    val cur = RustTokenCursor(tokens)
+    var i = 0
+    while (i < cur.size) {
+        when {
+            cur.punctCharAt(i) == '&' -> i++
+            cur.punctCharAt(i) == '\'' -> i += if (i + 1 < cur.size && cur.identAt(i + 1) != null) 2 else 1
+            cur.identAt(i) == "mut" -> i++
+            else -> break
+        }
+    }
+    if (i != cur.size - 1) return null
+    val bracketGrp = cur.groupAt(i, Delimiter.Bracket) ?: return null
+    val parts = RustTokenCursor(bracketGrp.stream().toList()).splitByTopLevelPunct(';')
+    if (parts.size != 2) return null
+    var lenTokens = parts[1]
+    while (lenTokens.size == 1 && (lenTokens[0] as? TokenTree.Group)?.value?.delimiter() == Delimiter.Parenthesis) {
+        lenTokens = (lenTokens[0] as TokenTree.Group).value.stream().toList()
+    }
+    val lenCur = RustTokenCursor(lenTokens)
+    return if (lenCur.size == 1) lenCur.cleanIdentAt(0) else null
 }

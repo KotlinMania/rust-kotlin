@@ -816,6 +816,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
     val isExternCallForwarding = isSingleCallExternForwardingWrapper(sig, fnBlock)
     val params = mutableListOf<String>()
     val paramTypeSignatureKeys = mutableListOf<String>()
+    val typedValueParams = mutableListOf<Triple<String, String, SynType>>()
     val inputs = sig.inputs.toList()
     var hasReceiver = false
     var paramIdx = 0
@@ -854,6 +855,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
                         inExternParamType = prevExternParam
                     }
                 params += "$pName: $pType"
+                typedValueParams += Triple(pName, pType, arg.patType.ty)
                 currentTypedLocals = currentTypedLocals + (pName to pType)
                 currentSourceParameterTypes = currentSourceParameterTypes + (pName to arg.patType.ty)
                 val rawArgPath = unwrapSynType(arg.patType.ty) as? SynType.Path
@@ -912,12 +914,28 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
                 scopeBuilder.bindLocal(rawConst, cName, gp.ident.span())
                 currentTypedLocals = currentTypedLocals + (cName to cType)
                 val defaultExpr = gp.default?.expr
+                val canEmitDefault =
+                    "override" !in openPrefix &&
+                        "actual" !in openPrefix &&
+                        "expect" !in visPrefix
+                val arrayParamDefault =
+                    if (defaultExpr == null && canEmitDefault) {
+                        typedValueParams.firstNotNullOfOrNull { (pName, pType, synTy) ->
+                            if (extractDirectArrayLengthIdentFromSynType(synTy, inspector.typeAliasTargets) == rawConst) {
+                                renderSizedParamLengthExpr(pName, pType, cType)
+                            } else {
+                                null
+                            }
+                        }
+                    } else {
+                        null
+                    }
                 val defaultSuffix =
                     if (defaultExpr != null) {
                         " = ${renderExpr(defaultExpr, "", selfTypeName)}"
-                    } else if ("override" !in openPrefix &&
-                        "actual" !in openPrefix &&
-                        "expect" !in visPrefix &&
+                    } else if (arrayParamDefault != null) {
+                        " = $arrayParamDefault"
+                    } else if (canEmitDefault &&
                         (
                             inputs.any { it is FnArg.Typed && synTypeReferencesIdent(it.patType.ty, rawConst) } ||
                                 synTypeReferencesIdent(rawReturnSynType, rawConst) ||
@@ -1555,4 +1573,43 @@ internal fun KotlinJ2KEmitter.extractParamName(pat: Pat, index: Int): String =
         is Pat.TupleStruct -> "destructuredArg$index"
         is Pat.Struct -> "structArg$index"
         else -> "arg$index"
+    }
+
+private fun isSizedCollectionOrArrayKotlinType(renderedType: String): Boolean {
+    val clean = renderedType.trim()
+    return clean.endsWith("Array") ||
+        clean.startsWith("List<") ||
+        clean.startsWith("MutableList<") ||
+        clean.startsWith("Array<")
+}
+
+private fun renderSizedParamLengthExpr(
+    paramName: String,
+    paramRenderedType: String,
+    targetConstType: String,
+): String? {
+    val cleanParamTy = paramRenderedType.trim()
+    val intSizeExpr =
+        when {
+            isSizedCollectionOrArrayKotlinType(cleanParamTy) -> "$paramName.size"
+            cleanParamTy.startsWith("RustMutableReference<") && cleanParamTy.endsWith(">") -> {
+                val inner = cleanParamTy.removePrefix("RustMutableReference<").removeSuffix(">").trim()
+                if (isSizedCollectionOrArrayKotlinType(inner)) "$paramName.get().size" else null
+            }
+            else -> null
+        } ?: return null
+    return convertKotlinIntExprToScalarType(intSizeExpr, targetConstType.trim())
+}
+
+internal fun convertKotlinIntExprToScalarType(intExpr: String, targetKotlinType: String): String? =
+    when (targetKotlinType.substringAfterLast('.')) {
+        "Int" -> intExpr
+        "Long" -> "$intExpr.toLong()"
+        "UInt" -> "$intExpr.toUInt()"
+        "ULong" -> "$intExpr.toULong()"
+        "Short" -> "$intExpr.toShort()"
+        "UShort" -> "$intExpr.toUShort()"
+        "Byte" -> "$intExpr.toByte()"
+        "UByte" -> "$intExpr.toUByte()"
+        else -> null
     }

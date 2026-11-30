@@ -44,6 +44,7 @@ internal data class CrateRawAbiMetadata(
     val traitSupertraits: Map<String, List<String>> = emptyMap(),
     val traitAstRegistryKey: String? = null,
     val fnConstParamNames: Map<String, Pair<Int, List<String>>> = emptyMap(),
+    val fnConstArrayParamBindings: Map<String, Map<String, Pair<Int, String>>> = emptyMap(),
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
     val simpleEnumReprs: Map<String, String> = emptyMap(),
@@ -293,6 +294,7 @@ internal open class CrateTokenScanSink(
     val traitDefaultlessAssocTypes = linkedMapOf<String, List<String>>()
     val traitResultMethods = linkedMapOf<String, List<String>>()
     val fnConstParamNames = linkedMapOf<String, Pair<Int, List<String>>>()
+    val fnConstArrayParamBindings = linkedMapOf<String, Map<String, Pair<Int, String>>>()
     val enumVariantTypeArity = linkedMapOf<String, Int>()
     val unitEnumVariants = linkedSetOf<String>()
 
@@ -301,9 +303,18 @@ internal open class CrateTokenScanSink(
         symbolSubpackages.getOrPut(ktIdent) { linkedSetOf() } += subpkg
     }
 
-    fun registerFnConstParams(subpkg: String, key: String, valueArity: Int, constParams: List<String>) {
+    fun registerFnConstParams(
+        subpkg: String,
+        key: String,
+        valueArity: Int,
+        constParams: List<String>,
+        arrayBindings: Map<String, Pair<Int, String>> = emptyMap(),
+    ) {
         if (constParams.isEmpty()) return
         fnConstParamNames.putScopedAndSimpleIfMissing(subpkg, key, valueArity to constParams)
+        if (arrayBindings.isNotEmpty()) {
+            fnConstArrayParamBindings.putScopedAndSimpleIfMissing(subpkg, key, arrayBindings)
+        }
     }
 
     fun addScopedOptionFnType(subpkg: String, ktIdent: String) {
@@ -447,6 +458,7 @@ private class CrateAbiSessionScanner(
             traitSupertraits = traitSupertraits,
             traitAstRegistryKey = traitRegistryKey,
             fnConstParamNames = fnConstParamNames,
+            fnConstArrayParamBindings = fnConstArrayParamBindings,
             enumVariantTypeArity = enumVariantTypeArity,
             unitEnumVariants = unitEnumVariants,
             simpleEnumReprs = simpleEnumReprs,
