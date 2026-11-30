@@ -165,4 +165,20 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "public open fun isEmpty(): kotlin.Boolean")
         assertFalse(rendered.contains(".toUByte()"))
     }
+
+    @Test
+    fun genericExternFnTraitImplParenthesizesReceiverAndDoesNotEmitUnboundFnCallback() {
+        val source =
+            """
+            pub trait MethodImplementation {
+                fn imp(self) -> usize;
+            }
+            impl<T, R, A> MethodImplementation for extern "C" fn(T, A) -> R {
+                fn imp(self) -> usize { 0 }
+            }
+            """.trimIndent()
+        val rendered = renderSingleKotlinFile(source, objcContext()).text
+        assertContains(rendered, "((T, A) -> R).imp()")
+        assertFalse(rendered.contains("fun interface FnCallback"))
+    }
 }

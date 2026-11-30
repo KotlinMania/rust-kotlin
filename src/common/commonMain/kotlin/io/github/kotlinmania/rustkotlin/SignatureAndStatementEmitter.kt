@@ -610,6 +610,17 @@ internal fun KotlinJ2KEmitter.describeSynTypeForDisambiguation(ty: SynType?): St
                     .orEmpty()
             "$base$argsDesc"
         }
+        is SynType.FnPtr -> {
+            val insDesc =
+                u.inputs
+                    .toList()
+                    .joinToString("") { describeSynTypeForDisambiguation(it.ty) }
+            val outDesc =
+                extractReturnSynType(u.output)
+                    ?.let(this::describeSynTypeForDisambiguation)
+                    .orEmpty()
+            "Fn$insDesc$outDesc"
+        }
         else -> renderType(u, null).filter { it.isLetterOrDigit() }
     }
 }
@@ -1000,7 +1011,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
                         effectiveFnName = "$fnName$traitKt"
                     }
                 }
-                "$selfTypeName."
+                formatExtensionReceiverPrefix(selfTypeName)
             } else if (standaloneTraitPath != null) {
                 val baseType = selfTypeName.headKotlinTypePath()
                 val rawStandaloneTrait = standaloneTraitPath.lastCleanIdent()
@@ -1514,6 +1525,29 @@ internal fun KotlinJ2KEmitter.isCompoundAssignOp(op: BinOp): Boolean =
         -> true
         else -> false
     }
+
+internal fun formatExtensionReceiverPrefix(selfTypeName: String): String {
+    val trimmed = selfTypeName.trim()
+    if (trimmed.isEmpty()) return ""
+    if ("->" !in trimmed) return "$trimmed."
+    var depth = 0
+    var wrappedEntire = trimmed.startsWith("(") && trimmed.endsWith(")")
+    if (wrappedEntire) {
+        for (i in trimmed.indices) {
+            when (trimmed[i]) {
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0 && i < trimmed.lastIndex) {
+                        wrappedEntire = false
+                        break
+                    }
+                }
+            }
+        }
+    }
+    return if (wrappedEntire) "$trimmed." else "($trimmed)."
+}
 
 internal fun KotlinJ2KEmitter.computeReceiverSignatureKey(receiverPrefix: String): String =
     when {

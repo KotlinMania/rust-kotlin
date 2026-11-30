@@ -308,7 +308,10 @@ internal class KotlinJ2KEmitter(
         for (item in standaloneItems) {
             if (item is Item.Impl) {
                 val traitKt = item.traitPath?.path?.lastKotlinTypeName() ?: continue
-                val selfDesc = describeSynTypeForDisambiguation(item.selfType)
+                val selfDesc =
+                    withGenericParamScope(item.generics) {
+                        describeSynTypeForDisambiguation(item.selfType)
+                    }
                 if (traitKt.isNotEmpty() && selfDesc.isNotEmpty()) {
                     standaloneTraitImplKeys += (traitKt to selfDesc)
                 }
