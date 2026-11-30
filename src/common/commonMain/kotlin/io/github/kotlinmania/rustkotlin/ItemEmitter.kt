@@ -1200,6 +1200,10 @@ private class StructDeclarationEmitter(
                 )
             val superTraits = mutableListOf<String>()
             val extraMembers = mutableListOf<String>()
+            val ruleSuperSpec = extractRuleDrivenSuperClass(item.attrs, emitter)
+            if (ruleSuperSpec != null) {
+                superTraits += ruleSuperSpec.first
+            }
             superTraits.addAll(emitter.renderDistinctSuperTraits(effectiveAttachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public ")))
             appendIteratorSupertraitIfApplicable(effectiveAttachedImpls, superTraits, extraMembers)
             collectStructFields(effectiveAttachedImpls)
@@ -1213,7 +1217,7 @@ private class StructDeclarationEmitter(
 
             if (liveField != null) {
                 forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, extraMembers, extraCompanionMembers)
-            } else if (!emitter.headerContext.rawAbiMode && !isLocalItem) {
+            } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode && !isLocalItem) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
                     extraCompanionMembers +=
                         StructLayoutComputer.renderStructTypeLayoutMethod(
@@ -1243,8 +1247,10 @@ private class StructDeclarationEmitter(
                     !isLocalItem &&
                     vis == "public " &&
                     fieldSpecs.any { it.vis == "public " && it.isConcreteGenericForSwift }
+            val forceOpenFromRule = ruleSuperSpec?.second == true
             val wouldHaveBeenDataClass =
-                liveField == null &&
+                !forceOpenFromRule &&
+                    liveField == null &&
                     useFinalAbiLayout &&
                     ctorParams.size in 1..16 &&
                     superTraits.isEmpty() &&
@@ -1291,6 +1297,7 @@ private class StructDeclarationEmitter(
             val classKeyword =
                 when {
                     isDataClass -> "data class "
+                    forceOpenFromRule -> "open class "
                     useFinalAbiLayout -> "class "
                     else -> "open class "
                 }

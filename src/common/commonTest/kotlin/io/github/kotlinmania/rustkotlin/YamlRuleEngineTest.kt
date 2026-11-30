@@ -85,7 +85,8 @@ class YamlRuleEngineTest {
     @Test
     fun streamsAllRuntimeYamlRuleFilesAndDrivesEndToEndPatternReplacements() {
         val reg = activeRules()
-        assertEquals(5, reg.loadedFileNames.size)
+        assertEquals(6, reg.loadedFileNames.size)
+        assertTrue("objc-extern-macros.yml" in reg.loadedFileNames)
         assertEquals(46, reg.map("synPunctTokens").size)
         assertEquals("Pound", reg.map("synPunctTokens")["#"])
         assertTrue(reg.typeRulesByName.isNotEmpty())

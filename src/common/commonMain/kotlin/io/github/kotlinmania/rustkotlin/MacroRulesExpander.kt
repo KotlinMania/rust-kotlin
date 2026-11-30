@@ -1042,6 +1042,24 @@ internal class MacroRulesFileExpander(
                         continue
                     }
                 }
+                if (def == null && builtinCfgName == null) {
+                    val wrapperMacroName =
+                        item.mac.path
+                            .lastIdentText()
+                            ?.removePrefix("r#")
+                    val wrapperRule = wrapperMacroName?.let { activeRules().itemWrapperMacroRulesByName[it] }
+                    if (wrapperRule != null && wrapperRule.mode == "unwrap_items") {
+                        val wrapperSpans = collectTransitiveWrapperSpansForItem(item)
+                        val normalized = SynAstFragmentParser.parseNormalizedFile(item.mac.tokens.clone())
+                        if (normalized != null) {
+                            val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
+                            val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
+                            attachWrapperSpansToFirstExpandedItem(wrapperSpans, propagated)
+                            result.addAll(propagated)
+                            continue
+                        }
+                    }
+                }
             }
             result.add(foldItem(item))
         }
@@ -1080,6 +1098,24 @@ internal class MacroRulesFileExpander(
                         continue
                     }
                 }
+                if (def == null && builtinCfgName == null) {
+                    val implMacroName =
+                        item.mac.path
+                            .lastIdentText()
+                            ?.removePrefix("r#")
+                    val externRule = implMacroName?.let { activeRules().implExternMethodMacroRulesByName[it] }
+                    if (externRule != null) {
+                        val parsed =
+                            SynAstFragmentParser.parseNormalizedImplItems(
+                                rewriteBodylessExternFnSemisToEmptyBlocks(item.mac.tokens.clone()),
+                            )
+                        if (parsed != null) {
+                            val expanded = withExpansionDepth(depth + 1) { expandAndFoldImplItemList(parsed, depth + 1) }
+                            result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
+                            continue
+                        }
+                    }
+                }
             }
             result.add(foldImplItem(item))
         }
@@ -1111,6 +1147,29 @@ internal class MacroRulesFileExpander(
 
     private fun propagateOuterAttrsToImplItems(outerAttrs: List<Attribute>, expanded: List<ImplItem>): List<ImplItem> =
         propagateOuterAttrs(outerAttrs, expanded, ::implItemHasDocOnlyCfg) { item, extra -> item.withPrependedAttributes(extra) }
+
+    private fun rewriteBodylessExternFnSemisToEmptyBlocks(tokens: TokenStream): TokenStream {
+        val out = ArrayList<TokenTree>()
+        var seenFn = false
+        for (tt in tokens.toList()) {
+            when {
+                tt is TokenTree.Ident && tt.value.toString().removePrefix("r#") == "fn" -> {
+                    seenFn = true
+                    out += tt
+                }
+                tt is TokenTree.Group && tt.value.delimiter() == Delimiter.Brace && seenFn -> {
+                    seenFn = false
+                    out += tt
+                }
+                tt is TokenTree.Punct && tt.value.asChar() == ';' && seenFn -> {
+                    seenFn = false
+                    out += TokenTree.Group(Group(Delimiter.Brace, TokenStream.fromTokenTrees(emptyList())))
+                }
+                else -> out += tt
+            }
+        }
+        return TokenStream.fromTokenTrees(out)
+    }
 
     private fun collectTransitiveWrapperSpansForItem(item: Item): List<Span> {
         val ownSpans = collectHeaderSourceSpans(item)

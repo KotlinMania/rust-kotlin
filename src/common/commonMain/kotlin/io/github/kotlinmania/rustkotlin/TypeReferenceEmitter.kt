@@ -694,7 +694,13 @@ internal class TypePathLoweringContext(
     }
     private val cachedRenderedAngleArgs: List<String> by lazy {
         val angle = lastSeg.arguments as? PathArguments.AngleBracketed ?: return@lazy emptyList()
-        angle.args.toList().mapNotNull { emitter.renderGenericArgument(it, selfTypeName) }
+        val isPureTypeContainer =
+            rawName == "Option" ||
+                rawName == "Result" ||
+                rawName in activeRules().typeRulesByName
+        angle.args.toList().mapNotNull {
+            emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
+        }
     }
     var externalQualifiedOverride: String? = null
     var prefixQualifier: String = ""
@@ -1303,6 +1309,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 return "RustChar"
             }
         }
+        if (rawName == "AnyObject" && rawName in emitter.inspector.declaredTypeNames) return null
         builtinScalarMap[rawName]?.let { return emitter.kotlinBuiltinTypeName(it) }
         if (rawName == "c_void" &&
             !emitter.headerContext.rawAbiMode &&
@@ -1425,10 +1432,14 @@ internal fun KotlinJ2KEmitter.runtimeConstTypeArgument(arg: GenericArgument.Type
     return null
 }
 
-internal fun KotlinJ2KEmitter.renderGenericArgument(arg: GenericArgument, selfTypeName: String?): String? =
+internal fun KotlinJ2KEmitter.renderGenericArgument(
+    arg: GenericArgument,
+    selfTypeName: String?,
+    allowConstArgDrop: Boolean = true,
+): String? =
     when (arg) {
         is GenericArgument.LifetimeArg -> null
-        is GenericArgument.TypeArg -> if (arg.type is SynType.Infer || runtimeConstTypeArgument(arg) != null) null else renderType(arg.type, selfTypeName)
+        is GenericArgument.TypeArg -> if (arg.type is SynType.Infer || (allowConstArgDrop && runtimeConstTypeArgument(arg) != null)) null else renderType(arg.type, selfTypeName)
         is GenericArgument.ConstArg -> null
         is GenericArgument.AssocTypeArg -> renderType(arg.assoc.ty, selfTypeName)
         is GenericArgument.AssocConstArg -> null

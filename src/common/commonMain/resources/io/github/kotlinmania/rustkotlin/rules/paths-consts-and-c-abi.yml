@@ -415,6 +415,8 @@ macroCallPatternRules:
   - { match: "offset_of", replace: "{zeroIntLit}" }
   - { match: "addr_of addr_of_mut", imports: ["{coreNs}.mem.{macroKtName}"], replace: "{macroKtName}({expr})" }
   - { match: "asm naked_asm global_asm", replace: "Unit" }
+  - { match: "ns_string", arity: 1, replace: "NSString({arg0})" }
+  - { match: "sel", emptyTokens: false, replace: "{quotedRawTokens}" }
 
 # Syn `Punctuated` parser methods that auto-forward implicit `Parse` / `Peek` type-param witnesses.
 synForwardedWitnessRules:

@@ -73,6 +73,11 @@ stdlibGenericTypeRules:
     unlessDeclared: true
     replace: "{0}"
 
+  - match: "Retained Allocated ProtocolObject"
+    minArity: 1
+    unlessDeclared: true
+    replace: "{0}"
+
   - match: "HashMap BTreeMap"
     minArity: 2
     unlessDeclared: true
@@ -99,6 +104,7 @@ builtinScalarTypes:
   bool: Boolean
   str: String
   char: Char
+  AnyObject: Any
 
 # Self-contained `libc::<ty>` scalar typedefs when no external `libc` crate namespace is bound.
 libcSelfContainedPtrWidth64Types:

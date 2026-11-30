@@ -1677,7 +1677,9 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                     val owner = "this" + accessorFields.dropLast(1).joinToString("") { ".$it" }
                     "{\n$bodyIndent    return $owner::${accessorFields.last()}\n$bodyIndent}"
                 }
-                else -> renderImplMethodBlockWithDropCascade(item, activeTraitLast, asTopLevelExtension, isCompanionMember, selfTypeName, bodyIndent, retType, shadows, panicExpectation)
+                else ->
+                    renderRuleDrivenExternMethodBody(item, selfTypeName, bodyIndent)
+                        ?: renderImplMethodBlockWithDropCascade(item, activeTraitLast, asTopLevelExtension, isCompanionMember, selfTypeName, bodyIndent, retType, shadows, panicExpectation)
             }
         sb.append("$indent$sigHeader ").append(if (panicExpectation == null) body else wrapRustPanicTestBody(body, indent, panicExpectation)).toString()
     }

@@ -263,6 +263,13 @@ private class MacroInvocationContext(
                     (startPos.column + 1).toString()
                 }
                 "quotedSourcePath" -> renderKotlinDoubleQuotedString(headerCtx.portLintSourcePath.orEmpty())
+                "quotedRawTokens" ->
+                    renderKotlinDoubleQuotedString(
+                        tokens
+                            .clone()
+                            .toList()
+                            .joinToString("") { it.toString().removePrefix("r#") },
+                    )
                 "plainFallbackNamed" -> renderPlainFnCallFallback(macroName)
                 "quoteUnspanned" ->
                     QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
