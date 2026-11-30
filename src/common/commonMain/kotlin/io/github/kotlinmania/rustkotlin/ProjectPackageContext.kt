@@ -821,12 +821,12 @@ internal fun inferPortLintRelativePath(
     stripSourceRootPrefix(normalized, sourceRoot)?.let { return it }
     val srcIdx = normalized.lastIndexOf("/src/")
     if (srcIdx >= 0) return normalized.substring(srcIdx + "/src/".length)
-    extractAfterTmpRepoAndInside(normalized)?.let { (_, insideRepo) ->
-        return insideRepo.removePrefix("src/")
-    }
     val testsIdx = normalized.lastIndexOf("/tests/")
     if (testsIdx >= 0) return normalized.substring(testsIdx + 1)
     if (normalized.startsWith("tests/")) return normalized
+    extractAfterTmpRepoAndInside(normalized)?.let { (_, insideRepo) ->
+        return insideRepo.removePrefix("src/")
+    }
     return stripSourceRootPrefix(normalized, fallbackSourceRoot)
 }
 
@@ -848,14 +848,33 @@ public fun emittedKotlinImportsRustLang(kotlinSource: String): Boolean =
 
 public fun extractProjectRootPrefixFromKotlinPath(kotlinPath: String): String? {
     val normalized = kotlinPath.replace('\\', '/')
-    val markers =
+    val structuredRootMarkers =
         listOf(
-            "src/common/commonMain/kotlin/",
-            "src/common/commonTest/kotlin/",
+            "src/common/",
+            "src/features/",
+            "src/targets/",
+            "src/apple/",
+            "src/native/",
+            "src/android/",
+            "src/js/",
+        )
+    for (rootMarker in structuredRootMarkers) {
+        val startIdx =
+            when {
+                normalized.startsWith(rootMarker) -> 0
+                normalized.contains("/$rootMarker") -> normalized.lastIndexOf("/$rootMarker") + 1
+                else -> -1
+            }
+        if (startIdx >= 0 && "/kotlin/" in normalized.substring(startIdx + rootMarker.length - 1)) {
+            return normalized.substring(0, startIdx)
+        }
+    }
+    val legacyMarkers =
+        listOf(
             "src/commonMain/kotlin/",
             "src/commonTest/kotlin/",
         )
-    for (marker in markers) {
+    for (marker in legacyMarkers) {
         when {
             normalized.startsWith(marker) -> return ""
             normalized.contains("/$marker") -> return normalized.substring(0, normalized.lastIndexOf("/$marker") + 1)

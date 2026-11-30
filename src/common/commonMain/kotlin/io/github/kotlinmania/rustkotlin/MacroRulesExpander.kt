@@ -166,7 +166,7 @@ internal fun cfgAttrPreferenceScore(attrs: List<Attribute>): Int {
     return 0
 }
 
-private val UNSUPPORTED_RUST_TARGET_OS =
+internal val UNSUPPORTED_RUST_TARGET_OS =
     wordSet(
         "hermit motor solid_asp3 teeos uefi vexos xous zkvm l4re nuttx psp psx trusty vita vxworks",
         "espidf horizon hurd cygwin aix haiku illumos netbsd openbsd dragonfly freebsd solaris redox",
@@ -174,9 +174,9 @@ private val UNSUPPORTED_RUST_TARGET_OS =
         "netbsdlike solarish managarm zos",
     )
 
-private val UNSUPPORTED_RUST_TARGET_ENV = wordSet("sgx relibc ohos uclibc newlib p2 p3")
+internal val UNSUPPORTED_RUST_TARGET_ENV = wordSet("sgx relibc ohos uclibc newlib p2 p3")
 
-private val UNSUPPORTED_RUST_TARGET_VENDOR = wordSet("fortanix kmc nintendo sony uwp win7")
+internal val UNSUPPORTED_RUST_TARGET_VENDOR = wordSet("fortanix kmc nintendo sony uwp win7")
 
 private val PRUNED_UNSUPPORTED_TARGET_PATH_SEGMENTS =
     UNSUPPORTED_RUST_TARGET_OS +
@@ -444,30 +444,30 @@ private class CfgPredicateTokenEvaluator(
         private val ATOMIC_WIDTHS_64 = setOf("8", "16", "32", "64", "ptr")
         private val ATOMIC_WIDTHS_32 = setOf("8", "16", "32", "ptr")
         private val ATOMIC_WIDTHS_16 = setOf("8", "16", "ptr")
+    }
+}
 
-        private fun unquoteCfgStringLiteral(tt: TokenTree.Literal): String? {
-            val decoded = tt.value.strValue().value
-            if (decoded != null) return decoded
-            val raw = tt.value.toString()
-            if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-                return raw.substring(1, raw.length - 1)
+internal fun unquoteCfgStringLiteral(tt: TokenTree.Literal): String? {
+    val decoded = tt.value.strValue().value
+    if (decoded != null) return decoded
+    val raw = tt.value.toString()
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+        return raw.substring(1, raw.length - 1)
+    }
+    if (raw.startsWith('r')) {
+        val quoteStart = raw.indexOf('"')
+        val quoteEnd = raw.lastIndexOf('"')
+        if (quoteStart > 0 && quoteEnd > quoteStart) {
+            val prefixHashes = quoteStart - 1
+            val suffixHashes = raw.length - 1 - quoteEnd
+            val validPrefix = (1 until quoteStart).all { raw[it] == '#' }
+            val validSuffix = (quoteEnd + 1 until raw.length).all { raw[it] == '#' }
+            if (prefixHashes == suffixHashes && validPrefix && validSuffix) {
+                return raw.substring(quoteStart + 1, quoteEnd)
             }
-            if (raw.startsWith('r')) {
-                val quoteStart = raw.indexOf('"')
-                val quoteEnd = raw.lastIndexOf('"')
-                if (quoteStart > 0 && quoteEnd > quoteStart) {
-                    val prefixHashes = quoteStart - 1
-                    val suffixHashes = raw.length - 1 - quoteEnd
-                    val validPrefix = (1 until quoteStart).all { raw[it] == '#' }
-                    val validSuffix = (quoteEnd + 1 until raw.length).all { raw[it] == '#' }
-                    if (prefixHashes == suffixHashes && validPrefix && validSuffix) {
-                        return raw.substring(quoteStart + 1, quoteEnd)
-                    }
-                }
-            }
-            return null
         }
     }
+    return null
 }
 
 internal fun isRawPointerLiteralMacroBranches(branches: List<MacroRuleBranch>): Boolean {

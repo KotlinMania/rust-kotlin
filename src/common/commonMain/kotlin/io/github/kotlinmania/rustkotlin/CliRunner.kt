@@ -49,6 +49,7 @@ private data class ParsedCliOptions(
     val rulesDirOverride: String? = null,
     val packageOverride: String? = null,
     val cfgTargetProfile: CfgTargetProfile = CfgTargetProfile(),
+    val hasExplicitCfgSelection: Boolean = false,
     val quiet: Boolean = false,
 )
 
@@ -261,6 +262,7 @@ private class CliOptionBuilder(
             rulesDirOverride = rulesDirOverride,
             packageOverride = packageOverride,
             cfgTargetProfile = builtCfgProfile,
+            hasExplicitCfgSelection = explicitTargetSelection || enabledFeatures.isNotEmpty() || cfgClosedWorld,
             quiet = quiet,
         )
 
@@ -627,16 +629,18 @@ private fun computeEffectiveKotlinOutRoot(
     isProjectRootTarget: Boolean,
     resolvedBaseNamespace: String?,
     portLintDirective: String,
+    partition: CfgSourcePartition = CfgSourcePartition.Core,
 ): String? {
     val outTarget = parsed.outputTarget ?: return null
     val normOut = outTarget.replace('\\', '/').trimEnd('/')
     if (!isProjectRootTarget) return normOut
-    val sourceSetSeg = if (portLintDirective == "tests") "commonTest" else "commonMain"
+    val sourceSetDir =
+        if (portLintDirective == "tests") partition.testRoot else partition.mainRoot
     val nsPath = normalizePackageOption(resolvedBaseNamespace)?.replace('.', '/').orEmpty()
     return if (nsPath.isEmpty()) {
-        "$normOut/src/common/$sourceSetSeg/kotlin"
+        "$normOut/$sourceSetDir/kotlin"
     } else {
-        "$normOut/src/common/$sourceSetSeg/kotlin/$nsPath"
+        "$normOut/$sourceSetDir/kotlin/$nsPath"
     }
 }
 
@@ -834,9 +838,19 @@ private fun computeModuleRootPascalName(
     return if (isTestRoot && !baseName.endsWith("Test")) "${baseName}Test" else baseName
 }
 
-private fun resolveSiblingCommonTestDir(productPath: String?): String? {
+private fun resolveSiblingCommonTestDir(
+    productPath: String?,
+    partition: CfgSourcePartition = CfgSourcePartition.Core,
+): String? {
     val norm = productPath?.replace('\\', '/') ?: return null
-    val marker = "src/common/commonMain/kotlin/"
+    val mainMarker = "${partition.mainRoot}/kotlin/"
+    val defaultMarker = "src/common/commonMain/kotlin/"
+    val marker =
+        if (norm.startsWith(mainMarker) || "/$mainMarker" in norm) {
+            mainMarker
+        } else {
+            defaultMarker
+        }
     val idx =
         when {
             norm.startsWith(marker) -> 0
@@ -846,10 +860,11 @@ private fun resolveSiblingCommonTestDir(productPath: String?): String? {
     val prefix = norm.substring(0, idx)
     val afterKotlin = norm.substring(idx + marker.length)
     val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
+    val testRoot = if (marker == mainMarker) partition.testRoot else "src/common/commonTest"
     return if (pkgDir.isEmpty()) {
-        "${prefix}src/common/commonTest/kotlin"
+        "$prefix$testRoot/kotlin"
     } else {
-        "${prefix}src/common/commonTest/kotlin/$pkgDir"
+        "$prefix$testRoot/kotlin/$pkgDir"
     }
 }
 
@@ -870,6 +885,16 @@ private fun executeTranslate(
     resolveCrateRawAbiMetadata: (String?, String?, Boolean, Boolean) -> CrateRawAbiMetadata,
 ) {
     val discovered = discoverInputs(parsed.inputs, parsed.recursive, isDirectory, collectRustFiles)
+    val dirOutputMode = isDirectoryOutputMode(parsed)
+    val isProjectRootTarget =
+        dirOutputMode &&
+            parsed.outputTarget != null &&
+            isKmpProjectRootDirectory(parsed.outputTarget, isDirectory, readExistingOrNull)
+    val enableCfgPartitioning =
+        isProjectRootTarget &&
+            parsed.recursive &&
+            discovered.size > 1 &&
+            !parsed.hasExplicitCfgSelection
     val allTestInputs =
         discovered.isNotEmpty() &&
             discovered.all { inferPortLintDirectiveFromPaths(it.inputPath, parsed.classicOutputPath ?: parsed.outputTarget) == "tests" }
@@ -882,42 +907,50 @@ private fun executeTranslate(
         } else {
             parsed.cfgTargetProfile
         }
-    val supportedDiscovered =
+    val partitionPlansByRoot = linkedMapOf<String, CrateCfgPartitionPlan>()
+    val disabledByRoot = mutableMapOf<String, Set<String>>()
+    if (parsed.recursive && discovered.size > 1) {
+        for ((discRoot, entriesInRoot) in discovered.groupBy { it.discoveryRoot }) {
+            if (discRoot == null) continue
+            val relTextMap = linkedMapOf<String, String>()
+            for (ent in entriesInRoot) {
+                relTextMap[ent.relativePathFromDiscoveryRoot()] = read(ent.inputPath)
+            }
+            if (enableCfgPartitioning) {
+                partitionPlansByRoot[discRoot] = collectModuleCfgPartitions(relTextMap)
+            }
+            disabledByRoot[discRoot] =
+                collectCfgDisabledChildModuleRelPrefixes(
+                    sourcesByRelPath = relTextMap,
+                    cfgProfile = baseCfgProfile,
+                    skipCfgTest = !allTestInputs,
+                )
+        }
+    }
+    val filteredDiscovered =
         if (parsed.recursive && discovered.size > 1) {
-            discovered.filterNot { isUnsupportedTargetRustRelPath(it.relativePathFromDiscoveryRoot(), baseCfgProfile) }
+            discovered.filterNot { ent ->
+                val relPath = ent.relativePathFromDiscoveryRoot()
+                val discRoot = ent.discoveryRoot
+                val partition =
+                    discRoot?.let { partitionPlansByRoot[it]?.partitionForRelPath(relPath) }
+                        ?: CfgSourcePartition.Core
+                when {
+                    partition is CfgSourcePartition.UnsupportedTarget -> true
+                    partition is CfgSourcePartition.Feature ||
+                        partition is CfgSourcePartition.FeatureFallback ||
+                        partition is CfgSourcePartition.TargetSourceSet -> false
+                    isUnsupportedTargetRustRelPath(relPath, baseCfgProfile) -> true
+                    discRoot != null -> {
+                        val disabledSet = disabledByRoot[discRoot].orEmpty()
+                        disabledSet.isNotEmpty() && isRelPathUnderDisabledModulePrefix(relPath, disabledSet)
+                    }
+                    else -> false
+                }
+            }
         } else {
             discovered
         }
-    val filteredDiscovered =
-        if (parsed.recursive && supportedDiscovered.size > 1) {
-            val disabledByRoot = mutableMapOf<String, Set<String>>()
-            for ((discRoot, entriesInRoot) in supportedDiscovered.groupBy { it.discoveryRoot }) {
-                if (discRoot == null) continue
-                val relTextMap = linkedMapOf<String, String>()
-                for (ent in entriesInRoot) {
-                    relTextMap[ent.relativePathFromDiscoveryRoot()] = read(ent.inputPath)
-                }
-                disabledByRoot[discRoot] =
-                    collectCfgDisabledChildModuleRelPrefixes(
-                        sourcesByRelPath = relTextMap,
-                        cfgProfile = baseCfgProfile,
-                        skipCfgTest = !allTestInputs,
-                    )
-            }
-            supportedDiscovered.filterNot { ent ->
-                val discRoot = ent.discoveryRoot ?: return@filterNot false
-                val disabledSet = disabledByRoot[discRoot].orEmpty()
-                disabledSet.isNotEmpty() && isRelPathUnderDisabledModulePrefix(ent.relativePathFromDiscoveryRoot(), disabledSet)
-            }
-        } else {
-            supportedDiscovered
-        }
-
-    val dirOutputMode = isDirectoryOutputMode(parsed)
-    val isProjectRootTarget =
-        dirOutputMode &&
-            parsed.outputTarget != null &&
-            isKmpProjectRootDirectory(parsed.outputTarget, isDirectory, readExistingOrNull)
     val appendLeafStemSubpackage = dirOutputMode && (parsed.recursive || isProjectRootTarget)
 
     var resolvedProjectNamespaceForCatalog: String? = normalizePackageOption(parsed.packageOverride)
@@ -986,7 +1019,11 @@ private fun executeTranslate(
             } else {
                 inferPortLintDirectiveFromPaths(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
             }
-        val entryCfgProfile =
+        val partitionPlan = entry.discoveryRoot?.let { partitionPlansByRoot[it] }
+        val entryPartition =
+            partitionPlan?.partitionForRelPath(entry.relativePathFromDiscoveryRoot())
+                ?: CfgSourcePartition.Core
+        val baseEntryCfgProfile =
             if (entryDirective != "tests") {
                 parsed.cfgTargetProfile.copy(
                     enabledCfgFlags = parsed.cfgTargetProfile.enabledCfgFlags - "test",
@@ -994,6 +1031,12 @@ private fun executeTranslate(
                 )
             } else {
                 parsed.cfgTargetProfile
+            }
+        val entryCfgProfile =
+            if (partitionPlan != null) {
+                baseEntryCfgProfile.forPartition(entryPartition, partitionPlan.allPartitionedFeatures)
+            } else {
+                baseEntryCfgProfile
             }
         val metadataRoot = entry.discoveryRoot
         val crateMetadata =
@@ -1027,6 +1070,7 @@ private fun executeTranslate(
                 isProjectRootTarget = isProjectRootTarget,
                 resolvedBaseNamespace = prelimBaseNamespace,
                 portLintDirective = entryDirective,
+                partition = entryPartition,
             )
         val modRootOutDir =
             if (isModRoot) {
@@ -1202,7 +1246,7 @@ private fun executeTranslate(
 
         fun emitInlineTestsIfPresent() {
             if (parsed.toStdout || entryDirective == "tests") return
-            val siblingTestDir = resolveSiblingCommonTestDir(outputPath) ?: return
+            val siblingTestDir = resolveSiblingCommonTestDir(outputPath, entryPartition) ?: return
             val normalizedInput = entry.inputPath.replace('\\', '/')
             val testStem = normalizedInput.substringAfterLast('/').substringBeforeLast('.')
             val baseSuiteName =

@@ -2114,18 +2114,18 @@ public fun resolveCompanionOutputPath(
     batchOutputRoot: String? = null,
 ): String {
     val normalizedTarget = targetKotlinPath.replace('\\', '/')
-    for (commonMarker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
-        val markerIdx =
-            when {
-                normalizedTarget.startsWith(commonMarker) -> 0
-                normalizedTarget.contains("/$commonMarker") -> normalizedTarget.lastIndexOf("/$commonMarker") + 1
-                else -> -1
-            }
-        if (markerIdx >= 0) {
-            val projectRootPrefix = normalizedTarget.substring(0, markerIdx)
-            val afterKotlin = normalizedTarget.substring(markerIdx + commonMarker.length)
+    val detectedRootPrefix = extractProjectRootPrefixFromKotlinPath(normalizedTarget)
+    if (detectedRootPrefix != null) {
+        val kotlinMarkerIdx = normalizedTarget.lastIndexOf("/kotlin/")
+        if (kotlinMarkerIdx >= 0) {
+            val sourceSetKotlinRoot = normalizedTarget.substring(0, kotlinMarkerIdx + "/kotlin/".length)
+            val afterKotlin = normalizedTarget.substring(kotlinMarkerIdx + "/kotlin/".length)
             val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
-            return renderStructuredKmpCompanionPath(projectRootPrefix, pkgDir, companion)
+            if (companion.kind is CompanionInteropKind.CommonKotlinSupport) {
+                val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
+                return "$sourceSetKotlinRoot$relKtPath"
+            }
+            return renderStructuredKmpCompanionPath(detectedRootPrefix, pkgDir, companion)
         }
     }
     if (batchOutputRoot != null) {
