@@ -23,6 +23,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.parse2
@@ -681,6 +682,7 @@ internal class MacroRulesFileExpander(
     private val qualifiedExports: Map<String, MacroRulesDef> = emptyMap(),
 ) : Fold() {
     private val activeDefinitions: MutableMap<String, MacroRulesDef> = definitions.toMutableMap()
+    private var importedExports: Map<String, MacroRulesDef> = emptyMap()
     val macroWrapperSpansByTargetOffset: MutableMap<Int, MutableList<Span>> = linkedMapOf()
     private var activeExpansionDepth: Int = 0
 
@@ -759,7 +761,56 @@ internal class MacroRulesFileExpander(
         if (segs.size == 2 && (segs.first().ident.toString() in setOf("crate", "\$crate"))) {
             qualifiedExports[macName]?.let { return it }
         }
-        return activeDefinitions[macName]
+        return activeDefinitions[macName] ?: importedExports[macName].takeIf { segs.size == 1 }
+    }
+
+    private fun collectExplicitImports(
+        tree: UseTree,
+        prefix: List<String>,
+        onLeaf: (binding: String, target: List<String>) -> Unit,
+    ) {
+        when (tree) {
+            is UseTree.Path -> tree.tree?.let { collectExplicitImports(it, prefix + tree.ident.cleanIdent(), onLeaf) }
+            is UseTree.Group -> tree.items.toList().forEach { collectExplicitImports(it, prefix, onLeaf) }
+            is UseTree.Name -> {
+                val leaf = tree.ident.cleanIdent()
+                val binding = tree.rename?.ident?.cleanIdent() ?: leaf
+                if (binding != "_" && leaf != "self") onLeaf(binding, prefix + leaf)
+            }
+            is UseTree.Glob -> Unit
+        }
+    }
+
+    private inline fun <T> withMacroImports(items: List<Item>, inherit: Boolean, block: () -> T): T {
+        if (qualifiedExports.isEmpty()) return block()
+        val previous = importedExports
+        val candidates = mutableMapOf<String, MutableList<MacroRulesDef?>>()
+        for (item in items) {
+            if (item !is Item.Use) continue
+            val unconditional = item.attrs.none { it.path().isIdent("cfg") || it.path().isIdent("cfg_attr") }
+            collectExplicitImports(item.tree, emptyList()) { binding, target ->
+                val directExport =
+                    if (unconditional && item.leadingColon == null && target.size == 2 && target.first() == "crate") {
+                        qualifiedExports[target.last()]
+                    } else {
+                        null
+                    }
+                candidates.getOrPut(binding) { mutableListOf() }.add(directExport)
+            }
+        }
+        importedExports =
+            buildMap {
+                if (inherit) putAll(previous)
+                for ((binding, choices) in candidates) {
+                    val target = choices.distinct().singleOrNull()
+                    if (target == null) remove(binding) else put(binding, target)
+                }
+            }
+        return try {
+            block()
+        } finally {
+            importedExports = previous
+        }
     }
 
     private inline fun <T> withSavedMacroDefs(block: () -> T): T {
@@ -777,7 +828,8 @@ internal class MacroRulesFileExpander(
 
     override fun foldFile(file: File): File {
         val foldedAttrs = file.attrs.map(::foldAttribute)
-        val expandedAndFoldedItems = expandAndFoldItemList(file.items, depth = activeExpansionDepth)
+        val expandedAndFoldedItems =
+            withMacroImports(file.items, inherit = false) { expandAndFoldItemList(file.items, depth = activeExpansionDepth) }
         return file.copy(attrs = foldedAttrs, items = expandedAndFoldedItems)
     }
 
@@ -786,7 +838,8 @@ internal class MacroRulesFileExpander(
         if (content is ModContent.Inline) {
             return withSavedMacroDefs {
                 val foldedShell = super.foldItemMod(item.copy(content = content.copy(items = emptyList())))
-                val expanded = expandAndFoldItemList(content.items, depth = activeExpansionDepth)
+                val expanded =
+                    withMacroImports(content.items, inherit = false) { expandAndFoldItemList(content.items, depth = activeExpansionDepth) }
                 val foldedContent = foldedShell.content as ModContent.Inline
                 foldedShell.copy(content = foldedContent.copy(items = expanded))
             }
@@ -802,7 +855,10 @@ internal class MacroRulesFileExpander(
 
     override fun foldBlock(block: Block): Block =
         withSavedMacroDefs {
-            block.copy(stmts = expandAndFoldBlockStmts(block.stmts, depth = activeExpansionDepth))
+            val items = block.stmts.mapNotNull { (it as? Stmt.ItemStmt)?.item }
+            withMacroImports(items, inherit = true) {
+                block.copy(stmts = expandAndFoldBlockStmts(block.stmts, depth = activeExpansionDepth))
+            }
         }
 
     private fun <A> retainPreferredCfgArgs(
@@ -871,7 +927,10 @@ internal class MacroRulesFileExpander(
         }
 
     override fun foldType(t: SynType): SynType {
-        if (t is SynType.Macro && activeDefinitions.isNotEmpty() && activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH) {
+        if (t is SynType.Macro &&
+            (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) &&
+            activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH
+        ) {
             val expandedType =
                 expandMacroSyntaxRecursive(
                     mac = t.mac,

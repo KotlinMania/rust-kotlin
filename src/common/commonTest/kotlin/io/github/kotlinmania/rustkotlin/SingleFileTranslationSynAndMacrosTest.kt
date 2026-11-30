@@ -63,6 +63,74 @@ class SingleFileTranslationSynAndMacrosTest {
         assertFalse(result.contains("9232"))
     }
 
+    @Test
+    fun candleGroupedAndAliasedMacroImportsStayInTheirRustScopes() {
+        val errorRs =
+            """
+            #[macro_export]
+            macro_rules! bail {
+                (${'$'}msg:literal ${'$'}(,)?) => {
+                    return Err(${'$'}crate::Error::Msg(format!(${'$'}msg).into()).bt())
+                };
+            }
+            macro_rules! private_helper { () => { 9231 }; }
+            """.trimIndent()
+        val source =
+            """
+            mod tensor {
+                use crate::{bail, storage::Storage, DType, Device, Error, Layout, Result, Shape};
+                pub fn slice(step: i32) -> Result<i32> {
+                    if step == 0 {
+                        bail!("step cannot be zero")
+                    }
+                    Ok(step)
+                }
+                pub fn lexical_shadow() -> i32 {
+                    macro_rules! bail { () => { 7231 }; }
+                    bail!()
+                }
+            }
+            mod custom_op {
+                use crate::bail as abort_op;
+                pub fn cpu() -> Result<i32> { abort_op!("no cpu implementation") }
+            }
+            mod other {
+                use foreign::bail;
+                pub fn fallback() { bail!("different crate"); }
+            }
+            mod no_import {
+                pub fn fallback() { abort_op!("not visible in sibling"); }
+            }
+            mod anonymous_import {
+                use crate::bail as _;
+                pub fn fallback() { bail!("not brought into scope"); }
+            }
+            mod private_import {
+                use crate::private_helper;
+                pub fn fallback() -> i32 { private_helper!() }
+            }
+            """.trimIndent()
+        val translation =
+            renderSingleKotlinFile(
+                source,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.candle",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.candle",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateExportedMacroSources = listOf(errorRs),
+                ),
+            )
+        val result = translation.text + translation.companionFiles.joinToString("\n") { it.content }
+        assertContains(result, "Err(Error.Msg(\"step cannot be zero\".into()).bt())")
+        assertContains(result, "Err(Error.Msg(\"no cpu implementation\".into()).bt())")
+        assertContains(result, "return 7231")
+        assertContains(result, "bail(\"different crate\")")
+        assertContains(result, "abortOp(\"not visible in sibling\")")
+        assertContains(result, "bail(\"not brought into scope\")")
+        assertFalse(result.contains("9231"))
+    }
+
     @Test fun synMacrosAndAstEmissionFixesExpandAstStructEnumReturnImplTraitAndCleanKotlin() {
         val synMacrosRs =
             """
