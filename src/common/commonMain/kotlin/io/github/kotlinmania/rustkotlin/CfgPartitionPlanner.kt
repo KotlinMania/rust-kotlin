@@ -22,18 +22,44 @@ internal sealed class CfgSourcePartition {
         val targetMainSubDir: String = "commonMain",
         val targetTestSubDir: String = "commonTest",
         val cfgHints: CfgTargetProfile = CfgTargetProfile(),
+        val overrideMainRoot: String? = null,
+        val overrideTestRoot: String? = null,
     ) : CfgSourcePartition() {
-        override val mainRoot: String = "src/features/$name/$targetMainSubDir"
-        override val testRoot: String = "src/features/$name/$targetTestSubDir"
+        private val leafCamel: String
+            get() = partitionSlugToCamelCase(name)
+
+        override val mainRoot: String =
+            overrideMainRoot
+                ?: if (targetMainSubDir == "commonMain") {
+                    "src/features/$name/${leafCamel}Main"
+                } else {
+                    "src/features/$name/$targetMainSubDir"
+                }
+
+        override val testRoot: String =
+            overrideTestRoot
+                ?: if (targetTestSubDir == "commonTest") {
+                    "src/features/$name/${leafCamel}Test"
+                } else {
+                    "src/features/$name/$targetTestSubDir"
+                }
     }
 
     data class FeatureFallback(
         val fallbackName: String,
         val disabledFeatures: Set<String>,
         val cfgHints: CfgTargetProfile = CfgTargetProfile(),
+        val overrideMainRoot: String? = null,
+        val overrideTestRoot: String? = null,
     ) : CfgSourcePartition() {
-        override val mainRoot: String = "src/features/without-$fallbackName/commonMain"
-        override val testRoot: String = "src/features/without-$fallbackName/commonTest"
+        private val leafCamel: String
+            get() = partitionSlugToCamelCase("without-$fallbackName")
+
+        override val mainRoot: String =
+            overrideMainRoot ?: "src/features/without-$fallbackName/${leafCamel}Main"
+
+        override val testRoot: String =
+            overrideTestRoot ?: "src/features/without-$fallbackName/${leafCamel}Test"
     }
 
     data class TargetSourceSet(
@@ -132,7 +158,10 @@ internal fun CfgTargetProfile.forPartition(
  * Scans [sourcesByRelPath] to build a deterministic module-tree [CrateCfgPartitionPlan] mapping
  * feature- and target-gated modules to structured KMP source roots.
  */
-internal fun collectModuleCfgPartitions(sourcesByRelPath: Map<String, String>): CrateCfgPartitionPlan {
+internal fun collectModuleCfgPartitions(
+    sourcesByRelPath: Map<String, String>,
+    partitionDirOverrides: Map<String, Pair<String, String>> = emptyMap(),
+): CrateCfgPartitionPlan {
     if (sourcesByRelPath.isEmpty()) return CrateCfgPartitionPlan()
     val declNodesByTarget = linkedMapOf<String, MutableList<CfgModDeclRecord>>()
     val fileInnerPredsByPrefix = linkedMapOf<String, List<CfgNode>>()
@@ -207,7 +236,9 @@ internal fun collectModuleCfgPartitions(sourcesByRelPath: Map<String, String>): 
     }
 
     val nonCore =
-        resolvedPartitions.filterValues { it !is CfgSourcePartition.Core }
+        resolvedPartitions
+            .filterValues { it !is CfgSourcePartition.Core }
+            .mapValues { (_, part) -> applyPartitionDirOverrides(part, partitionDirOverrides) }
     return CrateCfgPartitionPlan(
         partitionsByPrefix = nonCore,
         allPartitionedFeatures = allPartitionedFeatures,
@@ -529,9 +560,9 @@ private fun featureTargetSubDirForTargetSet(target: CfgSourcePartition.TargetSou
         "src/android/native/androidNativeMain" -> "androidNativeMain" to "androidNativeTest"
         "src/native/mingw/mingwMain" -> "mingwMain" to "mingwTest"
         "src/native/posix/posixMain" -> "posixMain" to "posixTest"
-        "src/targets/x86_64/commonMain" -> "x86_64Main" to "x86_64Test"
-        "src/targets/aarch64/commonMain" -> "aarch64Main" to "aarch64Test"
-        "src/targets/wasm32/commonMain" -> "wasm32Main" to "wasm32Test"
+        "src/targets/x86_64/x86_64Main" -> "x86_64Main" to "x86_64Test"
+        "src/targets/aarch64/aarch64Main" -> "aarch64Main" to "aarch64Test"
+        "src/targets/wasm32/wasm32Main" -> "wasm32Main" to "wasm32Test"
         else -> "commonMain" to "commonTest"
     }
 
@@ -891,24 +922,75 @@ private fun isNotWasmPredicate(node: CfgNode): Boolean {
 
 private fun x8664TargetPartition() =
     CfgSourcePartition.TargetSourceSet(
-        mainRoot = "src/targets/x86_64/commonMain",
-        testRoot = "src/targets/x86_64/commonTest",
+        mainRoot = "src/targets/x86_64/x86_64Main",
+        testRoot = "src/targets/x86_64/x86_64Test",
         cfgHints = CfgTargetProfile(targetArch = "x86_64"),
     )
 
 private fun aarch64TargetPartition() =
     CfgSourcePartition.TargetSourceSet(
-        mainRoot = "src/targets/aarch64/commonMain",
-        testRoot = "src/targets/aarch64/commonTest",
+        mainRoot = "src/targets/aarch64/aarch64Main",
+        testRoot = "src/targets/aarch64/aarch64Test",
         cfgHints = CfgTargetProfile(targetArch = "aarch64"),
     )
 
 private fun wasmTargetPartition() =
     CfgSourcePartition.TargetSourceSet(
-        mainRoot = "src/targets/wasm32/commonMain",
-        testRoot = "src/targets/wasm32/commonTest",
+        mainRoot = "src/targets/wasm32/wasm32Main",
+        testRoot = "src/targets/wasm32/wasm32Test",
         cfgHints = CfgTargetProfile(pointerWidth = 32, targetArch = "wasm32", targetFamilies = setOf("wasm")),
     )
+
+private fun applyPartitionDirOverrides(
+    partition: CfgSourcePartition,
+    overrides: Map<String, Pair<String, String>>,
+): CfgSourcePartition {
+    if (overrides.isEmpty()) return partition
+    return when (partition) {
+        is CfgSourcePartition.Feature -> {
+            val specific = overrides["feature.${partition.name}"]
+            val fallbackTmpl = if (specific == null) overrides["feature.default"] else null
+            val chosen = specific ?: fallbackTmpl ?: return partition
+            val camel = partitionSlugToCamelCase(partition.name)
+            val resolvedMain =
+                chosen.first.replace("{name}", partition.name).replace("{camel}", camel)
+            val resolvedTest =
+                chosen.second.replace("{name}", partition.name).replace("{camel}", camel)
+            partition.copy(overrideMainRoot = resolvedMain, overrideTestRoot = resolvedTest)
+        }
+        is CfgSourcePartition.FeatureFallback -> {
+            val slug = "without-${partition.fallbackName}"
+            val specific = overrides["feature.$slug"]
+            val fallbackTmpl = if (specific == null) overrides["feature.default"] else null
+            val chosen = specific ?: fallbackTmpl ?: return partition
+            val camel = partitionSlugToCamelCase(slug)
+            partition.copy(
+                overrideMainRoot = chosen.first.replace("{name}", slug).replace("{camel}", camel),
+                overrideTestRoot = chosen.second.replace("{name}", slug).replace("{camel}", camel),
+            )
+        }
+        is CfgSourcePartition.TargetSourceSet -> {
+            val archName = partition.cfgHints.targetArch?.lowercase() ?: return partition
+            val chosen = overrides["target.$archName"] ?: return partition
+            partition.copy(
+                mainRoot = chosen.first.replace("{name}", archName).replace("{camel}", archName),
+                testRoot = chosen.second.replace("{name}", archName).replace("{camel}", archName),
+            )
+        }
+        is CfgSourcePartition.Core,
+        is CfgSourcePartition.UnsupportedTarget,
+        -> partition
+    }
+}
+
+private fun partitionSlugToCamelCase(slug: String): String =
+    slug
+        .split('-')
+        .filter { it.isNotEmpty() }
+        .mapIndexed { idx, part ->
+            if (idx == 0) part else part.replaceFirstChar { it.uppercase() }
+        }.joinToString("")
+        .ifEmpty { slug }
 
 private fun sanitizePartitionSlug(raw: String): String =
     raw.trim().lowercase().replace('_', '-')

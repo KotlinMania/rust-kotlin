@@ -84,7 +84,7 @@ class CfgPartitionPlannerTest {
 
         val fallbackKt =
             written.getValue(
-                "/proj/src/features/without-metal-macos/commonMain/kotlin/io/github/kotlinmania/mixedcrate/backendfallback/BackendFallback.kt",
+                "/proj/src/features/without-metal-macos/withoutMetalMacosMain/kotlin/io/github/kotlinmania/mixedcrate/backendfallback/BackendFallback.kt",
             )
         assertContains(fallbackKt, "activate(): Int = 1")
     }
@@ -203,19 +203,19 @@ class CfgPartitionPlannerTest {
         assertFalse(coreKernels.contains("return 100"), "commonMain must exclude mkl kernel:\n$coreKernels")
         assertFalse(coreKernels.contains("return 200"), "commonMain must exclude accelerate kernel:\n$coreKernels")
 
-        assertTrue("/proj/src/features/accelerate/commonMain/kotlin/io/github/kotlinmania/candle/accelerate/Accelerate.kt" in written)
-        assertTrue("/proj/src/features/mkl/commonMain/kotlin/io/github/kotlinmania/candle/mkl/Mkl.kt" in written)
-        assertTrue("/proj/src/features/cuda/commonMain/kotlin/io/github/kotlinmania/candle/cudabackend/device/Device.kt" in written)
-        assertTrue("/proj/src/features/cudnn/commonMain/kotlin/io/github/kotlinmania/candle/cudabackend/cudnn/Cudnn.kt" in written)
-        assertTrue("/proj/src/features/cutile/commonMain/kotlin/io/github/kotlinmania/candle/cudabackend/cutile/Cutile.kt" in written)
-        assertTrue("/proj/src/features/cuda/commonMain/kotlin/io/github/kotlinmania/candle/quantized/cuda/Cuda.kt" in written)
-        assertTrue("/proj/src/features/cuda/commonTest/kotlin/io/github/kotlinmania/candle/quantized/cuda/CudaInlineTests.kt" in written)
-        assertTrue("/proj/src/features/metal/commonMain/kotlin/io/github/kotlinmania/candle/metalbackend/MetalBackendFunctions.kt" in written)
-        assertTrue("/proj/src/features/metal/commonMain/kotlin/io/github/kotlinmania/candle/quantized/metal/Metal.kt" in written)
+        assertTrue("/proj/src/features/accelerate/accelerateMain/kotlin/io/github/kotlinmania/candle/accelerate/Accelerate.kt" in written)
+        assertTrue("/proj/src/features/mkl/mklMain/kotlin/io/github/kotlinmania/candle/mkl/Mkl.kt" in written)
+        assertTrue("/proj/src/features/cuda/cudaMain/kotlin/io/github/kotlinmania/candle/cudabackend/device/Device.kt" in written)
+        assertTrue("/proj/src/features/cudnn/cudnnMain/kotlin/io/github/kotlinmania/candle/cudabackend/cudnn/Cudnn.kt" in written)
+        assertTrue("/proj/src/features/cutile/cutileMain/kotlin/io/github/kotlinmania/candle/cudabackend/cutile/Cutile.kt" in written)
+        assertTrue("/proj/src/features/cuda/cudaMain/kotlin/io/github/kotlinmania/candle/quantized/cuda/Cuda.kt" in written)
+        assertTrue("/proj/src/features/cuda/cudaTest/kotlin/io/github/kotlinmania/candle/quantized/cuda/CudaInlineTests.kt" in written)
+        assertTrue("/proj/src/features/metal/metalMain/kotlin/io/github/kotlinmania/candle/metalbackend/MetalBackendFunctions.kt" in written)
+        assertTrue("/proj/src/features/metal/metalMain/kotlin/io/github/kotlinmania/candle/quantized/metal/Metal.kt" in written)
         assertTrue("/proj/src/common/hostSystemMain/kotlin/io/github/kotlinmania/candle/quantized/tokenizer/Tokenizer.kt" in written)
-        assertTrue("/proj/src/targets/x86_64/commonMain/kotlin/io/github/kotlinmania/candle/cpu/avx/Avx.kt" in written)
-        assertTrue("/proj/src/targets/aarch64/commonMain/kotlin/io/github/kotlinmania/candle/cpu/neon/Neon.kt" in written)
-        assertTrue("/proj/src/targets/wasm32/commonMain/kotlin/io/github/kotlinmania/candle/cpu/simd128/Simd128.kt" in written)
+        assertTrue("/proj/src/targets/x86_64/x86_64Main/kotlin/io/github/kotlinmania/candle/cpu/avx/Avx.kt" in written)
+        assertTrue("/proj/src/targets/aarch64/aarch64Main/kotlin/io/github/kotlinmania/candle/cpu/neon/Neon.kt" in written)
+        assertTrue("/proj/src/targets/wasm32/wasm32Main/kotlin/io/github/kotlinmania/candle/cpu/simd128/Simd128.kt" in written)
     }
 
     @Test
@@ -229,12 +229,12 @@ class CfgPartitionPlannerTest {
         assertEquals(
             "/proj/",
             extractProjectRootPrefixFromKotlinPath(
-                "/proj/src/targets/aarch64/commonMain/kotlin/io/github/kotlinmania/candle/cpu/neon/Neon.kt",
+                "/proj/src/targets/aarch64/aarch64Main/kotlin/io/github/kotlinmania/candle/cpu/neon/Neon.kt",
             ),
         )
         assertEquals(
             "io.github.kotlinmania.candle.metal",
-            inferKotlinPackageName("/proj/src/features/metal/commonMain/kotlin/io/github/kotlinmania/candle/metal/Device.kt"),
+            inferKotlinPackageName("/proj/src/features/metal/metalMain/kotlin/io/github/kotlinmania/candle/metal/Device.kt"),
         )
         assertEquals(
             "tests/tensor_tests.rs",
@@ -297,5 +297,55 @@ class CfgPartitionPlannerTest {
         assertTrue("/proj/src/native/mingw/mingwMain/kotlin/io/github/kotlinmania/osdemo/winimpl/WinImpl.kt" in written)
         assertTrue("/proj/src/native/posix/posixMain/kotlin/io/github/kotlinmania/osdemo/posiximpl/PosixImpl.kt" in written)
         assertTrue("/proj/src/apple/appleMain/kotlin/io/github/kotlinmania/osdemo/appleimpl/AppleImpl.kt" in written)
+    }
+
+    @Test
+    fun rustKotlinPropertiesPartitionOverridesRouteFeatureAndTestsToCustomFolders() {
+        val mergedProps =
+            requireNotNull(
+                parseMergedRustKotlinProperties(
+                    gradlePropsContent = "project.group=io.github.kotlinmania\nproject.namespace=io.github.kotlinmania.demo\n",
+                    rustKotlinPropsContent = "partition.feature.metal=src/apple/metalMain|src/apple/metalTest\n",
+                ),
+            )
+        val sources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    #[cfg(feature = "metal")]
+                    pub mod metal_backend;
+                    """.trimIndent(),
+                "/crate/src/metal_backend.rs" to
+                    """
+                    pub fn has_gpu() -> i32 { 7 }
+                    #[cfg(test)]
+                    mod tests {
+                        #[test]
+                        fn test_gpu() { assert_eq!(has_gpu(), 7); }
+                    }
+                    """.trimIndent(),
+            )
+        val written = linkedMapOf<String, String>()
+        runSingleFileCommand(
+            args = arrayOf("translate", "-r", "-f", "-o", "/proj", "/crate/src"),
+            read = { path -> sources.getValue(path) },
+            readExistingOrNull = { path ->
+                if (path == "/proj/gradle.properties") "project.namespace=io.github.kotlinmania.demo\n" else null
+            },
+            write = { path, content -> written[path] = content },
+            writeForce = { path, content -> written[path] = content },
+            exists = { path -> path in written || path == "/proj/gradle.properties" },
+            isDirectory = { path -> path == "/proj" || path == "/crate/src" },
+            collectRustFiles = { sources.keys.sorted() },
+            report = {},
+            resolveRustKotlinProperties = { mergedProps },
+            resolvePackageProperties = { null },
+            resolveCrateMacroSources = { emptyList() },
+            resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateRawAbiMetadata = { _, _, _, _ -> CrateRawAbiMetadata() },
+        )
+
+        assertTrue("/proj/src/apple/metalMain/kotlin/io/github/kotlinmania/demo/metalbackend/MetalBackend.kt" in written)
+        assertTrue("/proj/src/apple/metalTest/kotlin/io/github/kotlinmania/demo/metalbackend/MetalBackendInlineTests.kt" in written)
     }
 }

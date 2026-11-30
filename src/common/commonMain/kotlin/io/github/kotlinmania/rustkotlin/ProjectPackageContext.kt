@@ -13,6 +13,7 @@ public data class RustKotlinProperties(
     public val projectFfiName: String? = null,
     public val rawAbi: Boolean = false,
     public val finalStructs: Boolean = false,
+    public val partitionDirs: Map<String, Pair<String, String>> = emptyMap(),
 ) {
     public constructor(
         projectGroup: String?,
@@ -28,6 +29,26 @@ public data class RustKotlinProperties(
         projectFfiName = projectFfiName,
         rawAbi = false,
         finalStructs = false,
+        partitionDirs = emptyMap(),
+    )
+
+    public constructor(
+        projectGroup: String?,
+        projectNamespace: String?,
+        projectName: String?,
+        crateNamespaces: Map<String, String>,
+        projectFfiName: String?,
+        rawAbi: Boolean,
+        finalStructs: Boolean,
+    ) : this(
+        projectGroup = projectGroup,
+        projectNamespace = projectNamespace,
+        projectName = projectName,
+        crateNamespaces = crateNamespaces,
+        projectFfiName = projectFfiName,
+        rawAbi = rawAbi,
+        finalStructs = finalStructs,
+        partitionDirs = emptyMap(),
     )
 }
 
@@ -82,6 +103,56 @@ private fun extractCrateNamespaceOverrides(map: Map<String, String>): Map<String
     return overrides
 }
 
+private fun extractPartitionDirOverrides(map: Map<String, String>): Map<String, Pair<String, String>> {
+    val overrides = linkedMapOf<String, Pair<String, String>>()
+    for ((rawKey, rawValue) in map) {
+        val trimmedValue = rawValue.trim()
+        if (trimmedValue.isEmpty()) continue
+        val normalizedKey =
+            when {
+                rawKey == "partition.feature.default" -> "feature.default"
+                rawKey.startsWith("partition.feature.") -> {
+                    val featSlug =
+                        rawKey
+                            .removePrefix("partition.feature.")
+                            .trim()
+                            .lowercase()
+                            .replace('_', '-')
+                    if (featSlug.isEmpty()) null else "feature.$featSlug"
+                }
+                rawKey.startsWith("partition.target.") -> {
+                    val targetName = rawKey.removePrefix("partition.target.").trim().lowercase()
+                    if (targetName.isEmpty()) null else "target.$targetName"
+                }
+                else -> null
+            } ?: continue
+        val sep = trimmedValue.indexOf('|')
+        val pair =
+            if (sep >= 0) {
+                trimmedValue.substring(0, sep).trim().trim('/') to
+                    trimmedValue.substring(sep + 1).trim().trim('/')
+            } else {
+                val cleanBase = trimmedValue.trimEnd('/')
+                if (normalizedKey == "feature.default") {
+                    "$cleanBase/{camel}Main" to "$cleanBase/{camel}Test"
+                } else {
+                    val stemSlug = normalizedKey.substringAfter('.')
+                    val stem =
+                        stemSlug
+                            .split('-')
+                            .filter { it.isNotEmpty() }
+                            .mapIndexed { idx, part ->
+                                if (idx == 0) part else part.replaceFirstChar { it.uppercase() }
+                            }.joinToString("")
+                            .ifEmpty { stemSlug }
+                    "$cleanBase/${stem}Main" to "$cleanBase/${stem}Test"
+                }
+            }
+        overrides[normalizedKey] = pair
+    }
+    return overrides
+}
+
 private fun parseRustKotlinPropertiesFromMap(
     map: Map<String, String>,
     preserveExplicitFfiName: Boolean = false,
@@ -131,6 +202,7 @@ private fun parseRustKotlinPropertiesFromMap(
         projectFfiName = if (isTemplateFfiPlaceholder) null else rawFfiName,
         rawAbi = map.firstNonEmpty("project.rawAbi", "rawAbi")?.equals("true", ignoreCase = true) == true,
         finalStructs = map.firstNonEmpty("project.finalStructs", "finalStructs")?.equals("true", ignoreCase = true) == true,
+        partitionDirs = extractPartitionDirOverrides(map),
     )
 }
 

@@ -917,7 +917,14 @@ private fun executeTranslate(
                 relTextMap[ent.relativePathFromDiscoveryRoot()] = read(ent.inputPath)
             }
             if (enableCfgPartitioning) {
-                partitionPlansByRoot[discRoot] = collectModuleCfgPartitions(relTextMap)
+                val rootProps =
+                    resolveRustKotlinProperties(parsed.classicOutputPath ?: parsed.outputTarget)
+                        ?: resolveRustKotlinProperties(discRoot)
+                partitionPlansByRoot[discRoot] =
+                    collectModuleCfgPartitions(
+                        sourcesByRelPath = relTextMap,
+                        partitionDirOverrides = rootProps?.partitionDirs.orEmpty(),
+                    )
             }
             disabledByRoot[discRoot] =
                 collectCfgDisabledChildModuleRelPrefixes(
