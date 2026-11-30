@@ -678,6 +678,7 @@ private class MacroPatternTokenParser(
  */
 internal class MacroRulesFileExpander(
     definitions: Map<String, MacroRulesDef>,
+    private val qualifiedExports: Map<String, MacroRulesDef> = emptyMap(),
 ) : Fold() {
     private val activeDefinitions: MutableMap<String, MacroRulesDef> = definitions.toMutableMap()
     val macroWrapperSpansByTargetOffset: MutableMap<Int, MutableList<Span>> = linkedMapOf()
@@ -755,6 +756,9 @@ internal class MacroRulesFileExpander(
                 .toString()
                 .removePrefix("r#")
         if (macName == "Token") return null
+        if (segs.size == 2 && (segs.first().ident.toString() in setOf("crate", "\$crate"))) {
+            qualifiedExports[macName]?.let { return it }
+        }
         return activeDefinitions[macName]
     }
 
@@ -912,7 +916,7 @@ internal class MacroRulesFileExpander(
                     }
                 }
             }
-            if (activeDefinitions.isNotEmpty()) {
+            if (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) {
                 val expandedExpr =
                     expandMacroSyntaxRecursive(
                         mac = e.mac,
@@ -1863,23 +1867,24 @@ private class MacroTemplateTokenCursor(
     }
 }
 
-private var crateMacroDefsCache: Map<String, Map<String, MacroRulesDef>> = emptyMap()
+private var crateMacroDefsCache: Map<Pair<String, Boolean>, Map<String, MacroRulesDef>> = emptyMap()
 
-private fun collectExternalMacroDefs(sourceText: String): Map<String, MacroRulesDef> {
+private fun collectExternalMacroDefs(sourceText: String, exportedOnly: Boolean = false): Map<String, MacroRulesDef> {
     if (!sourceText.contains("macro_rules") && !sourceText.contains("macro ")) {
         return emptyMap()
     }
-    crateMacroDefsCache[sourceText]?.let { return it }
+    val cacheKey = sourceText to exportedOnly
+    crateMacroDefsCache[cacheKey]?.let { return it }
     val defs = linkedMapOf<String, MacroRulesDef>()
     val trees = lexRustTokenTrees(sourceText)
     if (trees.isNotEmpty()) {
-        collectMacroRulesFromTokenTrees(trees, defs)
+        MacroDeclarativeTokenScanner(trees, exportedOnly).collectMacroRules(defs)
     }
     val result = defs.toMap()
     if (crateMacroDefsCache.size >= 64) {
-        crateMacroDefsCache = mapOf(sourceText to result)
+        crateMacroDefsCache = mapOf(cacheKey to result)
     } else {
-        crateMacroDefsCache = crateMacroDefsCache + (sourceText to result)
+        crateMacroDefsCache = crateMacroDefsCache + (cacheKey to result)
     }
     return result
 }
@@ -1903,8 +1908,12 @@ public fun extractMacroUseModuleNames(rustSource: String): List<String> {
     return MacroDeclarativeTokenScanner(trees).extractMacroUseModules()
 }
 
+internal fun extractOrdinaryExternalModuleNames(rustSource: String): List<String> =
+    MacroDeclarativeTokenScanner(lexRustTokenTrees(rustSource)).extractOrdinaryExternalModules()
+
 private class MacroDeclarativeTokenScanner(
     trees: List<TokenTree>,
+    private val exportedOnly: Boolean = false,
 ) : RustTokenCursor(trees) {
     fun tryExtractDeclarativeMacro2(skipCfgTest: Boolean): MacroRulesDef? {
         val attrGroups = mutableListOf<List<TokenTree>>()
@@ -1960,8 +1969,10 @@ private class MacroDeclarativeTokenScanner(
             if (identAt(afterVis) == "mod" && trees.getOrNull(afterVis + 1) is TokenTree.Ident) {
                 val modBrace = groupAt(afterVis + 2, Delimiter.Brace)
                 if (modBrace != null) {
-                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true)) {
-                        MacroDeclarativeTokenScanner(modBrace.stream().toList()).collectMacroRules(out)
+                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+                        (!exportedOnly || pendingAttrs.none(::isCfgAttribute))
+                    ) {
+                        MacroDeclarativeTokenScanner(modBrace.stream().toList(), exportedOnly).collectMacroRules(out)
                     }
                     i = afterVis + 3
                     pendingAttrs.clear()
@@ -2001,6 +2012,31 @@ private class MacroDeclarativeTokenScanner(
                     }
                 }
             }
+            i++
+        }
+        return names.distinct()
+    }
+
+    fun extractOrdinaryExternalModules(): List<String> {
+        val names = mutableListOf<String>()
+        val pendingAttrs = mutableListOf<List<TokenTree>>()
+        var i = 0
+        while (i < size) {
+            val afterAttr = consumeAttribute(i, pendingAttrs)
+            if (afterAttr != null) {
+                i = afterAttr
+                continue
+            }
+            val afterVis = copyOptionalPubVisibility(i)
+            if (identAt(afterVis) == "mod" && punctCharAt(afterVis + 2) == ';') {
+                if (pendingAttrs.none { RustTokenCursor(it).identAt(0) in setOf("macro_use", "cfg", "cfg_attr", "path") }) {
+                    cleanIdentAt(afterVis + 1)?.let(names::add)
+                }
+                i = afterVis + 3
+                pendingAttrs.clear()
+                continue
+            }
+            if (punctCharAt(i) == ';' || groupAt(i, Delimiter.Brace) != null) pendingAttrs.clear()
             i++
         }
         return names.distinct()
@@ -2077,7 +2113,11 @@ private class MacroDeclarativeTokenScanner(
         pendingAttrs: List<List<TokenTree>>,
         out: MutableMap<String, MacroRulesDef>,
     ) {
+        val isUnconditionalExport =
+            pendingAttrs.any { RustTokenCursor(it).identAt(0) == "macro_export" } &&
+                pendingAttrs.none(::isCfgAttribute)
         if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+            (!exportedOnly || isUnconditionalExport) &&
             macroName != "offset_of" &&
             macroName !in out &&
             branches.isNotEmpty() &&
@@ -2086,6 +2126,9 @@ private class MacroDeclarativeTokenScanner(
             out[macroName] = MacroRulesDef(macroName, branches)
         }
     }
+
+    private fun isCfgAttribute(tokens: List<TokenTree>): Boolean =
+        RustTokenCursor(tokens).identAt(0) in setOf("cfg", "cfg_attr")
 
     companion object {
         fun endsWithAsPtrCall(rawTrees: List<TokenTree>): Boolean {
@@ -2157,6 +2200,7 @@ internal fun collectHeaderSourceSpans(node: ToTokens): List<Span> {
 internal fun expandFileMacroRules(
     file: File,
     crateMacroSources: List<String> = emptyList(),
+    crateExportedMacroSources: List<String> = emptyList(),
 ): ExpandedFileMacroRules {
     val mergedDefs = linkedMapOf<String, MacroRulesDef>()
     for (macroSrc in crateMacroSources) {
@@ -2165,7 +2209,11 @@ internal fun expandFileMacroRules(
     val fileCollector = MacroRulesCollector(skipCfgTestModules = false, skipBlockLocals = true)
     fileCollector.visitFile(file)
     mergedDefs.putAll(fileCollector.definitions)
-    val expander = MacroRulesFileExpander(mergedDefs)
+    val qualifiedExports = linkedMapOf<String, MacroRulesDef>()
+    for (source in crateExportedMacroSources) {
+        qualifiedExports.putAll(collectExternalMacroDefs(source, exportedOnly = true))
+    }
+    val expander = MacroRulesFileExpander(mergedDefs, qualifiedExports)
     val expandedFile = expander.foldFile(file)
     return ExpandedFileMacroRules(
         file = expandedFile,

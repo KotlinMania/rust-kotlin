@@ -392,6 +392,23 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         val selfKey = pathKey(resolvedFile)
         return collectMacroSourceEntries(inputDir).mapNotNull { (k, v) -> if (k != selfKey) v else null }
     }
+
+    internal fun collectQualifiedExportSources(crateSrcRoot: Node): List<Pair<String, String>> {
+        val root = childNamed(crateSrcRoot, "lib.rs")?.takeIf(::isRegularFile) ?: return emptyList()
+        return extractOrdinaryExternalModuleNames(readText(root)).mapNotNull { mod ->
+            val flat = childNamed(crateSrcRoot, "$mod.rs")?.takeIf(::isRegularFile)
+            val nested = childNamed(crateSrcRoot, mod)?.let { childNamed(it, "mod.rs") }?.takeIf(::isRegularFile)
+            val file =
+                when {
+                    flat != null && nested == null -> flat
+                    flat == null && nested != null -> nested
+                    else -> return@mapNotNull null
+                }
+            val canonical = canonicalize(file)
+            val text = readText(canonical)
+            if ("macro_export" in text) pathKey(canonical) to text else null
+        }
+    }
 }
 
 internal object KmPathFileTreeNavigator : CrateFileTreeNavigator<KmPath>() {
@@ -498,6 +515,7 @@ public data class FileHeaderContext(
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,
+    public val crateExportedMacroSources: List<String> = emptyList(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -575,6 +593,7 @@ internal class BoundedDiskCache<V : Any>(
 }
 
 private val diskMacroSourcesByDirCache = BoundedDiskCache<List<Pair<String, String>>>()
+private val diskExportSourcesByRootCache = BoundedDiskCache<List<Pair<String, String>>>()
 private val diskFlatFileModulesByRootCache = BoundedDiskCache<Set<String>>()
 
 internal fun discoverCrateFlatFileModulesFromDisk(
@@ -599,6 +618,19 @@ internal fun discoverCrateMacroSourcesFromDisk(inputPath: String?): List<String>
             KmPathFileTreeNavigator.collectMacroSourceEntries(inputDir)
         }
     return entries.mapNotNull { (k, v) -> if (k != resolvedFileStr) v else null }
+}
+
+internal fun discoverCrateExportSourcesFromDisk(inputPath: String?): List<String> {
+    if (inputPath.isNullOrBlank()) return emptyList()
+    val path = KmPath(inputPath)
+    if (!isKmRegularFile(path)) return emptyList()
+    val file = SystemFileSystem.resolve(path)
+    val parent = file.parent ?: return emptyList()
+    val (crateSrcRoot, _) = KmPathFileTreeNavigator.findCrateSrcRootAndAncestors(parent)
+    return diskExportSourcesByRootCache
+        .getOrPut(crateSrcRoot.toString()) {
+            KmPathFileTreeNavigator.collectQualifiedExportSources(crateSrcRoot)
+        }.mapNotNull { (key, source) -> if (key == file.toString()) null else source }
 }
 
 public fun inferFileHeaderContext(
@@ -647,6 +679,7 @@ internal fun inferFileHeaderContextWithResolvers(
     resolvePackageProperties: (String?) -> FolderPackageProperties? = ::findNearestPackageProperties,
     resolveCrateMacroSources: (String?) -> List<String> = ::discoverCrateMacroSourcesFromDisk,
     resolveCrateFlatFileModules: (String?, String?) -> Set<String> = ::discoverCrateFlatFileModulesFromDisk,
+    resolveCrateExportSources: (String?) -> List<String> = ::discoverCrateExportSourcesFromDisk,
 ): FileHeaderContext {
     val resolvedDirective =
         if (portLintDirective == "auto") inferPortLintDirectiveFromPaths(inputPath, outputPath) else portLintDirective
@@ -707,6 +740,7 @@ internal fun inferFileHeaderContextWithResolvers(
         projectFfiName = resolvedProps?.projectFfiName,
         portLintDirective = resolvedDirective,
         crateMacroSources = crateMacros,
+        crateExportedMacroSources = resolveCrateExportSources(inputPath),
         crateFlatFileModules = crateFlatModules,
         rawAbiMode = resolvedProps?.rawAbi == true,
         finalClasses = resolvedProps?.finalStructs == true,

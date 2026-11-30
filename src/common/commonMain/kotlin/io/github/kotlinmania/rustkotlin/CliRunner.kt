@@ -1135,6 +1135,7 @@ private fun executeTranslate(
                 projectFfiName = inferredHeader.projectFfiName,
                 portLintDirective = entryDirective,
                 crateMacroSources = inferredHeader.crateMacroSources,
+                crateExportedMacroSources = inferredHeader.crateExportedMacroSources,
                 crateFlatFileModules = inferredHeader.crateFlatFileModules,
                 rawAbiMode = rawAbiMode,
                 finalClasses = finalStructs,

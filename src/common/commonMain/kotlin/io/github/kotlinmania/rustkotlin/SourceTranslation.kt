@@ -37,7 +37,7 @@ internal fun translateRustSourceToKotlinArtifacts(
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext "" to emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
         val flattenedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile

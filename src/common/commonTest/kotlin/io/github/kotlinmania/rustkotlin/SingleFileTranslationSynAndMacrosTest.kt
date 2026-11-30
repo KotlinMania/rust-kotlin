@@ -7,6 +7,62 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 class SingleFileTranslationSynAndMacrosTest {
+    @Test
+    fun candleQualifiedExportExpandsToEarlyReturnWithoutImportingPrivateOrBareMacros() {
+        val errorRs =
+            """
+            #[macro_export]
+            macro_rules! bail {
+                (${'$'}msg:literal ${'$'}(,)?) => {
+                    return Err(${'$'}crate::Error::Msg(format!(${'$'}msg).into()).bt())
+                };
+                (${'$'}err:expr ${'$'}(,)?) => {
+                    return Err(${'$'}crate::Error::Msg(format!(${'$'}err).into()).bt())
+                };
+                (${'$'}fmt:expr, ${'$'}(${'$'}arg:tt)*) => {
+                    return Err(${'$'}crate::Error::Msg(format!(${'$'}fmt, ${'$'}(${'$'}arg)*).into()).bt())
+                };
+            }
+            macro_rules! private_helper { () => { 9231 }; }
+            #[cfg(feature = "other")]
+            #[macro_export]
+            macro_rules! gated_helper { () => { 9232 }; }
+            """.trimIndent()
+        val libRs =
+            """
+            pub mod error;
+            #[cfg(feature = "other")] mod gated;
+            #[macro_use] mod legacy;
+            #[path = "alias.rs"] mod relocated;
+            """.trimIndent()
+        assertEquals(listOf("error"), extractOrdinaryExternalModuleNames(libRs))
+        val source =
+            """
+            pub fn check(flag: bool) -> Result<i32> {
+                if flag { crate::bail!("backward not supported for upsample_bilinear2d") }
+                Ok(0)
+            }
+            pub fn qualified_private() -> i32 { crate::private_helper!() }
+            pub fn qualified_gated() -> i32 { crate::gated_helper!() }
+            pub fn bare() { bail!("not in lexical scope"); }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                source,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.candle.backprop",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.candle",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateExportedMacroSources = listOf(errorRs),
+                ),
+            ).text
+        assertContains(result, "return Result.Err(Error.Msg(\"backward not supported for upsample_bilinear2d\".into()).bt())")
+        assertContains(result, "bail(\"not in lexical scope\")")
+        assertFalse(result.contains("9231"))
+        assertFalse(result.contains("9232"))
+    }
+
     @Test fun synMacrosAndAstEmissionFixesExpandAstStructEnumReturnImplTraitAndCleanKotlin() {
         val synMacrosRs =
             """

@@ -529,7 +529,7 @@ internal fun translateModuleRootIntoFocusedChunks(
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = sessionAllowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
         val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (TranslationSession.sourceLayoutFile == null) TranslationSession.sourceLayoutFile = expandedFile
 
