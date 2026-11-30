@@ -7,6 +7,7 @@ import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 
@@ -257,6 +258,7 @@ internal class CallLoweringContext(
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
+        renderAddressableRawPointerArgument(paramSynTy, unwrappedArg)?.let { return it }
         val innerArgFuncPath = (unwrappedArg as? Expr.Call)?.let { emitter.unwrapParenOrGroupExpr(it.func) as? Expr.Path }
         val innerArgPath = innerArgFuncPath?.path
         val innerArgLastSeg = innerArgPath?.segments?.toList()?.lastOrNull()
@@ -298,6 +300,16 @@ internal class CallLoweringContext(
         } else {
             adapterCoerced
         }
+    }
+
+    private fun renderAddressableRawPointerArgument(paramSynTy: SynType?, arg: Expr): String? {
+        val pointer = paramSynTy as? SynType.Ptr ?: return null
+        val reference = arg as? Expr.Reference ?: return null
+        val wantsMut = pointer.mutability is PointerMutability.Mut
+        if (wantsMut && reference.mutability == null) return null
+        val local = emitter.extractSingleSegmentLocalKotlinName(reference.expr) ?: return null
+        val storage = emitter.currentAddressableLocals[local] ?: return null
+        return if (wantsMut) "$storage.asMutPtr()" else "$storage.asConstPtr()"
     }
 
     private fun resolveExplicitParamParseTarget(
