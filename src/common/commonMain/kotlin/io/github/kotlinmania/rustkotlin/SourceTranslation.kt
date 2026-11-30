@@ -182,6 +182,7 @@ internal class KotlinJ2KEmitter(
     internal var currentIntoSubstitutedTypeParams: Set<String> = emptySet()
     internal var currentIntoSubstitutedParams: Set<String> = emptySet()
     internal var activeGuardBindingSubstitutions: Map<String, String> = emptyMap()
+    internal var activeBlockEnumGlobOwners: List<String> = emptyList()
     internal var activeTypeParamNames: Set<String> = emptySet()
     internal var currentSamNameHint: String? = null
     internal var currentEnclosingFunctionName: String? = null
@@ -940,8 +941,34 @@ private class KotlinFileImportSynthesizer(
     ): List<String> {
         val useImportLines =
             inspector.allUseItems
-                .flatMap { emitter.renderItemUse(it, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines() }
-                .map(String::trim)
+                .flatMap { useItem ->
+                    val renderedLines = emitter.renderItemUse(useItem, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines()
+                    if (useItem in inspector.blockLocalUseItems) {
+                        renderedLines.mapNotNull { line ->
+                            val trimmed = line.trim()
+                            if (trimmed.endsWith(".*")) {
+                                val target = trimmed.removePrefix("import ").removeSuffix(".*").trim()
+                                val ownerSeg = target.substringAfterLast('.')
+                                if (ownerSeg.firstOrNull()?.isUpperCase() == true) {
+                                    val ownerPkg = target.substringBeforeLast('.', missingDelimiterValue = "")
+                                    if ((headerContext.packageName != null && ownerPkg == headerContext.packageName) ||
+                                        ownerSeg in inspector.declaredTypeNames
+                                    ) {
+                                        null
+                                    } else {
+                                        "import $target"
+                                    }
+                                } else {
+                                    trimmed
+                                }
+                            } else {
+                                trimmed
+                            }
+                        }
+                    } else {
+                        renderedLines
+                    }
+                }.map(String::trim)
                 .filter(String::isNotEmpty)
 
         val extraImports = mutableListOf<String>()

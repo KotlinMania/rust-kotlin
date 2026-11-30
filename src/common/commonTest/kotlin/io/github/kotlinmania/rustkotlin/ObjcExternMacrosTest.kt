@@ -181,4 +181,253 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "((T, A) -> R).imp()")
         assertFalse(rendered.contains("fun interface FnCallback"))
     }
+
+    @Test
+    fun genericStandaloneImplConstSkippedAndReceiverlessTraitGenericFnDoesNotEmitUnboundSam() {
+        val source =
+            """
+            pub struct Sel;
+            pub struct AnyObject;
+            pub struct Imp;
+            pub trait Encode {
+                const ENCODING: i32;
+            }
+            pub trait EncodeArguments {
+                const ENCODINGS: &'static [i32];
+                unsafe fn __invoke<R>(msg_send_fn: Imp, receiver: *mut AnyObject, sel: Sel, args: Self) -> R;
+            }
+            impl Encode for i8 {
+                const ENCODING: i32 = 1;
+            }
+            impl EncodeArguments for () {
+                const ENCODINGS: &'static [i32] = &[];
+                unsafe fn __invoke<R>(msg_send_fn: Imp, receiver: *mut AnyObject, sel: Sel, _: Self) -> R {
+                    let msg_send_fn: unsafe extern "C-unwind" fn(*mut AnyObject, Sel) -> R = unsafe {
+                        core::mem::transmute(msg_send_fn)
+                    };
+                    unsafe { msg_send_fn(receiver, sel) }
+                }
+            }
+            impl<A: Encode, B: Encode> EncodeArguments for (A, B) {
+                const ENCODINGS: &'static [i32] = &[A::ENCODING, B::ENCODING];
+                unsafe fn __invoke<R>(msg_send_fn: Imp, receiver: *mut AnyObject, sel: Sel, (a, b): Self) -> R {
+                    let msg_send_fn: unsafe extern "C-unwind" fn(*mut AnyObject, Sel, A, B) -> R = unsafe {
+                        core::mem::transmute(msg_send_fn)
+                    };
+                    unsafe { msg_send_fn(receiver, sel, a, b) }
+                }
+            }
+            """.trimIndent()
+        val rendered = renderSingleKotlinFile(source, objcContext()).text
+        assertContains(rendered, "public val ENCODING: Int = 1")
+        assertContains(rendered, "public val ENCODINGS: List<Int> = listOf()")
+        assertFalse(rendered.contains("ENCODINGS1"))
+        assertFalse(rendered.contains("A.ENCODING"))
+        assertFalse(rendered.contains("fun interface FnCallback"))
+    }
+
+    @Test
+    fun fourAndFourteenElementTupleDestructuringEmitsTypedIndexedBindings() {
+        val source =
+            """
+            pub trait ConvertArguments<Inner> {
+                fn into_arguments(self) -> Inner;
+            }
+            pub fn invoke4<A, B, C, D>((a, b, c, d): (A, B, C, D)) -> (A, B, C, D) {
+                (a, b, c, d)
+            }
+            impl<A, B, C, D> ConvertArguments<(A, B, C, D)> for (A, B, C, D) {
+                fn into_arguments(self) -> (A, B, C, D) {
+                    let (a, b, c, d) = self;
+                    (a, b, c, d)
+                }
+            }
+            pub fn invoke14<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14>(
+                (a, b, c, d, e, f, g, h, i, j, k, l, m, n): (T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14)
+            ) -> T14 {
+                n
+            }
+            """.trimIndent()
+        val rendered = renderSingleKotlinFile(source, objcContext()).text
+        assertContains(rendered, "@Suppress(\"UNCHECKED_CAST\")\n    val a = tupleArg0[0] as A")
+        assertContains(rendered, "@Suppress(\"UNCHECKED_CAST\")\n    val a = this[0] as A")
+        assertContains(rendered, "@Suppress(\"UNCHECKED_CAST\")\n    val n = tupleArg0[13] as T14")
+        assertFalse(rendered.contains("val (a, b, c, d)"))
+        assertFalse(rendered.contains("val (a, b, c, d, e, f, g, h, i, j, k, l, m, n)"))
+    }
+
+    @Test
+    fun blockLocalEnumGlobQualifiesVariantsWithoutShadowingKotlinBuiltins() {
+        val sources =
+            mapOf(
+                "lib.rs" to "pub mod helper;\npub mod user;",
+                "helper.rs" to
+                    """
+                    pub enum Primitive {
+                        Int,
+                        String,
+                        Char,
+                    }
+                    impl Primitive {
+                        pub fn to_code(self) -> i32 { 0 }
+                    }
+                    pub enum Helper<E> {
+                        Primitive(Primitive),
+                        BitField(u8, Option<(u64, E)>),
+                        NoneInvalid,
+                    }
+                    pub fn helper_cmp(h: Helper<i32>) -> i32 {
+                        use Helper::*;
+                        match h {
+                            Primitive(p) => p.to_code(),
+                            BitField(size, None) => size as i32,
+                            BitField(size, Some((off, _))) => (size as i32) + (off as i32),
+                            NoneInvalid => 0,
+                        }
+                    }
+                    pub fn prim_kind(p: Primitive) -> i32 {
+                        use Primitive::*;
+                        match p {
+                            Int => 1,
+                            String => 2,
+                            Char => 3,
+                        }
+                    }
+                    """.trimIndent(),
+                "user.rs" to
+                    """
+                    use crate::helper::{Helper, Primitive};
+                    pub fn use_helper(h: Helper<i32>) -> i32 {
+                        use Helper::*;
+                        match h {
+                            Primitive(_) => 1,
+                            BitField(sz, None) => sz as i32,
+                            BitField(sz, Some(_)) => sz as i32,
+                            NoneInvalid => 0,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val written =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.sample",
+                        "-o",
+                        "proj/src/common/commonMain/kotlin/io/github/kotlinmania/sample",
+                        "crate/src",
+                    ),
+                sources = sources.mapKeys { "crate/src/${it.key}" },
+                dirRoot = "crate/src",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.sample",
+                        projectName = "sample-kotlin",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        val helperKt = written.entries.first { it.key.endsWith("/Helper.kt") }.value
+        val userKt = written.entries.first { it.key.endsWith("/User.kt") }.value
+        assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Primitive.*"))
+        assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
+        assertFalse(userKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
+        assertContains(helperKt, "is Helper.Primitive<*>")
+        assertContains(helperKt, "is Helper.BitField<*>")
+        assertContains(helperKt, "val (size, _) =")
+        assertContains(userKt, "is Helper.BitField<*>")
+        assertContains(userKt, "val (sz, _) =")
+    }
+
+    @Test
+    fun crossFileTransparentNewtypesAndFnAliasBridgeCleanlyInFfiActuals() {
+        val sources =
+            mapOf(
+                "lib.rs" to "pub mod runtime;\npub mod ffi;",
+                "runtime/mod.rs" to
+                    """
+                    use core::ffi::c_void;
+                    use core::ptr::NonNull;
+                    pub type Imp = unsafe extern "C-unwind" fn();
+                    #[repr(transparent)]
+                    pub struct Sel {
+                        ptr: NonNull<c_void>,
+                    }
+                    pub mod bool_mod {
+                        mod inner {
+                            pub(crate) type BOOL = bool;
+                        }
+                        #[repr(transparent)]
+                        pub struct Bool {
+                            value: inner::BOOL,
+                        }
+                    }
+                    """.trimIndent(),
+                "ffi/class.rs" to
+                    """
+                    use core::ffi::c_char;
+                    use crate::runtime::{Imp, Sel};
+                    use crate::runtime::bool_mod::Bool;
+                    pub struct AnyClass;
+                    pub struct Method;
+                    extern "C" {
+                        pub fn class_getClassMethod(cls: *const AnyClass, name: Sel) -> *const Method;
+                        pub fn class_respondsToSelector(cls: *const AnyClass, sel: Sel) -> Bool;
+                        pub fn class_addMethod(cls: *mut AnyClass, name: Sel, imp: Imp, types: *const c_char) -> Bool;
+                        pub fn class_replaceMethod(cls: *mut AnyClass, name: Sel, imp: Imp, types: *const c_char) -> Option<Imp>;
+                        pub fn sel_registerName(name: *const c_char) -> Sel;
+                    }
+                    """.trimIndent(),
+            )
+        val written =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.objc2",
+                        "-o",
+                        "proj/src/common/commonMain/kotlin/io/github/kotlinmania/objc2",
+                        "crate/src",
+                    ),
+                sources = sources.mapKeys { "crate/src/${it.key}" },
+                dirRoot = "crate/src",
+                metadataStripPrefix = "crate/src/",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.objc2",
+                        projectName = "objc2-kotlin",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        projectFfiName = "Objc2",
+                    ),
+            )
+        val nativeActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassNativeActuals.kt") }?.value
+                ?: error("Missing ClassNativeActuals.kt in ${written.keys}")
+        val jvmActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJvmActuals.kt") }?.value
+                ?: error("Missing ClassJvmActuals.kt in ${written.keys}")
+        val jsActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJsActuals.kt") }?.value
+                ?: error("Missing ClassJsActuals.kt in ${written.keys}")
+        val cHeader =
+            written.entries.firstOrNull { it.key.endsWith("ffi_cls_class_wrapper.h") }?.value
+                ?: error("Missing ffi_cls_class_wrapper.h in ${written.keys}")
+
+        assertContains(cHeader, "bool objc2FfiClsClassClassRespondsToSelector")
+        assertContains(cHeader, "void* objc2FfiClsClassClassGetClassMethod(void* cls, void* name);")
+        assertContains(nativeActuals, "name.ptr.rawAddress.toCPointer<ByteVar>()")
+        assertContains(nativeActuals, "Bool(objc2FfiClsClassClassRespondsToSelector")
+        assertContains(nativeActuals, "Sel(NonNull.newUnchecked(MutPtr(objc2FfiClsClassSelRegisterName")
+        assertContains(nativeActuals, "run { objc2FfiClsClassClassReplaceMethod")
+        assertContains(jvmActuals, "sel.ptr.rawAddress")
+        assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassClassAddMethod")
+        assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassClassRespondsToSelector")
+        assertFalse(nativeActuals.contains("= \n    Bool()"))
+    }
 }

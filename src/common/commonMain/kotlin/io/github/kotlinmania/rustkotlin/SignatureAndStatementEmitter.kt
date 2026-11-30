@@ -1326,6 +1326,69 @@ internal fun KotlinJ2KEmitter.isSingleCallExternForwardingWrapper(sig: Signature
     return !visitor.matched
 }
 
+internal fun KotlinJ2KEmitter.resolveTupleElementSynTypes(synType: SynType?): List<SynType>? {
+    val rawUnwrapped = synType?.let(::unwrapSynType) ?: return null
+    val resolved =
+        if (rawUnwrapped is SynType.Path &&
+            rawUnwrapped.qself == null &&
+            rawUnwrapped.path.isIdent("Self") &&
+            currentStandaloneImplSelfSynType != null
+        ) {
+            unwrapSynType(currentStandaloneImplSelfSynType!!)
+        } else {
+            rawUnwrapped
+        }
+    return (resolved as? SynType.Tuple)?.elems?.toList()
+}
+
+internal fun KotlinJ2KEmitter.appendLargeTupleIndexedBindings(
+    elems: List<Pat>,
+    receiverExpr: String,
+    elemSynTys: List<SynType>?,
+    innerIndent: String,
+    selfTypeName: String?,
+    block: Block?,
+    out: MutableList<String>,
+) {
+    for ((idx, elemPat) in elems.withIndex()) {
+        val inner = unwrapTransparentPat(elemPat)
+        if (inner is Pat.Wild || inner is Pat.Rest) continue
+        if (inner is Pat.Ident && inner.ident.toString().removePrefix("r#") == "_") continue
+        val elemSynTy = elemSynTys?.getOrNull(idx)
+        val elemTy =
+            elemSynTy
+                ?.let { renderType(it, selfTypeName) }
+                ?.takeIf { it.isNotEmpty() && it != "Any?" && it != "Any" && it != "_" }
+        val needsSuppress = elemTy != null && (elemTy in activeTypeParamNames || '<' in elemTy)
+        val accessExpr = "$receiverExpr[$idx]${if (elemTy != null) " as $elemTy" else ""}"
+        if (inner is Pat.Ident && inner.subpat == null) {
+            val raw = inner.ident.toString().removePrefix("r#")
+            val isMut = isMutablePattern(elemPat) || (block != null && blockReassignsIdent(block, raw))
+            val ktName = bindScopedValueIdent(raw, inner.ident.span(), isMut)
+            if (elemTy != null) {
+                currentTypedLocals = currentTypedLocals + (ktName to elemTy)
+                if (elemTy.endsWith("?")) currentNullableLocals = currentNullableLocals + ktName
+            }
+            if (needsSuppress) out += "$innerIndent@Suppress(\"UNCHECKED_CAST\")"
+            val kw = if (isMut) "var" else "val"
+            out += "$innerIndent$kw $ktName = $accessExpr"
+        } else {
+            val tmp = scopeBuilder.bindLocal("_elem", "tupleElem$idx", inner.span()).kotlinName
+            if (needsSuppress) out += "$innerIndent@Suppress(\"UNCHECKED_CAST\")"
+            out += "${innerIndent}val $tmp = $accessExpr"
+            if (elemTy != null) {
+                currentTypedLocals = currentTypedLocals + (tmp to elemTy)
+                if (elemTy.endsWith("?")) currentNullableLocals = currentNullableLocals + tmp
+            }
+            if (block != null) {
+                appendDestructuredParamLines(elemPat, tmp, innerIndent, selfTypeName, block, out, elemSynTy)
+            } else {
+                out += extractMatchArmBindings(elemPat, tmp, innerIndent, selfTypeName, bindToScope = true)
+            }
+        }
+    }
+}
+
 private fun KotlinJ2KEmitter.appendDestructuredParamLines(
     pat: Pat,
     paramKt: String,
@@ -1333,6 +1396,7 @@ private fun KotlinJ2KEmitter.appendDestructuredParamLines(
     selfTypeName: String?,
     block: Block,
     out: MutableList<String>,
+    paramSynType: SynType? = null,
 ) {
     fun appendRenderedPatternFallback(targetPat: Pat) {
         val (patText, _) = renderLocalPattern(targetPat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
@@ -1359,10 +1423,13 @@ private fun KotlinJ2KEmitter.appendDestructuredParamLines(
         }
         is Pat.Tuple -> {
             val elems = unwrapped.elems.toList()
-            if (elems.size == 1) {
-                appendDestructuredParamLines(elems[0], paramKt, innerIndent, selfTypeName, block, out)
-            } else {
-                appendRenderedPatternFallback(unwrapped)
+            val elemSynTys = resolveTupleElementSynTypes(paramSynType)
+            when {
+                elems.size == 1 ->
+                    appendDestructuredParamLines(elems[0], paramKt, innerIndent, selfTypeName, block, out, elemSynTys?.firstOrNull())
+                elems.size > 12 || (elems.size > 3 && elemSynTys != null) ->
+                    appendLargeTupleIndexedBindings(elems, paramKt, elemSynTys, innerIndent, selfTypeName, block, out)
+                else -> appendRenderedPatternFallback(unwrapped)
             }
         }
         is Pat.Struct -> {
@@ -1489,7 +1556,15 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                     shadows += "${innerIndent}var $shadowKt = $ktName"
                 }
             } else if (rawParam == null) {
-                appendDestructuredParamLines(arg.patType.pat, extractParamName(arg.patType.pat, paramIdx), innerIndent, selfTypeName, block, shadows)
+                appendDestructuredParamLines(
+                    arg.patType.pat,
+                    extractParamName(arg.patType.pat, paramIdx),
+                    innerIndent,
+                    selfTypeName,
+                    block,
+                    shadows,
+                    paramSynType = arg.patType.ty,
+                )
             }
             paramIdx++
         }

@@ -447,6 +447,11 @@ private class ScannerAttrGroupInspector(
         return pack
     }
 
+    fun hasReprTransparent(): Boolean =
+        reprBodies().any { inner ->
+            (0 until inner.size).any { idx -> inner.identAt(idx) == "transparent" }
+        }
+
     fun extractEnumReprKind(
         rawAbiMode: Boolean,
         defaultKind: String = "U32",
@@ -738,18 +743,35 @@ internal class ModuleTokenTreeScanner(
                             subpkg = subpkg,
                             isUnion = isUnion,
                         )
+                    val attrInspector = ScannerAttrGroupInspector(pendingAttrs)
                     if (parsedFields.isNotEmpty()) {
                         val decl =
                             RawRecordTokenDecl(
                                 subpkg = subpkg,
                                 ktName = ktType,
                                 isUnion = isUnion,
-                                packAlign = ScannerAttrGroupInspector(pendingAttrs).extractReprPackAlign(),
+                                packAlign = attrInspector.extractReprPackAlign(),
                                 fields = parsedFields,
                             )
                         val scopedKey = if (subpkg.isEmpty()) ktType else "$subpkg.$ktType"
                         sink.recordDecls.putIfMissing(scopedKey, decl)
                         sink.recordDeclsBySimple.putIfMissing(ktType, decl)
+                        if (!isUnion && attrInspector.hasReprTransparent()) {
+                            val nonPhantom =
+                                parsedFields.filterNot { field ->
+                                    RustTypeSliceInspector(field.typeTokens).extractLeadingPathIdents(0).first.lastOrNull() == "PhantomData"
+                                }
+                            if (nonPhantom.size == 1) {
+                                val onlyField = nonPhantom[0]
+                                sink.transparentNewtypeDecls +=
+                                    RawTransparentNewtypeDecl(
+                                        subpkg = subpkg,
+                                        ktName = ktType,
+                                        fieldKtName = onlyField.ktName,
+                                        typeTokens = onlyField.typeTokens,
+                                    )
+                            }
+                        }
                     }
                 }
             } else if (bodyGroup != null) {
@@ -1288,11 +1310,9 @@ internal class RustItemHeaderTokenScanner(
             if (ktVar.isEmpty()) continue
             val payloadDelim = clauseCursor.groupAt(1)?.delimiter()
             val hasPayload = payloadDelim == Delimiter.Parenthesis || payloadDelim == Delimiter.Brace
-            if (!hasPayload || typeArity > 0) {
-                out.putIfMissing("$ktEnum.$ktVar", typeArity)
-                if (subpkg.isNotEmpty()) {
-                    out.putIfMissing("$subpkg.$ktEnum.$ktVar", typeArity)
-                }
+            out.putIfMissing("$ktEnum.$ktVar", typeArity)
+            if (subpkg.isNotEmpty()) {
+                out.putIfMissing("$subpkg.$ktEnum.$ktVar", typeArity)
             }
             if (!hasPayload && typeArity > 0) {
                 unitEnumVariants += "$ktEnum.$ktVar"

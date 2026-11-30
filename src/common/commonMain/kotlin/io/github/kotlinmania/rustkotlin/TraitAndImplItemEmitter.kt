@@ -310,6 +310,14 @@ private class ImplBlockMemberEmitter(
             if (implItemHasDocOnlyCfg(implItem)) continue
             when (implItem) {
                 is ImplItem.Const -> {
+                    if (asTopLevelExtension && !routeStaticsAndConstsToCompanion) {
+                        val implGenericNames =
+                            emitter.collectGenericTypeParamNames(implGenerics) +
+                                emitter.collectGenericConstParamNames(implGenerics)
+                        if (implGenericNames.isNotEmpty() || "->" in selfTypeName || selfTypeName in emitter.activeTypeParamNames) {
+                            continue
+                        }
+                    }
                     val targetList = if (routeStaticsAndConstsToCompanion) companionMembers else instanceMembers
                     val targetSigs = if (routeStaticsAndConstsToCompanion) companionSignatures else instanceSignatures
                     targetList += emitter.renderImplItemConst(implItem, companionIndent, selfTypeName, targetSigs, isLocalItem = isLocalItem)
@@ -1058,18 +1066,20 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
                 val rawFnName = tFn.sig.cleanFnName()
                 val implFn = implFnsByRawName[rawFnName] ?: return@mapNotNull null
                 val sigHeader =
-                    withSignatureInspectionDefScope {
-                        renderFunctionSignature(
-                            sig = implFn.sig,
-                            visPrefix = "public ",
-                            openPrefix = "",
-                            selfTypeName = concreteSelfType,
-                            ownerGenerics = null,
-                            scopeSignatures = companionSigs,
-                            isInterfaceMethod = false,
-                            isCompanionMember = true,
-                            fnBlock = implFn.block,
-                        )
+                    withGenericParamScope(implFn.sig.generics) {
+                        withSignatureInspectionDefScope {
+                            renderFunctionSignature(
+                                sig = implFn.sig,
+                                visPrefix = "public ",
+                                openPrefix = "",
+                                selfTypeName = concreteSelfType,
+                                ownerGenerics = null,
+                                scopeSignatures = companionSigs,
+                                isInterfaceMethod = false,
+                                isCompanionMember = true,
+                                fnBlock = implFn.block,
+                            )
+                        }
                     } ?: return@mapNotNull null
                 val ktFnName = rustFunctionIdentToKotlin(implFn.sig.ident.toString())
                 val targetCall =
@@ -1459,20 +1469,22 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
             val fnKt = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
             implFnKtNames += fnKt
             val sigHeader =
-                withSignatureInspectionDefScope {
-                    renderFunctionSignature(
-                        sig = implItem.sig,
-                        visPrefix = "public ",
-                        openPrefix = "override ",
-                        selfTypeName = selfTypeRendered,
-                        ownerGenerics = item.generics,
-                        implGenerics = null,
-                        scopeSignatures = adapterSigs,
-                        isInterfaceMethod = false,
-                        asTopLevelExtension = false,
-                        isCompanionMember = false,
-                        fnBlock = null,
-                    )
+                withGenericParamScope(implItem.sig.generics) {
+                    withSignatureInspectionDefScope {
+                        renderFunctionSignature(
+                            sig = implItem.sig,
+                            visPrefix = "public ",
+                            openPrefix = "override ",
+                            selfTypeName = selfTypeRendered,
+                            ownerGenerics = item.generics,
+                            implGenerics = null,
+                            scopeSignatures = adapterSigs,
+                            isInterfaceMethod = false,
+                            asTopLevelExtension = false,
+                            isCompanionMember = false,
+                            fnBlock = null,
+                        )
+                    }
                 } ?: continue
             val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
             adapterMethods += "$indent    $sigHeader = this.value.$fnKt(${forwardArgs.joinToString(", ")})"
@@ -1486,20 +1498,22 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
             currentStandaloneImplTraitPath = traitPath
             val extHeader =
                 try {
-                    withSignatureInspectionDefScope {
-                        renderFunctionSignature(
-                            sig = tItem.sig,
-                            visPrefix = adapterVis,
-                            openPrefix = "",
-                            selfTypeName = selfTypeRendered,
-                            ownerGenerics = item.generics,
-                            implGenerics = item.generics,
-                            scopeSignatures = scopeSignatures,
-                            isInterfaceMethod = false,
-                            asTopLevelExtension = true,
-                            isCompanionMember = false,
-                            fnBlock = null,
-                        )
+                    withGenericParamScope(tItem.sig.generics) {
+                        withSignatureInspectionDefScope {
+                            renderFunctionSignature(
+                                sig = tItem.sig,
+                                visPrefix = adapterVis,
+                                openPrefix = "",
+                                selfTypeName = selfTypeRendered,
+                                ownerGenerics = item.generics,
+                                implGenerics = item.generics,
+                                scopeSignatures = scopeSignatures,
+                                isInterfaceMethod = false,
+                                asTopLevelExtension = true,
+                                isCompanionMember = false,
+                                fnBlock = null,
+                            )
+                        }
                     }
                 } finally {
                     currentStandaloneImplTraitPath = null

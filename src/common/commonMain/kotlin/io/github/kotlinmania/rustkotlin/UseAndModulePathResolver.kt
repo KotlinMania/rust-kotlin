@@ -101,6 +101,21 @@ internal fun KotlinJ2KEmitter.resolveExternalDepReexportPkg(
         val extCandidates = headerContext.externalCrateSymbolPackages[depCrate]?.get(symKt) ?: continue
         matchExternalSymbolPackage(depCrate, depNs, explicitModule, extCandidates)?.let { return "$it.$symKt" }
     }
+    if (nsPrefix != null && explicitModule.isNotEmpty()) {
+        val targetPkgPrefix = "$nsPrefix.$explicitModule"
+        for ((depCrate, rawDepNs) in headerContext.crateNamespaces) {
+            val depNs = rawDepNs.trim().removeSuffix(".")
+            if (depNs.isEmpty() || depNs == nsPrefix) continue
+            val modUnderDep =
+                when {
+                    targetPkgPrefix == depNs -> ""
+                    targetPkgPrefix.startsWith("$depNs.") -> targetPkgPrefix.removePrefix("$depNs.")
+                    else -> continue
+                }
+            val extCandidates = headerContext.externalCrateSymbolPackages[depCrate]?.get(symKt) ?: continue
+            matchExternalSymbolPackage(depCrate, depNs, modUnderDep, extCandidates)?.let { return "$it.$symKt" }
+        }
+    }
     return null
 }
 

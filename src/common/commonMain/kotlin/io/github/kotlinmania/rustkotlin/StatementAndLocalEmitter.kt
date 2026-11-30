@@ -271,7 +271,24 @@ private class BlockEmissionScope(
                         }
                     }
                 }
-                is Item.Use -> emitter.registerUseItemInScope(stmtItem)
+                is Item.Use -> {
+                    emitter.registerUseItemInScope(stmtItem)
+                    val leaves = mutableListOf<UseLeaf>()
+                    collectUseLeaves(stmtItem.tree, emptyList(), leaves)
+                    val localEnumOwners =
+                        leaves.mapNotNull { leaf ->
+                            val segs = leaf.segments
+                            if (segs.size >= 2 && segs.last() == "*") {
+                                val rawOwner = segs[segs.lastIndex - 1].removePrefix("r#")
+                                if (rawOwner.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(rawOwner) else null
+                            } else {
+                                null
+                            }
+                        }
+                    if (localEnumOwners.isNotEmpty()) {
+                        emitter.activeBlockEnumGlobOwners = emitter.activeBlockEnumGlobOwners + localEnumOwners
+                    }
+                }
                 is Item.ItemType -> {
                     val ktAlias = rustTypeIdentToKotlin(stmtItem.ident.toString())
                     if (ktAlias !in prevBlockLocalTypeAliases) {
@@ -370,6 +387,7 @@ private class BlockEmissionScope(
         val prevFnParamNumericKinds = emitter.currentFunctionParamNumericKinds
         val prevLocalBlockItems = emitter.activeLocalBlockItems
         val prevLocalForeignRenames = emitter.activeLocalForeignFnRenames
+        val prevBlockEnumGlobOwners = emitter.activeBlockEnumGlobOwners
         val blockEntryExpectedKind = emitter.currentExpectedNumericKind
         val blockEntryTailExpectsUnitResultOk = emitter.currentTailExpectsUnitResultOk
         val blockEntryExpectedParseTarget = emitter.currentExpectedParseTargetType
@@ -418,6 +436,7 @@ private class BlockEmissionScope(
             emitter.currentFunctionParamNumericKinds = prevFnParamNumericKinds
             emitter.activeLocalBlockItems = prevLocalBlockItems
             emitter.activeLocalForeignFnRenames = prevLocalForeignRenames
+            emitter.activeBlockEnumGlobOwners = prevBlockEnumGlobOwners
             emitter.scopeBuilder.exitCompr()
         }
     }
@@ -1390,6 +1409,24 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     if (unwrappedPat is Pat.TupleStruct && diverge == null) {
         renderTupleStructDestructuringLocal(unwrappedPat, initExpr, rhs, local.nonDrainingSpan(), indent, selfTypeName)?.let { return it }
     }
+    if (unwrappedPat is Pat.Tuple && diverge == null) {
+        val elems = unwrappedPat.elems.toList()
+        if (elems.size > 3) {
+            val tupleSynTy =
+                (pat as? Pat.TypeAscription)?.ty
+                    ?: if (singlePlainPathCleanIdent(unwrappedInitExpr) == "self") currentStandaloneImplSelfSynType else null
+            val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
+            if (elems.size > 12 || elemSynTys != null) {
+                val rhsTrimmed = rhs.trim()
+                val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
+                val lines = mutableListOf<String>()
+                val receiverVar =
+                    bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tuple", "tupleVal", local.nonDrainingSpan(), indent, lines)
+                appendLargeTupleIndexedBindings(elems, receiverVar, elemSynTys, indent, selfTypeName, block = null, out = lines)
+                return lines.joinToString("\n")
+            }
+        }
+    }
     val divergeBody =
         diverge?.expr?.let { divergeExpr ->
             if (divergeExpr is Expr.BlockExpr) {
@@ -1970,7 +2007,9 @@ internal fun KotlinJ2KEmitter.collectPatternBindingNames(
     when (pat) {
         is Pat.Ident -> {
             val raw = pat.ident.toString().removePrefix("r#")
-            if (raw != "_") {
+            if (raw == "None" && !inspector.hasLocalNoneVariant) {
+                out += "_"
+            } else if (raw != "_") {
                 out +=
                     when {
                         raw.first().isUpperCase() -> rustTypeIdentToKotlin(raw)

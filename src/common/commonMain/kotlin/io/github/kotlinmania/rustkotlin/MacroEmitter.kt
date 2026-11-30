@@ -2220,6 +2220,11 @@ private class ExprPathResolutionEmitter(
                                     .firstOrNull { it.endsWith(".$ktSym") && '.' in it }
                                     ?.substringBeforeLast('.')
                         if (ownerEnum != null && ownerEnum !in emitter.activeTypeParamNames) "$ownerEnum.$ktSym" else ktSym
+                    } else if (isSingleSegment &&
+                        emitter.activeBlockEnumGlobOwners.isNotEmpty() &&
+                        (ktSym !in inspector.declaredTypeNames || asCallee || arguments !is PathArguments.None)
+                    ) {
+                        emitter.findActiveBlockEnumGlobOwner(ktSym)?.let { blockOwner -> "$blockOwner.$ktSym" } ?: ktSym
                     } else {
                         ktSym
                     }

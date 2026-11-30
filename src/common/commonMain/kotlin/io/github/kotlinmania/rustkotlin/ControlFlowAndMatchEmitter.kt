@@ -976,10 +976,12 @@ internal class MatchArmBindingExtractor(
             elems.mapIndexed { idx, sub ->
                 val rawSubIdent = emitter.extractRawParamIdent(sub)
                 val isUnusedSub =
-                    rawSubIdent != null &&
-                        rawSubIdent.startsWith("_") &&
-                        usedBodyIdents != null &&
-                        rawSubIdent !in usedBodyIdents
+                    (
+                        rawSubIdent != null &&
+                            rawSubIdent.startsWith("_") &&
+                            usedBodyIdents != null &&
+                            rawSubIdent !in usedBodyIdents
+                    ) || (rawSubIdent == "None" && !emitter.inspector.hasLocalNoneVariant)
                 if (!isUnusedSub && (sub is Pat.Ident || sub is Pat.Reference || sub is Pat.TypeAscription)) {
                     val subNames =
                         if (mutableVariantWriteback && bindToScope && rawSubIdent != null && rawSubIdent != "_" && !rawSubIdent.first().isUpperCase()) {
@@ -2459,12 +2461,32 @@ internal fun KotlinJ2KEmitter.resolveScrutineeRenderedType(
     return if (fallbackToSelf) selfTypeName else null
 }
 
+internal fun KotlinJ2KEmitter.enumOwnerContainsVariant(
+    ownerEnumKt: String,
+    variantKt: String,
+): Boolean =
+    inspector.enumVariantsByOwner[ownerEnumKt]?.contains(variantKt) == true ||
+        "$ownerEnumKt.$variantKt" in inspector.enumVariantFieldTypes ||
+        "$ownerEnumKt.$variantKt" in headerContext.crateEnumVariantTypeArity ||
+        scopedAbiKeysForRenderedType("$ownerEnumKt.$variantKt").any { it in headerContext.crateEnumVariantTypeArity } ||
+        "$ownerEnumKt.$variantKt" in headerContext.externalEnumVariantTypeArity
+
+internal fun KotlinJ2KEmitter.findActiveBlockEnumGlobOwner(variantKt: String): String? =
+    activeBlockEnumGlobOwners.asReversed().firstOrNull { owner ->
+        enumOwnerContainsVariant(owner, variantKt)
+    }
+
 internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
     variantType: String,
     subjectText: String,
     selfTypeName: String?,
 ): String {
     if ('.' in variantType) return variantType
+    if (activeBlockEnumGlobOwners.isNotEmpty()) {
+        findActiveBlockEnumGlobOwner(variantType)?.let { blockOwner ->
+            return "$blockOwner.$variantType"
+        }
+    }
     val scrutineeBase =
         resolveScrutineeRenderedType(subjectText, selfTypeName)
             ?.simpleKotlinTypeName()

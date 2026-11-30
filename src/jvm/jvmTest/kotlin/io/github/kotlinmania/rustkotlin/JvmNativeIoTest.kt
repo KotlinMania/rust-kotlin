@@ -88,6 +88,47 @@ class JvmNativeIoTest {
     }
 
     @Test
+    fun discoverExternalCrateAbiFromDiskFallsBackToGradlePropertiesForSubpackageCrate() {
+        val base = prepareScratchDir()
+        val suffix = randomLong().toULong().toString()
+        val repoRoot = base.resolve("gradle-props-$suffix")
+        val encodeDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/objc2/encode/encoding")
+        val runtimeDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/objc2/runtime")
+        val gradlePropsPath = repoRoot.resolve("gradle.properties").toString()
+        val encodingKtPath = encodeDir.resolve("Encoding.kt").toString()
+        val anchorPath = runtimeDir.resolve("RuntimeStructs.kt").toString()
+        val crateNamespaces = mapOf("objc2Encode" to "io.github.kotlinmania.objc2.encode")
+        try {
+            listOf(encodeDir, runtimeDir).forEach { dir ->
+                SystemFileSystem.createDirectories(dir, mustCreate = false)
+            }
+            writeOverwrite(
+                gradlePropsPath,
+                "project.namespace=io.github.kotlinmania.objc2\ncrate.objc2_encode=io.github.kotlinmania.objc2.encode\n",
+            )
+            writeOverwrite(
+                encodingKtPath,
+                "package io.github.kotlinmania.objc2.encode.encoding\npublic sealed class Encoding\n",
+            )
+            writeOverwrite(
+                anchorPath,
+                "package io.github.kotlinmania.objc2.runtime\npublic class AnyObject\n",
+            )
+
+            val scan = discoverExternalCrateAbiFromDisk(anchorPath, crateNamespaces)
+            val encodeSyms = scan.symbolPackages["objc2Encode"].orEmpty()
+            assertEquals(
+                listOf("io.github.kotlinmania.objc2.encode.encoding"),
+                encodeSyms["Encoding"],
+            )
+        } finally {
+            listOf(encodingKtPath, anchorPath, gradlePropsPath).forEach { path ->
+                SystemFileSystem.delete(KmPath(path), mustExist = false)
+            }
+        }
+    }
+
+    @Test
     fun discoverExternalCrateAbiFromDiskFindsMultiCrateSymbolsAndInvalidatesOnNewFiles() {
         val base = prepareScratchDir()
         val suffix = randomLong().toULong().toString()

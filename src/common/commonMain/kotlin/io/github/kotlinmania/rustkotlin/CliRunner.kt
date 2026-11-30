@@ -1216,6 +1216,8 @@ private fun executeTranslate(
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
                 crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,
+                crateTransparentNewtypes = crateMetadata.transparentNewtypes,
+                crateFnPtrTypeAliases = crateMetadata.fnPtrTypeAliases,
                 externalCrateSymbolPackages = externalCrateMeta.symbolPackages,
                 externalCrateTwoFieldResultFns = externalCrateMeta.twoFieldResultFns,
                 externalCrateNullableReturnFns = externalCrateMeta.nullableReturnFns,

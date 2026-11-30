@@ -546,7 +546,9 @@ internal class CrateSymbolInspector(
     val referencedPathPrefixTypeIdents: MutableSet<String> = linkedSetOf()
     val ffiReferencedTypeNames: MutableSet<String> = linkedSetOf()
     val allUseItems: MutableList<Item.Use> = mutableListOf()
+    val blockLocalUseItems: MutableSet<Item.Use> = linkedSetOf()
     val enumVariantSimpleNames: MutableSet<String> = linkedSetOf()
+    val enumVariantsByOwner: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val importedEnumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val cLikeReprEnumsByName: MutableMap<String, Item.Enum> = linkedMapOf()
     var hasImportedEnumGlob: Boolean = false
@@ -573,8 +575,12 @@ internal class CrateSymbolInspector(
         localInlineModuleNames.addAll(other.localInlineModuleNames)
         localExternalModuleNames.addAll(other.localExternalModuleNames)
         allUseItems.addAll(other.allUseItems)
+        blockLocalUseItems.addAll(other.blockLocalUseItems)
         enumTypeNames.addAll(other.enumTypeNames)
         enumVariantSimpleNames.addAll(other.enumVariantSimpleNames)
+        for ((owner, variants) in other.enumVariantsByOwner) {
+            enumVariantsByOwner.getOrPut(owner) { linkedSetOf() }.addAll(variants)
+        }
         importedEnumVariantSimpleNames.addAll(other.importedEnumVariantSimpleNames)
         cLikeReprEnumsByName.putAll(other.cLikeReprEnumsByName)
         ffiReferencedTypeNames.addAll(other.ffiReferencedTypeNames)
@@ -894,6 +900,9 @@ internal class CrateSymbolInspector(
 
     override fun visitItemUse(i: Item.Use) {
         allUseItems += i
+        if (blockDepth > 0) {
+            blockLocalUseItems += i
+        }
         if (useTreeImportsNonOptionNone(i.tree, emptyList())) {
             hasLocalNoneVariant = true
         }
@@ -1104,6 +1113,7 @@ internal class CrateSymbolInspector(
         for (v in variantsList) {
             val vName = rustTypeIdentToKotlin(v.ident.toString())
             enumVariantSimpleNames += vName
+            enumVariantsByOwner.getOrPut(name) { linkedSetOf() } += vName
             if (enumTypeParams.isNotEmpty()) {
                 enumTypeParamsByVariant["$name.$vName"] = enumTypeParams
                 enumTypeParamsByVariant[vName] = enumTypeParams

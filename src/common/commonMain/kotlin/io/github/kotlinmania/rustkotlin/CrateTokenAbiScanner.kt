@@ -48,6 +48,8 @@ internal data class CrateRawAbiMetadata(
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
     val simpleEnumReprs: Map<String, String> = emptyMap(),
+    val transparentNewtypes: Map<String, String> = emptyMap(),
+    val fnPtrTypeAliases: Set<String> = emptySet(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -184,6 +186,13 @@ private data class ComputedRecordLayout(
     val fields: List<ComputedFieldLayout>,
 )
 
+internal data class RawTransparentNewtypeDecl(
+    val subpkg: String,
+    val ktName: String,
+    val fieldKtName: String,
+    val typeTokens: List<TokenTree>,
+)
+
 internal data class ScannerScalarDescriptor(
     val kind: String,
     val kotlinType: String,
@@ -297,6 +306,7 @@ internal open class CrateTokenScanSink(
     val fnConstArrayParamBindings = linkedMapOf<String, Map<String, Pair<Int, String>>>()
     val enumVariantTypeArity = linkedMapOf<String, Int>()
     val unitEnumVariants = linkedSetOf<String>()
+    val transparentNewtypeDecls = mutableListOf<RawTransparentNewtypeDecl>()
 
     fun registerSymbol(ktIdent: String, subpkg: String) {
         if (ktIdent.isEmpty() || ktIdent == "_") return
@@ -423,6 +433,18 @@ private class CrateAbiSessionScanner(
         val fnParamNumericKinds = resolveAgreedFnParamNumericKinds()
         populateSamDefaultsAndInvokeTemplates()
         collectExpandedTraitsAndClosure(normalizedSources, sharedInlineRelFiles)
+        val resolvedTransparentNewtypes = resolveTransparentNewtypes()
+        val resolvedFnPtrTypeAliases =
+            buildSet {
+                for (spec in fnTypeSpecs.values) {
+                    if (!spec.isOptionWrapped) {
+                        add(spec.aliasKtName)
+                        if (spec.subpkg.isNotEmpty()) {
+                            add("${spec.subpkg}.${spec.aliasKtName}")
+                        }
+                    }
+                }
+            }
 
         val traitRegistryKey =
             if (declaredTraitAsts.isNotEmpty()) {
@@ -462,7 +484,45 @@ private class CrateAbiSessionScanner(
             enumVariantTypeArity = enumVariantTypeArity,
             unitEnumVariants = unitEnumVariants,
             simpleEnumReprs = simpleEnumReprs,
+            transparentNewtypes = resolvedTransparentNewtypes,
+            fnPtrTypeAliases = resolvedFnPtrTypeAliases,
         )
+    }
+
+    private fun resolveTransparentNewtypes(): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        for (decl in transparentNewtypeDecls) {
+            val fSlice = RustTypeSliceInspector(decl.typeTokens)
+            val headIdents = fSlice.extractLeadingPathIdents(0).first
+            val specStr =
+                when {
+                    headIdents.lastOrNull() == "NonNull" -> "${decl.fieldKtName}:OPAQUE_PTR:NON_NULL_PTR"
+                    fSlice.punctCharAt(0) == '*' ->
+                        "${decl.fieldKtName}:OPAQUE_PTR:${if (fSlice.identAt(1) == "mut") "MUT_PTR" else "CONST_PTR"}"
+                    else -> {
+                        val leaf = fSlice.simplePathLeafIdent()
+                        val ktLeaf = leaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
+                        val ptrAlias =
+                            ktLeaf?.let { k ->
+                                if (decl.subpkg.isNotEmpty()) pointerAliases["${decl.subpkg}.$k"] ?: pointerAliases[k] else pointerAliases[k]
+                            }
+                        if (ptrAlias != null) {
+                            "${decl.fieldKtName}:OPAQUE_PTR:${if (ptrAlias.first) "MUT_PTR" else "CONST_PTR"}"
+                        } else {
+                            when (val kind = resolveTokenTypeScalarKind(decl.typeTokens, decl.subpkg)) {
+                                "BOOL" -> "${decl.fieldKtName}:BOOL:DIRECT_CTOR"
+                                "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F32", "F64" ->
+                                    "${decl.fieldKtName}:$kind:DIRECT_CTOR"
+                                else -> null
+                            }
+                        }
+                    }
+                }
+            if (specStr != null) {
+                out.putScopedAndSimpleIfMissing(decl.subpkg, decl.ktName, specStr)
+            }
+        }
+        return out
     }
 
     private fun computeSubpkgAndRecordAncestors(relFile: String, sharedInlineRelFiles: Set<String>): Pair<String, String?> {
@@ -1405,8 +1465,10 @@ internal fun discoverExternalCrateAbiFromDisk(
     val propsNsCache = linkedMapOf<KmPath, String?>()
     fun readRepoPropsNs(dir: KmPath): String? =
         propsNsCache.getOrPut(dir) {
-            val propsFile = KmPath(dir, "rustkotlin.properties")
-            if (!isKmRegularFile(propsFile)) {
+            val propsFile =
+                KmPath(dir, "rustkotlin.properties").takeIf(::isKmRegularFile)
+                    ?: KmPath(dir, "gradle.properties").takeIf(::isKmRegularFile)
+            if (propsFile == null) {
                 null
             } else {
                 val parsed = parseRustKotlinProperties(readKmFileText(propsFile))
