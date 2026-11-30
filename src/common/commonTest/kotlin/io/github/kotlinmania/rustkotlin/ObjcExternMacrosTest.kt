@@ -150,4 +150,19 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "\"startCaptureWithDescriptor:error:\"")
         assertContains(rendered, "NSString(\"hello\")")
     }
+
+    @Test
+    fun macTypesBooleanAliasDoesNotCoerceKotlinBoolToUByte() {
+        val source =
+            """
+            pub type Boolean = u8;
+            pub struct NSRange { pub location: usize, pub length: usize }
+            impl NSRange {
+                pub fn is_empty(&self) -> bool { self.length == 0 }
+            }
+            """.trimIndent()
+        val rendered = renderSingleKotlinFile(source, objcContext()).text
+        assertContains(rendered, "public open fun isEmpty(): kotlin.Boolean")
+        assertFalse(rendered.contains(".toUByte()"))
+    }
 }

@@ -1866,6 +1866,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     val base = kotlinType.trim()
     if (base.endsWith("?")) return null
     when (base) {
+        "Boolean", "kotlin.Boolean", "Char", "kotlin.Char", "String", "kotlin.String" -> return null
+        "Unit", "kotlin.Unit", "Any", "kotlin.Any", "Nothing", "kotlin.Nothing" -> return null
         "Byte" -> return NumericKind.I8
         "Short" -> return NumericKind.I16
         "Int" -> return NumericKind.I32
