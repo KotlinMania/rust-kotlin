@@ -859,6 +859,10 @@ private class ExprTypeInferenceEngine(
             penultRaw == "ptr" && lastRaw == "null_mut" && "null_mut" !in inspector.declaredTopLevelFnRawNames -> return "MutPtr"
             penultRaw == "ptr" && lastRaw == "null" && "null" !in inspector.declaredTopLevelFnRawNames -> return "ConstPtr"
             penultRaw == "String" && isFactoryCtor && "String" !in inspector.declaredTypeNames -> return "String"
+            penultRaw == "CString" && lastRaw in setOf("new", "from_vec_with_nul") && "CString" !in inspector.declaredTypeNames ->
+                return if (emitter.usesTaggedCoreResult()) "${emitter.sourceResultName()}<CString, *>" else "Result<CString>"
+            penultRaw == "CString" && lastRaw == "from_vec_with_nul_unchecked" && "CString" !in inspector.declaredTypeNames ->
+                return "CString"
             penultRaw == "Vec" && isFactoryCtor && "Vec" !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size == 1) "MutableList<${penultTypeArgs[0]}>" else "MutableList<*>"
             (penultRaw == "HashMap" || penultRaw == "BTreeMap") && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
@@ -1060,6 +1064,20 @@ private class ExprTypeInferenceEngine(
         }
         if (expr.turbofish == null) {
             val recvRendered = lazyRecvType?.removeSuffix("?")?.trim()
+            val resultOkTy =
+                recvRendered?.let { rt ->
+                    rustResultTypeArguments(rt)?.first ?: rt.asKotlinRenderedType()?.singleArgOf("Result", "RustResult")
+                }
+            if (resultOkTy != null) {
+                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty()) ||
+                    ((rawMethod == "expect" || rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS) && expr.args.size == 1)
+                ) {
+                    return resultOkTy
+                }
+                if (rawMethod == "ok" && expr.args.isEmpty()) {
+                    return if (resultOkTy.endsWith("?")) resultOkTy else "$resultOkTy?"
+                }
+            }
             when {
                 rawMethod == "get" && expr.args.isEmpty() && recvRendered?.headKotlinTypePath() == "AddressableLocal" -> {
                     val innerTy = recvRendered.asKotlinRenderedType()?.singleTypeArg?.trim()

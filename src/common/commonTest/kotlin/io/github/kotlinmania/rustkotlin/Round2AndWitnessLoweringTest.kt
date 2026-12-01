@@ -553,8 +553,9 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.types.sizedHelperMethod" !in consumerKt,
             "Did not expect ?Sized bound to trigger companion extension import:\n$consumerKt",
         )
-        assertContains(consumerKt, "ArrayDeque(prim.equivalents())")
-        assertContains(consumerKt, "ParseErr.from(tryResult.errValue())")
+        assertContains(consumerKt, "prim.equivalents().map(")
+        assertContains(consumerKt, "acceptCstr(name.deref())")
+        assertContains(consumerKt, "k.lookup(name.deref())")
         assertContains(consumerKt, "g.ptrAsRef((p).asConstPtr())")
     }
 }
