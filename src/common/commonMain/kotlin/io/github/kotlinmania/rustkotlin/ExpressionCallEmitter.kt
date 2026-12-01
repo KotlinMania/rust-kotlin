@@ -169,7 +169,12 @@ internal class CallLoweringContext(
                 }
                 if (selfNsPrefix != null && resolvedCalleePkg != null && resolvedCalleePkg.startsWith("$selfNsPrefix.")) {
                     val relPkg = resolvedCalleePkg.removePrefix("$selfNsPrefix.")
-                    if (relPkg.isNotEmpty()) add("$relPkg.${calleeParts.last()}")
+                    if (relPkg.isNotEmpty()) {
+                        add("$relPkg.${calleeParts.last()}")
+                        if (calleeParts.size >= 2) {
+                            add("$relPkg.$plainCalleeBase")
+                        }
+                    }
                 }
             }.distinct()
         return isExternalCalleePkg to keys

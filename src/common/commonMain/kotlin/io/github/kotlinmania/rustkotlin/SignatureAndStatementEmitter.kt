@@ -1,6 +1,8 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Span
+import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Arm
 import io.github.kotlinmania.syn.BinOp
@@ -680,6 +682,23 @@ private class TypeParamWitnessAnalyzer(
                 }
             }
         }
+        var changed = true
+        while (changed) {
+            changed = false
+            val snapshotTraits = boundsByTp.values.flatten().toSet()
+            for (traitDecl in expandTraitDeclsWithSupertraits(snapshotTraits)) {
+                for (item in traitDecl.items) {
+                    if (item is TraitItem.AssocType) {
+                        val assocKt = rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#"))
+                        if (assocKt in fnTypeParams) {
+                            val beforeSize = boundsByTp[assocKt]?.size ?: 0
+                            recordBounds(assocKt, item.bounds.toList(), allowAssocKey = true)
+                            if ((boundsByTp[assocKt]?.size ?: 0) > beforeSize) changed = true
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun seedParameterLocalTypes() {
@@ -722,10 +741,11 @@ private class TypeParamWitnessAnalyzer(
         patScanner.visitBlock(block)
     }
 
-    private fun findTraitConstItem(actualTp: String, constRaw: String): TraitItem.Const? {
+    private fun findTraitConstRenderedType(actualTp: String, constRaw: String): String? {
         if (!emitter.isScreamingSnakeIdent(constRaw) || constRaw in SIZED_TYPE_PROPERTY_NAMES) return null
         if (emitter.findBlanketTraitConstSpec(traitNameOrNull = null, constRaw = constRaw) != null) return null
-        val bounded = expandTraitDeclsWithSupertraits(boundsByTp[actualTp].orEmpty())
+        val tpBounds = boundsByTp[actualTp].orEmpty()
+        val bounded = expandTraitDeclsWithSupertraits(tpBounds)
         val hasDirectTpReceiver =
             selfTypeName?.headKotlinTypePath() == actualTp ||
                 localRenderedTypes.values.any { it == actualTp }
@@ -735,21 +755,32 @@ private class TypeParamWitnessAnalyzer(
                     traitDecl.items.any { tItem ->
                         tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
                     }
-                }
+                } || tpBounds.any { tr -> "$tr.$constRaw" in emitter.headerContext.externalTraitConstTypes }
             if (inDirectBound) return null
         }
         val searchTraits = (bounded + emitter.inspector.declaredTraitsByName.values).distinctBy { it.ident.toString() }
-        return searchTraits.firstNotNullOfOrNull { traitDecl ->
-            traitDecl.items.firstOrNull { tItem ->
-                tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
-            } as? TraitItem.Const
+        val localMatched =
+            searchTraits.firstNotNullOfOrNull { traitDecl ->
+                traitDecl.items.firstOrNull { tItem ->
+                    tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
+                } as? TraitItem.Const
+            }
+        if (localMatched != null) {
+            return emitter.renderType(localMatched.ty, selfTypeName = actualTp)
+        }
+        val extConstTypes = emitter.headerContext.externalTraitConstTypes
+        tpBounds.firstNotNullOfOrNull { tr -> extConstTypes["$tr.$constRaw"] }?.let { return it }
+        return if (!hasDirectTpReceiver) {
+            extConstTypes.entries.firstOrNull { (k, _) -> k.substringAfterLast('.') == constRaw }?.value
+        } else {
+            null
         }
     }
 
     private fun isWitnessMemberIdent(actualTp: String, rawMember: String): Boolean {
         val first = rawMember.firstOrNull() ?: return false
         if (first.isLowerCase() || first == '_') return true
-        return findTraitConstItem(actualTp, rawMember) != null
+        return findTraitConstRenderedType(actualTp, rawMember) != null
     }
 
     private fun extractWitnessPathKey(pathExpr: Expr.Path): Pair<String, String>? {
@@ -781,6 +812,16 @@ private class TypeParamWitnessAnalyzer(
                 isWitnessMemberIdent(firstKt, secondRaw)
             ) {
                 return firstKt to secondRaw
+            }
+        } else if (segs.size >= 3) {
+            val headKt = rustTypeIdentToKotlin(segs[0].ident.toString())
+            val assocKt = rustTypeIdentToKotlin(segs[segs.lastIndex - 1].cleanIdent())
+            val lastRaw = segs.last().cleanIdent()
+            if ((headKt in fnTypeParams || assocKt in fnTypeParams || assocKt in boundsByTp) &&
+                (assocKt in fnTypeParams || assocKt in boundsByTp) &&
+                isWitnessMemberIdent(assocKt, lastRaw)
+            ) {
+                return assocKt to lastRaw
             }
         }
         return null
@@ -889,6 +930,26 @@ private class TypeParamWitnessAnalyzer(
                                         .orEmpty()
                                 propagateCalleeWitnesses(targetFn.sig, targetFn.block, explicitTypeArgs)
                             }
+                        } else if ((e.qself != null || segs.size == 2) &&
+                            segs.lastOrNull()?.arguments is PathArguments.AngleBracketed
+                        ) {
+                            val lastSeg = segs.last()
+                            val explicitTypeArgs =
+                                (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                                    ?.map { it.type }
+                                    .orEmpty()
+                            val ownerSimple =
+                                when {
+                                    e.qself != null ->
+                                        emitter.renderType(e.qself!!.ty, selfTypeName).headKotlinTypePath().simpleKotlinTypeName()
+                                    segs[0].ident.toString() == "Self" ->
+                                        selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                                    else -> rustTypeIdentToKotlin(segs[0].ident.toString())
+                                }
+                            propagateMethodCallWitnesses(ownerSimple, lastSeg.cleanIdent(), explicitTypeArgs, emptyList())
                         } else if (e.qself == null && segs.size == 2 &&
                             segs[0].ident.toString() == "Default" &&
                             segs[1].ident.toString().removePrefix("r#") == "default"
@@ -906,21 +967,71 @@ private class TypeParamWitnessAnalyzer(
                     super.visitExprPath(e)
                 }
 
+                private fun propagateMethodCallWitnesses(
+                    ownerSimple: String?,
+                    rawMethod: String,
+                    explicitTypeArgs: List<SynType>,
+                    callArgs: List<Expr>,
+                ) {
+                    val target =
+                        emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethod)
+                            ?: ownerSimple
+                                ?.takeIf { it in boundsByTp }
+                                ?.let { tp ->
+                                    boundsByTp[tp].orEmpty().firstNotNullOfOrNull { tr ->
+                                        emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
+                                    }
+                                }
+                            ?: return
+                    val (targetSig, targetBlock, targetOwnerGen) = target
+                    val orderedArgs =
+                        if (explicitTypeArgs.isNotEmpty()) {
+                            explicitTypeArgs
+                        } else {
+                            val typedInputs = targetSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+                            val rawArgSyns = callArgs.map { inferLocalCallArgSynType(it) }
+                            val alignedArgSyns =
+                                if (targetSig.hasSelfReceiver() && rawArgSyns.size == typedInputs.size + 1) {
+                                    rawArgSyns.drop(1)
+                                } else {
+                                    rawArgSyns
+                                }
+                            val unified = unifyCalleeParamTypeBindings(targetSig, alignedArgSyns)
+                            targetSig.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .mapNotNull { gp -> unified[rustTypeIdentToKotlin(gp.ident.cleanIdent())] }
+                        }
+                    propagateCalleeWitnesses(targetSig, targetBlock, orderedArgs, targetOwnerGen)
+                }
+
                 private fun propagateCalleeWitnesses(
                     calleeSig: Signature,
                     calleeBlock: Block?,
                     explicitTypeArgs: List<SynType>,
+                    calleeOwnerGenerics: Generics? = null,
                 ) {
-                    val calleeWitnesses = emitter.inspectCalleeSignatureWitnesses(calleeSig, calleeBlock)
+                    val calleeWitnesses = emitter.inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, calleeOwnerGenerics)
                     if (calleeWitnesses.isEmpty()) return
                     val calleeTypeParams =
                         calleeSig.generics.params
                             .toList()
                             .filterIsInstance<GenericParam.TypeParam>()
                             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    val ownerOnlyTypeParams =
+                        calleeOwnerGenerics?.params
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) } - calleeTypeParams.toSet()
                     for (ws in calleeWitnesses) {
                         val tpIdx = calleeTypeParams.indexOf(ws.actualTp)
-                        val mappedArg = if (tpIdx >= 0) explicitTypeArgs.getOrNull(tpIdx) else explicitTypeArgs.singleOrNull()
+                        val mappedArg =
+                            when {
+                                tpIdx >= 0 -> explicitTypeArgs.getOrNull(tpIdx)
+                                ws.actualTp in ownerOnlyTypeParams -> null
+                                else -> explicitTypeArgs.singleOrNull()
+                            }
                         val mappedKt =
                             mappedArg?.let { emitter.renderType(it, selfTypeName).headKotlinTypePath() }
                                 ?: ws.actualTp.takeIf { explicitTypeArgs.isEmpty() }
@@ -964,6 +1075,18 @@ private class TypeParamWitnessAnalyzer(
                                 }
                             }
                         }
+                    } else if (fnPath != null && fnPath.segments.size == 2) {
+                        val segs = fnPath.segments.toList()
+                        val lastSeg = segs[1]
+                        if (lastSeg.arguments !is PathArguments.AngleBracketed) {
+                            val ownerSimple =
+                                if (segs[0].ident.toString() == "Self") {
+                                    selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                                } else {
+                                    rustTypeIdentToKotlin(segs[0].ident.toString())
+                                }
+                            propagateMethodCallWitnesses(ownerSimple, lastSeg.cleanIdent(), emptyList(), e.args.toList())
+                        }
                     }
                     super.visitExprCall(e)
                 }
@@ -990,6 +1113,51 @@ private class TypeParamWitnessAnalyzer(
                     pendingCallReturnHint = innerCall to payloadHint
                 }
 
+                private fun scanMacroTokensForWitnesses(stream: TokenStream) {
+                    val trees = stream.clone().toList()
+                    var i = 0
+                    while (i < trees.size) {
+                        val tt = trees[i]
+                        if (tt is TokenTree.Group) {
+                            scanMacroTokensForWitnesses(tt.value.stream())
+                        } else if (tt is TokenTree.Ident &&
+                            (trees.getOrNull(i + 1) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                            (trees.getOrNull(i + 2) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                            trees.getOrNull(i + 3) is TokenTree.Ident
+                        ) {
+                            val firstRaw = tt.value.toString().removePrefix("r#")
+                            val firstKt = rustTypeIdentToKotlin(firstRaw)
+                            val secondRaw = (trees[i + 3] as TokenTree.Ident).value.toString().removePrefix("r#")
+                            val secondKt = rustTypeIdentToKotlin(secondRaw)
+                            if ((trees.getOrNull(i + 4) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                                (trees.getOrNull(i + 5) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                                trees.getOrNull(i + 6) is TokenTree.Ident
+                            ) {
+                                val thirdRaw = (trees[i + 6] as TokenTree.Ident).value.toString().removePrefix("r#")
+                                if ((firstKt in fnTypeParams || secondKt in fnTypeParams || secondKt in boundsByTp) &&
+                                    (secondKt in fnTypeParams || secondKt in boundsByTp) &&
+                                    isWitnessMemberIdent(secondKt, thirdRaw)
+                                ) {
+                                    discovered.getOrPut(secondKt to thirdRaw) { secondKt }
+                                }
+                            } else if (firstKt in fnTypeParams && isWitnessMemberIdent(firstKt, secondRaw)) {
+                                discovered.getOrPut(firstKt to secondRaw) { firstKt }
+                            }
+                        }
+                        i++
+                    }
+                }
+
+                override fun visitExprMacro(e: Expr.Macro) {
+                    scanMacroTokensForWitnesses(e.mac.tokens)
+                    super.visitExprMacro(e)
+                }
+
+                override fun visitStmtMacro(s: Stmt.MacroStmt) {
+                    scanMacroTokensForWitnesses(s.mac.tokens)
+                    super.visitStmtMacro(s)
+                }
+
                 override fun visitExprMethodCall(e: Expr.MethodCall) {
                     val m = e.method.toString()
                     val argCount = e.args.toList().count { !(it is Expr.Tuple && it.elems.isEmpty()) }
@@ -1002,6 +1170,29 @@ private class TypeParamWitnessAnalyzer(
                         val tp = recvRaw?.let { localRawTypes[it] }
                         if (tp != null && "Clone" in boundsByTp[tp].orEmpty()) clonedTypeParams += tp
                     }
+                    val explicitTypeArgs =
+                        e.turbofish
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.map { it.type }
+                            .orEmpty()
+                    val unwrappedRecv = emitter.unwrapParenOrGroupExpr(e.receiver)
+                    val recvOwnerSimple =
+                        if (unwrappedRecv is Expr.Path && unwrappedRecv.qself == null && unwrappedRecv.path.isIdent("self")) {
+                            selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        } else {
+                            val rawRecvIdent = emitter.singlePlainPathCleanIdent(emitter.unwrapTransparentCastExpr(e.receiver))
+                            rawRecvIdent
+                                ?.let { localRenderedTypes[rustValueIdentToKotlin(it)]?.headKotlinTypePath()?.simpleKotlinTypeName() }
+                                ?: emitter.inferExprRenderedType(e.receiver, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName()
+                        }
+                    propagateMethodCallWitnesses(
+                        ownerSimple = recvOwnerSimple,
+                        rawMethod = m.removePrefix("r#"),
+                        explicitTypeArgs = explicitTypeArgs,
+                        callArgs = e.args.toList(),
+                    )
                     super.visitExprMethodCall(e)
                 }
             }
@@ -1032,7 +1223,14 @@ private class TypeParamWitnessAnalyzer(
                 when (keyPair.second) {
                     "parse" -> listOf("Parse", "ParseQuote")
                     "peek" -> listOf("Token")
-                    else -> emptyList()
+                    else ->
+                        if (emitter.isScreamingSnakeIdent(keyPair.second)) {
+                            tpBounds.filter { tr ->
+                                "$tr.${keyPair.second}" in emitter.headerContext.externalTraitConstTypes
+                            }
+                        } else {
+                            emptyList()
+                        }
                 }
             for (tr in toSuppress) {
                 if (tr in tpBounds) {
@@ -1098,9 +1296,24 @@ private class TypeParamWitnessAnalyzer(
         val rawMethod = keyPair.second
         val ktMethod = rustValueIdentToKotlin(rawMethod)
         val sitesForKey = observedCallSites[keyPair].orEmpty()
-        val matchedConst = findTraitConstItem(actualTp, rawMethod)
-        if (matchedConst != null && sitesForKey.isEmpty()) {
-            val constTy = emitter.renderType(matchedConst.ty, selfTypeName = actualTp)
+        val constTy = findTraitConstRenderedType(actualTp, rawMethod)
+        if (constTy != null && sitesForKey.isEmpty()) {
+            for (ident in KotlinTokenWalker(constTy).collectFilteredIdentifiers()) {
+                if (ident.firstOrNull()?.isUpperCase() == true &&
+                    ident !in emitter.activeTypeParamNames &&
+                    ident !in emitter.inspector.declaredTypeNames &&
+                    ident !in emitter.importedSimpleNameToPkg &&
+                    ident !in setOf("List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Pair", "Result", "Unit", "Any", "Nothing", "String", "Boolean", "Byte", "UByte", "Short", "UShort", "Int", "UInt", "Long", "ULong", "Float", "Double", "Char")
+                ) {
+                    val pkg =
+                        emitter.resolveBestSubpackageForSymbol(ident)?.let { sub ->
+                            emitter.currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
+                        } ?: emitter.headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { it[ident]?.firstOrNull() }
+                    if (!pkg.isNullOrEmpty()) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$pkg.$ident")
+                    }
+                }
+            }
             val constBase = constTy.headKotlinTypePath()
             val aliasDefault = emitter.headerContext.crateTypeAliasDefaults[constBase]
             val primDefault = defaultInitializerForType(constTy).takeIf { !it.startsWith("null as ") }
@@ -1190,26 +1403,175 @@ private fun extractAssocProjectionNameFromType(ty: SynType): String? {
     return if (lastRaw.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(lastRaw) else null
 }
 
+private fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
+    liftedAssocs: List<String>,
+    combinedParams: List<GenericParam>,
+    activeWhereClauses: List<WhereClause>,
+    selfTypeName: String?,
+    excludeNames: Set<String>,
+    existingWhereClause: String,
+): List<String> {
+    if (liftedAssocs.isEmpty()) return emptyList()
+    val seedTraitPaths = mutableListOf<Path>()
+    for (gp in combinedParams) {
+        if (gp is GenericParam.TypeParam) {
+            val rawTp = rustTypeIdentToKotlin(gp.ident.toString())
+            val tpName = renamedTypeParamIdentifiers[rawTp] ?: rawTp
+            if (rawTp in excludeNames || tpName in excludeNames) continue
+            for (b in gp.bounds.toList()) {
+                if (b is TypeParamBound.Trait && b.maybe == null) seedTraitPaths += b.path
+            }
+        }
+    }
+    for (wc in activeWhereClauses) {
+        for (pred in wc.predicates.toList()) {
+            if (pred is WherePredicate.TypePredicate) {
+                for (b in pred.bounds.toList()) {
+                    if (b is TypeParamBound.Trait && b.maybe == null) seedTraitPaths += b.path
+                }
+            }
+        }
+    }
+    if (seedTraitPaths.isEmpty()) return emptyList()
+    val visited = linkedSetOf<String>()
+    val queue = ArrayDeque<Pair<String, Path?>>()
+    for (p in seedTraitPaths) {
+        val kt = p.lastKotlinTypeName() ?: continue
+        queue.addLast(kt to p)
+    }
+    val traitDecls = mutableListOf<Item.Trait>()
+    while (queue.isNotEmpty()) {
+        val (trName, path) = queue.removeFirst()
+        if (!visited.add(trName)) continue
+        val decl = lookupDeclaredTraitAst(trName, path) ?: continue
+        traitDecls += decl
+        for (sup in decl.supertraits.toList()) {
+            if (sup is TypeParamBound.Trait && sup.maybe == null) {
+                sup.path.lastKotlinTypeName()?.let { queue.addLast(it to sup.path) }
+            }
+        }
+    }
+    if (traitDecls.isEmpty()) return emptyList()
+
+    val clauses = mutableListOf<String>()
+    for (assocEntry in liftedAssocs) {
+        val assocName = assocEntry.substringBefore(':').trim()
+        if (assocName.isEmpty() || assocName in excludeNames) continue
+        val inlineBound = if (':' in assocEntry) assocEntry.substringAfter(':').trim() else null
+        val prevBounded = currentBoundedTypeName
+        currentBoundedTypeName = assocName
+        try {
+            for (decl in traitDecls) {
+                for (item in decl.items) {
+                    if (item is TraitItem.AssocType &&
+                        rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) == assocName
+                    ) {
+                        for (b in item.bounds.toList()) {
+                            val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
+                            if (rendered != "Any" &&
+                                rendered != assocName &&
+                                !rendered.contains("->") &&
+                                !rendered.startsWith("SimdElement") &&
+                                rendered != inlineBound &&
+                                "$assocName : $rendered" !in existingWhereClause
+                            ) {
+                                clauses += "$assocName : $rendered"
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            currentBoundedTypeName = prevBounded
+        }
+    }
+    return clauses.distinct()
+}
+
+internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
+    ownerSimple: String?,
+    rawMethod: String,
+): Pair<ImplItem.Fn, Generics>? {
+    val impls = sameFileNestedItems(file.items).filterIsInstance<Item.Impl>()
+    val allMatches = mutableListOf<Triple<ImplItem.Fn, Item.Impl, String>>()
+    for (impl in impls) {
+        val fnItem =
+            impl.items.firstOrNull { m ->
+                m is ImplItem.Fn && m.sig.cleanFnName() == rawMethod && !implItemHasDocOnlyCfg(m)
+            } as? ImplItem.Fn ?: continue
+        val implOwnerSimple = renderType(impl.selfType, selfTypeName = null).headKotlinTypePath().simpleKotlinTypeName()
+        allMatches += Triple(fnItem, impl, implOwnerSimple)
+    }
+    if (allMatches.isEmpty()) return null
+    if (ownerSimple != null) {
+        val ownerMatches =
+            allMatches.filter { (_, impl, implOwner) ->
+                implOwner == ownerSimple || impl.traitPath?.lastKotlinTypeName() == ownerSimple
+            }
+        if (ownerMatches.size == 1) return ownerMatches[0].first to ownerMatches[0].second.generics
+        if (ownerMatches.size > 1) return null
+        val single = allMatches.singleOrNull() ?: return null
+        val genericNames = collectGenericTypeParamNames(single.second.generics)
+        return if (single.third in genericNames) single.first to single.second.generics else null
+    }
+    return allMatches.singleOrNull()?.let { it.first to it.second.generics }
+}
+
+internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
+    ownerSimple: String?,
+    rawMethod: String,
+): Triple<Signature, Block, Generics>? {
+    sameFileUniqueImplMethod(ownerSimple, rawMethod)?.let { (fnItem, generics) ->
+        val blk = fnItem.block
+        if (blk != null) return Triple(fnItem.sig, blk, generics)
+    }
+    val traitMatches = mutableListOf<Triple<TraitItem.Fn, Item.Trait, Block>>()
+    for (traitDecl in sameFileNestedItems(file.items).filterIsInstance<Item.Trait>()) {
+        val fnItem =
+            traitDecl.items.firstOrNull { m ->
+                m is TraitItem.Fn && m.sig.cleanFnName() == rawMethod && m.default != null
+            } as? TraitItem.Fn ?: continue
+        val blk = fnItem.default ?: continue
+        traitMatches += Triple(fnItem, traitDecl, blk)
+    }
+    if (traitMatches.isEmpty()) return null
+    if (ownerSimple != null) {
+        val ownerMatches =
+            traitMatches.filter { (_, traitDecl, _) ->
+                rustTypeIdentToKotlin(traitDecl.ident.toString().removePrefix("r#")) == ownerSimple
+            }
+        if (ownerMatches.size == 1) {
+            return Triple(ownerMatches[0].first.sig, ownerMatches[0].third, ownerMatches[0].second.generics)
+        }
+        return null
+    }
+    return traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
+}
+
 internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     calleeSig: Signature,
     calleeBlock: Block?,
+    ownerGenerics: Generics? = null,
 ): List<TypeParamWitnessSpec> {
     if (calleeBlock == null) return emptyList()
     val start = calleeSig.ident.span().start()
     val key = "${calleeSig.ident.cleanIdent()}@${start.line}:${start.column}"
     if (!activeWitnessInspectionKeys.add(key)) return emptyList()
     return try {
+        val ownerParams = ownerGenerics?.params?.toList().orEmpty()
         val calleeParams = calleeSig.generics.params.toList()
+        val combinedParams = ownerParams + calleeParams
+        val ownerWhere = ownerGenerics?.whereClause
         val lifted =
             liftDefaultlessAssocTypesFromBounds(
-                combinedParams = calleeParams,
-                ownerWhere = null,
+                combinedParams = combinedParams,
+                ownerWhere = ownerWhere,
                 fnWhere = calleeSig.generics.whereClause,
             )
         collectTypeParamWitnessSpecs(
             sig = calleeSig,
-            combinedParams = calleeParams,
-            ownerWhere = null,
+            combinedParams = combinedParams,
+            ownerWhere = ownerWhere,
             implWhere = null,
             fnWhere = calleeSig.generics.whereClause,
             block = calleeBlock,
@@ -1300,14 +1662,21 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     renderedExistingArgs: List<String>,
     selfTypeName: String?,
     rawCallArgs: List<Expr> = emptyList(),
+    ownerGenerics: Generics? = null,
 ): List<String> {
-    val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock)
+    val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, ownerGenerics)
     if (calleeWitnesses.isEmpty()) return emptyList()
     val calleeTypeParams =
         calleeSig.generics.params
             .toList()
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    val ownerOnlyTypeParamNames =
+        ownerGenerics?.params
+            ?.toList()
+            .orEmpty()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) } - calleeTypeParams.toSet()
     val inferredBindings =
         if (explicitTypeArgs.isEmpty() && rawCallArgs.isNotEmpty()) {
             val argSyns =
@@ -1330,8 +1699,11 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     for (ws in calleeWitnesses) {
         val tpIdx = calleeTypeParams.indexOf(ws.actualTp)
         val targetArgSyn =
-            (if (tpIdx >= 0) explicitTypeArgs.getOrNull(tpIdx) else explicitTypeArgs.singleOrNull())
-                ?: inferredBindings[ws.actualTp]
+            when {
+                tpIdx >= 0 -> explicitTypeArgs.getOrNull(tpIdx)
+                ws.actualTp in ownerOnlyTypeParamNames -> null
+                else -> explicitTypeArgs.singleOrNull()
+            } ?: inferredBindings[ws.actualTp]
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
         val mappedKt =
             when {
@@ -1993,7 +2365,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     val effectiveImplWhere = if (includeOwner && implGenerics !== ownerGenerics) implGenerics?.whereClause else null
     val liftedAssocNames =
         liftedAssocs.mapNotNullTo(linkedSetOf()) { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
-    val whereClause =
+    val baseWhereClause =
         renderCombinedWhereClause(
             ownerWhere = effectiveOwnerWhere,
             fnWhere = sig.generics.whereClause,
@@ -2003,6 +2375,23 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             extraDeclaredNames = liftedAssocNames,
             implWhere = effectiveImplWhere,
         )
+    val extraAssocWhereClauses =
+        collectLiftedAssocExtraWhereClauses(
+            liftedAssocs = liftedAssocs,
+            combinedParams = combinedParams,
+            activeWhereClauses = activeWhereClauses,
+            selfTypeName = selfTypeName,
+            excludeNames = excludedParams,
+            existingWhereClause = baseWhereClause,
+        )
+    val whereClause =
+        if (extraAssocWhereClauses.isEmpty()) {
+            baseWhereClause
+        } else if (baseWhereClause.isEmpty()) {
+            " where ${extraAssocWhereClauses.joinToString(", ")}"
+        } else {
+            "$baseWhereClause, ${extraAssocWhereClauses.joinToString(", ")}"
+        }
     val attachedTraitBase = currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)
     val isKotlinAnyOverride =
         !asTopLevelExtension &&

@@ -1315,6 +1315,7 @@ private fun executeTranslate(
                 externalCompanionExtensionPackages = externalCrateMeta.companionExtensionPackages,
                 externalCrateFnReturnTypes = externalCrateMeta.fnReturnTypes,
                 externalCrateFnParamSimpleTypes = externalCrateMeta.fnParamSimpleTypes,
+                externalTraitConstTypes = externalCrateMeta.traitConstTypes,
                 cfgTargetProfile = entryCfgProfile,
                 isBatchCrateOutput = isBatchOutput,
                 currentRelativeSourceDir = entry.relativeDir.ifEmpty { null },

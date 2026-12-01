@@ -85,6 +85,7 @@ internal data class ExternalCrateAbiMetadata(
     val companionExtensionPackages: Map<String, List<String>> = emptyMap(),
     val fnReturnTypes: Map<String, String> = emptyMap(),
     val fnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
+    val traitConstTypes: Map<String, String> = emptyMap(),
 )
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
@@ -1399,7 +1400,9 @@ private class CrateAbiSessionScanner(
                                 }
                         val hasAnyFn =
                             item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) }
-                        if (hasAnyFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) {
+                        val hasAnyConst =
+                            item.items.any { m -> m is ImplItem.Const && !implItemHasDocOnlyCfg(m) }
+                        if ((hasAnyFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) || hasAnyConst) {
                             val cOwnerKt = resolveImplSelfTargetOwnerKt(item.selfType)
                             val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }
                             val selfPathSegs =
@@ -1449,6 +1452,7 @@ private class CrateAbiSessionScanner(
                                 for (memberItem in item.items) {
                                     when (memberItem) {
                                         is ImplItem.Fn -> {
+                                            if (rawTrait != null && rawTrait !in standaloneCompanionTraits) continue
                                             if (implItemHasDocOnlyCfg(memberItem)) continue
                                             if (rawTrait != null && memberItem.sig.inputs.any { it is FnArg.Receiver }) continue
                                             val ktFn = rustFunctionIdentToKotlin(memberItem.sig.ident.toString())
@@ -2414,6 +2418,7 @@ internal fun discoverExternalCrateAbiFromDisk(
     val companionExtensionPackagesRaw = linkedMapOf<String, LinkedHashSet<String>>()
     val fnReturnTypes = linkedMapOf<String, String>()
     val fnParamSimpleTypes = linkedMapOf<String, List<String>>()
+    val traitConstTypes = linkedMapOf<String, String>()
 
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
@@ -2431,6 +2436,7 @@ internal fun discoverExternalCrateAbiFromDisk(
                 companionExtensionPackages = companionExtensionPackagesRaw,
                 fnReturnTypes = fnReturnTypes,
                 fnParamSimpleTypes = fnParamSimpleTypes,
+                traitConstTypes = traitConstTypes,
             ).scan()
         }
         if (pkgMapBySym.isNotEmpty()) {
@@ -2460,6 +2466,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             companionExtensionPackages = companionExtensionPackagesRaw.mapValues { (_, pkgs) -> pkgs.sorted() },
             fnReturnTypes = fnReturnTypes,
             fnParamSimpleTypes = fnParamSimpleTypes,
+            traitConstTypes = traitConstTypes,
         )
     if (symbolPackages.isNotEmpty()) {
         diskExternalCrateAbiCache.put(cacheKey, metadata)
@@ -2485,6 +2492,7 @@ private class ExternalKotlinSymbolWalker(
     private val companionExtensionPackages: MutableMap<String, LinkedHashSet<String>>,
     private val fnReturnTypes: MutableMap<String, String>,
     private val fnParamSimpleTypes: MutableMap<String, List<String>>,
+    private val traitConstTypes: MutableMap<String, String>,
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -2966,6 +2974,42 @@ private class ExternalKotlinSymbolWalker(
                 val fieldIdx = symName.removePrefix("field").toIntOrNull()
                 if (fieldIdx != null && fieldIdx >= 1) {
                     tupleStructArity[ownerCls] = maxOf(tupleStructArity[ownerCls] ?: 0, fieldIdx + 1)
+                }
+            } else if (
+                declKw == "val" &&
+                symName.any { it.isLetter() } &&
+                symName.all { !it.isLetter() || it.isUpperCase() }
+            ) {
+                val typeStart = nextNonTriviaIndex(afterSymIdx + 1, endExclusive)
+                val typeTokens = mutableListOf<KotlinLexToken>()
+                walkTopLevelTokens(typeStart, endExclusive) { idx, tok, isAtTopLevel ->
+                    if (isAtTopLevel) {
+                        if (tok is KotlinLexToken.Newline) {
+                            val prev = previousNonTriviaToken(idx)
+                            if (prev !is KotlinLexToken.Arrow &&
+                                (prev as? KotlinLexToken.Punct)?.ch !in setOf('.', '|', '&')
+                            ) {
+                                return@walkTopLevelTokens false
+                            }
+                        }
+                        if (identTextAt(idx) in setOf("get", "set") &&
+                            punctAt(nextNonTriviaIndex(idx + 1, endExclusive)) == '('
+                        ) {
+                            return@walkTopLevelTokens false
+                        }
+                        val ch = punctAt(idx)
+                        if (ch == '=' || ch == '{' || ch == ';' || ch == '}') return@walkTopLevelTokens false
+                    }
+                    if (!isTriviaToken(tok)) {
+                        typeTokens += tok
+                    }
+                    true
+                }
+                if (typeTokens.isNotEmpty()) {
+                    val typeText = source.substring(typeTokens.first().start, typeTokens.last().end).trim()
+                    if (typeText.isNotEmpty()) {
+                        traitConstTypes.putIfMissing("$ownerCls.$symName", typeText)
+                    }
                 }
             }
         }

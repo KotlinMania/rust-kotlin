@@ -153,22 +153,80 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
     selfTypeName: String?,
 ): String {
     val unwrapped = unwrapParenOrGroupExpr(expr)
+    val refPlace = (unwrapped as? Expr.Reference)?.expr
+    if (refPlace != null) {
+        val local = extractSingleSegmentLocalKotlinName(refPlace)
+        val storage = local?.let { currentAddressableLocals[it] }
+        if (storage != null) {
+            return if (ptrKind == "CONST_PTR") "$storage.asConstPtr()" else "$storage.asMutPtr()"
+        }
+    }
     val inferredArgTy =
         if (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.isIdent("self")) {
             selfTypeName ?: inferExprRenderedType(expr, selfTypeName)
         } else {
             inferExprRenderedType(expr, selfTypeName)
         }
+    if (mutableReferencePointeeType(inferredArgTy) != null) {
+        val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
+        return if (ptrKind == "CONST_PTR") "$recvAtom.asMutPtr().asConstPtr()" else "$recvAtom.asMutPtr()"
+    }
     val opaqueChain = resolveOpaqueStorageFieldChain(inferredArgTy)
     if (opaqueChain != null) {
         val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
         return if (ptrKind == "CONST_PTR") "$recvAtom.$opaqueChain.asConstPtr()" else "$recvAtom.$opaqueChain"
     }
-    return if (ptrKind == "CONST_PTR") {
-        coerceMutPtrArgToConstPtr(rendered, inferredArgTy)
-    } else {
-        rendered
+    val transparentDecl = inferredArgTy?.let(::transparentDeclaration)
+    if (transparentDecl != null && sourceTransparentField(transparentDecl, inferredArgTy) != null) {
+        val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
+        return if (ptrKind == "CONST_PTR") "$recvAtom.fieldStorage.asConstPtr()" else "$recvAtom.fieldStorage"
     }
+    if (ptrKind == "CONST_PTR") {
+        val mutCoerced = coerceMutPtrArgToConstPtr(rendered, inferredArgTy)
+        if (mutCoerced != rendered) return mutCoerced
+        val headTy = inferredArgTy?.trim()?.removeSuffix("?")?.headKotlinTypePath()
+        val trimmed = rendered.trim()
+        val nonWrappableHeads =
+            setOf(
+                "ConstPtr",
+                "MutPtr",
+                "NonNull",
+                "RustMutableReference",
+                "AddressableLocal",
+                "Unit",
+                "Nothing",
+                "Boolean",
+                "Byte",
+                "UByte",
+                "Short",
+                "UShort",
+                "Int",
+                "UInt",
+                "Long",
+                "ULong",
+                "Float",
+                "Double",
+                "Char",
+            )
+        if (headTy != null &&
+            headTy.isNotEmpty() &&
+            headTy !in nonWrappableHeads &&
+            !headTy.endsWith(".ConstPtr") &&
+            !headTy.endsWith(".MutPtr") &&
+            trimmed != "null" &&
+            !trimmed.endsWith(".asConstPtr()") &&
+            !trimmed.endsWith(".asMutPtr()") &&
+            !trimmed.endsWith(".asPtr()") &&
+            !trimmed.startsWith("ConstPtr") &&
+            !trimmed.startsWith("MutPtr")
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.NonNull")
+            return "NonNull.from($trimmed).asPtr().asConstPtr()"
+        }
+        return mutCoerced
+    }
+    return rendered
 }
 
 internal fun KotlinJ2KEmitter.coerceRenderedExprToExpectedPointerType(

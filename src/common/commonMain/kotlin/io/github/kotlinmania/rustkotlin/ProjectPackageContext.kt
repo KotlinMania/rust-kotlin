@@ -639,6 +639,7 @@ public data class FileHeaderContext(
     public val externalCompanionExtensionPackages: Map<String, List<String>> = emptyMap(),
     public val externalCrateFnReturnTypes: Map<String, String> = emptyMap(),
     public val externalCrateFnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
+    public val externalTraitConstTypes: Map<String, String> = emptyMap(),
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,
@@ -882,6 +883,9 @@ internal fun inferFileHeaderContextWithResolvers(
         externalCrateTwoFieldResultFns = externalAbi.twoFieldResultFns,
         externalCrateNullableReturnFns = externalAbi.nullableReturnFns,
         externalCrateFnConstParams = externalAbi.fnConstParams,
+        externalCrateFnReturnTypes = externalAbi.fnReturnTypes,
+        externalCrateFnParamSimpleTypes = externalAbi.fnParamSimpleTypes,
+        externalTraitConstTypes = externalAbi.traitConstTypes,
         sourceFilePath = inputPath,
         rootProjectNamespace = resolvedProps?.projectNamespace,
     )

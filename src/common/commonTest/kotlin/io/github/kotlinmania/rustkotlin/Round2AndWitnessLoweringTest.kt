@@ -923,4 +923,163 @@ class Round2AndWitnessLoweringTest {
         assertContains(runtimeKt, "fromBytes(part.asList())")
         assertContains(runtimeKt, "VerificationError.from(tryResult.errValue())")
     }
+
+    @Test
+    fun traitImplConstCompanionImportAndSubmoduleCompanionMethodImport() {
+        val splitSources =
+            listOf(
+                "/crate/src/lib.rs" to
+                    """
+                    pub mod encode;
+                    pub mod apple;
+                    pub mod caller;
+                    """.trimIndent(),
+                "/crate/src/encode.rs" to
+                    """
+                    pub trait Encode {
+                        const ENCODING: i32;
+                    }
+                    impl Encode for u8 {
+                        const ENCODING: i32 = 1;
+                    }
+                    """.trimIndent(),
+                "/crate/src/apple/mod.rs" to
+                    """
+                    pub mod version;
+                    """.trimIndent(),
+                "/crate/src/apple/version.rs" to
+                    """
+                    pub struct OSVersion(pub u32);
+                    impl OSVersion {
+                        pub fn from_bytes() -> u32 { 42 }
+                    }
+                    """.trimIndent(),
+                "/crate/src/caller.rs" to
+                    """
+                    use crate::apple::version::OSVersion;
+
+                    pub fn read_ver() -> (i32, u32) {
+                        (u8::ENCODING, OSVersion::from_bytes())
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        val callerKt = out.entries.first { it.key.endsWith("Caller.kt") }.value
+        assertContains(callerKt, "import io.github.kotlinmania.sample.encode.ENCODING")
+        assertContains(callerKt, "import io.github.kotlinmania.sample.apple.version.OSVersion")
+    }
+
+    @Test
+    fun externalTraitConstWitnessLiftedAssocBoundAndMacroWitness() {
+        val rust =
+            """
+            pub trait Message {}
+            pub trait ClassType {
+                type Super: Message;
+            }
+            pub trait MethodImplementation {
+                type Arguments;
+            }
+            pub trait Named {
+                const NAME: &'static str;
+            }
+
+            pub fn cast_super<T: ClassType>(x: T::Super) -> T::Super {
+                x
+            }
+
+            pub fn check_args<F: MethodImplementation>() -> usize
+            where
+                F::Arguments: EncodeArguments,
+            {
+                F::Arguments::ENCODINGS.len()
+            }
+
+            pub fn panic_name<T: Named>() {
+                panic!("dup {}", T::NAME);
+            }
+            """.trimIndent()
+        val extHeader =
+            stdHeader.copy(
+                externalTraitConstTypes = mapOf("EncodeArguments.ENCODINGS" to "List<Encoding>"),
+                externalCrateSymbolPackages =
+                    stdHeader.externalCrateSymbolPackages +
+                        ("objc2_encode" to mapOf("Encoding" to listOf("io.github.kotlinmania.sample.encode"))),
+            )
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), extHeader)
+        assertContains(kt, "Super : Message")
+        assertContains(kt, "encodingsArgumentsVal: List<Encoding>")
+        assertContains(kt, "import io.github.kotlinmania.sample.encode.Encoding")
+        assertContains(kt, "fun <T> panicName(nameTVal: String)")
+    }
+
+    @Test
+    fun boundedInherentImplWithoutReceiverlessFnsPromotedToExtension() {
+        val rust =
+            """
+            pub trait DefinedClass {}
+            pub struct Allocated<T>(*mut T);
+            impl<T: DefinedClass> Allocated<T> {
+                pub fn set_ivars(&self) {}
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "public fun <T : DefinedClass> Allocated<T>.setIvars()")
+    }
+
+    @Test
+    fun mutRefToAddressableLocalPointerAndConstPtrCoercion() {
+        val rust =
+            """
+            pub struct Super {
+                pub x: i32,
+            }
+            pub struct AnyObject {
+                pub raw: i32,
+            }
+            extern "C" {
+                pub fn send_msg(obj: *const AnyObject, sup: *mut Super);
+            }
+            pub unsafe fn dispatch(obj: &AnyObject) {
+                let mut sup = Super { x: 1 };
+                let receiver: *mut Super = &mut sup;
+                send_msg(obj, receiver);
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "AddressableLocal")
+        assertContains(kt, ".asMutPtr()")
+        assertContains(kt, "NonNull.from(obj).asPtr().asConstPtr()")
+    }
+
+    @Test
+    fun sameFileImplMethodWitnessPropagationAndForwarding() {
+        val rust =
+            """
+            pub trait Encode {
+                const ENCODING: i32;
+            }
+            pub struct Ivar(pub i32);
+            impl Ivar {
+                pub fn load_ptr<T: Encode>(&self) -> i32 {
+                    T::ENCODING
+                }
+            }
+            pub fn read_ivar<T: Encode>(ivar: &Ivar) -> i32 {
+                ivar.load_ptr::<T>()
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "public fun <T> readIvar(ivar: Ivar, encodingTVal: Int): Int")
+        assertContains(kt, "ivar.loadPtr<T>(encodingTVal)")
+    }
 }

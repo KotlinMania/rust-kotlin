@@ -1943,6 +1943,13 @@ private class ExprPathResolutionEmitter(
         if (rawSegNames.size == 2 && rawSegments[0].arguments is PathArguments.None) {
             tryRenderTypeParamWitnessAssocConst(rustTypeIdentToKotlin(rawSegNames[0]), rawSegments[1])?.let { return it }
         }
+        if (rawSegNames.size >= 3 && rawSegments.last().arguments is PathArguments.None) {
+            val headKt = rustTypeIdentToKotlin(rawSegNames[0])
+            val assocKt = rustTypeIdentToKotlin(rawSegNames[rawSegments.lastIndex - 1])
+            if (headKt in emitter.activeTypeParamNames || assocKt in emitter.activeTypeParamNames) {
+                tryRenderTypeParamWitnessAssocConst(assocKt, rawSegments.last())?.let { return it }
+            }
+        }
         val stdlibFfiDropCount = computeStdlibFfiDropCount(rawSegNames)
         val effectiveRawSegments = if (stdlibFfiDropCount > 0) rawSegments.drop(stdlibFfiDropCount) else rawSegments
         if (rawSegments.size == 2 &&

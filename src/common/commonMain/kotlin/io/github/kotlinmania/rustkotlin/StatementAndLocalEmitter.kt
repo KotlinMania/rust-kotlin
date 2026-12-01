@@ -2594,6 +2594,16 @@ private class AddressableLocalUsageScanner(
         super.visitExprCall(e)
     }
 
+    override fun visitStmtLocal(s: Stmt.Local) {
+        val ascriptionTy = (s.pat as? Pat.TypeAscription)?.ty?.let(::unwrapSynType)
+        val initRef = s.init?.expr?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Reference
+        if (ascriptionTy is SynType.Ptr && initRef != null && isSelfIdentPath(initRef.expr)) {
+            rawAddressTaken = true
+            if (initRef.mutability == null) storageOnlyMentions++
+        }
+        super.visitStmtLocal(s)
+    }
+
     override fun visitExprRawAddr(e: Expr.RawAddr) {
         if (isSelfIdentPath(e.expr)) {
             rawAddressTaken = true

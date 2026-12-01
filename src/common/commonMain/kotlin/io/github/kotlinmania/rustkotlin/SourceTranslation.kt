@@ -1387,10 +1387,17 @@ private class BlanketImplAndOwnerMatcher(
         if (emitter.collectGenericTypeParamNames(impl.generics).any { it !in ownerTypeParamNames }) {
             return null
         }
-        if (impl.traitPath != null &&
+        val hasExtraBounds =
             declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, emitter::isImplicitStdlibSupertraitPath)
-        ) {
-            return null
+        if (hasExtraBounds) {
+            if (impl.traitPath != null) return null
+            val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)
+            if (activeImplItems.none { it is ImplItem.Const } &&
+                activeImplItems.any { it is ImplItem.Fn } &&
+                activeImplItems.filterIsInstance<ImplItem.Fn>().all { it.sig.hasSelfReceiver() }
+            ) {
+                return null
+            }
         }
         return ownerType
     }

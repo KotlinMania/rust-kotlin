@@ -1822,7 +1822,41 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         } else {
             emptyList()
         }
-    val valueArgs = macroTypeArgs + adjustedRenderedValueArgs + explicitMethodConstArgs.ifEmpty { forwardedMethodConstArgs }
+    val explicitMethodSynTypeArgs =
+        expr.turbofish
+            ?.args
+            ?.toList()
+            ?.filterIsInstance<GenericArgument.TypeArg>()
+            ?.map { it.type }
+            .orEmpty()
+    val methodWitnessTarget =
+        emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
+            ?: inferredRecvOwnerSimple
+                ?.takeIf { it in emitter.activeTypeParamNames }
+                ?.let { tp ->
+                    emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { tr ->
+                        emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
+                    }
+                }
+    val forwardedMethodWitnessArgs =
+        if (methodWitnessTarget != null) {
+            emitter.resolveForwardedWitnessArgsForSignature(
+                calleeSig = methodWitnessTarget.first,
+                calleeBlock = methodWitnessTarget.second,
+                explicitTypeArgs = explicitMethodSynTypeArgs,
+                renderedExistingArgs = adjustedRenderedValueArgs,
+                selfTypeName = selfTypeName,
+                rawCallArgs = allMethodArgs,
+                ownerGenerics = methodWitnessTarget.third,
+            )
+        } else {
+            emptyList()
+        }
+    val valueArgs =
+        macroTypeArgs +
+            adjustedRenderedValueArgs +
+            explicitMethodConstArgs.ifEmpty { forwardedMethodConstArgs } +
+            forwardedMethodWitnessArgs
     val args = valueArgs.joinToString(", ")
     if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {
         val recvCheckExpr =
