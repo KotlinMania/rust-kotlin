@@ -391,7 +391,7 @@ private class ExprTypeInferenceEngine(
 
                     fun recordReturnExpr(retExpr: Expr) {
                         val unwrapped = emitter.unwrapParenOrGroupExpr(retExpr)
-                        if (emitter.isStdlibOptionNoneExpr(unwrapped, inspector.hasLocalNoneVariant) ||
+                        if (isStdlibOptionNoneExpr(unwrapped, inspector.hasLocalNoneVariant) ||
                             (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.lastIdentText() == "None")
                         ) {
                             hasNull = true
