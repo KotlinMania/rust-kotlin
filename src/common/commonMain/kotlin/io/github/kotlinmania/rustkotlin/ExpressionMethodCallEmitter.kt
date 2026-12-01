@@ -4,9 +4,11 @@ import io.github.kotlinmania.procmacro2.Ident
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp

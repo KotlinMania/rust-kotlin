@@ -2012,7 +2012,7 @@ private class ExprPathResolutionEmitter(
                 (
                     (rawSegNames.size == 2 && rawSegNames[0] == "str") ||
                         (rawSegNames.size == 3 && (rawSegNames[0] == "core" || rawSegNames[0] == "std") && rawSegNames[1] == "str")
-                    ) &&
+                ) &&
                 rawSegNames.last() in setOf("from_utf8", "from_utf8_mut", "from_utf8_unchecked", "from_utf8_unchecked_mut", "from_utf8_lossy")
         if (isStdStrFromUtf8) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

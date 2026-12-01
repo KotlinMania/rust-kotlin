@@ -1183,7 +1183,12 @@ private class ExprTypeInferenceEngine(
             (rawMethod == "cloned" || rawMethod == "copied" || rawMethod == "clone") && expr.args.isEmpty() -> lazyRecvType
             rawMethod == "cast" && expr.args.isEmpty() -> {
                 val recvTy = lazyRecvType
-                val recvHead = recvTy?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+                val recvHead =
+                    recvTy
+                        ?.trim()
+                        ?.removeSuffix("?")
+                        ?.headKotlinTypePath()
+                        ?.substringAfterLast('.')
                 if (rawPointerPointeeType(recvTy) != null || recvHead == "ConstPtr" || recvHead == "MutPtr") {
                     val isMut = isMutRawPointerRenderedType(recvTy) || recvHead == "MutPtr"
                     val destination = expr.firstTurbofishTypeArg()
@@ -1191,7 +1196,12 @@ private class ExprTypeInferenceEngine(
                         ?: run {
                             registerCorePtrType(isMut = isMut)
                             val candidate = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType
-                            val candHead = candidate?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+                            val candHead =
+                                candidate
+                                    ?.trim()
+                                    ?.removeSuffix("?")
+                                    ?.headKotlinTypePath()
+                                    ?.substringAfterLast('.')
                             if (rawPointerPointeeType(candidate) != null || candHead == "ConstPtr" || candHead == "MutPtr") {
                                 candidate
                             } else {

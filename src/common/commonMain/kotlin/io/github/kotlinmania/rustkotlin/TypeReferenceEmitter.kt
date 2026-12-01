@@ -134,7 +134,12 @@ internal class CastExpressionLowering(
 
     private fun renderRawPointerTargetCast(resolvedPtrTarget: String?, pointerPointee: String): String {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-        val targetHead = resolvedPtrTarget?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+        val targetHead =
+            resolvedPtrTarget
+                ?.trim()
+                ?.removeSuffix("?")
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
         val isMutTarget = isMutRawPointerRenderedType(resolvedPtrTarget) || targetHead == "MutPtr"
         val ptrCtor = if (isMutTarget) "MutPtr" else "ConstPtr"
         val ptrArgs = if (pointerPointee.isEmpty()) "" else "<$pointerPointee>"
@@ -183,7 +188,12 @@ internal class CastExpressionLowering(
                 (emitter.inspector.typeAliasTargets[st] as? SynType.Ptr)?.let { emitter.renderType(it, selfTypeName) }
             }
         val effectiveSourcePtrType = if (rawPointerPointeeType(sourceType) != null) sourceType else sourceAliasPtr
-        val sourceHead = sourceType?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+        val sourceHead =
+            sourceType
+                ?.trim()
+                ?.removeSuffix("?")
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
         if (rawPointerPointeeType(effectiveSourcePtrType) != null ||
             sourceHead == "ConstPtr" ||
             sourceHead == "MutPtr" ||

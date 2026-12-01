@@ -161,16 +161,39 @@ internal abstract class MatchPatternTraversal(
                     base != "Any" &&
                     base !in emitter.activeTypeParamNames &&
                     (
-                        base in setOf(
-                            "Int", "UInt", "Long", "ULong", "Byte", "UByte", "Short", "UShort",
-                            "Boolean", "String", "Char", "Unit", "Float", "Double",
-                            "Pair", "Triple", "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap",
-                            "ConstPtr", "MutPtr", "NonNull",
-                        ) ||
+                        base in
+                            setOf(
+                                "Int",
+                                "UInt",
+                                "Long",
+                                "ULong",
+                                "Byte",
+                                "UByte",
+                                "Short",
+                                "UShort",
+                                "Boolean",
+                                "String",
+                                "Char",
+                                "Unit",
+                                "Float",
+                                "Double",
+                                "Pair",
+                                "Triple",
+                                "List",
+                                "MutableList",
+                                "Set",
+                                "MutableSet",
+                                "Map",
+                                "MutableMap",
+                                "ConstPtr",
+                                "MutPtr",
+                                "NonNull",
+                            ) ||
                             base in emitter.inspector.declaredTypeNames ||
                             base in emitter.inspector.enumTypeNames ||
                             base in emitter.headerContext.crateSymbolSubpackages ||
-                            emitter.headerContext.crateStructFieldTypes.keys.any { it.startsWith("$base.") }
+                            emitter.headerContext.crateStructFieldTypes.keys
+                                .any { it.startsWith("$base.") }
                     )
             if (isKnownNonNoneType) return false
         }
