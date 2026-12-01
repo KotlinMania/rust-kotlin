@@ -1338,30 +1338,6 @@ private class KotlinFileImportSynthesizer(
         return simple.firstOrNull()?.isLowerCase() == true && subpkg in OVERLOADABLE_CORE_SUBPKGS
     }
 
-    private fun fnWhereClauseConstrainsOwnerTypeParams(
-        sig: Signature,
-        ownerTpNames: Set<String>,
-    ): Boolean {
-        if (ownerTpNames.isEmpty()) return false
-        val fnOwnTpNames = collectGenericTypeParamNames(sig.generics).toSet()
-        return sig.generics.whereClause
-            ?.predicates
-            ?.toList()
-            .orEmpty()
-            .any { pred ->
-                if (pred !is WherePredicate.TypePredicate) return@any false
-                val seg = unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment() ?: return@any false
-                val tpKt = rustTypeIdentToKotlin(seg.ident.toString())
-                if (tpKt !in ownerTpNames || tpKt in fnOwnTpNames) return@any false
-                pred.bounds.toList().any { bound ->
-                    bound is TypeParamBound.Trait &&
-                        bound.maybe == null &&
-                        bound.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
-                        !isImplicitStdlibSupertraitPath(bound.path)
-                }
-            }
-    }
-
     private fun String?.nonBlankNormalizedNs(): String? =
         this?.trim()?.removeSuffix(".")?.takeIf(String::isNotEmpty)
 
@@ -1370,6 +1346,30 @@ private class KotlinFileImportSynthesizer(
         val OVERLOADABLE_CORE_SUBPKGS =
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }
+}
+
+private fun KotlinJ2KEmitter.fnWhereClauseConstrainsOwnerTypeParams(
+    sig: Signature,
+    ownerTpNames: Set<String>,
+): Boolean {
+    if (ownerTpNames.isEmpty()) return false
+    val fnOwnTpNames = collectGenericTypeParamNames(sig.generics).toSet()
+    return sig.generics.whereClause
+        ?.predicates
+        ?.toList()
+        .orEmpty()
+        .any { pred ->
+            if (pred !is WherePredicate.TypePredicate) return@any false
+            val seg = unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment() ?: return@any false
+            val tpKt = rustTypeIdentToKotlin(seg.ident.toString())
+            if (tpKt !in ownerTpNames || tpKt in fnOwnTpNames) return@any false
+            pred.bounds.toList().any { bound ->
+                bound is TypeParamBound.Trait &&
+                    bound.maybe == null &&
+                    bound.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
+                    !isImplicitStdlibSupertraitPath(bound.path)
+            }
+        }
 }
 
 private class BlanketImplAndOwnerMatcher(
