@@ -1030,7 +1030,7 @@ public object CoreIntrinsicLowering {
             when {
                 unwrapped is SynType.Path && unwrapped.qself == null && unwrapped.path.segments.size == 1 -> {
                     val segRaw = unwrapped.path.lastCleanIdent()
-                    if (segRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(segRaw ?: "")
+                    if (segRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(segRaw.orEmpty())
                 }
                 else -> targetTy?.let { emitter.renderType(it, selfTypeName).headKotlinTypePath() }
             }

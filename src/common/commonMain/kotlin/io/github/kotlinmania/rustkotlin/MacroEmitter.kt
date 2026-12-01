@@ -1771,7 +1771,8 @@ private class ExprPathResolutionEmitter(
                         } else {
                             ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
                         }
-                    }.takeIf { it.size == liftedAssocs.size } ?: emptyList()
+                    }.takeIf { it.size == liftedAssocs.size }
+                    .orEmpty()
             }
         val typeArgsSuffix =
             when {
