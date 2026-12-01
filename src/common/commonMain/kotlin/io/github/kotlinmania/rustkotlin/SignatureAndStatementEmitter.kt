@@ -1019,7 +1019,8 @@ private class TypeParamWitnessAnalyzer(
                             .filterIsInstance<GenericParam.TypeParam>()
                             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
                     val ownerOnlyTypeParams =
-                        calleeOwnerGenerics?.params
+                        calleeOwnerGenerics
+                            ?.params
                             ?.toList()
                             .orEmpty()
                             .filterIsInstance<GenericParam.TypeParam>()
@@ -1308,7 +1309,8 @@ private class TypeParamWitnessAnalyzer(
                     val pkg =
                         emitter.resolveBestSubpackageForSymbol(ident)?.let { sub ->
                             emitter.currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
-                        } ?: emitter.headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { it[ident]?.firstOrNull() }
+                        } ?: emitter.headerContext.externalCrateSymbolPackages.values
+                            .firstNotNullOfOrNull { it[ident]?.firstOrNull() }
                     if (!pkg.isNullOrEmpty()) {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$pkg.$ident")
                     }
@@ -1506,7 +1508,7 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
     if (ownerSimple != null) {
         val ownerMatches =
             allMatches.filter { (_, impl, implOwner) ->
-                implOwner == ownerSimple || impl.traitPath?.lastKotlinTypeName() == ownerSimple
+                implOwner == ownerSimple || impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
             }
         if (ownerMatches.size == 1) return ownerMatches[0].first to ownerMatches[0].second.generics
         if (ownerMatches.size > 1) return null
@@ -1672,7 +1674,8 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
     val ownerOnlyTypeParamNames =
-        ownerGenerics?.params
+        ownerGenerics
+            ?.params
             ?.toList()
             .orEmpty()
             .filterIsInstance<GenericParam.TypeParam>()
