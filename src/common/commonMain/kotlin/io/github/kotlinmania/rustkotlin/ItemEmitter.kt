@@ -175,24 +175,33 @@ internal inline fun <R> KotlinJ2KEmitter.withOwnerSupertraitScope(
 ): R {
     val prevOverrideNames = currentStructOverrideMethodNames
     val prevSuperTraitBases = currentAttachedStructSuperTraitBaseNames
+    val prevAbstractConstSpecs = currentStructAbstractConstSpecs
+    val prevAbstractReceiverlessFns = currentStructAbstractReceiverlessFnNames
     if (clearOverrides) {
         currentStructOverrideMethodNames = emptySet()
         currentAttachedStructSuperTraitBaseNames = emptySet()
+        currentStructAbstractConstSpecs = emptyMap()
+        currentStructAbstractReceiverlessFnNames = emptySet()
     } else {
-        currentStructOverrideMethodNames =
-            collectLocalSupertraitMethodNames(
+        val (methodNames, abstractConsts, receiverlessFns) =
+            collectLocalSupertraitMemberSpecs(
                 superTraits,
                 includeReceiverlessMethods = includeReceiverlessMethods,
                 ownerIsPublic = ownerIsPublic,
             )
+        currentStructOverrideMethodNames = methodNames
         currentAttachedStructSuperTraitBaseNames =
             superTraits.mapTo(linkedSetOf()) { it.simpleKotlinTypeName() }
+        currentStructAbstractConstSpecs = abstractConsts
+        currentStructAbstractReceiverlessFnNames = receiverlessFns
     }
     return try {
         block()
     } finally {
         currentStructOverrideMethodNames = prevOverrideNames
         currentAttachedStructSuperTraitBaseNames = prevSuperTraitBases
+        currentStructAbstractConstSpecs = prevAbstractConstSpecs
+        currentStructAbstractReceiverlessFnNames = prevAbstractReceiverlessFns
     }
 }
 
@@ -1206,16 +1215,38 @@ private class StructDeclarationEmitter(
             }
             superTraits.addAll(emitter.renderDistinctSuperTraits(effectiveAttachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public ")))
             appendIteratorSupertraitIfApplicable(effectiveAttachedImpls, superTraits, extraMembers)
-            collectStructFields(effectiveAttachedImpls)
+            val isOpaqueHandle = !emitter.headerContext.rawAbiMode && isOpaqueFfiHandleStruct(item)
+            if (isOpaqueHandle) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutPtr")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.TypeLayout")
+                ctorParams += "public val fieldStorage: MutPtr"
+                fieldNameAndTypes += "fieldStorage" to "MutPtr"
+            } else {
+                collectStructFields(effectiveAttachedImpls)
+            }
 
-            val liveField = emitter.sourceTransparentField(item, selfTypeWithGenerics)
+            val liveField = if (isOpaqueHandle) null else emitter.sourceTransparentField(item, selfTypeWithGenerics)
             val extraCompanionMembers = mutableListOf<String>()
             var forceInternalPrimaryCtor = false
             val swiftSafeBodyProps = mutableListOf<String>()
             val useBodyPropertiesForLargeStruct =
-                liveField == null && useFinalAbiLayout && ctorParams.size > 64 && fieldSpecs.all { it.defaultExpr != null }
+                !isOpaqueHandle && liveField == null && useFinalAbiLayout && ctorParams.size > 64 && fieldSpecs.all { it.defaultExpr != null }
 
-            if (liveField != null) {
+            if (isOpaqueHandle) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                extraCompanionMembers +=
+                    "$indent        public fun fromFieldStorage(fieldStorage: MutPtr): $selfTypeWithGenerics = " +
+                    "$selfTypeWithGenerics(fieldStorage)"
+                extraCompanionMembers +=
+                    StructLayoutComputer.renderOpaqueHandleTypeLayoutMethod(
+                        structKotlinName = typeName,
+                        selfTypeWithGenerics = selfTypeWithGenerics,
+                        coreNamespace = coreNs,
+                        indent = "$indent    ",
+                        emitter = emitter,
+                    )
+            } else if (liveField != null) {
                 forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, extraMembers, extraCompanionMembers)
             } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode && !isLocalItem) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
@@ -1242,14 +1273,16 @@ private class StructDeclarationEmitter(
             }
 
             val needsSwiftSafeStructCtor =
-                liveField == null &&
+                !isOpaqueHandle &&
+                    liveField == null &&
                     !useBodyPropertiesForLargeStruct &&
                     !isLocalItem &&
                     vis == "public " &&
                     fieldSpecs.any { it.vis == "public " && it.isConcreteGenericForSwift }
             val forceOpenFromRule = ruleSuperSpec?.second == true
             val wouldHaveBeenDataClass =
-                !forceOpenFromRule &&
+                !isOpaqueHandle &&
+                    !forceOpenFromRule &&
                     liveField == null &&
                     useFinalAbiLayout &&
                     ctorParams.size in 1..16 &&
@@ -1309,7 +1342,7 @@ private class StructDeclarationEmitter(
             sb.append(whereClause)
 
             val constGenericProps = collectConstGenericProperties()
-            val tupleAliases = emitter.buildTupleStructAliasProperties(item.fields, selfTypeWithGenerics, "$indent    ")
+            val tupleAliases = if (isOpaqueHandle) emptyList() else emitter.buildTupleStructAliasProperties(item.fields, selfTypeWithGenerics, "$indent    ")
             val extraProps =
                 when {
                     useBodyPropertiesForLargeStruct -> bodyFieldProps + tupleAliases

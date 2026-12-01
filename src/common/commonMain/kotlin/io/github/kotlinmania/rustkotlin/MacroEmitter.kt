@@ -87,8 +87,12 @@ internal fun KotlinJ2KEmitter.registerCrateSubpackageSymbolImport(
 
 internal fun KotlinJ2KEmitter.ensureCrateSubpackageTypeImport(typeName: String) {
     if (typeName in inspector.declaredTypeNames || typeName in importedSimpleNameToPkg) return
-    val pkg = resolveCrateSubpackageTargetPkg(typeName) ?: return
-    registerCrateSubpackageSymbolImport(typeName, pkg)
+    val pkg = resolveCrateSubpackageTargetPkg(typeName)
+    if (pkg != null) {
+        registerCrateSubpackageSymbolImport(typeName, pkg)
+    } else {
+        tryRegisterExternalStdSymbolImport(typeName)
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
@@ -176,7 +180,12 @@ private class MacroInvocationContext(
                     positional += renderTreesAsExpr(argTrees)
                 }
             }
-            return renderRustFormatAsKotlinTemplate(rawFormatBody, positional, named)
+            return renderRustFormatAsKotlinTemplate(
+                rawFormatContent = rawFormatBody,
+                positionalExprs = positional,
+                namedExprs = named,
+                identFallbackTransform = { raw -> emitter.scopeBuilder.resolveLocalKotlinName(raw) ?: rustIdentToKotlin(raw) },
+            )
         }
         return parts.joinToString(" + ", transform = ::renderTreesAsExpr)
     }
@@ -1697,6 +1706,7 @@ private class ExprPathResolutionEmitter(
         if (ownerKt !in emitter.activeTypeParamNames || tailSeg.arguments !is PathArguments.None) return null
         val constRaw = tailSeg.ident.toString().removePrefix("r#")
         if (!emitter.isScreamingSnakeIdent(constRaw) || constRaw in SIZED_TYPE_PROPERTY_NAMES) return null
+        emitter.currentTypeParamWitnessCalls[ownerKt to constRaw]?.let { return it }
         return resolveTypeParamWitnessExpr(ownerKt)?.let { "$it.${rustConstIdentToKotlin(constRaw)}" }
     }
 
@@ -1763,6 +1773,16 @@ private class ExprPathResolutionEmitter(
             )?.let { return it }
         }
         val receiverBase = baseTy.headKotlinTypePath()
+        if (tailRawSegs.size >= 2) {
+            val assocSeg = tailRawSegs[tailRawSegs.lastIndex - 1]
+            val assocKt = rustTypeIdentToKotlin(assocSeg.cleanIdent())
+            val memberSeg = tailRawSegs.last()
+            val memberRaw = memberSeg.cleanIdent()
+            if (assocKt in emitter.activeTypeParamNames) {
+                emitter.currentTypeParamWitnessCalls[assocKt to memberRaw]?.let { return it }
+                tryRenderTypeParamWitnessAssocConst(assocKt, memberSeg)?.let { return it }
+            }
+        }
         if (tailRawSegs.size == 1) {
             tryRenderTypeParamWitnessAssocConst(receiverBase, tailRawSegs[0])?.let { return it }
         }
@@ -1905,7 +1925,7 @@ private class ExprPathResolutionEmitter(
             val ownerKt = if (ownerRaw == "Self") selfBase else rustTypeIdentToKotlin(ownerRaw)
             if (ownerKt != null &&
                 ownerKt in emitter.activeTypeParamNames &&
-                cleanMember.firstOrNull()?.isLowerCase() == true &&
+                cleanMember.firstOrNull()?.let { it.isLowerCase() || it == '_' } == true &&
                 !emitter.isScreamingSnakeIdent(memberRaw)
             ) {
                 val memberRendered = renderSegment(memberRaw, filtered[1].arguments, isLast = true, asCallee = asCallee)
@@ -2296,6 +2316,24 @@ private class ExprPathResolutionEmitter(
                 base
             }
         val typeArgs = if (isLast) renderAngleTypeArgs(arguments, rawIdent) else ""
+        if (!asCallee &&
+            isLast &&
+            arguments is PathArguments.AngleBracketed &&
+            !rawIdent.first().isUpperCase() &&
+            !rawIdent.first().isDigit()
+        ) {
+            val fnSpec = emitter.resolveFnGenericLiftingSpec(resolvedBase)
+            if (fnSpec != null) {
+                val explicitArgs = arguments.args.toList()
+                val fullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
+                val lambdaParams = (0 until fnSpec.valueArity).map { "arg$it" }
+                return if (lambdaParams.isEmpty()) {
+                    "{ $resolvedBase$fullTypeArgs() }"
+                } else {
+                    "{ ${lambdaParams.joinToString(", ")} -> $resolvedBase$fullTypeArgs(${lambdaParams.joinToString(", ")}) }"
+                }
+            }
+        }
         return "$resolvedBase$typeArgs"
     }
 

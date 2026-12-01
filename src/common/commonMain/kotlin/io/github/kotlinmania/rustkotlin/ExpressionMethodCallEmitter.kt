@@ -211,7 +211,7 @@ private fun KotlinJ2KEmitter.computeReceiverExpectedParseTarget(
     methodEntryParseTarget: String?,
 ): String? =
     when (cleanMethod) {
-        "unwrap", "unwrap_unchecked", "expect", "ok" -> {
+        "unwrap", "unwrap_unchecked", "unwrap_or", "unwrap_or_else", "unwrap_or_default", "expect", "ok" -> {
             val outerTarget = methodEntryParseTarget ?: if (callArgumentNestingDepth == 0) currentEnclosingReturnRenderedType else null
             val cleanOuter = outerTarget?.trim()
             if (usesTaggedCoreResult() &&
@@ -262,7 +262,9 @@ private class MethodCallLoweringContext(
         get() = emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
 
     val isDequeIterReceiver: Boolean =
-        emitter.isDequeIterFieldExpr(expr.receiver, selfTypeName) || receiver in emitter.currentDequeLocals
+        emitter.isDequeIterFieldExpr(expr.receiver, selfTypeName) ||
+            receiver in emitter.currentDequeLocals ||
+            receiver.startsWith("ArrayDeque(")
 
     val isVecReceiver: Boolean =
         emitter.isMutableVecExpr(expr.receiver, receiver, selfTypeName)
@@ -510,6 +512,9 @@ private class MethodCallLoweringContext(
                     inferredRecvTy?.startsWith("ArrayDeque<") == true
             "vec" -> isVecReceiver
             "vecOrMutableList" -> isVecReceiver || localOrInferredRecvTy?.startsWith("MutableList<") == true
+            "listOrIterable" ->
+                isVecReceiver ||
+                    localOrInferredRecvTy?.headKotlinTypePath() in setOf("List", "MutableList", "ArrayDeque", "Set", "MutableSet", "Iterable")
             "nonVecFieldOrNullableLocal" ->
                 !isVecReceiver && (expr.receiver is Expr.Field || receiver in emitter.currentNullableLocals)
             "indexedSliceOrArray" -> {
@@ -1104,6 +1109,11 @@ private object TaggedOptionMethodRule : MethodLoweringRule() {
             rawMethod == "expect" && args.size == 1 -> "$recvAtom.expect(${renderArgWithTarget(args[0], "String")})"
             rawMethod == "unwrap_or" && args.size == 1 -> "$recvAtom.unwrapOr(${renderArgWithTarget(args[0], payloadTy)})"
             rawMethod == "unwrap_or_else" && args.size == 1 -> "$recvAtom.unwrapOrElse(${renderArgWithTarget(args[0], payloadTy)})"
+            rawMethod == "unwrap_or_default" && args.isEmpty() -> {
+                val targetPayload = payloadTy ?: ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
+                val defaultExpr = emitter.resolveDefaultTraitExpr(targetPayload)
+                if (defaultExpr != null) "$recvAtom.unwrapOr($defaultExpr)" else "$recvAtom.unwrapOrDefault()"
+            }
             (rawMethod == "or" || rawMethod == "xor" || rawMethod == "and") && args.size == 1 ->
                 "$recvAtom.$rawMethod(${renderArgWithTarget(args[0], recvTy)})"
             rawMethod == "or_else" && args.size == 1 -> "$recvAtom.orElse(${renderArgWithTarget(args[0], recvTy)})"
@@ -1392,6 +1402,14 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                 val renderedClosure = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = false)
                 "($receiver ?: ${emitter.unwrapZeroArgClosureText(renderedClosure)})"
             }
+            rawMethod == "expect" && args.size == 1 -> "($receiver ?: error(${args[0]}))"
+            rawMethod == "unwrap_or_default" && args.isEmpty() -> {
+                val elemTy = ctx.inferredRecvTy ?: ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
+                val defaultExpr = emitter.resolveDefaultTraitExpr(elemTy) ?: return null
+                "($receiver ?: $defaultExpr)"
+            }
+            (rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && args.isEmpty() ->
+                if (atomicRecv == receiver) "$receiver!!" else "($atomicRecv)!!"
             (rawMethod == "unwrap_or" || rawMethod == "or") && args.size == 1 -> {
                 val argExpr = ctx.allMethodArgs[0]
                 val fallbackArg = renderWithOptionElemKind(ctx, argExpr, args[0], asTypedInitializer = rawMethod == "unwrap_or")
@@ -1525,6 +1543,40 @@ private object NullAccumulatorFoldMethodRule : MethodLoweringRule() {
     }
 }
 
+private object PointerAsRefMethodRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.rawMethod != "as_ref" || ctx.renderedValueArgs.isNotEmpty() || ctx.typeArgs.isNotEmpty()) return null
+        val emitter = ctx.emitter
+        val recvTy = ctx.inferredRecvTy?.trim() ?: return null
+        val wrapperBase = recvTy.headKotlinTypePath()
+        if (wrapperBase !in setOf("ConstPtr", "MutPtr", "NonNull")) return null
+        val recvPointee = rawPointerPointeeType(recvTy) ?: recvTy.asKotlinRenderedType()?.singleArgOf("NonNull")
+        fun isConcreteTarget(ty: String?): Boolean {
+            val clean = ty?.removeSuffix("?")?.trim() ?: return false
+            if (clean.isEmpty() || clean in setOf("Any", "Nothing", "CVoid", "Unit", "*")) return false
+            if (clean.contains("->") || clean.startsWith("Result<") || clean.startsWith("RustResult<")) return false
+            return true
+        }
+        val targetTy =
+            when {
+                isConcreteTarget(recvPointee) -> recvPointee!!.removeSuffix("?").trim()
+                else -> {
+                    val expected =
+                        ctx.methodEntryParseTarget
+                            ?: emitter.currentExpectedParseTargetType
+                            ?: emitter.currentEnclosingReturnRenderedType
+                    expected?.takeIf(::isConcreteTarget)?.removeSuffix("?")?.trim()
+                }
+            } ?: return null
+        val layoutExpr = emitter.resolveRenderedTypeLayoutExpr(targetTy)
+        return if (!layoutExpr.startsWith("UnresolvedTypeLayout")) {
+            "${ctx.recvAtom}.asRef<$targetTy>(typeLayoutT = $layoutExpr)"
+        } else {
+            "${ctx.recvAtom}.asRef<$targetTy>()"
+        }
+    }
+}
+
 private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         PostArgArithmeticAndHashRule,
@@ -1534,6 +1586,7 @@ private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
         DefaultWitnessAndDequeMapMethodRule,
         UncheckedShiftAndUnconstrainedCmpRule,
         ErasedOptionCombinatorMethodRule,
+        PointerAsRefMethodRule,
         NullAccumulatorFoldMethodRule,
     )
 
@@ -1622,6 +1675,19 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     else -> "slice"
                 }
             registerCoreSubpkgImport(importPkg, method)
+        }
+    }
+    if (method == "toStringLossy" &&
+        valueArgs.isEmpty() &&
+        "toStringLossy" !in emitter.inspector.declaredTopLevelFnRawNames &&
+        "alloc" in emitter.headerContext.crateNamespaces
+    ) {
+        val allocLossyPkg =
+            emitter.headerContext.externalCrateSymbolPackages["alloc"]
+                ?.get("toStringLossy")
+                ?.firstOrNull()
+        if (allocLossyPkg != null) {
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocLossyPkg.toStringLossy")
         }
     }
     val callRendered = "$receiver.$method$typeArgs($args)"
@@ -1925,6 +1991,9 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
     return null
 }
 
+private val KOTLIN_BUILTIN_CMP_TYPES: Set<String> =
+    wordSet("Any Boolean Char String Byte UByte Short UShort Int UInt Long ULong Float Double")
+
 internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     rawMethod: String,
     cleanRecvTy: String?,
@@ -1940,7 +2009,7 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val isEligibleRecv =
         (recvBase != null && recvBase in activeTypeParamNames && currentTypeParamWitnessCalls.none { it.key.first == recvBase }) ||
-            cleanRecvTy == "Any" ||
+            cleanRecvTy in KOTLIN_BUILTIN_CMP_TYPES ||
             (allowWhenRecvUninferred && cleanRecvTy == null)
     if (!isEligibleRecv) return null
 

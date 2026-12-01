@@ -148,9 +148,11 @@ internal fun renderRustFormatAsKotlinTemplate(
     rawFormatContent: String,
     positionalExprs: List<String>,
     namedExprs: Map<String, String> = emptyMap(),
+    identFallbackTransform: (String) -> String = ::rustIdentToKotlin,
 ): String =
     renderRustFormatStringToKotlin(
         rawFormatContent = rawFormatContent,
         positionalExprs = positionalExprs,
         namedExprs = namedExprs.map { (k, v) -> FormatNamedArg(k, v) },
+        identFallbackTransform = identFallbackTransform,
     )

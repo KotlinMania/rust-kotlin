@@ -456,9 +456,14 @@ internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
     val structDecl = sameFileUniqueSimpleStruct(structSimple)
     if (structDecl != null) {
         val computed = StructLayoutComputer.computeStructLayout(structDecl, this)
-        if (computed != null && computed.requiredTypeLayoutParams.isEmpty()) {
+        if ((computed != null && computed.requiredTypeLayoutParams.isEmpty()) ||
+            (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl))
+        ) {
             return "$structSimple.typeLayout()"
         }
+    }
+    if (!headerContext.rawAbiMode && isOpaqueFfiHandleType(structSimple)) {
+        return "$structSimple.typeLayout()"
     }
     CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.UnresolvedTypeLayout")
     return "UnresolvedTypeLayout<$pointeeKt>()"

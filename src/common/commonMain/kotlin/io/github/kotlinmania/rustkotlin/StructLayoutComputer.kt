@@ -501,7 +501,10 @@ public object StructLayoutComputer {
         val memPkg = "$coreNs.mem"
         val unwrappedRaw = emitter.unwrapPaddingSynType(rawType)
         val resolved = emitter.resolveLayoutType(unwrappedRaw, emptyMap())
-        if (resolved is SynType.Tuple && resolved.elems.isEmpty() && cleanRenderedKt == "Unit") {
+        val isPhantomUnit =
+            cleanRenderedKt == "Unit" &&
+                resolved.unqualifiedPath()?.lastCleanIdent() in setOf("PhantomData", "PhantomPinned")
+        if ((resolved is SynType.Tuple && resolved.elems.isEmpty() && cleanRenderedKt == "Unit") || isPhantomUnit) {
             val primitiveLayoutsRef = qualOrImportMemSymbol("PrimitiveLayouts", memPkg, emitter)
             return FieldLayoutSpec(0L, 1L, "0L", "1L", "$primitiveLayoutsRef.UNIT")
         }
@@ -578,6 +581,9 @@ public object StructLayoutComputer {
         val targetLeaf = path.lastCleanIdent() ?: return null
         scalarLayoutSpec(targetLeaf, cleanRenderedKt, ptrBytes, memPkg, emitter)?.let { return it }
         val targetKt = rustTypeIdentToKotlin(targetLeaf)
+        if (emitter.isOpaqueFfiHandleType(targetKt)) {
+            return FieldLayoutSpec(0L, 1L, "0L", "1L", "$cleanRenderedKt.typeLayout()")
+        }
         val nestedDecl = emitter.sameFileUniqueSimpleStruct(targetKt)
         if (nestedDecl != null &&
             nestedDecl.generics.params.none { it is GenericParam.TypeParam } &&
@@ -787,6 +793,33 @@ public object StructLayoutComputer {
         }
         sb.append("$indent        }")
         return sb.toString()
+    }
+
+    internal fun renderOpaqueHandleTypeLayoutMethod(
+        structKotlinName: String,
+        selfTypeWithGenerics: String,
+        coreNamespace: String,
+        indent: String,
+        emitter: KotlinJ2KEmitter? = null,
+    ): String {
+        val memPkg = "$coreNamespace.mem"
+        val typeLayoutRef =
+            if (emitter != null) {
+                qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
+            } else {
+                "$memPkg.TypeLayout"
+            }
+        return buildString {
+            append("$indent    public fun typeLayout(): $typeLayoutRef<$selfTypeWithGenerics> =\n")
+            append("$indent        object : $typeLayoutRef<$selfTypeWithGenerics> {\n")
+            append("$indent            override val alignBytes: Long = 1L\n")
+            append("$indent            override val sizeBytes: Long = 0L\n")
+            append("$indent            override fun readNative(addr: Long): $selfTypeWithGenerics = $structKotlinName(MutPtr(addr))\n")
+            append("$indent            override fun writeNative(addr: Long, value: $selfTypeWithGenerics) {}\n")
+            append("$indent            override fun readBytes(buf: ByteArray, offset: Int): $selfTypeWithGenerics = $structKotlinName(MutPtr(0L))\n")
+            append("$indent            override fun writeBytes(buf: ByteArray, offset: Int, value: $selfTypeWithGenerics) {}\n")
+            append("$indent        }")
+        }
     }
 }
 

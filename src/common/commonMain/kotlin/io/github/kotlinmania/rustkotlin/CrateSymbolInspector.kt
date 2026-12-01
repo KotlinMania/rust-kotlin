@@ -542,6 +542,7 @@ internal class CrateSymbolInspector(
     private val pendingImplMethodConsts: MutableList<QuadImplConstSpec> = mutableListOf()
     val topLevelFnReturnSynTypes: MutableMap<String, SynType> = linkedMapOf()
     val implMethodReturnSynTypes: MutableMap<Pair<String, String>, SynType> = linkedMapOf()
+    val implMethodOwnerSynTypes: MutableMap<Pair<String, String>, SynType> = linkedMapOf()
     val referencedUnqualifiedTypeIdents: MutableSet<String> = linkedSetOf()
     val referencedPathPrefixTypeIdents: MutableSet<String> = linkedSetOf()
     val ffiReferencedTypeNames: MutableSet<String> = linkedSetOf()
@@ -572,6 +573,7 @@ internal class CrateSymbolInspector(
         methodConstArrayParamBindings.putAll(other.methodConstArrayParamBindings)
         topLevelFnReturnSynTypes.putAll(other.topLevelFnReturnSynTypes)
         implMethodReturnSynTypes.putAll(other.implMethodReturnSynTypes)
+        implMethodOwnerSynTypes.putAll(other.implMethodOwnerSynTypes)
         localInlineModuleNames.addAll(other.localInlineModuleNames)
         localExternalModuleNames.addAll(other.localExternalModuleNames)
         allUseItems.addAll(other.allUseItems)
@@ -1286,6 +1288,7 @@ internal class CrateSymbolInspector(
                 if (!implHasTypeParams && !fnHasTypeParams && out is ReturnType.TypeReturn) {
                     if ((ownerName to fnKt) !in implMethodReturnSynTypes) {
                         implMethodReturnSynTypes[ownerName to fnKt] = out.ty
+                        implMethodOwnerSynTypes[ownerName to fnKt] = i.selfType
                     }
                 }
             }

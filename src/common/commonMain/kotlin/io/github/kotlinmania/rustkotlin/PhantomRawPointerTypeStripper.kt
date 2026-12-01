@@ -71,11 +71,37 @@ internal object PhantomRawPointerTypeStripper {
                     val bodyIdents = linkedSetOf<String>()
                     collectCodeIdentifiers(closeAngleIdx + 1, declEndIdx, bodyIdents)
                     val rawTypeParams = splitTopLevelCommaList(source.substring(openAngleTok.end, closeAngleTok.start))
-                    val retainedParams =
-                        rawTypeParams.filter { rawParam ->
-                            val paramName = extractTypeParamName(rawParam)
-                            paramName == null || paramName !in strippedIdents || paramName in bodyIdents
+                    val boundIdentsByParam =
+                        rawTypeParams.map { rawParam ->
+                            val colonIdx = rawParam.indexOf(':')
+                            if (colonIdx >= 0) {
+                                KotlinTokenWalker(rawParam.substring(colonIdx + 1)).collectFilteredIdentifiers()
+                            } else {
+                                emptySet()
+                            }
                         }
+                    val retainedFlags = BooleanArray(rawTypeParams.size) { true }
+                    var changed: Boolean
+                    do {
+                        changed = false
+                        val referencedByRetainedParams = linkedSetOf<String>()
+                        for (pIdx in rawTypeParams.indices) {
+                            if (retainedFlags[pIdx]) referencedByRetainedParams.addAll(boundIdentsByParam[pIdx])
+                        }
+                        for (pIdx in rawTypeParams.indices) {
+                            if (!retainedFlags[pIdx]) continue
+                            val paramName = extractTypeParamName(rawTypeParams[pIdx]) ?: continue
+                            if (':' !in rawTypeParams[pIdx] &&
+                                paramName in strippedIdents &&
+                                paramName !in bodyIdents &&
+                                paramName !in referencedByRetainedParams
+                            ) {
+                                retainedFlags[pIdx] = false
+                                changed = true
+                            }
+                        }
+                    } while (changed)
+                    val retainedParams = rawTypeParams.filterIndexed { pIdx, _ -> retainedFlags[pIdx] }
                     if (retainedParams.size != rawTypeParams.size) {
                         out.append("fun")
                         return if (retainedParams.isNotEmpty()) {

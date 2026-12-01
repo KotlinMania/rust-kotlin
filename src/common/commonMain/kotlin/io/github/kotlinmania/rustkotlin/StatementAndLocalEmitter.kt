@@ -6,6 +6,7 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
+import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
@@ -15,6 +16,7 @@ import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
+import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -228,6 +230,7 @@ private class BlockEmissionScope(
     private fun registerLocalItemsAndScopes(prevLocalForeignRenames: Map<String, String>) {
         val blockLocalForeignRenames = linkedMapOf<String, String>()
         val blockFnParamKinds = linkedMapOf<String, List<NumericKind?>?>()
+        val blockFnParamPointerKinds = linkedMapOf<String, List<String>?>()
 
         for (stmtItem in localScopeItems) {
             if (itemHasDocOnlyCfg(stmtItem)) continue
@@ -269,6 +272,30 @@ private class BlockEmissionScope(
                         if (retOut != null && foreignGenerics.params.isEmpty()) {
                             recordLocalCallableReturn(cleanRaw, effectiveLocalKt, retOut.ty)
                         }
+                        val prevExtern = emitter.inExternAbiSignature
+                        emitter.inExternAbiSignature = true
+                        try {
+                            emitter.extractSigParamNumericKinds(foreign.sig, selfTypeName)?.let { (_, kinds) ->
+                                for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
+                                    blockFnParamKinds[fnKey] = if (fnKey in blockFnParamKinds) null else kinds
+                                }
+                            }
+                            val ptrKinds =
+                                foreign.sig.inputs.toList().filterIsInstance<FnArg.Typed>().map { arg ->
+                                    when (val ty = unwrapSynType(arg.patType.ty)) {
+                                        is SynType.Ptr -> if (ty.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                                        else -> ""
+                                    }
+                                }
+                            if (ptrKinds.any { it.isNotEmpty() }) {
+                                for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
+                                    blockFnParamPointerKinds[fnKey] = ptrKinds
+                                    blockFnParamPointerKinds["$fnKey#${ptrKinds.size}"] = ptrKinds
+                                }
+                            }
+                        } finally {
+                            emitter.inExternAbiSignature = prevExtern
+                        }
                     }
                 }
                 is Item.Use -> {
@@ -304,6 +331,12 @@ private class BlockEmissionScope(
                             emitter.inspector.localInlineModuleNames += modRaw
                         }
                     }
+                is Item.Const -> {
+                    val rawConst = stmtItem.ident.toString().removePrefix("r#")
+                    if (rawConst != "_") {
+                        emitter.scopeBuilder.bindLocal(rawConst, rustConstIdentToKotlin(rawConst), stmtItem.ident.span())
+                    }
+                }
                 else -> {}
             }
         }
@@ -316,6 +349,13 @@ private class BlockEmissionScope(
                 if (kinds == null) updated.remove(fnName) else updated[fnName] = kinds
             }
             emitter.currentFunctionParamNumericKinds = updated
+        }
+        if (blockFnParamPointerKinds.isNotEmpty()) {
+            val updated = emitter.currentFunctionParamPointerKinds.toMutableMap()
+            for ((fnName, kinds) in blockFnParamPointerKinds) {
+                if (kinds == null) updated.remove(fnName) else updated[fnName] = kinds
+            }
+            emitter.currentFunctionParamPointerKinds = updated
         }
     }
 
@@ -385,6 +425,7 @@ private class BlockEmissionScope(
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
         val prevSourceParameterTypes = emitter.currentSourceParameterTypes
         val prevFnParamNumericKinds = emitter.currentFunctionParamNumericKinds
+        val prevFnParamPointerKinds = emitter.currentFunctionParamPointerKinds
         val prevLocalBlockItems = emitter.activeLocalBlockItems
         val prevLocalForeignRenames = emitter.activeLocalForeignFnRenames
         val prevBlockEnumGlobOwners = emitter.activeBlockEnumGlobOwners
@@ -434,6 +475,7 @@ private class BlockEmissionScope(
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
             emitter.currentFunctionParamNumericKinds = prevFnParamNumericKinds
+            emitter.currentFunctionParamPointerKinds = prevFnParamPointerKinds
             emitter.activeLocalBlockItems = prevLocalBlockItems
             emitter.activeLocalForeignFnRenames = prevLocalForeignRenames
             emitter.activeBlockEnumGlobOwners = prevBlockEnumGlobOwners
@@ -545,7 +587,7 @@ private class BlockEmissionScope(
                     lines += "${trivia1}${trivia2}${innerIndent}val $ktVar = ($tryCall).content"
                 } else {
                     val localNext = nextStmt as Stmt.Local
-                    val (tokPat, tokTy) = emitter.renderLocalPattern(localNext.pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+                    val (tokPat, tokTy) = emitter.renderLocalPattern(localNext.pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
                     val tokKeyword = if (emitter.isMutablePattern(localNext.pat)) "var" else "val"
                     val tokSuffix = if (tokTy != null) ": $tokTy" else ""
                     lines += "${trivia1}${trivia2}${innerIndent}val ${ktVar}Group = $tryCall"
@@ -874,7 +916,7 @@ internal fun KotlinJ2KEmitter.tryRenderDeferredLocalResultMatchInit(
         }
         if (sIdx == okBlock.stmts.lastIndex && s is Stmt.ExprStmt && s.semiToken == null) {
             if (targetLocalStmt != null) {
-                val (tokPat, tokTy) = renderLocalPattern(targetLocalStmt.pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+                val (tokPat, tokTy) = renderLocalPattern(targetLocalStmt.pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
                 val tokKeyword = if (isMutablePattern(targetLocalStmt.pat)) "var" else "val"
                 val tokSuffix = if (tokTy != null) ": $tokTy" else ""
                 val tailVal = renderExpr(s.expr, innerIndent, selfTypeName)
@@ -1015,7 +1057,8 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
             currentExpectedParseTargetType = savedParseTarget
         }
     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(expr, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
-    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedTrait, selfTypeName) else coercedTrait
+    val coercedPtr = coerceRenderedExprToExpectedPointerType(expr, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
+    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedPtr, selfTypeName) else coercedPtr
     if (rendered.isBlank()) return ""
     if ((headerContext.isBatchCrateOutput && rendered.trimStart().startsWith("error(")) || blockEndsWithUnconditionalDiverge(expr)) {
         return "$indent$rendered"
@@ -1331,7 +1374,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val keyword = if (isMutablePattern(pat)) "var" else "val"
     val init = local.init
     if (init == null) {
-        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
         if (typeAnnotation != null && !patText.startsWith("(")) {
             currentTypedLocals = currentTypedLocals + (patText to typeAnnotation)
             if (typeAnnotation.endsWith("?")) currentNullableLocals = currentNullableLocals + patText
@@ -1361,10 +1404,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val inferredAsRefTarget =
+        if (explicitLocalAnnotation == null && diverge == null) {
+            inferUntypedAsRefLocalTargetFromRemainingStmts(pat, unwrappedInitExpr, remainingStmts, selfTypeName)
+        } else {
+            null
+        }
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
-    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget
+    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget ?: inferredAsRefTarget
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1382,7 +1431,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         if (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
             return if (singleExpr != null && isSideEffectFreeExpr(singleExpr)) "" else "$indent$renderedBlockRhs"
         }
-        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
         recordLocalInferredType(patText, typeAnnotation, recordedExpr, rawRhsForRecord, selfTypeName, pat = pat)
         val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
         return "$indent$keyword $patText$typeSuffix = $renderedBlockRhs"
@@ -1444,7 +1493,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+    val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
         val inferredElem =
@@ -1468,6 +1517,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     if (typeAnnotation != null && typeAnnotation in inspector.declaredTraitsByName) {
         rhs = coerceExprViaConditionalTraitAdapterIfNeeded(initExpr, rhs, typeAnnotation, selfTypeName)
+    }
+    if (typeAnnotation != null && diverge == null) {
+        rhs = coerceRenderedExprToExpectedPointerType(initExpr, rhs, typeAnnotation, selfTypeName)
     }
     if (rhs == "null" && typeAnnotation == null && !patText.startsWith("(")) {
         val inferredNullTy = inferExprRenderedType(initExpr, selfTypeName)?.trim()
@@ -1901,13 +1953,18 @@ internal fun KotlinJ2KEmitter.renderLocalPattern(
     selfTypeName: String?,
     includeCtorInTupleStruct: Boolean = false,
     bindToScope: Boolean = false,
+    allowUpperCaseIdentBinding: Boolean = false,
 ): Pair<String, String?> =
     when (pat) {
         is Pat.Ident -> {
             val raw = pat.ident.toString().removePrefix("r#")
             val baseName = rustValueIdentToKotlin(raw)
+            val canBindUpper =
+                allowUpperCaseIdentBinding &&
+                    raw !in inspector.enumVariantSimpleNames &&
+                    raw !in inspector.importedEnumVariantSimpleNames
             val emittedName =
-                if (bindToScope && raw != "_" && !raw.first().isUpperCase()) {
+                if (bindToScope && raw != "_" && (!raw.first().isUpperCase() || canBindUpper)) {
                     bindScopedValueIdent(raw, pat.ident.span(), pat.mutability != null, baseName)
                 } else {
                     baseName
@@ -1962,7 +2019,7 @@ internal fun KotlinJ2KEmitter.renderLocalPattern(
                     return "(${typedBindings.joinToString(", ")})" to null
                 }
             }
-            val (innerPat, _) = renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope)
+            val (innerPat, _) = renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope, allowUpperCaseIdentBinding)
             val ty = if (pat.ty is SynType.Infer) null else renderType(pat.ty, selfTypeName)
             if (innerPat.startsWith("(")) innerPat to null else innerPat to ty
         }
@@ -1975,9 +2032,9 @@ internal fun KotlinJ2KEmitter.renderLocalPattern(
                 else -> "(${names.joinToString(", ")})" to null
             }
         }
-        is Pat.Reference -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope)
-        is Pat.PatParen -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope)
-        is Pat.Guard -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope)
+        is Pat.Reference -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope, allowUpperCaseIdentBinding)
+        is Pat.PatParen -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope, allowUpperCaseIdentBinding)
+        is Pat.Guard -> renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope, allowUpperCaseIdentBinding)
         else -> "localVal" to null
     }
 
@@ -2171,6 +2228,8 @@ private class AddressableLocalUsageScanner(
     var rawAddressTaken: Boolean = false
     var mutRefTaken: Boolean = false
     var asPtrMethodCalled: Boolean = false
+    var usizePtrTaken: Boolean = false
+    var scalarPtrCodecHint: String? = null
     var totalPathMentions: Int = 0
     var storageOnlyMentions: Int = 0
     var mentionedInMacro: Boolean = false
@@ -2258,10 +2317,23 @@ private class AddressableLocalUsageScanner(
         for ((argIdx, argExpr) in e.args.toList().withIndex()) {
             val reference = emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Reference
             if (reference != null && isSelfIdentPath(reference.expr)) {
+                val paramSyn = emitter.resolveCalleeExprParamSynType(e.func, argIdx, selfTypeName)
+                val paramPtrKind = emitter.resolveCalleeExprPointerKind(e.func, argIdx, e.args.size, selfTypeName)
                 val isPtrParam =
-                    argIdx >= minVarargAddrIdx || emitter.resolveCalleeExprParamSynType(e.func, argIdx, selfTypeName) is SynType.Ptr
+                    argIdx >= minVarargAddrIdx ||
+                        paramSyn is SynType.Ptr ||
+                        paramPtrKind != null
                 if (isPtrParam) {
                     rawAddressTaken = true
+                    if (paramSyn is SynType.Ptr) {
+                        val pointeeIdent = unwrapSynType(paramSyn.elem).unqualifiedPath()?.lastCleanIdent()
+                        if (pointeeIdent == "usize") {
+                            usizePtrTaken = true
+                        } else if (pointeeIdent != null) {
+                            val ptKind = emitter.resolveNumericKind(emitter.renderType(paramSyn.elem, selfTypeName))
+                            scalarNumericCodecName(ptKind)?.let { scalarPtrCodecHint = it }
+                        }
+                    }
                     if (reference.mutability == null) storageOnlyMentions++
                 }
             }
@@ -2368,7 +2440,26 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                 usage.mutRefTaken && sourceType != null && emitter.shouldUseAddressBackedMutableReference(sourceType, selfTypeName)
             if (!rawAddressTaken && !allowAddressBackedMutRef) return null
             val fallbackRendered = sourceType?.let { emitter.renderType(it, selfTypeName) } ?: emitter.inferExprRenderedType(init, selfTypeName) ?: "Any?"
-            codec = unresolvedLayout(fallbackRendered)
+            val inferredNumericCodec =
+                if (rawAddressTaken) {
+                    when {
+                        usage.usizePtrTaken && fallbackRendered == "Int" ->
+                            "PrimitiveLayouts.USIZE${emitter.activeCfgProfile.pointerWidth}"
+                        usage.scalarPtrCodecHint != null ->
+                            "PrimitiveLayouts.${usage.scalarPtrCodecHint}"
+                        else ->
+                            scalarNumericCodecName(emitter.inferExprNumericKind(init, selfTypeName))?.let { "PrimitiveLayouts.$it" }
+                    }
+                } else {
+                    null
+                }
+            codec =
+                if (inferredNumericCodec != null) {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+                    inferredNumericCodec
+                } else {
+                    unresolvedLayout(fallbackRendered)
+                }
         }
         val previousTarget = emitter.currentExpectedParseTargetType
         val type =
@@ -2604,4 +2695,61 @@ private fun KotlinJ2KEmitter.inferUntypedTaggedOptionLocalTargetFromRemainingStm
         }
     }
     return inferredTagged
+}
+
+private fun KotlinJ2KEmitter.inferUntypedAsRefLocalTargetFromRemainingStmts(
+    pat: Pat,
+    unwrappedInitExpr: Expr,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    if (remainingStmts.isEmpty()) return null
+    val retTarget = currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
+    if (retTarget.isNullOrEmpty() ||
+        retTarget in setOf("Unit", "Any", "Nothing", "CVoid", "*") ||
+        "->" in retTarget ||
+        retTarget.startsWith("Result<") ||
+        retTarget.startsWith("RustResult<") ||
+        isTaggedCoreOptionRenderedType(currentEnclosingReturnRenderedType)
+    ) {
+        return null
+    }
+    fun unwrapAsRefCall(expr: Expr): Expr.MethodCall? {
+        var cur: Expr = unwrapParenOrGroupExpr(expr)
+        if (cur is Expr.MethodCall &&
+            cur.method.toString().removePrefix("r#") in setOf("unwrap", "unwrap_unchecked", "expect", "unwrap_or", "unwrap_or_else", "unwrap_or_default")
+        ) {
+            cur = unwrapParenOrGroupExpr(cur.receiver)
+        }
+        val call = cur as? Expr.MethodCall ?: return null
+        if (call.method.toString().removePrefix("r#") != "as_ref" || !call.args.isEmpty()) return null
+        val recvTy = inferExprRenderedType(call.receiver, selfTypeName)?.trim() ?: return null
+        val base = recvTy.headKotlinTypePath()
+        return if (base in setOf("ConstPtr", "MutPtr", "NonNull") || rawPointerPointeeType(recvTy) != null) call else null
+    }
+    unwrapAsRefCall(unwrappedInitExpr) ?: return null
+    val identPat = (unwrapTransparentPat(pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
+    val rawLocal = identPat.ident.toString().removePrefix("r#")
+    if (rawLocal.isEmpty() || rawLocal == "_") return null
+
+    var returnedLocal = false
+    val visitor =
+        object : Visit() {
+            override fun visitExprReturn(e: Expr.Return) {
+                if (!returnedLocal && e.expr != null && singlePlainPathCleanIdent(e.expr) == rawLocal) {
+                    returnedLocal = true
+                    return
+                }
+                super.visitExprReturn(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        visitor.visitStmt(stmt)
+        if (returnedLocal) return retTarget
+    }
+    val lastExec = remainingStmts.lastOrNull { it !is Stmt.ItemStmt } as? Stmt.ExprStmt
+    if (lastExec != null && lastExec.semiToken == null && singlePlainPathCleanIdent(lastExec.expr) == rawLocal) {
+        return retTarget
+    }
+    return null
 }

@@ -65,6 +65,8 @@ internal object TranslationSession {
     var crateOptionFnTypes: Set<String> = emptySet()
     var crateStructFieldTypes: Map<String, String> = emptyMap()
     var crateFnReturnTypes: Map<String, String> = emptyMap()
+    var crateFnParamPointerKinds: Map<String, List<String>> = emptyMap()
+    var crateOpaqueFfiHandleStructs: Set<String> = emptySet()
     var sharedModuleFile: io.github.kotlinmania.syn.File? = null
 
     fun clear() {
@@ -83,6 +85,8 @@ internal object TranslationSession {
         crateOptionFnTypes = emptySet()
         crateStructFieldTypes = emptyMap()
         crateFnReturnTypes = emptyMap()
+        crateFnParamPointerKinds = emptyMap()
+        crateOpaqueFfiHandleStructs = emptySet()
         sharedModuleFile = null
     }
 

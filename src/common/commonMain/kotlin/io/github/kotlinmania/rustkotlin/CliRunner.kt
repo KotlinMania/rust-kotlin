@@ -91,6 +91,7 @@ internal fun runSingleFileCommand(
     resolvePackageProperties: (String?) -> FolderPackageProperties? = ::findNearestPackageProperties,
     resolveCrateMacroSources: (String?) -> List<String> = ::discoverCrateMacroSourcesFromDisk,
     resolveCrateFlatFileModules: (String?, String?) -> Set<String> = ::discoverCrateFlatFileModulesFromDisk,
+    resolveCrateExportSources: (String?) -> List<String> = ::discoverCrateExportSourcesFromDisk,
     resolveCrateRawAbiMetadata: (String?, String?, Boolean, Boolean) -> CrateRawAbiMetadata = { inp, root, raw, split ->
         discoverCrateRawAbiMetadataFromDisk(inp, root, raw, split, TranslationSession.finalStructs)
     },
@@ -146,6 +147,7 @@ internal fun runSingleFileCommand(
                 resolvePackageProperties = resolvePackageProperties,
                 resolveCrateMacroSources = resolveCrateMacroSources,
                 resolveCrateFlatFileModules = resolveCrateFlatFileModules,
+                resolveCrateExportSources = resolveCrateExportSources,
                 resolveCrateRawAbiMetadata = resolveCrateRawAbiMetadata,
             )
         }
@@ -882,6 +884,7 @@ private fun executeTranslate(
     resolvePackageProperties: (String?) -> FolderPackageProperties?,
     resolveCrateMacroSources: (String?) -> List<String>,
     resolveCrateFlatFileModules: (String?, String?) -> Set<String>,
+    resolveCrateExportSources: (String?) -> List<String>,
     resolveCrateRawAbiMetadata: (String?, String?, Boolean, Boolean) -> CrateRawAbiMetadata,
 ) {
     val discovered = discoverInputs(parsed.inputs, parsed.recursive, isDirectory, collectRustFiles)
@@ -1104,6 +1107,7 @@ private fun executeTranslate(
                 resolvePackageProperties = resolvePackageProperties,
                 resolveCrateMacroSources = resolveCrateMacroSources,
                 resolveCrateFlatFileModules = resolveCrateFlatFileModules,
+                resolveCrateExportSources = resolveCrateExportSources,
             )
 
         val inferredGroupFromPkgOverride =
@@ -1206,6 +1210,7 @@ private fun executeTranslate(
                 crateValueReturnUnpackTemplates = crateMetadata.valueReturnUnpackTemplates,
                 crateFnPtrInvokeTemplates = crateMetadata.fnPtrInvokeTemplates,
                 crateFnParamNumericKinds = crateMetadata.fnParamNumericKinds,
+                crateFnParamPointerKinds = crateMetadata.fnParamPointerKinds,
                 crateTraitDefaultlessAssocTypes = crateMetadata.traitDefaultlessAssocTypes,
                 crateTraitResultMethods = crateMetadata.traitResultMethods,
                 crateSelfParameterizedTraits = crateMetadata.selfParameterizedTraits,
@@ -1213,10 +1218,12 @@ private fun executeTranslate(
                 crateTraitAstRegistryKey = crateMetadata.traitAstRegistryKey,
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
                 crateFnConstArrayParamBindings = crateMetadata.fnConstArrayParamBindings,
+                crateFnGenericLiftingSpecs = crateMetadata.fnGenericLiftingSpecs,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
                 crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,
                 crateTransparentNewtypes = crateMetadata.transparentNewtypes,
+                crateOpaqueFfiHandleStructs = crateMetadata.opaqueFfiHandleStructs,
                 crateFnPtrTypeAliases = crateMetadata.fnPtrTypeAliases,
                 externalCrateSymbolPackages = externalCrateMeta.symbolPackages,
                 externalCrateTwoFieldResultFns = externalCrateMeta.twoFieldResultFns,

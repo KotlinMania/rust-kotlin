@@ -38,6 +38,9 @@ internal class TestFilesHarness(
             resolvePackageProperties = { null },
             resolveCrateMacroSources = { emptyList() },
             resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateExportSources = { inp ->
+                extraFiles.entries.mapNotNull { (k, v) -> if (k != inp && "macro_export" in v) v else null }
+            },
             resolveCrateRawAbiMetadata = { _, _, raw, split ->
                 if (extraFiles.isEmpty()) {
                     CrateRawAbiMetadata()
@@ -53,6 +56,57 @@ internal class TestFilesHarness(
         )
 }
 
+private fun collectVirtualCrateExportSources(
+    sources: Map<String, String>,
+    inputPath: String?,
+): List<String> {
+    val normSources = sources.entries.associate { (k, v) -> k.replace('\\', '/') to v }
+    val normIn = inputPath?.replace('\\', '/')
+    val srcPrefix =
+        normIn
+            ?.substringBeforeLast("/src/", missingDelimiterValue = "")
+            ?.takeIf { normIn.contains("/src/") }
+            ?.plus("/src")
+            ?: normIn?.substringBeforeLast('/', missingDelimiterValue = "")
+    val libKey =
+        listOfNotNull(srcPrefix?.let { "$it/lib.rs" }, "src/lib.rs", "lib.rs")
+            .firstOrNull { it in normSources }
+            ?: normSources.keys.firstOrNull { it.endsWith("/lib.rs") || it == "lib.rs" }
+    if (libKey == null) {
+        return normSources.entries.mapNotNull { (k, v) ->
+            if (k != normIn && "macro_export" in v) v else null
+        }
+    }
+    val modDeclRegex = Regex("""(?m)^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;""")
+    val visited = linkedSetOf<String>()
+    val queue = ArrayDeque<String>()
+    val out = mutableListOf<String>()
+    queue += libKey
+    while (queue.isNotEmpty()) {
+        val cur = queue.removeFirst()
+        if (!visited.add(cur)) continue
+        val text = normSources[cur] ?: continue
+        if (cur != normIn && "macro_export" in text) out += text
+        val fileName = cur.substringAfterLast('/')
+        val parentDir = cur.substringBeforeLast('/', missingDelimiterValue = "")
+        val childBase =
+            if (fileName == "lib.rs" || fileName == "mod.rs" || fileName == "main.rs") {
+                parentDir
+            } else {
+                val stem = fileName.removeSuffix(".rs")
+                if (parentDir.isEmpty()) stem else "$parentDir/$stem"
+            }
+        for (match in modDeclRegex.findAll(text)) {
+            val modName = match.groupValues[1]
+            val basePrefix = if (childBase.isEmpty()) modName else "$childBase/$modName"
+            listOf("$basePrefix.rs", "$basePrefix/mod.rs")
+                .firstOrNull { it in normSources }
+                ?.let(queue::addLast)
+        }
+    }
+    return out
+}
+
 internal fun runSplitCrateCommand(
     args: Array<String>,
     sources: Map<String, String>,
@@ -60,6 +114,7 @@ internal fun runSplitCrateCommand(
     metadataStripPrefix: String? = null,
     macroSources: List<String> = emptyList(),
     flatFileModules: Set<String> = emptySet(),
+    exportSources: List<String>? = null,
     finalStructsOverride: Boolean? = null,
     useCrateMetadata: Boolean = true,
     initialExistingFiles: Map<String, String> = emptyMap(),
@@ -81,6 +136,7 @@ internal fun runSplitCrateCommand(
         resolvePackageProperties = { null },
         resolveCrateMacroSources = { macroSources },
         resolveCrateFlatFileModules = { _, _ -> flatFileModules },
+        resolveCrateExportSources = { inp -> exportSources ?: collectVirtualCrateExportSources(sources, inp) },
         resolveCrateRawAbiMetadata = { _, _, raw, split ->
             if (!useCrateMetadata) {
                 CrateRawAbiMetadata()

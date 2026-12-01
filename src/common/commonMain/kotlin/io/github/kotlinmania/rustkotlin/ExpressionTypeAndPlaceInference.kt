@@ -391,6 +391,12 @@ private class ExprTypeInferenceEngine(
         if (core is Expr.MethodCall) {
             val m = core.method.toString()
             if (m in NON_OPTION_METHOD_NAMES) return false
+            if (m == "as_ref" && core.args.isEmpty()) {
+                val recvTy = emitter.inferExprRenderedType(core.receiver, selfTypeName)?.trim()
+                if (recvTy != null && (rawPointerPointeeType(recvTy) != null || recvTy.headKotlinTypePath() in setOf("ConstPtr", "MutPtr"))) {
+                    return true
+                }
+            }
             if (m == "ok" &&
                 core.args.isEmpty() &&
                 "ok" !in inspector.declaredTopLevelFnRawNames &&
@@ -859,8 +865,8 @@ private class ExprTypeInferenceEngine(
             }
         if (ownerKt != null) {
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
-            inspector.implMethodReturnSynTypes[canonicalOwner to methodKt]?.let { return emitter.renderType(it, canonicalOwner) }
-            inspector.implMethodReturnSynTypes[ownerKt to methodKt]?.let { return emitter.renderType(it, ownerKt) }
+            resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
+            resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
             emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.let { (resolvedOwner, sig) ->
                 return when (val out = sig.output) {
                     is ReturnType.TypeReturn -> emitter.renderType(out.ty, resolvedOwner)
@@ -1104,7 +1110,7 @@ private class ExprTypeInferenceEngine(
         if (ownerKt.isEmpty()) return null
         val methodKt = rustFunctionIdentToKotlin(rawMethod)
         emitter.mutablePlaceReturnType(ownerKt, rawMethod)?.let { return it }
-        inspector.implMethodReturnSynTypes[ownerKt to methodKt]?.let { return emitter.renderType(it, ownerKt) }
+        resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = recvTy)?.let { return it }
         emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
         headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
         emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.second?.let { sig ->
@@ -1113,6 +1119,39 @@ private class ExprTypeInferenceEngine(
             }
         }
         return null
+    }
+
+    private fun resolveImplMethodReturnType(
+        ownerKt: String,
+        methodKt: String,
+        fallbackSelfType: String = ownerKt,
+    ): String? {
+        val retSyn = inspector.implMethodReturnSynTypes[ownerKt to methodKt] ?: return null
+        val ownerSyn = inspector.implMethodOwnerSynTypes[ownerKt to methodKt]
+        val resolvedSelf =
+            if (ownerSyn != null) {
+                val baseRendered = emitter.renderType(ownerSyn, ownerKt)
+                val defaultArgs = inspector.typeDefaultArgsByType[ownerKt].orEmpty()
+                val seg = (unwrapSynType(ownerSyn) as? SynType.Path)?.path?.segments?.last()
+                val suppliedTypeArgCount =
+                    (seg?.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.count { it is GenericArgument.TypeArg } ?: 0
+                if (suppliedTypeArgCount < defaultArgs.size && defaultArgs.drop(suppliedTypeArgCount).all { it.second != null }) {
+                    val omittedRendered = defaultArgs.drop(suppliedTypeArgCount).map { emitter.renderType(it.second!!, baseRendered) }
+                    if (baseRendered.endsWith(">")) {
+                        "${baseRendered.dropLast(1)}, ${omittedRendered.joinToString(", ")}>"
+                    } else {
+                        "$baseRendered<${omittedRendered.joinToString(", ")}>"
+                    }
+                } else {
+                    baseRendered
+                }
+            } else {
+                fallbackSelfType
+            }
+        return emitter.renderType(retSyn, resolvedSelf)
     }
 
     private fun inferTupleType(expr: Expr.Tuple): String? {

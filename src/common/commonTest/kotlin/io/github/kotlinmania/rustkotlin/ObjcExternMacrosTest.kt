@@ -470,4 +470,224 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "objcMsgSendSuper<UInt>(thisRef, cls, \"foo\")")
         assertFalse(rendered.contains("return msgSendParse"))
     }
+
+    @Test
+    fun opaqueFfiHandleCoercionNestedMacroExportAndDistinctSupertraitAssocsWorkAcrossCrate() {
+        val sources =
+            mapOf(
+                "lib.rs" to
+                    """
+                    #![no_std]
+                    #[macro_use]
+                    mod macros;
+                    pub mod runtime;
+                    """.trimIndent(),
+                "macros/mod.rs" to
+                    """
+                    mod declare_item;
+                    """.trimIndent(),
+                "macros/declare_item.rs" to
+                    """
+                    #[macro_export]
+                    macro_rules! __emit_traits {
+                        (${'$'}ty:ident) => {
+                            impl ${'$'}crate::runtime::BaseType for ${'$'}ty {
+                                type Super = ${'$'}crate::runtime::OpaqueHandle;
+                                fn cls() -> &'static ${'$'}crate::runtime::OpaqueHandle {
+                                    loop {}
+                                }
+                            }
+                            impl ${'$'}crate::runtime::DerivedTarget for ${'$'}ty {}
+                        };
+                    }
+                    """.trimIndent(),
+                "runtime.rs" to
+                    """
+                    use core::marker::PhantomData;
+
+                    #[repr(C)]
+                    pub struct OpaqueHandle {
+                        _priv: [u8; 0],
+                        _p: PhantomData<*mut ()>,
+                    }
+
+                    extern "C" {
+                        fn c_offset(handle: *const OpaqueHandle) -> isize;
+                        fn c_lookup(handle: *const OpaqueHandle) -> *const OpaqueHandle;
+                    }
+
+                    impl OpaqueHandle {
+                        pub fn offset_value(&self) -> isize {
+                            unsafe { c_offset(self) }
+                        }
+
+                        pub fn parent_ref(&self) -> Option<&OpaqueHandle> {
+                            unsafe { c_lookup(self).as_ref() }
+                        }
+                    }
+
+                    pub trait BaseType {
+                        type Super;
+                        fn cls() -> &'static OpaqueHandle;
+                    }
+
+                    pub trait DerivedTarget: BaseType {}
+
+                    pub struct DerivedObj;
+                    crate::__emit_traits!(DerivedObj);
+                    """.trimIndent(),
+            )
+        val written =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.objc2",
+                        "-o",
+                        "proj/src/common/commonMain/kotlin/io/github/kotlinmania/objc2",
+                        "crate/src",
+                    ),
+                sources = sources.mapKeys { "crate/src/${it.key}" },
+                dirRoot = "crate/src",
+                metadataStripPrefix = "crate/src/",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.objc2",
+                        projectName = "objc2-kotlin",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        projectFfiName = "Objc2",
+                    ),
+            )
+        val runtimeKt =
+            written.entries.firstOrNull { it.key.endsWith("Runtime.kt") }?.value
+                ?: error("Missing Runtime.kt in ${written.keys}")
+        val runtimeNativeActuals =
+            written.entries.firstOrNull { it.key.endsWith("RuntimeNativeActuals.kt") }?.value
+                ?: error("Missing RuntimeNativeActuals.kt in ${written.keys}")
+
+        assertContains(runtimeKt, "public open class OpaqueHandle(\n    public val fieldStorage: MutPtr,")
+        assertContains(runtimeKt, "public fun typeLayout(): TypeLayout<OpaqueHandle>")
+        assertContains(runtimeKt, "cOffset(this.fieldStorage.asConstPtr()).toInt()")
+        assertContains(runtimeKt, "cLookup(this.fieldStorage.asConstPtr()).asRef<OpaqueHandle>(typeLayoutT = OpaqueHandle.typeLayout())")
+        assertContains(runtimeKt, "DerivedTarget<OpaqueHandle>")
+        assertFalse(runtimeKt.contains("DerivedTarget<Any>"), "DerivedTarget must inherit Super=OpaqueHandle, not Any:\n$runtimeKt")
+        assertContains(runtimeNativeActuals, "public actual fun cOffset(handle: ConstPtr): Long")
+    }
+
+    @Test
+    fun omittedDefaultTypeParamsAttachCompanionAndUnwrapOrDefaultAndAsRefReturnFlowWork() {
+        val source =
+            """
+            use core::marker::PhantomData;
+
+            pub struct DefaultTag;
+            pub struct OpaqueHandle {
+                _priv: [u8; 0],
+                _p: PhantomData<*mut ()>,
+            }
+            pub struct DefaultedOwner<'a, E = DefaultTag>(PhantomData<&'a E>);
+
+            impl DefaultedOwner<'_> {
+                pub const fn create() -> Option<Self> {
+                    None
+                }
+            }
+
+            pub fn check_defaulted() -> DefaultedOwner<'static, DefaultTag> {
+                DefaultedOwner::create().unwrap_or_default()
+            }
+
+            pub fn deref_handle(ptr: *const OpaqueHandle) -> &'static OpaqueHandle {
+                let resolved = unsafe { ptr.cast::<OpaqueHandle>().as_ref().unwrap_unchecked() };
+                resolved
+            }
+            """.trimIndent()
+        val header =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.sample",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.sample",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+            )
+        val rendered = renderSingleKotlinFile(source, header).text
+        assertContains(rendered, "public companion object {")
+        assertContains(rendered, "public fun create(): DefaultedOwner<DefaultTag>?")
+        assertContains(rendered, "DefaultedOwner.create() ?: DefaultedOwner.default()")
+        assertContains(rendered, "asRef<OpaqueHandle>(typeLayoutT = OpaqueHandle.typeLayout())!!")
+    }
+
+    @Test
+    fun witnessConstantsUnderscoreMethodsQSelfTailAssocsAndValuePositionGenericFnEtaExpandWork() {
+        val source =
+            """
+            use core::ptr::NonNull;
+
+            pub trait SuperType {
+                fn super_cls() -> u32;
+            }
+
+            pub trait BaseClass {
+                type Ivars;
+                type Super: SuperType;
+                const NAME: &'static str;
+                fn __drop_offset() -> i32;
+            }
+
+            pub trait HelperExt {
+                const HAS_FLAG: bool;
+            }
+
+            impl<T: BaseClass> HelperExt for T {
+                const HAS_FLAG: bool = true;
+            }
+
+            pub trait DispatchInner {
+                type Inner: BaseClass;
+                fn forward_super() -> u32 {
+                    <Self::Inner as BaseClass>::Super::super_cls()
+                }
+            }
+
+            unsafe fn flag_offset<T: BaseClass>(ptr: NonNull<T>) -> i32 {
+                if T::HAS_FLAG {
+                    T::__drop_offset()
+                } else {
+                    0
+                }
+            }
+
+            unsafe fn callback_fn<T: BaseClass>(ptr: NonNull<T>, code: u32) {
+                let _off = flag_offset(ptr);
+                let _s = T::NAME;
+                let _c = code;
+            }
+
+            pub fn register_callback<T: BaseClass>(cb: fn(NonNull<T>, u32)) {
+                let _ = cb;
+            }
+
+            pub fn install_for<T: BaseClass>() {
+                let f: fn(NonNull<T>, u32) = callback_fn::<T>;
+                register_callback(f);
+            }
+            """.trimIndent()
+        val header =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.sample",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.sample",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+            )
+        val rendered = renderSingleKotlinFile(source, header).text
+        assertContains(rendered, "superClsInnerFn: () -> UInt")
+        assertContains(rendered, "return superClsInnerFn()")
+        assertContains(rendered, "hasFlagTVal: Boolean = false")
+        assertContains(rendered, "dropOffsetTFn: () -> Int")
+        assertContains(rendered, "nameTVal: String = \"\"")
+        assertContains(rendered, "flagOffset<Ivars, Super, T>(ptr)")
+        assertContains(rendered, "{ arg0, arg1 -> callbackFn<Ivars, Super, T>(arg0, arg1) }")
+    }
 }

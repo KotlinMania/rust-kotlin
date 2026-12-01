@@ -2146,7 +2146,7 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
     if (!tps.isNullOrEmpty()) {
         val scrutineeParsed =
             subjectText
-                ?.let { resolveScrutineeRenderedType(it, selfTypeName, fallbackToSelf = false) }
+                ?.let { resolveScrutineeRenderedType(it, selfTypeName, fallbackToSelf = (it == "this")) }
                 ?.removeSuffix("?")
                 ?.trim()
                 ?.asKotlinRenderedType()

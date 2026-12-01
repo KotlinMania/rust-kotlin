@@ -42,12 +42,41 @@ private fun SynType.singleUnqualifiedIdent(): String? {
     return seg.ident.toString()
 }
 
+internal fun extractOmittedOwnerDefaultTypeArgs(
+    selfArgs: PathArguments,
+    declarationGenerics: Generics,
+): Map<String, SynType> {
+    val ownerTypeParams = declarationGenerics.params.toList().filterIsInstance<GenericParam.TypeParam>()
+    if (ownerTypeParams.isEmpty()) return emptyMap()
+    val rawArgsList = (selfArgs as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+    val suppliedTypeArgs = rawArgsList.filterIsInstance<GenericArgument.TypeArg>()
+    if (suppliedTypeArgs.size >= ownerTypeParams.size) return emptyMap()
+    val omitted = ownerTypeParams.drop(suppliedTypeArgs.size)
+    if (omitted.any { it.default == null }) return emptyMap()
+    return omitted.associate { rustTypeIdentToKotlin(it.ident.toString()) to it.default!!.type }
+}
+
+internal fun extractOmittedOwnerDefaultTypeArgs(
+    selfTy: SynType,
+    declarationGenerics: Generics,
+): Map<String, SynType> =
+    when (val u = unwrapSynType(selfTy)) {
+        is SynType.Reference -> extractOmittedOwnerDefaultTypeArgs(u.elem, declarationGenerics)
+        is SynType.Path -> {
+            val seg = u.unqualifiedPath()?.singleSegment() ?: return emptyMap()
+            extractOmittedOwnerDefaultTypeArgs(seg.arguments, declarationGenerics)
+        }
+        else -> emptyMap()
+    }
+
 internal fun matchesUnspecializedOwnerGenerics(
     selfArgs: PathArguments,
     declarationGenerics: Generics,
+    allowOmittedTrailingDefaults: Boolean = false,
 ): Boolean {
     val declParams = declarationGenerics.params.toList()
-    val ownerParameters = declParams.filterIsInstance<GenericParam.TypeParam>().map { it.ident.toString() }
+    val ownerTypeParams = declParams.filterIsInstance<GenericParam.TypeParam>()
+    val ownerParameters = ownerTypeParams.map { it.ident.toString() }
     val ownerConstParameters = declParams.filterIsInstance<GenericParam.ConstParam>().map { it.ident.toString() }
     val rawArgsList = (selfArgs as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
     if (ownerParameters.isNotEmpty()) {
@@ -56,7 +85,14 @@ internal fun matchesUnspecializedOwnerGenerics(
                 .filterIsInstance<GenericArgument.TypeArg>()
                 .take(ownerParameters.size)
                 .map { it.type.singleUnqualifiedIdent() }
-        if (suppliedTypeArgs != ownerParameters) return false
+        val matchesTypeParams =
+            if (allowOmittedTrailingDefaults && suppliedTypeArgs.size < ownerParameters.size) {
+                suppliedTypeArgs == ownerParameters.take(suppliedTypeArgs.size) &&
+                    ownerTypeParams.drop(suppliedTypeArgs.size).all { it.default != null }
+            } else {
+                suppliedTypeArgs == ownerParameters
+            }
+        if (!matchesTypeParams) return false
     }
     if (ownerConstParameters.isNotEmpty() && rawArgsList.isNotEmpty()) {
         val suppliedConstIdents =

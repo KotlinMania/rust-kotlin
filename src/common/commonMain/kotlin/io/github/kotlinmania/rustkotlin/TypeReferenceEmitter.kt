@@ -155,6 +155,14 @@ internal class CastExpressionLowering(
             if (declaration != null && emitter.sourceTransparentField(declaration, selfTypeName) != null) {
                 return "$ptrCtor<$pointerPointee>(this.fieldStorage.rawAddress)"
             }
+            val opaqueChain = emitter.resolveOpaqueStorageFieldChain(selfTypeName)
+            if (opaqueChain != null) {
+                return "$ptrCtor<$pointerPointee>(this.$opaqueChain.rawAddress)"
+            }
+        }
+        val exprOpaqueChain = emitter.resolveOpaqueStorageFieldChain(sourceType)
+        if (exprOpaqueChain != null) {
+            return "$ptrCtor<$pointerPointee>($atomicRecv.$exprOpaqueChain.rawAddress)"
         }
         if (mutableReferencePointeeType(sourceType) != null) {
             return "$ptrCtor<$pointerPointee>($atomicRecv.asMutPtr().rawAddress)"
@@ -818,6 +826,9 @@ internal class TypePathLoweringContext(
                 }
             CoreIntrinsicLowering.registerCoreImport(emitter, opsFqcn)
         }
+        if (prefixQualifier.isEmpty() && externalQualifiedOverride == null) {
+            emitter.tryRegisterExternalStdSymbolImport(ktBaseIdent)
+        }
 
         return when (val args = lastSeg.arguments) {
             is PathArguments.None ->
@@ -1392,6 +1403,28 @@ private val EARLY_TYPE_PATH_RULES: List<TypePathLoweringRule> =
 internal fun KotlinJ2KEmitter.isDeclaredInCurrentFileOrCrate(rawName: String): Boolean =
     rawName in inspector.declaredTypeNames ||
         rustTypeIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
+
+private val STDLIB_AUTO_IMPORT_EXT_SYMBOLS: Set<String> =
+    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned")
+
+internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String) {
+    if (headerContext.rawAbiMode || ktName in inspector.declaredTypeNames || ktName in importedSimpleNameToPkg) return
+    if (ktName !in STDLIB_AUTO_IMPORT_EXT_SYMBOLS) return
+    val coreExtPkg =
+        if ("core" in headerContext.crateNamespaces) {
+            headerContext.externalCrateSymbolPackages["core"]?.get(ktName)?.firstOrNull()
+        } else {
+            null
+        }
+    val allocExtPkg =
+        if (coreExtPkg == null && ktName == "ToOwned" && "alloc" in headerContext.crateNamespaces) {
+            headerContext.externalCrateSymbolPackages["alloc"]?.get(ktName)?.firstOrNull()
+        } else {
+            null
+        }
+    val targetPkg = coreExtPkg ?: allocExtPkg ?: return
+    CoreIntrinsicLowering.registerCoreImport(this, "$targetPkg.$ktName")
+}
 
 internal fun KotlinJ2KEmitter.renderPathAsType(path: Path, selfTypeName: String?): String {
     val rawSegments = path.segments.toList()

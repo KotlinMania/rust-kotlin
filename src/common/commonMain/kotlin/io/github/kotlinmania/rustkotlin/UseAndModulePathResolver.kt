@@ -2050,6 +2050,11 @@ private class UseItemImportEmitter(
             val lastSeg = leaf.segments.last()
             if (emitter.isResolvedCrateSubpackageModule(fullImport, lastSeg)) continue
             val finalSimpleName = fullImport.substringAfterLast('.')
+            if (fullImport in headerContext.crateNamespaces.values ||
+                (headerContext.crateNamespaces.values.any { fullImport.startsWith("$it.") } && finalSimpleName.firstOrNull()?.isLowerCase() == true && !isKnownFunctionLeafIdent(lastSeg) && !leaf.isSelfImport)
+            ) {
+                continue
+            }
             if (leaf.alias == null &&
                 (
                     finalSimpleName == "String" ||

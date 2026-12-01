@@ -467,19 +467,43 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
 
     internal fun collectQualifiedExportSources(crateSrcRoot: Node): List<Pair<String, String>> {
         val root = childNamed(crateSrcRoot, "lib.rs")?.takeIf(::isRegularFile) ?: return emptyList()
-        return extractOrdinaryExternalModuleNames(readText(root)).mapNotNull { mod ->
-            val flat = childNamed(crateSrcRoot, "$mod.rs")?.takeIf(::isRegularFile)
-            val nested = childNamed(crateSrcRoot, mod)?.let { childNamed(it, "mod.rs") }?.takeIf(::isRegularFile)
-            val file =
-                when {
-                    flat != null && nested == null -> flat
-                    flat == null && nested != null -> nested
-                    else -> return@mapNotNull null
+        val visited = linkedSetOf<String>()
+        val results = mutableListOf<Pair<String, String>>()
+        val queue = ArrayDeque<Pair<Node, String>>()
+        val rootCanon = canonicalize(root)
+        visited.add(pathKey(rootCanon))
+        queue.add(rootCanon to readText(rootCanon))
+
+        while (queue.isNotEmpty()) {
+            val (fileNode, text) = queue.removeFirst()
+            if ("macro_export" in text) {
+                results += pathKey(fileNode) to text
+            }
+            val fileName = nameOf(fileNode)
+            val parentDir = parentOf(fileNode) ?: continue
+            val searchDir =
+                if (fileName == "lib.rs" || fileName == "mod.rs") {
+                    parentDir
+                } else {
+                    childNamed(parentDir, fileName.removeSuffix(".rs"))?.takeIf(::isDirectory) ?: continue
                 }
-            val canonical = canonicalize(file)
-            val text = readText(canonical)
-            if ("macro_export" in text) pathKey(canonical) to text else null
+            val childMods =
+                (extractOrdinaryExternalModuleNames(text) + extractMacroUseModuleNames(text)).distinct()
+            for (mod in childMods) {
+                val flat = childNamed(searchDir, "$mod.rs")?.takeIf(::isRegularFile)
+                val nested = childNamed(searchDir, mod)?.let { childNamed(it, "mod.rs") }?.takeIf(::isRegularFile)
+                val childFile =
+                    when {
+                        flat != null && nested == null -> flat
+                        flat == null && nested != null -> nested
+                        else -> continue
+                    }
+                val childCanon = canonicalize(childFile)
+                if (!visited.add(pathKey(childCanon))) continue
+                queue.add(childCanon to readText(childCanon))
+            }
         }
+        return results
     }
 }
 
@@ -532,6 +556,13 @@ public fun findNearestPackageProperties(startPath: String?): FolderPackageProper
         startPath?.takeIf { it.isNotBlank() }?.let(::KmPath),
     )
 
+public data class FnGenericLiftingSpec(
+    public val formalTypeParams: List<String>,
+    public val liftedAssocs: List<String>,
+    public val valueArity: Int,
+    public val strippedPointerParamTypeParams: List<Pair<Int, String>> = emptyList(),
+)
+
 public data class FileHeaderContext(
     public val portLintSourcePath: String? = null,
     public val packageName: String? = null,
@@ -561,6 +592,7 @@ public data class FileHeaderContext(
     public val crateValueReturnUnpackTemplates: Map<String, String> = emptyMap(),
     public val crateFnPtrInvokeTemplates: Map<String, String> = emptyMap(),
     public val crateFnParamNumericKinds: Map<String, List<String>> = emptyMap(),
+    public val crateFnParamPointerKinds: Map<String, List<String>> = emptyMap(),
     public val cfgTargetProfile: CfgTargetProfile? = null,
     public val isBatchCrateOutput: Boolean = false,
     public val currentRelativeSourceDir: String? = null,
@@ -577,6 +609,7 @@ public data class FileHeaderContext(
     public val crateUnitEnumVariants: Set<String> = emptySet(),
     public val crateSimpleEnumReprs: Map<String, String> = emptyMap(),
     public val crateTransparentNewtypes: Map<String, String> = emptyMap(),
+    public val crateOpaqueFfiHandleStructs: Set<String> = emptySet(),
     public val crateFnPtrTypeAliases: Set<String> = emptySet(),
     public val scalarChar: Boolean = false,
     public val externalCrateSymbolPackages: Map<String, Map<String, List<String>>> = emptyMap(),
@@ -590,6 +623,7 @@ public data class FileHeaderContext(
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,
     public val crateExportedMacroSources: List<String> = emptyList(),
+    public val crateFnGenericLiftingSpecs: Map<String, FnGenericLiftingSpec> = emptyMap(),
 ) {
     public constructor(
         portLintSourcePath: String?,

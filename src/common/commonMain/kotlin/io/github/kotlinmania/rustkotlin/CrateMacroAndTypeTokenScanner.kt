@@ -1047,6 +1047,46 @@ internal open class RustTypeSliceInspector(
             )
         }
         if (isUnitParens()) return "Unit"
+        if (punctCharAt(0) == '&') {
+            var idx = 1
+            if (punctCharAt(idx) == '\'' && identAt(idx + 1) != null) idx += 2
+            if (identAt(idx) == "mut") idx++
+            if (idx < size) {
+                val refInner = RustTypeSliceInspector(trees.subList(idx, size))
+                if (refInner.simplePathLeafIdent() == "str") return "String"
+                val bracketGrp = refInner.groupAt(0, Delimiter.Bracket)
+                if (refInner.size == 1 && bracketGrp != null && refInner.extractBracketArrayTypeAndLen(0) == null) {
+                    val elemKt =
+                        RustTypeSliceInspector(bracketGrp.stream().toList()).mapFieldTypeQuick(
+                            rawAbiMode = rawAbiMode,
+                            selfOwnerKt = selfOwnerKt,
+                            insideExternBlock = insideExternBlock,
+                            numericKinds = numericKinds,
+                            subpkg = subpkg,
+                        )
+                    return elemKt?.let { "List<$it>" }
+                }
+                return refInner.mapFieldTypeQuick(
+                    rawAbiMode = rawAbiMode,
+                    selfOwnerKt = selfOwnerKt,
+                    insideExternBlock = insideExternBlock,
+                    numericKinds = numericKinds,
+                    subpkg = subpkg,
+                )
+            }
+        }
+        val optionInner = extractOptionAngleInnerTokens()
+        if (optionInner != null) {
+            val innerKt =
+                RustTypeSliceInspector(optionInner).mapFieldTypeQuick(
+                    rawAbiMode = rawAbiMode,
+                    selfOwnerKt = selfOwnerKt,
+                    insideExternBlock = insideExternBlock,
+                    numericKinds = numericKinds,
+                    subpkg = subpkg,
+                ) ?: return null
+            return if (innerKt.endsWith("?")) innerKt else "$innerKt?"
+        }
         if (punctCharAt(0) == '*') {
             if (rawAbiMode) return "Long"
             val mutOrConst = identAt(1)
@@ -1104,8 +1144,8 @@ internal open class RustTypeSliceInspector(
         val leaf = simplePathLeafIdent() ?: return null
         if (leaf == "Self") return selfOwnerKt
         return when (leaf) {
-            "usize" -> if (rawAbiMode) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
-            "isize" -> if (rawAbiMode) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
+            "usize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
+            "isize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
             else -> {
                 val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf]
                 kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }

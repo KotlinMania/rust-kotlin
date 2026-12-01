@@ -478,7 +478,8 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             inLocalInitializerPosition = savedInLocalInit
                         }
                     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(retArg, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
-                    coerceTailFmtUnitToResultOk(retArg, coercedTrait, selfTypeName)
+                    val coercedPtr = coerceRenderedExprToExpectedPointerType(retArg, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
+                    coerceTailFmtUnitToResultOk(retArg, coercedPtr, selfTypeName)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw
@@ -803,7 +804,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
     val declaration = transparentDeclaration(ctorBase)
     val layoutArgs =
         if (declaration != null && sourceTransparentField(declaration, ctorPath) != null) {
-            listOf("fieldLayout = ${transparentConstructionLayout(declaration, selfTypeName)}")
+            renderTransparentFieldLayoutArg(transparentConstructionLayout(declaration, selfTypeName), declaration)
         } else {
             emptyList()
         }
@@ -948,7 +949,14 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             currentExpectedNumericKind = if (isLastValueExpr) closureRetKind else null
                             currentExpectedParseTargetType = if (isLastValueExpr) prevExpectedParseTarget else null
                             try {
-                                renderStmt(stmt, innerIndent, selfTypeName, isTailReturn = false)
+                                renderStmt(
+                                    stmt = stmt,
+                                    indent = innerIndent,
+                                    selfTypeName = selfTypeName,
+                                    isTailReturn = false,
+                                    isLastExecutableStmt = (stmtIdx == stmts.lastIndex),
+                                    remainingStmts = stmts.drop(stmtIdx + 1),
+                                )
                             } finally {
                                 currentExpectedNumericKind = null
                                 currentExpectedParseTargetType = null

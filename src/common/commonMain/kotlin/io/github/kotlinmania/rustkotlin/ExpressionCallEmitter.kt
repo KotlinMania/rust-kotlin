@@ -128,28 +128,7 @@ internal class CallLoweringContext(
         }
     }
 
-    private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
-        val calleeLookupKeys =
-            buildList {
-                for (cand in listOf(callee, plainCalleeBase).distinct()) {
-                    add(cand)
-                    addAll(emitter.scopedAbiKeysForRenderedType(cand))
-                    val nsPrefix = emitter.currentNamespacePrefix()
-                    if (nsPrefix != null && cand.startsWith("$nsPrefix.")) {
-                        add(cand.removePrefix("$nsPrefix."))
-                    }
-                    val parts = cand.split('.')
-                    if (parts.size >= 2) {
-                        add("${parts[parts.size - 2]}.${parts.last()}")
-                    }
-                    if (parts.isNotEmpty()) {
-                        val curSub = emitter.currentSubpackageString()
-                        if (curSub.isNotEmpty()) {
-                            add("$curSub.$cand")
-                        }
-                    }
-                }
-            }.distinct()
+    private fun resolveCalleePackageAndKeys(plainCalleeBase: String): Pair<Boolean, List<String>> {
         val calleeParts = plainCalleeBase.split('.')
         val leadingPkgSegs = calleeParts.dropLast(1).takeWhile { seg -> seg.firstOrNull()?.isLowerCase() == true }
         val resolvedCalleePkg =
@@ -162,10 +141,56 @@ internal class CallLoweringContext(
         val isExternalCalleePkg =
             !resolvedCalleePkg.isNullOrEmpty() &&
                 (selfNsPrefix == null || (resolvedCalleePkg != selfNsPrefix && !resolvedCalleePkg.startsWith("$selfNsPrefix.")))
+        val keys =
+            buildList {
+                for (cand in listOf(callee, plainCalleeBase).distinct()) {
+                    add(cand)
+                    addAll(emitter.scopedAbiKeysForRenderedType(cand))
+                    if (selfNsPrefix != null && cand.startsWith("$selfNsPrefix.")) {
+                        add(cand.removePrefix("$selfNsPrefix."))
+                    }
+                    val parts = cand.split('.')
+                    if (parts.size >= 2) {
+                        add("${parts[parts.size - 2]}.${parts.last()}")
+                    }
+                    if (parts.isNotEmpty()) {
+                        val curSub = emitter.currentSubpackageString()
+                        if (curSub.isNotEmpty()) {
+                            add("$curSub.$cand")
+                        }
+                    }
+                }
+                if (selfNsPrefix != null && resolvedCalleePkg != null && resolvedCalleePkg.startsWith("$selfNsPrefix.")) {
+                    val relPkg = resolvedCalleePkg.removePrefix("$selfNsPrefix.")
+                    if (relPkg.isNotEmpty()) add("$relPkg.${calleeParts.last()}")
+                }
+            }.distinct()
+        return isExternalCalleePkg to keys
+    }
+
+    private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
+        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (isExternalCalleePkg) return null
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
             emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
                 ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
+        }
+    }
+
+    private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? {
+        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+        if (isExternalCalleePkg) return null
+        return calleeLookupKeys.firstNotNullOfOrNull { k ->
+            emitter.currentFunctionParamPointerKinds["$k#${rawArgs.size}"]
+                ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == rawArgs.size }
+        }
+    }
+
+    private fun resolveCalleeReturnRenderedType(plainCalleeBase: String): String? {
+        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+        if (isExternalCalleePkg) return null
+        return calleeLookupKeys.firstNotNullOfOrNull { k ->
+            emitter.headerContext.crateFnReturnTypes[k]?.takeIf { it.isNotEmpty() }
         }
     }
 
@@ -186,6 +211,7 @@ internal class CallLoweringContext(
                 val path = unwrappedFuncPath?.path ?: return@run emptyList()
                 path.segments.toList().map { it.ident.toString().removePrefix("r#") }
             }
+        val calleeParamPointerKinds = resolveCalleeParamPointerKinds(plainCalleeBase)
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
                 val subsliceSpec =
@@ -209,6 +235,7 @@ internal class CallLoweringContext(
                         } else {
                             null
                         }
+                val expectedPointerKind = calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                 when {
                     (callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2 ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
@@ -218,7 +245,7 @@ internal class CallLoweringContext(
                         emitter.currentExpectedParseTargetType = null
                         emitter.renderTypedNumericInitializer(argExpr, paramKind, indent, selfTypeName)
                     }
-                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs)
+                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind)
                 }
             }
         } finally {
@@ -254,11 +281,12 @@ internal class CallLoweringContext(
         argIdx: Int,
         argExpr: Expr,
         rawCallSegs: List<String>,
+        expectedPointerKind: String? = null,
     ): String {
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
-        renderAddressableRawPointerArgument(paramSynTy, unwrappedArg)?.let { return it }
+        renderAddressableRawPointerArgument(paramSynTy, expectedPointerKind, unwrappedArg)?.let { return it }
         val innerArgFuncPath = (unwrappedArg as? Expr.Call)?.let { emitter.unwrapParenOrGroupExpr(it.func) as? Expr.Path }
         val innerArgPath = innerArgFuncPath?.path
         val innerArgLastSeg = innerArgPath?.segments?.toList()?.lastOrNull()
@@ -295,17 +323,35 @@ internal class CallLoweringContext(
             } else {
                 renderedArg
             }
-        return if (isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx)) {
-            coerceMutPtrArgToConstPtr(adapterCoerced, emitter.inferExprRenderedType(argExpr, selfTypeName))
+        val effectivePtrKind =
+            expectedPointerKind
+                ?: if (isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx)) {
+                    "CONST_PTR"
+                } else {
+                    (paramSynTy?.let(::unwrapSynType) as? SynType.Ptr)?.let {
+                        if (it.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                    }
+                }
+        return if (effectivePtrKind != null) {
+            emitter.coerceRenderedExprToPointerKind(argExpr, adapterCoerced, effectivePtrKind, selfTypeName)
         } else {
             adapterCoerced
         }
     }
 
-    private fun renderAddressableRawPointerArgument(paramSynTy: SynType?, arg: Expr): String? {
-        val pointer = paramSynTy as? SynType.Ptr ?: return null
+    private fun renderAddressableRawPointerArgument(
+        paramSynTy: SynType?,
+        expectedPointerKind: String?,
+        arg: Expr,
+    ): String? {
+        val wantsMut =
+            when {
+                paramSynTy is SynType.Ptr -> paramSynTy.mutability is PointerMutability.Mut
+                expectedPointerKind == "MUT_PTR" -> true
+                expectedPointerKind == "CONST_PTR" -> false
+                else -> return null
+            }
         val reference = arg as? Expr.Reference ?: return null
-        val wantsMut = pointer.mutability is PointerMutability.Mut
         if (wantsMut && reference.mutability == null) return null
         val local = emitter.extractSingleSegmentLocalKotlinName(reference.expr) ?: return null
         val storage = emitter.currentAddressableLocals[local] ?: return null
@@ -539,7 +585,7 @@ internal class CallLoweringContext(
             } else {
                 emitter.sourceFactoryCallLayout(expr, declaration, selfTypeName)
             }
-        return listOf("fieldLayout = $layoutExpr")
+        return emitter.renderTransparentFieldLayoutArg(layoutExpr, declaration)
     }
 
     private fun renderFinalCallWithAdapters(
@@ -568,12 +614,28 @@ internal class CallLoweringContext(
                 rewrittenTraitElemCallee != null -> "$rewrittenTraitElemCallee($fullArgs)"
                 callee.endsWith(".default()") && rawArgs.isNotEmpty() -> "${callee.removeSuffix(".default()")}.from($fullArgs)"
                 nonZeroTypeArgs != null -> "$callee<${nonZeroTypeArgs.first}, ${nonZeroTypeArgs.second}>($fullArgs)"
-                else -> "$callee($fullArgs)"
+                else -> {
+                    val augmentedTypeArgs =
+                        emitter.augmentCalleeGenericTypeArgs(
+                            plainCalleeBase = plainCalleeBase,
+                            explicitGenericArgs = explicitGenericArgs,
+                            rawArgs = rawArgs,
+                            currentTypeArgsSuffix = calleeShape.typeArgsSuffix,
+                            selfTypeName = selfTypeName,
+                        )
+                    if (augmentedTypeArgs != calleeShape.typeArgsSuffix && augmentedTypeArgs.isNotEmpty()) {
+                        "${calleeShape.basePath}$augmentedTypeArgs($fullArgs)"
+                    } else {
+                        "$callee($fullArgs)"
+                    }
+                }
             }
+        val calleeReturnRendered = resolveCalleeReturnRenderedType(plainCalleeBase)
+        val expectsInt32 =
+            emitter.currentExpectedNumericKind == NumericKind.I32 ||
+                ((callee == "strlen" || callee.endsWith(".strlen")) && emitter.currentEnclosingReturnRenderedType == "Int")
         val finalCallExpr =
-            if ((callee == "strlen" || callee.endsWith(".strlen")) &&
-                (emitter.currentExpectedNumericKind == NumericKind.I32 || emitter.currentEnclosingReturnRenderedType == "Int")
-            ) {
+            if (expectsInt32 && (callee == "strlen" || callee.endsWith(".strlen") || calleeReturnRendered == "Long" || calleeReturnRendered == "ULong")) {
                 "$callExpr.toInt()"
             } else {
                 callExpr
@@ -599,6 +661,54 @@ internal class CallLoweringContext(
         val preJoined = subslicePreStmts.joinToString("; ")
         val postJoined = subslicePostStmts.joinToString("; ")
         return "run { $preJoined; val subCall0 = $pairWrappedCallExpr; $postJoined; subCall0 }"
+    }
+}
+
+internal fun KotlinJ2KEmitter.resolveCalleeExprPointerKind(
+    calleeExpr: Expr,
+    argIdx: Int,
+    arity: Int,
+    selfTypeName: String?,
+): String? {
+    if (currentFunctionParamPointerKinds.isEmpty()) return null
+    val pathExpr = unwrapParenOrGroupExpr(calleeExpr) as? Expr.Path ?: return null
+    if (pathExpr.qself != null) return null
+    val segs = pathExpr.path.segments.toList()
+    if (segs.isEmpty()) return null
+    val fnKt = rustFunctionIdentToKotlin(segs.last().cleanIdent())
+    val rawLeaf = segs.last().cleanIdent()
+    val candidates =
+        buildList {
+            if (segs.size >= 2) {
+                val penultRaw = segs[segs.size - 2].cleanIdent()
+                if (penultRaw == "Self" && selfTypeName != null) {
+                    val owner = selfTypeName.headKotlinTypePath()
+                    add("$owner.$fnKt")
+                    addAll(scopedAbiKeysForRenderedType("$owner.$fnKt"))
+                } else if (penultRaw.firstOrNull()?.isUpperCase() == true) {
+                    val owner = rustTypeIdentToKotlin(penultRaw)
+                    add("$owner.$fnKt")
+                    addAll(scopedAbiKeysForRenderedType("$owner.$fnKt"))
+                } else {
+                    val modSub = rustModuleIdentToKotlin(penultRaw)
+                    if (modSub.isNotEmpty()) add("$modSub.$fnKt")
+                }
+            }
+            val importedPkg = importedSimpleNameToPkg[fnKt]
+            val nsPrefix = currentNamespacePrefix()
+            if (nsPrefix != null && importedPkg != null && importedPkg.startsWith("$nsPrefix.")) {
+                val rel = importedPkg.removePrefix("$nsPrefix.")
+                if (rel.isNotEmpty()) add("$rel.$fnKt")
+            }
+            val curSub = currentSubpackageString()
+            if (curSub.isNotEmpty()) add("$curSub.$fnKt")
+            add(fnKt)
+            if (rawLeaf != fnKt) add(rawLeaf)
+        }.distinct()
+    return candidates.firstNotNullOfOrNull { k ->
+        (currentFunctionParamPointerKinds["$k#$arity"] ?: currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity })
+            ?.getOrNull(argIdx)
+            ?.takeIf { it.isNotEmpty() }
     }
 }
 
@@ -669,6 +779,36 @@ internal abstract class CalleeDispatchRule {
     abstract fun tryRender(ctx: CallLoweringContext): String?
 }
 
+internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
+    targetTyRaw: String?,
+    rawCalleeFallback: String? = null,
+): String? {
+    val targetTy = targetTyRaw?.removeSuffix("?")?.trim()
+    if (targetTy.isNullOrEmpty()) return rawCalleeFallback?.let { "$it()" }
+    currentTypeParamWitnessCalls[targetTy to "default"]?.let { return "$it()" }
+    val init = defaultInitializerForType(targetTy)
+    val targetBase = targetTy.simpleKotlinTypeName()
+    return when {
+        init != "null as $targetTy" &&
+            init != "$targetTy()" &&
+            init in setOf("ArrayDeque()", "I128()", "U128()", "F16()", "F128()") -> init
+        init != "null as $targetTy" &&
+            init != "$targetTy()" &&
+            !init.startsWith("$targetTy(") -> init
+        targetBase.isNotEmpty() &&
+            targetBase !in setOf("Any", "RustAny", "Unit", "Nothing") &&
+            targetBase !in activeTypeParamNames &&
+            (
+                targetBase in inspector.declaredTypeNames ||
+                    targetBase in headerContext.crateSymbolSubpackages ||
+                    headerContext.externalCrateSymbolPackages
+                        .values
+                        .any { targetBase in it }
+            ) -> "$targetBase.default()"
+        else -> rawCalleeFallback?.let { "$it()" }
+    }
+}
+
 private object DefaultTraitCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         if (ctx.nonUnitArgs.isNotEmpty() || !ctx.matchesCalleeOrSuffix("Default.default")) return null
@@ -677,29 +817,8 @@ private object DefaultTraitCallRule : CalleeDispatchRule() {
             emitter.currentTypeParamWitnessCalls[targetTp to "default"]?.let { return "$it()" }
         }
         emitter.currentTypeParamWitnessCalls["*" to "default"]?.let { return "$it()" }
-        val targetTy = (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
-        if (targetTy.isNullOrEmpty()) return "${ctx.callee}()"
-        val init = defaultInitializerForType(targetTy)
-        val targetBase = targetTy.simpleKotlinTypeName()
-        return when {
-            init != "null as $targetTy" &&
-                init != "$targetTy()" &&
-                init in setOf("ArrayDeque()", "I128()", "U128()", "F16()", "F128()") -> init
-            init != "null as $targetTy" &&
-                init != "$targetTy()" &&
-                !init.startsWith("$targetTy(") -> init
-            targetBase.isNotEmpty() &&
-                targetBase !in setOf("Any", "RustAny", "Unit", "Nothing") &&
-                targetBase !in emitter.activeTypeParamNames &&
-                (
-                    targetBase in emitter.inspector.declaredTypeNames ||
-                        targetBase in emitter.headerContext.crateSymbolSubpackages ||
-                        emitter.headerContext.externalCrateSymbolPackages
-                            .values
-                            .any { targetBase in it }
-                ) -> "$targetBase.default()"
-            else -> "${ctx.callee}()"
-        }
+        val targetTy = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType
+        return emitter.resolveDefaultTraitExpr(targetTy, ctx.callee) ?: "${ctx.callee}()"
     }
 }
 

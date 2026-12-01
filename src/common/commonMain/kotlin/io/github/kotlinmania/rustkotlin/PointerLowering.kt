@@ -5,6 +5,7 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
@@ -128,6 +129,189 @@ internal fun KotlinJ2KEmitter.shouldUseAddressBackedMutableReference(
     }
     val decl = transparentDeclaration(rendered)
     return decl != null && sourceTransparentField(decl, rendered ?: decl.ident.toString()) != null
+}
+
+internal fun scalarNumericCodecName(kind: NumericKind?): String? =
+    when (kind) {
+        NumericKind.I8 -> "I8"
+        NumericKind.U8 -> "U8"
+        NumericKind.I16 -> "I16"
+        NumericKind.U16 -> "U16"
+        NumericKind.I32 -> "I32"
+        NumericKind.U32 -> "U32"
+        NumericKind.I64 -> "I64"
+        NumericKind.U64 -> "U64"
+        NumericKind.F32 -> "F32"
+        NumericKind.F64 -> "F64"
+        else -> null
+    }
+
+internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
+    expr: Expr,
+    rendered: String,
+    ptrKind: String,
+    selfTypeName: String?,
+): String {
+    val unwrapped = unwrapParenOrGroupExpr(expr)
+    val inferredArgTy =
+        if (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.isIdent("self")) {
+            selfTypeName ?: inferExprRenderedType(expr, selfTypeName)
+        } else {
+            inferExprRenderedType(expr, selfTypeName)
+        }
+    val opaqueChain = resolveOpaqueStorageFieldChain(inferredArgTy)
+    if (opaqueChain != null) {
+        val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
+        return if (ptrKind == "CONST_PTR") "$recvAtom.$opaqueChain.asConstPtr()" else "$recvAtom.$opaqueChain"
+    }
+    return if (ptrKind == "CONST_PTR") {
+        coerceMutPtrArgToConstPtr(rendered, inferredArgTy)
+    } else {
+        rendered
+    }
+}
+
+internal fun KotlinJ2KEmitter.coerceRenderedExprToExpectedPointerType(
+    expr: Expr,
+    rendered: String,
+    expectedType: String?,
+    selfTypeName: String?,
+): String {
+    val expectedBase = expectedType?.trim()?.removeSuffix("?")?.headKotlinTypePath() ?: return rendered
+    val ptrKind =
+        when {
+            expectedBase == "ConstPtr" || expectedBase.endsWith(".ConstPtr") -> "CONST_PTR"
+            expectedBase == "MutPtr" || expectedBase.endsWith(".MutPtr") -> "MUT_PTR"
+            else -> return rendered
+        }
+    return coerceRenderedExprToPointerKind(expr, rendered, ptrKind, selfTypeName)
+}
+
+private fun isZeroSizedOpaqueMarkerFieldType(type: SynType): Boolean {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Tuple && unwrapped.elems.isEmpty()) return true
+    if (unwrapped is SynType.Array) {
+        val lit = (unwrapExprParens(unwrapped.len) as? Expr.Lit)?.lit as? Lit.Int
+        return lit?.value?.base10Digits()?.toLongOrNull() == 0L
+    }
+    val path = (unwrapped as? SynType.Path)?.path ?: return false
+    val leaf = path.lastCleanIdent() ?: return false
+    return leaf == "OpaqueData" ||
+        leaf == "PhantomData" ||
+        leaf == "PhantomPinned" ||
+        (
+            leaf == "UnsafeCell" && (path.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args?.any { arg ->
+                arg is GenericArgument.TypeArg && isZeroSizedOpaqueMarkerFieldType(arg.type)
+            } == true
+        )
+}
+
+/**
+ * Recognizes C ABI opaque handle structs (`_priv: [u8; 0], _p: OpaqueData` / `UnsafeCell<...>`)
+ * that have zero Rust value size and are only passed/referenced by pointer.
+ */
+internal fun isOpaqueFfiHandleStruct(item: Item.Struct): Boolean {
+    if (item.generics.params.any { it is GenericParam.TypeParam || it is GenericParam.ConstParam }) return false
+    val rawFields =
+        when (val fields = item.fields) {
+            is Fields.Named ->
+                fields.fields.named
+                    .toList()
+                    .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+            is Fields.Unnamed ->
+                fields.fields.unnamed
+                    .toList()
+                    .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+            is Fields.Unit -> emptyList()
+        }
+    if (rawFields.isEmpty()) return false
+    if (!rawFields.all { isZeroSizedOpaqueMarkerFieldType(it.ty) }) return false
+    return rawFields.any { field ->
+        val unwrapped = unwrapSynType(field.ty)
+        val leaf = (unwrapped as? SynType.Path)?.path?.lastCleanIdent()
+        val hasZeroArray =
+            unwrapped is SynType.Array &&
+                ((unwrapExprParens(unwrapped.len) as? Expr.Lit)?.lit as? Lit.Int)?.value?.base10Digits()?.toLongOrNull() == 0L
+        hasZeroArray || leaf == "OpaqueData" || leaf == "UnsafeCell"
+    }
+}
+
+internal fun KotlinJ2KEmitter.isOpaqueFfiHandleType(renderedType: String?): Boolean {
+    val cleanBase =
+        renderedType
+            ?.trim()
+            ?.removeSuffix("?")
+            ?.headKotlinTypePath()
+            ?.substringAfterLast('.')
+            ?.takeIf { it.isNotEmpty() }
+            ?: return false
+    if (cleanBase in headerContext.crateOpaqueFfiHandleStructs) return true
+    if (scopedAbiKeysForRenderedType(cleanBase).any { it in headerContext.crateOpaqueFfiHandleStructs }) return true
+    return sameFileUniqueSimpleStruct(cleanBase)?.let(::isOpaqueFfiHandleStruct) == true
+}
+
+/**
+ * Resolves the dot-separated field chain from an opaque FFI handle (or a wrapper struct
+ * enclosing one, such as `AnyClass.inner`, `NSObject.superclass`, or `ProtocolObject.inner`)
+ * to its underlying `fieldStorage: MutPtr`.
+ */
+internal fun KotlinJ2KEmitter.resolveOpaqueStorageFieldChain(
+    renderedType: String?,
+    visiting: Set<String> = emptySet(),
+): String? {
+    val rawHead =
+        renderedType
+            ?.trim()
+            ?.removeSuffix("?")
+            ?.headKotlinTypePath()
+            ?.takeIf { it.isNotEmpty() } ?: return null
+    val cleanBase = rawHead.substringAfterLast('.')
+    if (cleanBase in visiting) return null
+    if (isOpaqueFfiHandleType(cleanBase)) return "fieldStorage"
+    val nextVisiting = visiting + cleanBase
+    val localStruct = sameFileUniqueSimpleStruct(cleanBase)
+    if (localStruct != null) {
+        val nonCfgFields =
+            when (val fields = localStruct.fields) {
+                is Fields.Named ->
+                    fields.fields.named
+                        .toList()
+                        .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                is Fields.Unnamed ->
+                    fields.fields.unnamed
+                        .toList()
+                        .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                is Fields.Unit -> emptyList()
+            }
+        val dataEntries =
+            nonCfgFields.mapIndexedNotNull { idx, field ->
+                if (isZeroSizedOpaqueMarkerFieldType(field.ty)) {
+                    null
+                } else {
+                    val fName =
+                        if (localStruct.fields is Fields.Named) {
+                            rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
+                        } else {
+                            tupleFieldPropertyName(idx, nonCfgFields.size)
+                        }
+                    fName to renderType(field.ty, selfTypeName = rawHead)
+                }
+            }
+        val single = dataEntries.singleOrNull() ?: return null
+        val tail = resolveOpaqueStorageFieldChain(single.second, nextVisiting) ?: return null
+        return "${single.first}.$tail"
+    }
+    for (prefix in scopedAbiKeysForRenderedType(cleanBase).map { "$it." }.distinct()) {
+        val single =
+            headerContext.crateStructFieldTypes.entries
+                .singleOrNull { (k, v) -> k.startsWith(prefix) && '.' !in k.removePrefix(prefix) && v != "Unit" }
+        if (single != null) {
+            val fName = single.key.removePrefix(prefix)
+            val tail = resolveOpaqueStorageFieldChain(single.value, nextVisiting)
+            if (tail != null) return "$fName.$tail"
+        }
+    }
+    return null
 }
 
 /** A same-file single-field representation proof. Explicit aligned wrappers
@@ -529,7 +713,13 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
                 .filterIsInstance<TypeParamBound.Trait>()
                 .filter { bound ->
                     val bIdent = bound.path.lastIdentText()
-                    bIdent != "SimdElement" && bIdent != "MaskElement"
+                    val lastSegArgs =
+                        bound.path.segments
+                            .last()
+                            ?.arguments
+                    bIdent != "SimdElement" &&
+                        bIdent != "MaskElement" &&
+                        !(bIdent in setOf("Fn", "FnMut", "FnOnce") && lastSegArgs is PathArguments.Parenthesized)
                 }.flatMap { bound ->
                     val trait = bound.path.lastIdentText().orEmpty()
                     val sameFileAssocs =
@@ -723,6 +913,20 @@ internal fun KotlinJ2KEmitter.transparentFactoryLayout(declaration: Item.Struct,
 internal fun KotlinJ2KEmitter.transparentConstructionLayout(declaration: Item.Struct, selfType: String?): String =
     SourcePointerLayoutResolver(this).transparentConstructionLayout(declaration, selfType)
 
+internal fun KotlinJ2KEmitter.renderTransparentFieldLayoutArg(
+    layoutExpr: String,
+    declaration: Item.Struct,
+): List<String> {
+    if (layoutExpr.startsWith("UnresolvedTypeLayout<")) {
+        val formalTps = collectGenericTypeParamNames(declaration.generics)
+        val innerTps = KotlinTokenWalker(layoutExpr.removePrefix("UnresolvedTypeLayout")).collectFilteredIdentifiers()
+        if (innerTps.any { it in formalTps && it !in activeTypeParamNames }) {
+            return emptyList()
+        }
+    }
+    return listOf("fieldLayout = $layoutExpr")
+}
+
 /**
  * Resolves `TypeLayout<T>` expressions for raw pointers, `#[repr(transparent)]` wrappers,
  * `UnsafeCell<T>` interiors, fixed-size arrays, and `StructLayoutComputer`-backed structs.
@@ -861,6 +1065,9 @@ private class SourcePointerLayoutResolver(
             }
             "i128" -> return primitiveLayouts("i128Layout(::I128, { it.high }, { it.low })")
             "u128" -> return primitiveLayouts("u128Layout(::U128, { it.high }, { it.low })")
+        }
+        scalarNumericCodecName(emitter.resolveNumericKind(rendered))?.let { codecName ->
+            return primitiveLayouts(codecName)
         }
         receiverPointerLayout(rendered, selfType)?.let { return it }
         if (resolved is SynType.Ptr) {

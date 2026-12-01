@@ -261,7 +261,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertTrue(helperPos >= 0 && helperPos < callPos)
         assertContains(kt, "closure@{ x ->")
         assertContains(kt, "return@closure true")
-        assertEquals(2, Regex("items\\.iter\\(\\)\\.next\\(\\)").findAll(kt).count())
+        assertEquals(2, Regex("ArrayDeque\\(items\\)\\.removeFirstOrNull\\(\\)").findAll(kt).count())
         assertContains(kt, "(if (step > 0 && !anyZero) 1u else 0u).toUByte()")
     }
 

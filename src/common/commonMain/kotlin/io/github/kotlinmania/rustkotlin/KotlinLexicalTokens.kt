@@ -1577,8 +1577,8 @@ internal class KotlinCodeTokenIndex(
         return commas
     }
 
-    private companion object {
-        val ATOMIC_TYPE_IDENT_NAMES: Set<String> =
+    internal companion object {
+        internal val ATOMIC_TYPE_IDENT_NAMES: Set<String> =
             setOf(
                 "Atomic",
                 "AtomicBool",

@@ -201,6 +201,8 @@ internal class KotlinJ2KEmitter(
     internal var currentTypeParamTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentStructOverrideMethodNames: Set<String> = emptySet()
     internal var currentAttachedStructSuperTraitBaseNames: Set<String> = emptySet()
+    internal var currentStructAbstractConstSpecs: Map<String, String> = emptyMap()
+    internal var currentStructAbstractReceiverlessFnNames: Set<String> = emptySet()
     internal var currentAttachedImplIsObjectOwner: Boolean = false
     internal var inTraitDefaultMethodBody: Boolean = false
     internal var currentTraitMethodRawNames: Set<String> = emptySet()
@@ -210,6 +212,7 @@ internal class KotlinJ2KEmitter(
     internal var currentSmartCastNonNullLocals: Set<String> = emptySet()
     internal var currentExpectedNumericKind: NumericKind? = null
     internal var currentFunctionParamNumericKinds: Map<String, List<NumericKind?>> = emptyMap()
+    internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
     internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
@@ -590,7 +593,8 @@ internal class KotlinJ2KEmitter(
         selfTy: SynType,
         generics: Generics,
         scopeItems: List<Item> = file.items,
-    ): String? = ownerMatcher.extractDirectOwnerTypeName(selfTy, generics, scopeItems)
+        allowOmittedTrailingDefaults: Boolean = false,
+    ): String? = ownerMatcher.extractDirectOwnerTypeName(selfTy, generics, scopeItems, allowOmittedTrailingDefaults)
 
     internal fun extractAttachableDirectOwnerTypeName(
         impl: Item.Impl,
@@ -909,6 +913,7 @@ private class FileFunctionNumericParamIndexer(
             topLevelFnParamKinds.entries
                 .mapNotNull { (k, v) -> v?.let { k to it } }
                 .toMap()
+        emitter.currentFunctionParamPointerKinds = headerContext.crateFnParamPointerKinds
         return topLevelFnParamKinds.keys.toSet()
     }
 
@@ -1311,16 +1316,17 @@ private class BlanketImplAndOwnerMatcher(
         selfTy: SynType,
         generics: Generics,
         scopeItems: List<Item>,
+        allowOmittedTrailingDefaults: Boolean = false,
     ): String? {
         val typeParamNames = generics.kotlinTypeParamNames().toSet()
         return when (val unwrapped = unwrapSynType(selfTy)) {
-            is SynType.Reference -> extractDirectOwnerTypeName(unwrapped.elem, generics, scopeItems)
+            is SynType.Reference -> extractDirectOwnerTypeName(unwrapped.elem, generics, scopeItems, allowOmittedTrailingDefaults)
             is SynType.Path -> {
                 val seg = unwrapped.unqualifiedPath()?.singleSegment() ?: return null
                 val rawSeg = seg.ident.toString()
                 if (rawSeg == "Box" && "Box" !in inspector.declaredTypeNames) {
                     val innerTy = seg.arguments.firstAngleTypeArg() ?: return null
-                    return extractDirectOwnerTypeName(innerTy, generics, scopeItems)
+                    return extractDirectOwnerTypeName(innerTy, generics, scopeItems, allowOmittedTrailingDefaults)
                 }
                 if (rawSeg in PRIMITIVE_TYPE_NAMES) return null
                 val name = rustTypeIdentToKotlin(rawSeg)
@@ -1328,7 +1334,7 @@ private class BlanketImplAndOwnerMatcher(
                     findDeclGenericsForOwner(scopeItems) { it == rawSeg }
                         ?: findDeclGenericsForOwner(emitter.file.items) { it == rawSeg }
                 if (declarationGenerics != null &&
-                    !matchesUnspecializedOwnerGenerics(seg.arguments, declarationGenerics)
+                    !matchesUnspecializedOwnerGenerics(seg.arguments, declarationGenerics, allowOmittedTrailingDefaults)
                 ) {
                     return null
                 }
@@ -1342,7 +1348,19 @@ private class BlanketImplAndOwnerMatcher(
         impl: Item.Impl,
         scopeItems: List<Item>,
     ): String? {
-        val ownerType = extractDirectOwnerTypeName(impl.selfType, impl.generics, scopeItems) ?: return null
+        val isReceiverlessInherentImpl =
+            impl.traitPath == null &&
+                impl.items.isNotEmpty() &&
+                impl.items.none { item ->
+                    item is ImplItem.Fn && item.sig.inputs.any { it is FnArg.Receiver }
+                }
+        val ownerType =
+            extractDirectOwnerTypeName(
+                selfTy = impl.selfType,
+                generics = impl.generics,
+                scopeItems = scopeItems,
+                allowOmittedTrailingDefaults = isReceiverlessInherentImpl,
+            ) ?: return null
         val ownerDeclGenerics =
             findDeclGenericsForOwner(scopeItems) { rustTypeIdentToKotlin(it) == ownerType }
                 ?: findDeclGenericsForOwner(emitter.file.items) { rustTypeIdentToKotlin(it) == ownerType }
