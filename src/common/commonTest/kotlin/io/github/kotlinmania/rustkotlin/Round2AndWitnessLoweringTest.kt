@@ -859,7 +859,6 @@ class Round2AndWitnessLoweringTest {
 
         val splitSources =
             mapOf(
-                "/crate/gradle.properties" to "crate.core=io.github.kotlinmania.rustlang.core\n",
                 "/crate/src/lib.rs" to
                     """
                     #[macro_use]
@@ -912,6 +911,10 @@ class Round2AndWitnessLoweringTest {
                 args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
                 sources = splitSources,
                 dirRoot = "/crate/src",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
             )
         val runtimeKt = out.entries.first { it.key.endsWith("Runtime.kt") }.value
         assertContains(runtimeKt, "getOffset(0uL)")
