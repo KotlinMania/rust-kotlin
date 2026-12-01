@@ -2320,7 +2320,12 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         )?.removeSuffix("?")?.trim() ?: return renderedExpr
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
     val cleanCurTy = curTy.removePrefix("kotlin.").trim()
-    if (!trimmedExpr.endsWith(".asList()")) {
+    val alreadyRenderedAsList =
+        trimmedExpr.startsWith("List(") ||
+            trimmedExpr.startsWith("listOf(") ||
+            trimmedExpr.startsWith("mutableListOf(") ||
+            trimmedExpr.endsWith(".asList()")
+    if (!alreadyRenderedAsList) {
         val parsedExpected = cleanExpected.asKotlinRenderedType()
         val expectedHead = parsedExpected?.simpleName
         val expectedElem =
