@@ -1327,7 +1327,7 @@ private object NullableOptionAsDerefRule : MethodLoweringRule() {
         val rawRecvTy = ctx.emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName)?.trim()
         val isNullableRecv =
             rawRecvTy?.endsWith("?") == true ||
-                ctx.emitter.isKnownNullableOption(ctx.expr.receiver, ctx.receiver, ctx.selfTypeName)
+                ctx.emitter.isKnownNullableOptionExpr(ctx.expr.receiver, ctx.receiver, ctx.selfTypeName)
         if (!isNullableRecv || taggedOptionPayloadType(rawRecvTy) != null) return null
         val innerTy = ctx.inferredRecvTy?.trim() ?: return null
         if (innerTy.headKotlinTypePath() == "CString") return null
