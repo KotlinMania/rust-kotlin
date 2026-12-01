@@ -789,11 +789,12 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                     ownerWhere = null,
                     fnWhere = traitMethod.sig.generics.whereClause,
                 )
+            val orphanTps = extractStrippedOrphanTypeParams(traitMethod.sig, traitMethod.default)
             val fnTps =
                 fnParams
                     .filterIsInstance<GenericParam.TypeParam>()
                     .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
-                    .filter { it !in substitutedTypeParamTypes }
+                    .filter { it !in substitutedTypeParamTypes && it !in orphanTps }
             val allTypeArgs = (liftedAssocs + fnTps).distinct()
             if (liftedAssocs.isNotEmpty() && allTypeArgs.all { it in activeTypeParamNames }) {
                 return "<${allTypeArgs.joinToString(", ")}>"

@@ -1691,6 +1691,7 @@ class Round2AndWitnessLoweringTest {
 
             pub trait Msg {
                 fn id(&self) -> u32;
+                fn eq_msg(&self, other: &Self) -> bool;
             }
             pub trait Semantics<R, Ret> {
                 fn prep(recv: R) -> u64;
@@ -1783,10 +1784,10 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "prepMFn: (R) -> ULong")
         assertContains(kt, "convMFn: (ULong) -> Ret")
         assertContains(kt, "PlusOne : EncodeArgs")
-        assertContains(kt, "this.sendErr<PlusOne, A, E>(recv, args)")
+        assertContains(kt, "this.sendErr<PlusOne, A>(recv, args)")
         assertContains(kt, "args.addArg(localStorage")
         assertContains(kt, ".asMutPtr())")
-        assertContains(kt, "public interface SubClass<T : SubClass<T, Super>, Super> : BaseClass<T, Super> where Super : Msg")
+        assertContains(kt, "public interface SubClass<T : SubClass<T, Super>, Super> : BaseClass<T, Super> where Super : Msg<Super>")
         assertContains(kt, ".asCStr()")
         assertContains(kt, "NonNull.from(")
         assertContains(kt, ".asPtr().asConstPtr()")
