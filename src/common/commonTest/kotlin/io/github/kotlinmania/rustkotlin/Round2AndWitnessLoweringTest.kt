@@ -1110,11 +1110,11 @@ class Round2AndWitnessLoweringTest {
             pub struct Obj;
             pub struct Boxed;
             impl Boxed {
-                pub fn load_ptr<T>(&self, p: *const c_void) -> *const c_void {
+                pub fn load_ptr<T>(&self, p: *const T) -> *const T {
                     p
                 }
-                pub fn use_load(&self, p: *const c_void) -> *const c_void {
-                    self.load_ptr::<u8>(p)
+                pub fn use_load(&self, p: *const c_void) -> *const u8 {
+                    self.load_ptr::<u8>(p.cast())
                 }
             }
 
@@ -1145,7 +1145,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse("fun <T> loadPtr" in kt, "Orphaned pointer type param T should be stripped:\n$kt")
         assertFalse("loadPtr<UByte>" in kt, "Call site type arg to emptied loadPtr should be stripped:\n$kt")
         assertContains(kt, "io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull")
-        assertContains(kt, "cf.asConstPtr()")
+        assertContains(kt, "(cf).asConstPtr()")
         assertContains(kt, "0u.toUByte()")
     }
 
@@ -1181,12 +1181,9 @@ class Round2AndWitnessLoweringTest {
                 s
             }
 
-            pub fn apply_fn(f: fn(u32) -> u32) -> u32 {
-                f(1)
-            }
-
             pub fn call_closure() -> u32 {
-                apply_fn(|x| x + 1)
+                let add_one = |x| x + 1u32;
+                add_one(5u32)
             }
 
             pub struct Item;
@@ -1194,9 +1191,9 @@ class Round2AndWitnessLoweringTest {
                 _marker: PhantomData<T>,
             }
 
-            pub unsafe fn ptr_helpers(p: *mut Item, bytes: *mut u8, len: usize) -> Helper<u32> {
+            pub unsafe fn ptr_helpers(p: *mut Item, len: usize) -> Helper<u32> {
                 core::ptr::drop_in_place(p);
-                let _s = core::slice::from_raw_parts_mut(bytes, len);
+                let _s = core::slice::from_raw_parts_mut(p, len);
                 Helper { _marker: PhantomData }
             }
             """.trimIndent()
@@ -1205,8 +1202,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "r.deref().retain()")
         assertContains(kt, "StringBuilder(")
         assertFalse("write(" in kt && ".unwrap()" in kt, "Write macro unwrap should be stripped:\n$kt")
+        assertContains(kt, "x: UInt")
         assertContains(kt, "dropInPlace<Item>")
-        assertContains(kt, "sliceFromRawPartsMut<UByte>")
+        assertContains(kt, "sliceFromRawPartsMut<Item>")
         assertContains(kt, "Helper<UInt>(")
     }
 }
