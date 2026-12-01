@@ -433,14 +433,23 @@ class Round2AndWitnessLoweringTest {
                 r.unwrap_or_else(|| panic!("invalid object {ptr:?}"))
             }
 
-            pub fn sum_and_max_opt(items: &[Option<usize>]) -> (Option<usize>, Option<usize>) {
+            pub struct SizeField;
+            impl SizeField {
+                pub fn opt_size(&self) -> Option<usize> {
+                    Some(4)
+                }
+            }
+
+            pub fn sum_and_max_opt(items: &[Option<usize>], fields: &[SizeField]) -> (Option<usize>, Option<usize>, Option<usize>, Option<usize>) {
                 let s = items.iter().map(|x| *x).sum();
                 let m = items.iter().map(|x| *x).max().flatten();
-                (s, m)
+                let fs = fields.iter().map(|f| f.opt_size()).sum();
+                let fm = fields.iter().map(|f| f.opt_size()).max().flatten();
+                (s, m, fs, fm)
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
-        assertContains(kt, "UnsafeCell.new(value, typeLayoutT)")
+        assertContains(kt, "UnsafeCell.new(layout.readNative(ptr.rawAddress), layout)")
         assertContains(kt, "PoolGuard(inner = Unit)")
         assertContains(kt, "var selector1 = selector")
         assertContains(kt, "public open operator fun compareTo(other: Ver): Int")

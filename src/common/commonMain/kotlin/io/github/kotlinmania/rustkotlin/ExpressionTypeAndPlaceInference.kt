@@ -605,7 +605,7 @@ private class ExprTypeInferenceEngine(
                     ?: mutablePlaceValueType(innerTy)
                     ?: refCellGuardPointeeType(innerTy)
                     ?: emitter.borrowedPlaceLocalName(expr.expr)?.let { emitter.currentTypedLocals[it] }
-                    ?: innerTy?.removeSuffix("?")
+                    ?: innerTy
             }
             is UnOp.Neg -> emitter.inferExprRenderedType(expr.expr, selfTypeName)
             is UnOp.NotOp ->
