@@ -558,14 +558,14 @@ internal class CallLoweringContext(
                 plainFuncPath
                     ?.path
                     ?.segments
-                    ?.lastOrNull()
+                    ?.last()
                     ?.cleanIdent() ?: methodBase
             val explicitMethodSynTypeArgs =
                 (
                     plainFuncPath
                         ?.path
                         ?.segments
-                        ?.lastOrNull()
+                        ?.last()
                         ?.arguments as? PathArguments.AngleBracketed
                 )?.args
                     ?.toList()

@@ -6,6 +6,8 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path

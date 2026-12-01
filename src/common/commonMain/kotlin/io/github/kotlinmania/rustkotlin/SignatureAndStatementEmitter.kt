@@ -1472,7 +1472,7 @@ private class TypeParamWitnessAnalyzer(
                                 val callArgs = if (isUfcsTraitCall) e.args.toList().drop(1) else e.args.toList()
                                 val ufcsRecvOwnerSimple =
                                     if (isUfcsTraitCall) {
-                                        val firstArg = e.args.firstOrNull()
+                                        val firstArg = e.args.toList().firstOrNull()
                                         val firstArgIdent =
                                             firstArg
                                                 ?.let(emitter::unwrapParenOrGroupExpr)
@@ -2496,7 +2496,11 @@ internal fun blockCallsSelfSameNameMethodOrUfcs(
                 val fnPath = (unwrapExprParens(e.func) as? Expr.Path)?.path
                 val fnSegs = fnPath?.segments?.toList().orEmpty()
                 if (fnSegs.size >= 2 && fnSegs.last().cleanIdent() == cleanTarget) {
-                    val firstArg = e.args.firstOrNull()?.let(::unwrapExprParens)
+                    val firstArg =
+                        e.args
+                            .toList()
+                            .firstOrNull()
+                            ?.let(::unwrapExprParens)
                     if (firstArg is Expr.Path && firstArg.qself == null && firstArg.path.isIdent("self")) {
                         markMatched()
                         return
