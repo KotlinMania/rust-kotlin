@@ -1743,11 +1743,68 @@ private class ExprPathResolutionEmitter(
             ?.key
     }
 
+    private fun renderBlanketTraitConstCall(
+        spec: BlanketTraitConstSpec,
+        targetArgSyn: SynType,
+    ): String {
+        val (synSig, synBlock) = emitter.syntheticBlanketImplConstFn(spec)
+        val explicitTypeArgs = listOf(targetArgSyn)
+        val baseTypeKt = emitter.renderType(targetArgSyn, selfTypeName)
+        val liftedAssocs =
+            emitter.liftDefaultlessAssocTypesFromBounds(
+                combinedParams = synSig.generics.params.toList(),
+                ownerWhere = null,
+                fnWhere = synSig.generics.whereClause,
+            ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
+        val assocArgs =
+            if (liftedAssocs.isEmpty()) {
+                emptyList()
+            } else if (liftedAssocs.all { it in emitter.activeTypeParamNames }) {
+                liftedAssocs
+            } else {
+                val ownerAssocs = emitter.inspector.ownerAssocTypes[baseTypeKt.headKotlinTypePath()]
+                liftedAssocs.mapNotNull { assoc ->
+                    if (assoc in emitter.activeTypeParamNames) {
+                        assoc
+                    } else {
+                        ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
+                    }
+                }.takeIf { it.size == liftedAssocs.size } ?: emptyList()
+            }
+        val typeArgsSuffix =
+            when {
+                assocArgs.isNotEmpty() -> "<${(assocArgs + baseTypeKt).joinToString(", ")}>"
+                liftedAssocs.isEmpty() -> "<$baseTypeKt>"
+                else -> "<$baseTypeKt>"
+            }
+        val layoutArgs =
+            CoreIntrinsicLowering.resolveCalleeTypeLayoutArgs(
+                calleeSig = synSig,
+                calleeBlock = synBlock,
+                explicitTypes = explicitTypeArgs,
+                callArgsList = emptyList(),
+                selfTypeName = selfTypeName,
+                emitter = emitter,
+            )
+        val witnessArgs =
+            emitter.resolveForwardedWitnessArgsForSignature(
+                calleeSig = synSig,
+                calleeBlock = synBlock,
+                explicitTypeArgs = explicitTypeArgs,
+                renderedExistingArgs = emptyList(),
+                selfTypeName = selfTypeName,
+            )
+        val allArgs = (layoutArgs + witnessArgs).joinToString(", ")
+        return "${spec.helperFnName}$typeArgsSuffix($allArgs)"
+    }
+
     private fun tryRenderTypeParamWitnessAssocConst(ownerKt: String, tailSeg: PathSegment): String? {
-        if (ownerKt !in emitter.activeTypeParamNames || tailSeg.arguments !is PathArguments.None) return null
+        if (tailSeg.arguments !is PathArguments.None) return null
         val constRaw = tailSeg.ident.toString().removePrefix("r#")
         if (!emitter.isScreamingSnakeIdent(constRaw) || constRaw in SIZED_TYPE_PROPERTY_NAMES) return null
+        if (ownerKt !in emitter.activeTypeParamNames) return null
         emitter.currentTypeParamWitnessCalls[ownerKt to constRaw]?.let { return it }
+        if (emitter.findBlanketTraitConstSpec(traitNameOrNull = null, constRaw = constRaw) != null) return null
         return resolveTypeParamWitnessExpr(ownerKt)?.let { "$it.${rustConstIdentToKotlin(constRaw)}" }
     }
 
@@ -1776,6 +1833,12 @@ private class ExprPathResolutionEmitter(
         val baseTy = emitter.renderType(qself.ty, selfTypeName)
         if (lastConst != null) {
             emitter.currentTypeParamWitnessCalls[baseTy to lastConst]?.let { return it }
+        }
+        if (lastConst != null && lastConst !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(lastConst)) {
+            val traitHint = if (qself.position > 0) allSegs.getOrNull(qself.position - 1)?.cleanIdent() else null
+            emitter.findBlanketTraitConstSpec(traitHint, lastConst)?.let { spec ->
+                return renderBlanketTraitConstCall(spec, qself.ty)
+            }
         }
         if (qself.position > 0 && qself.position < allSegs.size) {
             val traitSegs = allSegs.take(qself.position)
@@ -1819,8 +1882,8 @@ private class ExprPathResolutionEmitter(
             val assocKt = rustTypeIdentToKotlin(assocSeg.cleanIdent())
             val memberSeg = tailRawSegs.last()
             val memberRaw = memberSeg.cleanIdent()
+            emitter.currentTypeParamWitnessCalls[assocKt to memberRaw]?.let { return it }
             if (assocKt in emitter.activeTypeParamNames) {
-                emitter.currentTypeParamWitnessCalls[assocKt to memberRaw]?.let { return it }
                 tryRenderTypeParamWitnessAssocConst(assocKt, memberSeg)?.let { return it }
             }
         }
@@ -2088,6 +2151,23 @@ private class ExprPathResolutionEmitter(
         }
         val firstWitnessKey = if (firstRaw == "Self" && selfBase != null) selfBase else firstKtType
         emitter.currentTypeParamWitnessCalls[firstWitnessKey to cleanSecond]?.let { return it }
+        if (firstRaw == "Self" &&
+            emitter.inTraitDefaultMethodBody &&
+            secondSeg.arguments is PathArguments.None &&
+            emitter.isScreamingSnakeIdent(cleanSecond) &&
+            cleanSecond !in SIZED_TYPE_PROPERTY_NAMES
+        ) {
+            return "this.${rustConstIdentToKotlin(cleanSecond)}"
+        }
+        if (secondSeg.arguments is PathArguments.None &&
+            firstRaw != "Self" &&
+            emitter.isScreamingSnakeIdent(cleanSecond) &&
+            cleanSecond !in SIZED_TYPE_PROPERTY_NAMES
+        ) {
+            emitter.findBlanketTraitConstSpec(traitNameOrNull = null, constRaw = cleanSecond)?.let { spec ->
+                return renderBlanketTraitConstCall(spec, SynType.Path(null, Path.from(firstSeg.ident)))
+            }
+        }
         if (firstRaw == "Default" && cleanSecond == "default") {
             val targetTp = emitter.currentExpectedParseTargetType?.trim()
             if (targetTp != null) {
@@ -2366,12 +2446,52 @@ private class ExprPathResolutionEmitter(
             val fnSpec = emitter.resolveFnGenericLiftingSpec(resolvedBase)
             if (fnSpec != null) {
                 val explicitArgs = arguments.args.toList()
+                val explicitTypeArgs = explicitArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
                 val fullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
-                val lambdaParams = (0 until fnSpec.valueArity).map { "arg$it" }
+                val sameFileFn = emitter.sameFileUniqueTopFn(rawIdent)
+                val typedInputs = sameFileFn?.sig?.inputs?.toList()?.filterIsInstance<FnArg.Typed>().orEmpty()
+                val lambdaParams =
+                    (0 until fnSpec.valueArity).map { idx ->
+                        val paramTy = typedInputs.getOrNull(idx)?.patType?.ty?.let { emitter.renderType(it, selfTypeName) }
+                        if (paramTy != null) "arg$idx: $paramTy" else "arg$idx"
+                    }
+                val lambdaCallArgs = (0 until fnSpec.valueArity).map { "arg$it" }
+                val extraArgs =
+                    if (sameFileFn != null) {
+                        val constArgs =
+                            explicitArgs.mapNotNull { arg ->
+                                when (arg) {
+                                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, indent, selfTypeName)
+                                    is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
+                                    else -> null
+                                }
+                            }
+                        val layoutArgs =
+                            CoreIntrinsicLowering.resolveCalleeTypeLayoutArgs(
+                                calleeSig = sameFileFn.sig,
+                                calleeBlock = sameFileFn.block,
+                                explicitTypes = explicitTypeArgs,
+                                callArgsList = emptyList(),
+                                selfTypeName = selfTypeName,
+                                emitter = emitter,
+                            )
+                        val witnessArgs =
+                            emitter.resolveForwardedWitnessArgsForSignature(
+                                calleeSig = sameFileFn.sig,
+                                calleeBlock = sameFileFn.block,
+                                explicitTypeArgs = explicitTypeArgs,
+                                renderedExistingArgs = lambdaCallArgs,
+                                selfTypeName = selfTypeName,
+                            )
+                        constArgs + layoutArgs + witnessArgs
+                    } else {
+                        emptyList()
+                    }
+                val allCallArgs = (lambdaCallArgs + extraArgs).joinToString(", ")
                 return if (lambdaParams.isEmpty()) {
-                    "{ $resolvedBase$fullTypeArgs() }"
+                    "{ $resolvedBase$fullTypeArgs($allCallArgs) }"
                 } else {
-                    "{ ${lambdaParams.joinToString(", ")} -> $resolvedBase$fullTypeArgs(${lambdaParams.joinToString(", ")}) }"
+                    "{ ${lambdaParams.joinToString(", ")} -> $resolvedBase$fullTypeArgs($allCallArgs) }"
                 }
             }
         }

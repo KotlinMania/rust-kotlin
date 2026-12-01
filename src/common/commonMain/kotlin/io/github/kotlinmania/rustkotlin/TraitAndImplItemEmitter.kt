@@ -1,10 +1,12 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
+import io.github.kotlinmania.procmacro2.Ident
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.FnArgList
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
@@ -14,7 +16,10 @@ import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReturnType
+import io.github.kotlinmania.syn.Safety
 import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
@@ -23,6 +28,9 @@ import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
+import io.github.kotlinmania.syn.token.Brace
+import io.github.kotlinmania.syn.token.Paren
+import io.github.kotlinmania.syn.token.RArrow
 
 private val KOTLIN_COMPANION_BUILTIN_TYPES: Set<String> =
     setOf(
@@ -429,6 +437,36 @@ private class ImplBlockMemberEmitter(
                             }
                             continue
                         }
+                    }
+                    val standaloneTraitPath = emitter.currentStandaloneImplTraitPath
+                    val blanketSelfParam =
+                        blanketTypeParamImplSelfParam(
+                            traitPath = standaloneTraitPath,
+                            selfType = emitter.currentStandaloneImplSelfSynType,
+                            implGenerics = implGenerics,
+                        )
+                    if (standaloneTraitPath != null && blanketSelfParam != null && !routeStaticsAndConstsToCompanion) {
+                        val traitKt = rustTypeIdentToKotlin(standaloneTraitPath.lastCleanIdent().orEmpty())
+                        val constRaw = implItem.ident.cleanIdent()
+                        val blanketSpec =
+                            BlanketTraitConstSpec(
+                                traitPath = standaloneTraitPath,
+                                traitKt = traitKt,
+                                selfTypeParamKt = blanketSelfParam,
+                                implGenerics = implGenerics,
+                                implConst = implItem,
+                                constRaw = constRaw,
+                                helperFnName = blanketTraitConstHelperFnName(traitKt, constRaw),
+                            )
+                        val renderedHelper =
+                            emitter.renderBlanketImplConstHelperFn(
+                                spec = blanketSpec,
+                                indent = indent,
+                                scopeSignatures = targetSigs,
+                                isLocalItem = isLocalItem,
+                            )
+                        if (renderedHelper.isNotBlank()) targetList += renderedHelper
+                        continue
                     }
                     val renderedConst = emitter.renderImplItemConst(implItem, companionIndent, selfTypeName, targetSigs, isLocalItem = isLocalItem)
                     targetList += renderedConst
@@ -1767,6 +1805,126 @@ internal fun KotlinJ2KEmitter.renderBuiltinCompanionExtensionConst(
     val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
     if (expr == "$selfTypeName.$constName") return ""
     return sb.append("${indent}${vis}val $receiver.$constName: $ty get() = $expr").toString()
+}
+
+internal data class BlanketTraitConstSpec(
+    val traitPath: Path,
+    val traitKt: String,
+    val selfTypeParamKt: String,
+    val implGenerics: Generics,
+    val implConst: ImplItem.Const,
+    val constRaw: String,
+    val helperFnName: String,
+)
+
+internal fun KotlinJ2KEmitter.blanketTypeParamImplSelfParam(
+    traitPath: Path?,
+    selfType: SynType?,
+    implGenerics: Generics,
+): String? {
+    if (traitPath == null || selfType == null) return null
+    val seg = unwrapSynType(selfType).unqualifiedPath()?.singleSegment() ?: return null
+    val selfKt = rustTypeIdentToKotlin(seg.cleanIdent())
+    return selfKt.takeIf { it in collectGenericTypeParamNames(implGenerics) }
+}
+
+internal fun blanketTraitConstHelperFnName(traitKt: String, constRaw: String): String {
+    val pascalConst = rustFunctionIdentToKotlin(constRaw).replaceFirstChar { it.uppercaseChar() }
+    return "blanket$traitKt$pascalConst"
+}
+
+internal fun KotlinJ2KEmitter.syntheticBlanketImplConstFn(spec: BlanketTraitConstSpec): Pair<Signature, Block> {
+    val sig =
+        Signature(
+            constness = null,
+            asyncness = null,
+            safety = Safety.Default,
+            abi = null,
+            fnToken = io.github.kotlinmania.syn.token.Fn.default(),
+            ident = Ident.new(spec.helperFnName, spec.implConst.ident.span()),
+            generics = spec.implGenerics,
+            parenToken = Paren.default(),
+            inputs = FnArgList(),
+            variadic = null,
+            output = ReturnType.TypeReturn(RArrow.default(), spec.implConst.ty),
+        )
+    val block =
+        (unwrapParenOrGroupExpr(spec.implConst.expr) as? Expr.BlockExpr)?.block
+            ?: Block(Brace.default(), listOf(Stmt.ExprStmt(spec.implConst.expr, null)))
+    return sig to block
+}
+
+internal fun KotlinJ2KEmitter.findBlanketTraitConstSpec(
+    traitNameOrNull: String?,
+    constRaw: String,
+): BlanketTraitConstSpec? {
+    val targetTraitKt = traitNameOrNull?.let(::rustTypeIdentToKotlin)
+    val searchItems =
+        sameFileNestedItems(file.items + TranslationSession.sharedModuleFile?.items.orEmpty())
+    for (item in searchItems) {
+        if (item !is Item.Impl || itemHasDocOnlyCfg(item)) continue
+        val traitPath = item.traitPath?.path ?: continue
+        val selfTpKt = blanketTypeParamImplSelfParam(traitPath, item.selfType, item.generics) ?: continue
+        val traitKt = rustTypeIdentToKotlin(traitPath.lastCleanIdent() ?: continue)
+        if (targetTraitKt != null && traitKt != targetTraitKt) continue
+        for (member in item.items) {
+            if (member is ImplItem.Const && !implItemHasDocOnlyCfg(member)) {
+                val memberRaw = member.ident.cleanIdent()
+                if (memberRaw == constRaw) {
+                    return BlanketTraitConstSpec(
+                        traitPath = traitPath,
+                        traitKt = traitKt,
+                        selfTypeParamKt = selfTpKt,
+                        implGenerics = item.generics,
+                        implConst = member,
+                        constRaw = memberRaw,
+                        helperFnName = blanketTraitConstHelperFnName(traitKt, memberRaw),
+                    )
+                }
+            }
+        }
+    }
+    return null
+}
+
+internal fun KotlinJ2KEmitter.renderBlanketImplConstHelperFn(
+    spec: BlanketTraitConstSpec,
+    indent: String,
+    scopeSignatures: MutableMap<String, Int>,
+    isLocalItem: Boolean = false,
+): String {
+    val (sb, vis) =
+        beginItemHeaderAndVisibility(
+            renderLeadingTrivia(spec.implConst, indent),
+            spec.implConst.attrs,
+            spec.implConst.vis,
+            indent,
+            isLocalItem,
+        )
+    val (synSig, synBlock) = syntheticBlanketImplConstFn(spec)
+    val effectiveVis = vis.ifEmpty { "public " }
+    return withFunctionRenderScope(sig = synSig, selfTypeName = null, updateEnclosingFunctionName = false) {
+        val sigHeader =
+            renderFunctionSignature(
+                sig = synSig,
+                visPrefix = effectiveVis,
+                openPrefix = "",
+                selfTypeName = null,
+                scopeSignatures = scopeSignatures,
+                isInterfaceMethod = false,
+                fnBlock = synBlock,
+            )
+        val allowExprBody = unwrapParenOrGroupExpr(spec.implConst.expr) !is Expr.BlockExpr
+        val body =
+            renderBlock(
+                synBlock,
+                indent,
+                selfTypeName = null,
+                returnType = sigHeader.renderedReturnType,
+                allowExpressionBody = allowExprBody,
+            )
+        sb.append("$indent${sigHeader.header} $body").toString()
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderImplItemConst(

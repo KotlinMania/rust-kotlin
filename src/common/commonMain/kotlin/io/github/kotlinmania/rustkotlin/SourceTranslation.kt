@@ -174,6 +174,7 @@ internal class KotlinJ2KEmitter(
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
+    internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
     internal var currentAttachedImplTraitPath: Path? = null
     internal var currentAttachedImplIsRefSelf: Boolean = false
     internal var currentStandaloneImplTraitPath: Path? = null
