@@ -2113,9 +2113,10 @@ class Round2AndWitnessLoweringTest {
                 recognizeRust(recvRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.recv"),
             )
-        assertContains(recvKt, "ConstPtr.sendSuperMessage(")
-        assertFalse("T : Message" in recvKt, recvKt)
-        assertContains(recvKt, "obj.sendSuperMessage(sel,")
+        assertContains(recvKt, "fun <A : EncodeArgs> ConstPtr.sendSuperMessage(sel: Int, argsCodeAVal: Int = 0)")
+        assertFalse("T : Message," in recvKt, recvKt)
+        assertFalse("T : Message>" in recvKt, recvKt)
+        assertContains(recvKt, "obj.sendSuperMessage<A>(sel, argsCodeAVal)")
 
         val nsobjKt =
             translateRustSourceToKotlin(
