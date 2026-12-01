@@ -2077,12 +2077,12 @@ class Round2AndWitnessLoweringTest {
             buildCrateRawAbiMetadataFromSources(
                 sources =
                     listOf(
-                        "io.github.kotlinmania.crate.encode.helper" to helperRs,
-                        "io.github.kotlinmania.crate.encode.parse" to parseRs,
-                        "io.github.kotlinmania.crate.recv" to recvRs,
-                        "io.github.kotlinmania.crate.nsobj" to nsobjRs,
-                        "io.github.kotlinmania.crate.proto" to protoRs,
-                        "io.github.kotlinmania.crate.writeback" to writebackRs,
+                        "encode/helper.rs" to helperRs,
+                        "encode/parse.rs" to parseRs,
+                        "recv.rs" to recvRs,
+                        "nsobj.rs" to nsobjRs,
+                        "proto.rs" to protoRs,
+                        "writeback.rs" to writebackRs,
                     ),
                 splitModuleRoots = true,
             )
