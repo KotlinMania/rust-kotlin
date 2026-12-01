@@ -684,10 +684,10 @@ class ObjcExternMacrosTest {
         val rendered = renderSingleKotlinFile(source, header).text
         assertContains(rendered, "superClsInnerFn: () -> UInt")
         assertContains(rendered, "return superClsInnerFn()")
-        assertContains(rendered, "hasFlagTVal: Boolean = false")
+        assertContains(rendered, "blanketHelperExtHasFlag<Ivars, Super, T>()")
         assertContains(rendered, "dropOffsetTFn: () -> Int")
         assertContains(rendered, "nameTVal: String = \"\"")
-        assertContains(rendered, "flagOffset<Ivars, Super, T>(ptr)")
-        assertContains(rendered, "{ arg0, arg1 -> callbackFn<Ivars, Super, T>(arg0, arg1) }")
+        assertContains(rendered, "flagOffset<Ivars, Super, T>(ptr, dropOffsetTFn)")
+        assertContains(rendered, "{ arg0: NonNull, arg1: UInt -> callbackFn<Ivars, Super, T>(arg0, arg1, nameTVal, dropOffsetTFn) }")
     }
 }

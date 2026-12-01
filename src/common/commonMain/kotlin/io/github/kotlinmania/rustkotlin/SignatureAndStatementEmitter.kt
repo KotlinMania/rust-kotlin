@@ -620,6 +620,7 @@ private class TypeParamWitnessAnalyzer(
     private val boundsByTp = linkedMapOf<String, MutableSet<String>>()
     private val localRawTypes = linkedMapOf<String, String>()
     private val localRenderedTypes = linkedMapOf<String, String>()
+    private val paramSynTypes = linkedMapOf<String, SynType>()
     private val discovered = linkedMapOf<Pair<String, String>, String>()
     private val observedCallSites = linkedMapOf<Pair<String, String>, MutableList<Pair<List<Expr>, String?>>>()
     private val fnRetRendered: String? = extractReturnSynType(sig.output)?.let { emitter.renderType(it, selfTypeName) }
@@ -683,6 +684,7 @@ private class TypeParamWitnessAnalyzer(
         for (arg in sig.inputs.toList()) {
             if (arg is FnArg.Typed) {
                 val rawIdent = emitter.extractRawParamIdent(arg.patType.pat) ?: continue
+                paramSynTypes[rawIdent] = arg.patType.ty
                 val renderedTy = emitter.renderType(arg.patType.ty, selfTypeName)
                 localRenderedTypes[rustValueIdentToKotlin(rawIdent)] = renderedTy
                 if (renderedTy in fnTypeParams) localRawTypes[rawIdent] = renderedTy
@@ -948,14 +950,15 @@ private class TypeParamWitnessAnalyzer(
                         val lastSeg = fnPath.segments.last()
                         if (lastSeg != null && lastSeg.arguments !is PathArguments.AngleBracketed) {
                             emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
-                                val inferredArgs =
-                                    if (e.args.isEmpty() && selfTypeName != null) {
-                                        emptyList()
-                                    } else {
-                                        e.args.toList().mapNotNull { inferLocalCallArgSynType(it) }
-                                    }
-                                if (inferredArgs.isNotEmpty()) {
-                                    propagateCalleeWitnesses(targetFn.sig, targetFn.block, inferredArgs)
+                                val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }
+                                val unified = unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
+                                val orderedArgs =
+                                    targetFn.sig.generics.params
+                                        .toList()
+                                        .filterIsInstance<GenericParam.TypeParam>()
+                                        .mapNotNull { gp -> unified[rustTypeIdentToKotlin(gp.ident.cleanIdent())] }
+                                if (orderedArgs.isNotEmpty()) {
+                                    propagateCalleeWitnesses(targetFn.sig, targetFn.block, orderedArgs)
                                 }
                             }
                         }
@@ -967,6 +970,7 @@ private class TypeParamWitnessAnalyzer(
                     val unwrapped = emitter.unwrapParenOrGroupExpr(argExpr)
                     val path = (unwrapped as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return null
                     val rawIdent = path.singleSegment()?.cleanIdent() ?: return null
+                    paramSynTypes[rawIdent]?.let { return it }
                     val tp = localRawTypes[rawIdent] ?: return null
                     return SynType.Path(
                         null,
@@ -1216,12 +1220,61 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     }
 }
 
+internal fun unifyCalleeParamTypeBindings(
+    calleeSig: Signature,
+    callerArgSynTypes: List<SynType?>,
+): Map<String, SynType> {
+    val calleeParamNames =
+        calleeSig.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    if (calleeParamNames.isEmpty()) return emptyMap()
+    val out = linkedMapOf<String, SynType>()
+
+    fun matchTypes(formal: SynType, actual: SynType) {
+        val f = unwrapSynType(formal)
+        val a = unwrapSynType(actual)
+        if (f is SynType.Path && f.qself == null && f.path.segments.len() == 1 && f.path.segments.first()?.arguments is PathArguments.None) {
+            val fKt = rustTypeIdentToKotlin(f.path.lastCleanIdent().orEmpty())
+            if (fKt in calleeParamNames && fKt !in out) {
+                out[fKt] = a
+                return
+            }
+        }
+        when {
+            f is SynType.Ptr && a is SynType.Ptr -> matchTypes(f.elem, a.elem)
+            f is SynType.Reference && a is SynType.Reference -> matchTypes(f.elem, a.elem)
+            f is SynType.Slice && a is SynType.Slice -> matchTypes(f.elem, a.elem)
+            f is SynType.Array && a is SynType.Array -> matchTypes(f.elem, a.elem)
+            f is SynType.Tuple && a is SynType.Tuple ->
+                f.elems.toList().zip(a.elems.toList()).forEach { (fe, ae) -> matchTypes(fe, ae) }
+            f is SynType.Path && a is SynType.Path && f.qself == null && a.qself == null -> {
+                val fLast = f.path.segments.toList().lastOrNull() ?: return
+                val aLast = a.path.segments.toList().lastOrNull() ?: return
+                if (fLast.cleanIdent() != aLast.cleanIdent()) return
+                val fArgs = (fLast.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty().filterIsInstance<GenericArgument.TypeArg>()
+                val aArgs = (aLast.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty().filterIsInstance<GenericArgument.TypeArg>()
+                fArgs.zip(aArgs).forEach { (fa, aa) -> matchTypes(fa.type, aa.type) }
+            }
+        }
+    }
+
+    val typedInputs = calleeSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+    for ((idx, input) in typedInputs.withIndex()) {
+        val actual = callerArgSynTypes.getOrNull(idx) ?: continue
+        matchTypes(input.patType.ty, actual)
+    }
+    return out
+}
+
 internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     calleeSig: Signature,
     calleeBlock: Block?,
     explicitTypeArgs: List<SynType>,
     renderedExistingArgs: List<String>,
     selfTypeName: String?,
+    rawCallArgs: List<Expr> = emptyList(),
 ): List<String> {
     val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock)
     if (calleeWitnesses.isEmpty()) return emptyList()
@@ -1230,10 +1283,25 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             .toList()
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    val inferredBindings =
+        if (explicitTypeArgs.isEmpty() && rawCallArgs.isNotEmpty()) {
+            val argSyns =
+                rawCallArgs.map { argExpr ->
+                    val unwrapped = unwrapParenOrGroupExpr(argExpr)
+                    val pathIdent = (unwrapped as? Expr.Path)?.takeIf { it.qself == null }?.path?.singleSegment()?.cleanIdent()
+                    (pathIdent?.let { currentSourceParameterTypes[rustValueIdentToKotlin(it)] })
+                        ?: sourceInitializerType(argExpr)
+                }
+            unifyCalleeParamTypeBindings(calleeSig, argSyns)
+        } else {
+            emptyMap()
+        }
     val result = mutableListOf<String>()
     for (ws in calleeWitnesses) {
         val tpIdx = calleeTypeParams.indexOf(ws.actualTp)
-        val targetArgSyn = if (tpIdx >= 0) explicitTypeArgs.getOrNull(tpIdx) else explicitTypeArgs.singleOrNull()
+        val targetArgSyn =
+            (if (tpIdx >= 0) explicitTypeArgs.getOrNull(tpIdx) else explicitTypeArgs.singleOrNull())
+                ?: inferredBindings[ws.actualTp]
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
         val mappedKt =
             when {

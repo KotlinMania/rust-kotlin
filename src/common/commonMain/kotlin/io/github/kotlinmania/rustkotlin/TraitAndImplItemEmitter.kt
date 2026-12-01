@@ -397,6 +397,36 @@ private class ImplBlockMemberEmitter(
                 is ImplItem.Const -> {
                     val targetList = if (routeStaticsAndConstsToCompanion) companionMembers else instanceMembers
                     val targetSigs = if (routeStaticsAndConstsToCompanion) companionSignatures else instanceSignatures
+                    val standaloneTraitPath = emitter.currentStandaloneImplTraitPath
+                    val blanketSelfParam =
+                        emitter.blanketTypeParamImplSelfParam(
+                            traitPath = standaloneTraitPath,
+                            selfType = emitter.currentStandaloneImplSelfSynType,
+                            implGenerics = implGenerics,
+                        )
+                    if (standaloneTraitPath != null && blanketSelfParam != null && !routeStaticsAndConstsToCompanion) {
+                        val traitKt = rustTypeIdentToKotlin(standaloneTraitPath.lastCleanIdent().orEmpty())
+                        val constRaw = implItem.ident.cleanIdent()
+                        val blanketSpec =
+                            BlanketTraitConstSpec(
+                                traitPath = standaloneTraitPath,
+                                traitKt = traitKt,
+                                selfTypeParamKt = blanketSelfParam,
+                                implGenerics = implGenerics,
+                                implConst = implItem,
+                                constRaw = constRaw,
+                                helperFnName = blanketTraitConstHelperFnName(traitKt, constRaw),
+                            )
+                        val renderedHelper =
+                            emitter.renderBlanketImplConstHelperFn(
+                                spec = blanketSpec,
+                                indent = indent,
+                                scopeSignatures = targetSigs,
+                                isLocalItem = isLocalItem,
+                            )
+                        if (renderedHelper.isNotBlank()) targetList += renderedHelper
+                        continue
+                    }
                     if (asTopLevelExtension && !routeStaticsAndConstsToCompanion) {
                         val implGenericNames =
                             emitter.collectGenericTypeParamNames(implGenerics) +
@@ -437,36 +467,6 @@ private class ImplBlockMemberEmitter(
                             }
                             continue
                         }
-                    }
-                    val standaloneTraitPath = emitter.currentStandaloneImplTraitPath
-                    val blanketSelfParam =
-                        emitter.blanketTypeParamImplSelfParam(
-                            traitPath = standaloneTraitPath,
-                            selfType = emitter.currentStandaloneImplSelfSynType,
-                            implGenerics = implGenerics,
-                        )
-                    if (standaloneTraitPath != null && blanketSelfParam != null && !routeStaticsAndConstsToCompanion) {
-                        val traitKt = rustTypeIdentToKotlin(standaloneTraitPath.lastCleanIdent().orEmpty())
-                        val constRaw = implItem.ident.cleanIdent()
-                        val blanketSpec =
-                            BlanketTraitConstSpec(
-                                traitPath = standaloneTraitPath,
-                                traitKt = traitKt,
-                                selfTypeParamKt = blanketSelfParam,
-                                implGenerics = implGenerics,
-                                implConst = implItem,
-                                constRaw = constRaw,
-                                helperFnName = blanketTraitConstHelperFnName(traitKt, constRaw),
-                            )
-                        val renderedHelper =
-                            emitter.renderBlanketImplConstHelperFn(
-                                spec = blanketSpec,
-                                indent = indent,
-                                scopeSignatures = targetSigs,
-                                isLocalItem = isLocalItem,
-                            )
-                        if (renderedHelper.isNotBlank()) targetList += renderedHelper
-                        continue
                     }
                     val renderedConst = emitter.renderImplItemConst(implItem, companionIndent, selfTypeName, targetSigs, isLocalItem = isLocalItem)
                     targetList += renderedConst

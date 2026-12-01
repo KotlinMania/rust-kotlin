@@ -554,6 +554,7 @@ internal class CallLoweringContext(
                 explicitTypeArgs = explicitTypeArgs,
                 renderedExistingArgs = renderedArgList,
                 selfTypeName = selfTypeName,
+                rawCallArgs = nonUnitArgs,
             )
         }
         return emptyList()

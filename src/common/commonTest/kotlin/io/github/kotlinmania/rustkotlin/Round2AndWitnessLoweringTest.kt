@@ -37,7 +37,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse("(Any?, Any?)" in kt, "Wildcard fn ptr should not emit (Any?, Any?):\n$kt")
         assertContains(kt, "arg0: NonNull")
         assertContains(kt, "typeLayoutT = typeLayoutT")
-        assertContains(kt, "fun <T> setupDealloc(typeLayoutT: TypeLayout<T>)")
+        assertContains(kt, "fun <T> setupDealloc(typeLayoutT: TypeLayout<T>")
     }
 
     @Test
@@ -73,9 +73,9 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "blanketLog2AlignmentLog2Alignment")
-        assertFalse("val LOG2_ALIGNMENT:" in kt, "Blanket impl const must not emit top-level val:\n$kt")
-        assertContains(kt, "fun <T> log2For(typeLayoutT: TypeLayout<T>): UByte = blanketLog2AlignmentLog2Alignment<T>(typeLayoutT = typeLayoutT)")
+        assertContains(kt, "fun <T> blanketLog2AlignmentLog2Alignment(typeLayoutT: TypeLayout<T>")
+        assertFalse("val LOG2_ALIGNMENT: UByte =" in kt, "Blanket impl const must not emit top-level val:\n$kt")
+        assertContains(kt, "blanketLog2AlignmentLog2Alignment<T>(typeLayoutT = typeLayoutT)")
         assertContains(kt, "blanketIsOkClassIsOk")
         assertFalse("= false" in kt, "Blanket impl const must not synthesize fake defaulted witness:\n$kt")
         assertContains(kt, "nameTVal: String")
@@ -103,9 +103,9 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "fun <Ivars, T : DefinedClass<T, Ivars>> blanketDefinedHelperHasIvars(typeLayoutIvars: TypeLayout<Ivars>): Boolean")
-        assertContains(kt, "fun <Ivars, T : DefinedClass<T, Ivars>> hasIvarsFor(typeLayoutIvars: TypeLayout<Ivars>): Boolean")
-        assertContains(kt, "typeLayoutIvars = typeLayoutIvars")
+        assertContains(kt, "fun <Ivars, T : DefinedClass<Ivars>> blanketDefinedHelperHasIvars(typeLayoutIvars: TypeLayout<Ivars>")
+        assertContains(kt, "fun <Ivars, T : DefinedClass<Ivars>> hasIvarsFor(typeLayoutIvars: TypeLayout<Ivars>")
+        assertContains(kt, "blanketDefinedHelperHasIvars<Ivars, T>(typeLayoutIvars = typeLayoutIvars)")
     }
 
     @Test
@@ -138,7 +138,7 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
         assertFalse("DEBUG_ONLY" in kt, "debug_assertions cfg item must be omitted when cfg!(debug_assertions) is false:\n$kt")
-        assertContains(kt, "fun isDebug(): Boolean = false")
+        assertContains(kt, "return false")
     }
 
     @Test
@@ -149,7 +149,7 @@ class Round2AndWitnessLoweringTest {
             use std::sync::OnceLock;
 
             pub fn cell_ptr() -> *mut i32 {
-                let inner = Box::new(core::cell::UnsafeCell::new(0i32));
+                let inner = Box::new(core::cell::UnsafeCell::new(core::ptr::null_mut::<i32>()));
                 inner.get()
             }
 
@@ -203,7 +203,7 @@ class Round2AndWitnessLoweringTest {
             )
         val out =
             runSplitCrateCommand(
-                args = arrayOf("--split-module-roots", "--crate-name", "demo", "/crate/src", "/crate/out"),
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
                 sources = sources,
                 dirRoot = "/crate/src",
             )

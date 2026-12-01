@@ -2053,7 +2053,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     if (kind == null) return rendered
     val core = unwrapTransparentCastExpr(expr)
     val isCompound = core is Expr.Binary || (core is Expr.Unary && (core.op is UnOp.NotOp || core.op is UnOp.Neg))
-    if (!isCompound && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
+    if (!hasTopLevelOperatorOutsidePostfix(rendered) && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
     val recv = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
     if (!isCompound) {
         if (core is Expr.Lit) return rendered
@@ -2080,7 +2080,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     }
     if (kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.I8 || kind == NumericKind.I16) {
         val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
-        return if (isAtomicPostfixReceiver(expr, rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
+        return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
     }
     return rendered
 }
