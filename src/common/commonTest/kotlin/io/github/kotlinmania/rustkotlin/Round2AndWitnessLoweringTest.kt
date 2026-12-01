@@ -2023,11 +2023,6 @@ class Round2AndWitnessLoweringTest {
             impl NSObj {
                 pub fn hash(&self) -> usize { 1 }
             }
-            impl core::hash::Hash for NSObj {
-                fn hash(&self) -> usize {
-                    self.hash()
-                }
-            }
             pub trait NSObjectProtocol {
                 fn description(&self) -> Retained<NSObj>;
             }
@@ -2044,6 +2039,11 @@ class Round2AndWitnessLoweringTest {
         val protoRs =
             """
             use crate::nsobj::{NSObj, NSObjectProtocol};
+            impl core::hash::Hash for NSObj {
+                fn hash<H>(&self, _state: &mut H) {
+                    let _ = self.hash();
+                }
+            }
             pub fn take_nsobj(_x: &NSObj) {}
             pub fn check_proto<P: NSObjectProtocol>(obj: &P, r: &NSObj) -> usize {
                 let desc = obj.description();
@@ -2118,18 +2118,12 @@ class Round2AndWitnessLoweringTest {
         assertFalse("T : Message>" in recvKt, recvKt)
         assertContains(recvKt, "obj.sendSuperMessage<A>(sel, argsCodeAVal)")
 
-        val nsobjKt =
-            translateRustSourceToKotlin(
-                recognizeRust(nsobjRs),
-                baseHeader.copy(packageName = "io.github.kotlinmania.crate.nsobj"),
-            )
-        assertContains(nsobjKt, "fun hashHash(")
-
         val protoKt =
             translateRustSourceToKotlin(
                 recognizeRust(protoRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.proto"),
             )
+        assertContains(protoKt, "NSObj.hashHash(")
         assertContains(protoKt, "desc.deref()")
         assertContains(protoKt, "r.hash()")
 

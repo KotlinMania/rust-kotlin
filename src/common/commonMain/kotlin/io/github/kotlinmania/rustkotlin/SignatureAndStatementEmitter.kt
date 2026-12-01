@@ -2899,11 +2899,13 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     ) {
                         effectiveFnName = "${fnName}Char"
                     } else if (traitKt != null &&
-                        !traitKt.equals(fnName, ignoreCase = true) &&
                         selfBase !in activeTypeParamNames &&
                         fnBlock != null &&
                         (
-                            blockCallsSameAritySelfMethod(fnBlock, rawFnName, inputs.size - 1) ||
+                            (
+                                !traitKt.equals(fnName, ignoreCase = true) &&
+                                    blockCallsSameAritySelfMethod(fnBlock, rawFnName, inputs.size - 1)
+                            ) ||
                                 (traitKt == "Hash" && rawFnName == "hash" && blockCallsSelfSameNameMethodOrUfcs(fnBlock, rawFnName))
                         )
                     ) {
