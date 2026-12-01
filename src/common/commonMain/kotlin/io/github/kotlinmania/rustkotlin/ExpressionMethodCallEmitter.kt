@@ -1324,9 +1324,12 @@ private object NullableOptionAsDerefRule : MethodLoweringRule() {
         ) {
             return null
         }
-        val recvTy = ctx.inferredRecvTy?.trim() ?: return null
-        if (!recvTy.endsWith("?") || taggedOptionPayloadType(recvTy) != null) return null
-        val innerTy = recvTy.removeSuffix("?").trim()
+        val rawRecvTy = ctx.emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName)?.trim()
+        val isNullableRecv =
+            rawRecvTy?.endsWith("?") == true ||
+                ctx.emitter.isKnownNullableOption(ctx.expr.receiver, ctx.receiver, ctx.selfTypeName)
+        if (!isNullableRecv || taggedOptionPayloadType(rawRecvTy) != null) return null
+        val innerTy = ctx.inferredRecvTy?.trim() ?: return null
         if (innerTy.headKotlinTypePath() == "CString") return null
         return ctx.emitter.resolveDirectDerefTarget(innerTy)?.let { "${ctx.recvAtom}?.deref()" }
     }

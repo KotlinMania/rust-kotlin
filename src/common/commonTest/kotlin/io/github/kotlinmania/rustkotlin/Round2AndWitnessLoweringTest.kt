@@ -1549,11 +1549,11 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), header)
         assertContains(kt, "this.deref().retain()")
-        assertContains(kt, "Retained.fromRaw<T>(obj.cast())")
+        assertContains(kt, "Retained.fromRaw<T>(obj)")
         assertContains(kt, "Retained.retain<T>(this.ptr.asPtr())")
         assertContains(kt, "h.isKind()")
         assertFalse("h.deref().isKind()" in kt, "Trait method on Holder should not insert .deref():\n$kt")
-        assertContains(kt, "fnPtr(a, b.asConstPtr()) != 0u.toUByte()")
+        assertContains(kt, "fnPtr(a, (b).asConstPtr()) != 0u.toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
         assertContains(kt, "?.deref()?.let")
     }
