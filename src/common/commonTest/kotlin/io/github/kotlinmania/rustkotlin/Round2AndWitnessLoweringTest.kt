@@ -1937,7 +1937,7 @@ class Round2AndWitnessLoweringTest {
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.builder"),
             )
         assertContains(builderKt, "encodingsArgsVal: Int")
-        assertContains(builderKt, "this.inner.addMethod<F>(func, encodingsArgsVal)")
+        assertContains(builderKt, "this.inner.addMethod(func, encodingsArgsVal)")
 
         val protocolKt =
             translateRustSourceToKotlin(
