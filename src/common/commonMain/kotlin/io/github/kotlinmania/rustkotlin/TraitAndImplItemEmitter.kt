@@ -1761,6 +1761,69 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                 instanceMembers = renderedMembers,
                 instanceSignatures = scopeSignatures,
             ).emitItems(item.items)
+            if (!isLocalItem && traitPath != null && closureRecv == null && standaloneTraitKt != null) {
+                val selfBase = selfTypeRendered.simpleKotlinTypeName()
+                val rawSelfUnwrapped = unwrapSynType(item.selfType)
+                val isExternalConcreteReceiver =
+                    selfBase.isNotEmpty() &&
+                        selfBase !in inspector.declaredTypeNames &&
+                        selfBase !in collectGenericTypeParamNames(item.generics) &&
+                        selfBase !in KOTLIN_JVM_VALUE_TYPES &&
+                        selfBase !in setOf("Unit", "Any", "String") &&
+                        (rawSelfUnwrapped is SynType.Ptr || (rawSelfUnwrapped is SynType.Path && rawSelfUnwrapped.qself == null))
+                if (isExternalConcreteReceiver) {
+                    val traitDecl = lookupDeclaredTraitAst(standaloneTraitKt, traitPath)
+                    if (traitDecl != null) {
+                        val explicitMethodNames =
+                            item.items
+                                .filterIsInstance<ImplItem.Fn>()
+                                .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+                        val selfTokens = KotlinTokenWalker(selfTypeRendered).collectFilteredIdentifiers().toSet()
+                        val hasErasedImplTypeParams =
+                            item.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .any { gp ->
+                                    val ktTp = rustTypeIdentToKotlin(gp.ident.cleanIdent())
+                                    ktTp !in selfTokens
+                                }
+                        val synthDefaultFns =
+                            traitDecl.items
+                                .filterIsInstance<TraitItem.Fn>()
+                                .filter { tItem ->
+                                    tItem.default != null &&
+                                        !traitItemHasDocOnlyCfg(tItem) &&
+                                        tItem.sig.hasSelfReceiver() &&
+                                        tItem.sig.cleanFnName() !in explicitMethodNames
+                                }.map { tItem ->
+                                    ImplItem.Fn(
+                                        attrs = tItem.attrs,
+                                        vis = Visibility.Inherited,
+                                        modifiers = tItem.modifiers,
+                                        sig = tItem.sig,
+                                        block = tItem.default!!,
+                                    )
+                                }
+                        if (synthDefaultFns.isNotEmpty()) {
+                            val synthGenerics = if (hasErasedImplTypeParams) Generics() else item.generics
+                            withGenericParamScope(synthGenerics) {
+                                ImplBlockMemberEmitter(
+                                    emitter = this,
+                                    selfTypeName = selfTypeRendered,
+                                    ownerGenerics = synthGenerics,
+                                    implGenerics = synthGenerics,
+                                    indent = indent,
+                                    isLocalItem = isLocalItem,
+                                    asTopLevelExtension = true,
+                                    routeStaticsAndConstsToCompanion = false,
+                                    instanceMembers = renderedMembers,
+                                    instanceSignatures = scopeSignatures,
+                                ).emitItems(synthDefaultFns)
+                            }
+                        }
+                    }
+                }
+            }
             if (!isLocalItem && traitPath != null && closureRecv == null) {
                 renderedMembers +=
                     synthesizeConditionalTraitImplCapability(

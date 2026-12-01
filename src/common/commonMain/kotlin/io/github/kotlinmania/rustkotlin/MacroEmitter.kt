@@ -1843,6 +1843,17 @@ private class ExprPathResolutionEmitter(
         if (lastConst != null) {
             emitter.currentTypeParamWitnessCalls[baseTy to lastConst]?.let { return it }
         }
+        val unwrappedPtrQSelf = unwrapSynType(qself.ty) as? SynType.Ptr
+        if (unwrappedPtrQSelf != null && lastConst != null && emitter.isScreamingSnakeIdent(lastConst)) {
+            val delegatedConst = emitter.headerContext.cratePointerTraitConstDelegations[rustConstIdentToKotlin(lastConst)]
+            if (delegatedConst != null) {
+                val elemType = emitter.renderType(unwrappedPtrQSelf.elem, selfTypeName).headKotlinTypePath()
+                if (elemType.isNotEmpty()) {
+                    emitter.registerCompanionExtensionImportIfNeeded("$elemType.$delegatedConst")
+                    return "$elemType.$delegatedConst"
+                }
+            }
+        }
         if (lastConst != null && lastConst !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(lastConst)) {
             val traitHint = if (qself.position > 0) allSegs.getOrNull(qself.position - 1)?.cleanIdent() else null
             emitter.findBlanketTraitConstSpec(traitHint, lastConst)?.let { spec ->

@@ -1712,6 +1712,7 @@ internal class TypeParameterClauseEmitter(
         if (isPrivateSealedBound ||
             last in IGNORED_TRAIT_BOUNDS ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
+            isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null
@@ -1737,6 +1738,19 @@ internal class TypeParameterClauseEmitter(
         }
         if (emitter.isImplicitStdlibSupertraitPath(bound.path)) return null
         return emitter.renderPathAsType(bound.path, selfTypeName)
+    }
+
+    private fun isDocHiddenUnitMarkerTrait(ktTrait: String, boundPath: Path): Boolean {
+        val traitDecl = emitter.lookupDeclaredTraitAst(ktTrait, boundPath) ?: return false
+        if (traitDecl.supertraits.toList().isNotEmpty() || traitDecl.items.isEmpty()) return false
+        return traitDecl.items.all { tItem ->
+            tItem is TraitItem.Const &&
+                (unwrapSynType(tItem.ty) as? SynType.Tuple)?.elems?.isEmpty() == true &&
+                tItem.attrs.any { attr ->
+                    attr.path().isIdent("doc") &&
+                        (attr.meta as? Meta.ListMeta)?.tokens?.toString()?.contains("hidden") == true
+                }
+        }
     }
 
     private fun isFixedScalarCodecAssocTrait(last: String, ktTrait: String, boundPath: Path): Boolean {

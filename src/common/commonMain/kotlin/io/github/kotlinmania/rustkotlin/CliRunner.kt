@@ -1298,6 +1298,7 @@ private fun executeTranslate(
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateFromImplPairs = crateMetadata.fromImplPairs,
+                cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,
                 crateInstanceMethodKeys = crateMetadata.instanceMethodKeys,
                 crateOwnerImplementedTraits = crateMetadata.ownerImplementedTraits,
                 crateFnAstRegistryKey = crateMetadata.fnAstRegistryKey,

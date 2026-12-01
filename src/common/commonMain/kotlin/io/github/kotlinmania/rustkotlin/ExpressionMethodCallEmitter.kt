@@ -1966,6 +1966,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 selfTypeName = selfTypeName,
                 rawCallArgs = allMethodArgs,
                 ownerGenerics = methodWitnessTarget.third,
+                calleeSelfTypeName = inferredRecvOwnerSimple,
             )
         } else {
             emptyList()

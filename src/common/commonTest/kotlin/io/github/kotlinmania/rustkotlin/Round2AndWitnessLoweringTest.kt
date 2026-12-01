@@ -1793,4 +1793,178 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".asPtr().asConstPtr()")
         assertContains(kt, "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(64L).readNative((")
     }
+
+    @Test
+    fun batch2kTransitiveSelfFieldWitnessesStandaloneDefaultsPointerConstAndDocHiddenMarker() {
+        val encodeRs =
+            """
+            pub trait Encode {
+                const ENCODING: i32;
+            }
+            pub trait RefEncode {
+                const ENCODING_REF: i32;
+            }
+            impl<T: RefEncode> Encode for *mut T {
+                const ENCODING: i32 = T::ENCODING_REF;
+            }
+            pub trait EncodeArguments {
+                const ENCODINGS: i32;
+                unsafe fn invoke<R>(args: Self) -> R;
+            }
+            impl EncodeArguments for () {
+                const ENCODINGS: i32 = 0;
+                unsafe fn invoke<R>(_args: Self) -> R {
+                    loop {}
+                }
+            }
+            """.trimIndent()
+        val receiverRs =
+            """
+            use crate::encode::EncodeArguments;
+
+            pub trait MessageReceiver {
+                fn send_message<A: EncodeArguments, R>(self, args: A) -> R {
+                    let _ = self;
+                    unsafe { A::invoke(args) }
+                }
+            }
+            impl<T> MessageReceiver for *mut T {}
+
+            pub unsafe fn send_msg<A: EncodeArguments, R>(args: A) -> R {
+                unsafe { A::invoke(args) }
+            }
+            pub unsafe fn forward_msg<A: EncodeArguments, R>(args: A) -> R {
+                unsafe { send_msg(args) }
+            }
+            """.trimIndent()
+        val builderRs =
+            """
+            use crate::encode::EncodeArguments;
+
+            pub trait MethodImpl {
+                type Args: EncodeArguments;
+                fn imp(&self) -> i32;
+            }
+            pub struct InnerBuilder;
+            impl InnerBuilder {
+                pub fn add_method<F: MethodImpl>(&mut self, func: F) {
+                    let _ = (func.imp(), F::Args::ENCODINGS);
+                }
+            }
+            pub struct OuterBuilder {
+                inner: InnerBuilder,
+            }
+            impl OuterBuilder {
+                pub fn add_method<F: MethodImpl>(&mut self, func: F) {
+                    self.inner.add_method(func);
+                }
+            }
+            """.trimIndent()
+        val protocolRs =
+            """
+            use core::fmt;
+            use core::marker::PhantomData;
+
+            pub trait ImplementedBy<T: ?Sized> {
+                #[doc(hidden)]
+                const __INNER: ();
+            }
+            pub struct ProtocolObject<P: ?Sized>(PhantomData<P>);
+            impl<P: ?Sized> fmt::Debug for ProtocolObject<P> {
+                fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    Ok(())
+                }
+            }
+            pub fn from_ref<T: ?Sized, P: ImplementedBy<T>>(_obj: &T) -> &ProtocolObject<P> {
+                loop {}
+            }
+            """.trimIndent()
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "encode.rs" to encodeRs,
+                    "receiver.rs" to receiverRs,
+                    "builder.rs" to builderRs,
+                    "protocol.rs" to protocolRs,
+                ),
+            )
+        assertTrue(
+            "Unit.ENCODINGS" in meta.companionExtensionSubpackages,
+            "Expected Unit.ENCODINGS in companionExtensionSubpackages, got: ${meta.companionExtensionSubpackages}",
+        )
+        assertTrue(
+            "ProtocolObject.fmt" in meta.companionExtensionSubpackages && "ProtocolObject.fmt" in meta.instanceMethodKeys,
+            "Expected ProtocolObject.fmt indexed, got ext=${meta.companionExtensionSubpackages}, methods=${meta.instanceMethodKeys}",
+        )
+        assertTrue(
+            "MutPtr.sendMessage" in meta.companionExtensionSubpackages && "MutPtr.sendMessage" in meta.instanceMethodKeys,
+            "Expected MutPtr.sendMessage indexed, got ext=${meta.companionExtensionSubpackages}, methods=${meta.instanceMethodKeys}",
+        )
+        assertContains(meta.pointerTraitConstDelegations.toString(), "ENCODING=ENCODING_REF")
+
+        val baseHeader =
+            stdHeader.copy(
+                crateSymbolSubpackages = meta.symbolSubpackages,
+                crateTraitDefaultlessAssocTypes = meta.traitDefaultlessAssocTypes,
+                crateTraitAstRegistryKey = meta.traitAstRegistryKey,
+                crateFnGenericLiftingSpecs = meta.fnGenericLiftingSpecs,
+                crateCompanionExtensionSubpackages = meta.companionExtensionSubpackages,
+                cratePointerTraitConstDelegations = meta.pointerTraitConstDelegations,
+                crateInstanceMethodKeys = meta.instanceMethodKeys,
+                crateFnAstRegistryKey = meta.fnAstRegistryKey,
+                crateStructFieldTypes = meta.structFieldTypes,
+                crateFnReturnTypes = meta.fnReturnTypes,
+            )
+
+        val receiverKt =
+            translateRustSourceToKotlin(
+                recognizeRust(receiverRs),
+                baseHeader.copy(filePackageSubpath = "receiver"),
+            )
+        assertContains(receiverKt, "invokeAFn: (A) -> R")
+        assertFalse("invokeAFn: (A) -> Any?" in receiverKt, "Propagated witness return type R should not erase to Any?:\n$receiverKt")
+        assertContains(receiverKt, "public fun <A : EncodeArguments, R> MutPtr.sendMessage(")
+        assertFalse("public fun <T," in receiverKt && "MutPtr.sendMessage" in receiverKt)
+
+        val builderKt =
+            translateRustSourceToKotlin(
+                recognizeRust(builderRs),
+                baseHeader.copy(filePackageSubpath = "builder"),
+            )
+        assertContains(builderKt, "encodingsArgsVal: Int")
+        assertContains(builderKt, "this.inner.addMethod<F>(func, encodingsArgsVal)")
+
+        val protocolKt =
+            translateRustSourceToKotlin(
+                recognizeRust(protocolRs),
+                baseHeader.copy(filePackageSubpath = "protocol"),
+            )
+        assertFalse("ImplementedBy" in protocolKt, "Expected #[doc(hidden)] unit-const marker bound suppressed:\n$protocolKt")
+
+        val callerRs =
+            """
+            use crate::encode::RefEncode;
+
+            pub struct MyObj;
+            impl RefEncode for MyObj {
+                const ENCODING_REF: i32 = 42;
+            }
+            pub fn call_site(ptr: *mut u8, n: usize) -> (i32, usize) {
+                let c = <*mut MyObj as crate::encode::Encode>::ENCODING;
+                let r: usize = ptr.send_message(());
+                let _ = n;
+                (c, r)
+            }
+            """.trimIndent()
+        val callerKt =
+            translateRustSourceToKotlin(
+                recognizeRust(callerRs),
+                baseHeader.copy(filePackageSubpath = "caller"),
+            )
+        assertContains(callerKt, "MyObj.ENCODING_REF")
+        assertContains(callerKt, "import io.github.kotlinmania.crate.encode.ENCODINGS")
+        assertContains(callerKt, "import io.github.kotlinmania.crate.receiver.sendMessage")
+        assertContains(callerKt, "ptr.sendMessage")
+        assertContains(callerKt, "Unit.ENCODINGS")
+    }
 }

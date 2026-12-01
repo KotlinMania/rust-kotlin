@@ -1338,7 +1338,13 @@ private class TypeParamWitnessAnalyzer(
                             ?: return
                     val (targetSig, targetBlock, targetOwnerGen) = target
                     if (explicitTypeArgs.isNotEmpty()) {
-                        propagateCalleeWitnesses(targetSig, targetBlock, explicitTypeArgs, targetOwnerGen)
+                        propagateCalleeWitnesses(
+                            calleeSig = targetSig,
+                            calleeBlock = targetBlock,
+                            explicitTypeArgs = explicitTypeArgs,
+                            calleeOwnerGenerics = targetOwnerGen,
+                            calleeSelfTypeName = ownerSimple,
+                        )
                     } else {
                         val typedInputs = targetSig.inputs.toList().filterIsInstance<FnArg.Typed>()
                         val rawArgSyns = callArgs.map { inferLocalCallArgSynType(it) }
@@ -1349,7 +1355,14 @@ private class TypeParamWitnessAnalyzer(
                                 rawArgSyns
                             }
                         val unified = unifyCalleeParamTypeBindings(targetSig, alignedArgSyns)
-                        propagateCalleeWitnesses(targetSig, targetBlock, emptyList(), targetOwnerGen, unifiedBindings = unified)
+                        propagateCalleeWitnesses(
+                            calleeSig = targetSig,
+                            calleeBlock = targetBlock,
+                            explicitTypeArgs = emptyList(),
+                            calleeOwnerGenerics = targetOwnerGen,
+                            unifiedBindings = unified,
+                            calleeSelfTypeName = ownerSimple,
+                        )
                     }
                 }
 
@@ -1359,8 +1372,15 @@ private class TypeParamWitnessAnalyzer(
                     explicitTypeArgs: List<SynType>,
                     calleeOwnerGenerics: Generics? = null,
                     unifiedBindings: Map<String, SynType> = emptyMap(),
+                    calleeSelfTypeName: String? = null,
                 ) {
-                    val calleeWitnesses = emitter.inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, calleeOwnerGenerics)
+                    val calleeWitnesses =
+                        emitter.inspectCalleeSignatureWitnesses(
+                            calleeSig = calleeSig,
+                            calleeBlock = calleeBlock,
+                            ownerGenerics = calleeOwnerGenerics,
+                            calleeSelfTypeName = calleeSelfTypeName,
+                        )
                     if (calleeWitnesses.isEmpty()) return
                     val calleeTypeParams =
                         calleeSig.generics.params
@@ -1733,7 +1753,9 @@ private class TypeParamWitnessAnalyzer(
                     val subRet = substituteSelfAssocAndTraitParams(rawRet)
                     val directRaw = singleUnqualifiedPathIdent(unwrapSynType(subRet))
                     if (directRaw != null && directRaw in methodOnlyRawNames) {
-                        observedCallSites[keyPair].orEmpty().firstNotNullOfOrNull { (_, hint) -> hint } ?: "Any?"
+                        observedCallSites[keyPair].orEmpty().firstNotNullOfOrNull { (_, hint) -> hint }
+                            ?: rustTypeIdentToKotlin(directRaw).takeIf { it in fnTypeParams }
+                            ?: "Any?"
                     } else {
                         emitter.renderType(subRet, selfTypeName = actualTp)
                     }
@@ -1991,6 +2013,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     calleeSig: Signature,
     calleeBlock: Block?,
     ownerGenerics: Generics? = null,
+    calleeSelfTypeName: String? = null,
 ): List<TypeParamWitnessSpec> {
     if (calleeBlock == null) return emptyList()
     val start = calleeSig.ident.span().start()
@@ -2017,7 +2040,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
             implWhere = null,
             fnWhere = calleeSig.generics.whereClause,
             block = calleeBlock,
-            selfTypeName = null,
+            selfTypeName = calleeSelfTypeName,
             suppressedBoundsOut = mutableMapOf(),
             extraOrderedTypeParams = lifted,
         )
@@ -2185,8 +2208,9 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     selfTypeName: String?,
     rawCallArgs: List<Expr> = emptyList(),
     ownerGenerics: Generics? = null,
+    calleeSelfTypeName: String? = null,
 ): List<String> {
-    val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, ownerGenerics)
+    val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, ownerGenerics, calleeSelfTypeName = calleeSelfTypeName)
     if (calleeWitnesses.isEmpty()) return emptyList()
     val calleeTypeParams =
         calleeSig.generics.params
