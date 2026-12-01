@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.BinOp
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
@@ -2324,7 +2325,11 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         val expectedHead = parsedExpected?.simpleName
         val expectedElem =
             if (expectedHead in setOf("List", "MutableList", "Collection", "Iterable")) {
-                parsedExpected?.typeArgs?.singleOrNull()?.removePrefix("kotlin.")?.trim()
+                parsedExpected
+                    ?.typeArgs
+                    ?.singleOrNull()
+                    ?.removePrefix("kotlin.")
+                    ?.trim()
             } else {
                 null
             }

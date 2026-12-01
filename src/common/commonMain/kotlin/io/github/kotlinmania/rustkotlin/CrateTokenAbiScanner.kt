@@ -2916,7 +2916,11 @@ private class ExternalKotlinSymbolWalker(
             }
             val rawTy =
                 if (tyFirstStart >= 0 && tyLastEnd > tyFirstStart) {
-                    source.substring(tyFirstStart, tyLastEnd).trim().removeSuffix("?").trim()
+                    source
+                        .substring(tyFirstStart, tyLastEnd)
+                        .trim()
+                        .removeSuffix("?")
+                        .trim()
                 } else {
                     ""
                 }

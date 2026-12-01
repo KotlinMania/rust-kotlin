@@ -2015,24 +2015,27 @@ internal class RustItemHeaderTokenScanner(
         if (ownerKt.isEmpty()) return
         val targetSuffix = beforeBrace.subList(ownerStartIdx + typeHeadTokens.size, beforeBrace.size)
         val explicitConcreteTypeArgs =
-            RustItemHeaderTokenScanner(targetSuffix).extractAngleInnerSlice(0)?.first?.let { angleInner ->
-                RustTokenCursor(angleInner)
-                    .splitByTopLevelPunct(',', unconditionalAngles = true)
-                    .mapNotNull { arg ->
-                        val c = RustTokenCursor(arg)
-                        when {
-                            c.size == 0 || c.punctCharAt(0) == '\'' -> null
-                            arg.singleOrNull() is TokenTree.Literal || c.identAt(0) in setOf("true", "false") -> null
-                            c.size >= 2 && c.punctCharAt(1) == '=' -> null
-                            else ->
-                                RustTypeSliceInspector(arg).mapFieldTypeQuick(
-                                    rawAbiMode = rawAbiMode,
-                                    selfOwnerKt = ownerKt,
-                                    subpkg = subpkg,
-                                ) ?: ""
+            RustItemHeaderTokenScanner(targetSuffix)
+                .extractAngleInnerSlice(0)
+                ?.first
+                ?.let { angleInner ->
+                    RustTokenCursor(angleInner)
+                        .splitByTopLevelPunct(',', unconditionalAngles = true)
+                        .mapNotNull { arg ->
+                            val c = RustTokenCursor(arg)
+                            when {
+                                c.size == 0 || c.punctCharAt(0) == '\'' -> null
+                                arg.singleOrNull() is TokenTree.Literal || c.identAt(0) in setOf("true", "false") -> null
+                                c.size >= 2 && c.punctCharAt(1) == '=' -> null
+                                else ->
+                                    RustTypeSliceInspector(arg).mapFieldTypeQuick(
+                                        rawAbiMode = rawAbiMode,
+                                        selfOwnerKt = ownerKt,
+                                        subpkg = subpkg,
+                                    ) ?: ""
+                            }
                         }
-                    }
-            }.orEmpty()
+                }.orEmpty()
         val ownerDefaults = sink.ownerDefaultTypeArgs["$subpkg.$ownerKt"] ?: sink.ownerDefaultTypeArgs[ownerKt]
         val combinedSelfArgs =
             if (ownerDefaults != null && explicitConcreteTypeArgs.size < ownerDefaults.size) {

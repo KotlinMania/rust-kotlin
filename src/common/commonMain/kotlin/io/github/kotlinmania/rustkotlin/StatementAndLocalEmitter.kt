@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.syn.Arm
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
@@ -1789,15 +1790,23 @@ private class EmptyListLocalElemTypeInferrer(
         }
     }
 
-    override fun visitArm(a: Arm) {
-        val tsPat = emitter.unwrapTransparentPat(a.pat) as? Pat.TupleStruct
+    override fun visitArm(arm: Arm) {
+        val tsPat = emitter.unwrapTransparentPat(arm.pat) as? Pat.TupleStruct
         if (tsPat == null) {
-            super.visitArm(a)
+            super.visitArm(arm)
             return
         }
         val prevBound = LinkedHashMap(ifLetBoundTypes)
         try {
-            val segs = tsPat.path.segments.toList().mapNotNull { it.ident.toString().removePrefix("r#").takeIf(String::isNotEmpty) }
+            val segs =
+                tsPat.path.segments
+                    .toList()
+                    .mapNotNull {
+                        it.ident
+                            .toString()
+                            .removePrefix("r#")
+                            .takeIf(String::isNotEmpty)
+                    }
             val varKt = segs.lastOrNull()?.let { rustTypeIdentToKotlin(it) }
             if (varKt != null && !emitter.isOptionSomeTupleStructPat(tsPat)) {
                 val ownerKt =
@@ -1824,7 +1833,7 @@ private class EmptyListLocalElemTypeInferrer(
                     }
                 }
             }
-            super.visitArm(a)
+            super.visitArm(arm)
         } finally {
             ifLetBoundTypes.clear()
             ifLetBoundTypes.putAll(prevBound)
@@ -3030,7 +3039,16 @@ private fun KotlinJ2KEmitter.inferTryIntoScalarTargetFromRemainingStmts(
             override fun visitExprCall(e: Expr.Call) {
                 if (matchedScalar == null) {
                     val callPath = (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
-                    val segs = callPath?.segments?.toList()?.mapNotNull { it.ident.toString().removePrefix("r#").takeIf(String::isNotEmpty) }.orEmpty()
+                    val segs =
+                        callPath
+                            ?.segments
+                            ?.toList()
+                            ?.mapNotNull {
+                                it.ident
+                                    .toString()
+                                    .removePrefix("r#")
+                                    .takeIf(String::isNotEmpty)
+                            }.orEmpty()
                     val argList = e.args.toList()
                     argList.forEachIndexed { idx, arg ->
                         if (matchedScalar == null && singlePlainPathCleanIdent(arg) == rawLocal && segs.isNotEmpty()) {
@@ -3057,11 +3075,17 @@ private fun KotlinJ2KEmitter.inferTryIntoScalarTargetFromRemainingStmts(
                                 val fnKeys =
                                     buildList {
                                         if (ownerKt != null) {
-                                            scopedAbiKeysForRenderedType(ownerKt).forEach { add("$it.$fnKt#$arity"); add("$it.$fnKt") }
+                                            scopedAbiKeysForRenderedType(ownerKt).forEach {
+                                                add("$it.$fnKt#$arity")
+                                                add("$it.$fnKt")
+                                            }
                                             add("$ownerKt.$fnKt#$arity")
                                             add("$ownerKt.$fnKt")
                                         } else {
-                                            scopedAbiKeysForRenderedType(fnKt).forEach { add("$it#$arity"); add(it) }
+                                            scopedAbiKeysForRenderedType(fnKt).forEach {
+                                                add("$it#$arity")
+                                                add(it)
+                                            }
                                             add("$fnKt#$arity")
                                             add(fnKt)
                                         }
@@ -3077,9 +3101,10 @@ private fun KotlinJ2KEmitter.inferTryIntoScalarTargetFromRemainingStmts(
 
             override fun visitExprStruct(e: Expr.Struct) {
                 if (matchedScalar == null) {
-                    val ownerKt = e.path.lastIdentText()?.let { raw ->
-                        if (raw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(raw)
-                    }
+                    val ownerKt =
+                        e.path.lastIdentText()?.let { raw ->
+                            if (raw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(raw)
+                        }
                     if (ownerKt != null) {
                         val fieldCount = e.fields.len()
                         for (fv: FieldValue in e.fields.toList()) {
