@@ -788,8 +788,10 @@ class Round2AndWitnessLoweringTest {
 
             pub fn check_ext(a: &AtomicU32) -> bool {
                 let version = a.load(Ordering::Relaxed);
-                let arr = [0u8; 4];
-                let _ = CStr::from_bytes_until_nul(&arr[..]);
+                let mut arr = [0u8; 4];
+                let _ = arr.as_mut_ptr();
+                let part = &arr[..2];
+                let _ = CStr::from_bytes_until_nul(part);
                 let _ = CStr::from_bytes_until_nul(&[0u8; 4]);
                 version == 0
             }
@@ -801,7 +803,7 @@ class Round2AndWitnessLoweringTest {
             )
         val extKt = translateRustSourceToKotlin(recognizeRust(extRust), extHeader)
         assertContains(extKt, "version == 0u")
-        assertContains(extKt, "CStr.fromBytesUntilNul(arr.asList())")
+        assertContains(extKt, "CStr.fromBytesUntilNul(part.asList())")
         assertContains(extKt, "CStr.fromBytesUntilNul(List(4) { 0u.toUByte() })")
     }
 }
