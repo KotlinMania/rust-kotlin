@@ -1934,7 +1934,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     null
                 }
-            val derefTp = derefTarget?.headKotlinTypePath()?.takeIf { it in emitter.activeTypeParamNames }
+            val derefTp = derefTarget?.headKotlinTypePath()?.takeIf { it in emitter.activeTypeParamNames || it in emitter.currentTypeParamTraitBounds }
             val derefTraitHasMethod =
                 if (derefTp != null) {
                     val visited = linkedSetOf<String>()
