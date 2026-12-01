@@ -470,7 +470,22 @@ internal class SubjectMatchConditionEmitter(
                     taggedOptionInfo != null -> "is ${emitter.taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectText, selfTypeName)}"
                     emitter.isOptionSomeTupleStructPat(pat) -> {
                         val firstSub = pat.elems.toList().firstOrNull()
-                        if (firstSub != null) renderSubjectArm(firstSub, subjectText, indent, isLastArm = false) else "else"
+                        if (firstSub != null) {
+                            val payloadKind =
+                                emitter.currentTypedLocals[subjectText]
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.let(emitter::resolveNumericKind)
+                            val savedKind = emitter.currentExpectedNumericKind
+                            try {
+                                if (payloadKind != null) emitter.currentExpectedNumericKind = payloadKind
+                                renderSubjectArm(firstSub, subjectText, indent, isLastArm = false)
+                            } finally {
+                                emitter.currentExpectedNumericKind = savedKind
+                            }
+                        } else {
+                            "else"
+                        }
                     }
                     coreResultInfo != null -> "is ${coreResultInfo.first}<*, *>"
                     else -> "is ${emitter.starProjectedVariantIsType(qualifiedVariantType(pat.path, subjectText))}"
@@ -530,7 +545,18 @@ internal class SubjectMatchConditionEmitter(
                     emitter.isOptionSomeTupleStructPat(pat) -> {
                         val firstSub = pat.elems.toList().firstOrNull()
                         if (firstSub != null && predicates.isDiscriminatingOptionInnerPattern(firstSub)) {
-                            renderIfLetAgainstRhs(firstSub, rhs, indent, subjectExpr)
+                            val payloadKind =
+                                (emitter.currentTypedLocals[rhs] ?: subjectExpr?.let { emitter.inferExprRenderedType(it, selfTypeName) })
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.let(emitter::resolveNumericKind)
+                            val savedKind = emitter.currentExpectedNumericKind
+                            try {
+                                if (payloadKind != null) emitter.currentExpectedNumericKind = payloadKind
+                                renderIfLetAgainstRhs(firstSub, rhs, indent, subjectExpr)
+                            } finally {
+                                emitter.currentExpectedNumericKind = savedKind
+                            }
                         } else {
                             "$rhs != null"
                         }

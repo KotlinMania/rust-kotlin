@@ -2188,10 +2188,10 @@ class Round2AndWitnessLoweringTest {
                     packageName = "io.github.kotlinmania.crate.net",
                 ),
             )
-        assertContains(kt, "10.toUByte()")
-        assertContains(kt, "172.toUByte()")
-        assertContains(kt, "16.toUByte()..31.toUByte()")
-        assertContains(kt, "0xED.toUByte()")
+        assertContains(kt, "10u.toUByte()")
+        assertContains(kt, "172u.toUByte()")
+        assertContains(kt, "16u.toUByte()..31u.toUByte()")
+        assertContains(kt, "0xEDu.toUByte()")
         assertContains(kt, "arr.asList()")
         assertFalse(".asSlice()" in kt, kt)
         assertFalse(".asMutSlice()" in kt, kt)

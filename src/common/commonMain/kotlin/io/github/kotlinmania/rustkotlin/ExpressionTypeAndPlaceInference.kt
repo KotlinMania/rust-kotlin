@@ -1359,6 +1359,13 @@ private class ExprTypeInferenceEngine(
                         }
                         (rawMethod == "max" || rawMethod == "min") && expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "get" || rawMethod == "get_mut") &&
+                            expr.args.size == 1 &&
+                            expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) !is Expr.Range ->
+                            return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "first" || rawMethod == "first_mut" || rawMethod == "last" || rawMethod == "last_mut") &&
+                            expr.args.isEmpty() ->
+                            return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                     }
                 } else if (rawMethod in setOf("iter", "iter_mut") && expr.args.isEmpty()) {
                     val derefElem =
