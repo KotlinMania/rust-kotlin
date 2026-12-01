@@ -2519,7 +2519,7 @@ internal fun KotlinJ2KEmitter.extractAssignedRootIdents(lhs: Expr): Set<String> 
         is Expr.Paren -> extractAssignedRootIdents(lhs.expr)
         is Expr.Group -> extractAssignedRootIdents(lhs.expr)
         is Expr.Unary -> if (lhs.op is UnOp.Deref) extractAssignedRootIdents(lhs.expr) else emptySet()
-        else -> extractAssignedRootIdent(lhs)?.let(::setOf) ?: emptySet()
+        else -> extractAssignedRootIdent(lhs)?.let(::setOf).orEmpty()
     }
 
 internal fun KotlinJ2KEmitter.isCompoundAssignOp(op: BinOp): Boolean =
