@@ -653,6 +653,7 @@ public data class FileHeaderContext(
     public val crateFromImplPairs: Set<Pair<String, String>> = emptySet(),
     public val crateInstanceMethodKeys: Set<String> = emptySet(),
     public val crateOwnerImplementedTraits: Map<String, List<String>> = emptyMap(),
+    public val crateFnAstRegistryKey: String? = null,
 ) {
     public constructor(
         portLintSourcePath: String?,

@@ -1358,6 +1358,12 @@ private class ExprTypeInferenceEngine(
                         (rawMethod == "max" || rawMethod == "min") && expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                     }
+                } else if (rawMethod in setOf("iter", "iter_mut") && expr.args.isEmpty()) {
+                    val derefElem =
+                        emitter
+                            .resolveDirectDerefTarget(recvRendered)
+                            ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName)?.trim() }
+                    if (derefElem != null) return "ArrayDeque<$derefElem>"
                 }
             }
         }

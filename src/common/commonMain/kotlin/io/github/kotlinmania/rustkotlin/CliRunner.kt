@@ -1300,6 +1300,7 @@ private fun executeTranslate(
                 crateFromImplPairs = crateMetadata.fromImplPairs,
                 crateInstanceMethodKeys = crateMetadata.instanceMethodKeys,
                 crateOwnerImplementedTraits = crateMetadata.ownerImplementedTraits,
+                crateFnAstRegistryKey = crateMetadata.fnAstRegistryKey,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,

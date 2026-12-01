@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.io.files.SystemFileSystem
 import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
@@ -13,6 +14,7 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.ReturnType
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
@@ -29,6 +31,37 @@ internal object CrateTraitAstRegistry {
 
     fun lookup(key: String?): Map<String, Item.Trait> =
         if (key == null) emptyMap() else registry[key].orEmpty()
+}
+
+internal data class CrateFnAstSnapshot(
+    val topFnsByRawName: Map<String, Item.Fn> = emptyMap(),
+    val implMethodsByOwnerAndRawName: Map<Pair<String, String>, Triple<Signature, Block, Generics>> = emptyMap(),
+)
+
+internal object CrateFnAstRegistry {
+    private val registry = BoundedDiskCache<CrateFnAstSnapshot>(maxEntries = 64)
+
+    fun register(
+        key: String,
+        snapshot: CrateFnAstSnapshot,
+    ) {
+        if (snapshot.topFnsByRawName.isNotEmpty() || snapshot.implMethodsByOwnerAndRawName.isNotEmpty()) {
+            registry.put(key, snapshot)
+        }
+    }
+
+    fun lookupTopFn(
+        key: String?,
+        rawName: String,
+    ): Item.Fn? =
+        if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    fun lookupMethod(
+        key: String?,
+        ownerSimple: String,
+        rawMethod: String,
+    ): Triple<Signature, Block, Generics>? =
+        if (key == null) null else registry[key]?.implMethodsByOwnerAndRawName?.get(ownerSimple to rawMethod)
 }
 
 internal data class CrateRawAbiMetadata(
@@ -74,6 +107,7 @@ internal data class CrateRawAbiMetadata(
     val fromImplPairs: Set<Pair<String, String>> = emptySet(),
     val instanceMethodKeys: Set<String> = emptySet(),
     val ownerImplementedTraits: Map<String, List<String>> = emptyMap(),
+    val fnAstRegistryKey: String? = null,
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -467,6 +501,8 @@ private class CrateAbiSessionScanner(
     private val fromImplPairs = linkedSetOf<Pair<String, String>>()
     private val instanceMethodKeys = linkedSetOf<String>()
     private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
+    private val crateTopFnAstCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
+    private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
 
     private val cfgProfile = TranslationSession.cfgTargetProfile
     private val ptrWidth = cfgProfile.pointerWidth
@@ -524,6 +560,21 @@ private class CrateAbiSessionScanner(
                 val sortedTraits = declaredTraitAsts.keys.sorted().joinToString(",")
                 val key = "crate:${normalizedSources.size}:$sortedTraits:$cfgProfile"
                 CrateTraitAstRegistry.register(key, declaredTraitAsts)
+                key
+            } else {
+                null
+            }
+
+        val uniqueTopFns = crateTopFnAstCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
+        val uniqueImplMethods = crateImplMethodAstCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
+        val fnAstRegistryKey =
+            if (uniqueTopFns.isNotEmpty() || uniqueImplMethods.isNotEmpty()) {
+                val fnKeyNames =
+                    (uniqueTopFns.keys + uniqueImplMethods.keys.map { "${it.first}.${it.second}" })
+                        .sorted()
+                        .joinToString(",")
+                val key = "crate-fns:${normalizedSources.size}:$fnKeyNames:$cfgProfile:${traitRegistryKey.orEmpty()}"
+                CrateFnAstRegistry.register(key, CrateFnAstSnapshot(uniqueTopFns, uniqueImplMethods))
                 key
             } else {
                 null
@@ -610,6 +661,7 @@ private class CrateAbiSessionScanner(
             fromImplPairs = fromImplPairs,
             instanceMethodKeys = instanceMethodKeys,
             ownerImplementedTraits = ownerImplementedTraits.mapValues { (_, traits) -> traits.toList() },
+            fnAstRegistryKey = fnAstRegistryKey,
         )
     }
 
@@ -1622,6 +1674,12 @@ private class CrateAbiSessionScanner(
                         val rawIdent = item.sig.ident.toString()
                         val cleanRaw = rawIdent.removePrefix("r#")
                         val ktFn = rustFunctionIdentToKotlin(rawIdent)
+                        if (!itemHasDocOnlyCfg(item) &&
+                            item.sig.generics.params
+                                .any { it is GenericParam.TypeParam }
+                        ) {
+                            crateTopFnAstCandidates.getOrPut(cleanRaw) { mutableListOf() }.add(item)
+                        }
                         val formalTypeParams =
                             item.sig.generics.params
                                 .toList()
@@ -1675,7 +1733,10 @@ private class CrateAbiSessionScanner(
                             }
                             val ownerTps = extractGenericTypeParamsReferencedInSelfType(item.selfType, item.generics)
 
-                            fun recordImplFnMetadata(implItem: ImplItem.Fn) {
+                            fun recordImplFnMetadata(
+                                implItem: ImplItem.Fn,
+                                fromDirectImplItem: Boolean = true,
+                            ) {
                                 val rawIdent = implItem.sig.ident.toString()
                                 val cleanRaw = rawIdent.removePrefix("r#")
                                 val ktFn = rustFunctionIdentToKotlin(rawIdent)
@@ -1683,6 +1744,18 @@ private class CrateAbiSessionScanner(
                                     instanceMethodKeys += "$implOwnerKt.$ktFn"
                                     if (curSubpkg.isNotEmpty()) {
                                         instanceMethodKeys += "$curSubpkg.$implOwnerKt.$ktFn"
+                                    }
+                                    if (fromDirectImplItem &&
+                                        !implItemHasDocOnlyCfg(implItem) &&
+                                        (
+                                            ownerTps.isNotEmpty() ||
+                                                implItem.sig.generics.params
+                                                    .any { it is GenericParam.TypeParam }
+                                        )
+                                    ) {
+                                        crateImplMethodAstCandidates
+                                            .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
+                                            .add(Triple(implItem.sig, implItem.block, item.generics))
                                     }
                                 }
                                 val prependedOwner = if (!implItem.sig.hasSelfReceiver()) ownerTps else emptyList()
@@ -1743,7 +1816,7 @@ private class CrateAbiSessionScanner(
                                             SynAstFragmentParser
                                                 .parseNormalizedImplItems(rewriteBodylessExternFnSemisToEmptyBlocks(implItem.mac.tokens.clone()))
                                                 ?.filterIsInstance<ImplItem.Fn>()
-                                                ?.forEach(::recordImplFnMetadata)
+                                                ?.forEach { recordImplFnMetadata(it, fromDirectImplItem = false) }
                                         }
                                     }
                                     else -> Unit

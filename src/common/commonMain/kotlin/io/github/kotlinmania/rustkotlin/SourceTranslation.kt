@@ -301,8 +301,28 @@ internal class KotlinJ2KEmitter(
                             declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath) &&
                             item.items.all { it !is ImplItem.Fn || it.sig.hasSelfReceiver() }
                     if (!extraConstrainedInherentInstanceImpl) {
-                        localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
-                        continue
+                        val (promotedFns, keptItems) =
+                            if (item.traitPath == null && ownerGenerics != null) {
+                                val ownerTpNames = collectGenericTypeParamNames(ownerGenerics).toSet()
+                                item.items.partition { member ->
+                                    member is ImplItem.Fn &&
+                                        !implItemHasDocOnlyCfg(member) &&
+                                        member.sig.hasSelfReceiver() &&
+                                        fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames)
+                                }
+                            } else {
+                                emptyList<ImplItem>() to item.items.toList()
+                            }
+                        if (promotedFns.isEmpty()) {
+                            localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
+                            continue
+                        } else {
+                            if (keptItems.isNotEmpty()) {
+                                localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item.copy(items = keptItems))
+                            }
+                            standaloneItems += item.copy(items = promotedFns)
+                            continue
+                        }
                     }
                 }
             }
@@ -1316,6 +1336,30 @@ private class KotlinFileImportSynthesizer(
         val subpkg = rel.substringBeforeLast('.', missingDelimiterValue = "")
         val simple = rel.substringAfterLast('.')
         return simple.firstOrNull()?.isLowerCase() == true && subpkg in OVERLOADABLE_CORE_SUBPKGS
+    }
+
+    private fun fnWhereClauseConstrainsOwnerTypeParams(
+        sig: Signature,
+        ownerTpNames: Set<String>,
+    ): Boolean {
+        if (ownerTpNames.isEmpty()) return false
+        val fnOwnTpNames = collectGenericTypeParamNames(sig.generics).toSet()
+        return sig.generics.whereClause
+            ?.predicates
+            ?.toList()
+            .orEmpty()
+            .any { pred ->
+                if (pred !is WherePredicate.TypePredicate) return@any false
+                val seg = unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment() ?: return@any false
+                val tpKt = rustTypeIdentToKotlin(seg.ident.toString())
+                if (tpKt !in ownerTpNames || tpKt in fnOwnTpNames) return@any false
+                pred.bounds.toList().any { bound ->
+                    bound is TypeParamBound.Trait &&
+                        bound.maybe == null &&
+                        bound.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
+                        !isImplicitStdlibSupertraitPath(bound.path)
+                }
+            }
     }
 
     private fun String?.nonBlankNormalizedNs(): String? =

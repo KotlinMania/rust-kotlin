@@ -1062,6 +1062,32 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                 }
             }
         }
+        if (ctx.rawMethod in setOf("iter", "iter_mut") && ctx.allMethodArgs.isEmpty() && ctx.expr.turbofish == null) {
+            val recvTy = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim()
+            if (recvTy != null &&
+                !recvTy.endsWith("Array") &&
+                INTO_ITER_COLLECTION_PREFIXES.none(recvTy::startsWith)
+            ) {
+                val ownerSimple = recvTy.simpleKotlinTypeName()
+                val methodKt = rustFunctionIdentToKotlin(ctx.rawMethod)
+                val hasDirectIter =
+                    methodKt in emitter.inspector.instanceMethodsByType[ownerSimple].orEmpty() ||
+                        emitter
+                            .sameFileUniqueImplMethod(ownerSimple, ctx.rawMethod)
+                            ?.first
+                            ?.sig
+                            ?.hasSelfReceiver() == true ||
+                        emitter.hasCrossFileDirectReceiverMethod(ownerSimple, methodKt, ctx.rawMethod)
+                if (!hasDirectIter) {
+                    val derefTarget = emitter.resolveDirectDerefTarget(recvTy)
+                    if (derefTarget != null &&
+                        (derefTarget.endsWith("Array") || INTO_ITER_COLLECTION_PREFIXES.any(derefTarget::startsWith))
+                    ) {
+                        return "ArrayDeque(($receiver).deref().toList())"
+                    }
+                }
+            }
+        }
         if (ctx.rawMethod == "clone") {
             emitter.currentTypedLocals[receiver]?.let { recvTy ->
                 emitter.currentTypeParamWitnessCalls[recvTy to "clone"]?.let { return "$it($receiver)" }

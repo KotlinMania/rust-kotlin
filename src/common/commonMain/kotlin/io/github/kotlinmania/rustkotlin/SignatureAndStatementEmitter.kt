@@ -1197,11 +1197,15 @@ private class TypeParamWitnessAnalyzer(
                                 propagateCalleeWitnesses(blanketSig, blanketBlock, listOf(targetArg))
                             }
                         }
-                        if (e.qself == null && segs.size == 1 && segs[0].arguments is PathArguments.AngleBracketed) {
-                            val targetFn = emitter.sameFileUniqueTopFn(segs[0].cleanIdent())
+                        val lastSeg = segs.lastOrNull()
+                        if (e.qself == null &&
+                            lastSeg?.arguments is PathArguments.AngleBracketed &&
+                            (segs.size == 1 || segs[segs.lastIndex - 1].cleanIdent().firstOrNull()?.isLowerCase() == true)
+                        ) {
+                            val targetFn = emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())
                             if (targetFn != null) {
                                 val explicitTypeArgs =
-                                    (segs[0].arguments as? PathArguments.AngleBracketed)
+                                    (lastSeg.arguments as? PathArguments.AngleBracketed)
                                         ?.args
                                         ?.toList()
                                         ?.filterIsInstance<GenericArgument.TypeArg>()
@@ -1846,6 +1850,7 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
         return null
     }
     return traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
+        ?: ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
 }
 
 internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
@@ -1855,7 +1860,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
 ): List<TypeParamWitnessSpec> {
     if (calleeBlock == null) return emptyList()
     val start = calleeSig.ident.span().start()
-    val key = "${calleeSig.ident.cleanIdent()}@${start.line}:${start.column}"
+    val key = "${calleeSig.ident.cleanIdent()}@${start.line}:${start.column}:${calleeBlock.hashCode()}"
     if (!activeWitnessInspectionKeys.add(key)) return emptyList()
     val prevTypeParamTraitBounds = currentTypeParamTraitBounds
     return try {

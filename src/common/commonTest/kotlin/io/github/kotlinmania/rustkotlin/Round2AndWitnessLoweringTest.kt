@@ -1,5 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Item
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertFalse
@@ -1556,5 +1558,96 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "fnPtr(a, (b).asConstPtr()) != 0u.toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
         assertContains(kt, "?.deref()?.let")
+    }
+
+    @Test
+    fun batch2iCrossFileFnAstWitnessesOwnerConstrainedExtensionAndDerefSliceIter() {
+        val crossFileDecls =
+            recognizeRust(
+                """
+                pub trait Encode {
+                    const ENCODING: i32;
+                }
+                pub trait Defined {
+                    fn offset(&self) -> i32 { 4 }
+                }
+                pub struct DropFlag(u8);
+                impl Encode for DropFlag {
+                    const ENCODING: i32 = 1;
+                }
+                pub struct ClassBuilder;
+                impl ClassBuilder {
+                    pub fn add_ivar<T: Encode>(&mut self, name: &str) {
+                        let _ = (name, T::ENCODING);
+                    }
+                }
+                pub fn setup_dealloc<T: Defined>(holder: &T) -> i32 {
+                    holder.offset()
+                }
+                """.trimIndent(),
+            ).file
+        val traits = crossFileDecls.items.filterIsInstance<Item.Trait>().associateBy { rustTypeIdentToKotlin(it.ident.toString()) }
+        val topFns = crossFileDecls.items.filterIsInstance<Item.Fn>().associateBy { it.sig.ident.toString() }
+        val impls = crossFileDecls.items.filterIsInstance<Item.Impl>()
+        val addIvarImpl = impls.single { it.items.any { m -> m is ImplItem.Fn && m.sig.ident.toString() == "add_ivar" } }
+        val addIvarFn = addIvarImpl.items.filterIsInstance<ImplItem.Fn>().single()
+        CrateTraitAstRegistry.register("test-batch2i-traits", traits)
+        CrateFnAstRegistry.register(
+            "test-batch2i-fns",
+            CrateFnAstSnapshot(
+                topFnsByRawName = topFns,
+                implMethodsByOwnerAndRawName = mapOf(("ClassBuilder" to "add_ivar") to Triple(addIvarFn.sig, addIvarFn.block, addIvarImpl.generics)),
+            ),
+        )
+        val crossHeader =
+            stdHeader.copy(
+                crateTraitAstRegistryKey = "test-batch2i-traits",
+                crateFnAstRegistryKey = "test-batch2i-fns",
+                crateInstanceMethodKeys = setOf("ClassBuilder.addIvar"),
+                crateTraitDefaultlessAssocTypes = emptyMap(),
+            )
+        val rust =
+            """
+            use core::marker::PhantomData;
+            use core::ops::Deref;
+
+            pub trait Defined {
+                fn offset(&self) -> i32 { 4 }
+            }
+
+            pub struct Allocated<T>(usize, PhantomData<T>);
+            impl<T> Allocated<T> {
+                pub fn new(raw: usize) -> Self {
+                    Self(raw, PhantomData)
+                }
+                pub fn set_ivars(self) where T: Defined {
+                    defined_ivars::register::<T>();
+                }
+            }
+
+            pub fn call_builder<T: Defined>(b: &mut ClassBuilder, v: &T) -> i32 {
+                b.add_ivar::<DropFlag>("flag");
+                setup_dealloc::<T>(v)
+            }
+
+            pub struct Item(pub i32);
+            impl Item {
+                pub fn code(&self) -> i32 { self.0 }
+            }
+            pub struct MallocSlice<T>(PhantomData<T>);
+            impl<T> Deref for MallocSlice<T> {
+                type Target = [T];
+                fn deref(&self) -> &[T] { &[] }
+            }
+            pub fn collect_codes(s: &MallocSlice<Item>) -> alloc::vec::Vec<i32> {
+                s.iter().map(|it| it.code()).collect()
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), crossHeader)
+        assertContains(kt, "b.addIvar<DropFlag>(\"flag\", DropFlag.ENCODING)")
+        assertContains(kt, "setupDealloc<T>(v, offsetTFn)")
+        assertContains(kt, "public fun <T : Defined> Allocated<T>.setIvars()")
+        assertContains(kt, "public fun <T> new(raw: Int)")
+        assertContains(kt, "ArrayDeque((s).deref().toList()).map")
     }
 }
