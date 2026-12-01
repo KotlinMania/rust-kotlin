@@ -192,8 +192,18 @@ internal class CallLoweringContext(
     private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? =
         resolveCalleeParamList(plainCalleeBase, emitter.currentFunctionParamPointerKinds)
 
-    private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? =
-        resolveCalleeParamList(plainCalleeBase, emitter.headerContext.crateFnParamSimpleTypes)
+    private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? {
+        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+        val byFn =
+            if (isExternalCalleePkg) {
+                emitter.headerContext.externalCrateFnParamSimpleTypes
+            } else {
+                emitter.headerContext.crateFnParamSimpleTypes
+            }
+        return calleeLookupKeys.firstNotNullOfOrNull { k ->
+            byFn["$k#${rawArgs.size}"] ?: byFn[k]?.takeIf { it.size == rawArgs.size }
+        }
+    }
 
     private fun resolveCalleeReturnRenderedType(plainCalleeBase: String): String? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)

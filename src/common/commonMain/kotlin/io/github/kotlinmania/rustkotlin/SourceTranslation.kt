@@ -218,6 +218,7 @@ internal class KotlinJ2KEmitter(
     internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
     internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
+    internal var currentLoopBreakLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
     internal var currentClosureSingleParamType: String? = null
     internal var closureLabelCounter: Int = 0

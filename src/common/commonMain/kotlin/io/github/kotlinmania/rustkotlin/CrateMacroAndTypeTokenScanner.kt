@@ -918,7 +918,15 @@ internal class ModuleTokenTreeScanner(
             val ktType = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
             sink.registerSymbol(ktType, subpkg)
             val afterIdent = kwIdx + 2
-            val (genTypeParams, _, afterGenericsIdx) = cursor.extractHeaderGenericTypeParams(afterIdent, rawAbiMode)
+            val headerParams = cursor.extractHeaderGenericTypeParams(afterIdent, rawAbiMode)
+            val genTypeParams = headerParams.paramNames
+            val afterGenericsIdx = headerParams.nextIdx
+            if (headerParams.defaultTypeArgs.any { it != null }) {
+                sink.ownerDefaultTypeArgs.putIfMissing(ktType, headerParams.defaultTypeArgs)
+                if (subpkg.isNotEmpty()) {
+                    sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktType", headerParams.defaultTypeArgs)
+                }
+            }
             val hasAnyGenerics = afterGenericsIdx > afterIdent
             val bodyGroup = cursor.findStructOrUnionBodyGroup(afterGenericsIdx)
             if (isPublic && !hasAnyGenerics) {
@@ -1104,6 +1112,7 @@ internal data class HeaderGenericTypeParams(
     val paramNames: Set<String>,
     val typeArity: Int,
     val nextIdx: Int,
+    val defaultTypeArgs: List<String?> = emptyList(),
 )
 
 internal open class RustTypeSliceInspector(
@@ -1548,6 +1557,7 @@ internal class RustItemHeaderTokenScanner(
         val (inner, afterCloseIdx) = extractAngleInnerSlice(startIdx) ?: return HeaderGenericTypeParams(emptySet(), 0, startIdx)
         val clauses = RustTokenCursor(inner).splitByTopLevelPunct(',', unconditionalAngles = true)
         val typeParams = linkedSetOf<String>()
+        val defaultTypeArgs = mutableListOf<String?>()
         var typeArity = 0
         for (clause in clauses) {
             val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
@@ -1559,8 +1569,28 @@ internal class RustItemHeaderTokenScanner(
             typeParams += paramIdent
             val ktParam = KotlinNamingPolicy.Default.toTypeIdentifier(paramIdent, allowRawAbi = rawAbiMode)
             if (ktParam.isNotEmpty()) typeParams += ktParam
+            var eqIdx: Int? = null
+            var angleDepth = 0
+            for (idx in 1 until c.size) {
+                when (c.punctCharAt(idx)) {
+                    '<' -> angleDepth++
+                    '>' -> if (angleDepth > 0 && !c.isRArrowEndAt(idx)) angleDepth--
+                    '=' ->
+                        if (angleDepth == 0) {
+                            eqIdx = idx
+                            break
+                        }
+                }
+            }
+            val defaultMapped =
+                if (eqIdx != null && eqIdx + 1 < stripped.size) {
+                    RustTypeSliceInspector(stripped.subList(eqIdx + 1, stripped.size)).mapFieldTypeQuick(rawAbiMode = rawAbiMode)
+                } else {
+                    null
+                }
+            defaultTypeArgs += defaultMapped
         }
-        return HeaderGenericTypeParams(typeParams, typeArity, afterCloseIdx)
+        return HeaderGenericTypeParams(typeParams, typeArity, afterCloseIdx, defaultTypeArgs)
     }
 
     private fun findEnumBodyBraceIndex(startIdx: Int): Int? {
@@ -1629,6 +1659,12 @@ internal class RustItemHeaderTokenScanner(
         val out = sink.enumVariantTypeArity
         val unitEnumVariants = sink.unitEnumVariants
         val headerParams = extractHeaderGenericTypeParams(afterIdentIdx, rawAbiMode)
+        if (headerParams.defaultTypeArgs.any { it != null }) {
+            sink.ownerDefaultTypeArgs.putIfMissing(ktEnum, headerParams.defaultTypeArgs)
+            if (subpkg.isNotEmpty()) {
+                sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktEnum", headerParams.defaultTypeArgs)
+            }
+        }
         val braceIdx = findEnumBodyBraceIndex(headerParams.nextIdx) ?: return
         val braceGrp = groupAt(braceIdx, Delimiter.Brace) ?: return
         val headerSlice = if (braceIdx > afterIdentIdx) trees.subList(afterIdentIdx, braceIdx) else emptyList()
@@ -1977,6 +2013,46 @@ internal class RustItemHeaderTokenScanner(
         if (forIdx != null && ownerLeaf in implHeaderTypeParams) return
         val ownerKt = KotlinNamingPolicy.Default.toTypeIdentifier(ownerLeaf, allowRawAbi = rawAbiMode)
         if (ownerKt.isEmpty()) return
+        val targetSuffix = beforeBrace.subList(ownerStartIdx + typeHeadTokens.size, beforeBrace.size)
+        val explicitConcreteTypeArgs =
+            RustItemHeaderTokenScanner(targetSuffix).extractAngleInnerSlice(0)?.first?.let { angleInner ->
+                RustTokenCursor(angleInner)
+                    .splitByTopLevelPunct(',', unconditionalAngles = true)
+                    .mapNotNull { arg ->
+                        val c = RustTokenCursor(arg)
+                        when {
+                            c.size == 0 || c.punctCharAt(0) == '\'' -> null
+                            arg.singleOrNull() is TokenTree.Literal || c.identAt(0) in setOf("true", "false") -> null
+                            c.size >= 2 && c.punctCharAt(1) == '=' -> null
+                            else ->
+                                RustTypeSliceInspector(arg).mapFieldTypeQuick(
+                                    rawAbiMode = rawAbiMode,
+                                    selfOwnerKt = ownerKt,
+                                    subpkg = subpkg,
+                                ) ?: ""
+                        }
+                    }
+            }.orEmpty()
+        val ownerDefaults = sink.ownerDefaultTypeArgs["$subpkg.$ownerKt"] ?: sink.ownerDefaultTypeArgs[ownerKt]
+        val combinedSelfArgs =
+            if (ownerDefaults != null && explicitConcreteTypeArgs.size < ownerDefaults.size) {
+                val trailing = ownerDefaults.subList(explicitConcreteTypeArgs.size, ownerDefaults.size)
+                if (explicitConcreteTypeArgs.all { it.isNotEmpty() } && trailing.all { it != null }) {
+                    explicitConcreteTypeArgs + trailing.filterNotNull()
+                } else {
+                    explicitConcreteTypeArgs
+                }
+            } else {
+                explicitConcreteTypeArgs
+            }
+        val effectiveSelfOwnerKt =
+            if (combinedSelfArgs.isNotEmpty() &&
+                combinedSelfArgs.all { it.isNotEmpty() && it !in implHeaderTypeParams }
+            ) {
+                "$ownerKt<${combinedSelfArgs.joinToString(", ")}>"
+            } else {
+                ownerKt
+            }
 
         val bodyTrees = braceTree.value.stream().toList()
         val bodyScanner = RustItemHeaderTokenScanner(bodyTrees)
@@ -2021,8 +2097,8 @@ internal class RustItemHeaderTokenScanner(
                 val kwIdx = bodyScanner.copyOptionalPubVisibility(i)
                 val fnIdent = bodyScanner.findFnIdentAfterQualifiers(kwIdx)
                 val endFnIdx = bodyScanner.skipAfterItemHeader(kwIdx, semicolonOnly = fnIdent == null)
-                val isTraitNext = forIdx != null && fnIdent == "next"
-                if (fnIdent != null && !skipped && (bodyScanner.identAt(i) == "pub" || isTraitNext)) {
+                val isTraitFn = forIdx != null
+                if (fnIdent != null && !skipped && (bodyScanner.identAt(i) == "pub" || isTraitFn)) {
                     val ktMethod = rustFunctionIdentToKotlin(fnIdent)
                     val pLists = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = true)
                     val fnKwIdx = bodyScanner.skipFnQualifiersToFnKeyword(kwIdx, endFnIdx)
@@ -2038,7 +2114,7 @@ internal class RustItemHeaderTokenScanner(
                             kwIdx,
                             endFnIdx,
                             rawAbiMode,
-                            ownerKt,
+                            effectiveSelfOwnerKt,
                             implAssocTypes = implAssocTypes,
                         )
                     val retTy = sanitizeUnboundTypeParamsForCrateReturn(rawRetTy, unboundTypeParams)

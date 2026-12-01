@@ -638,6 +638,7 @@ public data class FileHeaderContext(
     public val externalUnitEnumVariants: Set<String> = emptySet(),
     public val externalCompanionExtensionPackages: Map<String, List<String>> = emptyMap(),
     public val externalCrateFnReturnTypes: Map<String, String> = emptyMap(),
+    public val externalCrateFnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,

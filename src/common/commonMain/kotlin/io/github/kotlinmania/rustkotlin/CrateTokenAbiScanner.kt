@@ -83,6 +83,7 @@ internal data class ExternalCrateAbiMetadata(
     val unitEnumVariants: Set<String> = emptySet(),
     val companionExtensionPackages: Map<String, List<String>> = emptyMap(),
     val fnReturnTypes: Map<String, String> = emptyMap(),
+    val fnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
 )
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
@@ -334,6 +335,7 @@ internal open class CrateTokenScanSink(
     val fnConstArrayParamBindings = linkedMapOf<String, Map<String, Pair<Int, String>>>()
     val fnGenericLiftingSpecs = linkedMapOf<String, FnGenericLiftingSpec>()
     val enumVariantTypeArity = linkedMapOf<String, Int>()
+    val ownerDefaultTypeArgs = linkedMapOf<String, List<String?>>()
     val enumVariantTupleFieldTypes = linkedMapOf<String, List<String>>()
     val ambiguousSimpleEnumVariantTupleFields = hashSetOf<String>()
     val unitEnumVariants = linkedSetOf<String>()
@@ -1318,10 +1320,13 @@ private class CrateAbiSessionScanner(
                             }
                         }
 
-                        val isReceiverlessInherentImpl =
+                        val hasAnyReceiverlessInherentFn =
                             rawTrait == null &&
-                                item.items.isNotEmpty() &&
-                                item.items.none { m -> m is ImplItem.Fn && m.sig.inputs.any { it is FnArg.Receiver } }
+                                item.items.any { m ->
+                                    m is ImplItem.Fn &&
+                                        !implItemHasDocOnlyCfg(m) &&
+                                        m.sig.inputs.none { it is FnArg.Receiver }
+                                }
                         val hasAnyFn =
                             item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) }
                         if (hasAnyFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) {
@@ -1369,10 +1374,11 @@ private class CrateAbiSessionScanner(
                                     cOwnerKt in fileLocalOwners &&
                                     selfPathSegs.size == 1 &&
                                     selfAngleOnlyTypeParams &&
-                                    (!hasExtraImplBounds || isReceiverlessInherentImpl)
+                                    (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
                             if (cOwnerKt != null && !attachesLocally) {
                                 for (fnItem in item.items) {
                                     if (fnItem !is ImplItem.Fn || implItemHasDocOnlyCfg(fnItem)) continue
+                                    if (rawTrait != null && fnItem.sig.inputs.any { it is FnArg.Receiver }) continue
                                     val ktFn = rustFunctionIdentToKotlin(fnItem.sig.ident.toString())
                                     companionExtensionSubpackages.getOrPut("$cOwnerKt.$ktFn") { mutableListOf() }.let { list ->
                                         if (curSubpkg !in list) list += curSubpkg
@@ -1964,7 +1970,6 @@ private class CrateAbiSessionScanner(
                         }
                     is TraitItem.Fn -> {
                         val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
-                        registerSymbol(ktFn, currentSubpkg)
                         if (isSynResultReturnType(tItem.sig.output)) {
                             astResultMethods += ktFn
                         }
@@ -2311,6 +2316,7 @@ internal fun discoverExternalCrateAbiFromDisk(
     val unitEnumVariants = linkedSetOf<String>()
     val companionExtensionPackagesRaw = linkedMapOf<String, LinkedHashSet<String>>()
     val fnReturnTypes = linkedMapOf<String, String>()
+    val fnParamSimpleTypes = linkedMapOf<String, List<String>>()
 
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
@@ -2327,6 +2333,7 @@ internal fun discoverExternalCrateAbiFromDisk(
                 unitEnumVariants = unitEnumVariants,
                 companionExtensionPackages = companionExtensionPackagesRaw,
                 fnReturnTypes = fnReturnTypes,
+                fnParamSimpleTypes = fnParamSimpleTypes,
             ).scan()
         }
         if (pkgMapBySym.isNotEmpty()) {
@@ -2355,6 +2362,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             unitEnumVariants = unitEnumVariants,
             companionExtensionPackages = companionExtensionPackagesRaw.mapValues { (_, pkgs) -> pkgs.sorted() },
             fnReturnTypes = fnReturnTypes,
+            fnParamSimpleTypes = fnParamSimpleTypes,
         )
     if (symbolPackages.isNotEmpty()) {
         diskExternalCrateAbiCache.put(cacheKey, metadata)
@@ -2379,6 +2387,7 @@ private class ExternalKotlinSymbolWalker(
     private val unitEnumVariants: MutableSet<String>,
     private val companionExtensionPackages: MutableMap<String, LinkedHashSet<String>>,
     private val fnReturnTypes: MutableMap<String, String>,
+    private val fnParamSimpleTypes: MutableMap<String, List<String>>,
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -2672,9 +2681,23 @@ private class ExternalKotlinSymbolWalker(
                 null
             }
         if (companionRecvOwner != null) {
-            companionExtensionPackages.getOrPut("$companionRecvOwner.$fnName") { linkedSetOf() } += packageName
+            val compKey = "$companionRecvOwner.$fnName"
+            companionExtensionPackages.getOrPut(compKey) { linkedSetOf() } += packageName
+            inspectFnParamSimpleTypes(compKey, packageName, afterChain, closeParen)
             inspectFnReturnType(
-                returnKey = "$companionRecvOwner.$fnName",
+                returnKey = compKey,
+                packageName = packageName,
+                afterParenIdx = closeParen + 1,
+                endExclusive = endExclusive,
+                recordNullableAndTwoField = false,
+            )
+            return
+        }
+        if (ownerCls == null && recvSegments.size == 2) {
+            val extKey = "${recvSegments[0]}.${recvSegments[1]}"
+            inspectFnParamSimpleTypes(extKey, packageName, afterChain, closeParen)
+            inspectFnReturnType(
+                returnKey = extKey,
                 packageName = packageName,
                 afterParenIdx = closeParen + 1,
                 endExclusive = endExclusive,
@@ -2691,19 +2714,20 @@ private class ExternalKotlinSymbolWalker(
             fnConstParams.putScopedAndSimpleIfMissing(packageName, simpleKey, shape)
         }
         if (ownerCls != null) {
-            if (inCompanion) {
-                inspectFnReturnType(
-                    returnKey = "$ownerCls.$fnName",
-                    packageName = packageName,
-                    afterParenIdx = closeParen + 1,
-                    endExclusive = endExclusive,
-                    recordNullableAndTwoField = false,
-                )
-            }
+            val memberKey = "$ownerCls.$fnName"
+            inspectFnParamSimpleTypes(memberKey, packageName, afterChain, closeParen)
+            inspectFnReturnType(
+                returnKey = memberKey,
+                packageName = packageName,
+                afterParenIdx = closeParen + 1,
+                endExclusive = endExclusive,
+                recordNullableAndTwoField = false,
+            )
             return
         }
 
         pkgMapBySym.getOrPut(fnName) { linkedSetOf() } += packageName
+        inspectFnParamSimpleTypes(fnName, packageName, afterChain, closeParen)
         inspectFnReturnType(
             returnKey = fnName,
             packageName = packageName,
@@ -2770,6 +2794,14 @@ private class ExternalKotlinSymbolWalker(
                     fnReturnTypes.putIfMissing(returnKey, resultType)
                     fnReturnTypes.putIfMissing("$packageName.$returnKey", resultType)
                 }
+            }
+        } else if (resultEndLimit > 0) {
+            val sliceText = source.substring(retTokens.first().start, retTokens[resultEndLimit - 1].end).trim()
+            val cleanSimple = sliceText.removePrefix("kotlin.").trim()
+            if (cleanSimple in EXTERNAL_SIMPLE_RETURN_SCALARS) {
+                val scalarTy = cleanSimple + if (hasTrailingQuestion) "?" else ""
+                fnReturnTypes.putIfMissing(returnKey, scalarTy)
+                fnReturnTypes.putIfMissing("$packageName.$returnKey", scalarTy)
             }
         }
         if (!recordNullableAndTwoField || !hasTrailingQuestion) return
@@ -2843,6 +2875,70 @@ private class ExternalKotlinSymbolWalker(
             }
         }
         return names
+    }
+
+    private fun inspectFnParamSimpleTypes(
+        paramKey: String,
+        packageName: String,
+        openParenIdx: Int,
+        closeParenIdx: Int,
+    ) {
+        val types = mutableListOf<String>()
+        for (range in splitTopLevelCommaTokenRanges(openParenIdx + 1, closeParenIdx)) {
+            val rangeEnd = range.last + 1
+            val start = skipLeadingAnnotations(nextNonTriviaIndex(range.first, rangeEnd), rangeEnd)
+            if (start >= rangeEnd) continue
+            var colonIdx = -1
+            var eqIdx = -1
+            walkTopLevelTokens(start, rangeEnd) { idx, _, isAtTopLevel ->
+                if (isAtTopLevel) {
+                    when (punctAt(idx)) {
+                        ':' -> if (colonIdx < 0) colonIdx = idx
+                        '=' -> if (eqIdx < 0) eqIdx = idx
+                    }
+                }
+                true
+            }
+            if (colonIdx < start) {
+                types += ""
+                continue
+            }
+            val tyStart = nextNonTriviaIndex(colonIdx + 1, if (eqIdx > colonIdx) eqIdx else rangeEnd)
+            val tyEndLimit = if (eqIdx > colonIdx) eqIdx else rangeEnd
+            var tyLastEnd = -1
+            var tyFirstStart = -1
+            for (idx in tyStart until tyEndLimit) {
+                val tok = tokens[idx]
+                if (!isTriviaToken(tok)) {
+                    if (tyFirstStart < 0) tyFirstStart = tok.start
+                    tyLastEnd = tok.end
+                }
+            }
+            val rawTy =
+                if (tyFirstStart >= 0 && tyLastEnd > tyFirstStart) {
+                    source.substring(tyFirstStart, tyLastEnd).trim().removeSuffix("?").trim()
+                } else {
+                    ""
+                }
+            val normalizedTy = rawTy.removePrefix("kotlin.")
+            val isTrackedSimple =
+                normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
+                    normalizedTy in setOf("ConstPtr", "MutPtr") ||
+                    (normalizedTy.startsWith("List<") && normalizedTy.endsWith(">"))
+            types += if (isTrackedSimple) normalizedTy else ""
+        }
+        if (types.any { it.isNotEmpty() }) {
+            val arityKey = "$paramKey#${types.size}"
+            fnParamSimpleTypes.putIfMissing(arityKey, types)
+            fnParamSimpleTypes.putIfMissing(paramKey, types)
+            fnParamSimpleTypes.putIfMissing("$packageName.$arityKey", types)
+            fnParamSimpleTypes.putIfMissing("$packageName.$paramKey", types)
+        }
+    }
+
+    private companion object {
+        val EXTERNAL_SIMPLE_RETURN_SCALARS: Set<String> =
+            wordSet("UByte UShort UInt ULong Byte Short Int Long Float Double Boolean Char String")
     }
 
     private fun countPrimaryCtorProperties(openParenIdx: Int, closeParenIdx: Int): Int {

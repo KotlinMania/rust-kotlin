@@ -1260,6 +1260,9 @@ internal class FfiInteropCollector(
             returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
                 "${visibilityPrefix}actual fun $kotlinName($paramsSig): Nothing =\n" +
                     "    error(\"Unreachable noreturn C function $kotlinName\")"
+            returnBridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT ->
+                "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
+                    "    throw UnsupportedOperationException(\"Unsupported C ABI aggregate bridge for $kotlinName\")"
             else ->
                 "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
                     "    $returnDefaultExpr"

@@ -643,4 +643,162 @@ class Round2AndWitnessLoweringTest {
         )
         assertContains(useSiteKt, "as Tagged.Pair<ConcreteTag>")
     }
+
+    @Test
+    fun batch2bMixedImplDefaultEnumArgsLoopVecTryIntoShadowingAndListCoercionWork() {
+        val singleRust =
+            """
+            pub enum ParseInner {
+                Empty,
+                Boxed(i32),
+            }
+
+            pub enum ErrKind {
+                TooLarge,
+            }
+
+            pub enum BoxNode {
+                BitField(u8),
+            }
+
+            impl ParseInner {
+                fn next_tok(&mut self) -> Result<ParseInner, ErrKind> { Ok(ParseInner::Empty) }
+            }
+
+            pub fn parse_loop_and_vec(s: &str, flag: bool, val_u64: u64) -> Result<(bool, Vec<i32>, BoxNode), ErrKind> {
+                let _p = s.as_ptr();
+                let found = loop {
+                    if flag {
+                        break true;
+                    } else {
+                        break false;
+                    }
+                };
+                let mut items = Vec::new();
+                let mut parser = ParseInner::Empty;
+                if let Ok(inner) = parser.next_tok() {
+                    match inner {
+                        ParseInner::Empty => {}
+                        ParseInner::Boxed(v) => items.push(v),
+                    }
+                }
+                let size = val_u64.try_into().map_err(|_| ErrKind::TooLarge)?;
+                Ok((found, items, BoxNode::BitField(size)))
+            }
+
+            pub fn accept_bytes(_xs: &[u8]) -> usize { _xs.len() }
+
+            pub fn call_with_slice_array() -> usize {
+                let mut buf = [0u8; 8];
+                let part = &buf[..4];
+                accept_bytes(part)
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
+        assertContains(kt, ".encodeToByteArray().asPtr()")
+        assertContains(kt, "val found = run loopBlock")
+        assertContains(kt, "return@loopBlock0 true")
+        assertContains(kt, "val items = mutableListOf<Int>()")
+        assertContains(kt, "UByte.tryFrom(valU64)")
+        assertContains(kt, "acceptBytes(part.asList())")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    mod helper;
+                    mod consumer;
+                    """.trimIndent(),
+                "/crate/src/helper.rs" to
+                    """
+                    pub trait Bound {}
+                    pub struct Mixed<T: ?Sized>(pub *const T);
+                    impl<T: ?Sized + Bound> Mixed<T> {
+                        pub fn from_raw(_p: *const T) -> Self { Mixed(_p) }
+                        pub fn ptr_val(&self) -> *const T { self.0 }
+                    }
+
+                    pub struct DefaultTag;
+                    pub trait EncTrait {
+                        fn helper(&self) -> EncHelper<'_, Self>;
+                    }
+                    pub enum EncHelper<'a, E = DefaultTag> {
+                        Leaf(&'a E),
+                        Pair(u8, Option<&'a (u64, E)>),
+                    }
+                    impl EncHelper<'_> {
+                        pub fn make_default(x: &DefaultTag) -> Self { EncHelper::Leaf(x) }
+                    }
+                    impl EncTrait for DefaultTag {
+                        fn helper(&self) -> EncHelper<'_, Self> { EncHelper::make_default(self) }
+                    }
+                    pub struct ParseError;
+                    """.trimIndent(),
+                "/crate/src/consumer.rs" to
+                    """
+                    use crate::helper::{Bound, DefaultTag, EncHelper, EncTrait, Mixed, ParseError};
+                    pub struct Target;
+                    impl Bound for Target {}
+                    pub enum WrapError {
+                        ParseError(ParseError),
+                    }
+                    impl From<ParseError> for WrapError {
+                        fn from(e: ParseError) -> Self { Self::ParseError(e) }
+                    }
+                    pub fn use_mixed(p: *const Target, d: &DefaultTag) -> &DefaultTag {
+                        let _ = Mixed::<Target>::from_raw(p);
+                        match EncHelper::make_default(d) {
+                            EncHelper::Leaf(x) => x,
+                            EncHelper::Pair(_, Some((_, t))) => t,
+                            EncHelper::Pair(_, None) => d,
+                        }
+                    }
+                    pub fn use_trait_helper(d: &DefaultTag) -> &DefaultTag {
+                        match d.helper() {
+                            EncHelper::Leaf(x) => x,
+                            EncHelper::Pair(_, Some((_, t))) => t,
+                            EncHelper::Pair(_, None) => d,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+            )
+        val consumerKt = out.entries.first { it.key.endsWith("Consumer.kt") }.value
+        assertTrue(
+            "import io.github.kotlinmania.sample.crate.src.helper.fromRaw" !in consumerKt,
+            "Did not expect mixed receiver+static inherent impl to register top-level companion import:\n$consumerKt",
+        )
+        assertTrue(
+            "import io.github.kotlinmania.sample.crate.src.helper.helper" !in consumerKt,
+            "Did not expect TraitItem.Fn name to trigger spurious helper import:\n$consumerKt",
+        )
+        assertContains(consumerKt, "public data class ParseError(public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError)")
+        assertContains(consumerKt, "public fun from(e: io.github.kotlinmania.sample.crate.src.helper.ParseError): WrapError")
+        assertContains(consumerKt, "as EncHelper.Pair<DefaultTag>")
+
+        val extRust =
+            """
+            use core::ffi::CStr;
+            use core::sync::atomic::{AtomicU32, Ordering};
+
+            pub fn check_ext(a: &AtomicU32) -> bool {
+                let version = a.load(Ordering::Relaxed);
+                let _ = CStr::from_bytes_until_nul(&[0u8; 4]);
+                version == 0
+            }
+            """.trimIndent()
+        val extHeader =
+            stdHeader.copy(
+                externalCrateFnReturnTypes = mapOf("AtomicU32.load" to "UInt"),
+                externalCrateFnParamSimpleTypes = mapOf("CStr.fromBytesUntilNul#1" to listOf("List<UByte>")),
+            )
+        val extKt = translateRustSourceToKotlin(recognizeRust(extRust), extHeader)
+        assertContains(extKt, "version == 0u")
+        assertContains(extKt, "CStr.fromBytesUntilNul(UByteArray(4) { 0u.toUByte() }.asList())")
+    }
 }

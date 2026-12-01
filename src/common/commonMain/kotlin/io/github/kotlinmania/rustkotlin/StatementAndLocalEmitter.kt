@@ -1434,10 +1434,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val inferredTryIntoTarget =
+        if (explicitLocalAnnotation == null) {
+            inferTryIntoScalarTargetFromRemainingStmts(pat, unwrappedInitExpr, remainingStmts, selfTypeName)
+        } else {
+            null
+        }
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
-    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget ?: inferredAsRefTarget
+    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget ?: inferredAsRefTarget ?: inferredTryIntoTarget
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1532,8 +1538,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
         val inferredElem =
-            inferEmptyListElementTypeFromReturn(currentEnclosingReturnRenderedType)
-                ?: EmptyListLocalElemTypeInferrer(this, pat, selfTypeName).infer(remainingStmts)
+            EmptyListLocalElemTypeInferrer(this, pat, selfTypeName).infer(remainingStmts)
+                ?: inferEmptyListElementTypeFromReturn(currentEnclosingReturnRenderedType)
         if (inferredElem != null) {
             rhs = if (rhs == "mutableListOf()") "mutableListOf<$inferredElem>()" else "ArrayList<$inferredElem>(${rhs.removePrefix("ArrayList(")}"
         }
@@ -1715,6 +1721,15 @@ internal fun KotlinJ2KEmitter.inferEmptyListElementTypeFromReturn(enclosingRet: 
             return unwrappedResult.removePrefix(prefix).removeSuffix(">").trim()
         }
     }
+    val tupleHead = unwrappedResult.substringBefore('<').trim()
+    if (tupleHead in setOf("Pair", "Triple", "kotlin.Pair", "kotlin.Triple") && unwrappedResult.endsWith(">")) {
+        val inner = unwrappedResult.substringAfter('<').dropLast(1)
+        val elemCandidates =
+            KotlinTokenWalker
+                .splitTopLevelCommaList(inner)
+                .mapNotNull { inferEmptyListElementTypeFromReturn(it.trim()) }
+        return elemCandidates.singleOrNull()
+    }
     return null
 }
 
@@ -1771,6 +1786,48 @@ private class EmptyListLocalElemTypeInferrer(
                 val unwrapped = scrutineeTy.removeSuffix("?").trim()
                 if (isConcreteElemType(unwrapped)) ifLetBoundTypes[innerIdent] = unwrapped
             }
+        }
+    }
+
+    override fun visitArm(a: Arm) {
+        val tsPat = emitter.unwrapTransparentPat(a.pat) as? Pat.TupleStruct
+        if (tsPat == null) {
+            super.visitArm(a)
+            return
+        }
+        val prevBound = LinkedHashMap(ifLetBoundTypes)
+        try {
+            val segs = tsPat.path.segments.toList().mapNotNull { it.ident.toString().removePrefix("r#").takeIf(String::isNotEmpty) }
+            val varKt = segs.lastOrNull()?.let { rustTypeIdentToKotlin(it) }
+            if (varKt != null && !emitter.isOptionSomeTupleStructPat(tsPat)) {
+                val ownerKt =
+                    segs.getOrNull(segs.size - 2)?.let { resolveOwnerKt(it) }
+                val scopedKey = if (ownerKt != null) "$ownerKt.$varKt" else varKt
+                val fieldTys =
+                    (
+                        emitter.inspector.enumVariantFieldTypes[scopedKey]
+                            ?: emitter.inspector.enumVariantFieldTypes[varKt]
+                    )?.map { emitter.renderType(it, selfTypeName) }
+                        ?: emitter
+                            .scopedAbiKeysForRenderedType(scopedKey)
+                            .firstNotNullOfOrNull { emitter.headerContext.crateEnumVariantTupleFieldTypes[it] }
+                        ?: emitter.headerContext.crateEnumVariantTupleFieldTypes[scopedKey]
+                        ?: emitter.headerContext.crateEnumVariantTupleFieldTypes[varKt]
+                if (fieldTys != null) {
+                    tsPat.elems.toList().forEachIndexed { idx, sub ->
+                        val subIdent = (emitter.unwrapTransparentPat(sub) as? Pat.Ident)?.takeIf { it.subpat == null }
+                        val rawSub = subIdent?.ident?.toString()?.removePrefix("r#")
+                        val fTy = fieldTys.getOrNull(idx)
+                        if (rawSub != null && rawSub != "_" && isConcreteElemType(fTy)) {
+                            ifLetBoundTypes[rawSub] = fTy!!
+                        }
+                    }
+                }
+            }
+            super.visitArm(a)
+        } finally {
+            ifLetBoundTypes.clear()
+            ifLetBoundTypes.putAll(prevBound)
         }
     }
 
@@ -2922,4 +2979,128 @@ private fun KotlinJ2KEmitter.inferUntypedAsRefLocalTargetFromRemainingStmts(
         return retTarget
     }
     return null
+}
+
+private val TRY_INTO_SCALAR_TARGETS: Set<String> =
+    wordSet("Byte UByte Short UShort Int UInt Long ULong")
+
+private fun KotlinJ2KEmitter.inferTryIntoScalarTargetFromRemainingStmts(
+    pat: Pat,
+    unwrappedInitExpr: Expr,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    if (remainingStmts.isEmpty()) return null
+    val identPat = (unwrapTransparentPat(pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
+    val rawLocal = identPat.ident.toString().removePrefix("r#")
+    if (rawLocal.isEmpty() || rawLocal == "_") return null
+
+    fun hasTryIntoCall(expr: Expr): Boolean {
+        var cur: Expr = unwrapParenOrGroupExpr(expr)
+        while (true) {
+            cur =
+                when {
+                    cur is Expr.Try -> unwrapParenOrGroupExpr(cur.expr)
+                    cur is Expr.MethodCall -> {
+                        val m = cur.method.toString().removePrefix("r#")
+                        if (m == "try_into" && cur.args.isEmpty() && cur.turbofish == null) return true
+                        if (m in setOf("map_err", "ok", "unwrap", "unwrap_unchecked", "expect")) {
+                            unwrapParenOrGroupExpr(cur.receiver)
+                        } else {
+                            return false
+                        }
+                    }
+                    else -> return false
+                }
+        }
+    }
+
+    if (!hasTryIntoCall(unwrappedInitExpr)) return null
+    var matchedScalar: String? = null
+
+    fun acceptCandidateType(rawTy: String?) {
+        val clean = rawTy?.removeSuffix("?")?.removePrefix("kotlin.")?.trim() ?: return
+        if (clean in TRY_INTO_SCALAR_TARGETS && matchedScalar == null) {
+            matchedScalar = clean
+        }
+    }
+
+    val visitor =
+        object : ScopedBlockAstVisitor(skipNestedClosures = true) {
+            override fun visitExprCall(e: Expr.Call) {
+                if (matchedScalar == null) {
+                    val callPath = (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+                    val segs = callPath?.segments?.toList()?.mapNotNull { it.ident.toString().removePrefix("r#").takeIf(String::isNotEmpty) }.orEmpty()
+                    val argList = e.args.toList()
+                    argList.forEachIndexed { idx, arg ->
+                        if (matchedScalar == null && singlePlainPathCleanIdent(arg) == rawLocal && segs.isNotEmpty()) {
+                            val lastRaw = segs.last()
+                            val varKt = rustTypeIdentToKotlin(lastRaw)
+                            val ownerRaw = segs.getOrNull(segs.size - 2)
+                            val ownerKt =
+                                when (ownerRaw) {
+                                    null -> null
+                                    "Self" -> selfTypeName?.headKotlinTypePath()
+                                    else -> rustTypeIdentToKotlin(ownerRaw)
+                                }
+                            val scopedVarKey = if (ownerKt != null) "$ownerKt.$varKt" else varKt
+                            val varFieldTy =
+                                inspector.enumVariantFieldTypes[scopedVarKey]?.getOrNull(idx)?.let { renderType(it, selfTypeName) }
+                                    ?: inspector.enumVariantFieldTypes[varKt]?.getOrNull(idx)?.let { renderType(it, selfTypeName) }
+                                    ?: scopedAbiKeysForRenderedType(scopedVarKey).firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes[it]?.getOrNull(idx) }
+                                    ?: headerContext.crateEnumVariantTupleFieldTypes[scopedVarKey]?.getOrNull(idx)
+                                    ?: headerContext.crateEnumVariantTupleFieldTypes[varKt]?.getOrNull(idx)
+                            acceptCandidateType(varFieldTy)
+                            if (matchedScalar == null) {
+                                val fnKt = rustFunctionIdentToKotlin(lastRaw)
+                                val arity = argList.size
+                                val fnKeys =
+                                    buildList {
+                                        if (ownerKt != null) {
+                                            scopedAbiKeysForRenderedType(ownerKt).forEach { add("$it.$fnKt#$arity"); add("$it.$fnKt") }
+                                            add("$ownerKt.$fnKt#$arity")
+                                            add("$ownerKt.$fnKt")
+                                        } else {
+                                            scopedAbiKeysForRenderedType(fnKt).forEach { add("$it#$arity"); add(it) }
+                                            add("$fnKt#$arity")
+                                            add(fnKt)
+                                        }
+                                    }
+                                val paramTy = fnKeys.firstNotNullOfOrNull { headerContext.crateFnParamSimpleTypes[it]?.getOrNull(idx) }
+                                acceptCandidateType(paramTy)
+                            }
+                        }
+                    }
+                }
+                super.visitExprCall(e)
+            }
+
+            override fun visitExprStruct(e: Expr.Struct) {
+                if (matchedScalar == null) {
+                    val ownerKt = e.path.lastIdentText()?.let { raw ->
+                        if (raw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(raw)
+                    }
+                    if (ownerKt != null) {
+                        val fieldCount = e.fields.len()
+                        for (fv: FieldValue in e.fields.toList()) {
+                            if (matchedScalar != null) break
+                            if (singlePlainPathCleanIdent(fv.expr) != rawLocal) continue
+                            val fieldName =
+                                when (val m = fv.member) {
+                                    is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
+                                    is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), fieldCount)
+                                }
+                            val fieldTy = resolveDeclaredOrCrateStructFieldType(ownerKt, fieldName, selfTypeName, fallbackDefaultValueField = true)
+                            acceptCandidateType(fieldTy)
+                        }
+                    }
+                }
+                super.visitExprStruct(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (matchedScalar != null) break
+        visitor.visitStmt(stmt)
+    }
+    return matchedScalar?.let { "Result<$it, *>" }
 }

@@ -380,6 +380,28 @@ private class ExprTypeInferenceEngine(
         return if (tail != null && tail.semiToken == null) emitter.inferExprRenderedType(tail.expr, selfTypeName) else null
     }
 
+    private fun inferLoopBreakValueType(block: Block): String? {
+        var foundBreakExpr: Expr? = null
+        val visitor =
+            object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
+                override fun visitExprLoop(e: Expr.Loop) {}
+
+                override fun visitExprWhile(e: Expr.While) {}
+
+                override fun visitExprForLoop(e: Expr.ForLoop) {}
+
+                override fun visitExprBreak(e: Expr.Break) {
+                    val breakVal = e.expr
+                    if (breakVal != null && foundBreakExpr == null) {
+                        foundBreakExpr = breakVal
+                        markMatched()
+                    }
+                }
+            }
+        visitor.visitBlock(block)
+        return foundBreakExpr?.let { emitter.inferExprRenderedType(it, selfTypeName) }
+    }
+
     fun isKnownNullableOption(expr: Expr, renderedReceiver: String): Boolean {
         if (emitter.hasDeclaredOptionEnum()) return false
         if (emitter.isKnownTaggedOptionExpr(expr, renderedReceiver, selfTypeName)) return false
@@ -510,6 +532,7 @@ private class ExprTypeInferenceEngine(
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
             is Expr.If -> inferBlockTailType(expr.thenBranch.stmts)
+            is Expr.Loop -> inferLoopBreakValueType(expr.body)
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
@@ -956,6 +979,9 @@ private class ExprTypeInferenceEngine(
                 return registerCorePtrType(isMut = rawMethod == "as_mut_ptr", pointee = emitter.renderType(arrayLocal.second, selfTypeName))
             }
             val recvRendered = lazyRecvType
+            if (rawMethod == "as_ptr" && recvRendered?.removePrefix("kotlin.")?.trim() == "String") {
+                return registerCorePtrType(isMut = false, pointee = "Byte")
+            }
             val recvBase = recvRendered?.headKotlinTypePath()
             if (recvBase != null && (recvBase in MUT_PTR_CONTAINER_BASES || MUT_PTR_CONTAINER_BASES.any { recvBase.endsWith(".$it") })) {
                 return registerCorePtrType(isMut = true)
@@ -1292,6 +1318,7 @@ private class ExprTypeInferenceEngine(
         resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = recvTy)?.let { return it }
         emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
         headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
+        headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
         emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.second?.let { sig ->
             extractReturnSynType(sig.output)?.let { retSyn ->
                 return emitter.renderType(retSyn, selfTypeName = recvTy)
@@ -1363,7 +1390,7 @@ private class ExprTypeInferenceEngine(
             is Expr.Index -> emitter.inferArrayElementNumericKind(expr.expr, selfTypeName)
             is Expr.Field ->
                 (emitter.resolveFieldRenderedType(expr, selfTypeName) ?: inferFieldType(expr))?.let(emitter::resolveNumericKind)
-            is Expr.Call, is Expr.MethodCall, is Expr.BlockExpr, is Expr.Unsafe, is Expr.If ->
+            is Expr.Call, is Expr.MethodCall, is Expr.BlockExpr, is Expr.Unsafe, is Expr.If, is Expr.Loop ->
                 emitter.inferExprRenderedType(expr, selfTypeName)?.let(emitter::resolveNumericKind)
             is Expr.Lit -> inferLitNumericKind(expr.lit)
             is Expr.Path -> inferPathNumericKind(expr)
@@ -2291,6 +2318,20 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 ?: if (trimmedExpr == "this") selfTypeName else null
         )?.removeSuffix("?")?.trim() ?: return renderedExpr
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
+    val cleanCurTy = curTy.removePrefix("kotlin.").trim()
+    if (!trimmedExpr.endsWith(".asList()")) {
+        val parsedExpected = cleanExpected.asKotlinRenderedType()
+        val expectedHead = parsedExpected?.simpleName
+        val expectedElem =
+            if (expectedHead in setOf("List", "MutableList", "Collection", "Iterable")) {
+                parsedExpected?.typeArgs?.singleOrNull()?.removePrefix("kotlin.")?.trim()
+            } else {
+                null
+            }
+        if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(expectedElem) == cleanCurTy) {
+            return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr.asList()" else "($renderedExpr).asList()"
+        }
+    }
     for (hop in 1..3) {
         val nextTy = resolveDirectDerefTarget(curTy)?.removeSuffix("?")?.trim() ?: return renderedExpr
         if (nextTy == curTy) return renderedExpr

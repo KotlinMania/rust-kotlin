@@ -887,12 +887,21 @@ internal class TypePathLoweringContext(
         }
         val outerPkg =
             emitter.importedSimpleNameToPkg[ktBaseIdent]
+                ?: emitter.scopeBuilder
+                    .resolveModuleBinding(rawName)
+                    ?.takeIf { !it.isModuleImport }
+                    ?.importedPath
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it.isNotEmpty() }
                 ?: emitter.headerContext.packageName?.takeIf {
                     it.isNotEmpty() &&
                         (ktBaseIdent in emitter.inspector.declaredTypeNames || ktBaseIdent in emitter.headerContext.moduleDeclaredTypeNames)
                 }
                 ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)?.let { sub ->
                     emitter.currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
+                }
+                ?: emitter.headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { symMap ->
+                    symMap[ktBaseIdent]?.firstOrNull()
                 }
         if (!outerPkg.isNullOrEmpty()) {
             externalQualifiedOverride = "$outerPkg.$ktBaseIdent"

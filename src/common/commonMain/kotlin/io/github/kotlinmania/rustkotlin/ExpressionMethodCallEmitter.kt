@@ -1294,9 +1294,20 @@ private object TaggedOptionMethodRule : MethodLoweringRule() {
     }
 }
 
+private object StringAsPtrMethodRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.cleanMethod != "as_ptr" || ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
+        val recvTy = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim() ?: return null
+        if (recvTy != "String") return null
+        ctx.registerCoreSubpkgImport("mem", "asPtr")
+        return "${ctx.recvAtom}.encodeToByteArray().asPtr()"
+    }
+}
+
 private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         RawPointerMethodCallRule,
+        StringAsPtrMethodRule,
         EarlyPrimitiveAndBitsMethodRule,
         TaggedOptionMethodRule,
         DeclarativePreArgMethodRule,

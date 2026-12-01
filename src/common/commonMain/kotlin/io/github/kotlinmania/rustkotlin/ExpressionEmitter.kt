@@ -450,8 +450,21 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.While -> renderExprWhile(expr, indent, selfTypeName)
         is Expr.ForLoop -> renderExprForLoop(expr, indent, selfTypeName)
         is Expr.Loop -> {
-            val body = renderBlock(expr.body, indent, selfTypeName)
-            "while (true) $body"
+            if (loopHasValueBreak(expr.body)) {
+                val loopLabel = "loopBlock${closureLabelCounter++}"
+                val prevLoopLabel = currentLoopBreakLabel
+                currentLoopBreakLabel = loopLabel
+                val body =
+                    try {
+                        renderBlock(expr.body, "$indent    ", selfTypeName)
+                    } finally {
+                        currentLoopBreakLabel = prevLoopLabel
+                    }
+                "run $loopLabel@{\n$indent    while (true) $body\n$indent}"
+            } else {
+                val body = renderBlock(expr.body, indent, selfTypeName)
+                "while (true) $body"
+            }
         }
         is Expr.Match -> renderExprMatch(expr, indent, selfTypeName)
         is Expr.BlockExpr -> renderBlockAsExpression(expr.block, indent, selfTypeName)
@@ -486,8 +499,13 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             if (valExpr != null) "$retKw $valExpr" else retKw
         }
         is Expr.Break -> {
-            expr.expr?.let { renderExpr(it, indent, selfTypeName) }
-            "break"
+            val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
+            val activeLoopLabel = currentLoopBreakLabel
+            if (valExpr != null && activeLoopLabel != null) {
+                "return@$activeLoopLabel $valExpr"
+            } else {
+                "break"
+            }
         }
         is Expr.Continue -> "continue"
         is Expr.Let -> renderIfLetCondition(expr.pat, expr.expr, indent, selfTypeName)
@@ -877,6 +895,7 @@ internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
 internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: String, selfTypeName: String?): String {
     val hasDirectReturn = exprContainsDirectClosureReturn(expr.body)
     val prevLabel = currentClosureLabel
+    val prevLoopBreakLabel = currentLoopBreakLabel
     val prevEnclosingRet = currentEnclosingReturnRenderedType
     val prevEnclosingSynRet = currentEnclosingReturnSynType
     val prevExpectedKind = currentExpectedNumericKind
@@ -887,6 +906,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val prevInLocalInit = inLocalInitializerPosition
     currentClosureTupleElemType = null
     currentClosureSingleParamType = null
+    currentLoopBreakLabel = null
     inLocalInitializerPosition = false
     val assignedLabel =
         if (hasDirectReturn) {
@@ -1035,6 +1055,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     } finally {
         scopeBuilder.exitDef()
         currentClosureLabel = prevLabel
+        currentLoopBreakLabel = prevLoopBreakLabel
         currentEnclosingReturnRenderedType = prevEnclosingRet
         currentEnclosingReturnSynType = prevEnclosingSynRet
         currentExpectedNumericKind = prevExpectedKind
@@ -1054,6 +1075,23 @@ internal fun KotlinJ2KEmitter.exprContainsDirectClosureReturn(body: Expr): Boole
             override fun visitExprTry(e: Expr.Try) = markMatched()
         }
     visitor.visitExpr(body)
+    return visitor.matched
+}
+
+internal fun loopHasValueBreak(block: Block): Boolean {
+    val visitor =
+        object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
+            override fun visitExprLoop(e: Expr.Loop) {}
+
+            override fun visitExprWhile(e: Expr.While) {}
+
+            override fun visitExprForLoop(e: Expr.ForLoop) {}
+
+            override fun visitExprBreak(e: Expr.Break) {
+                if (e.expr != null) markMatched()
+            }
+        }
+    visitor.visitBlock(block)
     return visitor.matched
 }
 

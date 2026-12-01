@@ -1313,6 +1313,7 @@ private fun executeTranslate(
                 externalUnitEnumVariants = externalCrateMeta.unitEnumVariants,
                 externalCompanionExtensionPackages = externalCrateMeta.companionExtensionPackages,
                 externalCrateFnReturnTypes = externalCrateMeta.fnReturnTypes,
+                externalCrateFnParamSimpleTypes = externalCrateMeta.fnParamSimpleTypes,
                 cfgTargetProfile = entryCfgProfile,
                 isBatchCrateOutput = isBatchOutput,
                 currentRelativeSourceDir = entry.relativeDir.ifEmpty { null },
