@@ -251,7 +251,7 @@ internal fun extractStrippedOrphanTypeParams(
                 if (e.method.toString() == "cast" && e.args.isEmpty()) inPhantomArgs = true
                 try {
                     e.turbofish?.args?.toList()?.forEach { arg ->
-                        if (arg is GenericArgument.TypeArg) visitSynType(arg.type)
+                        if (arg is GenericArgument.TypeArg) visitType(arg.type)
                     }
                 } finally {
                     inPhantomArgs = prev
@@ -285,7 +285,7 @@ internal fun extractStrippedOrphanTypeParams(
                         if (isPhantomPath) inPhantomArgs = true
                         try {
                             angle.args.toList().forEach { arg ->
-                                if (arg is GenericArgument.TypeArg) visitSynType(arg.type)
+                                if (arg is GenericArgument.TypeArg) visitType(arg.type)
                             }
                         } finally {
                             inPhantomArgs = prev

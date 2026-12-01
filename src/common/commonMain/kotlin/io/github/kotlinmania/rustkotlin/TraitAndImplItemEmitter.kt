@@ -1923,7 +1923,7 @@ internal fun KotlinJ2KEmitter.renderBlanketImplConstHelperFn(
                 synBlock,
                 indent,
                 selfTypeName = null,
-                returnType = sigHeader.renderedReturnType,
+                returnType = extractReturnSynType(synSig.output),
                 allowExpressionBody = allowExprBody,
             )
         sb.append("$indent${sigHeader.header} $body").toString()

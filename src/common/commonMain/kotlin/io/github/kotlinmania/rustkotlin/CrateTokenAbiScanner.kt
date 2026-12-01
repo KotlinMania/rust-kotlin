@@ -1048,7 +1048,10 @@ private class CrateAbiSessionScanner(
     private fun extractUnwrappedNominalOwnerName(selfType: SynType): String? {
         val unwrapped = unwrapSynType(selfType) as? SynType.Path ?: return null
         if (unwrapped.qself != null) return null
-        val last = unwrapped.path.segments.toList().lastOrNull() ?: return null
+        val last =
+            unwrapped.path.segments
+                .toList()
+                .lastOrNull() ?: return null
         return KotlinNamingPolicy.Default.toTypeIdentifier(last.ident.toString(), allowRawAbi = rawAbiMode)
     }
 
@@ -1126,7 +1129,10 @@ private class CrateAbiSessionScanner(
                     }
                 is SynType.Path -> {
                     if (u.qself != null) return null
-                    val lastSeg = u.path.segments.toList().lastOrNull() ?: return null
+                    val lastSeg =
+                        u.path.segments
+                            .toList()
+                            .lastOrNull() ?: return null
                     val lastRaw = lastSeg.cleanIdent()
                     val args =
                         (lastSeg.arguments as? PathArguments.AngleBracketed)
@@ -1320,7 +1326,12 @@ private class CrateAbiSessionScanner(
                             declaredTraitSubpkgs["$curSubpkg.$traitKt"]
                                 ?: declaredTraitSubpkgs[traitKt]
                                 ?: curSubpkg
-                        if (traitDecl.generics.params.toList().isNotEmpty()) continue
+                        if (traitDecl.generics.params
+                                .toList()
+                                .isNotEmpty()
+                        ) {
+                            continue
+                        }
                         if (traitDefaultlessAssocTypes["$traitSubpkg.$traitKt"]?.isNotEmpty() == true ||
                             traitDefaultlessAssocTypes[traitKt]?.isNotEmpty() == true
                         ) {
