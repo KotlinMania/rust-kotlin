@@ -2028,11 +2028,12 @@ internal class RustItemHeaderTokenScanner(
                                 arg.singleOrNull() is TokenTree.Literal || c.identAt(0) in setOf("true", "false") -> null
                                 c.size >= 2 && c.punctCharAt(1) == '=' -> null
                                 else ->
-                                    RustTypeSliceInspector(arg).mapFieldTypeQuick(
-                                        rawAbiMode = rawAbiMode,
-                                        selfOwnerKt = ownerKt,
-                                        subpkg = subpkg,
-                                    ) ?: ""
+                                    RustTypeSliceInspector(arg)
+                                        .mapFieldTypeQuick(
+                                            rawAbiMode = rawAbiMode,
+                                            selfOwnerKt = ownerKt,
+                                            subpkg = subpkg,
+                                        ).orEmpty()
                             }
                         }
                 }.orEmpty()
