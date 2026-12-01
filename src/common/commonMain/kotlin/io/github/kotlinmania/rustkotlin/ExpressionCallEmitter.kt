@@ -374,10 +374,21 @@ internal class CallLoweringContext(
         val derefTargetTy =
             expectedParamSimpleType
                 ?: paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
-        return if (derefTargetTy != null && effectivePtrKind == null) {
-            emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)
+        val finalCoerced =
+            if (derefTargetTy != null && effectivePtrKind == null) {
+                emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)
+            } else {
+                coerced
+            }
+        val argInferredTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim()
+        val expectsStringFromBuilder =
+            derefTargetTy in setOf("String", "CharSequence", "List<UByte>") ||
+                rawCallSegs.takeLast(2) == listOf("CString", "new") ||
+                rawCallSegs.takeLast(2) == listOf("CString", "from_vec_unchecked")
+        return if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
+            "$finalCoerced.toString()"
         } else {
-            coerced
+            finalCoerced
         }
     }
 

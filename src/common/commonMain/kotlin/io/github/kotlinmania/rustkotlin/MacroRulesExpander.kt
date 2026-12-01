@@ -233,6 +233,29 @@ private fun itemDeclarationKey(item: Item): String? =
         else -> null
     }
 
+internal fun rewriteBodylessExternFnSemisToEmptyBlocks(tokens: TokenStream): TokenStream {
+    val out = ArrayList<TokenTree>()
+    var seenFn = false
+    for (tt in tokens.toList()) {
+        when {
+            tt is TokenTree.Ident && tt.value.toString().removePrefix("r#") == "fn" -> {
+                seenFn = true
+                out += tt
+            }
+            tt is TokenTree.Group && tt.value.delimiter() == Delimiter.Brace && seenFn -> {
+                seenFn = false
+                out += tt
+            }
+            tt is TokenTree.Punct && tt.value.asChar() == ';' && seenFn -> {
+                seenFn = false
+                out += TokenTree.Group(Group(Delimiter.Brace, TokenStream.fromTokenTrees(emptyList())))
+            }
+            else -> out += tt
+        }
+    }
+    return TokenStream.fromTokenTrees(out)
+}
+
 private fun implItemDeclarationKey(item: ImplItem): String? =
     when (item) {
         is ImplItem.Fn -> "fn:${item.sig.ident}"
@@ -1196,29 +1219,6 @@ internal class MacroRulesFileExpander(
 
     private fun propagateOuterAttrsToImplItems(outerAttrs: List<Attribute>, expanded: List<ImplItem>): List<ImplItem> =
         propagateOuterAttrs(outerAttrs, expanded, ::implItemHasDocOnlyCfg) { item, extra -> item.withPrependedAttributes(extra) }
-
-    private fun rewriteBodylessExternFnSemisToEmptyBlocks(tokens: TokenStream): TokenStream {
-        val out = ArrayList<TokenTree>()
-        var seenFn = false
-        for (tt in tokens.toList()) {
-            when {
-                tt is TokenTree.Ident && tt.value.toString().removePrefix("r#") == "fn" -> {
-                    seenFn = true
-                    out += tt
-                }
-                tt is TokenTree.Group && tt.value.delimiter() == Delimiter.Brace && seenFn -> {
-                    seenFn = false
-                    out += tt
-                }
-                tt is TokenTree.Punct && tt.value.asChar() == ';' && seenFn -> {
-                    seenFn = false
-                    out += TokenTree.Group(Group(Delimiter.Brace, TokenStream.fromTokenTrees(emptyList())))
-                }
-                else -> out += tt
-            }
-        }
-        return TokenStream.fromTokenTrees(out)
-    }
 
     private fun collectTransitiveWrapperSpansForItem(item: Item): List<Span> {
         val ownSpans = collectHeaderSourceSpans(item)

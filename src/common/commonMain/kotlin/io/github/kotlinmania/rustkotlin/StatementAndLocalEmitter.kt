@@ -1064,13 +1064,27 @@ internal fun KotlinJ2KEmitter.isExplicitControlFlowJump(expr: Expr): Boolean =
         else -> false
     }
 
+internal fun KotlinJ2KEmitter.shouldPropagateEnclosingReturnAsParseTarget(
+    expr: Expr,
+    enclosingReturn: String?,
+): Boolean {
+    val unwrapped = unwrapParenOrGroupExpr(expr)
+    val enclosingPairOrTriple =
+        enclosingReturn.asKotlinRenderedType()?.headPath in setOf("Pair", "Triple", "kotlin.Pair", "kotlin.Triple")
+    return unwrapped is Expr.Macro ||
+        unwrapped is Expr.Cast ||
+        unwrapped is Expr.Tuple ||
+        (enclosingPairOrTriple && (unwrapped is Expr.If || unwrapped is Expr.Match || unwrapped is Expr.BlockExpr)) ||
+        containsTaggedCoreOptionType(enclosingReturn)
+}
+
 internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, selfTypeName: String?): String {
     val retNumKind = currentEnclosingReturnRenderedType?.let(this::resolveNumericKind)
     val savedTailOk = currentTailExpectsUnitResultOk
     val savedParseTarget = currentExpectedParseTargetType
     currentTailExpectsUnitResultOk = (rustResultOkPayloadType(currentEnclosingReturnRenderedType) == "Unit")
     if (currentExpectedParseTargetType == null &&
-        (unwrapParenOrGroupExpr(expr) is Expr.Macro || unwrapParenOrGroupExpr(expr) is Expr.Cast || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+        shouldPropagateEnclosingReturnAsParseTarget(expr, currentEnclosingReturnRenderedType)
     ) {
         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
     }

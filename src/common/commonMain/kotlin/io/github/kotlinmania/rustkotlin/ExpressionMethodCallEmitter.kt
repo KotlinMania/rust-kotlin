@@ -1916,7 +1916,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 inferredRecvOwnerSimple != null &&
                     (
                         method in emitter.inspector.instanceMethodsByType[inferredRecvOwnerSimple].orEmpty() ||
-                            emitter.sameFileUniqueImplMethod(inferredRecvOwnerSimple, rawMethod) != null
+                            emitter
+                                .sameFileUniqueImplMethod(inferredRecvOwnerSimple, rawMethod)
+                                ?.first
+                                ?.sig
+                                ?.hasSelfReceiver() == true
                     )
             val derefTarget =
                 if (!directReceiverMethod && inferredRecvOwnerSimple != null) {
@@ -1954,7 +1958,25 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     false
                 }
-            if (derefTraitHasMethod) "$receiver.deref().$method$typeArgs($args)" else "$receiver.$method$typeArgs($args)"
+            val derefConcreteHasMethod =
+                if (!derefTraitHasMethod && derefTarget != null && derefTp == null) {
+                    val targetOwner = derefTarget.headKotlinTypePath()
+                    targetOwner.isNotEmpty() &&
+                        targetOwner != inferredRecvOwnerSimple &&
+                        (
+                            method in emitter.inspector.instanceMethodsByType[targetOwner].orEmpty() ||
+                                emitter
+                                    .sameFileUniqueImplMethod(targetOwner, rawMethod)
+                                    ?.first
+                                    ?.sig
+                                    ?.hasSelfReceiver() == true ||
+                                emitter.scopedAbiKeysForRenderedType(targetOwner).any { "$it.$method" in emitter.headerContext.crateFnReturnTypes } ||
+                                "$targetOwner.$method" in emitter.headerContext.crateFnReturnTypes
+                        )
+                } else {
+                    false
+                }
+            if (derefTraitHasMethod || derefConcreteHasMethod) "$receiver.deref().$method$typeArgs($args)" else "$receiver.$method$typeArgs($args)"
         }
     val finalMethodCall = if (method == "zip") "($callRendered)" else callRendered
     return if (methodSubslicePre.isEmpty()) {

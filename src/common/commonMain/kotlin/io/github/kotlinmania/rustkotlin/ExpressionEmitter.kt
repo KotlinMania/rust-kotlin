@@ -484,7 +484,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val savedInLocalInit = inLocalInitializerPosition
                     inLocalInitializerPosition = false
                     if (currentExpectedParseTargetType == null &&
-                        (unwrapParenOrGroupExpr(retArg) is Expr.Macro || unwrapParenOrGroupExpr(retArg) is Expr.Cast || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+                        shouldPropagateEnclosingReturnAsParseTarget(retArg, currentEnclosingReturnRenderedType)
                     ) {
                         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
                     }

@@ -1208,4 +1208,142 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "sliceFromRawPartsMut<Item>")
         assertContains(kt, "Helper<UInt>(")
     }
+
+    @Test
+    fun batch2fLocalForeignRetClosureOptionRetDerefAndConcreteDerefLowering() {
+        val rust =
+            """
+            use core::ffi::c_void;
+            use core::marker::PhantomData;
+            use core::ops::Deref;
+
+            pub type CFStringRef = *mut c_void;
+            pub type Boolean = u8;
+
+            pub struct MyStruct(pub u32);
+            pub fn take_const(p: *const c_void) {}
+
+            pub fn check_local_extern_and_closure(flag: bool) -> MyStruct {
+                extern "C" {
+                    fn get_cf() -> CFStringRef;
+                    fn get_bool() -> Boolean;
+                }
+                let cf = unsafe { get_cf() };
+                take_const(cf);
+                let ok = unsafe { get_bool() };
+                let _nz = ok != 0;
+                let getter = |pick: bool| {
+                    if !pick {
+                        return None;
+                    }
+                    Some(MyStruct(7))
+                };
+                getter(flag).expect("expected MyStruct")
+            }
+
+            pub trait Retainable {
+                fn retain(&self);
+            }
+
+            pub struct Retained<T: ?Sized>(PhantomData<T>);
+            impl<T> Retained<T> {
+                pub fn retain(raw: *mut T) -> *mut T {
+                    raw
+                }
+            }
+            impl<T: ?Sized> Deref for Retained<T> {
+                type Target = T;
+                fn deref(&self) -> &T {
+                    loop {}
+                }
+            }
+            impl<T: Retainable> Retained<T> {
+                pub fn clone_it(&self) {
+                    let _ = self.retain();
+                }
+            }
+
+            pub struct AnyObject;
+            impl AnyObject {
+                pub fn cls(&self) -> u32 {
+                    1
+                }
+            }
+            pub struct Exception(pub AnyObject);
+            impl Deref for Exception {
+                type Target = AnyObject;
+                fn deref(&self) -> &AnyObject {
+                    &self.0
+                }
+            }
+            impl Exception {
+                pub fn check_cls(&self) -> u32 {
+                    self.cls()
+                }
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "(cf).asConstPtr()")
+        assertContains(kt, "0u.toUByte()")
+        assertContains(kt, "getter(flag) ?: error(\"expected MyStruct\")")
+        assertContains(kt, "this.deref().retain()")
+        assertContains(kt, "this.deref().cls()")
+    }
+
+    @Test
+    fun batch2fMallocSliceDropStringBuilderCStringTuplePairAndCrossFileSpecLowering() {
+        val customHeader =
+            stdHeader.copy(
+                crateFnGenericLiftingSpecs =
+                    mapOf(
+                        "Retained.fromRaw" to
+                            FnGenericLiftingSpec(
+                                formalTypeParams = listOf("T"),
+                                liftedAssocs = emptyList(),
+                                valueArity = 1,
+                                strippedPointerParamTypeParams = listOf(0 to "T"),
+                            ),
+                    ),
+            )
+        val rust =
+            """
+            use core::fmt::Write;
+            use core::ptr::NonNull;
+            use std::ffi::CString;
+
+            pub struct MallocSlice<T> {
+                ptr: NonNull<[T]>,
+            }
+            impl<T> MallocSlice<T> {
+                pub unsafe fn drop_slice(&mut self) {
+                    core::ptr::drop_in_place(self.ptr.as_ptr());
+                }
+            }
+
+            pub fn format_cstring(tag: &str) -> CString {
+                let mut types = format!("a{}", tag);
+                write!(&mut types, "b").unwrap();
+                CString::new(types).unwrap()
+            }
+
+            pub fn ret_pair(flag: bool, p: NonNull<u8>, q: NonNull<u8>) -> (Option<NonNull<u8>>, Option<NonNull<u8>>) {
+                if flag {
+                    (Some(p), Some(q))
+                } else {
+                    (None, None)
+                }
+            }
+
+            pub struct Item;
+            pub fn call_cross_file_spec(p: *mut Item) {
+                let _ = Retained::from_raw(p);
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), customHeader)
+        assertContains(kt, "dropInPlace<List<T>>")
+        assertContains(kt, "CString.new(types.toString())")
+        assertContains(kt, "Pair(p, q)")
+        assertFalse("Option.Some<" in kt, "Tuple Option elements should lower to nullable Pair(p, q):\n$kt")
+        assertContains(kt, "Retained.fromRaw<Item>(p)")
+    }
 }

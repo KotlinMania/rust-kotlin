@@ -1,6 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Ident
+import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Block
@@ -1234,6 +1235,47 @@ internal class CrateSymbolInspector(
         val ownerName = extractSimpleSelfOwnerTypeName(i.selfType, i.generics)
         val implHasTypeParams = i.generics.typeParamIdentNames().isNotEmpty()
         val implConsts = i.generics.kotlinConstParamNames()
+
+        fun recordImplFn(implItem: ImplItem.Fn) {
+            if (ownerName == null || isDocOnlyCfgAttribute(implItem.attrs)) return
+            val fnKt = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
+            val typedInputs = implItem.sig.inputs.filterIsInstance<FnArg.Typed>()
+            val valueArity = typedInputs.size
+            val fnConsts = implItem.sig.generics.kotlinConstParamNames()
+            val implParamList = i.generics.params.toList()
+            val fnGen = implItem.sig.generics
+            val fnParamList = fnGen.params.toList()
+            val combinedConstDecls = (implParamList + fnParamList).filterIsInstance<GenericParam.ConstParam>()
+            if (implItem.sig.inputs.firstOrNull() is FnArg.Receiver) {
+                instanceMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                if (fnConsts.isNotEmpty() || implConsts.isNotEmpty()) {
+                    val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
+                    val spec = QuadImplConstSpec(ownerName, fnKt, valueArity, fnConsts, implConsts, arrBindings)
+                    pendingImplMethodConsts += spec
+                    pendingImplChecks += i to spec
+                }
+            } else {
+                companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                val combinedConsts = (implConsts + fnConsts).distinct()
+                if (combinedConsts.isNotEmpty()) {
+                    val assocKey = "$ownerName.$fnKt"
+                    fnConstParamNames.putIfAbsentKey(assocKey, valueArity to combinedConsts)
+                    val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
+                    if (arrBindings.isNotEmpty()) {
+                        fnConstArrayParamBindings.putIfAbsentKey(assocKey, arrBindings)
+                    }
+                }
+            }
+            val fnHasTypeParams = implItem.sig.hasTypeParams()
+            val out = implItem.sig.output
+            if (!implHasTypeParams && !fnHasTypeParams && out is ReturnType.TypeReturn) {
+                if ((ownerName to fnKt) !in implMethodReturnSynTypes) {
+                    implMethodReturnSynTypes[ownerName to fnKt] = out.ty
+                    implMethodOwnerSynTypes[ownerName to fnKt] = i.selfType
+                }
+            }
+        }
+
         for (implItem in i.items) {
             if (implItem is ImplItem.AssocType) {
                 val assocName = rustTypeIdentToKotlin(implItem.ident.toString())
@@ -1254,42 +1296,17 @@ internal class CrateSymbolInspector(
                 if (isBuiltinAssocType) continue
                 associatedTypeDecls.putIfAbsentKey(assocName, AssocTypeDecl(implItem.ty, i.generics))
             } else if (implItem is ImplItem.Fn && ownerName != null) {
-                if (isDocOnlyCfgAttribute(implItem.attrs)) continue
-                val fnKt = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
-                val typedInputs = implItem.sig.inputs.filterIsInstance<FnArg.Typed>()
-                val valueArity = typedInputs.size
-                val fnConsts = implItem.sig.generics.kotlinConstParamNames()
-                val implParamList = i.generics.params.toList()
-                val fnGen = implItem.sig.generics
-                val fnParamList = fnGen.params.toList()
-                val combinedConstDecls = (implParamList + fnParamList).filterIsInstance<GenericParam.ConstParam>()
-                if (implItem.sig.inputs.firstOrNull() is FnArg.Receiver) {
-                    instanceMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
-                    if (fnConsts.isNotEmpty() || implConsts.isNotEmpty()) {
-                        val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
-                        val spec = QuadImplConstSpec(ownerName, fnKt, valueArity, fnConsts, implConsts, arrBindings)
-                        pendingImplMethodConsts += spec
-                        pendingImplChecks += i to spec
-                    }
-                } else {
-                    companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
-                    val combinedConsts = (implConsts + fnConsts).distinct()
-                    if (combinedConsts.isNotEmpty()) {
-                        val assocKey = "$ownerName.$fnKt"
-                        fnConstParamNames.putIfAbsentKey(assocKey, valueArity to combinedConsts)
-                        val arrBindings = extractConstArrayParamBindings(combinedConstDecls, typedInputs, typeAliasTargets)
-                        if (arrBindings.isNotEmpty()) {
-                            fnConstArrayParamBindings.putIfAbsentKey(assocKey, arrBindings)
-                        }
-                    }
-                }
-                val fnHasTypeParams = implItem.sig.hasTypeParams()
-                val out = implItem.sig.output
-                if (!implHasTypeParams && !fnHasTypeParams && out is ReturnType.TypeReturn) {
-                    if ((ownerName to fnKt) !in implMethodReturnSynTypes) {
-                        implMethodReturnSynTypes[ownerName to fnKt] = out.ty
-                        implMethodOwnerSynTypes[ownerName to fnKt] = i.selfType
-                    }
+                recordImplFn(implItem)
+            } else if (implItem is ImplItem.Macro && ownerName != null) {
+                val macName =
+                    implItem.mac.path
+                        .lastIdentText()
+                        ?.removePrefix("r#")
+                if (macName != null && macName in activeRules().implExternMethodMacroRulesByName) {
+                    SynAstFragmentParser
+                        .parseNormalizedImplItems(rewriteBodylessExternFnSemisToEmptyBlocks(implItem.mac.tokens.clone()))
+                        ?.filterIsInstance<ImplItem.Fn>()
+                        ?.forEach(::recordImplFn)
                 }
             }
         }

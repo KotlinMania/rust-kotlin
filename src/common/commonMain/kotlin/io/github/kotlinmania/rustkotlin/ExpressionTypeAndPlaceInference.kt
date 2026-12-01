@@ -381,6 +381,52 @@ private class ExprTypeInferenceEngine(
         return if (tail != null && tail.semiToken == null) emitter.inferExprRenderedType(tail.expr, selfTypeName) else null
     }
 
+    private fun inferClosureType(expr: Expr.Closure): String? {
+        val retType =
+            when (val out = expr.output) {
+                is ReturnType.TypeReturn -> emitter.renderType(out.ty, selfTypeName).trim()
+                is ReturnType.Default -> {
+                    val candidates = mutableListOf<String>()
+                    var hasNull = false
+
+                    fun recordReturnExpr(retExpr: Expr) {
+                        val unwrapped = emitter.unwrapParenOrGroupExpr(retExpr)
+                        if (emitter.isStdlibOptionNoneExpr(unwrapped, inspector.hasLocalNoneVariant) ||
+                            (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.lastIdentText() == "None")
+                        ) {
+                            hasNull = true
+                            return
+                        }
+                        val rendered = emitter.inferExprRenderedType(retExpr, selfTypeName)?.trim() ?: return
+                        if (rendered.endsWith("?")) hasNull = true
+                        candidates += rendered
+                    }
+
+                    val bodyExpr = expr.body
+                    val returnVisitor =
+                        object : ScopedBlockAstVisitor(skipNestedClosures = true) {
+                            override fun visitExprReturn(e: Expr.Return) {
+                                e.expr?.let(::recordReturnExpr)
+                            }
+                        }
+                    returnVisitor.visitExpr(bodyExpr)
+                    if (bodyExpr is Expr.BlockExpr) {
+                        val tail = bodyExpr.block.stmts.lastOrNull() as? Stmt.ExprStmt
+                        if (tail != null && tail.semiToken == null) recordReturnExpr(tail.expr)
+                    } else {
+                        recordReturnExpr(bodyExpr)
+                    }
+                    val retBase =
+                        candidates.firstOrNull { it !in setOf("Unit", "Nothing", "Nothing?", "Any?") }
+                            ?: candidates.firstOrNull()
+                            ?: return null
+                    if (hasNull && !retBase.endsWith("?")) "$retBase?" else retBase
+                }
+            }.takeIf { it.isNotEmpty() } ?: return null
+        val paramsPlaceholder = List(expr.inputs.len()) { "Any?" }.joinToString(", ")
+        return "($paramsPlaceholder) -> $retType"
+    }
+
     private fun inferLoopBreakValueType(block: Block): String? {
         var foundBreakExpr: Expr? = null
         val visitor =
@@ -546,6 +592,7 @@ private class ExprTypeInferenceEngine(
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
             }
             is Expr.Tuple -> inferTupleType(expr)
+            is Expr.Closure -> inferClosureType(expr)
             is Expr.Array -> {
                 val elemTy = expr.elems.toList().firstNotNullOfOrNull { emitter.inferExplicitArrayElementRenderedType(it, selfTypeName) }
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
@@ -846,6 +893,40 @@ private class ExprTypeInferenceEngine(
         }
 
         fun resolveDeclaredOrCrateFnRet(ktFn: String, rawFn: String): String? {
+            for (item in emitter.activeLocalBlockItems) {
+                when {
+                    item is Item.Fn && !itemHasDocOnlyCfg(item) -> {
+                        val cleanDecl =
+                            item.sig.ident
+                                .toString()
+                                .removePrefix("r#")
+                        if (cleanDecl == rawFn || rustFunctionIdentToKotlin(cleanDecl) == ktFn) {
+                            val out = item.sig.output
+                            if (out is ReturnType.TypeReturn) {
+                                return emitter.renderType(out.ty, selfTypeName)
+                            }
+                        }
+                    }
+                    item is Item.ForeignMod && !itemHasDocOnlyCfg(item) -> {
+                        for (foreign in item.items) {
+                            if (foreign !is ForeignItem.Fn || foreignItemHasDocOnlyCfg(foreign)) continue
+                            val cleanDecl =
+                                foreign.sig.ident
+                                    .toString()
+                                    .removePrefix("r#")
+                            if (cleanDecl == rawFn ||
+                                rustFunctionIdentToKotlin(cleanDecl) == ktFn ||
+                                emitter.activeLocalForeignFnRenames[cleanDecl] == ktFn
+                            ) {
+                                val out = foreign.sig.output
+                                if (out is ReturnType.TypeReturn) {
+                                    return emitter.renderType(out.ty, selfTypeName)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             val synRet = inspector.topLevelFnReturnSynTypes[rawFn] ?: inspector.topLevelFnReturnSynTypes[ktFn]
             if (synRet != null) {
                 val prevExtern = emitter.inExternAbiSignature

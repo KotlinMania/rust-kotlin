@@ -464,6 +464,16 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                 )
             }
         }
+    if (qualifier != null) {
+        val rawOwner = qualifier.substringAfterLast('.')
+        val ownerSimple = if (rawOwner == "Self") selfTypeName?.headKotlinTypePath() else rawOwner
+        if (ownerSimple != null) {
+            for (ownerKey in scopedAbiKeysForRenderedType(ownerSimple)) {
+                headerContext.crateFnGenericLiftingSpecs["$ownerKey.$simple"]?.let { return it }
+            }
+            headerContext.crateFnGenericLiftingSpecs["$ownerSimple.$simple"]?.let { return it }
+        }
+    }
     for (key in scopedAbiKeysForRenderedType(plainCalleeBase)) {
         headerContext.crateFnGenericLiftingSpecs[key]?.let { return it }
     }
@@ -559,6 +569,56 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                         "DoubleArray" -> return "Double"
                         "BooleanArray" -> return "Boolean"
                         "String" -> return "UByte"
+                    }
+                }
+                inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)?.let { return it }
+            }
+        }
+        is Expr.Call -> {
+            val fnPath = (unwrapParenOrGroupExpr(unwrapped.func) as? Expr.Path)?.takeIf { it.qself == null }
+            val segs =
+                fnPath
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    .orEmpty()
+            val lastSeg = segs.lastOrNull()
+            val rawCallName = lastSeg?.cleanIdent()
+            if (segs.size == 1 && rawCallName != null) {
+                val ktCallName = rustFunctionIdentToKotlin(rawCallName)
+                val targetFn =
+                    file.items.filterIsInstance<Item.Fn>().firstOrNull { fn ->
+                        !itemHasDocOnlyCfg(fn) &&
+                            fn.sig.ident
+                                .toString()
+                                .removePrefix("r#")
+                                .let { it == rawCallName || rustFunctionIdentToKotlin(it) == ktCallName }
+                    }
+                val out = targetFn?.sig?.output
+                if (out is ReturnType.TypeReturn) {
+                    val extracted = extractPointeeRenderedFromSynType(out.ty, selfTypeName)
+                    if (extracted != null) {
+                        val formalParams =
+                            targetFn.sig.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .map { rustTypeIdentToKotlin(it.ident.toString()) }
+                        val explicitAngleArgs =
+                            (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                ?.args
+                                ?.toList()
+                                ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let { ty -> renderType(ty, selfTypeName).trim() } }
+                                .orEmpty()
+                        val idx = formalParams.indexOf(extracted)
+                        if (idx >= 0 && idx < explicitAngleArgs.size) {
+                            val substituted = explicitAngleArgs[idx]
+                            if (substituted.isNotEmpty() && substituted != "CVoid" && substituted != "*" && substituted != "Any?") {
+                                return substituted
+                            }
+                        }
+                        if (idx < 0 || extracted in activeTypeParamNames) {
+                            return extracted
+                        }
                     }
                 }
             }

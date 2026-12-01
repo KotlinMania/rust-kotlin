@@ -1297,7 +1297,7 @@ private class KotlinFileImportSynthesizer(
             }
         }
         if (emitter.aliasedUnderlyingSelfCalls.isNotEmpty()) {
-            val fallbackPkg = projNs ?: headerContext.packageName.nonBlankNormalizedNs()
+            val fallbackPkg = headerContext.packageName.nonBlankNormalizedNs() ?: projNs
             for ((aliasKt, targetSpec) in emitter.aliasedUnderlyingSelfCalls) {
                 val fqcn = if ('.' in targetSpec) targetSpec else fallbackPkg?.let { "$it.$targetSpec" }
                 if (fqcn != null) {
