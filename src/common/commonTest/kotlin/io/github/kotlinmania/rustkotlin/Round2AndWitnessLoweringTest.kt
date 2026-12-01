@@ -625,7 +625,7 @@ class Round2AndWitnessLoweringTest {
                         let _ = Wrap::<Item>::retain_ptr(ptr);
                         match Tagged::<ConcreteTag>::make(e) {
                             Tagged::Empty(_) => 1,
-                            Tagged::Pair(_, _) => 2,
+                            Tagged::Pair(_, x) => { let _ = x; 2 }
                         }
                     }
                     """.trimIndent(),
