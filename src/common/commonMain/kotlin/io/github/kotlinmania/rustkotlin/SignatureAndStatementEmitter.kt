@@ -1524,8 +1524,7 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
     rawMethod: String,
 ): Triple<Signature, Block, Generics>? {
     sameFileUniqueImplMethod(ownerSimple, rawMethod)?.let { (fnItem, generics) ->
-        val blk = fnItem.block
-        if (blk != null) return Triple(fnItem.sig, blk, generics)
+        return Triple(fnItem.sig, fnItem.block, generics)
     }
     val traitMatches = mutableListOf<Triple<TraitItem.Fn, Item.Trait, Block>>()
     for (traitDecl in sameFileNestedItems(file.items).filterIsInstance<Item.Trait>()) {
