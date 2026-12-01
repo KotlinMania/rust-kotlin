@@ -541,7 +541,11 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     when (head) {
                         "List", "MutableList", "ArrayList", "Slice", "MutableSlice", "Array", "Vec", "Box" ->
                             if (cleanRecv.endsWith(">")) {
-                                return cleanRecv.substringAfter('<').dropLast(1).trim().takeIf { it.isNotEmpty() && it != "*" }
+                                return cleanRecv
+                                    .substringAfter('<')
+                                    .dropLast(1)
+                                    .trim()
+                                    .takeIf { it.isNotEmpty() && it != "*" }
                             }
                         "UByteArray" -> return "UByte"
                         "ByteArray" -> return "Byte"
@@ -620,7 +624,11 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                         val cleanTarget = target.removeSuffix("?").trim()
                         val targetHead = cleanTarget.substringBefore('<').substringAfterLast('.')
                         if (targetHead in setOf("List", "MutableList", "ArrayList", "Slice", "MutableSlice") && cleanTarget.endsWith(">")) {
-                            cleanTarget.substringAfter('<').dropLast(1).trim().takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+                            cleanTarget
+                                .substringAfter('<')
+                                .dropLast(1)
+                                .trim()
+                                .takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
                         } else {
                             inferEmptyListElementTypeFromReturn(cleanTarget)
                         }

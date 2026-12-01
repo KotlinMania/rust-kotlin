@@ -862,8 +862,11 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                         structTypeParams.any { tp -> !fieldTypes.any { synTypeReferencesIdentOutsideErased(it, tp) } }
                 if (hasErasedTypeParam) {
                     val explicitAngleArgs =
-                        (expr.path.segments.last()?.arguments as? PathArguments.AngleBracketed)
-                            ?.args
+                        (
+                            expr.path.segments
+                                .last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
                             ?.toList()
                             ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let { ty -> renderType(ty, selfTypeName) } }
                             .orEmpty()
@@ -873,13 +876,11 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                             ?.trim()
                             ?.takeIf {
                                 it.substringBefore('<').substringAfterLast('.') == ctorBase && it.endsWith(">")
-                            }
-                            ?.let { target ->
+                            }?.let { target ->
                                 KotlinTokenWalker
                                     .splitTopLevelCommaList(target.substringAfter('<').dropLast(1))
                                     .map { it.trim() }
-                            }
-                            .orEmpty()
+                            }.orEmpty()
                     val resolvedArgs =
                         when {
                             explicitAngleArgs.size == structTypeParams.size -> explicitAngleArgs
@@ -910,7 +911,10 @@ private fun synTypeReferencesIdentOutsideErased(
             when (t) {
                 is SynType.Ptr -> return
                 is SynType.Path -> {
-                    val last = t.path.segments.last()?.cleanIdent()
+                    val last =
+                        t.path.segments
+                            .last()
+                            ?.cleanIdent()
                     if (last == "PhantomData" || last == "NonNull") return
                 }
                 else -> Unit

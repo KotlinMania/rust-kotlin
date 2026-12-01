@@ -539,7 +539,12 @@ internal class CallLoweringContext(
                 return rule.witnessMethods.flatMap { collectForwardedWitnesses(it, renderedArgList) }
             }
         }
-        val segs = plainFuncPath?.path?.segments?.toList().orEmpty()
+        val segs =
+            plainFuncPath
+                ?.path
+                ?.segments
+                ?.toList()
+                .orEmpty()
         val targetSeg =
             when {
                 segs.size == 1 -> segs[0]
