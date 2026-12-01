@@ -1413,6 +1413,14 @@ private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
         ) {
             return "$hasherState = 31 * $hasherState + (${ctx.receiver}).hashCode()"
         }
+        if (hasherState == null &&
+            ctx.rawMethod == "hash" &&
+            ctx.renderedValueArgs.size == 1 &&
+            ctx.typeArgs.isEmpty() &&
+            ctx.emitter.currentStandaloneImplTraitPath?.lastIdentText() == "Hash"
+        ) {
+            return "(${ctx.receiver}).hashCode()"
+        }
         return null
     }
 }

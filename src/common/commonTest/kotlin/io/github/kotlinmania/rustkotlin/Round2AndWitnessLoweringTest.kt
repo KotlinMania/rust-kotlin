@@ -2023,6 +2023,7 @@ class Round2AndWitnessLoweringTest {
             impl NSObj {
                 pub fn hash(&self) -> usize { 1 }
             }
+            pub fn take_nsobj(_x: &NSObj) {}
             pub trait NSObjectProtocol {
                 fn description(&self) -> Retained<NSObj> {
                     Retained(NSObj)
@@ -2036,13 +2037,12 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val protoRs =
             """
-            use crate::nsobj::{NSObj, NSObjectProtocol};
+            use crate::nsobj::{NSObj, NSObjectProtocol, take_nsobj};
             impl core::hash::Hash for NSObj {
-                fn hash<H>(&self, _state: &mut H) {
-                    let _ = self.hash();
+                fn hash<H>(&self, state: &mut H) {
+                    self.hash().hash(state);
                 }
             }
-            pub fn take_nsobj(_x: &NSObj) {}
             pub fn check_proto(r: &NSObj) -> usize {
                 let desc = r.description();
                 take_nsobj(&desc);
@@ -2069,6 +2069,12 @@ class Round2AndWitnessLoweringTest {
                     }
                 }
             }
+            pub trait Extend<A> {
+                fn extend<I: IntoIterator<Item = A>>(&mut self, iter: I);
+            }
+            impl<T, A> Extend<A> for Retained<T> {
+                fn extend<I: IntoIterator<Item = A>>(&mut self, _iter: I) {}
+            }
             """.trimIndent()
 
         val metadata =
@@ -2089,6 +2095,9 @@ class Round2AndWitnessLoweringTest {
                 projectNamespace = "io.github.kotlinmania.crate",
                 rootProjectNamespace = "io.github.kotlinmania.crate",
                 packageName = "io.github.kotlinmania.crate",
+                crateSymbolPackages = metadata.symbolPackages,
+                crateFnParamSimpleTypes = metadata.fnParamSimpleTypes,
+                crateCrossFileTraitImpls = metadata.crossFileTraitImpls,
                 crateFnAstRegistryKey = metadata.fnAstRegistryKey,
                 crateTraitAstRegistryKey = metadata.traitAstRegistryKey,
                 crateCompanionExtensionSubpackages = metadata.companionExtensionSubpackages,
@@ -2127,6 +2136,7 @@ class Round2AndWitnessLoweringTest {
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.proto"),
             )
         assertContains(protoKt, "NSObj.hashHash(")
+        assertContains(protoKt, "hashCode()")
         assertContains(protoKt, "desc.deref()")
         assertContains(protoKt, "r.hash()")
 
@@ -2138,5 +2148,10 @@ class Round2AndWitnessLoweringTest {
         assertContains(writebackKt, "fun <T> Retained<T>?.intoArgNullable(")
         assertContains(writebackKt, "thisRef.intoArgNullable()")
         assertFalse("underlyingIntoArg" in writebackKt, writebackKt)
+        assertContains(writebackKt, "Iterable<A>")
+        assertTrue(
+            writebackKt.lines().any { "Retained<T>.extend(" in it && "A" in it },
+            writebackKt,
+        )
     }
 }

@@ -1792,13 +1792,14 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                     earlyExit = true
                 }
             }
+            val unstrippedSelfTokens = KotlinTokenWalker(selfTypeRendered).collectFilteredIdentifiers().toSet()
             val strippedSelfTokens = KotlinTokenWalker(PhantomRawPointerTypeStripper.strip(selfTypeRendered)).collectFilteredIdentifiers().toSet()
             erasedImplTypeParams =
                 item.generics.params
                     .toList()
                     .filterIsInstance<GenericParam.TypeParam>()
                     .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
-                    .filterTo(linkedSetOf()) { it !in strippedSelfTokens }
+                    .filterTo(linkedSetOf()) { it in unstrippedSelfTokens && it !in strippedSelfTokens }
             filteredImplGenerics = filterErasedImplGenerics(item.generics, erasedImplTypeParams)
             useFilteredForItem =
                 if (!earlyExit && erasedImplTypeParams.isNotEmpty() && traitPath != null && closureRecv == null) {
