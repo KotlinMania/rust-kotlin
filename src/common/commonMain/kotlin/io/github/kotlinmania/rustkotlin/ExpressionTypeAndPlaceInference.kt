@@ -1502,6 +1502,11 @@ private class ExprTypeInferenceEngine(
                 return emitter.renderType(retSyn, selfTypeName = recvTy)
             }
         }
+        emitter.sameFileUniqueMethodWitnessTarget(ownerKt, rawMethod)?.first?.let { sig ->
+            extractReturnSynType(sig.output)?.let { retSyn ->
+                return emitter.renderType(retSyn, selfTypeName = recvTy)
+            }
+        }
         return null
     }
 
@@ -2074,6 +2079,10 @@ internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
     }
     val candidateTraits = linkedSetOf<String>()
     candidateTraits.addAll(candidateImplTraits)
+    candidateTraits.addAll(headerContext.crateOwnerImplementedTraits[canonicalOwner].orEmpty())
+    for (scopedKey in scopedAbiKeysForRenderedType(canonicalOwner)) {
+        candidateTraits.addAll(headerContext.crateOwnerImplementedTraits[scopedKey].orEmpty())
+    }
     candidateTraits.addAll(currentTypeParamTraitBounds[ownerKt].orEmpty())
     if (canonicalOwner in traitByName) candidateTraits += canonicalOwner
     for (traitKt in candidateTraits) {

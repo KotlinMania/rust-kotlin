@@ -1466,7 +1466,35 @@ private class TypeParamWitnessAnalyzer(
                             val methodTarget =
                                 emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, lastSeg.cleanIdent())
                             if (methodTarget != null) {
-                                propagateMethodCallWitnesses(ownerSimple, lastSeg.cleanIdent(), emptyList(), e.args.toList())
+                                val isUfcsTraitCall =
+                                    methodTarget.first.inputs.firstOrNull() is FnArg.Receiver &&
+                                        e.args.size == methodTarget.first.inputs.size
+                                val callArgs = if (isUfcsTraitCall) e.args.toList().drop(1) else e.args.toList()
+                                val ufcsRecvOwnerSimple =
+                                    if (isUfcsTraitCall) {
+                                        val firstArg = e.args.firstOrNull()
+                                        val firstArgIdent =
+                                            firstArg
+                                                ?.let(emitter::unwrapParenOrGroupExpr)
+                                                ?.let { it as? Expr.Path }
+                                                ?.takeIf { it.qself == null }
+                                                ?.path
+                                                ?.singleSegment()
+                                                ?.cleanIdent()
+                                        (
+                                            firstArgIdent?.let { localRenderedTypes[rustValueIdentToKotlin(it)] }
+                                                ?: firstArg?.let { emitter.inferExprRenderedType(it, selfTypeName) }
+                                        )?.removeSuffix("?")
+                                            ?.simpleKotlinTypeName()
+                                    } else {
+                                        null
+                                    }
+                                propagateMethodCallWitnesses(
+                                    ownerSimple = ufcsRecvOwnerSimple ?: ownerSimple,
+                                    rawMethod = lastSeg.cleanIdent(),
+                                    explicitTypeArgs = emptyList(),
+                                    callArgs = callArgs,
+                                )
                             } else if (penultClean.firstOrNull()?.isLowerCase() == true) {
                                 emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
                                     val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }
@@ -2290,8 +2318,18 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                             "$mappedKt.$constIdent"
                         } else {
                             val ktMethod = rustMethodIdentToKotlin(ws.rawMethodName)
-                            val arity = ws.kotlinFnType.substringBefore("->").count { it == ':' }
-                            if (arity == 0) "{ $mappedKt.$ktMethod() }" else null
+                            val fnParamsStr =
+                                ws.kotlinFnType
+                                    .substringAfter('(')
+                                    .substringBeforeLast(") ->")
+                                    .trim()
+                            val arity = if (fnParamsStr.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).size
+                            if (arity == 0) {
+                                registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
+                                "{ $mappedKt.$ktMethod() }"
+                            } else {
+                                null
+                            }
                         }
                     } else {
                         null
@@ -2414,6 +2452,7 @@ internal fun KotlinJ2KEmitter.disambiguateReceiverTraitImplFnName(
     traitPath: Path,
     fnName: String,
     selfSynType: SynType?,
+    selfTypeName: String? = null,
 ): String {
     val lastSeg = traitPath.segments.last()
     val angleList = (lastSeg?.arguments as? PathArguments.AngleBracketed)?.args?.toList()
@@ -2429,9 +2468,45 @@ internal fun KotlinJ2KEmitter.disambiguateReceiverTraitImplFnName(
             traitArgSuffix.isEmpty() &&
                 (unwrappedSelf is SynType.Ptr || unwrappedSelf is SynType.Tuple || unwrappedSelf is SynType.Slice) ->
                 "From${describeSynTypeForDisambiguation(unwrappedSelf)}"
+            traitArgSuffix.isEmpty() && selfTypeName?.trim()?.endsWith("?") == true -> "Nullable"
             else -> ""
         }
     return "$fnName$traitArgSuffix$selfArrSuffix"
+}
+
+internal fun blockCallsSelfSameNameMethodOrUfcs(
+    block: Block,
+    rawMethodName: String,
+): Boolean {
+    val cleanTarget = rawMethodName.removePrefix("r#")
+    val visitor =
+        object : ScopedPredicateAstVisitor() {
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                if (e.method.cleanIdent() == cleanTarget) {
+                    val recv = unwrapExprParens(e.receiver)
+                    if (recv is Expr.Path && recv.qself == null && recv.path.isIdent("self")) {
+                        markMatched()
+                        return
+                    }
+                }
+                super.visitExprMethodCall(e)
+            }
+
+            override fun visitExprCall(e: Expr.Call) {
+                val fnPath = (unwrapExprParens(e.func) as? Expr.Path)?.path
+                val fnSegs = fnPath?.segments?.toList().orEmpty()
+                if (fnSegs.size >= 2 && fnSegs.last().cleanIdent() == cleanTarget) {
+                    val firstArg = e.args.firstOrNull()?.let(::unwrapExprParens)
+                    if (firstArg is Expr.Path && firstArg.qself == null && firstArg.path.isIdent("self")) {
+                        markMatched()
+                        return
+                    }
+                }
+                super.visitExprCall(e)
+            }
+        }
+    visitor.visitBlock(block)
+    return visitor.matched
 }
 
 private fun KotlinJ2KEmitter.blockCallsSameAritySelfMethod(
@@ -2816,7 +2891,10 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                         !traitKt.equals(fnName, ignoreCase = true) &&
                         selfBase !in activeTypeParamNames &&
                         fnBlock != null &&
-                        blockCallsSameAritySelfMethod(fnBlock, rawFnName, inputs.size - 1)
+                        (
+                            blockCallsSameAritySelfMethod(fnBlock, rawFnName, inputs.size - 1) ||
+                                (traitKt == "Hash" && rawFnName == "hash" && blockCallsSelfSameNameMethodOrUfcs(fnBlock, rawFnName))
+                        )
                     ) {
                         effectiveFnName = "$fnName$traitKt"
                     }
@@ -2869,7 +2947,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         val disambiguated =
             when {
                 asTopLevelExtension && hasReceiver && standaloneTraitPath != null ->
-                    disambiguateReceiverTraitImplFnName(standaloneTraitPath, effectiveFnName, standaloneSelfSynType)
+                    disambiguateReceiverTraitImplFnName(standaloneTraitPath, effectiveFnName, standaloneSelfSynType, selfTypeName)
                 !asTopLevelExtension && attachedTraitPath != null && !currentAttachedImplIsRefSelf ->
                     disambiguateTraitArgCollisionFnName(effectiveFnName, attachedTraitPath)
                 else -> effectiveFnName

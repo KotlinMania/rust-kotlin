@@ -353,10 +353,31 @@ private class MethodCallLoweringContext(
     }
 
     fun prepareEvaluatedCallArguments() {
+        val rawRecvTyForNull =
+            (emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.trim()
+        val isNullableRecvForDisambig =
+            !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
+                taggedOptionPayloadType(rawRecvTyForNull) == null &&
+                (
+                    rawRecvTyForNull?.endsWith("?") == true ||
+                        emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName)
+                )
+        val nullableNonNullType =
+            rawRecvTyForNull?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: localOrInferredRecvTy
+        val collidingNullableMethod =
+            if (isNullableRecvForDisambig && nullableNonNullType != null) {
+                emitter.resolveCollidingNullableStandaloneTraitMethod(nullableNonNullType, rawMethod)
+            } else {
+                null
+            }
         val isEscapedDoubleUnderscoreSelfCall =
-            rawMethod.startsWith("__") && rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName
+            collidingNullableMethod == null &&
+                rawMethod.startsWith("__") &&
+                rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName
         method =
             when {
+                collidingNullableMethod != null -> collidingNullableMethod
                 isEscapedDoubleUnderscoreSelfCall -> resolveEscapedDoubleUnderscoreSelfCall()
                 cleanMethod == "assume_init" -> "assumeInit"
                 cleanMethod == "assume_init_read" -> "assumeInitRead"
@@ -2088,6 +2109,47 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     } else {
         "run { ${methodSubslicePre.joinToString("; ")}; val subCall0 = $finalMethodCall; ${methodSubslicePost.joinToString("; ")}; subCall0 }"
     }
+}
+
+private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(
+    recvNonNullRenderedType: String,
+    rawMethod: String,
+): String? {
+    val recvNonNullHead =
+        recvNonNullRenderedType
+            .trim()
+            .removeSuffix("?")
+            .trim()
+            .headKotlinTypePath()
+    if (recvNonNullHead.isEmpty() || recvNonNullHead in inspector.attachableTypeNames) return null
+    val ktMethod = rustMethodIdentToKotlin(rawMethod)
+    var seenNonNull = false
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        val traitPath = impl.traitPath?.path ?: continue
+        val hasMatchingFn =
+            impl.items.any { implItem ->
+                implItem is ImplItem.Fn &&
+                    implItem.sig.hasSelfReceiver() &&
+                    rustMethodIdentToKotlin(
+                        implItem.sig.ident
+                            .toString()
+                            .removePrefix("r#"),
+                    ) == ktMethod
+            }
+        if (!hasMatchingFn) continue
+        val renderedSelf =
+            withGenericParamScope(impl.generics) {
+                renderType(impl.selfType, null).trim()
+            }
+        if (renderedSelf.removeSuffix("?").trim().headKotlinTypePath() != recvNonNullHead) continue
+        if (!renderedSelf.endsWith("?")) {
+            seenNonNull = true
+        } else if (seenNonNull) {
+            return disambiguateReceiverTraitImplFnName(traitPath, ktMethod, impl.selfType, renderedSelf)
+        }
+    }
+    return null
 }
 
 private fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(

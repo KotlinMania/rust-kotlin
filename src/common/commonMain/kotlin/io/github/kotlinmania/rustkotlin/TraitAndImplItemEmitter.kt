@@ -9,6 +9,7 @@ import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.FnArgList
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.GenericParamList
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
@@ -27,9 +28,11 @@ import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.WherePredicateList
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 import io.github.kotlinmania.syn.token.Brace
+import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Paren
 import io.github.kotlinmania.syn.token.RArrow
 
@@ -1704,6 +1707,39 @@ internal fun KotlinJ2KEmitter.extractFnTraitClosureReceiver(item: Item.Impl): Pa
     return null
 }
 
+private fun KotlinJ2KEmitter.filterErasedImplGenerics(
+    generics: Generics,
+    erasedTpNames: Set<String>,
+): Generics {
+    if (erasedTpNames.isEmpty()) return generics
+    val filteredParams = GenericParamList()
+    for (gp in generics.params.toList()) {
+        if (gp is GenericParam.TypeParam && rustTypeIdentToKotlin(gp.ident.cleanIdent()) in erasedTpNames) {
+            continue
+        }
+        filteredParams.push(gp) { Comma.default() }
+    }
+    val oldWhere = generics.whereClause
+    val filteredWhere =
+        if (oldWhere != null) {
+            val keptPreds = WherePredicateList()
+            for (pred in oldWhere.predicates.toList()) {
+                val drop =
+                    pred is WherePredicate.TypePredicate &&
+                        renderType(pred.boundedTy, null).headKotlinTypePath() in erasedTpNames
+                if (!drop) keptPreds.push(pred) { Comma.default() }
+            }
+            if (keptPreds.isEmpty()) null else oldWhere.copy(predicates = keptPreds)
+        } else {
+            null
+        }
+    return if (filteredParams.isEmpty() && filteredWhere == null) {
+        Generics()
+    } else {
+        generics.copy(params = filteredParams, whereClause = filteredWhere)
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     item: Item.Impl,
     indent: String,
@@ -1734,10 +1770,15 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
             }
         }
     return try {
+        var selfTypeRendered = ""
+        val traitPath = item.traitPath?.path
+        val standaloneTraitKt = traitPath?.lastKotlinTypeName()
+        var earlyExit = false
+        var useFilteredForItem: List<Boolean> = emptyList()
+        var erasedImplTypeParams: Set<String> = emptySet()
+        var filteredImplGenerics = item.generics
         withGenericParamScope(item.generics) {
-            val selfTypeRendered = if (closureRecv != null) "(${closureRecv.second})" else renderType(item.selfType, selfTypeName = null)
-            val traitPath = item.traitPath?.path
-            val standaloneTraitKt = traitPath?.lastKotlinTypeName()
+            selfTypeRendered = if (closureRecv != null) "(${closureRecv.second})" else renderType(item.selfType, selfTypeName = null)
             if (standaloneTraitKt != null && lookupDeclaredTraitAst(standaloneTraitKt) != null &&
                 selfTypeRendered in collectGenericTypeParamNames(item.generics)
             ) {
@@ -1747,85 +1788,125 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                             b.maybe == null &&
                             b.path.lastKotlinTypeName() == standaloneTraitKt
                     }
-                if (alreadyImplementsTrait) return@withGenericParamScope ""
+                if (alreadyImplementsTrait) {
+                    earlyExit = true
+                }
             }
-            val renderedMembers = mutableListOf<String>()
-            ImplBlockMemberEmitter(
-                emitter = this,
-                selfTypeName = selfTypeRendered,
-                ownerGenerics = item.generics,
-                implGenerics = item.generics,
-                indent = indent,
-                isLocalItem = isLocalItem,
-                asTopLevelExtension = true,
-                routeStaticsAndConstsToCompanion = false,
-                instanceMembers = renderedMembers,
-                instanceSignatures = scopeSignatures,
-            ).emitItems(item.items)
-            if (!isLocalItem && traitPath != null && closureRecv == null && standaloneTraitKt != null) {
-                val selfBase = selfTypeRendered.simpleKotlinTypeName()
-                val rawSelfUnwrapped = unwrapSynType(item.selfType)
-                val isExternalConcreteReceiver =
-                    selfBase.isNotEmpty() &&
-                        selfBase !in inspector.declaredTypeNames &&
-                        selfBase !in collectGenericTypeParamNames(item.generics) &&
-                        selfBase !in KOTLIN_JVM_VALUE_TYPES &&
-                        selfBase !in setOf("Unit", "Any", "String") &&
-                        (rawSelfUnwrapped is SynType.Ptr || (rawSelfUnwrapped is SynType.Path && rawSelfUnwrapped.qself == null))
-                if (isExternalConcreteReceiver) {
-                    val traitDecl = lookupDeclaredTraitAst(standaloneTraitKt, traitPath)
-                    if (traitDecl != null) {
-                        val explicitMethodNames =
-                            item.items
-                                .filterIsInstance<ImplItem.Fn>()
-                                .mapTo(hashSetOf()) { it.sig.cleanFnName() }
-                        val selfTokens = KotlinTokenWalker(selfTypeRendered).collectFilteredIdentifiers().toSet()
-                        val hasErasedImplTypeParams =
-                            item.generics.params
-                                .toList()
-                                .filterIsInstance<GenericParam.TypeParam>()
-                                .any { gp ->
-                                    val ktTp = rustTypeIdentToKotlin(gp.ident.cleanIdent())
-                                    ktTp !in selfTokens
-                                }
-                        val synthDefaultFns =
-                            traitDecl.items
-                                .filterIsInstance<TraitItem.Fn>()
-                                .filter { tItem ->
-                                    tItem.default != null &&
-                                        !traitItemHasDocOnlyCfg(tItem) &&
-                                        tItem.sig.hasSelfReceiver() &&
-                                        tItem.sig.cleanFnName() !in explicitMethodNames
-                                }.map { tItem ->
-                                    ImplItem.Fn(
-                                        attrs = tItem.attrs,
-                                        vis = Visibility.Inherited,
-                                        modifiers = tItem.modifiers,
-                                        sig = tItem.sig,
-                                        block = tItem.default!!,
-                                    )
-                                }
-                        if (synthDefaultFns.isNotEmpty()) {
-                            val synthGenerics = if (hasErasedImplTypeParams) Generics() else item.generics
-                            withGenericParamScope(synthGenerics) {
+            val strippedSelfTokens = KotlinTokenWalker(PhantomRawPointerTypeStripper.strip(selfTypeRendered)).collectFilteredIdentifiers().toSet()
+            erasedImplTypeParams =
+                item.generics.params
+                    .toList()
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    .filterTo(linkedSetOf()) { it !in strippedSelfTokens }
+            filteredImplGenerics = filterErasedImplGenerics(item.generics, erasedImplTypeParams)
+            useFilteredForItem =
+                if (!earlyExit && erasedImplTypeParams.isNotEmpty() && traitPath != null && closureRecv == null) {
+                    item.items.map { implItem ->
+                        if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem)) {
+                            false
+                        } else {
+                            val previewOut = mutableListOf<String>()
+                            val previewSigs = linkedMapOf<String, Int>()
+                            withSignatureInspectionDefScope {
                                 ImplBlockMemberEmitter(
                                     emitter = this,
                                     selfTypeName = selfTypeRendered,
-                                    ownerGenerics = synthGenerics,
-                                    implGenerics = synthGenerics,
+                                    ownerGenerics = item.generics,
+                                    implGenerics = item.generics,
                                     indent = indent,
                                     isLocalItem = isLocalItem,
                                     asTopLevelExtension = true,
                                     routeStaticsAndConstsToCompanion = false,
-                                    instanceMembers = renderedMembers,
-                                    instanceSignatures = scopeSignatures,
-                                ).emitItems(synthDefaultFns)
+                                    instanceMembers = previewOut,
+                                    instanceSignatures = previewSigs,
+                                ).emitItems(listOf(implItem))
                             }
+                            val strippedPreview = PhantomRawPointerTypeStripper.strip(previewOut.joinToString("\n"))
+                            val sigParamStart = strippedPreview.indexOf('(')
+                            val tail = if (sigParamStart >= 0) strippedPreview.substring(sigParamStart) else strippedPreview
+                            val usedTokens = KotlinTokenWalker(tail).collectFilteredIdentifiers().toSet()
+                            erasedImplTypeParams.none { it in usedTokens }
+                        }
+                    }
+                } else {
+                    List(item.items.size) { false }
+                }
+        }
+        if (earlyExit) return ""
+        val renderedMembers = mutableListOf<String>()
+        for ((idx, implItem) in item.items.withIndex()) {
+            val activeGen = if (useFilteredForItem[idx]) filteredImplGenerics else item.generics
+            withGenericParamScope(activeGen) {
+                ImplBlockMemberEmitter(
+                    emitter = this,
+                    selfTypeName = selfTypeRendered,
+                    ownerGenerics = activeGen,
+                    implGenerics = activeGen,
+                    indent = indent,
+                    isLocalItem = isLocalItem,
+                    asTopLevelExtension = true,
+                    routeStaticsAndConstsToCompanion = false,
+                    instanceMembers = renderedMembers,
+                    instanceSignatures = scopeSignatures,
+                ).emitItems(listOf(implItem))
+            }
+        }
+        if (!isLocalItem && traitPath != null && closureRecv == null && standaloneTraitKt != null) {
+            val selfBase = selfTypeRendered.simpleKotlinTypeName()
+            val rawSelfUnwrapped = unwrapSynType(item.selfType)
+            val isExternalConcreteReceiver =
+                selfBase.isNotEmpty() &&
+                    selfBase !in inspector.declaredTypeNames &&
+                    selfBase !in collectGenericTypeParamNames(item.generics) &&
+                    selfBase !in KOTLIN_JVM_VALUE_TYPES &&
+                    selfBase !in setOf("Unit", "Any", "String") &&
+                    (rawSelfUnwrapped is SynType.Ptr || (rawSelfUnwrapped is SynType.Path && rawSelfUnwrapped.qself == null))
+            if (isExternalConcreteReceiver) {
+                val traitDecl = lookupDeclaredTraitAst(standaloneTraitKt, traitPath)
+                if (traitDecl != null) {
+                    val explicitMethodNames =
+                        item.items
+                            .filterIsInstance<ImplItem.Fn>()
+                            .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+                    val synthDefaultFns =
+                        traitDecl.items
+                            .filterIsInstance<TraitItem.Fn>()
+                            .filter { tItem ->
+                                tItem.default != null &&
+                                    !traitItemHasDocOnlyCfg(tItem) &&
+                                    tItem.sig.hasSelfReceiver() &&
+                                    tItem.sig.cleanFnName() !in explicitMethodNames
+                            }.map { tItem ->
+                                ImplItem.Fn(
+                                    attrs = tItem.attrs,
+                                    vis = Visibility.Inherited,
+                                    modifiers = tItem.modifiers,
+                                    sig = tItem.sig,
+                                    block = tItem.default!!,
+                                )
+                            }
+                    if (synthDefaultFns.isNotEmpty()) {
+                        withGenericParamScope(filteredImplGenerics) {
+                            ImplBlockMemberEmitter(
+                                emitter = this,
+                                selfTypeName = selfTypeRendered,
+                                ownerGenerics = filteredImplGenerics,
+                                implGenerics = filteredImplGenerics,
+                                indent = indent,
+                                isLocalItem = isLocalItem,
+                                asTopLevelExtension = true,
+                                routeStaticsAndConstsToCompanion = false,
+                                instanceMembers = renderedMembers,
+                                instanceSignatures = scopeSignatures,
+                            ).emitItems(synthDefaultFns)
                         }
                     }
                 }
             }
-            if (!isLocalItem && traitPath != null && closureRecv == null) {
+        }
+        if (!isLocalItem && traitPath != null && closureRecv == null) {
+            withGenericParamScope(item.generics) {
                 renderedMembers +=
                     synthesizeConditionalTraitImplCapability(
                         item = item,
@@ -1835,11 +1916,11 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                         scopeSignatures = scopeSignatures,
                     )
             }
-            if (implComments.isNotBlank()) {
-                if (renderedMembers.isNotEmpty()) renderedMembers[0] = "$implComments\n${renderedMembers[0]}" else renderedMembers += implComments
-            }
-            renderedMembers.joinToString("\n\n")
         }
+        if (implComments.isNotBlank()) {
+            if (renderedMembers.isNotEmpty()) renderedMembers[0] = "$implComments\n${renderedMembers[0]}" else renderedMembers += implComments
+        }
+        renderedMembers.joinToString("\n\n")
     } finally {
         currentImplAssocTypes = prevAssocTypes
         currentStandaloneImplTraitPath = prevStandaloneTraitPath

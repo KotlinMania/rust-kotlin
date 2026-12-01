@@ -1525,11 +1525,21 @@ private class CrateAbiSessionScanner(
                                             val hasRecv = memberItem.sig.inputs.any { it is FnArg.Receiver }
                                             if (rawTrait != null && !hasRecv && rawTrait !in standaloneCompanionTraits) continue
                                             explicitMethodRawNames += memberItem.sig.cleanFnName()
+                                            val rawFn = memberItem.sig.cleanFnName()
                                             val ktFn = rustFunctionIdentToKotlin(memberItem.sig.ident.toString())
-                                            companionExtensionSubpackages.getOrPut("$cOwnerKt.$ktFn") { mutableListOf() }.let { list ->
+                                            val effectiveKtFn =
+                                                if (rawTrait == "Hash" &&
+                                                    rawFn == "hash" &&
+                                                    blockCallsSelfSameNameMethodOrUfcs(memberItem.block, rawFn)
+                                                ) {
+                                                    "${ktFn}Hash"
+                                                } else {
+                                                    ktFn
+                                                }
+                                            companionExtensionSubpackages.getOrPut("$cOwnerKt.$effectiveKtFn") { mutableListOf() }.let { list ->
                                                 if (curSubpkg !in list) list += curSubpkg
                                             }
-                                            if (hasRecv) instanceMethodKeys += "$cOwnerKt.$ktFn"
+                                            if (hasRecv) instanceMethodKeys += "$cOwnerKt.$effectiveKtFn"
                                         }
                                         is ImplItem.Const -> {
                                             if (implItemHasDocOnlyCfg(memberItem)) continue
@@ -1722,6 +1732,22 @@ private class CrateAbiSessionScanner(
 
         entries.forEachIndexed { fileIdx, (rootSubpkg, file, splitMods) ->
             collectImpls(fileIdx, file.items, rootSubpkg, splitMods)
+        }
+        if (!rawAbiMode && crossFileTraitImpls.isNotEmpty()) {
+            for (spec in crossFileTraitImpls.values.flatten().distinct()) {
+                val traitDecl =
+                    declaredTraitAsts["${spec.traitSubpkg}.${spec.traitSimpleName}"]
+                        ?: declaredTraitAsts[spec.traitSimpleName]
+                        ?: continue
+                for (tItem in traitDecl.items) {
+                    if (tItem !is TraitItem.Fn) continue
+                    val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                    val extKey = "${spec.ownerSimpleName}.$ktFn"
+                    val list = companionExtensionSubpackages[extKey] ?: continue
+                    list.remove(spec.implSubpkg)
+                    if (list.isEmpty()) companionExtensionSubpackages.remove(extKey)
+                }
+            }
         }
     }
 

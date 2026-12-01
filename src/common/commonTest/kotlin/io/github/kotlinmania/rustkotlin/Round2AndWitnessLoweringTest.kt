@@ -1978,4 +1978,159 @@ class Round2AndWitnessLoweringTest {
         assertContains(callerKt, "ptr.sendMessage")
         assertContains(callerKt, "Unit.ENCODINGS")
     }
+
+    @Test
+    fun batch2lCrossFileNoSpuriousExtImportErasedPtrGenericsUfcsWitnessesHashShadowAndWriteback() {
+        val helperRs =
+            """
+            pub struct ParseObj;
+            pub trait HelperExt {
+                fn helper(&self) -> usize;
+            }
+            impl HelperExt for ParseObj {
+                fn helper(&self) -> usize { 1 }
+            }
+            """.trimIndent()
+        val parseRs =
+            """
+            use crate::encode::helper::{HelperExt, ParseObj};
+            pub fn call_helper(p: &ParseObj) -> usize {
+                p.helper()
+            }
+            """.trimIndent()
+        val recvRs =
+            """
+            pub trait Message {}
+            pub unsafe trait MessageReceiver {
+                unsafe fn send_super_message(&self, sel: usize) -> usize;
+            }
+            impl<T: Message> MessageReceiver for *const T {
+                unsafe fn send_super_message(&self, sel: usize) -> usize { sel }
+            }
+            pub fn forward_super<T: MessageReceiver>(obj: &T, sel: usize) -> usize {
+                unsafe { MessageReceiver::send_super_message(&*obj, sel) }
+            }
+            """.trimIndent()
+        val nsobjRs =
+            """
+            pub struct NSObj;
+            pub struct Retained<T>(pub T);
+            impl NSObj {
+                pub fn hash(&self) -> usize { 1 }
+            }
+            impl core::hash::Hash for NSObj {
+                fn hash(&self) -> usize {
+                    self.hash()
+                }
+            }
+            pub trait NSObjectProtocol {
+                fn description(&self) -> Retained<NSObj>;
+            }
+            impl NSObjectProtocol for NSObj {
+                fn description(&self) -> Retained<NSObj> {
+                    Retained(NSObj)
+                }
+            }
+            impl<T> core::ops::Deref for Retained<T> {
+                type Target = T;
+                fn deref(&self) -> &T { &self.0 }
+            }
+            """.trimIndent()
+        val protoRs =
+            """
+            use crate::nsobj::{NSObj, NSObjectProtocol};
+            pub fn take_nsobj(_x: &NSObj) {}
+            pub fn check_proto<P: NSObjectProtocol>(obj: &P, r: &NSObj) -> usize {
+                let desc = obj.description();
+                take_nsobj(&desc);
+                r.hash()
+            }
+            """.trimIndent()
+        val writebackRs =
+            """
+            use crate::nsobj::Retained;
+            pub trait ConvertArg {
+                fn __into_arg(self) -> usize;
+            }
+            impl<T> ConvertArg for &mut Retained<T> {
+                fn __into_arg(self) -> usize { 1 }
+            }
+            impl<T> ConvertArg for &mut Option<Retained<T>> {
+                fn __into_arg(self) -> usize {
+                    match self {
+                        Some(this_ref) => this_ref.__into_arg(),
+                        None => 0,
+                    }
+                }
+            }
+            """.trimIndent()
+
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                sources =
+                    listOf(
+                        "io.github.kotlinmania.crate.encode.helper" to helperRs,
+                        "io.github.kotlinmania.crate.encode.parse" to parseRs,
+                        "io.github.kotlinmania.crate.recv" to recvRs,
+                        "io.github.kotlinmania.crate.nsobj" to nsobjRs,
+                        "io.github.kotlinmania.crate.proto" to protoRs,
+                        "io.github.kotlinmania.crate.writeback" to writebackRs,
+                    ),
+                splitModuleRoots = true,
+            )
+        val baseHeader =
+            FileHeaderContext(
+                projectNamespace = "io.github.kotlinmania.crate",
+                rootProjectNamespace = "io.github.kotlinmania.crate",
+                packageName = "io.github.kotlinmania.crate",
+                crateFnAstRegistryKey = metadata.fnAstRegistryKey,
+                crateTraitAstRegistryKey = metadata.traitAstRegistryKey,
+                crateCompanionExtensionSubpackages = metadata.companionExtensionSubpackages,
+                cratePointerTraitConstDelegations = metadata.pointerTraitConstDelegations,
+                crateInstanceMethodKeys = metadata.instanceMethodKeys,
+                crateOwnerImplementedTraits = metadata.ownerImplementedTraits,
+                crateDerefTargetSpecs = metadata.derefTargetSpecs,
+                crateFnReturnTypes = metadata.fnReturnTypes,
+            )
+
+        val parseKt =
+            translateRustSourceToKotlin(
+                recognizeRust(parseRs),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.encode.parse"),
+            )
+        assertFalse("import io.github.kotlinmania.crate.encode.helper.helper" in parseKt, parseKt)
+
+        val recvKt =
+            translateRustSourceToKotlin(
+                recognizeRust(recvRs),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.recv"),
+            )
+        assertContains(recvKt, "fun ConstPtr.sendSuperMessage(")
+        assertFalse("fun <T : Message> ConstPtr.sendSuperMessage(" in recvKt, recvKt)
+        assertContains(recvKt, "sendSuperMessageFn(")
+
+        val nsobjKt =
+            translateRustSourceToKotlin(
+                recognizeRust(nsobjRs),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.nsobj"),
+            )
+        assertContains(nsobjKt, "fun hashHash(")
+
+        val protoKt =
+            translateRustSourceToKotlin(
+                recognizeRust(protoRs),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.proto"),
+            )
+        assertContains(protoKt, "desc.deref()")
+        assertContains(protoKt, "r.hash()")
+
+        val writebackKt =
+            translateRustSourceToKotlin(
+                recognizeRust(writebackRs),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.writeback"),
+            )
+        assertContains(writebackKt, "fun <T> Retained<T>?.intoArgNullable(")
+        assertContains(writebackKt, "thisRef.intoArgNullable()")
+        assertFalse("underlyingIntoArg" in writebackKt, writebackKt)
+    }
 }

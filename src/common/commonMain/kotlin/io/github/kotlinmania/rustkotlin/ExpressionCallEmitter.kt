@@ -550,7 +550,48 @@ internal class CallLoweringContext(
         }
         if (isUfcsTraitReceiverCall) {
             val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
-            val restArgs = renderedArgList.drop(1).joinToString(", ")
+            val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
+            if (recvOwnerSimple != null && methodBase.isNotEmpty()) {
+                emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$methodBase")
+            }
+            val rawMethodName =
+                plainFuncPath
+                    ?.path
+                    ?.segments
+                    ?.lastOrNull()
+                    ?.cleanIdent() ?: methodBase
+            val explicitMethodSynTypeArgs =
+                (
+                    plainFuncPath
+                        ?.path
+                        ?.segments
+                        ?.lastOrNull()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { it.type }
+                    .orEmpty()
+            val methodWitnessTarget =
+                recvOwnerSimple?.let { emitter.sameFileUniqueMethodWitnessTarget(it, rawMethodName) }
+                    ?: emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethodName)
+            val restRenderedArgs = renderedArgList.drop(1)
+            val forwardedWitnessArgs =
+                if (methodWitnessTarget != null) {
+                    emitter.resolveForwardedWitnessArgsForSignature(
+                        calleeSig = methodWitnessTarget.first,
+                        calleeBlock = methodWitnessTarget.second,
+                        explicitTypeArgs = explicitMethodSynTypeArgs,
+                        renderedExistingArgs = restRenderedArgs,
+                        selfTypeName = selfTypeName,
+                        rawCallArgs = rawArgs.drop(1),
+                        ownerGenerics = methodWitnessTarget.third,
+                        calleeSelfTypeName = recvOwnerSimple,
+                    )
+                } else {
+                    emptyList()
+                }
+            val restArgs = (restRenderedArgs + forwardedWitnessArgs).joinToString(", ")
             return "$recvAtom.$methodPart($restArgs)"
         }
         return null
