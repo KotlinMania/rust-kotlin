@@ -1094,7 +1094,11 @@ internal fun KotlinJ2KEmitter.recordLocalClosureParamSynTypes(
     val closure = unwrapParenOrGroupExpr(initExpr) as? Expr.Closure ?: return
     val paramSynTypes =
         closure.inputs.toList().map { inputPat ->
-            (unwrapTransparentPat(inputPat) as? Pat.TypeAscription)?.ty
+            var curPat: Pat = inputPat
+            while (curPat is Pat.PatParen || curPat is Pat.Reference) {
+                curPat = if (curPat is Pat.PatParen) curPat.pat else (curPat as Pat.Reference).pat
+            }
+            (curPat as? Pat.TypeAscription)?.ty
         }
     if (paramSynTypes.any { it != null }) {
         currentLocalClosureParamSynTypes = currentLocalClosureParamSynTypes + (patText to paramSynTypes)

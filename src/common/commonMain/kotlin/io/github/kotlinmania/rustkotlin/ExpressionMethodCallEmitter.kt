@@ -1729,7 +1729,11 @@ private object UnsafeCellGetPointerRule : MethodLoweringRule() {
         if (ctx.rawMethod != "get" || ctx.renderedValueArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val emitter = ctx.emitter
         if ("UnsafeCell" in emitter.inspector.declaredTypeNames) return null
-        val recvHead = ctx.inferredRecvTy?.removeSuffix("?")?.trim()?.headKotlinTypePath() ?: return null
+        val recvHead =
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath() ?: return null
         if (recvHead != "UnsafeCell") return null
         val expected = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim() ?: return null
         val expectedHead = expected.headKotlinTypePath()
