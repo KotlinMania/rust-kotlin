@@ -1092,7 +1092,7 @@ class Round2AndWitnessLoweringTest {
                         mapOf(
                             "core" to
                                 mapOf(
-                                    "NonNull" to setOf("io.github.kotlinmania.rustlang.core.ptr.nonnull"),
+                                    "NonNull" to listOf("io.github.kotlinmania.rustlang.core.ptr.nonnull"),
                                 ),
                         ),
             )
