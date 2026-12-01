@@ -183,9 +183,32 @@ internal class CallLoweringContext(
     private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (isExternalCalleePkg) return null
-        return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
-                ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
+        calleeLookupKeys
+            .firstNotNullOfOrNull { k ->
+                emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
+                    ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
+            }?.let { return it }
+        val rawIdent =
+            (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.singleSegment()
+                ?.cleanIdent()
+        val localKt = rawIdent?.let { emitter.scopeBuilder.resolveLocalKotlinName(it) } ?: plainCalleeBase
+        val fnPtr =
+            emitter.currentTypedLocals[localKt]
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.let { emitter.synthesizedSamFnPtrByName[it] }
+                ?: return null
+        val inputs = fnPtr.inputs.toList()
+        if (inputs.size != rawArgs.size) return null
+        val prevExtern = emitter.inExternAbiSignature
+        if (fnPtr.abi != null) emitter.inExternAbiSignature = true
+        return try {
+            inputs.map { arg -> emitter.resolveNumericKind(emitter.renderType(arg.ty, selfTypeName)) }
+        } finally {
+            emitter.inExternAbiSignature = prevExtern
         }
     }
 

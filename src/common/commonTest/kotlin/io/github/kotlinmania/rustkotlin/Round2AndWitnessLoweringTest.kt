@@ -1373,15 +1373,14 @@ class Round2AndWitnessLoweringTest {
                 cb(ptr, len) != 0
             }
 
-            pub fn use_both_as_ptr(s: &[u8]) -> (*const u8, *const u8) {
-                let arr: [u8; 4] = [1, 2, 3, 4];
-                (arr.as_ptr(), s.as_ptr())
+            pub fn use_both_as_ptr(a: &str, s: &[u8]) -> (*const u8, *const u8) {
+                (a.as_ptr(), s.as_ptr())
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "fun <T> fromRaw(ptr: Long)")
+        assertContains(kt, "fun <T> fromRaw(ptr: MutPtr)")
         assertContains(kt, "Retained.fromRaw<Item>(p)")
-        assertContains(kt, "!= 0u.toUByte()")
+        assertContains(kt, "cb(ptr, len.toULong()) != 0u.toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
     }
