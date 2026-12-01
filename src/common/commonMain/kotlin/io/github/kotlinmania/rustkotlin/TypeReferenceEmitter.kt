@@ -47,6 +47,30 @@ private val ZERO_OR_NULL_POINTER_LITERALS: Set<String>
 private val KOTLIN_BUILTIN_VALUE_TYPE_NAMES: Set<String>
     get() = activeRules().words("kotlinBuiltinValueTypeNames")
 
+private val KOTLIN_STDLIB_CORE_QUALIFIED_NAMES: Set<String> =
+    setOf(
+        "String",
+        "Any",
+        "Unit",
+        "Nothing",
+        "Boolean",
+        "Byte",
+        "Short",
+        "Int",
+        "Long",
+        "UByte",
+        "UShort",
+        "UInt",
+        "ULong",
+        "Float",
+        "Double",
+        "Char",
+        "Array",
+    )
+
+private val KOTLIN_STDLIB_COLLECTIONS_QUALIFIED_NAMES: Set<String> =
+    setOf("List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Pair", "Triple")
+
 private val C_POINTER_WIDTH_UNSIGNED_TYPE_NAMES: Set<String>
     get() = activeRules().words("cPointerWidthUnsignedTypeNames")
 
@@ -797,6 +821,19 @@ internal class TypePathLoweringContext(
             } else {
                 mappedRawBaseIdent
             }
+        if (rawSegments.size == 1 &&
+            prefixQualifier.isEmpty() &&
+            externalQualifiedOverride == null &&
+            ktBaseIdent in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
+            lastSeg.arguments is PathArguments.None
+        ) {
+            val shadowedAliasTarget = emitter.inspector.typeAliasTargets[ktBaseIdent]
+            val targetLeaf = (shadowedAliasTarget?.let(::unwrapSynType) as? SynType.Path)?.path?.lastKotlinTypeName()
+            if (shadowedAliasTarget != null && targetLeaf != ktBaseIdent) {
+                return emitter.renderType(shadowedAliasTarget, selfTypeName)
+            }
+        }
         qualifyEnumVariantShadowedOuterTypeIfNeeded(ktBaseIdent)
         bindSameCrateSubpackageSymbolIfNeeded(ktBaseIdent)
 
@@ -883,6 +920,21 @@ internal class TypePathLoweringContext(
             ktBaseIdent in emitter.activeTypeParamNames ||
             rawName in PRIMITIVE_TYPE_NAMES
         ) {
+            return
+        }
+        if (ktBaseIdent in KOTLIN_STDLIB_CORE_QUALIFIED_NAMES &&
+            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
+            ktBaseIdent !in emitter.headerContext.moduleDeclaredTypeNames
+        ) {
+            externalQualifiedOverride = "kotlin.$ktBaseIdent"
+            return
+        }
+        if (ktBaseIdent in KOTLIN_STDLIB_COLLECTIONS_QUALIFIED_NAMES &&
+            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
+            ktBaseIdent !in emitter.headerContext.moduleDeclaredTypeNames
+        ) {
+            externalQualifiedOverride =
+                if (ktBaseIdent in setOf("Pair", "Triple")) "kotlin.$ktBaseIdent" else "kotlin.collections.$ktBaseIdent"
             return
         }
         val outerPkg =

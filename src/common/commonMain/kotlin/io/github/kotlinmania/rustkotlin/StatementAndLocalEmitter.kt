@@ -337,7 +337,23 @@ private class BlockEmissionScope(
                 is Item.Const -> {
                     val rawConst = stmtItem.ident.toString().removePrefix("r#")
                     if (rawConst != "_") {
-                        emitter.scopeBuilder.bindLocal(rawConst, rustConstIdentToKotlin(rawConst), stmtItem.ident.span())
+                        val ktConst = rustConstIdentToKotlin(rawConst)
+                        emitter.scopeBuilder.bindLocal(rawConst, ktConst, stmtItem.ident.span())
+                        val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
+                        if (renderedTy.isNotEmpty()) {
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (ktConst to renderedTy)
+                        }
+                    }
+                }
+                is Item.Static -> {
+                    val rawStatic = stmtItem.ident.toString().removePrefix("r#")
+                    if (rawStatic != "_") {
+                        val ktStatic = rustConstIdentToKotlin(rawStatic)
+                        emitter.scopeBuilder.bindLocal(rawStatic, ktStatic, stmtItem.ident.span())
+                        val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
+                        if (renderedTy.isNotEmpty()) {
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (ktStatic to renderedTy)
+                        }
                     }
                 }
                 else -> {}
@@ -379,6 +395,7 @@ private class BlockEmissionScope(
                     is Item.ItemType -> rustTypeIdentToKotlin(itemInStmt.ident.toString())
                     is Item.Fn -> rustFunctionIdentToKotlin(itemInStmt.sig.ident.toString())
                     is Item.Const -> rustConstIdentToKotlin(itemInStmt.ident.toString())
+                    is Item.Static -> rustConstIdentToKotlin(itemInStmt.ident.toString())
                     else -> null
                 }
             val renderedItem =
@@ -425,6 +442,7 @@ private class BlockEmissionScope(
     ) {
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
+        val prevTypedLocals = emitter.currentTypedLocals
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
         val prevLocalClosureParamTypes = emitter.currentLocalClosureParamSynTypes
         val prevSourceParameterTypes = emitter.currentSourceParameterTypes
@@ -476,6 +494,7 @@ private class BlockEmissionScope(
             emitter.currentExpectedParseTargetType = blockEntryExpectedParseTarget
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
+            emitter.currentTypedLocals = prevTypedLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
             emitter.currentLocalClosureParamSynTypes = prevLocalClosureParamTypes

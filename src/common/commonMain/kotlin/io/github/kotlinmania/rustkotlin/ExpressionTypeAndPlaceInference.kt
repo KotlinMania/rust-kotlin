@@ -462,7 +462,14 @@ private class ExprTypeInferenceEngine(
                     val uRet = unwrapSynType(localRet) as? SynType.Path
                     if (uRet?.path?.lastIdentText() == "Option") return true
                 } else if (headerContext.externalCrateNullableReturnFns.isNotEmpty()) {
-                    val importedPkg = emitter.importedSimpleNameToPkg[ktFn]
+                    val importedPkg =
+                        emitter.importedSimpleNameToPkg[ktFn]
+                            ?: scopeBuilder
+                                .resolveModuleBinding(ktFn)
+                                ?.takeIf { !it.isModuleImport }
+                                ?.importedPath
+                                ?.substringBeforeLast('.', missingDelimiterValue = "")
+                                ?.takeIf { it.isNotEmpty() }
                     if (importedPkg != null && "$importedPkg.$ktFn" in headerContext.externalCrateNullableReturnFns) {
                         return true
                     }
@@ -612,6 +619,36 @@ private class ExprTypeInferenceEngine(
                     }
             }
             return null
+        }
+        if (expr.qself == null && segs.size >= 2) {
+            val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
+            val lastRaw = segs.last().cleanIdent()
+            val penultTypeArgs =
+                (segs[segs.lastIndex - 1].arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { emitter.renderType(it.type, selfTypeName) }
+                    .orEmpty()
+            val ownerKt =
+                when {
+                    penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+                    penultRaw.isNotEmpty() && penultRaw.first().isUpperCase() -> rustTypeIdentToKotlin(penultRaw)
+                    else -> null
+                }
+            if (ownerKt != null && lastRaw.firstOrNull()?.isUpperCase() == true) {
+                val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
+                val variantKt = rustTypeIdentToKotlin(lastRaw)
+                val isKnownVariant =
+                    inspector.enumVariantsByOwner[ownerKt]?.contains(variantKt) == true ||
+                        inspector.enumVariantsByOwner[canonicalOwner]?.contains(variantKt) == true ||
+                        emitter.scopedAbiKeysForRenderedType(ownerKt).any {
+                            "$it.$variantKt" in headerContext.crateEnumVariantTypeArity
+                        }
+                if (isKnownVariant) {
+                    return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
+                }
+            }
         }
         return if (expr.qself == null && isInCoreOrRustLangScope()) {
             emitter.resolveStdlibUnitStructValueExpr(segs.map { it.cleanIdent() })?.removeSuffix("()")
@@ -819,7 +856,14 @@ private class ExprTypeInferenceEngine(
                     emitter.inExternAbiSignature = prevExtern
                 }
             }
-            val importedPkg = emitter.importedSimpleNameToPkg[ktFn]
+            val importedPkg =
+                emitter.importedSimpleNameToPkg[ktFn]
+                    ?: scopeBuilder
+                        .resolveModuleBinding(ktFn)
+                        ?.takeIf { !it.isModuleImport }
+                        ?.importedPath
+                        ?.substringBeforeLast('.', missingDelimiterValue = "")
+                        ?.takeIf { it.isNotEmpty() }
             if (importedPkg != null) {
                 headerContext.crateFnReturnTypes.entries
                     .firstOrNull { (k, _) ->
@@ -1361,21 +1405,33 @@ private class ExprTypeInferenceEngine(
         return emitter.renderType(retSyn, resolvedSelf)
     }
 
+    private fun inferTupleElemType(elem: Expr): String? =
+        emitter.inferExprRenderedType(elem, selfTypeName)
+            ?: inferNumericKind(elem)?.let(emitter::numericKindToPureTypeName)
+            ?: when ((emitter.unwrapParenOrGroupExpr(elem) as? Expr.Lit)?.lit) {
+                is Lit.Int -> "Int"
+                is Lit.Float -> "Double"
+                is Lit.Bool -> "Boolean"
+                is Lit.Str -> "String"
+                is Lit.Char -> "Char"
+                else -> null
+            }
+
     private fun inferTupleType(expr: Expr.Tuple): String? {
         val elems = expr.elems.toList()
         return when (elems.size) {
             0 -> "Unit"
-            1 -> emitter.inferExprRenderedType(elems[0], selfTypeName)
+            1 -> inferTupleElemType(elems[0])
             2 -> {
-                val t0 = emitter.inferExprRenderedType(elems[0], selfTypeName)
-                val t1 = emitter.inferExprRenderedType(elems[1], selfTypeName)
+                val t0 = inferTupleElemType(elems[0])
+                val t1 = inferTupleElemType(elems[1])
                 val pairType = if ("Pair" in inspector.declaredTypeNames) "kotlin.Pair" else "Pair"
                 if (t0 != null || t1 != null) "$pairType<${t0 ?: "Any?"}, ${t1 ?: "Any?"}>" else null
             }
             3 -> {
-                val t0 = emitter.inferExprRenderedType(elems[0], selfTypeName)
-                val t1 = emitter.inferExprRenderedType(elems[1], selfTypeName)
-                val t2 = emitter.inferExprRenderedType(elems[2], selfTypeName)
+                val t0 = inferTupleElemType(elems[0])
+                val t1 = inferTupleElemType(elems[1])
+                val t2 = inferTupleElemType(elems[2])
                 val tripleType = if ("Triple" in inspector.declaredTypeNames) "kotlin.Triple" else "Triple"
                 if (t0 != null || t1 != null || t2 != null) "$tripleType<${t0 ?: "Any?"}, ${t1 ?: "Any?"}, ${t2 ?: "Any?"}>" else null
             }

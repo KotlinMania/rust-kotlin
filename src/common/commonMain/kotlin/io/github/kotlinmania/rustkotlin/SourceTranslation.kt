@@ -520,7 +520,13 @@ internal class KotlinJ2KEmitter(
                 assocName !in implementedOrImportedTraitNames &&
                 assocName !in KOTLIN_STDLIB_SHADOWED_IMPORTS
             ) {
-                val targetType = renderType(assocDecl.ty, selfTypeName = null)
+                val targetType =
+                    renderTypeAliasRhs(
+                        rawIdent = assocName,
+                        ktName = assocName,
+                        ty = assocDecl.ty,
+                        hasTypeParams = assocDecl.generics.kotlinTypeParamNames().isNotEmpty(),
+                    )
                 if (targetType.isEmpty() || targetType == assocName) continue
                 val candidateParams = assocDecl.generics.kotlinTypeParamNames().distinct()
                 val strippedTarget = targetType.trim().removeSuffix("?")

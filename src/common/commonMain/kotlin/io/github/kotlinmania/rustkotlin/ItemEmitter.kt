@@ -554,17 +554,38 @@ internal fun KotlinJ2KEmitter.renderItemType(
         }
     }
     val rawIdent = item.ident.toString().removePrefix("r#")
+    val rhs = renderTypeAliasRhs(rawIdent = rawIdent, ktName = name, ty = item.ty, hasTypeParams = typeParams.isNotEmpty())
+    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams") {
+        inspector.declaredTypeNames.remove(name)
+        return ""
+    }
+    return KotlinDeclarationEmitter(baseIndent = indent)
+        .emitTypeAliasDeclaration(
+            leadingHeader = sb.toString(),
+            visibilityPrefix = vis,
+            name = name,
+            typeParamsSuffix = typeParams,
+            rhsType = rhs,
+        ).render()
+}
+
+internal fun KotlinJ2KEmitter.renderTypeAliasRhs(
+    rawIdent: String,
+    ktName: String,
+    ty: SynType,
+    hasTypeParams: Boolean,
+): String {
     val isFfiAlias =
         headerContext.rawAbiMode ||
-            name in inspector.ffiReferencedTypeNames ||
+            ktName in inspector.ffiReferencedTypeNames ||
             rawIdent in inspector.ffiReferencedTypeNames
     val cPointerWidthRhs =
-        if (typeParams.isEmpty()) {
-            when (extractSinglePrimitiveTargetIdent(item.ty)) {
+        if (!hasTypeParams) {
+            when (extractSinglePrimitiveTargetIdent(ty)) {
                 "usize" ->
                     if (isFfiAlias ||
                         isCPointerWidthUnsignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(name).any { headerContext.crateNumericTypeKinds[it] in setOf("U64", "U32", "U16") }
+                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("U64", "U32", "U16") }
                     ) {
                         when (activeCfgProfile.pointerWidth) {
                             64 -> "ULong"
@@ -577,7 +598,7 @@ internal fun KotlinJ2KEmitter.renderItemType(
                 "isize" ->
                     if (isFfiAlias ||
                         isCPointerWidthSignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(name).any { headerContext.crateNumericTypeKinds[it] in setOf("I64", "I32", "I16") }
+                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("I64", "I32", "I16") }
                     ) {
                         when (activeCfgProfile.pointerWidth) {
                             64 -> "Long"
@@ -592,23 +613,10 @@ internal fun KotlinJ2KEmitter.renderItemType(
         } else {
             null
         }
-    val rhs =
-        cPointerWidthRhs
-            ?: withSamHintScope(hint = "${name}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
-                renderType(item.ty, selfTypeName = name)
-            }
-    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams") {
-        inspector.declaredTypeNames.remove(name)
-        return ""
-    }
-    return KotlinDeclarationEmitter(baseIndent = indent)
-        .emitTypeAliasDeclaration(
-            leadingHeader = sb.toString(),
-            visibilityPrefix = vis,
-            name = name,
-            typeParamsSuffix = typeParams,
-            rhsType = rhs,
-        ).render()
+    return cPointerWidthRhs
+        ?: withSamHintScope(hint = "${ktName}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
+            renderType(ty, selfTypeName = ktName)
+        }
 }
 
 internal fun KotlinJ2KEmitter.renderItemFn(

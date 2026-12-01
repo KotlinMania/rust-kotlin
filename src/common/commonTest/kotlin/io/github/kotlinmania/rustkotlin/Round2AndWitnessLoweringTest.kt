@@ -806,4 +806,117 @@ class Round2AndWitnessLoweringTest {
         assertContains(extKt, "CStr.fromBytesUntilNul(part.asList())")
         assertContains(extKt, "CStr.fromBytesUntilNul(List(4) { 0u.toUByte() })")
     }
+
+    @Test
+    fun batch2cStdlibShadowingLoopUnreachableExternMacrosTupleStructFromTests() {
+        val rustSrc =
+            """
+            use alloc::string::String;
+            use core::sync::atomic::{AtomicU32, Ordering};
+
+            pub enum EncodingBox {
+                String,
+                Struct(String),
+            }
+
+            pub struct Ver {
+                pub major: u16,
+                pub minor: u8,
+            }
+
+            pub fn check_all(bytes: &[u8]) -> bool {
+                let min = if true { (11, 0) } else { (10, 12) };
+                let _v = Ver { major: min.0, minor: min.1 };
+                static CUR_VER: AtomicU32 = AtomicU32::new(0);
+                let version = CUR_VER.load(Ordering::Relaxed);
+                let _b: bool = version == 0;
+                type Boolean = u8;
+                let flag: Boolean = 0;
+                let _ = flag != 0;
+                let has_items = loop {
+                    if bytes.is_empty() {
+                        break false;
+                    }
+                    break true;
+                };
+                has_items
+            }
+            """.trimIndent()
+        val stdHeader =
+            FileHeaderContext(
+                portLintSourcePath = "batch2c.rs",
+                packageName = "io.github.kotlinmania.sample",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core", "alloc" to "io.github.kotlinmania.rustlang.alloc"),
+                externalCompanionExtensionPackages = mapOf("UByte.ENCODING" to listOf("io.github.kotlinmania.sample.enc")),
+                externalCrateFnReturnTypes = mapOf("AtomicU32.load" to "UInt"),
+            )
+        val kt = translateRustSourceToKotlin(recognizeRust(rustSrc), stdHeader)
+        assertContains(kt, "public data class Struct(public var value: kotlin.String) : EncodingBox()")
+        assertContains(kt, "Ver(major = min.first.toUShort(), minor = min.second.toUByte())")
+        assertContains(kt, "version == 0u")
+        assertContains(kt, "flag != 0u.toUByte()")
+        assertContains(kt, "error(\"unreachable\")")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    #[macro_use]
+                    mod ffi;
+                    mod verify;
+                    mod runtime;
+                    """.trimIndent(),
+                "/crate/src/ffi.rs" to
+                    """
+                    macro_rules! extern_c {
+                        { ${'$'}(${'$'}t:tt)* } => { extern "C" { ${'$'}(${'$'}t)* } };
+                    }
+                    extern_c! {
+                        pub fn get_offset(size: usize) -> isize;
+                    }
+                    """.trimIndent(),
+                "/crate/src/verify.rs" to
+                    """
+                    pub enum Inner {
+                        MethodNotFound,
+                    }
+                    pub struct VerificationError(pub Inner);
+                    impl From<Inner> for VerificationError {
+                        fn from(e: Inner) -> Self { VerificationError(e) }
+                    }
+                    """.trimIndent(),
+                "/crate/src/runtime.rs" to
+                    """
+                    use crate::ffi::get_offset;
+                    use crate::verify::{Inner, VerificationError};
+
+                    pub fn from_bytes(bytes: &[u8]) -> usize { bytes.len() }
+                    pub fn compute_offset(sz: usize) -> isize {
+                        let _ = get_offset(0);
+                        get_offset(sz)
+                    }
+                    pub fn call_slice() -> usize {
+                        let buf = [0u8; 4];
+                        let part = &buf[..2];
+                        from_bytes(part)
+                    }
+                    pub fn lookup(opt: Option<u8>) -> Result<u8, VerificationError> {
+                        let v = opt.ok_or(Inner::MethodNotFound)?;
+                        Ok(v)
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+            )
+        val runtimeKt = out.entries.first { it.key.endsWith("Runtime.kt") }.value
+        assertContains(runtimeKt, "getOffset(0uL)")
+        assertContains(runtimeKt, "getOffset(sz.toULong())")
+        assertContains(runtimeKt, ".toInt()")
+        assertContains(runtimeKt, "fromBytes(part.asList())")
+        assertContains(runtimeKt, "VerificationError.from(tryResult.errValue())")
+    }
 }

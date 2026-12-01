@@ -460,7 +460,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     } finally {
                         currentLoopBreakLabel = prevLoopLabel
                     }
-                "run $loopLabel@{\n$indent    while (true) $body\n$indent}"
+                "run $loopLabel@{\n$indent    while (true) $body\n$indent    error(\"unreachable\")\n$indent}"
             } else {
                 val body = renderBlock(expr.body, indent, selfTypeName)
                 "while (true) $body"

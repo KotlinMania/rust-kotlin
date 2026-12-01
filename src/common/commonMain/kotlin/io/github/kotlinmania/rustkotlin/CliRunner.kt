@@ -1297,6 +1297,7 @@ private fun executeTranslate(
                 cratePubUseGlobs = crateMetadata.pubUseGlobs,
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
+                crateFromImplPairs = crateMetadata.fromImplPairs,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,

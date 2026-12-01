@@ -346,7 +346,11 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         if (enclosingErrSimple != null &&
             sourceErrSimple != null &&
             enclosingErrSimple != sourceErrSimple &&
-            hasMatchingFromImplInFile(enclosingErrSimple, sourceErrSimple)
+            (
+                hasMatchingFromImplInFile(enclosingErrSimple, sourceErrSimple) ||
+                    (enclosingErrSimple to sourceErrSimple) in headerContext.crateFromImplPairs ||
+                    (enclosingErrSimple to sourceErrSimple.substringBefore('.')) in headerContext.crateFromImplPairs
+            )
         ) {
             enclosingErrSimple
         } else {

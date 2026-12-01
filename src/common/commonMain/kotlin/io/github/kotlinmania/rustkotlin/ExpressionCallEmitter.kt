@@ -777,7 +777,7 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
     if ('.' !in plainCalleeBase) return
     val ownerPart = plainCalleeBase.substringBeforeLast('.')
     val methodPart = plainCalleeBase.substringAfterLast('.')
-    if (methodPart.isEmpty()) return
+    if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return
     val extKey = "$ownerSimple.$methodPart"

@@ -1649,13 +1649,19 @@ private fun KotlinJ2KEmitter.qualifyShadowedEnclosingEnumExprPath(
     return if (!outerPkg.isNullOrEmpty()) "$outerPkg.$rendered" else rendered
 }
 
-internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String =
-    qualifyShadowedEnclosingEnumExprPath(
-        path = exprPath.path,
-        selfTypeName = selfTypeName,
-        rendered = ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath),
-        isQSelf = exprPath.qself != null,
-    )
+internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String {
+    val rendered =
+        qualifyShadowedEnclosingEnumExprPath(
+            path = exprPath.path,
+            selfTypeName = selfTypeName,
+            rendered = ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath),
+            isQSelf = exprPath.qself != null,
+        )
+    if ('.' in rendered) {
+        registerCompanionExtensionImportIfNeeded(rendered)
+    }
+    return rendered
+}
 
 internal fun KotlinJ2KEmitter.renderPathAsExpression(
     path: Path,

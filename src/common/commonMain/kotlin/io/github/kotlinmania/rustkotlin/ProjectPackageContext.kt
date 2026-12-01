@@ -649,6 +649,7 @@ public data class FileHeaderContext(
     public val cratePubUseGlobs: Map<String, List<List<String>>> = emptyMap(),
     public val crateCompanionExtensionSubpackages: Map<String, List<String>> = emptyMap(),
     public val crateDerefTargetSpecs: Map<String, CrateDerefTargetSpec> = emptyMap(),
+    public val crateFromImplPairs: Set<Pair<String, String>> = emptySet(),
 ) {
     public constructor(
         portLintSourcePath: String?,

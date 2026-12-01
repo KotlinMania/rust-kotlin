@@ -515,6 +515,7 @@ internal data class PendingModuleUse(
 
 internal class ModuleTokenTreeScanner(
     private val sink: CrateTokenScanSink,
+    private val externBlockMacroNames: Set<String> = emptySet(),
 ) {
     private val rawAbiMode: Boolean get() = sink.rawAbiMode
     private val finalStructs: Boolean get() = sink.finalStructs
@@ -615,7 +616,7 @@ internal class ModuleTokenTreeScanner(
                                 subpkg = subpkg,
                                 topLevelSplitInlineMods = topLevelSplitInlineMods,
                                 insideCEnumMacro = insideCEnumMacro || macroLeafIdent == "c_enum",
-                                insideExternBlock = insideExternBlock,
+                                insideExternBlock = insideExternBlock || (macroLeafIdent != null && macroLeafIdent in externBlockMacroNames),
                                 rawModSegs = rawModSegs,
                                 useScopeSubpkg = useScopeSubpkg,
                                 useScopeRawModSegs = useScopeRawModSegs,
