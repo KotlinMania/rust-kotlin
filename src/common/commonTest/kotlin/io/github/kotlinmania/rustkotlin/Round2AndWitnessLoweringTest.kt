@@ -2024,13 +2024,11 @@ class Round2AndWitnessLoweringTest {
                 pub fn hash(&self) -> usize { 1 }
             }
             pub trait NSObjectProtocol {
-                fn description(&self) -> Retained<NSObj>;
-            }
-            impl NSObjectProtocol for NSObj {
                 fn description(&self) -> Retained<NSObj> {
                     Retained(NSObj)
                 }
             }
+            impl NSObjectProtocol for NSObj {}
             impl<T> core::ops::Deref for Retained<T> {
                 type Target = T;
                 fn deref(&self) -> &T { &self.0 }
@@ -2045,8 +2043,8 @@ class Round2AndWitnessLoweringTest {
                 }
             }
             pub fn take_nsobj(_x: &NSObj) {}
-            pub fn check_proto<P: NSObjectProtocol>(obj: &P, r: &NSObj) -> usize {
-                let desc = obj.description();
+            pub fn check_proto(r: &NSObj) -> usize {
+                let desc = r.description();
                 take_nsobj(&desc);
                 r.hash()
             }
@@ -2118,6 +2116,11 @@ class Round2AndWitnessLoweringTest {
         assertFalse("T : Message>" in recvKt, recvKt)
         assertContains(recvKt, "obj.sendSuperMessage<A>(sel, argsCodeAVal)")
 
+        assertTrue("Retained" in metadata.derefTargetSpecs, "derefTargetSpecs=${metadata.derefTargetSpecs}")
+        assertTrue(
+            metadata.ownerImplementedTraits["NSObj"].orEmpty().contains("NSObjectProtocol"),
+            "ownerImplementedTraits=${metadata.ownerImplementedTraits}",
+        )
         val protoKt =
             translateRustSourceToKotlin(
                 recognizeRust(protoRs),
