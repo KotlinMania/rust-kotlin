@@ -927,7 +927,7 @@ class Round2AndWitnessLoweringTest {
     @Test
     fun traitImplConstCompanionImportAndSubmoduleCompanionMethodImport() {
         val splitSources =
-            listOf(
+            mapOf(
                 "/crate/src/lib.rs" to
                     """
                     pub mod encode;
