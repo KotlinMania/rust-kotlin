@@ -425,6 +425,7 @@ private class BlockEmissionScope(
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
+        val prevLocalClosureParamTypes = emitter.currentLocalClosureParamSynTypes
         val prevSourceParameterTypes = emitter.currentSourceParameterTypes
         val prevFnParamNumericKinds = emitter.currentFunctionParamNumericKinds
         val prevFnParamPointerKinds = emitter.currentFunctionParamPointerKinds
@@ -476,6 +477,7 @@ private class BlockEmissionScope(
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
+            emitter.currentLocalClosureParamSynTypes = prevLocalClosureParamTypes
             emitter.currentFunctionParamNumericKinds = prevFnParamNumericKinds
             emitter.currentFunctionParamPointerKinds = prevFnParamPointerKinds
             emitter.activeLocalBlockItems = prevLocalBlockItems
@@ -1084,6 +1086,21 @@ private fun KotlinJ2KEmitter.blockEndsWithUnconditionalDiverge(expr: Expr): Bool
     }
 }
 
+internal fun KotlinJ2KEmitter.recordLocalClosureParamSynTypes(
+    patText: String,
+    initExpr: Expr,
+) {
+    if (patText.startsWith("(") || patText == "_") return
+    val closure = unwrapParenOrGroupExpr(initExpr) as? Expr.Closure ?: return
+    val paramSynTypes =
+        closure.inputs.toList().map { inputPat ->
+            (unwrapTransparentPat(inputPat) as? Pat.TypeAscription)?.ty
+        }
+    if (paramSynTypes.any { it != null }) {
+        currentLocalClosureParamSynTypes = currentLocalClosureParamSynTypes + (patText to paramSynTypes)
+    }
+}
+
 internal fun KotlinJ2KEmitter.recordLocalInferredType(
     patText: String,
     typeAnnotation: String?,
@@ -1443,6 +1460,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
         val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
         recordLocalInferredType(patText, typeAnnotation, recordedExpr, rawRhsForRecord, selfTypeName, pat = pat)
+        recordLocalClosureParamSynTypes(patText, recordedExpr)
         val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
         return "$indent$keyword $patText$typeSuffix = $renderedBlockRhs"
     }
@@ -1587,6 +1605,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     currentAddressableLocals = currentAddressableLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
     recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat)
+    recordLocalClosureParamSynTypes(patText, initExpr)
     if (!patText.startsWith("(")) {
         if (rhs.startsWith("ArrayDeque(")) {
             currentDequeLocals = currentDequeLocals + patText

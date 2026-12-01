@@ -1311,6 +1311,8 @@ private fun executeTranslate(
                 externalCrateTupleStructArity = externalCrateMeta.tupleStructArity,
                 externalEnumVariantTypeArity = externalCrateMeta.enumVariantTypeArity,
                 externalUnitEnumVariants = externalCrateMeta.unitEnumVariants,
+                externalCompanionExtensionPackages = externalCrateMeta.companionExtensionPackages,
+                externalCrateFnReturnTypes = externalCrateMeta.fnReturnTypes,
                 cfgTargetProfile = entryCfgProfile,
                 isBatchCrateOutput = isBatchOutput,
                 currentRelativeSourceDir = entry.relativeDir.ifEmpty { null },

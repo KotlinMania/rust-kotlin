@@ -2357,7 +2357,7 @@ private class ExprPathResolutionEmitter(
             when {
                 rawIdent == "self" -> scopeBuilder.resolveLocalKotlinName("self") ?: "this"
                 rawIdent == "Self" -> selfBase ?: "Self"
-                isSingleSegment && isLast && arguments is PathArguments.None && !asCallee && localKotlinName != null -> localKotlinName
+                isSingleSegment && isLast && arguments is PathArguments.None && localKotlinName != null -> localKotlinName
                 isLast && emitter.isScreamingSnakeIdent(rawIdent) ->
                     if (cleanIdent in inspector.declaredTopLevelFnRawNames ||
                         (asCallee && cleanIdent !in inspector.declaredConstNames && cleanIdent !in inspector.declaredTypeNames)

@@ -806,6 +806,7 @@ private class ExprTypeInferenceEngine(
             }
             return emitter.scopedAbiKeysForRenderedType(ktFn).firstNotNullOfOrNull { headerContext.crateFnReturnTypes[it] }
                 ?: headerContext.crateFnReturnTypes[ktFn]
+                ?: headerContext.externalCrateFnReturnTypes[ktFn]
         }
 
         val rawSegList = fnPath.path.segments.toList()
@@ -815,6 +816,10 @@ private class ExprTypeInferenceEngine(
                 val raw = segs[0].cleanIdent()
                 when {
                     raw == "Self" -> selfTypeName?.headKotlinTypePath()
+                    scopeBuilder.resolveLocalKotlinName(raw) != null -> {
+                        val localKt = scopeBuilder.resolveLocalKotlinName(raw)!!
+                        extractCallableReturnRenderedType(emitter.currentTypedLocals[localKt])
+                    }
                     raw.isNotEmpty() && raw.first().isUpperCase() && raw !in inspector.declaredTopLevelFnRawNames -> {
                         val ktType = rustTypeIdentToKotlin(raw)
                         val knownCrateType =
@@ -923,6 +928,8 @@ private class ExprTypeInferenceEngine(
             }
             return headerContext.crateFnReturnTypes["$canonicalOwner.$methodKt"]
                 ?: headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]
+                ?: headerContext.externalCrateFnReturnTypes["$canonicalOwner.$methodKt"]
+                ?: headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]
         }
         val modSubpkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
         headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"]?.let { return it }
@@ -1967,6 +1974,8 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         }
 
         findInBlockItems(includeRegularFns = !preferLocalForeign, includeForeignFns = true)?.let { return it }
+        val localClosureKt = scopeBuilder.resolveLocalKotlinName(rawCalleeIdent) ?: methodKt
+        currentLocalClosureParamSynTypes[localClosureKt]?.getOrNull(argIdx)?.let { return it }
         val fnIndex = getFnLookupIndex()
         val candidateSet = linkedSetOf<IndexedFnEntry>()
         fnIndex.entriesByKey[rawCalleeIdent]?.let(candidateSet::addAll)

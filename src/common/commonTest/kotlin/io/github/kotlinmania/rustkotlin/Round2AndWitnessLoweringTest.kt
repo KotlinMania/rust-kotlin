@@ -558,4 +558,89 @@ class Round2AndWitnessLoweringTest {
         assertContains(consumerKt, "k.lookup(name.deref())")
         assertContains(consumerKt, "g.ptrAsRef((p).asConstPtr())")
     }
+
+    @Test
+    fun batch2aReceiverlessImplGenericArgsPascalLocalsAndUnsafeCellGetWork() {
+        val singleRust =
+            """
+            use core::cell::UnsafeCell;
+            use core::ffi::CStr;
+
+            pub struct SyncBox<T> {
+                value: UnsafeCell<T>,
+            }
+
+            impl<T> SyncBox<T> {
+                pub fn get_ptr(&self) -> *mut T {
+                    self.value.get()
+                }
+            }
+
+            pub fn call_pascal_local_and_closure_bytes(make_fn: fn(i32) -> i32) -> usize {
+                let CFCreateFn = make_fn;
+                let _ = CFCreateFn(7);
+                let _ = CStr::from_bytes_with_nul(b"abc\0");
+                let accept_bytes = |xs: &[u8]| xs.len();
+                accept_bytes(b"hello\0")
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
+        assertContains(kt, "return this.value.fieldStorage")
+        assertContains(kt, "val cFCreateFn = makeFn")
+        assertContains(kt, "cFCreateFn(7)")
+        assertContains(kt, "CStr.fromBytesWithNul(\"abc\\u0000\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(kt, "acceptBytes(\"hello\\u0000\".encodeToByteArray().map { it.toUByte() })")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    mod defs;
+                    mod use_site;
+                    """.trimIndent(),
+                "/crate/src/defs.rs" to
+                    """
+                    pub trait Bound {}
+                    pub struct Wrap<T>(pub T);
+                    impl<T: Bound> Wrap<T> {
+                        pub fn retain_ptr(_v: *const T) -> *const T { _v }
+                    }
+                    pub struct ConcreteTag;
+                    pub enum Tagged<'a, E> {
+                        Empty(&'a E),
+                        Pair(ConcreteTag, E),
+                    }
+                    impl<E> Tagged<'_, E> {
+                        pub fn make(_e: E) -> Tagged<'static, ConcreteTag> {
+                            Tagged::Pair(ConcreteTag, ConcreteTag)
+                        }
+                    }
+                    """.trimIndent(),
+                "/crate/src/use_site.rs" to
+                    """
+                    use crate::defs::{Bound, ConcreteTag, Tagged, Wrap};
+                    pub struct Item;
+                    impl Bound for Item {}
+                    pub fn run_check(ptr: *const Item, e: ConcreteTag) -> usize {
+                        let _ = Wrap::<Item>::retain_ptr(ptr);
+                        match Tagged::<ConcreteTag>::make(e) {
+                            Tagged::Empty(_) => 1,
+                            Tagged::Pair(_, _) => 2,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+            )
+        val useSiteKt = out.entries.first { it.key.endsWith("UseSite.kt") }.value
+        assertTrue(
+            "import io.github.kotlinmania.sample.crate.src.defs.retainPtr" !in useSiteKt,
+            "Did not expect receiverless inherent impl to register top-level companion extension import:\n$useSiteKt",
+        )
+        assertContains(useSiteKt, "as Tagged.Pair<ConcreteTag>")
+    }
 }

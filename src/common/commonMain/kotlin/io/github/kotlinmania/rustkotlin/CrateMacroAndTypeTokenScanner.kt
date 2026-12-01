@@ -1365,17 +1365,54 @@ internal open class RustTypeSliceInspector(
                 }
             }
         }
-        val leaf = simplePathLeafIdent() ?: return null
+        val tailIdx = findPathTailIdentIndex() ?: return null
+        val leaf = cleanIdentAt(tailIdx) ?: return null
         if (leaf == "Self") return selfOwnerKt
-        return when (leaf) {
-            "usize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
-            "isize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
-            else -> {
-                val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf]
-                kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }
-                    ?: KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode).takeIf { it.isNotEmpty() }
+        val baseKt =
+            when (leaf) {
+                "usize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "ULong" else "UInt") else "Int"
+                "isize" -> if (rawAbiMode || insideExternBlock) (if (TranslationSession.cfgTargetProfile.pointerWidth == 64) "Long" else "Int") else "Int"
+                else -> {
+                    val kind = SCANNER_RUST_TO_SCALAR_KIND[leaf]
+                    kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }
+                        ?: KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode).takeIf { it.isNotEmpty() }
+                }
+            } ?: return null
+        if (leaf !in setOf("usize", "isize") &&
+            SCANNER_RUST_TO_SCALAR_KIND[leaf] == null &&
+            punctCharAt(tailIdx + 1) == '<' &&
+            punctCharAt(size - 1) == '>'
+        ) {
+            val inner = trees.subList(tailIdx + 2, size - 1)
+            if (inner.isNotEmpty()) {
+                val rawArgs = RustTokenCursor(inner).splitByTopLevelPunct(',')
+                val mappedTypeArgs = mutableListOf<String>()
+                var allTypeArgsMapped = true
+                for (arg in rawArgs) {
+                    val c = RustTokenCursor(arg)
+                    if (c.size == 0 || c.punctCharAt(0) == '\'') continue
+                    if (arg.singleOrNull() is TokenTree.Literal || c.identAt(0) in setOf("true", "false")) continue
+                    if (c.size >= 2 && c.punctCharAt(1) == '=') continue
+                    val mapped =
+                        RustTypeSliceInspector(arg).mapFieldTypeQuick(
+                            rawAbiMode = rawAbiMode,
+                            selfOwnerKt = selfOwnerKt,
+                            insideExternBlock = insideExternBlock,
+                            numericKinds = numericKinds,
+                            subpkg = subpkg,
+                        )
+                    if (mapped.isNullOrEmpty()) {
+                        allTypeArgsMapped = false
+                        break
+                    }
+                    mappedTypeArgs += mapped
+                }
+                if (allTypeArgsMapped && mappedTypeArgs.isNotEmpty()) {
+                    return "$baseKt<${mappedTypeArgs.joinToString(", ")}>"
+                }
             }
         }
+        return baseKt
     }
 }
 

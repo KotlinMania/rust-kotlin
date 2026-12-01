@@ -1724,9 +1724,26 @@ private object AddressableLocalGetMethodRule : MethodLoweringRule() {
     }
 }
 
+private object UnsafeCellGetPointerRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.rawMethod != "get" || ctx.renderedValueArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
+        val emitter = ctx.emitter
+        if ("UnsafeCell" in emitter.inspector.declaredTypeNames) return null
+        val recvHead = ctx.inferredRecvTy?.removeSuffix("?")?.trim()?.headKotlinTypePath() ?: return null
+        if (recvHead != "UnsafeCell") return null
+        val expected = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim() ?: return null
+        val expectedHead = expected.headKotlinTypePath()
+        val expectsPtr = expectedHead in setOf("MutPtr", "ConstPtr") || rawPointerPointeeType(expected) != null
+        if (!expectsPtr) return null
+        val wantsConst = expectedHead == "ConstPtr" || (rawPointerPointeeType(expected) != null && !isMutRawPointerRenderedType(expected))
+        return if (wantsConst) "${ctx.recvAtom}.fieldStorage.asConstPtr()" else "${ctx.recvAtom}.fieldStorage"
+    }
+}
+
 private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         AddressableLocalGetMethodRule,
+        UnsafeCellGetPointerRule,
         PostArgArithmeticAndHashRule,
         ConcreteNumericDispatchMethodRule,
         FmtAndCollectionTransformRule,

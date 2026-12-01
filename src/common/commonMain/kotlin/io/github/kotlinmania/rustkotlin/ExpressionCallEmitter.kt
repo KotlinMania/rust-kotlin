@@ -758,38 +758,58 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprPointerKind(
 }
 
 internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase: String) {
-    if ('.' !in plainCalleeBase || headerContext.crateCompanionExtensionSubpackages.isEmpty()) return
+    if ('.' !in plainCalleeBase) return
     val ownerPart = plainCalleeBase.substringBeforeLast('.')
     val methodPart = plainCalleeBase.substringAfterLast('.')
     if (methodPart.isEmpty()) return
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return
-    val extSubpkgs = headerContext.crateCompanionExtensionSubpackages["$ownerSimple.$methodPart"] ?: return
-    val nsPrefix = currentNamespacePrefix() ?: return
-    val curSub = currentSubpackageString()
+    val extKey = "$ownerSimple.$methodPart"
+    val extSubpkgs = headerContext.crateCompanionExtensionSubpackages[extKey]
+    if (extSubpkgs != null) {
+        val nsPrefix = currentNamespacePrefix() ?: return
+        val curSub = currentSubpackageString()
+        val ownerPkg =
+            if ('.' in ownerPart) {
+                ownerPart.substringBeforeLast('.')
+            } else {
+                importedSimpleNameToPkg[ownerSimple]
+            }
+        val targetSubpkg: String? =
+            if (ownerPkg != null) {
+                val ownerSub =
+                    when {
+                        ownerPkg == nsPrefix -> ""
+                        ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
+                        else -> null
+                    }
+                if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else null
+            } else if (ownerSimple in inspector.declaredTypeNames) {
+                if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
+            } else {
+                extSubpkgs.singleOrNull()
+            }
+        if (targetSubpkg != null && targetSubpkg != curSub) {
+            val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
+            CoreIntrinsicLowering.registerCoreImport(this, fq)
+        }
+        return
+    }
+    val externalPkgs = headerContext.externalCompanionExtensionPackages[extKey] ?: return
     val ownerPkg =
         if ('.' in ownerPart) {
             ownerPart.substringBeforeLast('.')
         } else {
             importedSimpleNameToPkg[ownerSimple]
         }
-    val targetSubpkg: String? =
-        if (ownerPkg != null) {
-            val ownerSub =
-                when {
-                    ownerPkg == nsPrefix -> ""
-                    ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
-                    else -> null
-                }
-            if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else null
-        } else if (ownerSimple in inspector.declaredTypeNames) {
-            if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
+    val targetExtPkg =
+        if (ownerPkg != null && ownerPkg in externalPkgs) {
+            ownerPkg
         } else {
-            extSubpkgs.singleOrNull()
-        }
-    if (targetSubpkg == null || targetSubpkg == curSub) return
-    val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
-    CoreIntrinsicLowering.registerCoreImport(this, fq)
+            externalPkgs.firstOrNull()
+        } ?: return
+    if (targetExtPkg == headerContext.packageName) return
+    CoreIntrinsicLowering.registerCoreImport(this, "$targetExtPkg.$methodPart")
 }
 
 internal abstract class PreCalleeCallRule {
