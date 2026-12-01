@@ -2154,4 +2154,46 @@ class Round2AndWitnessLoweringTest {
             writebackKt,
         )
     }
+
+    @Test
+    fun batch2nSliceAndOptionPatternNumericCoercionAndPrimitiveArrayAsSlice() {
+        val rs =
+            """
+            pub fn is_private_v4(octets: [u8; 4]) -> bool {
+                match octets {
+                    [10, ..] => true,
+                    [172, 16..=31, ..] => true,
+                    _ => false,
+                }
+            }
+
+            pub fn has_ed_marker(bytes: &[u8], idx: usize) -> bool {
+                match bytes.get(idx) {
+                    Some(0xED) => true,
+                    _ => false,
+                }
+            }
+
+            pub fn octets_slices(mut arr: [u8; 4]) -> (&[u8], &mut [u8]) {
+                let s = arr.as_slice();
+                let m = arr.as_mut_slice();
+                (s, m)
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.net",
+                ),
+            )
+        assertContains(kt, "10.toUByte()")
+        assertContains(kt, "172.toUByte()")
+        assertContains(kt, "16.toUByte()..31.toUByte()")
+        assertContains(kt, "0xED.toUByte()")
+        assertContains(kt, "arr.asList()")
+        assertFalse(".asSlice()" in kt, kt)
+        assertFalse(".asMutSlice()" in kt, kt)
+    }
 }

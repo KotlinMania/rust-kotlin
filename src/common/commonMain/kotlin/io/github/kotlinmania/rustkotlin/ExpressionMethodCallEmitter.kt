@@ -970,6 +970,12 @@ private object EarlyPrimitiveAndBitsMethodRule : MethodLoweringRule() {
         val expr = ctx.expr
         val rawMethod = ctx.rawMethod
         val receiver = ctx.receiver
+        if (rawMethod in PRIMITIVE_ARRAY_SLICE_METHODS &&
+            ctx.typeArgs.isEmpty() &&
+            ctx.localOrInferredRecvTy?.let { emitter.primitiveArrayElementNumericKind(it) } != null
+        ) {
+            return "${ctx.recvAtom}.asList()"
+        }
         val recvKind = emitter.inferExprNumericKind(expr.receiver, ctx.selfTypeName) ?: return null
         if (rawMethod == "to_bits") {
             emitter.renderFloatToBitsExpr(expr.receiver, receiver, recvKind)?.let { return it }
@@ -991,6 +997,7 @@ private object EarlyPrimitiveAndBitsMethodRule : MethodLoweringRule() {
     }
 
     private val ENDIAN_SWAP_METHODS: Set<String> get() = activeRules().words("endianIntMethods")
+    private val PRIMITIVE_ARRAY_SLICE_METHODS: Set<String> = setOf("as_slice", "as_mut_slice")
 }
 
 private object DeclarativePreArgMethodRule : MethodLoweringRule() {

@@ -615,20 +615,30 @@ internal class PatternBooleanConditionEmitter(
                 emitter.combineAndConditions(parts)
             }
             is Pat.Slice -> {
+                val elemKind =
+                    emitter.currentTypedLocals[subjectExpr]
+                        ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                        ?.let(emitter::resolveNumericKind)
+                val savedKind = emitter.currentExpectedNumericKind
                 val parts = mutableListOf<String>()
-                visitSlicePattern(
-                    pat = u,
-                    subjectText = subjectExpr,
-                    onFixedLength = { len ->
-                        parts += if (len == 0) "$subjectExpr.isEmpty()" else "$subjectExpr.size == $len"
-                    },
-                    onRestMinLength = { minLen ->
-                        if (minLen > 0) parts += "$subjectExpr.size >= $minLen"
-                    },
-                    onElem = { sub, access ->
-                        parts += render(sub, access, indent, allowSmartCast)
-                    },
-                )
+                try {
+                    if (elemKind != null) emitter.currentExpectedNumericKind = elemKind
+                    visitSlicePattern(
+                        pat = u,
+                        subjectText = subjectExpr,
+                        onFixedLength = { len ->
+                            parts += if (len == 0) "$subjectExpr.isEmpty()" else "$subjectExpr.size == $len"
+                        },
+                        onRestMinLength = { minLen ->
+                            if (minLen > 0) parts += "$subjectExpr.size >= $minLen"
+                        },
+                        onElem = { sub, access ->
+                            parts += render(sub, access, indent, allowSmartCast)
+                        },
+                    )
+                } finally {
+                    emitter.currentExpectedNumericKind = savedKind
+                }
                 emitter.combineAndConditions(parts)
             }
             is Pat.Or -> {
@@ -705,15 +715,36 @@ internal class PatternBooleanConditionEmitter(
             val isSmartCastSubject = allowSmartCast && emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectExpr)
             val access = taggedOptionPayloadAccess(subjectExpr, taggedOptionInfo, isSmartCastSubject)
             val parts = mutableListOf("$subjectExpr is $checkType")
-            elems.firstOrNull()?.let { sub ->
-                if (sub !is Pat.Rest) {
-                    parts += render(sub, access, indent, allowSmartCast)
+            val payloadKind =
+                taggedOptionPayloadType(emitter.currentTypedLocals[subjectExpr])
+                    ?.let(emitter::resolveNumericKind)
+            val savedKind = emitter.currentExpectedNumericKind
+            try {
+                if (payloadKind != null) emitter.currentExpectedNumericKind = payloadKind
+                elems.firstOrNull()?.let { sub ->
+                    if (sub !is Pat.Rest) {
+                        parts += render(sub, access, indent, allowSmartCast)
+                    }
                 }
+            } finally {
+                emitter.currentExpectedNumericKind = savedKind
             }
             return emitter.combineAndConditions(parts)
         }
         if (emitter.isOptionSomeTupleStructPat(pat)) {
-            val innerCond = elems.firstOrNull()?.let { render(it, subjectExpr, indent, allowSmartCast) } ?: "true"
+            val payloadKind =
+                emitter.currentTypedLocals[subjectExpr]
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let(emitter::resolveNumericKind)
+            val savedKind = emitter.currentExpectedNumericKind
+            val innerCond =
+                try {
+                    if (payloadKind != null) emitter.currentExpectedNumericKind = payloadKind
+                    elems.firstOrNull()?.let { render(it, subjectExpr, indent, allowSmartCast) } ?: "true"
+                } finally {
+                    emitter.currentExpectedNumericKind = savedKind
+                }
             return emitter.combineAndConditions(listOf("$subjectExpr != null", innerCond))
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
