@@ -973,7 +973,7 @@ private class ExprTypeInferenceEngine(
                     raw == "Self" -> selfTypeName?.headKotlinTypePath()
                     scopeBuilder.resolveLocalKotlinName(raw) != null -> {
                         val localKt = scopeBuilder.resolveLocalKotlinName(raw)!!
-                        resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
+                        resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[localKt])
                     }
                     raw.isNotEmpty() && raw.first().isUpperCase() && raw !in inspector.declaredTopLevelFnRawNames -> {
                         val ktType = rustTypeIdentToKotlin(raw)
@@ -985,13 +985,13 @@ private class ExprTypeInferenceEngine(
                             ktType
                         } else {
                             val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                            resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
+                            resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[localKt])
                                 ?: resolveDeclaredOrCrateFnRet(rustFunctionIdentToKotlin(raw), raw)
                         }
                     }
                     else -> {
                         val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                        resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
+                        resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[localKt])
                             ?: resolveDeclaredOrCrateFnRet(emitter.activeLocalForeignFnRenames[raw] ?: rustFunctionIdentToKotlin(raw), raw)
                     }
                 }
@@ -2673,7 +2673,11 @@ internal fun KotlinJ2KEmitter.primitiveArrayTypeForElementRenderedType(elemTy: S
 private fun extractCallableReturnRenderedType(renderedCallableType: String?): String? =
     renderedCallableType.asKotlinRenderedType()?.callableReturnType
 
-private fun ExprTypeInferenceEngine.resolveLocalCallableReturnType(localRenderedType: String?): String? {
+private fun resolveLocalCallableReturnType(
+    emitter: KotlinJ2KEmitter,
+    selfTypeName: String?,
+    localRenderedType: String?,
+): String? {
     extractCallableReturnRenderedType(localRenderedType)?.let { return it }
     val cleanSam = localRenderedType?.removeSuffix("?")?.trim() ?: return null
     val fnPtr = emitter.synthesizedSamFnPtrByName[cleanSam] ?: return null
