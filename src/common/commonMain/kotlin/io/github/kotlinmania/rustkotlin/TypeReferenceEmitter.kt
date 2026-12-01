@@ -1748,7 +1748,11 @@ internal class TypeParameterClauseEmitter(
                 (unwrapSynType(tItem.ty) as? SynType.Tuple)?.elems?.isEmpty() == true &&
                 tItem.attrs.any { attr ->
                     attr.path().isIdent("doc") &&
-                        (attr.meta as? Meta.ListMeta)?.tokens?.toString()?.contains("hidden") == true
+                        (attr.meta as? Meta.List)
+                            ?.tokens
+                            ?.clone()
+                            ?.toString()
+                            ?.contains("hidden") == true
                 }
         }
     }

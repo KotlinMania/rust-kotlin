@@ -1581,14 +1581,14 @@ private class CrateAbiSessionScanner(
                         ) {
                             for (memberItem in item.items) {
                                 if (memberItem !is ImplItem.Const || implItemHasDocOnlyCfg(memberItem)) continue
-                                val constPath = (unwrapParenOrGroupExpr(memberItem.expr) as? Expr.Path)?.takeIf { it.qself == null } ?: continue
+                                val constPath = (unwrapExprParens(memberItem.expr) as? Expr.Path)?.takeIf { it.qself == null } ?: continue
                                 val segs = constPath.path.segments.toList()
                                 val targetConst = segs.getOrNull(1)?.cleanIdent() ?: continue
                                 if (segs.size == 2 &&
                                     segs[0].cleanIdent() == ptrElemTpRaw &&
                                     targetConst.all { it.isUpperCase() || it.isDigit() || it == '_' }
                                 ) {
-                                    pointerTraitConstDelegations.putIfAbsent(
+                                    pointerTraitConstDelegations.putIfMissing(
                                         rustConstIdentToKotlin(memberItem.ident.cleanIdent()),
                                         rustConstIdentToKotlin(targetConst),
                                     )
