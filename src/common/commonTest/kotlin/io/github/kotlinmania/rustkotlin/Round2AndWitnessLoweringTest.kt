@@ -1193,7 +1193,8 @@ class Round2AndWitnessLoweringTest {
 
             pub unsafe fn ptr_helpers(p: *mut Item, len: usize) -> Helper<u32> {
                 core::ptr::drop_in_place(p);
-                let _s = core::slice::from_raw_parts_mut(p, len);
+                let _s = core::ptr::slice_from_raw_parts_mut(p, len);
+                let _v = core::slice::from_raw_parts_mut(p, len);
                 Helper { _marker: PhantomData }
             }
             """.trimIndent()
