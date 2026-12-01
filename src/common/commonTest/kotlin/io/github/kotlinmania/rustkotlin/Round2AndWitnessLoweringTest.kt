@@ -1650,4 +1650,143 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public fun <T> new(raw: Int)")
         assertContains(kt, "ArrayDeque((s).deref().toList())")
     }
+
+    @Test
+    fun batch2jLiftedAssocWitnessesBlanketSelfTraitBoundsAndConversions() {
+        val rust =
+            """
+            use core::ffi::CStr;
+            use core::ptr::{self, NonNull};
+            use std::ffi::CString;
+
+            pub trait EncodeArgs {
+                const ENCODINGS: i32;
+            }
+            impl EncodeArgs for () {
+                const ENCODINGS: i32 = 0;
+            }
+            pub trait MethodImpl {
+                type Callee;
+                type Args: EncodeArgs;
+                fn imp(&self) -> i32;
+            }
+            pub struct Builder;
+            impl Builder {
+                pub fn add<F: MethodImpl>(&mut self, func: F) {
+                    let _ = (func.imp(), F::Args::ENCODINGS);
+                }
+                pub fn root<F: MethodImpl<Callee = u8, Args = ()>>(func: F) -> Self {
+                    let mut b = Builder;
+                    b.add(func);
+                    b
+                }
+            }
+            pub fn call_unmapped<F: MethodImpl>(b: &mut Builder, f: F) {
+                b.add(f);
+            }
+            pub fn unmapped_plain(b: &mut Builder, f: fn(u8)) {
+                let _ = f;
+                let _ = b;
+            }
+
+            pub trait Msg {
+                fn id(&self) -> u32;
+            }
+            pub trait Semantics<R, Ret> {
+                fn prep(recv: R) -> u64;
+                fn conv(raw: u64) -> Ret;
+            }
+            pub trait Extender<T> {
+                type PlusOne;
+                fn add_arg(self, arg: T) -> Self::PlusOne;
+            }
+            pub trait InnerSend<R, Ret> {
+                fn send<A>(recv: R, args: A) -> Ret;
+            }
+            impl<R, Ret, M> InnerSend<R, Ret> for M
+            where
+                M: Semantics<R, Ret>,
+            {
+                fn send<A>(recv: R, _args: A) -> Ret {
+                    let ptr = Self::prep(recv);
+                    Self::conv(ptr)
+                }
+            }
+            pub trait SendErr<R, Ret> {
+                fn send_err<A, E>(recv: R, args: A) -> Ret
+                where
+                    A: Extender<*mut *mut E>,
+                    <A as Extender<*mut *mut E>>::PlusOne: EncodeArgs;
+                fn send_static_err<A, E>(recv: R, args: A) -> Ret
+                where
+                    A: Extender<*mut *mut E>,
+                    <A as Extender<*mut *mut E>>::PlusOne: EncodeArgs,
+                {
+                    Self::send_err(recv, args)
+                }
+            }
+            pub fn trigger_err<R, Ret, M, A, E>(recv: R, args: A) -> Option<u8>
+            where
+                M: InnerSend<R, Ret>,
+                A: Extender<*mut *mut E>,
+            {
+                let mut err: *mut E = ptr::null_mut();
+                let args1 = args.add_arg(&mut err);
+                let _ = M::send(recv, args1);
+                None
+            }
+
+            pub trait BaseClass {
+                type Super: Msg;
+            }
+            pub trait SubClass: BaseClass {
+                fn read_ptr(&self) -> u32 {
+                    use_sub(self)
+                }
+            }
+            pub fn use_sub<T: SubClass>(_obj: &T) -> u32
+            where
+                T::Super: Msg,
+            {
+                1
+            }
+
+            pub fn tuple_into_cstr() -> (CStr, CStr) {
+                (CString::new("a").unwrap().into(), CStr::from_bytes_with_nul_unchecked(b"b\0").into())
+            }
+            pub fn map_or_ptr(cls: Option<&u8>) -> *const u8 {
+                cls.map_or(ptr::null(), |c| c)
+            }
+            pub fn read_nonnull(p: NonNull<NonNull<u8>>) -> NonNull<u8> {
+                unsafe { *p.as_ptr() }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rust),
+                stdHeader.copy(
+                    crateTraitDefaultlessAssocTypes =
+                        mapOf(
+                            "MethodImpl" to listOf("Callee", "Args"),
+                            "Extender" to listOf("PlusOne"),
+                            "BaseClass" to listOf("Super"),
+                        ),
+                    crateCompanionExtensionSubpackages = mapOf("Unit.ENCODINGS" to listOf("testpkg")),
+                ),
+            )
+        assertContains(kt, "public fun <Args, Callee, F> root(func: F)")
+        assertContains(kt, "Unit.ENCODINGS")
+        assertFalse("encodingsArgsVal" in kt && "root(" in kt && "b.add(func, encodings" in kt)
+        assertContains(kt, "prepMFn: (R) -> ULong")
+        assertContains(kt, "convMFn: (ULong) -> Ret")
+        assertContains(kt, "PlusOne : EncodeArgs")
+        assertContains(kt, "this.sendErr<PlusOne, A, E>(recv, args)")
+        assertContains(kt, "args.addArg(localStorage")
+        assertContains(kt, ".asMutPtr())")
+        assertContains(kt, "public interface SubClass<T : SubClass<T, Super>, Super> : BaseClass<T, Super> where Super : Msg")
+        assertContains(kt, ".asCStr()")
+        assertContains(kt, "NonNull.from(")
+        assertContains(kt, ".asPtr().asConstPtr()")
+        assertContains(kt, "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(64L).readNative((")
+    }
 }

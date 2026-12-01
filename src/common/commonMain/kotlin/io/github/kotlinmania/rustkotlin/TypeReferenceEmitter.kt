@@ -1673,8 +1673,14 @@ internal class TypeParameterClauseEmitter(
             }
         for (pred in predicates) {
             if (pred is WherePredicate.TypePredicate) {
-                if (!emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) continue
-                val boundedTy = emitter.renderType(pred.boundedTy, selfTypeName)
+                val assocTarget =
+                    if (!emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) {
+                        extractAssocProjectionNameFromType(pred.boundedTy)
+                    } else {
+                        null
+                    }
+                if (assocTarget == null && !emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) continue
+                val boundedTy = assocTarget ?: emitter.renderType(pred.boundedTy, selfTypeName)
                 if (boundedTy in excludeNames || !emitter.isValidKotlinIdentifierText(boundedTy)) continue
                 if (boundedTy !in declaredTypeParamNames) continue
                 val prevBounded = emitter.currentBoundedTypeName

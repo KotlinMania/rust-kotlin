@@ -251,6 +251,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevTypedLocals = emitter.currentTypedLocals
     private val prevWitnessedBounds = emitter.currentWitnessedTraitBounds
     private val prevTypeParamBounds = emitter.currentTypeParamTraitBounds
+    private val prevTypeParamAssocBindings = emitter.currentTypeParamAssocBindings
+    private val prevTypeParamBoundTraitPaths = emitter.currentTypeParamBoundTraitPaths
     private val prevHasherState = emitter.currentHasherStateParam
     private val prevNullableLocals = emitter.currentNullableLocals
     private val prevSmartCastLocals = emitter.currentSmartCastNonNullLocals
@@ -288,6 +290,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypedLocals = emptyMap()
         emitter.currentWitnessedTraitBounds = emptyMap()
         emitter.currentTypeParamTraitBounds = emptyMap()
+        emitter.currentTypeParamAssocBindings = emptyMap()
+        emitter.currentTypeParamBoundTraitPaths = emptyMap()
         if (resetHasherState) emitter.currentHasherStateParam = null
         emitter.currentNullableLocals = emptySet()
         emitter.currentSmartCastNonNullLocals = emptySet()
@@ -349,6 +353,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypedLocals = prevTypedLocals
         emitter.currentWitnessedTraitBounds = prevWitnessedBounds
         emitter.currentTypeParamTraitBounds = prevTypeParamBounds
+        emitter.currentTypeParamAssocBindings = prevTypeParamAssocBindings
+        emitter.currentTypeParamBoundTraitPaths = prevTypeParamBoundTraitPaths
         if (resetHasherState) emitter.currentHasherStateParam = prevHasherState
         emitter.currentNullableLocals = prevNullableLocals
         emitter.currentSmartCastNonNullLocals = prevSmartCastLocals

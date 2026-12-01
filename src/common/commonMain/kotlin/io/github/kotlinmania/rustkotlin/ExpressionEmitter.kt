@@ -361,10 +361,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             ?.ident
                             ?.toString() in setOf("transmute", "transmute_unchecked")
                 }
+            val hasIntoElem =
+                elems.any { e ->
+                    val unwrapped = unwrapParenOrGroupExpr(e)
+                    unwrapped is Expr.MethodCall &&
+                        unwrapped.method.toString().removePrefix("r#") == "into" &&
+                        unwrapped.args.isEmpty()
+                }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem) currentEnclosingReturnRenderedType else null
                 ).asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed

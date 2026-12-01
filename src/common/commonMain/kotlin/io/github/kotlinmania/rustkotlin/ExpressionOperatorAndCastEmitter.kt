@@ -647,6 +647,16 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 DerefPlaceKind.REF_CELL_GUARD -> return "(${renderExpr(inner, indent, selfTypeName)}).value"
                 null -> Unit
             }
+            if (!headerContext.rawAbiMode &&
+                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") &&
+                currentExpectedParseTargetType?.removeSuffix("?")?.trim() == "NonNull"
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                val ptrExpr = renderExpr(inner, indent, selfTypeName)
+                return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.targetPointerWidth}L).readNative(($ptrExpr).rawAddress))"
+            }
             borrowedPlaceLocalName(inner)?.let { return it }
             renderBorrowedPlace(inner, indent, selfTypeName)?.let { return it }
             if (inner is Expr.Path &&

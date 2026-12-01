@@ -486,7 +486,7 @@ private class MethodCallLoweringContext(
                         is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
                         else -> ""
                     }
-                }
+                } ?: emitter.resolveTraitBoundMethodParamPointerKinds(recvOwnerSimple!!, rawMethod, arity)
             } else {
                 null
             }
@@ -1448,11 +1448,15 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val targetTy = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
             val recvSimple = ctx.localOrInferredRecvTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
             val targetSimple = targetTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-            if (targetSimple != null &&
-                recvSimple != null &&
-                emitter.hasMatchingFromImplInFile(targetSimple, recvSimple)
-            ) {
-                return "$targetSimple.from(${ctx.recvAtom})"
+            if (targetSimple != null && recvSimple != null) {
+                when {
+                    recvSimple == targetSimple && targetTy == ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim() ->
+                        return receiver
+                    recvSimple == "CString" && targetSimple == "CStr" ->
+                        return "${ctx.recvAtom}.asCStr()"
+                    emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ->
+                        return "$targetSimple.from(${ctx.recvAtom})"
+                }
             }
         }
         if (rawMethod == "take" && args.size == 1) {
@@ -1589,17 +1593,56 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
             }
             (rawMethod == "ok_or" || rawMethod == "ok_or_else") && args.size == 1 -> renderOkOr(ctx)
             rawMethod == "map_or" && args.size == 2 -> {
-                val callback = emitter.wrapMapCallbackArg(ctx.allMethodArgs[1], args[1])
+                val callbackArgExpr = ctx.allMethodArgs[1]
+                val callback = emitter.wrapMapCallbackArg(callbackArgExpr, args[1])
                 val defaultExpr = ctx.allMethodArgs[0]
                 val defaultArg = args[0]
-                ctx.renderOptionEagerEvaluation(
-                    isEager = !emitter.isSideEffectFreeExpr(defaultExpr),
-                    argExpr = defaultExpr,
-                    argText = defaultArg,
-                    lazyExpr = "($atomicRecv?.let($callback) ?: $defaultArg)",
-                    someExpr = { recvTmp -> "$recvTmp.let($callback)" },
-                    runtimeIfExpr = { recvTmp, defTmp -> "if ($recvTmp != null) $recvTmp.let($callback) else $defTmp" },
-                )
+                val defaultTy = emitter.inferExprRenderedType(defaultExpr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                val wantsConstPtr = defaultTy == "ConstPtr" || defaultArg == "ConstPtr(0L)"
+                val wantsMutPtr = defaultTy == "MutPtr" || defaultArg == "MutPtr(0L)"
+                val elemSimple = ctx.inferredRecvTy?.removeSuffix("?")?.simpleKotlinTypeName()
+                val closureRetSimple =
+                    (emitter.unwrapParenOrGroupExpr(callbackArgExpr) as? Expr.Closure)?.let { cl ->
+                        if (emitter.isTransparentWrapperOrIdentityMapArg(cl)) {
+                            elemSimple
+                        } else {
+                            emitter.inferExprRenderedType(cl.body, ctx.selfTypeName)?.simpleKotlinTypeName()
+                        }
+                    }
+                val needsRawPtrFromRef =
+                    (wantsConstPtr || wantsMutPtr) &&
+                        !emitter.headerContext.rawAbiMode &&
+                        closureRetSimple !in setOf("ConstPtr", "MutPtr", "NonNull") &&
+                        elemSimple !in setOf("ConstPtr", "MutPtr", "NonNull")
+                val isIdentity = emitter.isTransparentWrapperOrIdentityMapArg(callbackArgExpr)
+                if (needsRawPtrFromRef) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.nonnull.NonNull")
+                    val toPtrSuffix = if (wantsConstPtr) ".asPtr().asConstPtr()" else ".asPtr()"
+                    fun wrapSome(recvTmp: String): String =
+                        if (isIdentity) {
+                            "NonNull.from($recvTmp)$toPtrSuffix"
+                        } else {
+                            "NonNull.from($recvTmp.let($callback))$toPtrSuffix"
+                        }
+                    ctx.renderOptionEagerEvaluation(
+                        isEager = !emitter.isSideEffectFreeExpr(defaultExpr),
+                        argExpr = defaultExpr,
+                        argText = defaultArg,
+                        lazyExpr = "($atomicRecv?.let { ${wrapSome("it")} } ?: $defaultArg)",
+                        someExpr = { recvTmp -> wrapSome(recvTmp) },
+                        runtimeIfExpr = { recvTmp, defTmp -> "if ($recvTmp != null) ${wrapSome(recvTmp)} else $defTmp" },
+                    )
+                } else {
+                    ctx.renderOptionEagerEvaluation(
+                        isEager = !emitter.isSideEffectFreeExpr(defaultExpr),
+                        argExpr = defaultExpr,
+                        argText = defaultArg,
+                        lazyExpr = "($atomicRecv?.let($callback) ?: $defaultArg)",
+                        someExpr = { recvTmp -> "$recvTmp.let($callback)" },
+                        runtimeIfExpr = { recvTmp, defTmp -> "if ($recvTmp != null) $recvTmp.let($callback) else $defTmp" },
+                    )
+                }
             }
             (rawMethod == "or_else" || rawMethod == "unwrap_or_else") && args.size == 1 -> {
                 val renderedClosure = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = false)

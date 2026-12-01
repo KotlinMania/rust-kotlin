@@ -1093,23 +1093,47 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
     val prevTraitTypeParams = activeTypeParamNames
     val prevTraitConstParams = activeConstParamNames
     val prevTraitMethods = currentTraitMethodRawNames
+    val prevEnclosingTrait = currentEnclosingTraitDecl
+    currentEnclosingTraitDecl = item
     currentTraitAssocParamNames = assocTypeNames.toSet()
     currentTraitMethodRawNames = collectLocalTraitAndSupertraitFnRawNames(item)
     activeTypeParamNames = prevTraitTypeParams + collectGenericTypeParamNames(item.generics) + setOfNotNull(selfParamName) + assocTypeNames
     activeConstParamNames = prevTraitConstParams + collectGenericConstParamNames(item.generics)
     return try {
+        val (assocWhereClauses, nonCovariantAssocNames, requiresSelfTraitBound) =
+            inspectTraitDefaultMethodRequirements(
+                item = item,
+                traitName = traitName,
+                assocTypeNames = assocTypeNames,
+                memberSelfType = memberSelfType,
+            )
         val baseTypeParams = renderTypeParameters(item.generics, selfTypeName = memberSelfType).removePrefix("<").removeSuffix(">")
         val allowOutAssoc = selfParamName != null || usesTaggedCoreResult()
         val assocParamDecls =
             assocTypeNames.map { assocKt ->
                 val rawAssoc = rawAssocByKtName[assocKt]
-                val isCovariant = allowOutAssoc && isTraitAssocCovariantWithSupertraits(item, assocKt, rawAssoc)
+                val isCovariant =
+                    allowOutAssoc &&
+                        assocKt !in nonCovariantAssocNames &&
+                        isTraitAssocCovariantWithSupertraits(item, assocKt, rawAssoc)
                 if (isCovariant) "out $assocKt" else assocKt
+            }
+        val selfParamDecl =
+            if (selfParamName != null && requiresSelfTraitBound) {
+                val bareBoundArgs =
+                    buildList {
+                        addAll(collectGenericTypeParamNames(item.generics))
+                        add(selfParamName)
+                        addAll(assocTypeNames)
+                    }
+                "$selfParamName : $traitName<${bareBoundArgs.joinToString(", ")}>"
+            } else {
+                selfParamName
             }
         val combinedTraitParams =
             buildList {
                 if (baseTypeParams.isNotEmpty()) add(baseTypeParams)
-                if (selfParamName != null) add(selfParamName)
+                if (selfParamDecl != null) add(selfParamDecl)
                 addAll(assocParamDecls)
             }
         val typeParams = if (combinedTraitParams.isEmpty()) "" else "<${combinedTraitParams.joinToString(", ")}>"
@@ -1131,14 +1155,15 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                     } else {
                         sbList
                     }
-                val wc =
+                val baseWc =
                     renderWhereClause(
                         item.generics.whereClause,
                         selfTypeName = memberSelfType,
                         ownerGenerics = item.generics,
                         extraDeclaredNames = setOfNotNull(selfParamName) + assocTypeNames,
                     )
-                withDropSuper to wc
+                val mergedWc = mergeWhereClauses(baseWc, assocWhereClauses)
+                withDropSuper to mergedWc
             }
 
         sb.append("${indent}${vis}interface $traitName$typeParams")
@@ -1239,11 +1264,148 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         }
         sb.toString()
     } finally {
+        currentEnclosingTraitDecl = prevEnclosingTrait
         currentTraitMethodRawNames = prevTraitMethods
         currentTraitAssocParamNames = prevTraitAssoc
         activeConstParamNames = prevTraitConstParams
         activeTypeParamNames = prevTraitTypeParams
     }
+}
+
+private fun mergeWhereClauses(baseWhereClause: String, extraClauses: List<String>): String {
+    if (extraClauses.isEmpty()) return baseWhereClause
+    val existing =
+        if (baseWhereClause.startsWith(" where ")) {
+            baseWhereClause
+                .removePrefix(" where ")
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        } else {
+            emptyList()
+        }
+    val merged = (existing + extraClauses).distinct()
+    return if (merged.isEmpty()) "" else " where ${merged.joinToString(", ")}"
+}
+
+private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
+    item: Item.Trait,
+    traitName: String,
+    assocTypeNames: List<String>,
+    memberSelfType: String,
+): Triple<List<String>, Set<String>, Boolean> {
+    val defaultBlocks =
+        item.items
+            .filterIsInstance<TraitItem.Fn>()
+            .mapNotNull { it.default }
+    if (defaultBlocks.isEmpty()) return Triple(emptyList(), emptySet(), false)
+    val calledFns = linkedSetOf<String>()
+    val visitor =
+        object : ScopedBlockAstVisitor() {
+            override fun visitExprCall(e: Expr.Call) {
+                (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.path?.lastCleanIdent()?.let { calledFns += it }
+                super.visitExprCall(e)
+            }
+        }
+    for (blk in defaultBlocks) visitor.visitBlock(blk)
+    if (calledFns.isEmpty()) return Triple(emptyList(), emptySet(), false)
+
+    var requiresSelfBound = false
+    val assocSet = assocTypeNames.toSet()
+    val requiredAssocs = linkedSetOf<String>()
+    for (fnRaw in calledFns) {
+        val calleeFn = sameFileUniqueTopFn(fnRaw) ?: continue
+        val fnParams =
+            calleeFn.sig.generics.params
+                .toList()
+        for (gp in fnParams) {
+            if (gp is GenericParam.TypeParam) {
+                for (b in gp.bounds.toList()) {
+                    if (b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == traitName) {
+                        requiresSelfBound = true
+                    }
+                }
+            }
+        }
+        for (pred in calleeFn.sig.generics.whereClause
+            ?.predicates
+            ?.toList()
+            .orEmpty()) {
+            if (pred is WherePredicate.TypePredicate) {
+                val targetKt = renderType(pred.boundedTy, memberSelfType)
+                if (targetKt in assocSet && pred.bounds.toList().any { it is TypeParamBound.Trait && it.maybe == null }) {
+                    requiredAssocs += targetKt
+                }
+                for (b in pred.bounds.toList()) {
+                    if (b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == traitName) {
+                        requiresSelfBound = true
+                    }
+                }
+            }
+        }
+        val liftedCalleeAssocs =
+            liftDefaultlessAssocTypesFromBounds(
+                combinedParams = fnParams,
+                ownerWhere = null,
+                fnWhere = calleeFn.sig.generics.whereClause,
+            )
+        val extraCalleeClauses =
+            collectLiftedAssocExtraWhereClauses(
+                liftedAssocs = liftedCalleeAssocs,
+                combinedParams = fnParams,
+                activeWhereClauses = listOfNotNull(calleeFn.sig.generics.whereClause),
+                selfTypeName = null,
+                excludeNames = emptySet(),
+                existingWhereClause = "",
+            )
+        for (cl in extraCalleeClauses) {
+            val targetAssoc = cl.substringBefore(':').trim()
+            if (targetAssoc in assocSet) requiredAssocs += targetAssoc
+        }
+    }
+    if (requiredAssocs.isEmpty()) return Triple(emptyList(), emptySet(), requiresSelfBound)
+
+    val visitedTraits = linkedSetOf<String>()
+    val queue = ArrayDeque<Item.Trait>()
+    queue.addLast(item)
+    val hierarchyTraits = mutableListOf<Item.Trait>()
+    while (queue.isNotEmpty()) {
+        val cur = queue.removeFirst()
+        val curKt = rustTypeIdentToKotlin(cur.ident.toString().removePrefix("r#"))
+        if (!visitedTraits.add(curKt)) continue
+        hierarchyTraits += cur
+        for (sup in cur.supertraits.toList()) {
+            val supPath = (sup as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: continue
+            val supKt = supPath.lastKotlinTypeName() ?: continue
+            lookupDeclaredTraitAst(supKt, supPath)?.let(queue::addLast)
+        }
+    }
+
+    val clauses = mutableListOf<String>()
+    val nonCovariant = linkedSetOf<String>()
+    for (trDecl in hierarchyTraits) {
+        for (tItem in trDecl.items) {
+            if (tItem !is TraitItem.AssocType) continue
+            val assocKt = rustTypeIdentToKotlin(tItem.ident.toString().removePrefix("r#"))
+            if (assocKt !in requiredAssocs) continue
+            withBoundedTypeScope(boundedType = assocKt) {
+                for (b in tItem.bounds.toList()) {
+                    val rendered = renderTypeParamBound(b, selfTypeName = memberSelfType) ?: continue
+                    if (rendered != "Any" &&
+                        rendered != assocKt &&
+                        !rendered.contains("->") &&
+                        !rendered.startsWith("SimdElement")
+                    ) {
+                        clauses += "$assocKt : $rendered"
+                        if ('<' in rendered && assocKt in KotlinTokenWalker(rendered.substringAfter('<')).collectFilteredIdentifiers()) {
+                            nonCovariant += assocKt
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return Triple(clauses.distinct(), nonCovariant, requiresSelfBound)
 }
 
 private fun KotlinJ2KEmitter.isTraitAssocCovariantWithSupertraits(

@@ -1046,6 +1046,8 @@ private class ExprTypeInferenceEngine(
                 return if (emitter.usesTaggedCoreResult()) "${emitter.sourceResultName()}<CString, *>" else "Result<CString>"
             penultRaw == "CString" && lastRaw == "from_vec_with_nul_unchecked" && "CString" !in inspector.declaredTypeNames ->
                 return "CString"
+            penultRaw == "CStr" && lastRaw in setOf("from_ptr", "from_bytes_with_nul_unchecked", "from_bytes_until_nul_unchecked") && "CStr" !in inspector.declaredTypeNames ->
+                return "CStr"
             penultRaw == "Vec" && isFactoryCtor && "Vec" !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size == 1) "MutableList<${penultTypeArgs[0]}>" else "MutableList<*>"
             (penultRaw == "HashMap" || penultRaw == "BTreeMap") && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
