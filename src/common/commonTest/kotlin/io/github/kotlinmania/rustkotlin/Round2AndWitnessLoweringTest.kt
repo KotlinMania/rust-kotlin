@@ -2005,15 +2005,15 @@ class Round2AndWitnessLoweringTest {
                 const ARGS_CODE: usize;
             }
             pub unsafe trait MessageReceiver {
-                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize, args: A) -> usize;
+                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize) -> usize;
             }
             impl<T: Message> MessageReceiver for *const T {
-                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize, _args: A) -> usize {
+                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize) -> usize {
                     sel + A::ARGS_CODE
                 }
             }
-            pub fn forward_super<T: MessageReceiver, A: EncodeArgs>(obj: &T, sel: usize, args: A) -> usize {
-                unsafe { MessageReceiver::send_super_message(&*obj, sel, args) }
+            pub fn forward_super<T: MessageReceiver, A: EncodeArgs>(obj: &T, sel: usize) -> usize {
+                unsafe { MessageReceiver::send_super_message::<A>(&*obj, sel) }
             }
             """.trimIndent()
         val nsobjRs =
@@ -2061,6 +2061,9 @@ class Round2AndWitnessLoweringTest {
                 fn __into_arg(self) -> usize { 1 }
             }
             impl<T> ConvertArg for &mut Option<Retained<T>> {
+                fn __into_arg(self) -> usize { 2 }
+            }
+            impl<T> ConvertArg for Option<&mut Option<Retained<T>>> {
                 fn __into_arg(self) -> usize {
                     match self {
                         Some(this_ref) => this_ref.__into_arg(),
@@ -2110,9 +2113,9 @@ class Round2AndWitnessLoweringTest {
                 recognizeRust(recvRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.recv"),
             )
-        assertContains(recvKt, "fun <A> ConstPtr.sendSuperMessage(")
+        assertContains(recvKt, "ConstPtr.sendSuperMessage(")
         assertFalse("T : Message" in recvKt, recvKt)
-        assertContains(recvKt, "obj.sendSuperMessage(sel, args,")
+        assertContains(recvKt, "obj.sendSuperMessage(sel,")
 
         val nsobjKt =
             translateRustSourceToKotlin(

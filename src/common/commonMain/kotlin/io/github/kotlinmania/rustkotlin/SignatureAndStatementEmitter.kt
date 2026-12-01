@@ -1489,10 +1489,17 @@ private class TypeParamWitnessAnalyzer(
                                     } else {
                                         null
                                     }
+                                val explicitTypeArgs =
+                                    (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.map { it.type }
+                                        .orEmpty()
                                 propagateMethodCallWitnesses(
                                     ownerSimple = ufcsRecvOwnerSimple ?: ownerSimple,
                                     rawMethod = lastSeg.cleanIdent(),
-                                    explicitTypeArgs = emptyList(),
+                                    explicitTypeArgs = explicitTypeArgs,
                                     callArgs = callArgs,
                                 )
                             } else if (penultClean.firstOrNull()?.isLowerCase() == true) {
