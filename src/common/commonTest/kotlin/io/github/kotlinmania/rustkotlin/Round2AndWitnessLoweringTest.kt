@@ -451,7 +451,7 @@ class Round2AndWitnessLoweringTest {
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
         assertContains(kt, "UnsafeCell.new(layout.readNative(ptr.rawAddress), layout)")
         assertContains(kt, "PoolGuard(inner = Unit)")
-        assertContains(kt, "var selector1 = selector")
+        assertContains(kt, "var selector = selector")
         assertContains(kt, "public open operator fun compareTo(other: Ver): Int")
         assertTrue("ConstPtr<" !in kt, "Did not expect unstripped ConstPtr<...> in interpolated panic:\n$kt")
         assertContains(kt, "r ?: error(")
