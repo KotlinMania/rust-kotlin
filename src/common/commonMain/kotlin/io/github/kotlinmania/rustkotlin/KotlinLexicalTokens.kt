@@ -1219,13 +1219,13 @@ internal data class KotlinRenderedType(
                 if (closeParen > firstIdx) {
                     val arrowIdx = walker.nextNonTriviaIndex(closeParen + 1, coreEndExclusive)
                     if (walker.tokens.getOrNull(arrowIdx) is KotlinLexToken.Arrow) {
-                        val retText = trimmed.substring(walker.tokens[arrowIdx].end, walker.tokens[coreLastIdx].end).trim()
+                        val retText = trimmed.substring(walker.tokens[arrowIdx].end, walker.tokens[lastIdx].end).trim()
                         return KotlinRenderedType(
                             rawTrimmed = trimmed,
-                            nonNullText = nonNull,
-                            headPath = nonNull,
+                            nonNullText = trimmed,
+                            headPath = trimmed,
                             simpleName = "",
-                            isNullable = isNullable,
+                            isNullable = false,
                             typeArgs = emptyList(),
                             callableReturnType = retText.ifEmpty { null },
                         )

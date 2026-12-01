@@ -920,7 +920,13 @@ private class ExprTypeInferenceEngine(
                             ) {
                                 val out = foreign.sig.output
                                 if (out is ReturnType.TypeReturn) {
-                                    return emitter.renderType(out.ty, selfTypeName)
+                                    val prevExtern = emitter.inExternAbiSignature
+                                    emitter.inExternAbiSignature = true
+                                    return try {
+                                        emitter.renderType(out.ty, selfTypeName)
+                                    } finally {
+                                        emitter.inExternAbiSignature = prevExtern
+                                    }
                                 }
                             }
                         }

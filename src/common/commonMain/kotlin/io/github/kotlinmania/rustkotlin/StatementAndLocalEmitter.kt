@@ -1069,12 +1069,16 @@ internal fun KotlinJ2KEmitter.shouldPropagateEnclosingReturnAsParseTarget(
     enclosingReturn: String?,
 ): Boolean {
     val unwrapped = unwrapParenOrGroupExpr(expr)
-    val enclosingPairOrTriple =
-        enclosingReturn.asKotlinRenderedType()?.headPath in setOf("Pair", "Triple", "kotlin.Pair", "kotlin.Triple")
+    val parsedEnclosing = enclosingReturn.asKotlinRenderedType()
+    val hasNullablePairOrTripleElem =
+        parsedEnclosing?.headPath in setOf("Pair", "Triple", "kotlin.Pair", "kotlin.Triple") &&
+            parsedEnclosing!!.typeArgs.any { arg ->
+                val t = arg.trim()
+                t.endsWith("?") || containsTaggedCoreOptionType(t)
+            }
     return unwrapped is Expr.Macro ||
         unwrapped is Expr.Cast ||
-        unwrapped is Expr.Tuple ||
-        (enclosingPairOrTriple && (unwrapped is Expr.If || unwrapped is Expr.Match || unwrapped is Expr.BlockExpr)) ||
+        (hasNullablePairOrTripleElem && (unwrapped is Expr.Tuple || unwrapped is Expr.If || unwrapped is Expr.Match || unwrapped is Expr.BlockExpr)) ||
         containsTaggedCoreOptionType(enclosingReturn)
 }
 
