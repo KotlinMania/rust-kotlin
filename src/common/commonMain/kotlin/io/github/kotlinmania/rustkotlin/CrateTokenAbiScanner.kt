@@ -14,7 +14,6 @@ import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.SynType
-import io.github.kotlinmania.syn.TraitBoundModifier
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Visibility
@@ -1335,7 +1334,7 @@ private class CrateAbiSessionScanner(
                                         gp is GenericParam.TypeParam &&
                                             gp.bounds.toList().any { bound ->
                                                 bound is TypeParamBound.Trait &&
-                                                    bound.modifier !is TraitBoundModifier.Maybe &&
+                                                    bound.maybe == null &&
                                                     bound.path.lastIdentText() != "Sized"
                                             }
                                     }
