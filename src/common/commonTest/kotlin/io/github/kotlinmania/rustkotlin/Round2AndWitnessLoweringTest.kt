@@ -2095,7 +2095,7 @@ class Round2AndWitnessLoweringTest {
                 projectNamespace = "io.github.kotlinmania.crate",
                 rootProjectNamespace = "io.github.kotlinmania.crate",
                 packageName = "io.github.kotlinmania.crate",
-                crateSymbolPackages = metadata.symbolPackages,
+                crateSymbolSubpackages = metadata.symbolSubpackages,
                 crateFnParamSimpleTypes = metadata.fnParamSimpleTypes,
                 crateCrossFileTraitImpls = metadata.crossFileTraitImpls,
                 crateFnAstRegistryKey = metadata.fnAstRegistryKey,
