@@ -47,30 +47,6 @@ private val ZERO_OR_NULL_POINTER_LITERALS: Set<String>
 private val KOTLIN_BUILTIN_VALUE_TYPE_NAMES: Set<String>
     get() = activeRules().words("kotlinBuiltinValueTypeNames")
 
-private val KOTLIN_STDLIB_CORE_QUALIFIED_NAMES: Set<String> =
-    setOf(
-        "String",
-        "Any",
-        "Unit",
-        "Nothing",
-        "Boolean",
-        "Byte",
-        "Short",
-        "Int",
-        "Long",
-        "UByte",
-        "UShort",
-        "UInt",
-        "ULong",
-        "Float",
-        "Double",
-        "Char",
-        "Array",
-    )
-
-private val KOTLIN_STDLIB_COLLECTIONS_QUALIFIED_NAMES: Set<String> =
-    setOf("List", "MutableList", "Map", "MutableMap", "Set", "MutableSet", "Pair", "Triple")
-
 private val C_POINTER_WIDTH_UNSIGNED_TYPE_NAMES: Set<String>
     get() = activeRules().words("cPointerWidthUnsignedTypeNames")
 
@@ -922,21 +898,6 @@ internal class TypePathLoweringContext(
         ) {
             return
         }
-        if (ktBaseIdent in KOTLIN_STDLIB_CORE_QUALIFIED_NAMES &&
-            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
-            ktBaseIdent !in emitter.headerContext.moduleDeclaredTypeNames
-        ) {
-            externalQualifiedOverride = "kotlin.$ktBaseIdent"
-            return
-        }
-        if (ktBaseIdent in KOTLIN_STDLIB_COLLECTIONS_QUALIFIED_NAMES &&
-            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
-            ktBaseIdent !in emitter.headerContext.moduleDeclaredTypeNames
-        ) {
-            externalQualifiedOverride =
-                if (ktBaseIdent in setOf("Pair", "Triple")) "kotlin.$ktBaseIdent" else "kotlin.collections.$ktBaseIdent"
-            return
-        }
         val outerPkg =
             emitter.importedSimpleNameToPkg[ktBaseIdent]
                 ?: emitter.scopeBuilder
@@ -955,8 +916,17 @@ internal class TypePathLoweringContext(
                 ?: emitter.headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { symMap ->
                     symMap[ktBaseIdent]?.firstOrNull()
                 }
-        if (!outerPkg.isNullOrEmpty()) {
-            externalQualifiedOverride = "$outerPkg.$ktBaseIdent"
+        val normalizedOuterPkg =
+            if (ktBaseIdent == "String" &&
+                outerPkg != null &&
+                (outerPkg == "alloc.string" || outerPkg == "std.string" || outerPkg.endsWith(".alloc.string") || outerPkg.endsWith(".std.string"))
+            ) {
+                "kotlin"
+            } else {
+                outerPkg
+            }
+        if (!normalizedOuterPkg.isNullOrEmpty()) {
+            externalQualifiedOverride = "$normalizedOuterPkg.$ktBaseIdent"
         }
     }
 

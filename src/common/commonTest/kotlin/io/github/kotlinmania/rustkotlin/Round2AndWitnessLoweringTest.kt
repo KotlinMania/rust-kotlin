@@ -908,7 +908,18 @@ class Round2AndWitnessLoweringTest {
             )
         val out =
             runSplitCrateCommand(
-                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-c",
+                        "core=io.github.kotlinmania.rustlang.core",
+                        "-p",
+                        "io.github.kotlinmania.sample",
+                        "-o",
+                        "/crate/out",
+                        "/crate/src",
+                    ),
                 sources = splitSources,
                 dirRoot = "/crate/src",
             )
