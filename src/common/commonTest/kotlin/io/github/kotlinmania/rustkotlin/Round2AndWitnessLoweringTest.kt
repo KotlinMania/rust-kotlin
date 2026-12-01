@@ -363,6 +363,6 @@ class Round2AndWitnessLoweringTest {
                 dirRoot = "/crate/src",
             )
         val callerKt = out.entries.first { it.key.endsWith("Caller.kt") }.value
-        assertContains(callerKt, "import io.github.kotlinmania.sample.ext_def.measure")
+        assertContains(callerKt, "import io.github.kotlinmania.sample.crate.src.extdef.measure")
     }
 }
