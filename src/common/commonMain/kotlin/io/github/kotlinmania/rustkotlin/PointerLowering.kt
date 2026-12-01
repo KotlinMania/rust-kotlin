@@ -419,7 +419,8 @@ internal fun KotlinJ2KEmitter.resolveEscapingUnsafeCellSpecForInnerSyn(
 internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForStruct(ownerKt: String): Map<String, EscapingUnsafeCellSpec> {
     val cleanOwner = ownerKt.headKotlinTypePath().substringAfterLast('.')
     val structDecl = sameFileLayoutIndex().structsByKtName[cleanOwner]?.singleOrNull() ?: return emptyMap()
-    if (StructLayoutComputer.parseStructRepr(structDecl.attrs).isTransparent || isOpaqueFfiHandleStruct(structDecl)) {
+    val isTransparent = StructLayoutComputer.parseStructRepr(structDecl.attrs).isTransparent
+    if (isOpaqueFfiHandleStruct(structDecl)) {
         return emptyMap()
     }
     val fields =
@@ -441,6 +442,7 @@ internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForStruct(ownerKt: String)
     val out = linkedMapOf<String, EscapingUnsafeCellSpec>()
     for ((fieldName, fieldTy) in fields) {
         val (innerSyn, isBox) = unwrapBoxOrDirectUnsafeCellInner(fieldTy, this) ?: continue
+        if (isTransparent && !isBox) continue
         if (!isBox && isZeroSizedOpaqueMarkerFieldType(innerSyn)) continue
         var dotGetFound = false
         val getScanner =
@@ -1207,9 +1209,15 @@ private class SourcePointerLayoutResolver(
         if (rendered in visiting) return null
         emitter.runtimeCellField(resolved)?.let { fieldType ->
             val fieldLayout = resolve(fieldType, selfType, available, substitutions, visiting + rendered) ?: return null
+            val ctorLambda =
+                if (emitter.transparentDeclaration(rendered) == null) {
+                    "{ ptr, layout -> $rendered.new(layout.readNative(ptr.rawAddress), layout) }"
+                } else {
+                    "{ ptr, layout -> $rendered(ptr, layout) }"
+                }
             return importMem(
                 "TransparentTypeLayout",
-                "TransparentTypeLayout($fieldLayout, { ptr, layout -> $rendered(ptr, layout) }, { it.value })",
+                "TransparentTypeLayout($fieldLayout, $ctorLambda, { it.value })",
             )
         }
         val declaration = emitter.transparentDeclaration(rendered) ?: return null

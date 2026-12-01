@@ -149,6 +149,31 @@ internal abstract class MatchPatternTraversal(
         }
 
     protected fun isScrutineeEnumNoneVariant(subjectText: String): Boolean {
+        val explicitScrutineeTy = emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+        if (explicitScrutineeTy != null) {
+            val clean = explicitScrutineeTy.trim()
+            if (clean.endsWith("?")) return false
+            val base = clean.simpleKotlinTypeName()
+            if (base in setOf("Option", "RustOption")) return false
+            if (emitter.enumOwnerContainsVariant(base, "None")) return true
+            val isKnownNonNoneType =
+                base.isNotEmpty() &&
+                    base != "Any" &&
+                    base !in emitter.activeTypeParamNames &&
+                    (
+                        base in setOf(
+                            "Int", "UInt", "Long", "ULong", "Byte", "UByte", "Short", "UShort",
+                            "Boolean", "String", "Char", "Unit", "Float", "Double",
+                            "Pair", "Triple", "List", "MutableList", "Set", "MutableSet", "Map", "MutableMap",
+                            "ConstPtr", "MutPtr", "NonNull",
+                        ) ||
+                            base in emitter.inspector.declaredTypeNames ||
+                            base in emitter.inspector.enumTypeNames ||
+                            base in emitter.headerContext.crateSymbolSubpackages ||
+                            emitter.headerContext.crateStructFieldTypes.keys.any { it.startsWith("$base.") }
+                    )
+            if (isKnownNonNoneType) return false
+        }
         if (emitter.inspector.hasLocalNoneVariant) return true
         if (emitter.findActiveBlockEnumGlobOwner("None") != null) return true
         val scrutineeBase = emitter.resolveScrutineeRenderedType(subjectText, selfTypeName)?.simpleKotlinTypeName()
@@ -687,11 +712,14 @@ internal class PatternBooleanConditionEmitter(
         }
         val variantType = qualifiedVariantType(pat.path, subjectExpr)
         val isVariantType = emitter.starProjectedVariantIsType(variantType)
+        val smartCastPreservesTypes =
+            canSmartCastSubject(isVariantType, subjectExpr, allowSmartCast) &&
+                emitter.preservesConcreteTypeArgsOnSmartCast(isVariantType, subjectExpr, selfTypeName)
         val elemRecv =
             projectedVariantReceiver(
                 variantType = variantType,
                 subjectText = subjectExpr,
-                bypassCast = canSmartCastSubject(isVariantType, subjectExpr, allowSmartCast),
+                bypassCast = smartCastPreservesTypes,
             )
         val parts = mutableListOf("$subjectExpr is $isVariantType")
         for ((idx, sub) in elems.withIndex()) {
@@ -2172,6 +2200,17 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
     return starProjectedVariantIsType(variantType)
 }
 
+private fun KotlinJ2KEmitter.preservesConcreteTypeArgsOnSmartCast(
+    checkType: String,
+    subjectText: String,
+    selfTypeName: String?,
+): Boolean {
+    if ("<*" !in checkType) return true
+    val bareVariant = checkType.substringBefore('<').trim()
+    val castType = parameterizedVariantCastType(bareVariant, subjectText, selfTypeName)
+    return '<' !in castType || "<*" in castType
+}
+
 internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     arm: Arm,
     patCond: String,
@@ -2182,10 +2221,12 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     mutRefWritebackTarget: String? = null,
 ): String {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
+    val checkType = patCond.removePrefix("is ").trim()
     val isSingleSmartCast =
         patCond.startsWith("is ") &&
             !hasTopLevelCommaOutsideGenerics(patCond) &&
-            isStarProjectedOrPlainCheckType(patCond.removePrefix("is ").trim()) &&
+            isStarProjectedOrPlainCheckType(checkType) &&
+            preservesConcreteTypeArgsOnSmartCast(checkType, subjectText, selfTypeName) &&
             scopeBuilder.isSmartCastableLocalKotlinName(subjectText)
     val usedIdents = collectUsedRawIdentsInExpr(arm.body)
     val needsWriteback = mutRefWritebackTarget != null && matchArmMutatesTupleVariantBinding(arm)
@@ -2246,12 +2287,14 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 currentExpectedNumericKind = savedKind
                 currentTailExpectsUnitResultOk = savedTailOk
             }
+        val singleCheckType = patCond.removePrefix("$subjectText is ").substringBefore(" && ").trim()
         val isSingleSmartCast =
             !(isLastArm && guardText == null) &&
                 guardText?.contains(" || ") != true &&
                 !patCond.contains(" || ") &&
                 patCond.startsWith("$subjectText is ") &&
-                isStarProjectedOrPlainCheckType(patCond.removePrefix("$subjectText is ").substringBefore(" && ").trim()) &&
+                isStarProjectedOrPlainCheckType(singleCheckType) &&
+                preservesConcreteTypeArgsOnSmartCast(singleCheckType, subjectText, selfTypeName) &&
                 ((guardText == null && !patCond.contains(" && ")) || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
         val bindings =
             extractMatchArmBindings(
@@ -2494,7 +2537,7 @@ internal fun KotlinJ2KEmitter.enumOwnerContainsVariant(
     inspector.enumVariantsByOwner[ownerEnumKt]?.contains(variantKt) == true ||
         "$ownerEnumKt.$variantKt" in inspector.enumVariantFieldTypes ||
         "$ownerEnumKt.$variantKt" in headerContext.crateEnumVariantTypeArity ||
-        scopedAbiKeysForRenderedType("$ownerEnumKt.$variantKt").any { it in headerContext.crateEnumVariantTypeArity } ||
+        scopedAbiKeysForRenderedType(ownerEnumKt).any { "$it.$variantKt" in headerContext.crateEnumVariantTypeArity } ||
         "$ownerEnumKt.$variantKt" in headerContext.externalEnumVariantTypeArity
 
 internal fun KotlinJ2KEmitter.findActiveBlockEnumGlobOwner(variantKt: String): String? =

@@ -91,9 +91,17 @@ internal class CastExpressionLowering(
             return if (emitter.inferExprRenderedType(sourceExpr, selfTypeName) == "RustAny") inner else "RustAny.from($inner)"
         }
         val targetBase = targetType.removeSuffix("?").trim()
+        val targetHead = targetBase.headKotlinTypePath().substringAfterLast('.')
         val aliasPtrTarget = (emitter.inspector.typeAliasTargets[targetBase] as? SynType.Ptr)?.let { emitter.renderType(it, selfTypeName) }
-        val resolvedPtrTarget = if (rawPointerPointeeType(targetType) != null) targetType else aliasPtrTarget
-        val pointerPointee = rawPointerPointeeType(resolvedPtrTarget)
+        val resolvedPtrTarget =
+            when {
+                rawPointerPointeeType(targetType) != null -> targetType
+                targetHead == "ConstPtr" || targetHead == "MutPtr" -> targetBase
+                else -> aliasPtrTarget
+            }
+        val pointerPointee =
+            rawPointerPointeeType(resolvedPtrTarget)
+                ?: if (resolvedPtrTarget == targetBase && (targetHead == "ConstPtr" || targetHead == "MutPtr")) "" else null
         if (pointerPointee != null) {
             return renderRawPointerTargetCast(resolvedPtrTarget, pointerPointee)
         }
@@ -126,9 +134,12 @@ internal class CastExpressionLowering(
 
     private fun renderRawPointerTargetCast(resolvedPtrTarget: String?, pointerPointee: String): String {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-        val ptrCtor = if (isMutRawPointerRenderedType(resolvedPtrTarget)) "MutPtr" else "ConstPtr"
+        val targetHead = resolvedPtrTarget?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+        val isMutTarget = isMutRawPointerRenderedType(resolvedPtrTarget) || targetHead == "MutPtr"
+        val ptrCtor = if (isMutTarget) "MutPtr" else "ConstPtr"
+        val ptrArgs = if (pointerPointee.isEmpty()) "" else "<$pointerPointee>"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.$ptrCtor")
-        if (isZeroOrNullLit) return "$ptrCtor<$pointerPointee>(0L)"
+        if (isZeroOrNullLit) return "$ptrCtor$ptrArgs(0L)"
 
         val reference = emitter.unwrapParenOrGroupExpr(sourceExpr) as? Expr.Reference
         val referencePlace = reference?.expr?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path
@@ -139,9 +150,9 @@ internal class CastExpressionLowering(
         val referenceStorage = referenceLocal?.let { emitter.currentAddressableLocals[it] }
         if (referenceStorage != null) {
             return if (referenceLocal in emitter.currentAddressableArrayElementTypes) {
-                "$ptrCtor<$pointerPointee>($referenceStorage.elementMutPtr(0).rawAddress)"
+                "$ptrCtor$ptrArgs($referenceStorage.elementMutPtr(0).rawAddress)"
             } else {
-                "$ptrCtor<$pointerPointee>($referenceStorage.asMutPtr().rawAddress)"
+                "$ptrCtor$ptrArgs($referenceStorage.asMutPtr().rawAddress)"
             }
         }
 
@@ -153,41 +164,48 @@ internal class CastExpressionLowering(
         ) {
             val declaration = emitter.transparentDeclaration(selfTypeName)
             if (declaration != null && emitter.sourceTransparentField(declaration, selfTypeName) != null) {
-                return "$ptrCtor<$pointerPointee>(this.fieldStorage.rawAddress)"
+                return "$ptrCtor$ptrArgs(this.fieldStorage.rawAddress)"
             }
             val opaqueChain = emitter.resolveOpaqueStorageFieldChain(selfTypeName)
             if (opaqueChain != null) {
-                return "$ptrCtor<$pointerPointee>(this.$opaqueChain.rawAddress)"
+                return "$ptrCtor$ptrArgs(this.$opaqueChain.rawAddress)"
             }
         }
         val exprOpaqueChain = emitter.resolveOpaqueStorageFieldChain(sourceType)
         if (exprOpaqueChain != null) {
-            return "$ptrCtor<$pointerPointee>($atomicRecv.$exprOpaqueChain.rawAddress)"
+            return "$ptrCtor$ptrArgs($atomicRecv.$exprOpaqueChain.rawAddress)"
         }
         if (mutableReferencePointeeType(sourceType) != null) {
-            return "$ptrCtor<$pointerPointee>($atomicRecv.asMutPtr().rawAddress)"
+            return "$ptrCtor$ptrArgs($atomicRecv.asMutPtr().rawAddress)"
         }
         val sourceAliasPtr =
             sourceType?.removeSuffix("?")?.trim()?.let { st ->
                 (emitter.inspector.typeAliasTargets[st] as? SynType.Ptr)?.let { emitter.renderType(it, selfTypeName) }
             }
         val effectiveSourcePtrType = if (rawPointerPointeeType(sourceType) != null) sourceType else sourceAliasPtr
+        val sourceHead = sourceType?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
         if (rawPointerPointeeType(effectiveSourcePtrType) != null ||
+            sourceHead == "ConstPtr" ||
+            sourceHead == "MutPtr" ||
             (sourceType != null && emitter.scopedAbiKeysForRenderedType(sourceType.removeSuffix("?")).any { it in emitter.headerContext.cratePointerTypeAliases })
         ) {
-            if (effectiveSourcePtrType == resolvedPtrTarget && sourceType == targetType) return inner
-            if (emitter.unwrapParenOrGroupExpr(sourceExpr) is Expr.Path && emitter.isAtomicPostfixReceiver(sourceExpr, inner)) {
-                return "$ptrCtor<$pointerPointee>($inner.rawAddress, $inner.rawMeta)"
+            if ((effectiveSourcePtrType == resolvedPtrTarget && sourceType == targetType) ||
+                (pointerPointee.isEmpty() && sourceHead == ptrCtor && targetType == sourceType)
+            ) {
+                return inner
             }
-            return "($inner).let { ptrSrc -> $ptrCtor<$pointerPointee>(ptrSrc.rawAddress, ptrSrc.rawMeta) }"
+            if (emitter.unwrapParenOrGroupExpr(sourceExpr) is Expr.Path && emitter.isAtomicPostfixReceiver(sourceExpr, inner)) {
+                return "$ptrCtor$ptrArgs($inner.rawAddress, $inner.rawMeta)"
+            }
+            return "($inner).let { ptrSrc -> $ptrCtor$ptrArgs(ptrSrc.rawAddress, ptrSrc.rawMeta) }"
         }
         if (isIntegerOrNumericSource(includeBitwiseNot = true)) {
             val longArg = emitter.convertNumericReceiver(atomicRecv, "Long", emitter.inferExprNumericKind(sourceExpr, selfTypeName))
-            return "$ptrCtor<$pointerPointee>($longArg)"
+            return "$ptrCtor$ptrArgs($longArg)"
         }
         val castHelper = if (ptrCtor == "MutPtr") "mutPtrFromRustCast" else "constPtrFromRustCast"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.$castHelper")
-        return "$castHelper<$pointerPointee>($inner)"
+        return "$castHelper$ptrArgs($inner)"
     }
 
     private fun renderNumericTargetCast(

@@ -2005,6 +2005,23 @@ private class ExprPathResolutionEmitter(
         if (filtered.size == 1 && filtered[0].ident.toString() == "PhantomData" && "PhantomData" !in inspector.declaredTypeNames) {
             return "Unit"
         }
+        val isStdStrFromUtf8 =
+            !headerContext.rawAbiMode &&
+                "str" !in inspector.declaredTypeNames &&
+                scopeBuilder.resolveLocalKotlinName("str") == null &&
+                (
+                    (rawSegNames.size == 2 && rawSegNames[0] == "str") ||
+                        (rawSegNames.size == 3 && (rawSegNames[0] == "core" || rawSegNames[0] == "std") && rawSegNames[1] == "str")
+                    ) &&
+                rawSegNames.last() in setOf("from_utf8", "from_utf8_mut", "from_utf8_unchecked", "from_utf8_unchecked_mut", "from_utf8_lossy")
+        if (isStdStrFromUtf8) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val ktFn = rustFunctionIdentToKotlin(rawSegNames.last())
+            if (headerContext.packageName != "$coreNs.str") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.str.$ktFn")
+            }
+            return ktFn
+        }
         if (filtered.size == 2 && filtered[0].arguments is PathArguments.None) {
             tryRenderTwoSegmentPrimitiveOrWitness(filtered[0], filtered[1], asCallee)?.let { return it }
         }

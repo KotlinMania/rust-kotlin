@@ -1546,6 +1546,15 @@ private class KotlinImportPathResolver(
         if (cleanSegs.size == 3 && cleanSegs[0] == "alloc" && cleanSegs[1] == "ffi" && cleanSegs[2] == "CString") {
             emitter.resolveStdlibFfiSymbolImport("CString", isAllocCString = true)?.let { return it }
         }
+        if (!headerContext.rawAbiMode &&
+            cleanSegs.size == 3 &&
+            (cleanSegs[0] == "core" || cleanSegs[0] == "std") &&
+            cleanSegs[1] == "str" &&
+            cleanSegs[2] in setOf("from_utf8", "from_utf8_mut", "from_utf8_unchecked", "from_utf8_unchecked_mut", "from_utf8_lossy")
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            return "$coreNs.str.${rustFunctionIdentToKotlin(cleanSegs[2])}"
+        }
         if (cleanSegs.size == 3) {
             tryResolveStdlibRcOrArc(cleanSegs[0], cleanSegs[1], cleanSegs[2])?.let { return it }
         }

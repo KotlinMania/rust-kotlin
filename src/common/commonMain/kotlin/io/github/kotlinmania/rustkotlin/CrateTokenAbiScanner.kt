@@ -1262,9 +1262,9 @@ private class CrateAbiSessionScanner(
                             }
                         }
 
-                        val hasReceiverlessFn =
-                            item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && !m.sig.hasSelfReceiver() }
-                        if (hasReceiverlessFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) {
+                        val hasAnyFn =
+                            item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) }
+                        if (hasAnyFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) {
                             val cOwnerKt = resolveImplSelfTargetOwnerKt(item.selfType)
                             val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }
                             val selfPathSegs =
@@ -1274,6 +1274,11 @@ private class CrateAbiSessionScanner(
                                     ?.toList()
                                     .orEmpty()
                             val implGenNames = item.generics.kotlinTypeParamNames().toSet()
+                            val hasExtraImplBounds =
+                                item.generics.whereClause != null ||
+                                    item.generics.params.toList().any { gp ->
+                                        gp is GenericParam.TypeParam && !gp.bounds.isEmpty()
+                                    }
                             val selfAngleOnlyTypeParams =
                                 selfPathSegs.lastOrNull()?.arguments.let { arg ->
                                     if (arg == null || arg is PathArguments.None) {
@@ -1298,10 +1303,11 @@ private class CrateAbiSessionScanner(
                                 cOwnerKt != null &&
                                     cOwnerKt in fileLocalOwners &&
                                     selfPathSegs.size == 1 &&
-                                    selfAngleOnlyTypeParams
+                                    selfAngleOnlyTypeParams &&
+                                    !hasExtraImplBounds
                             if (cOwnerKt != null && !attachesLocally) {
                                 for (fnItem in item.items) {
-                                    if (fnItem !is ImplItem.Fn || implItemHasDocOnlyCfg(fnItem) || fnItem.sig.hasSelfReceiver()) continue
+                                    if (fnItem !is ImplItem.Fn || implItemHasDocOnlyCfg(fnItem)) continue
                                     val ktFn = rustFunctionIdentToKotlin(fnItem.sig.ident.toString())
                                     companionExtensionSubpackages.getOrPut("$cOwnerKt.$ktFn") { mutableListOf() }.let { list ->
                                         if (curSubpkg !in list) list += curSubpkg
@@ -1462,9 +1468,17 @@ private class CrateAbiSessionScanner(
                                 },
                             )
                         val strippedPtrs = extractStrippedPointerParamTypeParams(item.sig)
+                        val strippedOrphans = extractStrippedOrphanTypeParams(item.sig, item.block)
                         val valueArity = item.sig.inputs.count { it is FnArg.Typed }
-                        if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty()) {
-                            val spec = FnGenericLiftingSpec(formalTypeParams, liftedAssocs, valueArity, strippedPtrs)
+                        if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
+                            val spec =
+                                FnGenericLiftingSpec(
+                                    formalTypeParams = formalTypeParams,
+                                    liftedAssocs = liftedAssocs,
+                                    valueArity = valueArity,
+                                    strippedPointerParamTypeParams = strippedPtrs,
+                                    strippedOrphanTypeParams = strippedOrphans,
+                                )
                             fnGenericLiftingSpecs.putScopedAndSimpleIfMissing(curSubpkg, ktFn, spec)
                             if (cleanRaw != ktFn) {
                                 fnGenericLiftingSpecs.putScopedAndSimpleIfMissing(curSubpkg, cleanRaw, spec)

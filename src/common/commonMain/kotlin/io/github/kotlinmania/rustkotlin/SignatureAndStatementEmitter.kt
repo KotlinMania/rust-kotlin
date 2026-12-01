@@ -449,13 +449,15 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                     fnWhere = localFn.sig.generics.whereClause,
                 )
             val strippedPtrs = extractStrippedPointerParamTypeParams(localFn.sig)
+            val strippedOrphans = extractStrippedOrphanTypeParams(localFn.sig, localFn.block)
             val valueArity = localFn.sig.inputs.count { it is FnArg.Typed }
-            if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty()) {
+            if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
                 return FnGenericLiftingSpec(
                     formalTypeParams = formalTypeParams,
                     liftedAssocs = liftedAssocs,
                     valueArity = valueArity,
                     strippedPointerParamTypeParams = strippedPtrs,
+                    strippedOrphanTypeParams = strippedOrphans,
                 )
             }
         }

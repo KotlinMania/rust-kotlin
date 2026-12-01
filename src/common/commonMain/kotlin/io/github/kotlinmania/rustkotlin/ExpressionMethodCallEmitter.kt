@@ -74,8 +74,24 @@ private fun KotlinJ2KEmitter.tryRenderStringPrimitiveParse(
     val strTarget = if (refCellGuardPointeeType(parseRecvTy) == "String") "$atom.value" else atom
     return if (usesTaggedCoreResult()) {
         val res = sourceResultName()
-        val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, "String")
-        "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(\"failed to parse $targetTypeName\"))"
+        val expectedResultTy = currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType
+        val expectedErrTy =
+            expectedResultTy
+                ?.let { rustResultTypeArguments(it)?.second }
+                ?.removeSuffix("?")
+                ?.trim()
+        if (expectedErrTy == "ParseIntError" || expectedErrTy?.endsWith(".ParseIntError") == true) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            if (headerContext.packageName != "$coreNs.num.error") {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.ParseIntError")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.IntErrorKind")
+            }
+            val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, expectedErrTy)
+            "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(ParseIntError(IntErrorKind.InvalidDigit)))"
+        } else {
+            val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, "String")
+            "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(\"failed to parse $targetTypeName\"))"
+        }
     } else {
         "($strTarget.$strParseMethod?.let { Result.success(it) } ?: Result.failure(IllegalArgumentException(\"failed to parse $targetTypeName\")))"
     }
@@ -429,6 +445,36 @@ private class MethodCallLoweringContext(
         emitter.currentClosureTupleElemType = zipElemType
         emitter.currentClosureSingleParamType = iterSingleElemType
         val recvOwnerSimple = inferredRecvTy?.simpleKotlinTypeName()
+        if (recvOwnerSimple != null && method.isNotEmpty()) {
+            emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
+        }
+        val methodParamPtrKinds: List<String>? =
+            if (recvOwnerSimple != null && method.isNotEmpty()) {
+                val arity = allMethodArgs.size
+                val keys =
+                    (
+                        emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).map { "$it.$method" } +
+                            listOf("$recvOwnerSimple.$method")
+                    ).distinct()
+                keys.firstNotNullOfOrNull { k ->
+                    emitter.currentFunctionParamPointerKinds["$k#$arity"]
+                        ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity }
+                } ?: emitter.resolveMethodSignatureForOwner(recvOwnerSimple, method)?.second?.let { fnSig ->
+                    val typed = fnSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+                    if (typed.size == arity) {
+                        typed.map { input ->
+                            when (val u = unwrapSynType(input.patType.ty)) {
+                                is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                                else -> ""
+                            }
+                        }
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
         renderedValueArgs =
             try {
                 allMethodArgs.mapIndexed { argIdx, argExpr ->
@@ -458,10 +504,13 @@ private class MethodCallLoweringContext(
                             } else {
                                 emitter.renderExpr(argExpr, indent, selfTypeName)
                             }
-                        if (recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx)) {
-                            coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
-                        } else {
-                            renderedArg
+                        val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                        when {
+                            sigPtrKind != null ->
+                                emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
+                            recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
+                                coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                            else -> renderedArg
                         }
                     }
                 }

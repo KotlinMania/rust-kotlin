@@ -211,4 +211,155 @@ class Round2AndWitnessLoweringTest {
         assertContains(joined, "Iterable<String>")
         assertTrue(out.keys.any { it.endsWith(".kt") })
     }
+
+    @Test
+    fun batch1aGenericMatchCastsPointerCoercionsAndCrossFileExtensionsWork() {
+        val singleRust =
+            """
+            use std::ffi::{CStr, CString};
+            use core::cell::UnsafeCell;
+            use core::marker::PhantomData;
+            use core::num::ParseIntError;
+            use core::ptr::NonNull;
+
+            pub enum OtherEnum {
+                None,
+            }
+
+            pub enum Gen<'a, E> {
+                Pair(u8, Option<&'a (u64, E)>),
+                Ref(&'a E),
+                NoneInvalid,
+            }
+
+            impl<'a, E> Gen<'a, E> {
+                pub fn inspect_gen(&self) -> u64 {
+                    use Gen::*;
+                    match self {
+                        Pair(sz, None) => *sz as u64,
+                        Pair(_, Some((off, _item))) => *off,
+                        Ref(_item) => 1,
+                        NoneInvalid => 0,
+                    }
+                }
+            }
+
+            #[repr(C)]
+            pub struct OpaqueHandle {
+                _priv: [u8; 0],
+            }
+
+            #[repr(C)]
+            pub struct Wrapper {
+                pub inner: *const OpaqueHandle,
+            }
+
+            extern "C" {
+                fn ext_get(name: *const i8) -> *const OpaqueHandle;
+            }
+
+            impl Wrapper {
+                pub fn fetch(name: *const i8) -> &'static Wrapper {
+                    let ptr: *const Wrapper = unsafe { ext_get(name) }.cast();
+                    unsafe { &*ptr }
+                }
+
+                pub fn into_mut(&self) -> *mut Self {
+                    let ptr: *const Self = self;
+                    ptr as _
+                }
+            }
+
+            pub struct IvarHost;
+            impl IvarHost {
+                pub unsafe fn ivar_at<T>(ptr: NonNull<Self>, _off: isize) -> NonNull<T> {
+                    ptr.cast()
+                }
+                pub unsafe fn read_ivar<I>(ptr: NonNull<Self>) -> NonNull<I> {
+                    Self::ivar_at::<I>(ptr, 4)
+                }
+            }
+
+            #[repr(transparent)]
+            pub struct TransparentWeak<T> {
+                inner: Box<UnsafeCell<*mut T>>,
+                marker: PhantomData<T>,
+            }
+
+            extern "C" {
+                fn destroy_weak(ptr: *mut *mut OpaqueHandle);
+            }
+
+            impl<T> Drop for TransparentWeak<T> {
+                fn drop(&mut self) {
+                    unsafe { destroy_weak(self.inner.get() as *mut *mut OpaqueHandle) };
+                }
+            }
+
+            pub unsafe fn parse_cstr_utf8(p: *mut i8) -> &'static str {
+                let cstr = CStr::from_ptr(p);
+                core::str::from_utf8(cstr.to_bytes()).unwrap()
+            }
+
+            pub fn parse_layout_int(s: &str) -> Result<Option<isize>, ParseIntError> {
+                if s.is_empty() {
+                    return Ok(None);
+                }
+                s.parse().map(Some)
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
+        assertTrue("Gen.None" !in kt, "Did not expect bogus Gen.None in:\n$kt")
+        assertContains(kt, "matchVal.field1 == null")
+        assertContains(kt, "as Gen.Ref<E>")
+        assertTrue("extGet(name).inner" !in kt, "Did not expect .inner on raw pointer .cast() in:\n$kt")
+        assertTrue("ivarAt<I>" !in kt, "Expected orphan type arg <I> to be stripped in:\n$kt")
+        assertContains(kt, "CStr.fromPtr((p).asConstPtr())")
+        assertContains(kt, "fromUtf8")
+        assertContains(kt, "ParseIntError(IntErrorKind.InvalidDigit)")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    mod ext_def;
+                    mod caller;
+                    """.trimIndent(),
+                "/crate/src/ext_def.rs" to
+                    """
+                    pub trait Marker {}
+                    pub enum BoxedHelper<E> {
+                        One(E),
+                    }
+                    impl<E: Marker> BoxedHelper<E> {
+                        pub fn measure(&self) -> usize {
+                            0
+                        }
+                    }
+                    pub struct BoxedWrapper;
+                    impl BoxedWrapper {
+                        pub fn wrap<E>(v: E) -> BoxedHelper<E> {
+                            BoxedHelper::One(v)
+                        }
+                    }
+                    """.trimIndent(),
+                "/crate/src/caller.rs" to
+                    """
+                    use crate::ext_def::{BoxedWrapper, Marker};
+                    pub struct Concrete;
+                    impl Marker for Concrete {}
+                    pub fn run_measure(v: Concrete) -> usize {
+                        BoxedWrapper::wrap(v).measure()
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+            )
+        val callerKt = out.entries.first { it.key.endsWith("Caller.kt") }.value
+        assertContains(callerKt, "import io.github.kotlinmania.sample.ext_def.measure")
+    }
 }

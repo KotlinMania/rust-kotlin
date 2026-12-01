@@ -1047,7 +1047,7 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val savedParseTarget = currentExpectedParseTargetType
     currentTailExpectsUnitResultOk = (rustResultOkPayloadType(currentEnclosingReturnRenderedType) == "Unit")
     if (currentExpectedParseTargetType == null &&
-        (unwrapParenOrGroupExpr(expr) is Expr.Macro || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+        (unwrapParenOrGroupExpr(expr) is Expr.Macro || unwrapParenOrGroupExpr(expr) is Expr.Cast || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
     ) {
         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
     }

@@ -140,7 +140,7 @@ stdlibConstPtrFirstArgCalls:
   - "copy_nonoverlapping copy read read_unaligned read_volatile slice_from_raw_parts"
   - "align_offset for_value_raw is_dangling Arc::from_raw Arc::from_raw_in"
   - "Rc::from_raw Rc::from_raw_in Weak::from_raw Weak::from_raw_in"
-  - "UniqueArc::from_raw_with_allocator ptr::hash"
+  - "UniqueArc::from_raw_with_allocator ptr::hash CStr::from_ptr from_ptr"
 
 stdlibConstPtrTwoArgCalls: "ptr::eq ptr::addr_eq"
 

@@ -1183,13 +1183,20 @@ private class ExprTypeInferenceEngine(
             (rawMethod == "cloned" || rawMethod == "copied" || rawMethod == "clone") && expr.args.isEmpty() -> lazyRecvType
             rawMethod == "cast" && expr.args.isEmpty() -> {
                 val recvTy = lazyRecvType
-                if (rawPointerPointeeType(recvTy) != null) {
-                    val isMut = isMutRawPointerRenderedType(recvTy)
+                val recvHead = recvTy?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+                if (rawPointerPointeeType(recvTy) != null || recvHead == "ConstPtr" || recvHead == "MutPtr") {
+                    val isMut = isMutRawPointerRenderedType(recvTy) || recvHead == "MutPtr"
                     val destination = expr.firstTurbofishTypeArg()
                     destination?.let { registerCorePtrType(isMut = isMut, pointee = emitter.renderType(it, selfTypeName)) }
                         ?: run {
                             registerCorePtrType(isMut = isMut)
-                            emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType ?: recvTy
+                            val candidate = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType
+                            val candHead = candidate?.trim()?.removeSuffix("?")?.headKotlinTypePath()?.substringAfterLast('.')
+                            if (rawPointerPointeeType(candidate) != null || candHead == "ConstPtr" || candHead == "MutPtr") {
+                                candidate
+                            } else {
+                                recvTy
+                            }
                         }
                 } else {
                     recvTy
@@ -2198,7 +2205,12 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         val crateSpec =
             scopedAbiKeysForRenderedType(curTy).firstNotNullOfOrNull { headerContext.crateDerefTargetSpecs[it] }
                 ?: headerContext.crateDerefTargetSpecs[ownerSimple]
-                ?: return null
+        if (crateSpec == null) {
+            if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
+                return "CStr"
+            }
+            return null
+        }
         if (crateSpec.targetRenderedType.isEmpty()) return null
         val substMap =
             crateSpec.ownerTypeParams

@@ -466,7 +466,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val savedInLocalInit = inLocalInitializerPosition
                     inLocalInitializerPosition = false
                     if (currentExpectedParseTargetType == null &&
-                        (unwrapParenOrGroupExpr(retArg) is Expr.Macro || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+                        (unwrapParenOrGroupExpr(retArg) is Expr.Macro || unwrapParenOrGroupExpr(retArg) is Expr.Cast || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
                     ) {
                         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
                     }
@@ -800,6 +800,8 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                     valText = "object : $renderedFieldTy { ${methodStubs.joinToString("; ")} }"
                 }
             }
+            valText = coerceRenderedExprToExpectedPointerType(fv.expr, valText, renderedFieldTy, selfTypeName)
+            valText = coerceExprViaDerefIfNeeded(fv.expr, valText, renderedFieldTy, selfTypeName)
             "$fieldName = $valText"
         }
     val declaration = transparentDeclaration(ctorBase)
