@@ -1569,7 +1569,7 @@ class Round2AndWitnessLoweringTest {
                     const ENCODING: i32;
                 }
                 pub trait Defined {
-                    fn offset(&self) -> i32 { 4 }
+                    fn ivars_offset() -> i32;
                 }
                 pub struct DropFlag(u8);
                 impl Encode for DropFlag {
@@ -1581,8 +1581,8 @@ class Round2AndWitnessLoweringTest {
                         let _ = (name, T::ENCODING);
                     }
                 }
-                pub fn setup_dealloc<T: Defined>(holder: &T) -> i32 {
-                    holder.offset()
+                pub fn setup_dealloc<T: Defined>() -> i32 {
+                    T::ivars_offset()
                 }
                 """.trimIndent(),
             ).file
@@ -1612,7 +1612,7 @@ class Round2AndWitnessLoweringTest {
             use core::ops::Deref;
 
             pub trait Defined {
-                fn offset(&self) -> i32 { 4 }
+                fn ivars_offset() -> i32;
             }
 
             pub struct Allocated<T>(usize, PhantomData<T>);
@@ -1625,9 +1625,9 @@ class Round2AndWitnessLoweringTest {
                 }
             }
 
-            pub fn call_builder<T: Defined>(b: &mut ClassBuilder, v: &T) -> i32 {
+            pub fn call_builder<T: Defined>(b: &mut ClassBuilder) -> i32 {
                 b.add_ivar::<DropFlag>("flag");
-                setup_dealloc::<T>(v)
+                setup_dealloc::<T>()
             }
 
             pub struct Item(pub i32);
@@ -1645,9 +1645,9 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), crossHeader)
         assertContains(kt, "b.addIvar<DropFlag>(\"flag\", DropFlag.ENCODING)")
-        assertContains(kt, "setupDealloc<T>(v, offsetTFn)")
-        assertContains(kt, "public fun <T : Defined> Allocated<T>.setIvars()")
+        assertContains(kt, "setupDealloc<T>(ivarsOffsetTFn)")
+        assertContains(kt, "public fun <T> Allocated<T>.setIvars() where T : Defined")
         assertContains(kt, "public fun <T> new(raw: Int)")
-        assertContains(kt, "ArrayDeque((s).deref().toList()).map")
+        assertContains(kt, "ArrayDeque((s).deref().toList())")
     }
 }

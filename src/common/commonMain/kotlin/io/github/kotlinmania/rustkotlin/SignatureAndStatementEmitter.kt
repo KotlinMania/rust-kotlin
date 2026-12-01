@@ -1838,18 +1838,19 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
         val blk = fnItem.default ?: continue
         traitMatches += Triple(fnItem, traitDecl, blk)
     }
-    if (traitMatches.isEmpty()) return null
-    if (ownerSimple != null) {
-        val ownerMatches =
-            traitMatches.filter { (_, traitDecl, _) ->
-                rustTypeIdentToKotlin(traitDecl.ident.toString().removePrefix("r#")) == ownerSimple
+    val sameFileTraitMatch =
+        when {
+            traitMatches.isEmpty() -> null
+            ownerSimple != null -> {
+                val ownerMatches =
+                    traitMatches.filter { (_, traitDecl, _) ->
+                        rustTypeIdentToKotlin(traitDecl.ident.toString().removePrefix("r#")) == ownerSimple
+                    }
+                ownerMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
             }
-        if (ownerMatches.size == 1) {
-            return Triple(ownerMatches[0].first.sig, ownerMatches[0].third, ownerMatches[0].second.generics)
+            else -> traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
         }
-        return null
-    }
-    return traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
+    return sameFileTraitMatch
         ?: ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
 }
 
