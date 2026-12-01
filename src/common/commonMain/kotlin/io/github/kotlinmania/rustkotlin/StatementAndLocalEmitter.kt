@@ -17,6 +17,8 @@ import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -2031,7 +2033,7 @@ internal fun KotlinJ2KEmitter.renderLocalPattern(
                 }
             }
             val (innerPat, _) = renderLocalPattern(pat.pat, selfTypeName, includeCtorInTupleStruct, bindToScope, allowUpperCaseIdentBinding)
-            val ty = if (pat.ty is SynType.Infer) null else renderType(pat.ty, selfTypeName)
+            val ty = if (containsInferSynType(pat.ty)) null else renderType(pat.ty, selfTypeName)
             if (innerPat.startsWith("(")) innerPat to null else innerPat to ty
         }
         is Pat.Wild -> "unused" to null
@@ -2059,6 +2061,29 @@ internal fun KotlinJ2KEmitter.extractPatternBindingNames(
     collectPatternBindingNames(pat, selfTypeName, includeCtorInTupleStruct, bindToScope, out)
     return out
 }
+
+private fun containsInferSynType(ty: SynType): Boolean =
+    when (ty) {
+        is SynType.Infer -> true
+        is SynType.FnPtr ->
+            ty.inputs.toList().any { containsInferSynType(it.ty) } ||
+                (ty.output as? ReturnType.TypeReturn)?.let { containsInferSynType(it.ty) } == true
+        is SynType.Ptr -> containsInferSynType(ty.elem)
+        is SynType.Reference -> containsInferSynType(ty.elem)
+        is SynType.Slice -> containsInferSynType(ty.elem)
+        is SynType.Array -> containsInferSynType(ty.elem)
+        is SynType.Paren -> containsInferSynType(ty.elem)
+        is SynType.Group -> containsInferSynType(ty.elem)
+        is SynType.Tuple -> ty.elems.toList().any(::containsInferSynType)
+        is SynType.Path ->
+            ty.qself?.let { containsInferSynType(it.ty) } == true ||
+                ty.path.segments.toList().any { seg ->
+                    (seg.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.any { arg ->
+                        arg is GenericArgument.TypeArg && containsInferSynType(arg.type)
+                    } == true
+                }
+        else -> false
+    }
 
 internal fun KotlinJ2KEmitter.collectPatternBindingNames(
     pat: Pat,
