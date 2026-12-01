@@ -166,12 +166,18 @@ internal fun extractGenericTypeParamsReferencedInSelfType(
     object : Visit() {
         override fun visitPath(p: Path) {
             if (p.segments.len() == 1 && p.segments.first()?.arguments is PathArguments.None) {
-                val kt = rustTypeIdentToKotlin(p.segments.first()!!.ident.toString())
+                val kt =
+                    rustTypeIdentToKotlin(
+                        p.segments
+                            .first()!!
+                            .ident
+                            .toString(),
+                    )
                 if (kt in declaredTps) referencedInSelf += kt
             }
             super.visitPath(p)
         }
-    }.visitSynType(selfType)
+    }.visitType(selfType)
     return declaredTps.filter { it in referencedInSelf }
 }
 
@@ -188,7 +194,10 @@ internal fun extractStrippedOrphanTypeParams(
         }
     }
     if (candidates.isEmpty()) return emptySet()
-    for (pred in sig.generics.whereClause?.predicates?.toList().orEmpty()) {
+    for (pred in sig.generics.whereClause
+        ?.predicates
+        ?.toList()
+        .orEmpty()) {
         if (pred is WherePredicate.TypePredicate && !pred.bounds.isEmpty()) {
             unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment()?.ident?.toString()?.let { raw ->
                 bounded += rustTypeIdentToKotlin(raw)
@@ -231,7 +240,7 @@ internal fun extractStrippedOrphanTypeParams(
         object : Visit() {
             private var inPhantomArgs = false
 
-            override fun visitSynType(t: SynType) {
+            override fun visitType(t: SynType) {
                 visitNonPhantomType(t, insidePhantom = inPhantomArgs)
             }
 
@@ -252,10 +261,19 @@ internal fun extractStrippedOrphanTypeParams(
             override fun visitPath(p: Path) {
                 val segs = p.segments.toList()
                 val isPhantomPath =
-                    segs.lastOrNull()?.cleanIdent() in setOf(
-                        "ConstPtr", "MutPtr", "NonNull", "Unique", "AtomicPtr",
-                        "const_ptr_layout", "mut_ptr_layout", "null_ptr", "null_mut", "null",
-                    )
+                    segs.lastOrNull()?.cleanIdent() in
+                        setOf(
+                            "ConstPtr",
+                            "MutPtr",
+                            "NonNull",
+                            "Unique",
+                            "AtomicPtr",
+                            "const_ptr_layout",
+                            "mut_ptr_layout",
+                            "null_ptr",
+                            "null_mut",
+                            "null",
+                        )
                 for (seg in segs) {
                     val kt = rustTypeIdentToKotlin(seg.cleanIdent())
                     if (!inPhantomArgs && seg.arguments is PathArguments.None && kt in candidates) {
@@ -366,7 +384,10 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                 if (directOwner != ownerSimple) continue
                 for (implItem in impl.items) {
                     if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem)) continue
-                    val raw = implItem.sig.ident.toString().removePrefix("r#")
+                    val raw =
+                        implItem.sig.ident
+                            .toString()
+                            .removePrefix("r#")
                     if (raw != simple && rustFunctionIdentToKotlin(raw) != simple) continue
                     val ownerTps =
                         if (!implItem.sig.hasSelfReceiver()) {
@@ -382,7 +403,9 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                     val formalTypeParams = ownerTps + fnTps
                     val liftedAssocs =
                         liftDefaultlessAssocTypesFromBounds(
-                            combinedParams = implItem.sig.generics.params.toList(),
+                            combinedParams =
+                                implItem.sig.generics.params
+                                    .toList(),
                             ownerWhere = null,
                             fnWhere = implItem.sig.generics.whereClause,
                         )
@@ -945,7 +968,13 @@ private class TypeParamWitnessAnalyzer(
                     val path = (unwrapped as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return null
                     val rawIdent = path.singleSegment()?.cleanIdent() ?: return null
                     val tp = localRawTypes[rawIdent] ?: return null
-                    return SynType.Path(null, Path.from(io.github.kotlinmania.procmacro2.Ident.new(tp, path.span())))
+                    return SynType.Path(
+                        null,
+                        Path.from(
+                            io.github.kotlinmania.procmacro2.Ident
+                                .new(tp, path.span()),
+                        ),
+                    )
                 }
 
                 private fun recordWrappedSingleArgCallHint(call: Expr.Call, payloadHint: String?) {

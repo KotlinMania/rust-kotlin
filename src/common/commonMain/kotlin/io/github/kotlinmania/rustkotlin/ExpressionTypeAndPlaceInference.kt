@@ -824,7 +824,9 @@ private class ExprTypeInferenceEngine(
                         if (ktType in inspector.declaredTypeNames || knownCrateType) {
                             ktType
                         } else {
-                            inspector.enumVariantsByOwner.entries.singleOrNull { ktType in it.value }?.key
+                            inspector.enumVariantsByOwner.entries
+                                .singleOrNull { ktType in it.value }
+                                ?.key
                                 ?: resolveDeclaredOrCrateFnRet(rustFunctionIdentToKotlin(raw), raw)
                         }
                     }
@@ -918,6 +920,7 @@ private class ExprTypeInferenceEngine(
         }
         val modSubpkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
         headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"]?.let { return it }
+        val rawSegs = segs.map { it.identText() }
         val reexportedSegs = emitter.rewriteCrateRootAliasAndReexportSegments(rawSegs)
         val reexportSubpkg =
             reexportedSegs
@@ -2094,7 +2097,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         substMap: Map<String, String>,
     ): String {
         if (substMap.isEmpty()) return rendered
-        val tokens = KotlinTokenWalker(rendered).lexTokens()
+        val tokens = KotlinTokenWalker(rendered).tokens
         if (tokens.isEmpty()) return rendered
         val sb = StringBuilder(rendered.length)
         var cursor = 0
@@ -2103,8 +2106,8 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
             if (tok.start > cursor) sb.append(rendered, cursor, tok.start)
             val prev = tokens.getOrNull(i - 1)
             val isMember = prev is KotlinLexToken.Punct && prev.ch == '.'
-            if (!isMember && tok is KotlinLexToken.Ident && tok.text in substMap) {
-                sb.append(substMap[tok.text])
+            if (!isMember && tok is KotlinLexToken.Ident && tok.rawText in substMap) {
+                sb.append(substMap[tok.rawText])
             } else {
                 sb.append(rendered, tok.start, tok.end)
             }
@@ -2139,6 +2142,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 (unwrapSynType(impl.selfType) as? SynType.Path)
                     ?.path
                     ?.segments
+                    ?.toList()
                     ?.lastOrNull()
                     ?.arguments as? PathArguments.AngleBracketed
             val implTpNames = impl.generics.kotlinTypeParamNames().toSet()
@@ -2164,8 +2168,11 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                     ?.ty
                     ?: impl.items
                         .filterIsInstance<ImplItem.Fn>()
-                        .firstOrNull { it.sig.ident.toString().removePrefix("r#") == "deref" }
-                        ?.sig
+                        .firstOrNull {
+                            it.sig.ident
+                                .toString()
+                                .removePrefix("r#") == "deref"
+                        }?.sig
                         ?.output
                         ?.let { (it as? ReturnType.TypeReturn)?.ty }
                         ?.let { retSyn ->
@@ -2444,14 +2451,21 @@ internal fun KotlinJ2KEmitter.inferTaggedOptionClosureReturnType(
     fun bindPat(p: Pat, ty: String) {
         when (val u = unwrapTransparentPat(p)) {
             is Pat.Ident -> {
-                val raw = u.ident.toString().removePrefix("r#").takeIf { it.isNotEmpty() && it != "_" } ?: return
+                val raw =
+                    u.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it.isNotEmpty() && it != "_" } ?: return
                 val kt = rustValueIdentToKotlin(raw)
                 extraTyped[kt] = ty
                 if (ty.endsWith("?")) extraNullable += kt
             }
             is Pat.Tuple -> {
                 val elemTypes =
-                    ty.removeSuffix("?").trim().asKotlinRenderedType()
+                    ty
+                        .removeSuffix("?")
+                        .trim()
+                        .asKotlinRenderedType()
                         ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
                         ?.typeArgs
                         ?: return
@@ -2463,7 +2477,10 @@ internal fun KotlinJ2KEmitter.inferTaggedOptionClosureReturnType(
             else -> Unit
         }
     }
-    closure.inputs.toList().singleOrNull()?.let { bindPat(it, payloadTy) }
+    closure.inputs
+        .toList()
+        .singleOrNull()
+        ?.let { bindPat(it, payloadTy) }
     val prevTyped = currentTypedLocals
     val prevNullable = currentNullableLocals
     if (extraTyped.isNotEmpty()) {

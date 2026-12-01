@@ -1048,7 +1048,7 @@ private class CrateAbiSessionScanner(
     private fun extractUnwrappedNominalOwnerName(selfType: SynType): String? {
         val unwrapped = unwrapSynType(selfType) as? SynType.Path ?: return null
         if (unwrapped.qself != null) return null
-        val last = unwrapped.path.segments.lastOrNull() ?: return null
+        val last = unwrapped.path.segments.toList().lastOrNull() ?: return null
         return KotlinNamingPolicy.Default.toTypeIdentifier(last.ident.toString(), allowRawAbi = rawAbiMode)
     }
 
@@ -1126,7 +1126,7 @@ private class CrateAbiSessionScanner(
                     }
                 is SynType.Path -> {
                     if (u.qself != null) return null
-                    val lastSeg = u.path.segments.lastOrNull() ?: return null
+                    val lastSeg = u.path.segments.toList().lastOrNull() ?: return null
                     val lastRaw = lastSeg.cleanIdent()
                     val args =
                         (lastSeg.arguments as? PathArguments.AngleBracketed)
@@ -1148,9 +1148,13 @@ private class CrateAbiSessionScanner(
                             val ktName =
                                 kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }
                                     ?: KotlinNamingPolicy.Default.toTypeIdentifier(lastRaw, allowRawAbi = rawAbiMode)
-                            if (ktName.isEmpty()) null
-                            else if (args.isNotEmpty()) "$ktName<${args.joinToString(", ")}>"
-                            else ktName
+                            if (ktName.isEmpty()) {
+                                null
+                            } else if (args.isNotEmpty()) {
+                                "$ktName<${args.joinToString(", ")}>"
+                            } else {
+                                ktName
+                            }
                         }
                     }
                 }
@@ -1164,7 +1168,11 @@ private class CrateAbiSessionScanner(
         ): List<String> {
             val implParamNames = implGenerics.kotlinTypeParamNames().toSet()
             val path = (unwrapSynType(selfTy) as? SynType.Path)?.takeIf { it.qself == null } ?: return emptyList()
-            val angle = path.path.segments.lastOrNull()?.arguments as? PathArguments.AngleBracketed ?: return emptyList()
+            val angle =
+                path.path.segments
+                    .toList()
+                    .lastOrNull()
+                    ?.arguments as? PathArguments.AngleBracketed ?: return emptyList()
             return angle.args.toList().filterIsInstance<GenericArgument.TypeArg>().mapNotNull { tArg ->
                 val p = (unwrapSynType(tArg.type) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }
                 val raw = p?.path?.lastCleanIdent()
@@ -1218,13 +1226,21 @@ private class CrateAbiSessionScanner(
                                         ?.ty
                                         ?: item.items
                                             .filterIsInstance<ImplItem.Fn>()
-                                            .firstOrNull { it.sig.ident.toString().removePrefix("r#") == "deref" }
-                                            ?.sig
+                                            .firstOrNull {
+                                                it.sig.ident
+                                                    .toString()
+                                                    .removePrefix("r#") == "deref"
+                                            }?.sig
                                             ?.output
                                             ?.let { (it as? ReturnType.TypeReturn)?.ty }
                                 val targetRendered = targetSyn?.let { renderDerefSynTypeQuick(it, ownerTypeParams.toSet()) }
                                 if (targetRendered != null && targetRendered != "Self.Target") {
-                                    val dSelfSegs = (unwrapSynType(item.selfType) as? SynType.Path)?.path?.segments?.toList().orEmpty()
+                                    val dSelfSegs =
+                                        (unwrapSynType(item.selfType) as? SynType.Path)
+                                            ?.path
+                                            ?.segments
+                                            ?.toList()
+                                            .orEmpty()
                                     val dScopedOwner =
                                         if (dSelfSegs.size >= 2) {
                                             val resolvedSub = resolveRelativeTokenSubpkg(curSubpkg, dSelfSegs.dropLast(1).map { it.cleanIdent() })
@@ -1249,7 +1265,12 @@ private class CrateAbiSessionScanner(
                         if (hasReceiverlessFn && (rawTrait == null || rawTrait in standaloneCompanionTraits)) {
                             val cOwnerKt = resolveImplSelfTargetOwnerKt(item.selfType)
                             val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }
-                            val selfPathSegs = selfPath?.path?.segments?.toList().orEmpty()
+                            val selfPathSegs =
+                                selfPath
+                                    ?.path
+                                    ?.segments
+                                    ?.toList()
+                                    .orEmpty()
                             val implGenNames = item.generics.kotlinTypeParamNames().toSet()
                             val selfAngleOnlyTypeParams =
                                 selfPathSegs.lastOrNull()?.arguments.let { arg ->
@@ -1260,7 +1281,7 @@ private class CrateAbiSessionScanner(
                                         angle != null &&
                                             angle.args.toList().all { ga ->
                                                 when (ga) {
-                                                    is GenericArgument.Lifetime -> true
+                                                    is GenericArgument.LifetimeArg -> true
                                                     is GenericArgument.TypeArg -> {
                                                         val p = (unwrapSynType(ga.type) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }
                                                         val r = p?.path?.lastCleanIdent()
@@ -1299,7 +1320,7 @@ private class CrateAbiSessionScanner(
                             declaredTraitSubpkgs["$curSubpkg.$traitKt"]
                                 ?: declaredTraitSubpkgs[traitKt]
                                 ?: curSubpkg
-                        if (traitDecl.generics.params.isNotEmpty()) continue
+                        if (traitDecl.generics.params.toList().isNotEmpty()) continue
                         if (traitDefaultlessAssocTypes["$traitSubpkg.$traitKt"]?.isNotEmpty() == true ||
                             traitDefaultlessAssocTypes[traitKt]?.isNotEmpty() == true
                         ) {
@@ -1308,14 +1329,19 @@ private class CrateAbiSessionScanner(
                         if (item.generics.whereClause != null) continue
                         if (item.generics.params.toList().any {
                                 it is GenericParam.ConstParam ||
-                                    (it is GenericParam.TypeParam && it.bounds.isNotEmpty())
+                                    (it is GenericParam.TypeParam && it.bounds.toList().isNotEmpty())
                             }
                         ) {
                             continue
                         }
                         val ownerKt = extractUnwrappedNominalOwnerName(item.selfType) ?: continue
                         if (ownerKt in fileNominalNames[fileIdx].orEmpty()) continue
-                        val selfPathSegs = (unwrapSynType(item.selfType) as? SynType.Path)?.path?.segments?.toList().orEmpty()
+                        val selfPathSegs =
+                            (unwrapSynType(item.selfType) as? SynType.Path)
+                                ?.path
+                                ?.segments
+                                ?.toList()
+                                .orEmpty()
                         val scopedOwner =
                             if (selfPathSegs.size >= 2) {
                                 val resolvedSub = resolveRelativeTokenSubpkg(curSubpkg, selfPathSegs.dropLast(1).map { it.cleanIdent() })
@@ -1339,7 +1365,8 @@ private class CrateAbiSessionScanner(
                                     tItem is TraitItem.AssocType -> tItem.default != null
                                     tItem is TraitItem.Const -> tItem.default != null
                                     tItem is TraitItem.Fn ->
-                                        tItem.sig.generics.params.isEmpty() &&
+                                        tItem.sig.generics.params
+                                            .isEmpty() &&
                                             if (tItem.sig.hasSelfReceiver()) {
                                                 tItem.default != null || rustFunctionIdentToKotlin(tItem.sig.ident.toString()) in implFnNames
                                             } else {
@@ -1455,7 +1482,9 @@ private class CrateAbiSessionScanner(
                                 val formalTypeParams = prependedOwner + fnTps
                                 val liftedAssocs =
                                     collectDefaultlessAssocTypesFromBounds(
-                                        combinedParams = implItem.sig.generics.params.toList(),
+                                        combinedParams =
+                                            implItem.sig.generics.params
+                                                .toList(),
                                         ownerWhere = null,
                                         fnWhere = implItem.sig.generics.whereClause,
                                         isIgnoredTraitBound = { rawId, ktTrait, path ->

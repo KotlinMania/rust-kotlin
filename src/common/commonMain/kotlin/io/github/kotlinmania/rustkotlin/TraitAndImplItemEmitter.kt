@@ -1,7 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
-import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.procmacro2.Ident
+import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
@@ -440,7 +440,7 @@ private class ImplBlockMemberEmitter(
                     }
                     val standaloneTraitPath = emitter.currentStandaloneImplTraitPath
                     val blanketSelfParam =
-                        blanketTypeParamImplSelfParam(
+                        emitter.blanketTypeParamImplSelfParam(
                             traitPath = standaloneTraitPath,
                             selfType = emitter.currentStandaloneImplSelfSynType,
                             implGenerics = implGenerics,
@@ -1234,7 +1234,7 @@ private fun KotlinJ2KEmitter.appendSyntheticCoreTraitBridges(
     }
 }
 
-private inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: () -> R): R {
+internal inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: () -> R): R {
     val prevCompTyped = currentTypedLocals
     val prevCompSourceParams = currentSourceParameterTypes
     val prevCompIntoParams = currentIntoSubstitutedParams
@@ -1840,7 +1840,9 @@ internal fun KotlinJ2KEmitter.syntheticBlanketImplConstFn(spec: BlanketTraitCons
             asyncness = null,
             safety = Safety.Default,
             abi = null,
-            fnToken = io.github.kotlinmania.syn.token.Fn.default(),
+            fnToken =
+                io.github.kotlinmania.syn.token.Fn
+                    .default(),
             ident = Ident.new(spec.helperFnName, spec.implConst.ident.span()),
             generics = spec.implGenerics,
             parenToken = Paren.default(),
@@ -1905,15 +1907,16 @@ internal fun KotlinJ2KEmitter.renderBlanketImplConstHelperFn(
     val effectiveVis = vis.ifEmpty { "public " }
     return withFunctionRenderScope(sig = synSig, selfTypeName = null, updateEnclosingFunctionName = false) {
         val sigHeader =
-            renderFunctionSignature(
+            renderFunctionSignatureParts(
                 sig = synSig,
                 visPrefix = effectiveVis,
                 openPrefix = "",
                 selfTypeName = null,
+                ownerGenerics = null,
                 scopeSignatures = scopeSignatures,
                 isInterfaceMethod = false,
                 fnBlock = synBlock,
-            )
+            ) ?: return@withFunctionRenderScope ""
         val allowExprBody = unwrapParenOrGroupExpr(spec.implConst.expr) !is Expr.BlockExpr
         val body =
             renderBlock(

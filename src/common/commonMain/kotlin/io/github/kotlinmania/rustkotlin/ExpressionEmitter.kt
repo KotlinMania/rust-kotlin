@@ -927,7 +927,11 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         fun bindClosureTuplePat(p: Pat, ty: String) {
                             when (val up = unwrapTransparentPat(p)) {
                                 is Pat.Ident -> {
-                                    val raw = up.ident.toString().removePrefix("r#").takeIf { it.isNotEmpty() && it != "_" } ?: return
+                                    val raw =
+                                        up.ident
+                                            .toString()
+                                            .removePrefix("r#")
+                                            .takeIf { it.isNotEmpty() && it != "_" } ?: return
                                     val kt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
                                     currentTypedLocals = currentTypedLocals + (kt to ty)
                                     if (ty.endsWith("?")) {
@@ -938,7 +942,10 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                 }
                                 is Pat.Tuple -> {
                                     val elemTypes =
-                                        ty.removeSuffix("?").trim().asKotlinRenderedType()
+                                        ty
+                                            .removeSuffix("?")
+                                            .trim()
+                                            .asKotlinRenderedType()
                                             ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
                                             ?.typeArgs
                                             ?: return

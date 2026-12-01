@@ -395,7 +395,12 @@ private class MethodCallLoweringContext(
                         emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
                     emitter.isKnownNullableOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
                         cleanMethod in setOf("filter", "map", "and_then", "map_or", "map_or_else") ->
-                        emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.trim()?.takeIf { it.endsWith("?") }?.removeSuffix("?")?.trim()
+                        emitter
+                            .inferExprRenderedType(effectiveReceiverExpr, selfTypeName)
+                            ?.trim()
+                            ?.takeIf { it.endsWith("?") }
+                            ?.removeSuffix("?")
+                            ?.trim()
                     else -> null
                 }
             } else {
@@ -1389,7 +1394,11 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     taggedOptionPayloadType(expectedOuter)
                         ?: run {
                             val closureExpr = emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Closure
-                            val recvPayload = ctx.inferredRecvTy?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() }
+                            val recvPayload =
+                                ctx.inferredRecvTy
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
                             closureExpr?.let {
                                 if (recvPayload != null) {
                                     emitter.inferTaggedOptionClosureReturnType(it, recvPayload, ctx.selfTypeName)

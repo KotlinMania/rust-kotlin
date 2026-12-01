@@ -1751,11 +1751,12 @@ private class ExprPathResolutionEmitter(
         val explicitTypeArgs = listOf(targetArgSyn)
         val baseTypeKt = emitter.renderType(targetArgSyn, selfTypeName)
         val liftedAssocs =
-            emitter.liftDefaultlessAssocTypesFromBounds(
-                combinedParams = synSig.generics.params.toList(),
-                ownerWhere = null,
-                fnWhere = synSig.generics.whereClause,
-            ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
+            emitter
+                .liftDefaultlessAssocTypesFromBounds(
+                    combinedParams = synSig.generics.params.toList(),
+                    ownerWhere = null,
+                    fnWhere = synSig.generics.whereClause,
+                ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
         val assocArgs =
             if (liftedAssocs.isEmpty()) {
                 emptyList()
@@ -1763,13 +1764,14 @@ private class ExprPathResolutionEmitter(
                 liftedAssocs
             } else {
                 val ownerAssocs = emitter.inspector.ownerAssocTypes[baseTypeKt.headKotlinTypePath()]
-                liftedAssocs.mapNotNull { assoc ->
-                    if (assoc in emitter.activeTypeParamNames) {
-                        assoc
-                    } else {
-                        ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
-                    }
-                }.takeIf { it.size == liftedAssocs.size } ?: emptyList()
+                liftedAssocs
+                    .mapNotNull { assoc ->
+                        if (assoc in emitter.activeTypeParamNames) {
+                            assoc
+                        } else {
+                            ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
+                        }
+                    }.takeIf { it.size == liftedAssocs.size } ?: emptyList()
             }
         val typeArgsSuffix =
             when {
@@ -2449,10 +2451,21 @@ private class ExprPathResolutionEmitter(
                 val explicitTypeArgs = explicitArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
                 val fullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
                 val sameFileFn = emitter.sameFileUniqueTopFn(rawIdent)
-                val typedInputs = sameFileFn?.sig?.inputs?.toList()?.filterIsInstance<FnArg.Typed>().orEmpty()
+                val typedInputs =
+                    sameFileFn
+                        ?.sig
+                        ?.inputs
+                        ?.toList()
+                        ?.filterIsInstance<FnArg.Typed>()
+                        .orEmpty()
                 val lambdaParams =
                     (0 until fnSpec.valueArity).map { idx ->
-                        val paramTy = typedInputs.getOrNull(idx)?.patType?.ty?.let { emitter.renderType(it, selfTypeName) }
+                        val paramTy =
+                            typedInputs
+                                .getOrNull(idx)
+                                ?.patType
+                                ?.ty
+                                ?.let { emitter.renderType(it, selfTypeName) }
                         if (paramTy != null) "arg$idx: $paramTy" else "arg$idx"
                     }
                 val lambdaCallArgs = (0 until fnSpec.valueArity).map { "arg$it" }
@@ -2461,7 +2474,7 @@ private class ExprPathResolutionEmitter(
                         val constArgs =
                             explicitArgs.mapNotNull { arg ->
                                 when (arg) {
-                                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, indent, selfTypeName)
+                                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
                                     is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
                                     else -> null
                                 }

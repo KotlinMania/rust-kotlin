@@ -20,6 +20,7 @@ import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Variant
 import io.github.kotlinmania.syn.Visibility

@@ -857,7 +857,8 @@ internal fun KotlinJ2KEmitter.computeRequiredTypeLayoutParameters(
             }
         }
     val traitSelfAssocKtSet =
-        selfTypeName?.headKotlinTypePath()
+        selfTypeName
+            ?.headKotlinTypePath()
             ?.takeIf { it in inspector.declaredTraitsByName }
             ?.let(::lookupTraitDefaultlessAssocTypes)
             .orEmpty()
@@ -869,7 +870,7 @@ internal fun KotlinJ2KEmitter.computeRequiredTypeLayoutParameters(
                 fnWhere = sig.generics.whereClause,
             ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) } +
                 traitSelfAssocKtSet
-            ).toSet()
+        ).toSet()
     if (rawTypeParams.isEmpty() && liftedAssocKtSet.isEmpty()) return emptyList()
     val identStart = sig.ident.span().start()
     val cacheKey = "${selfTypeName.orEmpty()}::${sig.ident}@${identStart.line}:${identStart.column}"
@@ -928,7 +929,8 @@ private class RequiredTypeLayoutAnalyzer(
                         requiredRawParams += lastKt
                     }
                 } else if (t.qself != null) {
-                    val qPath = unwrapSynType(t.qself.ty) as? SynType.Path
+                    val qself = t.qself
+                    val qPath = if (qself != null) unwrapSynType(qself.ty) as? SynType.Path else null
                     val qRaw =
                         if (qPath != null && qPath.qself == null && qPath.path.segments.size == 1) {
                             qPath.path.lastCleanIdent()

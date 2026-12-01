@@ -512,7 +512,7 @@ internal class SubjectMatchConditionEmitter(
                 val subpat = pat.subpat
                 when {
                     subpat != null -> renderIfLetAgainstRhs(subpat, rhs, indent, subjectExpr)
-                    raw == "None" && !isScrutineeEnumNoneVariant(subjectText) ->
+                    raw == "None" && !isScrutineeEnumNoneVariant(rhs) ->
                         if (emitter.isTaggedOptionScrutinee(rhs, selfTypeName, subjectExpr)) {
                             "$rhs is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", rhs, selfTypeName, subjectExpr)}"
                         } else {
@@ -622,7 +622,7 @@ internal class PatternBooleanConditionEmitter(
         val selfCond =
             when {
                 raw == "_" -> "true"
-                raw == "None" && !isScrutineeEnumNoneVariant(subjectText) ->
+                raw == "None" && !isScrutineeEnumNoneVariant(subjectExpr) ->
                     if (emitter.isTaggedOptionScrutinee(subjectExpr, selfTypeName)) {
                         "$subjectExpr is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectExpr, selfTypeName)}"
                     } else {

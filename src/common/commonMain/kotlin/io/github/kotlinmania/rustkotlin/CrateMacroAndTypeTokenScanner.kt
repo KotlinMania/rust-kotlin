@@ -508,7 +508,7 @@ internal data class PendingPubUseLeaf(
     val localChildMods: Set<String>,
 )
 
-private data class PendingModuleUse(
+internal data class PendingModuleUse(
     val isPublic: Boolean,
     val leaf: UseLeaf,
 )
@@ -713,7 +713,9 @@ internal class ModuleTokenTreeScanner(
                 val boundRaw = (leaf.alias ?: leafLast).removePrefix("r#")
                 val resolved = resolveTargetSegs(leaf.segments)
                 if (resolved.size >= 2 || (resolved.size == 1 && leaf.segments.firstOrNull()?.removePrefix("r#") == "self")) {
-                    localUseAliases.putIfAbsent(boundRaw, resolved)
+                    if (boundRaw !in localUseAliases) {
+                        localUseAliases[boundRaw] = resolved
+                    }
                 }
             }
         }
@@ -1807,7 +1809,7 @@ internal class RustItemHeaderTokenScanner(
         var scanIdx = 0
         val implHeaderTypeParams =
             if (beforeCursor.punctCharAt(0) == '<') {
-                beforeCursor.extractHeaderGenericTypeParams(0, rawAbiMode).typeParams
+                beforeCursor.extractHeaderGenericTypeParams(0, rawAbiMode).paramNames
             } else {
                 emptySet()
             }
@@ -1856,7 +1858,7 @@ internal class RustItemHeaderTokenScanner(
                     val fnKwIdx = bodyScanner.skipFnQualifiersToFnKeyword(kwIdx, endFnIdx)
                     val fnHeaderTypeParams =
                         if (fnKwIdx != null && bodyScanner.punctCharAt(fnKwIdx + 2) == '<') {
-                            bodyScanner.extractHeaderGenericTypeParams(fnKwIdx + 2, rawAbiMode).typeParams
+                            bodyScanner.extractHeaderGenericTypeParams(fnKwIdx + 2, rawAbiMode).paramNames
                         } else {
                             emptySet()
                         }

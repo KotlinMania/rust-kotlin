@@ -8,6 +8,7 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Macro
@@ -16,9 +17,8 @@ import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
-import io.github.kotlinmania.syn.PointerMutability
-import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -2228,7 +2228,8 @@ private object EscapingUnsafeCellLocalLowering : LocalBindingLowering() {
         if (!dotGetCalled && structTargetSpec == null) return null
 
         val explicitInnerSpec =
-            (local.pat as? Pat.TypeAscription)?.ty
+            (local.pat as? Pat.TypeAscription)
+                ?.ty
                 ?.let { ty -> unwrapBoxOrDirectUnsafeCellInner(ty, emitter)?.let { (inner, box) -> emitter.resolveEscapingUnsafeCellSpecForInnerSyn(inner, selfTypeName, isBoxWrapped = box) } }
         val inferredInitSpec =
             run {
@@ -2244,7 +2245,15 @@ private object EscapingUnsafeCellLocalLowering : LocalBindingLowering() {
                     }
                 if (ptrLayout != null && initTy != null) {
                     EscapingUnsafeCellSpec(
-                        innerSynType = (local.pat as? Pat.TypeAscription)?.ty ?: SynType.Path(null, io.github.kotlinmania.syn.Path.from(io.github.kotlinmania.procmacro2.Ident.new("usize", init.span()))),
+                        innerSynType =
+                            (local.pat as? Pat.TypeAscription)?.ty ?: SynType.Path(
+                                null,
+                                io.github.kotlinmania.syn.Path
+                                    .from(
+                                        io.github.kotlinmania.procmacro2.Ident
+                                            .new("usize", init.span()),
+                                    ),
+                            ),
                         innerRenderedType = initTy,
                         layoutExpr = ptrLayout,
                         isBoxWrapped = isBox,

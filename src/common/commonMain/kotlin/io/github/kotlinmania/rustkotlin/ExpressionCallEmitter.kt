@@ -145,7 +145,7 @@ internal class CallLoweringContext(
             } else {
                 emitter.importedSimpleNameToPkg[ownerSimple]
             }
-        val targetSubpkg =
+        val targetSubpkg: String? =
             if (ownerPkg != null) {
                 val ownerSub =
                     when {
@@ -158,8 +158,8 @@ internal class CallLoweringContext(
                 if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
             } else {
                 extSubpkgs.singleOrNull()
-            } ?: return
-        if (targetSubpkg == curSub) return
+            }
+        if (targetSubpkg == null || targetSubpkg == curSub) return
         val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
         CoreIntrinsicLowering.registerCoreImport(emitter, fq)
     }
@@ -533,7 +533,12 @@ internal class CallLoweringContext(
                 return rule.witnessMethods.flatMap { collectForwardedWitnesses(it, renderedArgList) }
             }
         }
-        val singleSeg = plainFuncPath?.path?.segments?.toList()?.singleOrNull()
+        val singleSeg =
+            plainFuncPath
+                ?.path
+                ?.segments
+                ?.toList()
+                ?.singleOrNull()
         val sameFileFn = singleSeg?.cleanIdent()?.let { emitter.sameFileUniqueTopFn(it) }
         if (sameFileFn != null) {
             val explicitTypeArgs =

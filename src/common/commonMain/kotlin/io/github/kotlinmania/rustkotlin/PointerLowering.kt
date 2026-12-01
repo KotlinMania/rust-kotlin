@@ -357,7 +357,7 @@ internal data class EscapingUnsafeCellSpec(
     val isBoxWrapped: Boolean,
 )
 
-private fun unwrapBoxOrDirectUnsafeCellInner(
+internal fun unwrapBoxOrDirectUnsafeCellInner(
     ty: SynType,
     emitter: KotlinJ2KEmitter,
     visitedBox: Boolean = false,
