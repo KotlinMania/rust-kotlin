@@ -859,6 +859,7 @@ class Round2AndWitnessLoweringTest {
 
         val splitSources =
             mapOf(
+                "/crate/gradle.properties" to "crate.core=io.github.kotlinmania.rustlang.core\n",
                 "/crate/src/lib.rs" to
                     """
                     #[macro_use]
@@ -908,18 +909,7 @@ class Round2AndWitnessLoweringTest {
             )
         val out =
             runSplitCrateCommand(
-                args =
-                    arrayOf(
-                        "-r",
-                        "--force",
-                        "-c",
-                        "core=io.github.kotlinmania.rustlang.core",
-                        "-p",
-                        "io.github.kotlinmania.sample",
-                        "-o",
-                        "/crate/out",
-                        "/crate/src",
-                    ),
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
                 sources = splitSources,
                 dirRoot = "/crate/src",
             )
