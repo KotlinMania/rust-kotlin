@@ -350,6 +350,126 @@ internal fun KotlinJ2KEmitter.sourceTransparentField(
     return name to renderType(fieldType, selfType)
 }
 
+internal data class EscapingUnsafeCellSpec(
+    val innerSynType: SynType,
+    val innerRenderedType: String,
+    val layoutExpr: String,
+    val isBoxWrapped: Boolean,
+)
+
+private fun unwrapBoxOrDirectUnsafeCellInner(
+    ty: SynType,
+    emitter: KotlinJ2KEmitter,
+    visitedBox: Boolean = false,
+): Pair<SynType, Boolean>? {
+    val unwrapped = unwrapSynType(ty) as? SynType.Path ?: return null
+    if (unwrapped.qself != null) return null
+    val lastSeg = unwrapped.path.segments.last() ?: return null
+    val lastIdent = lastSeg.cleanIdent()
+    if (!visitedBox && lastIdent == "Box" && "Box" !in emitter.inspector.declaredTypeNames) {
+        val innerArg = lastSeg.arguments.firstAngleTypeArg() ?: return null
+        return unwrapBoxOrDirectUnsafeCellInner(innerArg, emitter, visitedBox = true)
+    }
+    if (lastIdent == "UnsafeCell" && "UnsafeCell" !in emitter.inspector.declaredTypeNames) {
+        val innerArg = lastSeg.arguments.firstAngleTypeArg() ?: return null
+        return innerArg to visitedBox
+    }
+    return null
+}
+
+internal fun unwrapUnsafeCellNewCallExpr(
+    expr: Expr,
+    emitter: KotlinJ2KEmitter,
+): Pair<Expr, Boolean>? {
+    var cur = emitter.unwrapParenOrGroupExpr(expr)
+    var isBoxWrapped = false
+    if (cur is Expr.Call && cur.args.size == 1) {
+        val segs = (emitter.unwrapParenOrGroupExpr(cur.func) as? Expr.Path)?.takeIf { it.qself == null }?.path?.cleanIdentStrings()
+        if (segs != null && segs.size >= 2 && segs[segs.lastIndex - 1] == "Box" && segs.last() == "new" && "Box" !in emitter.inspector.declaredTypeNames) {
+            isBoxWrapped = true
+            cur = emitter.unwrapParenOrGroupExpr(cur.args.first()!!)
+        }
+    }
+    val cellCall = cur as? Expr.Call ?: return null
+    if (cellCall.args.size != 1) return null
+    val cellSegs = (emitter.unwrapParenOrGroupExpr(cellCall.func) as? Expr.Path)?.takeIf { it.qself == null }?.path?.cleanIdentStrings() ?: return null
+    if (cellSegs.size >= 2 && cellSegs[cellSegs.lastIndex - 1] == "UnsafeCell" && cellSegs.last() == "new" && "UnsafeCell" !in emitter.inspector.declaredTypeNames) {
+        return cellCall.args.first()!! to isBoxWrapped
+    }
+    return null
+}
+
+internal fun KotlinJ2KEmitter.resolveEscapingUnsafeCellSpecForInnerSyn(
+    innerSyn: SynType,
+    selfTypeName: String?,
+    isBoxWrapped: Boolean = false,
+): EscapingUnsafeCellSpec? {
+    val resolvedInner = resolveLayoutType(innerSyn, emptyMap())
+    val layout = sourcePointerLayout(resolvedInner, selfTypeName) ?: return null
+    if (layout.startsWith("UnresolvedTypeLayout")) return null
+    val innerRendered = renderType(resolvedInner, selfTypeName)
+    return EscapingUnsafeCellSpec(
+        innerSynType = resolvedInner,
+        innerRenderedType = innerRendered,
+        layoutExpr = layout,
+        isBoxWrapped = isBoxWrapped,
+    )
+}
+
+internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForStruct(ownerKt: String): Map<String, EscapingUnsafeCellSpec> {
+    val cleanOwner = ownerKt.headKotlinTypePath().substringAfterLast('.')
+    val structDecl = sameFileLayoutIndex().structsByKtName[cleanOwner]?.singleOrNull() ?: return emptyMap()
+    if (StructLayoutComputer.parseStructRepr(structDecl.attrs).isTransparent || isOpaqueFfiHandleStruct(structDecl)) {
+        return emptyMap()
+    }
+    val fields =
+        when (val f = structDecl.fields) {
+            is Fields.Named ->
+                f.fields.named
+                    .toList()
+                    .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                    .mapIndexed { idx, field ->
+                        rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx") to field.ty
+                    }
+            is Fields.Unnamed ->
+                f.fields.unnamed
+                    .toList()
+                    .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                    .let { list -> list.mapIndexed { idx, field -> tupleFieldPropertyName(idx, list.size) to field.ty } }
+            is Fields.Unit -> emptyList()
+        }
+    val out = linkedMapOf<String, EscapingUnsafeCellSpec>()
+    for ((fieldName, fieldTy) in fields) {
+        val (innerSyn, isBox) = unwrapBoxOrDirectUnsafeCellInner(fieldTy, this) ?: continue
+        if (!isBox && isZeroSizedOpaqueMarkerFieldType(innerSyn)) continue
+        var dotGetFound = false
+        val getScanner =
+            object : Visit() {
+                override fun visitExprMethodCall(e: Expr.MethodCall) {
+                    if (e.method.toString().removePrefix("r#") == "get" && e.args.isEmpty()) {
+                        val recvField = unwrapParenOrGroupExpr(e.receiver) as? Expr.Field
+                        val memberName =
+                            when (val m = recvField?.member) {
+                                is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
+                                is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), fields.size)
+                                null -> null
+                            }
+                        if (memberName == fieldName) {
+                            dotGetFound = true
+                        }
+                    }
+                    super.visitExprMethodCall(e)
+                }
+            }
+        sameFileLayoutItems().forEach(getScanner::visitItem)
+        if (!isBox && !dotGetFound) continue
+        resolveEscapingUnsafeCellSpecForInnerSyn(innerSyn, cleanOwner, isBoxWrapped = isBox)?.let { spec ->
+            out[fieldName] = spec
+        }
+    }
+    return out
+}
+
 private val RAW_MEMORY_AND_LAYOUT_IDENTS: Set<String>
     get() = activeRules().words("rawMemoryAndLayoutIdents")
 

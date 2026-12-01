@@ -42,7 +42,7 @@ public data class CfgTargetProfile(
     public val targetFamilies: Set<String>? = null,
     public val enabledFeatures: Set<String>? = null,
     public val enabledCfgFlags: Set<String> = emptySet(),
-    public val disabledCfgFlags: Set<String> = setOf("doc", "docsrs", "miri", "kani"),
+    public val disabledCfgFlags: Set<String> = setOf("doc", "docsrs", "miri", "kani", "debug_assertions"),
     public val unknownPolicy: UnknownCfgPolicy = UnknownCfgPolicy.OPEN_WORLD_NULL,
     public val useRelativeDirPlatformHints: Boolean = false,
 )

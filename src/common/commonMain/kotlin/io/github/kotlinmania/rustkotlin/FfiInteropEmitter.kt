@@ -2106,44 +2106,78 @@ internal fun buildNapiPackageJsonContent(ffiModName: String): String =
     }
     """.trimIndent() + "\n"
 
+internal fun buildNapiStandaloneModuleCppContent(): String =
+    """
+    #include <napi.h>
+
+    struct KmNapiRegistrarNode {
+        void (*register_fn)(Napi::Env, Napi::Object);
+        KmNapiRegistrarNode* next;
+    };
+    #if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+    #endif
+    KmNapiRegistrarNode* km_napi_registrar_head = nullptr;
+
+    static Napi::Object KmNapiStandaloneInit(Napi::Env env, Napi::Object exports) {
+        for (KmNapiRegistrarNode* cur = km_napi_registrar_head; cur != nullptr; cur = cur->next) {
+            cur->register_fn(env, exports);
+        }
+        return exports;
+    }
+
+    NODE_API_MODULE(NODE_GYP_MODULE_NAME, KmNapiStandaloneInit)
+    """.trimIndent() + "\n"
+
 internal fun buildNapiBindingGypContent(
     ffiModName: String,
     cSymbolPrefix: String,
 ): String =
-    """
-    {
-      "targets": [
+    buildNapiBindingGypContent(
+        ffiModName = ffiModName,
+        sources = listOf("../src/${ffiModName}_napi_module.cpp", "../src/${cSymbolPrefix}_bindings.cpp"),
+    )
+
+internal fun buildNapiBindingGypContent(
+    ffiModName: String,
+    sources: List<String>,
+): String {
+    val sourcesLines = sources.joinToString(",\n            ") { "\"$it\"" }
+    return """
         {
-          "target_name": "${ffiModName}_native",
-          "sources": [
-            "../src/${cSymbolPrefix}_bindings.cpp"
-          ],
-          "include_dirs": [
-            "<!@(node -p \"require('node-addon-api').include\")"
-          ],
-          "dependencies": [
-            "<!(node -p \"require('node-addon-api').gyp\")"
-          ],
-          "cflags!": [ "-fno-exceptions" ],
-          "cflags_cc!": [ "-fno-exceptions" ],
-          "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
-          "conditions": [
-            [
-              "OS=='linux'",
-              {
-                "libraries": [ "-lm" ]
+          "targets": [
+            {
+              "target_name": "${ffiModName}_native",
+              "sources": [
+                $sourcesLines
+              ],
+              "include_dirs": [
+                "<!@(node -p \"require('node-addon-api').include\")"
+              ],
+              "dependencies": [
+                "<!(node -p \"require('node-addon-api').gyp\")"
+              ],
+              "cflags!": [ "-fno-exceptions" ],
+              "cflags_cc!": [ "-fno-exceptions" ],
+              "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
+              "conditions": [
+                [
+                  "OS=='linux'",
+                  {
+                    "libraries": [ "-lm" ]
+                  }
+                ]
+              ],
+              "xcode_settings": {
+                "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
+                "CLANG_CXX_LIBRARY": "libc++",
+                "MACOSX_DEPLOYMENT_TARGET": "11.0"
               }
-            ]
-          ],
-          "xcode_settings": {
-            "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
-            "CLANG_CXX_LIBRARY": "libc++",
-            "MACOSX_DEPLOYMENT_TARGET": "11.0"
-          }
+            }
+          ]
         }
-      ]
-    }
-    """.trimIndent() + "\n"
+        """.trimIndent() + "\n"
+}
 
 internal fun buildNapiIndexJsContent(ffiModName: String): String {
     val binNames =

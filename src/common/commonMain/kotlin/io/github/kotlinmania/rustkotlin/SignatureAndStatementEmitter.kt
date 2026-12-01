@@ -10,6 +10,7 @@ import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
+import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
@@ -24,6 +25,7 @@ import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 
 internal data class TypeParamWitnessSpec(
@@ -142,6 +144,142 @@ internal fun collectDefaultlessAssocTypesFromBounds(
     return lifted
 }
 
+internal fun crossFileTraitImplMethodBridgeName(
+    traitKt: String,
+    fnKt: String,
+): String = "km$traitKt${fnKt.replaceFirstChar { it.uppercase() }}"
+
+private val PHANTOM_RAW_PTR_TYPE_NAMES: Set<String> =
+    setOf("ConstPtr", "MutPtr", "NonNull", "Unique", "AtomicPtr")
+
+internal fun extractGenericTypeParamsReferencedInSelfType(
+    selfType: SynType,
+    implGenerics: Generics,
+): List<String> {
+    val declaredTps =
+        implGenerics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .map { rustTypeIdentToKotlin(it.ident.toString()) }
+    if (declaredTps.isEmpty()) return emptyList()
+    val referencedInSelf = hashSetOf<String>()
+    object : Visit() {
+        override fun visitPath(p: Path) {
+            if (p.segments.len() == 1 && p.segments.first()?.arguments is PathArguments.None) {
+                val kt = rustTypeIdentToKotlin(p.segments.first()!!.ident.toString())
+                if (kt in declaredTps) referencedInSelf += kt
+            }
+            super.visitPath(p)
+        }
+    }.visitSynType(selfType)
+    return declaredTps.filter { it in referencedInSelf }
+}
+
+internal fun extractStrippedOrphanTypeParams(
+    sig: Signature,
+    block: Block?,
+): Set<String> {
+    val bounded = hashSetOf<String>()
+    val candidates = linkedSetOf<String>()
+    for (gp in sig.generics.params.toList()) {
+        if (gp is GenericParam.TypeParam) {
+            val kt = rustTypeIdentToKotlin(gp.ident.toString())
+            if (gp.bounds.isEmpty()) candidates += kt else bounded += kt
+        }
+    }
+    if (candidates.isEmpty()) return emptySet()
+    for (pred in sig.generics.whereClause?.predicates?.toList().orEmpty()) {
+        if (pred is WherePredicate.TypePredicate && !pred.bounds.isEmpty()) {
+            unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment()?.ident?.toString()?.let { raw ->
+                bounded += rustTypeIdentToKotlin(raw)
+            }
+        }
+    }
+    val nonPhantomUsed = hashSetOf<String>()
+    fun visitNonPhantomType(ty: SynType, insidePhantom: Boolean) {
+        when (val u = unwrapSynType(ty)) {
+            is SynType.Ptr -> visitNonPhantomType(u.elem, insidePhantom = true)
+            is SynType.Reference -> visitNonPhantomType(u.elem, insidePhantom = insidePhantom)
+            is SynType.Path -> {
+                val segs = u.path.segments.toList()
+                if (u.qself == null && segs.size == 1 && segs[0].arguments is PathArguments.None) {
+                    val kt = rustTypeIdentToKotlin(segs[0].cleanIdent())
+                    if (!insidePhantom && kt in candidates) nonPhantomUsed += kt
+                    return
+                }
+                val last = segs.lastOrNull()
+                val childPhantom = insidePhantom || (last?.cleanIdent() in PHANTOM_RAW_PTR_TYPE_NAMES)
+                for (seg in segs) {
+                    val angle = seg.arguments as? PathArguments.AngleBracketed ?: continue
+                    for (arg in angle.args.toList()) {
+                        if (arg is GenericArgument.TypeArg) visitNonPhantomType(arg.type, childPhantom)
+                    }
+                }
+                u.qself?.let { visitNonPhantomType(it.ty, insidePhantom) }
+            }
+            is SynType.Slice -> visitNonPhantomType(u.elem, insidePhantom)
+            is SynType.Array -> visitNonPhantomType(u.elem, insidePhantom)
+            is SynType.Tuple -> u.elems.toList().forEach { visitNonPhantomType(it, insidePhantom) }
+            else -> {}
+        }
+    }
+    for (arg in sig.inputs.toList()) {
+        if (arg is FnArg.Typed) visitNonPhantomType(arg.patType.ty, insidePhantom = false)
+    }
+    extractReturnSynType(sig.output)?.let { visitNonPhantomType(it, insidePhantom = false) }
+    if (block != null) {
+        object : Visit() {
+            private var inPhantomArgs = false
+
+            override fun visitSynType(t: SynType) {
+                visitNonPhantomType(t, insidePhantom = inPhantomArgs)
+            }
+
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                visitExpr(e.receiver)
+                e.args.toList().forEach(::visitExpr)
+                val prev = inPhantomArgs
+                if (e.method.toString() == "cast" && e.args.isEmpty()) inPhantomArgs = true
+                try {
+                    e.turbofish?.args?.toList()?.forEach { arg ->
+                        if (arg is GenericArgument.TypeArg) visitSynType(arg.type)
+                    }
+                } finally {
+                    inPhantomArgs = prev
+                }
+            }
+
+            override fun visitPath(p: Path) {
+                val segs = p.segments.toList()
+                val isPhantomPath =
+                    segs.lastOrNull()?.cleanIdent() in setOf(
+                        "ConstPtr", "MutPtr", "NonNull", "Unique", "AtomicPtr",
+                        "const_ptr_layout", "mut_ptr_layout", "null_ptr", "null_mut", "null",
+                    )
+                for (seg in segs) {
+                    val kt = rustTypeIdentToKotlin(seg.cleanIdent())
+                    if (!inPhantomArgs && seg.arguments is PathArguments.None && kt in candidates) {
+                        nonPhantomUsed += kt
+                    }
+                    val angle = seg.arguments as? PathArguments.AngleBracketed
+                    if (angle != null) {
+                        val prev = inPhantomArgs
+                        if (isPhantomPath) inPhantomArgs = true
+                        try {
+                            angle.args.toList().forEach { arg ->
+                                if (arg is GenericArgument.TypeArg) visitSynType(arg.type)
+                            }
+                        } finally {
+                            inPhantomArgs = prev
+                        }
+                    }
+                }
+            }
+        }.visitBlock(block)
+    }
+    return candidates.filterTo(linkedSetOf()) { it !in bounded && it !in nonPhantomUsed }
+}
+
 internal fun extractStrippedPointerParamTypeParams(sig: Signature): List<Pair<Int, String>> {
     val formalSet =
         sig.generics.params
@@ -211,9 +349,60 @@ internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
         lookupDefaultlessAssocs = ::lookupTraitDefaultlessAssocTypes,
     )
 
-internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(plainCalleeBase: String): FnGenericLiftingSpec? {
+internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
+    plainCalleeBase: String,
+    selfTypeName: String? = null,
+): FnGenericLiftingSpec? {
     val simple = plainCalleeBase.substringAfterLast('.')
     if (simple.isEmpty()) return null
+    val qualifier = if ('.' in plainCalleeBase) plainCalleeBase.substringBeforeLast('.') else null
+    if (qualifier != null) {
+        val rawOwner = qualifier.substringAfterLast('.')
+        val ownerSimple = if (rawOwner == "Self") selfTypeName?.headKotlinTypePath() else rawOwner
+        if (ownerSimple != null) {
+            for (impl in file.items.filterIsInstance<Item.Impl>()) {
+                if (itemHasDocOnlyCfg(impl)) continue
+                val directOwner = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
+                if (directOwner != ownerSimple) continue
+                for (implItem in impl.items) {
+                    if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem)) continue
+                    val raw = implItem.sig.ident.toString().removePrefix("r#")
+                    if (raw != simple && rustFunctionIdentToKotlin(raw) != simple) continue
+                    val ownerTps =
+                        if (!implItem.sig.hasSelfReceiver()) {
+                            extractGenericTypeParamsReferencedInSelfType(impl.selfType, impl.generics)
+                        } else {
+                            emptyList()
+                        }
+                    val fnTps =
+                        implItem.sig.generics.params
+                            .toList()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.toString()) }
+                    val formalTypeParams = ownerTps + fnTps
+                    val liftedAssocs =
+                        liftDefaultlessAssocTypesFromBounds(
+                            combinedParams = implItem.sig.generics.params.toList(),
+                            ownerWhere = null,
+                            fnWhere = implItem.sig.generics.whereClause,
+                        )
+                    val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig)
+                    val strippedOrphans = extractStrippedOrphanTypeParams(implItem.sig, implItem.block)
+                    val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
+                    if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
+                        return FnGenericLiftingSpec(
+                            formalTypeParams = formalTypeParams,
+                            liftedAssocs = liftedAssocs,
+                            valueArity = valueArity,
+                            strippedPointerParamTypeParams = strippedPtrs,
+                            prependedOwnerTypeParams = ownerTps,
+                            strippedOrphanTypeParams = strippedOrphans,
+                        )
+                    }
+                }
+            }
+        }
+    }
     file.items
         .filterIsInstance<Item.Fn>()
         .firstOrNull { fn ->
@@ -263,7 +452,7 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
     currentTypeArgsSuffix: String,
     selfTypeName: String?,
 ): String {
-    val spec = resolveFnGenericLiftingSpec(plainCalleeBase) ?: return currentTypeArgsSuffix
+    val spec = resolveFnGenericLiftingSpec(plainCalleeBase, selfTypeName) ?: return currentTypeArgsSuffix
     fun resolveLiftedAssocArgs(singleExplicitTypeKt: String?): List<String>? {
         if (spec.liftedAssocs.isEmpty()) return emptyList()
         if (spec.liftedAssocs.all { it in activeTypeParamNames }) {
@@ -288,6 +477,45 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
     }
     val explicitTypeArgs = explicitGenericArgs.filterIsInstance<GenericArgument.TypeArg>()
     if (explicitTypeArgs.isNotEmpty() && currentTypeArgsSuffix.startsWith("<") && currentTypeArgsSuffix.endsWith(">")) {
+        if (spec.strippedOrphanTypeParams.isNotEmpty()) {
+            val retainedArgs =
+                explicitTypeArgs.mapIndexedNotNull { idx, arg ->
+                    val nonPrependedIdx = idx + spec.prependedOwnerTypeParams.size
+                    val tpName = spec.formalTypeParams.getOrNull(nonPrependedIdx) ?: spec.formalTypeParams.getOrNull(idx)
+                    if (tpName != null && tpName in spec.strippedOrphanTypeParams) {
+                        null
+                    } else {
+                        renderType(arg.type, selfTypeName)
+                    }
+                }
+            return if (retainedArgs.isEmpty()) "" else "<${retainedArgs.joinToString(", ")}>"
+        }
+        if (spec.prependedOwnerTypeParams.isNotEmpty() &&
+            explicitTypeArgs.size + spec.prependedOwnerTypeParams.size == spec.formalTypeParams.size
+        ) {
+            val ownerBaseFromCallee = plainCalleeBase.substringBeforeLast('.', missingDelimiterValue = "").substringAfterLast('.')
+            val ownerArgs =
+                rawArgs.firstOrNull()?.let { arg0 ->
+                    inferExprRenderedType(arg0, selfTypeName)
+                        ?.asKotlinRenderedType()
+                        ?.takeIf { it.headPath.simpleKotlinTypeName() == ownerBaseFromCallee && it.typeArgs.size == spec.prependedOwnerTypeParams.size }
+                        ?.typeArgs
+                } ?: selfTypeName
+                    ?.asKotlinRenderedType()
+                    ?.takeIf { it.headPath.simpleKotlinTypeName() == ownerBaseFromCallee && it.typeArgs.size == spec.prependedOwnerTypeParams.size }
+                    ?.typeArgs
+            if (ownerArgs != null) {
+                val inner = currentTypeArgsSuffix.substring(1, currentTypeArgsSuffix.length - 1).trim()
+                val explicitRendered = if (inner.isEmpty()) emptyList() else listOf(inner)
+                val extraAssocs =
+                    if (spec.liftedAssocs.isNotEmpty()) {
+                        resolveLiftedAssocArgs(explicitTypeArgs.singleOrNull()?.let { renderType(it.type, selfTypeName) }).orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                return "<${(extraAssocs + ownerArgs + explicitRendered).joinToString(", ")}>"
+            }
+        }
         if (explicitTypeArgs.size == spec.formalTypeParams.size && spec.liftedAssocs.isNotEmpty()) {
             val singleExplicitKt = explicitTypeArgs.singleOrNull()?.let { renderType(it.type, selfTypeName) }
             val extraAssocs = resolveLiftedAssocArgs(singleExplicitKt) ?: return currentTypeArgsSuffix
@@ -754,10 +982,24 @@ private class TypeParamWitnessAnalyzer(
             val constBase = constTy.headKotlinTypePath()
             val aliasDefault = emitter.headerContext.crateTypeAliasDefaults[constBase]
             val primDefault = defaultInitializerForType(constTy).takeIf { !it.startsWith("null as ") }
+            val hasValidDefaultExpr =
+                emitter.resolveDefaultTraitExpr(constTy)?.takeIf { resolved ->
+                    !resolved.startsWith("null as ") &&
+                        (
+                            !resolved.endsWith(".default()") ||
+                                emitter.inspector.instanceMethodsByType[constBase]?.contains("default") == true ||
+                                "$constBase.default" in emitter.headerContext.crateFnReturnTypes ||
+                                emitter.scopedAbiKeysForRenderedType(constBase).any { "$it.default" in emitter.headerContext.crateFnReturnTypes } ||
+                                emitter.file.items.filterIsInstance<Item.Impl>().any { impl ->
+                                    impl.traitPath?.path?.lastIdentText() == "Default" &&
+                                        emitter.renderType(impl.selfType, selfTypeName = null).headKotlinTypePath() == constBase
+                                }
+                        )
+                }
             val resolvedDefault =
                 aliasDefault
                     ?: primDefault
-                    ?: emitter.resolveDefaultTraitExpr(constTy)?.takeIf { !it.startsWith("null as ") }
+                    ?: hasValidDefaultExpr
                     ?: if (constTy.endsWith("?")) "null" else null
             return TypeParamWitnessSpec(
                 keyTp = keyPair.first,
@@ -1304,7 +1546,20 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     val traitKt = standaloneTraitPath.lastKotlinTypeName()
                     val selfDesc = describeSynTypeForDisambiguation(standaloneSelfSynType)
                     val selfBase = selfTypeName.headKotlinTypePath()
-                    if (traitKt != null &&
+                    val curSub = currentSubpackageString()
+                    val isCrossFileBridgeImpl =
+                        traitKt != null &&
+                            selfBase.isNotEmpty() &&
+                            (
+                                headerContext.crateCrossFileTraitImpls.values.flatten().any { spec ->
+                                    spec.ownerSimpleName == selfBase &&
+                                        spec.traitSimpleName == traitKt &&
+                                        spec.implSubpkg == curSub
+                                }
+                            )
+                    if (isCrossFileBridgeImpl) {
+                        effectiveFnName = crossFileTraitImplMethodBridgeName(traitKt!!, fnName)
+                    } else if (traitKt != null &&
                         selfDesc == "Char" &&
                         ((traitKt to "U16") in standaloneTraitImplKeys || (traitKt to "UShort") in standaloneTraitImplKeys)
                     ) {
@@ -1442,7 +1697,14 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                         hasReceiver &&
                             attachedTraitBase != null &&
                             attachedTraitBase in currentAttachedStructSuperTraitBaseNames &&
-                            attachedTraitBase in EXTERNAL_OVERRIDABLE_STDLIB_TRAITS
+                            attachedTraitBase in EXTERNAL_OVERRIDABLE_STDLIB_TRAITS &&
+                            when (attachedTraitBase) {
+                                "AsRef" -> effectiveFnName == "asRef"
+                                "AsMut" -> effectiveFnName == "asMut"
+                                "Borrow" -> effectiveFnName == "borrow"
+                                "BorrowMut" -> effectiveFnName == "borrowMut"
+                                else -> true
+                            }
                     ) ||
                     (effectiveFnName == "toString" && params.isEmpty()) ||
                     (effectiveFnName == "hashCode" && params.isEmpty()) ||

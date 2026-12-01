@@ -489,7 +489,16 @@ private class ExprTypeInferenceEngine(
                 }
             is Expr.Path -> inferPathType(expr)
             is Expr.Unary -> inferUnaryType(expr)
-            is Expr.Field -> inferFieldType(expr)
+            is Expr.Field -> {
+                val (ownerTy, fieldName) = emitter.extractOwnerAndFieldName(expr, selfTypeName) ?: (null to null)
+                val escapingSpec = ownerTy?.let { emitter.escapingUnsafeCellFieldsForStruct(it)[fieldName] }
+                if (escapingSpec != null) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableLocal")
+                    return "AddressableLocal<${escapingSpec.innerRenderedType}>"
+                }
+                return inferFieldType(expr)
+            }
             is Expr.Index ->
                 if (expr.index is Expr.Range) {
                     emitter.inferExprRenderedType(expr.expr, selfTypeName)
@@ -786,6 +795,15 @@ private class ExprTypeInferenceEngine(
                     emitter.inExternAbiSignature = prevExtern
                 }
             }
+            val importedPkg = emitter.importedSimpleNameToPkg[ktFn]
+            if (importedPkg != null) {
+                headerContext.crateFnReturnTypes.entries
+                    .firstOrNull { (k, _) ->
+                        k.endsWith(".$ktFn") &&
+                            k.removeSuffix(".$ktFn").let { sub -> importedPkg == sub || importedPkg.endsWith(".$sub") }
+                    }?.value
+                    ?.let { return it }
+            }
             return emitter.scopedAbiKeysForRenderedType(ktFn).firstNotNullOfOrNull { headerContext.crateFnReturnTypes[it] }
                 ?: headerContext.crateFnReturnTypes[ktFn]
         }
@@ -806,7 +824,8 @@ private class ExprTypeInferenceEngine(
                         if (ktType in inspector.declaredTypeNames || knownCrateType) {
                             ktType
                         } else {
-                            resolveDeclaredOrCrateFnRet(rustFunctionIdentToKotlin(raw), raw)
+                            inspector.enumVariantsByOwner.entries.singleOrNull { ktType in it.value }?.key
+                                ?: resolveDeclaredOrCrateFnRet(rustFunctionIdentToKotlin(raw), raw)
                         }
                     }
                     else -> {
@@ -873,6 +892,18 @@ private class ExprTypeInferenceEngine(
                     is ReturnType.Default -> "Unit"
                 }
             }
+            if (lastRaw.firstOrNull()?.isUpperCase() == true) {
+                val variantKt = rustTypeIdentToKotlin(lastRaw)
+                val isKnownVariant =
+                    inspector.enumVariantsByOwner[ownerKt]?.contains(variantKt) == true ||
+                        inspector.enumVariantsByOwner[canonicalOwner]?.contains(variantKt) == true ||
+                        emitter.scopedAbiKeysForRenderedType(ownerKt).any {
+                            "$it.$variantKt" in headerContext.crateEnumVariantTypeArity
+                        }
+                if (isKnownVariant) {
+                    return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
+                }
+            }
             val modPrefix = segs.dropLast(2).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
             if (modPrefix.isNotEmpty()) {
                 headerContext.crateFnReturnTypes["$modPrefix.$canonicalOwner.$methodKt"]?.let { return it }
@@ -886,7 +917,17 @@ private class ExprTypeInferenceEngine(
                 ?: headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]
         }
         val modSubpkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
-        return headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"] ?: headerContext.crateFnReturnTypes[methodKt]
+        headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"]?.let { return it }
+        val reexportedSegs = emitter.rewriteCrateRootAliasAndReexportSegments(rawSegs)
+        val reexportSubpkg =
+            reexportedSegs
+                .dropLast(1)
+                .dropWhile { it == "crate" || it == "self" || it == "super" }
+                .joinToString(".")
+        if (reexportSubpkg.isNotEmpty()) {
+            headerContext.crateFnReturnTypes["$reexportSubpkg.$methodKt"]?.let { return it }
+        }
+        return headerContext.crateFnReturnTypes[methodKt]
     }
 
     private fun inferMethodCallType(expr: Expr.MethodCall): String? {
@@ -976,7 +1017,15 @@ private class ExprTypeInferenceEngine(
                             return "${emitter.peekSourceOptionName()}<$elem>"
                         }
                         val closureExpr = if (firstArg != null) emitter.unwrapParenOrGroupExpr(firstArg) as? Expr.Closure else null
-                        val rawCbTy = closureExpr?.let { emitter.inferExprRenderedType(it.body, selfTypeName)?.trim() }
+                        val payloadTy = optRecvTy?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() }
+                        val rawCbTy =
+                            closureExpr?.let { cb ->
+                                if (payloadTy != null) {
+                                    emitter.inferTaggedOptionClosureReturnType(cb, payloadTy, selfTypeName)
+                                } else {
+                                    emitter.inferExprRenderedType(cb.body, selfTypeName)?.trim()
+                                }
+                            }
                         if (rawCbTy != null && emitter.requiresTaggedOptionForInnerType(rawCbTy)) {
                             return "${emitter.peekSourceOptionName()}<$rawCbTy>"
                         }
@@ -986,7 +1035,15 @@ private class ExprTypeInferenceEngine(
                     rawMethod == "and_then" && expr.args.size == 1 -> {
                         val firstArg = expr.args.first()
                         val closureExpr = if (firstArg != null) emitter.unwrapParenOrGroupExpr(firstArg) as? Expr.Closure else null
-                        val rawCbTy = closureExpr?.let { emitter.inferExprRenderedType(it.body, selfTypeName)?.trim() }
+                        val payloadTy = optRecvTy?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() }
+                        val rawCbTy =
+                            closureExpr?.let { cb ->
+                                if (payloadTy != null) {
+                                    emitter.inferTaggedOptionClosureReturnType(cb, payloadTy, selfTypeName)
+                                } else {
+                                    emitter.inferExprRenderedType(cb.body, selfTypeName)?.trim()
+                                }
+                            }
                         if (rawCbTy != null && isTaggedCoreOptionRenderedType(rawCbTy)) {
                             return rawCbTy
                         }
@@ -999,6 +1056,10 @@ private class ExprTypeInferenceEngine(
         if (expr.turbofish == null) {
             val recvRendered = lazyRecvType?.removeSuffix("?")?.trim()
             when {
+                rawMethod == "get" && expr.args.isEmpty() && recvRendered?.headKotlinTypePath() == "AddressableLocal" -> {
+                    val innerTy = recvRendered.asKotlinRenderedType()?.singleTypeArg?.trim()
+                    return registerCorePtrType(isMut = true, pointee = innerTy)
+                }
                 rawMethod == "chars" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->
                     return "$coreNs.str.iter.Chars"
                 (recvRendered == "Chars" || recvRendered?.endsWith(".Chars") == true) && expr.args.isEmpty() ->
@@ -1016,6 +1077,40 @@ private class ExprTypeInferenceEngine(
             val recvSimple = recvRendered?.simpleKotlinTypeName()
             if (recvSimple != null && rawMethod in ATOMIC_VALUE_RETURNING_METHODS) {
                 atomicOwnerValueRenderedType(recvSimple)?.let { return it }
+            }
+            if ((rawMethod == "get_or_init" || rawMethod == "get_or_try_init") && expr.args.size == 1) {
+                val containerInner =
+                    recvRendered
+                        .asKotlinRenderedType()
+                        ?.takeIf { it.headPath.substringAfterLast('.') in setOf("OnceLock", "OnceCell", "LazyLock") }
+                        ?.typeArgs
+                        ?.firstOrNull()
+                        ?.trim()
+                val arg0 = expr.args.first()?.let(emitter::unwrapParenOrGroupExpr)
+                val callableReturnTy =
+                    when (arg0) {
+                        is Expr.Closure ->
+                            extractReturnSynType(arg0.output)?.let { emitter.renderType(it, selfTypeName).trim() }
+                                ?: emitter.inferExprRenderedType(arg0.body, selfTypeName)?.trim()
+                        is Expr.Path ->
+                            if (arg0.qself == null) {
+                                val last = arg0.path.lastCleanIdent()
+                                val kt = last?.let(::rustFunctionIdentToKotlin)
+                                (last?.let { inspector.topLevelFnReturnSynTypes[it] } ?: kt?.let { inspector.topLevelFnReturnSynTypes[it] })
+                                    ?.let { emitter.renderType(it, selfTypeName).trim() }
+                            } else {
+                                null
+                            }
+                        else -> null
+                    }
+                if (rawMethod == "get_or_init") {
+                    (containerInner ?: callableReturnTy)?.let { return it }
+                } else {
+                    if (callableReturnTy != null) return callableReturnTy
+                    if (containerInner != null) {
+                        return if (emitter.usesTaggedCoreResult()) "${emitter.sourceResultName()}<$containerInner, *>" else containerInner
+                    }
+                }
             }
             if (emitter.isFmtStringBuilderReceiver(expr.receiver, "", selfTypeName)) {
                 FMT_DEBUG_BUILDER_RETURNS[rawMethod]?.let { return it }
@@ -1043,6 +1138,12 @@ private class ExprTypeInferenceEngine(
             (rawMethod == "to_be_bytes" || rawMethod == "to_le_bytes" || rawMethod == "to_ne_bytes") && expr.args.isEmpty() -> "UByteArray"
             rawMethod == "as_bytes" && expr.args.isEmpty() ->
                 if (headerContext.rawAbiMode || headerContext.finalClasses) "UByteArray" else "List<UByte>"
+            (rawMethod == "to_bytes" || rawMethod == "to_bytes_with_nul") &&
+                expr.args.isEmpty() &&
+                (
+                    lazyRecvType?.simpleKotlinTypeName() == "CStr" ||
+                        inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it }
+                ) -> "List<UByte>"
             rawMethod == "len" && expr.args.isEmpty() -> "Int"
             rawMethod == "to_bits" && expr.args.isEmpty() ->
                 when (recvNumericKind) {
@@ -1053,6 +1154,10 @@ private class ExprTypeInferenceEngine(
                 }
             (rawMethod == "to_lowercase" || rawMethod == "to_uppercase") &&
                 expr.args.isEmpty() &&
+                inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it } -> "String"
+            (rawMethod == "trim_start_matches" || rawMethod == "trim_end_matches" || rawMethod == "trim_matches") &&
+                expr.args.size == 1 &&
+                (lazyRecvType?.removeSuffix("?")?.trim() == "String" || lazyRecvType == null) &&
                 inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it } -> "String"
             (rawMethod == "split_once" || rawMethod == "rsplit_once") && expr.args.size == 1 -> "Pair<String, String>?"
             rawMethod == "as_str" && expr.args.isEmpty() && inspector.instanceMethodsByType.values.none { "asStr" in it } -> "String"
@@ -1182,7 +1287,8 @@ private class ExprTypeInferenceEngine(
             is Expr.Group -> inferNumericKind(expr.expr)
             is Expr.Cast -> emitter.resolveNumericKind(emitter.renderType(expr.ty, selfTypeName))
             is Expr.Index -> emitter.inferArrayElementNumericKind(expr.expr, selfTypeName)
-            is Expr.Field -> emitter.resolveFieldRenderedType(expr, selfTypeName)?.let(emitter::resolveNumericKind)
+            is Expr.Field ->
+                (emitter.resolveFieldRenderedType(expr, selfTypeName) ?: inferFieldType(expr))?.let(emitter::resolveNumericKind)
             is Expr.Call, is Expr.MethodCall, is Expr.BlockExpr, is Expr.Unsafe, is Expr.If ->
                 emitter.inferExprRenderedType(expr, selfTypeName)?.let(emitter::resolveNumericKind)
             is Expr.Lit -> inferLitNumericKind(expr.lit)
@@ -1969,6 +2075,154 @@ internal fun KotlinJ2KEmitter.coerceExprViaConditionalTraitAdapterIfNeeded(
     }
 }
 
+internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
+    sourceExpr: Expr,
+    renderedExpr: String,
+    expectedType: String?,
+    selfTypeName: String?,
+): String {
+    val cleanExpected = expectedType?.trim()?.removeSuffix("?")?.takeIf { it.isNotEmpty() } ?: return renderedExpr
+    if (cleanExpected in setOf("Unit", "Any", "Nothing", "CVoid", "*") || '(' in cleanExpected || "->" in cleanExpected) {
+        return renderedExpr
+    }
+    if (currentEnclosingFunctionName == "deref" && renderedExpr == "this") return renderedExpr
+    val trimmedExpr = renderedExpr.trim()
+    if (trimmedExpr == "null" || trimmedExpr.startsWith("error(") || trimmedExpr.startsWith("\"")) return renderedExpr
+
+    fun substituteTypeParamsLexical(
+        rendered: String,
+        substMap: Map<String, String>,
+    ): String {
+        if (substMap.isEmpty()) return rendered
+        val tokens = KotlinTokenWalker(rendered).lexTokens()
+        if (tokens.isEmpty()) return rendered
+        val sb = StringBuilder(rendered.length)
+        var cursor = 0
+        for (i in tokens.indices) {
+            val tok = tokens[i]
+            if (tok.start > cursor) sb.append(rendered, cursor, tok.start)
+            val prev = tokens.getOrNull(i - 1)
+            val isMember = prev is KotlinLexToken.Punct && prev.ch == '.'
+            if (!isMember && tok is KotlinLexToken.Ident && tok.text in substMap) {
+                sb.append(substMap[tok.text])
+            } else {
+                sb.append(rendered, tok.start, tok.end)
+            }
+            cursor = tok.end
+        }
+        if (cursor < rendered.length) sb.append(rendered, cursor, rendered.length)
+        return sb.toString()
+    }
+
+    fun matchesExpectedDerefTarget(candTy: String): Boolean {
+        val cand = candTy.removeSuffix("?").trim().asKotlinRenderedType() ?: return false
+        val exp = cleanExpected.asKotlinRenderedType() ?: return false
+        if (cand.simpleName != exp.simpleName) return false
+        if (cand.typeArgs.isEmpty() && exp.typeArgs.isEmpty()) return true
+        if (cand.typeArgs.isEmpty() || exp.typeArgs.isEmpty() || cand.typeArgs.size != exp.typeArgs.size) return false
+        return cand.typeArgs.zip(exp.typeArgs).all { (cArg, eArg) ->
+            cArg.simpleKotlinTypeName() == eArg.simpleKotlinTypeName()
+        }
+    }
+
+    fun resolveDirectDerefTarget(curTy: String): String? {
+        val parsed = curTy.asKotlinRenderedType() ?: return null
+        val ownerSimple = parsed.simpleName
+        if (ownerSimple.isEmpty()) return null
+        for (item in file.items) {
+            val impl = item as? Item.Impl ?: continue
+            if (itemHasDocOnlyCfg(impl)) continue
+            if (impl.traitPath?.path?.lastIdentText() != "Deref") continue
+            val directOwner = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
+            if (directOwner != ownerSimple) continue
+            val selfAngle =
+                (unwrapSynType(impl.selfType) as? SynType.Path)
+                    ?.path
+                    ?.segments
+                    ?.lastOrNull()
+                    ?.arguments as? PathArguments.AngleBracketed
+            val implTpNames = impl.generics.kotlinTypeParamNames().toSet()
+            val paramNames =
+                selfAngle
+                    ?.args
+                    ?.toList()
+                    .orEmpty()
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .mapNotNull { tArg ->
+                        (unwrapSynType(tArg.type) as? SynType.Path)
+                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                            ?.path
+                            ?.lastCleanIdent()
+                            ?.let(::rustTypeIdentToKotlin)
+                            ?.takeIf { it in implTpNames }
+                    }
+            val substMap = paramNames.zip(parsed.typeArgs).toMap()
+            val targetSyn =
+                impl.items
+                    .filterIsInstance<ImplItem.AssocType>()
+                    .firstOrNull { it.ident.toString().removePrefix("r#") == "Target" }
+                    ?.ty
+                    ?: impl.items
+                        .filterIsInstance<ImplItem.Fn>()
+                        .firstOrNull { it.sig.ident.toString().removePrefix("r#") == "deref" }
+                        ?.sig
+                        ?.output
+                        ?.let { (it as? ReturnType.TypeReturn)?.ty }
+                        ?.let { retSyn ->
+                            val r = unwrapSynType(retSyn)
+                            if (r is SynType.Reference) r.elem else r
+                        }
+            if (targetSyn != null) {
+                val prevSubst = substitutedTypeParamTypes
+                substitutedTypeParamTypes = prevSubst + substMap
+                val rendered =
+                    try {
+                        renderType(targetSyn, curTy)
+                    } finally {
+                        substitutedTypeParamTypes = prevSubst
+                    }.removeSuffix("?").trim()
+                if (rendered.isNotEmpty() && !rendered.endsWith(".Target") && rendered != "Target") {
+                    return rendered
+                }
+            }
+        }
+        val crateSpec =
+            scopedAbiKeysForRenderedType(curTy).firstNotNullOfOrNull { headerContext.crateDerefTargetSpecs[it] }
+                ?: headerContext.crateDerefTargetSpecs[ownerSimple]
+                ?: return null
+        if (crateSpec.targetRenderedType.isEmpty()) return null
+        val substMap =
+            crateSpec.ownerTypeParams
+                .map { rustTypeIdentToKotlin(it) }
+                .zip(parsed.typeArgs)
+                .toMap()
+        return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
+    }
+
+    var curTy =
+        (
+            currentTypedLocals[trimmedExpr]
+                ?: inferExprRenderedType(sourceExpr, selfTypeName)
+                ?: if (trimmedExpr == "this") selfTypeName else null
+        )?.removeSuffix("?")?.trim() ?: return renderedExpr
+    if (matchesExpectedDerefTarget(curTy)) return renderedExpr
+    for (hop in 1..3) {
+        val nextTy = resolveDirectDerefTarget(curTy)?.removeSuffix("?")?.trim() ?: return renderedExpr
+        if (nextTy == curTy) return renderedExpr
+        if (matchesExpectedDerefTarget(nextTy)) {
+            val base =
+                if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) {
+                    renderedExpr
+                } else {
+                    "($renderedExpr)"
+                }
+            return base + ".deref()".repeat(hop)
+        }
+        curTy = nextTy
+    }
+    return renderedExpr
+}
+
 internal fun KotlinJ2KEmitter.resolveCallArgExpectedCollectionOrArrayType(
     func: Expr,
     argIdx: Int,
@@ -1982,6 +2236,12 @@ internal fun KotlinJ2KEmitter.resolveCallArgExpectedCollectionOrArrayType(
             ?: run {
                 val fnPath = (unwrapParenOrGroupExpr(func) as? Expr.Path)?.takeIf { it.qself == null }?.path
                 val rawCtor = fnPath?.lastCleanIdent()
+                if (argIdx == 0 &&
+                    rawCtor in setOf("from_bytes_with_nul", "from_bytes_with_nul_unchecked", "from_bytes_until_nul") &&
+                    fnPath?.cleanIdentStrings()?.let { segs -> segs.size == 1 || "CStr" in segs } == true
+                ) {
+                    return "List<UByte>"
+                }
                 val ctorKt = rawCtor?.let(::rustTypeIdentToKotlin)
                 if (ctorKt != null && rawCtor.firstOrNull()?.isUpperCase() == true) {
                     localStructFields[ctorKt]?.getOrNull(argIdx)?.let { renderType(it, selfTypeName).removeSuffix("?").trim() }
@@ -2150,9 +2410,11 @@ internal fun KotlinJ2KEmitter.inferPrimitiveArrayTypeForArrayLiteral(
             is Expr.Array -> expr.elems.toList()
             else -> return null
         }
-    return sampleElems.firstNotNullOfOrNull { elem ->
-        primitiveArrayTypeForElementRenderedType(inferExplicitArrayElementRenderedType(elem, selfTypeName))
+    val renderedTypes = sampleElems.map { inferExplicitArrayElementRenderedType(it, selfTypeName) }
+    if (renderedTypes.any { it != null && primitiveArrayTypeForElementRenderedType(it) == null }) {
+        return null
     }
+    return renderedTypes.firstNotNullOfOrNull { primitiveArrayTypeForElementRenderedType(it) }
 }
 
 internal fun KotlinJ2KEmitter.isKnownTaggedOptionExpr(
@@ -2177,25 +2439,36 @@ internal fun KotlinJ2KEmitter.inferTaggedOptionClosureReturnType(
 ): String? {
     val explicitOut = extractReturnSynType(closure.output)?.let { renderType(it, selfTypeName).trim() }
     if (!explicitOut.isNullOrEmpty()) return explicitOut
-    val singlePat =
-        closure.inputs
-            .toList()
-            .singleOrNull()
-            ?.let(this::unwrapTransparentPat) as? Pat.Ident
-    val rawParam =
-        singlePat
-            ?.ident
-            ?.toString()
-            ?.removePrefix("r#")
-            ?.takeIf { it.isNotEmpty() && it != "_" }
+    val extraTyped = mutableMapOf<String, String>()
+    val extraNullable = mutableSetOf<String>()
+    fun bindPat(p: Pat, ty: String) {
+        when (val u = unwrapTransparentPat(p)) {
+            is Pat.Ident -> {
+                val raw = u.ident.toString().removePrefix("r#").takeIf { it.isNotEmpty() && it != "_" } ?: return
+                val kt = rustValueIdentToKotlin(raw)
+                extraTyped[kt] = ty
+                if (ty.endsWith("?")) extraNullable += kt
+            }
+            is Pat.Tuple -> {
+                val elemTypes =
+                    ty.removeSuffix("?").trim().asKotlinRenderedType()
+                        ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
+                        ?.typeArgs
+                        ?: return
+                val elems = u.elems.toList()
+                for (i in 0 until minOf(elems.size, elemTypes.size)) {
+                    bindPat(elems[i], elemTypes[i].trim())
+                }
+            }
+            else -> Unit
+        }
+    }
+    closure.inputs.toList().singleOrNull()?.let { bindPat(it, payloadTy) }
     val prevTyped = currentTypedLocals
     val prevNullable = currentNullableLocals
-    if (rawParam != null) {
-        val ktParam = rustValueIdentToKotlin(rawParam)
-        currentTypedLocals = prevTyped + (ktParam to payloadTy)
-        if (payloadTy.endsWith("?")) {
-            currentNullableLocals = prevNullable + ktParam
-        }
+    if (extraTyped.isNotEmpty()) {
+        currentTypedLocals = prevTyped + extraTyped
+        currentNullableLocals = prevNullable + extraNullable
     }
     return try {
         inferExprRenderedType(closure.body, selfTypeName)?.trim()

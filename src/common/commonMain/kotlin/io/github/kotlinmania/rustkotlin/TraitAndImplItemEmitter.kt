@@ -1316,7 +1316,7 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
     }
 }
 
-private fun extractSigHeaderForwardArgs(sigHeader: String): List<String> =
+internal fun extractSigHeaderForwardArgs(sigHeader: String): List<String> =
     SignatureForwardArgWalker(sigHeader).extractArgs()
 
 private class SignatureForwardArgWalker(
@@ -1431,9 +1431,11 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevStandaloneTraitPath = currentStandaloneImplTraitPath
     val prevStandaloneSelfTy = currentStandaloneImplSelfSynType
     val prevAssocTypes = currentImplAssocTypes
+    val prevInTopLevelExtension = inTopLevelExtensionImpl
     if (closureRecv != null) {
         substitutedTypeParamTypes = prevSubst + (closureRecv.first to closureRecv.second)
     }
+    inTopLevelExtensionImpl = true
     currentStandaloneImplTraitPath = item.traitPath?.path
     currentStandaloneImplSelfSynType = item.selfType
     val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }?.path
@@ -1494,6 +1496,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         currentImplAssocTypes = prevAssocTypes
         currentStandaloneImplTraitPath = prevStandaloneTraitPath
         currentStandaloneImplSelfSynType = prevStandaloneSelfTy
+        inTopLevelExtensionImpl = prevInTopLevelExtension
         substitutedTypeParamTypes = prevSubst
     }
 }

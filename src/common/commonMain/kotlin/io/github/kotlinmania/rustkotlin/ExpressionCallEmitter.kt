@@ -78,6 +78,7 @@ internal class CallLoweringContext(
         emitter.renderStaticPrimitiveCall(expr, nonUnitArgs, indent, selfTypeName)?.let { return it }
         val plainCalleeBase = calleeShape.basePath
         registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
+        registerCompanionExtensionImportIfNeeded(plainCalleeBase)
         val calleeParamNumericKinds = resolveCalleeParamNumericKinds(plainCalleeBase)
         val subslicePreStmts = mutableListOf<String>()
         val subslicePostStmts = mutableListOf<String>()
@@ -126,6 +127,41 @@ internal class CallLoweringContext(
         ) {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.convert.num.${matchedPrimParts.second}")
         }
+    }
+
+    private fun registerCompanionExtensionImportIfNeeded(plainCalleeBase: String) {
+        if ('.' !in plainCalleeBase || emitter.headerContext.crateCompanionExtensionSubpackages.isEmpty()) return
+        val ownerPart = plainCalleeBase.substringBeforeLast('.')
+        val methodPart = plainCalleeBase.substringAfterLast('.')
+        if (methodPart.isEmpty()) return
+        val ownerSimple = ownerPart.simpleKotlinTypeName()
+        if (ownerSimple.isEmpty()) return
+        val extSubpkgs = emitter.headerContext.crateCompanionExtensionSubpackages["$ownerSimple.$methodPart"] ?: return
+        val nsPrefix = emitter.currentNamespacePrefix() ?: return
+        val curSub = emitter.currentSubpackageString()
+        val ownerPkg =
+            if ('.' in ownerPart) {
+                ownerPart.substringBeforeLast('.')
+            } else {
+                emitter.importedSimpleNameToPkg[ownerSimple]
+            }
+        val targetSubpkg =
+            if (ownerPkg != null) {
+                val ownerSub =
+                    when {
+                        ownerPkg == nsPrefix -> ""
+                        ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
+                        else -> null
+                    }
+                if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else null
+            } else if (ownerSimple in emitter.inspector.declaredTypeNames) {
+                if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
+            } else {
+                extSubpkgs.singleOrNull()
+            } ?: return
+        if (targetSubpkg == curSub) return
+        val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
+        CoreIntrinsicLowering.registerCoreImport(emitter, fq)
     }
 
     private fun resolveCalleePackageAndKeys(plainCalleeBase: String): Pair<Boolean, List<String>> {
@@ -723,6 +759,25 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
         emitter.renderPlaceOperation(ctx.expr, ctx.indent, ctx.selfTypeName)?.let { return it }
         conservativeNeedsDropCall(ctx.expr, emitter.inspector.declaredTypeNames, emitter.inspector.declaredTopLevelFnRawNames)?.let {
             return it.toString()
+        }
+        val rawSegs = ctx.rawFuncPathSegs
+        if (ctx.nonUnitArgs.size == 1 && rawSegs.isNotEmpty()) {
+            val leafFn = rawSegs.last()
+            val isSliceSingleElemFn =
+                (rawSegs.size >= 2 && rawSegs[rawSegs.size - 2] == "slice" && leafFn in setOf("from_ref", "from_mut")) ||
+                    (
+                        rawSegs.size == 1 &&
+                            leafFn in setOf("from_ref", "from_mut") &&
+                            (
+                                emitter.scopeBuilder.resolveModuleBinding(leafFn)?.importedPath?.let {
+                                    it.endsWith(".slice.$leafFn") || it == "slice.$leafFn"
+                                } == true ||
+                                    emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(leafFn)]?.endsWith(".slice") == true
+                            )
+                    )
+            if (isSliceSingleElemFn) {
+                return "listOf(${ctx.renderArg(0)})"
+            }
         }
         emitter.tryRenderSimdLaneVectorStaticCall(ctx.expr, ctx.rawArgs, ctx.indent, ctx.selfTypeName)?.let { return it }
         return null

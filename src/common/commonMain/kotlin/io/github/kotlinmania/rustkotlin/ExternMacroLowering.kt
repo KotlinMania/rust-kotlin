@@ -107,13 +107,18 @@ internal fun KotlinJ2KEmitter.renderRuleDrivenExternExprMacro(
     val rendered =
         when (rule.mode) {
             "selector" -> {
-                val selectorText = unquoteMacroArg(flattenSelectorTokens(mac.tokens.clone().toList()))
+                val firstArgTrees = takeFirstCommaArg(mac.tokens.clone().toList())
+                val selectorText =
+                    evaluateCompileTimeMacroString(firstArgTrees)
+                        ?: unquoteMacroArg(flattenSelectorTokens(firstArgTrees).trim())
                 if (selectorText.isEmpty()) return null
                 rule.callTemplate?.render { key -> if (key == "selector") selectorText else null }
             }
             "class_lookup" -> {
                 val firstArgTrees = takeFirstCommaArg(mac.tokens.clone().toList())
-                val className = unquoteMacroArg(flattenSelectorTokens(firstArgTrees).trim())
+                val className =
+                    evaluateCompileTimeMacroString(firstArgTrees)
+                        ?: unquoteMacroArg(flattenSelectorTokens(firstArgTrees).trim())
                 if (className.isEmpty()) return null
                 rule.callTemplate?.render { key -> if (key == "name") className else null }
             }

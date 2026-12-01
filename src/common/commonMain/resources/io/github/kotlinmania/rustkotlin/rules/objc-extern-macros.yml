@@ -47,7 +47,7 @@ exprExternDispatchMacros:
     superUnitCallTemplate: "objcMsgSendSuperUnit({receiver}, {superClass}, \"{selector}\"{argsPrefix})"
     runtimeFunctions: "objcMsgSend objcMsgSendUnit objcMsgSendSuper objcMsgSendSuperUnit"
 
-  - match: "sel"
+  - match: "sel __sel_inner"
     mode: "selector"
     runtimeCrate: "objc2"
     runtimeSubpkg: "runtime"

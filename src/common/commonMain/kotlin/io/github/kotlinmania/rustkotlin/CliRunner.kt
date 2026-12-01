@@ -705,6 +705,16 @@ private class CliArtifactWriter(
 ) {
     private val rustLangImportingProjectRoots = linkedSetOf<String>()
     private val ffiEmittingProjectRoots = linkedMapOf<String, String?>()
+    private val preExistingNapiDistPaths = linkedMapOf<String, Boolean>()
+    private val writtenBatchNapiDistPaths = hashSetOf<String>()
+    private val napiBindingSourcesByModule = linkedMapOf<String, LinkedHashSet<String>>()
+    private val managedNapiBindingGyps = linkedMapOf<String, ManagedNapiBindingGyp>()
+
+    private data class ManagedNapiBindingGyp(
+        val ffiModuleName: String,
+        val moduleEntryPath: String,
+        val moduleEntryRelSource: String,
+    )
 
     fun isManualProtected(path: String): Boolean {
         val existing = readExistingOrNull(path) ?: return false
@@ -773,8 +783,54 @@ private class CliArtifactWriter(
                             companion = companion,
                             batchOutputRoot = batchOutputRoot,
                         )
-                    if (companion.kind is CompanionInteropKind.NapiDistFile && exists(companionOutPath)) {
-                        continue
+                    if (companion.kind is CompanionInteropKind.NapiCppSource) {
+                        val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+                        napiBindingSourcesByModule
+                            .getOrPut(ffiMod) { linkedSetOf() }
+                            .add("../src/${companion.relativePath}")
+                    }
+                    if (companion.kind is CompanionInteropKind.NapiDistFile) {
+                        val existedBeforeRun =
+                            preExistingNapiDistPaths.getOrPut(companionOutPath) {
+                                val alreadyOnDisk = exists(companionOutPath)
+                                val isToolGeneratedBindingGyp =
+                                    alreadyOnDisk &&
+                                        parsed.forceOverwrite &&
+                                        companion.relativePath == "binding.gyp" &&
+                                        readExistingOrNull(companionOutPath)?.contains("_napi_module.cpp") == true
+                                alreadyOnDisk && !isToolGeneratedBindingGyp
+                            }
+                        if (existedBeforeRun) {
+                            continue
+                        }
+                        if (companion.relativePath == "binding.gyp") {
+                            val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
+                            val baseDir = companionOutPath.substringBeforeLast("/dist/", missingDelimiterValue = "")
+                            val moduleCppName = "${ffiMod}_napi_module.cpp"
+                            val state =
+                                managedNapiBindingGyps.getOrPut(companionOutPath) {
+                                    ManagedNapiBindingGyp(
+                                        ffiModuleName = ffiMod,
+                                        moduleEntryPath = if (baseDir.isNotEmpty()) "$baseDir/src/$moduleCppName" else moduleCppName,
+                                        moduleEntryRelSource = if (baseDir.isNotEmpty()) "../src/$moduleCppName" else moduleCppName,
+                                    )
+                                }
+                            val orderedSources =
+                                buildList {
+                                    add(state.moduleEntryRelSource)
+                                    addAll(napiBindingSourcesByModule[ffiMod].orEmpty().sorted())
+                                }
+                            val updatedGyp = buildNapiBindingGypContent(ffiMod, orderedSources)
+                            if (writtenBatchNapiDistPaths.add(companionOutPath)) {
+                                writeOutputFile(companionOutPath, updatedGyp)
+                            } else {
+                                writeForce(companionOutPath, updatedGyp)
+                            }
+                            continue
+                        }
+                        if (!writtenBatchNapiDistPaths.add(companionOutPath)) {
+                            continue
+                        }
                     }
                     writeOutputFile(companionOutPath, companion.content)
                 }
@@ -787,6 +843,22 @@ private class CliArtifactWriter(
 
     fun syncProjectMetadata(projectNamespace: String?) {
         if (parsed.dryRun || parsed.toStdout) return
+        for ((bindingGypPath, state) in managedNapiBindingGyps) {
+            if (!isManualProtected(state.moduleEntryPath)) {
+                val entryContent = buildNapiStandaloneModuleCppContent()
+                if (parsed.forceOverwrite) {
+                    writeForce(state.moduleEntryPath, entryContent)
+                } else {
+                    write(state.moduleEntryPath, entryContent)
+                }
+            }
+            val orderedSources =
+                buildList {
+                    add(state.moduleEntryRelSource)
+                    addAll(napiBindingSourcesByModule[state.ffiModuleName].orEmpty().sorted())
+                }
+            writeForce(bindingGypPath, buildNapiBindingGypContent(state.ffiModuleName, orderedSources))
+        }
         for ((projRootPrefix, defaultFfiPascal) in ffiEmittingProjectRoots) {
             val propsPath = "${projRootPrefix}gradle.properties"
             val updated =
@@ -1057,10 +1129,10 @@ private fun executeTranslate(
             }
         val sharedInlineFiles = crateMetadata.sharedInlineModuleRelFiles
 
-        val subcrateName = extractTmpSubcrateName(entry.inputPath)
+        val subcrateName = extractTmpSubcrateName(entry.inputPath, probeProps?.crateNamespaces?.keys.orEmpty())
         val subcrateNs =
             subcrateName?.let { sub ->
-                val subKey = rustModuleIdentToKotlin(sub)
+                val subKey = rustModuleIdentToKotlin(sub.replace('-', '_'))
                 probeProps?.crateNamespaces?.get(subKey)
                     ?: probeProps
                         ?.projectGroup
@@ -1219,6 +1291,11 @@ private fun executeTranslate(
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
                 crateFnConstArrayParamBindings = crateMetadata.fnConstArrayParamBindings,
                 crateFnGenericLiftingSpecs = crateMetadata.fnGenericLiftingSpecs,
+                crateCrossFileTraitImpls = crateMetadata.crossFileTraitImpls,
+                cratePubUseReexports = crateMetadata.pubUseReexports,
+                cratePubUseGlobs = crateMetadata.pubUseGlobs,
+                crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
+                crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
                 crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,

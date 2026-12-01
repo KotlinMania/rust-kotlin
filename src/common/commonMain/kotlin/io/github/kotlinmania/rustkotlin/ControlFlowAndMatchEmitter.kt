@@ -148,6 +148,15 @@ internal abstract class MatchPatternTraversal(
             "($subjectText as ${emitter.parameterizedVariantCastType(variantType, subjectText, selfTypeName)})"
         }
 
+    protected fun isScrutineeEnumNoneVariant(subjectText: String): Boolean {
+        if (emitter.inspector.hasLocalNoneVariant) return true
+        if (emitter.findActiveBlockEnumGlobOwner("None") != null) return true
+        val scrutineeBase = emitter.resolveScrutineeRenderedType(subjectText, selfTypeName)?.simpleKotlinTypeName()
+        return scrutineeBase != null &&
+            scrutineeBase !in setOf("Option", "RustOption") &&
+            emitter.enumOwnerContainsVariant(scrutineeBase, "None")
+    }
+
     protected fun renderPathMatchCondition(
         path: Path,
         subjectText: String,
@@ -156,7 +165,7 @@ internal abstract class MatchPatternTraversal(
     ): String {
         val segs = path.segments.toList()
         val isStdNonePath =
-            !emitter.inspector.hasLocalNoneVariant &&
+            !isScrutineeEnumNoneVariant(subjectText) &&
                 MatchPatternTraversal.isStdlibOptionVariantPath(path, "None")
         if (isStdNonePath) {
             if (emitter.isTaggedOptionScrutinee(subjectText, selfTypeName)) {
@@ -437,7 +446,7 @@ internal class SubjectMatchConditionEmitter(
         return when {
             subpat != null -> renderSubjectArm(subpat, subjectText, indent, isLastArm)
             raw == "_" -> "else"
-            raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+            raw == "None" && !isScrutineeEnumNoneVariant(subjectText) ->
                 if (emitter.isTaggedOptionScrutinee(subjectText, selfTypeName)) {
                     "is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectText, selfTypeName)}"
                 } else {
@@ -503,7 +512,7 @@ internal class SubjectMatchConditionEmitter(
                 val subpat = pat.subpat
                 when {
                     subpat != null -> renderIfLetAgainstRhs(subpat, rhs, indent, subjectExpr)
-                    raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+                    raw == "None" && !isScrutineeEnumNoneVariant(subjectText) ->
                         if (emitter.isTaggedOptionScrutinee(rhs, selfTypeName, subjectExpr)) {
                             "$rhs is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", rhs, selfTypeName, subjectExpr)}"
                         } else {
@@ -613,7 +622,7 @@ internal class PatternBooleanConditionEmitter(
         val selfCond =
             when {
                 raw == "_" -> "true"
-                raw == "None" && !emitter.inspector.hasLocalNoneVariant ->
+                raw == "None" && !isScrutineeEnumNoneVariant(subjectText) ->
                     if (emitter.isTaggedOptionScrutinee(subjectExpr, selfTypeName)) {
                         "$subjectExpr is ${emitter.taggedOptionIsVariantCheckType("${emitter.sourceOptionName()}.None", subjectExpr, selfTypeName)}"
                     } else {
@@ -981,7 +990,7 @@ internal class MatchArmBindingExtractor(
                             rawSubIdent.startsWith("_") &&
                             usedBodyIdents != null &&
                             rawSubIdent !in usedBodyIdents
-                    ) || (rawSubIdent == "None" && !emitter.inspector.hasLocalNoneVariant)
+                    ) || (rawSubIdent == "None" && !isScrutineeEnumNoneVariant(subjectText))
                 if (!isUnusedSub && (sub is Pat.Ident || sub is Pat.Reference || sub is Pat.TypeAscription)) {
                     val subNames =
                         if (mutableVariantWriteback && bindToScope && rawSubIdent != null && rawSubIdent != "_" && !rawSubIdent.first().isUpperCase()) {
@@ -1295,6 +1304,7 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
         val typeCheckTarget =
             when {
                 isPlainSome -> null
+                taggedOptionInfo == null && unwrappedPat is Pat.TupleStruct && isOptionSomeTupleStructPat(unwrappedPat) -> null
                 taggedOptionInfo != null -> taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectVar, selfTypeName, cond.expr)
                 coreResultInfo != null -> "${coreResultInfo.first}<*, *>"
                 unwrappedPat is Pat.TupleStruct ->
@@ -2517,33 +2527,34 @@ internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
                     ?.substringBeforeLast('.')
         return if (ownerEnum != null) "$ownerEnum.$variantType" else variantType
     }
-    if (scrutineeBase != null &&
-        scrutineeBase !in inspector.enumTypeNames &&
-        (variantType in inspector.enumVariantSimpleNames || variantType in inspector.importedEnumVariantSimpleNames)
-    ) {
-        val qualifiedPair = "$scrutineeBase.$variantType"
-        val existsInKnownEnums =
-            qualifiedPair in headerContext.crateEnumVariantTypeArity ||
-                scopedAbiKeysForRenderedType(qualifiedPair).any { it in headerContext.crateEnumVariantTypeArity } ||
-                qualifiedPair in headerContext.externalEnumVariantTypeArity
-        if (existsInKnownEnums) {
-            val resolvedOwner =
-                if (scrutineeBase in importedSimpleNameToPkg) {
-                    scrutineeBase
-                } else {
-                    val sub = resolveBestSubpackageForSymbol(scrutineeBase)
-                    val ns = currentNamespacePrefix()
-                    val pkg =
-                        if (sub != null && ns != null) {
-                            if (sub.isEmpty()) ns else "$ns.$sub"
-                        } else {
-                            headerContext.externalCrateSymbolPackages.values
-                                .firstNotNullOfOrNull { it[scrutineeBase]?.firstOrNull() }
-                        }
-                    if (pkg != null) bindOrQualifyResolvedCrossSymbol("$pkg.$scrutineeBase") else scrutineeBase
-                }
-            return "$resolvedOwner.$variantType"
-        }
+    val shouldQualifyOwner =
+        scrutineeBase != null &&
+            (
+                scrutineeBase !in inspector.enumTypeNames ||
+                    inTopLevelExtensionImpl ||
+                    scrutineeBase != selfTypeName?.headKotlinTypePath() ||
+                    variantType in inspector.declaredTypeNames
+            )
+    if (shouldQualifyOwner && enumOwnerContainsVariant(scrutineeBase, variantType)) {
+        val resolvedOwner =
+            if (scrutineeBase in inspector.declaredTypeNames ||
+                scrutineeBase in inspector.enumTypeNames ||
+                scrutineeBase in importedSimpleNameToPkg
+            ) {
+                scrutineeBase
+            } else {
+                val sub = resolveBestSubpackageForSymbol(scrutineeBase)
+                val ns = currentNamespacePrefix()
+                val pkg =
+                    if (sub != null && ns != null) {
+                        if (sub.isEmpty()) ns else "$ns.$sub"
+                    } else {
+                        headerContext.externalCrateSymbolPackages.values
+                            .firstNotNullOfOrNull { it[scrutineeBase]?.firstOrNull() }
+                    }
+                if (pkg != null) bindOrQualifyResolvedCrossSymbol("$pkg.$scrutineeBase") else scrutineeBase
+            }
+        return "$resolvedOwner.$variantType"
     }
     return variantType
 }

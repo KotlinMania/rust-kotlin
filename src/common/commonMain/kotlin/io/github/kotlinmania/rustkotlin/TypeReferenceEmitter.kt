@@ -559,12 +559,12 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
                 inExternParamType = prevParam
             }
         }
-        is SynType.ImplTrait -> ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName) } ?: "Any"
+        is SynType.ImplTrait -> ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
         is SynType.TraitObject ->
             if (isStdlibDynAnyTraitObject(ty)) {
                 "RustAny"
             } else {
-                ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName) } ?: "Any"
+                ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
             }
         is SynType.Paren -> renderType(ty.elem, selfTypeName)
         is SynType.Group -> renderType(ty.elem, selfTypeName)
@@ -776,6 +776,8 @@ internal class TypePathLoweringContext(
             when {
                 rawName == "Self" -> selfTypeName ?: "Any"
                 externalQualifiedOverride != null -> externalQualifiedOverride!!
+                prefixQualifier.isEmpty() && ktBaseIdent in KOTLIN_BUILTIN_VALUE_TYPE_NAMES && ktBaseIdent !in emitter.inspector.declaredTypeNames ->
+                    emitter.kotlinBuiltinTypeName(ktBaseIdent)
                 else -> prefixQualifier + ktBaseIdent
             }
 
@@ -1062,7 +1064,12 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
                     emitter.currentImplAssocTypes = prev
                 }
             }
-            return rustTypeIdentToKotlin(assocIdent)
+            val assocKt = rustTypeIdentToKotlin(assocIdent)
+            val selfBase = ctx.selfTypeName?.headKotlinTypePath()
+            if (selfBase != null && emitter.enumOwnerContainsVariant(selfBase, assocKt)) {
+                return "$selfBase.$assocKt"
+            }
+            return assocKt
         }
         if (segs.size == 1 && segs[0].arguments is PathArguments.None) {
             val singleKt = rustTypeIdentToKotlin(segs[0].ident.toString())
@@ -1628,7 +1635,7 @@ internal class TypeParameterClauseEmitter(
         return if (distinct.isEmpty()) "" else " where ${distinct.joinToString(", ")}"
     }
 
-    fun renderTypeParamBound(bound: TypeParamBound): String? {
+    fun renderTypeParamBound(bound: TypeParamBound, forImplOrTraitType: Boolean = false): String? {
         if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
         val segs = bound.path.segments.toList()
         val lastSeg = segs.lastOrNull() ?: return null
@@ -1643,7 +1650,7 @@ internal class TypeParameterClauseEmitter(
         ) {
             return null
         }
-        if (boundedTp != null &&
+        if ((boundedTp != null || forImplOrTraitType) &&
             (last == "IntoIterator" || last in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator")) &&
             ktTrait !in emitter.inspector.declaredTypeNames
         ) {
@@ -1759,8 +1766,8 @@ internal fun KotlinJ2KEmitter.renderCombinedWhereClause(
 ): String =
     TypeParameterClauseEmitter(this, selfTypeName).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
 
-internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?): String? =
-    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound)
+internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?, forImplOrTraitType: Boolean = false): String? =
+    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound, forImplOrTraitType)
 
 internal fun KotlinJ2KEmitter.renderVisibility(vis: Visibility): String =
     when (vis) {
@@ -2043,9 +2050,10 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
         } finally {
             currentExpectedNumericKind = prev
         }
-    if (kind == null || isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
+    if (kind == null) return rendered
     val core = unwrapTransparentCastExpr(expr)
     val isCompound = core is Expr.Binary || (core is Expr.Unary && (core.op is UnOp.NotOp || core.op is UnOp.Neg))
+    if (!isCompound && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
     val recv = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
     if (!isCompound) {
         if (core is Expr.Lit) return rendered
@@ -2072,7 +2080,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     }
     if (kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.I8 || kind == NumericKind.I16) {
         val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
-        return if (rendered.endsWith(suffix)) rendered else "$recv$suffix"
+        return if (isAtomicPostfixReceiver(expr, rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
     }
     return rendered
 }

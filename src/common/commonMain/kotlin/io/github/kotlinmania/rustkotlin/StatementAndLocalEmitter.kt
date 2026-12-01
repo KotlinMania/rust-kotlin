@@ -1058,7 +1058,8 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
         }
     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(expr, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedPtr = coerceRenderedExprToExpectedPointerType(expr, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
-    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedPtr, selfTypeName) else coercedPtr
+    val coercedDeref = coerceExprViaDerefIfNeeded(expr, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
+    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedDeref, selfTypeName) else coercedDeref
     if (rendered.isBlank()) return ""
     if ((headerContext.isBatchCrateOutput && rendered.trimStart().startsWith("error(")) || blockEndsWithUnconditionalDiverge(expr)) {
         return "$indent$rendered"
@@ -1421,7 +1422,14 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         val (recordedExpr, renderedBlockRhs, rawRhsForRecord) =
             withLocalInitRenderScope(expectedTarget) {
                 if (singleExpr != null) {
-                    val singleRhs = renderTypedNumericInitializer(singleExpr, localNumKind, indent, selfTypeName)
+                    val singleRhs =
+                        renderTypedNumericInitializer(singleExpr, localNumKind, indent, selfTypeName).let { rendered ->
+                            if (explicitLocalAnnotation != null) {
+                                coerceExprViaDerefIfNeeded(singleExpr, rendered, explicitLocalAnnotation, selfTypeName)
+                            } else {
+                                rendered
+                            }
+                        }
                     Triple(singleExpr, singleRhs, singleRhs)
                 } else {
                     val blockBody = renderBlock(initExpr.block, indent, selfTypeName)
@@ -1441,6 +1449,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         withLocalInitRenderScope(expectedTarget) {
             renderTypedNumericInitializer(initExpr, localNumKind, indent, selfTypeName)
         }
+    if (explicitLocalAnnotation != null) {
+        rhs = coerceExprViaDerefIfNeeded(initExpr, rhs, explicitLocalAnnotation, selfTypeName)
+    }
     val expectsMutableList = keyword == "var" || inferredArrayTarget?.startsWith("MutableList<") == true
     if (expectsMutableList && explicitLocalAnnotation == null && diverge == null) {
         if (unwrappedInitExpr is Expr.Repeat && rhs.startsWith("List(")) {
@@ -2126,7 +2137,7 @@ private sealed class LocalBindingLowering {
 
     companion object {
         private val STORAGE_RULES: List<LocalBindingLowering> =
-            listOf(AddressableLocalLowering, ScopedBorrowedPlaceLocalLowering)
+            listOf(AddressableLocalLowering, EscapingUnsafeCellLocalLowering, ScopedBorrowedPlaceLocalLowering)
 
         fun tryLowerSpecialStorage(
             emitter: KotlinJ2KEmitter,
@@ -2135,6 +2146,106 @@ private sealed class LocalBindingLowering {
             selfTypeName: String?,
             remainingStmts: List<Stmt>,
         ): String? = STORAGE_RULES.firstNotNullOfOrNull { it.tryRender(emitter, local, indent, selfTypeName, remainingStmts) }
+    }
+}
+
+/** Lower `UnsafeCell::new(...)` / `Box::new(UnsafeCell::new(...))` locals whose `.get()` escapes as a native C pointer. */
+private object EscapingUnsafeCellLocalLowering : LocalBindingLowering() {
+    override fun tryRender(
+        emitter: KotlinJ2KEmitter,
+        local: Stmt.Local,
+        indent: String,
+        selfTypeName: String?,
+        remainingStmts: List<Stmt>,
+    ): String? {
+        if (emitter.headerContext.rawAbiMode || local.init?.diverge != null) return null
+        val binding = emitter.unwrapTransparentPat(local.pat) as? Pat.Ident ?: return null
+        if (binding.byRef != null || binding.subpat != null) return null
+        val init = local.init?.expr ?: return null
+        val (cellInitExpr, isBox) = unwrapUnsafeCellNewCallExpr(init, emitter) ?: return null
+        val raw = binding.ident.toString().removePrefix("r#")
+        var structTargetSpec: EscapingUnsafeCellSpec? = null
+        var dotGetCalled = false
+        val scanner =
+            object : Visit() {
+                override fun visitExprMethodCall(e: Expr.MethodCall) {
+                    if (e.method.toString().removePrefix("r#") == "get" && e.args.isEmpty() && emitter.singlePlainPathCleanIdent(e.receiver) == raw) {
+                        dotGetCalled = true
+                    }
+                    super.visitExprMethodCall(e)
+                }
+
+                override fun visitExprStruct(e: Expr.Struct) {
+                    if (structTargetSpec == null) {
+                        val structKt =
+                            e.path.lastIdentText()?.let {
+                                if (it == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(it)
+                            }
+                        if (structKt != null) {
+                            val specs = emitter.escapingUnsafeCellFieldsForStruct(structKt)
+                            for (fv in e.fields.toList()) {
+                                val fName =
+                                    when (val m = fv.member) {
+                                        is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
+                                        is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), 1)
+                                    }
+                                if (emitter.singlePlainPathCleanIdent(fv.expr) == raw && fName in specs) {
+                                    structTargetSpec = specs[fName]
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    super.visitExprStruct(e)
+                }
+            }
+        remainingStmts.forEach(scanner::visitStmt)
+        if (!dotGetCalled && structTargetSpec == null) return null
+
+        val explicitInnerSpec =
+            (local.pat as? Pat.TypeAscription)?.ty
+                ?.let { ty -> unwrapBoxOrDirectUnsafeCellInner(ty, emitter)?.let { (inner, box) -> emitter.resolveEscapingUnsafeCellSpecForInnerSyn(inner, selfTypeName, isBoxWrapped = box) } }
+        val inferredInitSpec =
+            run {
+                val initTy = emitter.inferExprRenderedType(cellInitExpr, selfTypeName)?.trim()
+                val ptrLayout =
+                    when {
+                        initTy == null -> null
+                        isMutRawPointerRenderedType(initTy) || initTy == "MutPtr" ->
+                            "PrimitiveLayouts.mutPtrLayout(${emitter.activeCfgProfile.pointerWidth}L)"
+                        isConstRawPointerRenderedType(initTy) || initTy == "ConstPtr" ->
+                            "PrimitiveLayouts.constPtrLayout(${emitter.activeCfgProfile.pointerWidth}L)"
+                        else -> emitter.resolveRenderedTypeLayoutExpr(initTy).takeIf { !it.startsWith("UnresolvedTypeLayout") }
+                    }
+                if (ptrLayout != null && initTy != null) {
+                    EscapingUnsafeCellSpec(
+                        innerSynType = (local.pat as? Pat.TypeAscription)?.ty ?: SynType.Path(null, io.github.kotlinmania.syn.Path.from(io.github.kotlinmania.procmacro2.Ident.new("usize", init.span()))),
+                        innerRenderedType = initTy,
+                        layoutExpr = ptrLayout,
+                        isBoxWrapped = isBox,
+                    )
+                } else {
+                    null
+                }
+            }
+        val spec = structTargetSpec ?: explicitInnerSpec ?: inferredInitSpec ?: return null
+
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableLocal")
+        if ("PrimitiveLayouts." in spec.layoutExpr) {
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
+        }
+        val prevTarget = emitter.currentExpectedParseTargetType
+        emitter.currentExpectedParseTargetType = spec.innerRenderedType
+        val renderedInitArg =
+            try {
+                emitter.renderExpr(cellInitExpr, indent, selfTypeName)
+            } finally {
+                emitter.currentExpectedParseTargetType = prevTarget
+            }
+        val (name, _) = emitter.renderLocalPattern(local.pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true)
+        emitter.currentTypedLocals = emitter.currentTypedLocals + (name to "AddressableLocal<${spec.innerRenderedType}>")
+        return "${indent}val $name = AddressableLocal<${spec.innerRenderedType}>($renderedInitArg, ${spec.layoutExpr})"
     }
 }
 
@@ -2443,8 +2554,10 @@ private object AddressableLocalLowering : LocalBindingLowering() {
             val inferredNumericCodec =
                 if (rawAddressTaken) {
                     when {
-                        usage.usizePtrTaken && fallbackRendered == "Int" ->
+                        (usage.usizePtrTaken || usage.scalarPtrCodecHint == "U64") && fallbackRendered == "Int" ->
                             "PrimitiveLayouts.USIZE${emitter.activeCfgProfile.pointerWidth}"
+                        usage.scalarPtrCodecHint == "I64" && fallbackRendered == "Int" ->
+                            "PrimitiveLayouts.ISIZE${emitter.activeCfgProfile.pointerWidth}"
                         usage.scalarPtrCodecHint != null ->
                             "PrimitiveLayouts.${usage.scalarPtrCodecHint}"
                         else ->

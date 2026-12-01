@@ -258,6 +258,35 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
     return "${sourceResultName()}.$variant$typeArguments($value)"
 }
 
+internal fun KotlinJ2KEmitter.hasMatchingFromImplInFile(
+    targetSimple: String,
+    sourceSimple: String,
+): Boolean {
+    val srcHead = sourceSimple.substringBefore('.')
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        if (itemHasDocOnlyCfg(impl)) continue
+        val traitSeg =
+            impl.traitPath
+                ?.path
+                ?.segments
+                ?.last() ?: continue
+        if (traitSeg.ident.toString().removePrefix("r#") != "From") continue
+        val ownerKt = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
+        if (ownerKt != targetSimple) continue
+        val angle = traitSeg.arguments as? PathArguments.AngleBracketed ?: continue
+        val fromTy =
+            angle.args
+                .toList()
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .firstOrNull()
+                ?.type ?: continue
+        val fromKtSimple = renderType(fromTy, ownerKt).simpleKotlinTypeName()
+        if (fromKtSimple == sourceSimple || fromKtSimple == srcHead) return true
+    }
+    return false
+}
+
 internal fun renderTaggedTwoArmTry(
     scrutineeExpr: String,
     returnKeyword: String,
@@ -269,12 +298,19 @@ internal fun renderTaggedTwoArmTry(
     earlyReturnTypeArgs: String,
     castEarlyPayloadTo: String?,
     isUntypedScrutinee: Boolean,
+    fromWrapperTarget: String? = null,
 ): String {
-    val payloadExpr =
+    val rawPayload =
         if (isUntypedScrutinee && castEarlyPayloadTo != null) {
             "(tryResult.$earlyReturnAccessor as $castEarlyPayloadTo)"
         } else {
             "tryResult.$earlyReturnAccessor"
+        }
+    val payloadExpr =
+        if (fromWrapperTarget != null) {
+            "$fromWrapperTarget.from($rawPayload)"
+        } else {
+            rawPayload
         }
     val elseArm =
         if (isUntypedScrutinee) {
@@ -300,6 +336,22 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         } else {
             null
         }
+    val enclosingErrSimple = enclosingPair?.second?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
+    val sourceErrSimple =
+        sourceType
+            ?.let { rustResultTypeArguments(it)?.second }
+            ?.simpleKotlinTypeName()
+            ?.takeIf { it.isNotEmpty() }
+    val fromWrapperTarget =
+        if (enclosingErrSimple != null &&
+            sourceErrSimple != null &&
+            enclosingErrSimple != sourceErrSimple &&
+            hasMatchingFromImplInFile(enclosingErrSimple, sourceErrSimple)
+        ) {
+            enclosingErrSimple
+        } else {
+            null
+        }
     return renderTaggedTwoArmTry(
         scrutineeExpr = expression,
         returnKeyword = returnKeyword,
@@ -311,6 +363,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, enclosingPair?.second),
         castEarlyPayloadTo = enclosingPair?.second?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
+        fromWrapperTarget = fromWrapperTarget,
     )
 }
 

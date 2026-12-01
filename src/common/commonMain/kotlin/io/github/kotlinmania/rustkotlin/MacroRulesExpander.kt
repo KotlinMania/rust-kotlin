@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.Group
 import io.github.kotlinmania.procmacro2.Literal
+import io.github.kotlinmania.procmacro2.Punct
 import io.github.kotlinmania.procmacro2.Spacing
 import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.procmacro2.TokenStream
@@ -976,8 +977,9 @@ internal class MacroRulesFileExpander(
                 }
             }
             val exprDispatchName = e.mac.path.lastIdentText()
-            if (exprDispatchName != null && exprDispatchName in activeRules().exprExternDispatchMacroRulesByName) {
-                return super.foldExpr(e)
+            val dispatchRule = exprDispatchName?.let { activeRules().exprExternDispatchMacroRulesByName[it] }
+            if (dispatchRule != null) {
+                return super.foldExpr(expandDispatchMacroArgsIfNeeded(e, dispatchRule))
             }
             if (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) {
                 val expandedExpr =
@@ -993,6 +995,51 @@ internal class MacroRulesFileExpander(
             }
         }
         return super.foldExpr(e)
+    }
+
+    private fun expandDispatchMacroArgsIfNeeded(
+        e: Expr.Macro,
+        rule: DeclarativeExprExternDispatchMacroRule,
+    ): Expr.Macro {
+        if (rule.mode != "selector" && rule.mode != "class_lookup") return e
+        val argSlices = RustTokenCursor(e.mac.clonedTokenList()).splitByTopLevelPunct(',')
+        if (argSlices.isEmpty()) return e
+        var anyChanged = false
+        val expandedSlices =
+            argSlices.map { slice ->
+                var cur = RustTokenCursor.unwrapNoneGroupSlice(slice)
+                var sliceChanged = false
+                repeat(6) {
+                    if (cur.isEmpty()) return@repeat
+                    val macroExpr =
+                        parse2(ExprParse::parse, TokenStream.fromTokenTrees(cur)).getOrNull() as? Expr.Macro
+                            ?: return@repeat
+                    val def = resolveLocalMacroDefinition(macroExpr.mac)
+                    if (def != null) {
+                        val next = expandMacroToTokenStream(def, macroExpr.mac)?.toList() ?: return@repeat
+                        cur = RustTokenCursor.unwrapNoneGroupSlice(next)
+                        sliceChanged = true
+                    } else {
+                        val evalStr = evaluateCompileTimeMacroString(cur) ?: return@repeat
+                        cur = listOf(TokenTree.Literal(Literal.string(evalStr)))
+                        sliceChanged = true
+                        return@repeat
+                    }
+                }
+                if (sliceChanged) {
+                    anyChanged = true
+                    cur
+                } else {
+                    slice
+                }
+            }
+        if (!anyChanged) return e
+        val rebuilt = ArrayList<TokenTree>()
+        for ((idx, slice) in expandedSlices.withIndex()) {
+            if (idx > 0) rebuilt += TokenTree.Punct(Punct(',', Spacing.Alone))
+            rebuilt += slice
+        }
+        return e.copy(mac = e.mac.copy(tokens = TokenStream.fromTokenTrees(rebuilt)))
     }
 
     private fun <N : Any> expandMacroSyntaxRecursive(
@@ -1095,29 +1142,27 @@ internal class MacroRulesFileExpander(
                         continue
                     }
                 }
+                val implMacroName =
+                    item.mac.path
+                        .lastIdentText()
+                        ?.removePrefix("r#")
+                val externRule = implMacroName?.let { activeRules().implExternMethodMacroRulesByName[it] }
+                if (builtinCfgName == null && externRule != null) {
+                    val parsed =
+                        SynAstFragmentParser.parseNormalizedImplItems(
+                            rewriteBodylessExternFnSemisToEmptyBlocks(item.mac.tokens.clone()),
+                        )
+                    if (parsed != null) {
+                        val expanded = withExpansionDepth(depth + 1) { expandAndFoldImplItemList(parsed, depth + 1) }
+                        result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
+                        continue
+                    }
+                }
                 if (def != null) {
                     val expanded = tryExpandMacroImplItem(def, item.mac, depth)
                     if (expanded != null) {
                         result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
                         continue
-                    }
-                }
-                if (def == null && builtinCfgName == null) {
-                    val implMacroName =
-                        item.mac.path
-                            .lastIdentText()
-                            ?.removePrefix("r#")
-                    val externRule = implMacroName?.let { activeRules().implExternMethodMacroRulesByName[it] }
-                    if (externRule != null) {
-                        val parsed =
-                            SynAstFragmentParser.parseNormalizedImplItems(
-                                rewriteBodylessExternFnSemisToEmptyBlocks(item.mac.tokens.clone()),
-                            )
-                        if (parsed != null) {
-                            val expanded = withExpansionDepth(depth + 1) { expandAndFoldImplItemList(parsed, depth + 1) }
-                            result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
-                            continue
-                        }
                     }
                 }
             }

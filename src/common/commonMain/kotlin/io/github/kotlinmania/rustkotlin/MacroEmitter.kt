@@ -823,6 +823,8 @@ private class QuoteMacroTokenEmitter(
     }
 }
 
+internal fun evaluateCompileTimeMacroString(trees: List<TokenTree>): String? = CompileTimeMacroStringEvaluator(trees).evaluate()
+
 private class CompileTimeMacroStringEvaluator(
     rawTrees: List<TokenTree>,
     private val sourceFilePath: String? = null,
@@ -1618,15 +1620,54 @@ internal fun KotlinJ2KEmitter.renderCalleeExpr(funcExpr: Expr, indent: String, s
     return renderExpr(funcExpr, indent, selfTypeName)
 }
 
+private fun KotlinJ2KEmitter.qualifyShadowedEnclosingEnumExprPath(
+    path: Path,
+    selfTypeName: String?,
+    rendered: String,
+    isQSelf: Boolean,
+): String {
+    if (isQSelf || path.leadingColon != null || activeEnclosingEnumVariantNames.isEmpty()) return rendered
+    val firstRaw = path.firstCleanIdent() ?: return rendered
+    if (firstRaw in setOf("Self", "crate", "self", "super")) return rendered
+    val firstKt = rustTypeIdentToKotlin(firstRaw)
+    if (firstKt !in activeEnclosingEnumVariantNames ||
+        firstKt == selfTypeName?.headKotlinTypePath() ||
+        firstKt in activeTypeParamNames ||
+        !rendered.startsWith("$firstKt.")
+    ) {
+        return rendered
+    }
+    val outerPkg =
+        importedSimpleNameToPkg[firstKt]
+            ?: headerContext.packageName?.takeIf {
+                it.isNotEmpty() &&
+                    (firstKt in inspector.declaredTypeNames || firstKt in headerContext.moduleDeclaredTypeNames)
+            }
+            ?: resolveBestSubpackageForSymbol(firstKt)?.let { sub ->
+                currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
+            }
+    return if (!outerPkg.isNullOrEmpty()) "$outerPkg.$rendered" else rendered
+}
+
 internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String =
-    ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath)
+    qualifyShadowedEnclosingEnumExprPath(
+        path = exprPath.path,
+        selfTypeName = selfTypeName,
+        rendered = ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath),
+        isQSelf = exprPath.qself != null,
+    )
 
 internal fun KotlinJ2KEmitter.renderPathAsExpression(
     path: Path,
     selfTypeName: String?,
     asCallee: Boolean = true,
 ): String =
-    ExprPathResolutionEmitter(this, selfTypeName).renderPath(path, asCallee)
+    qualifyShadowedEnclosingEnumExprPath(
+        path = path,
+        selfTypeName = selfTypeName,
+        rendered = ExprPathResolutionEmitter(this, selfTypeName).renderPath(path, asCallee),
+        isQSelf = false,
+    )
 
 internal fun KotlinJ2KEmitter.isKotlinFloatShadowed(): Boolean =
     "Float" in inspector.declaredTypeNames ||

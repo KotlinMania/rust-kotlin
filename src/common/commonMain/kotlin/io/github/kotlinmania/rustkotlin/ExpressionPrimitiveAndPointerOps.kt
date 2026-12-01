@@ -736,10 +736,14 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
         } else {
             PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(path, qself)?.let(::rustPrimitivePathNameToKind)
         } ?: return null
+    val isFloatConstsModule =
+        qself == null && segs.size >= 3 && segs[segs.size - 2] == "consts" && segs.dropLast(3).all { it in allowedPrefixes }
+    if (isFloatConstsModule) return primKind
     return when (segs.last()) {
         "BITS", "RADIX", "MANTISSA_DIGITS", "DIGITS" -> NumericKind.U32
         "MIN_EXP", "MAX_EXP", "MIN_10_EXP", "MAX_10_EXP" -> NumericKind.I32
-        else -> primKind
+        "MIN", "MAX", "EPSILON", "INFINITY", "NEG_INFINITY", "NAN" -> primKind
+        else -> null
     }
 }
 

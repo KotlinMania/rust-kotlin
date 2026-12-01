@@ -556,11 +556,26 @@ public fun findNearestPackageProperties(startPath: String?): FolderPackageProper
         startPath?.takeIf { it.isNotBlank() }?.let(::KmPath),
     )
 
+public data class CrossFileTraitImplSpec(
+    public val ownerSimpleName: String,
+    public val ownerSubpkg: String,
+    public val traitSimpleName: String,
+    public val traitSubpkg: String,
+    public val implSubpkg: String,
+)
+
+public data class CrateDerefTargetSpec(
+    public val ownerTypeParams: List<String> = emptyList(),
+    public val targetRenderedType: String = "",
+)
+
 public data class FnGenericLiftingSpec(
     public val formalTypeParams: List<String>,
     public val liftedAssocs: List<String>,
     public val valueArity: Int,
     public val strippedPointerParamTypeParams: List<Pair<Int, String>> = emptyList(),
+    public val prependedOwnerTypeParams: List<String> = emptyList(),
+    public val strippedOrphanTypeParams: Set<String> = emptySet(),
 )
 
 public data class FileHeaderContext(
@@ -624,6 +639,11 @@ public data class FileHeaderContext(
     public val rootProjectNamespace: String? = null,
     public val crateExportedMacroSources: List<String> = emptyList(),
     public val crateFnGenericLiftingSpecs: Map<String, FnGenericLiftingSpec> = emptyMap(),
+    public val crateCrossFileTraitImpls: Map<String, List<CrossFileTraitImplSpec>> = emptyMap(),
+    public val cratePubUseReexports: Map<String, List<String>> = emptyMap(),
+    public val cratePubUseGlobs: Map<String, List<List<String>>> = emptyMap(),
+    public val crateCompanionExtensionSubpackages: Map<String, List<String>> = emptyMap(),
+    public val crateDerefTargetSpecs: Map<String, CrateDerefTargetSpec> = emptyMap(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -817,10 +837,10 @@ internal fun inferFileHeaderContextWithResolvers(
             resolvedProps?.crateNamespaces?.let { putAll(it) }
             folderOverride?.crateNamespaces?.let { putAll(it) }
         }
-    val subcrateName = inputPath?.let { extractTmpSubcrateName(it) }
+    val subcrateName = inputPath?.let { extractTmpSubcrateName(it, effectiveCrateNamespaces.keys) }
     val subcrateNamespace =
         subcrateName?.let { subcrate ->
-            val subcrateIdent = rustModuleIdentToKotlin(subcrate)
+            val subcrateIdent = rustModuleIdentToKotlin(subcrate.replace('-', '_'))
             effectiveCrateNamespaces[subcrateIdent]
                 ?: effectiveGroup
                     ?.trim()
@@ -885,13 +905,22 @@ private fun stripSourceRootPrefix(normalizedPath: String, root: String?): String
     return normalizedPath.removePrefix(rootPrefix).takeIf { it.isNotEmpty() }
 }
 
-internal fun extractTmpSubcrateName(inputPath: String): String? {
+internal fun extractTmpSubcrateName(
+    inputPath: String,
+    mappedCrateKeys: Set<String> = emptySet(),
+): String? {
     val (repoName, insideRepo) = extractAfterTmpRepoAndInside(inputPath) ?: return null
     if (repoName.isEmpty()) return null
     val srcIdx = insideRepo.indexOf("/src/")
-    if (srcIdx <= 0) return null
-    val subcrate = insideRepo.substring(0, srcIdx).substringAfterLast('/')
-    return subcrate.takeIf { it.isNotEmpty() && it != repoName }
+    if (srcIdx > 0) {
+        val subcrate = insideRepo.substring(0, srcIdx).substringAfterLast('/')
+        return subcrate.takeIf { it.isNotEmpty() && it != repoName }
+    }
+    if (mappedCrateKeys.isNotEmpty() && (insideRepo.startsWith("src/") || insideRepo == "src")) {
+        val key = rustModuleIdentToKotlin(repoName.replace('-', '_'))
+        if (key in mappedCrateKeys) return repoName
+    }
+    return null
 }
 
 internal fun inferPackageFromNamespaceAndSource(

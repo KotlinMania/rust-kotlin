@@ -479,7 +479,8 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         }
                     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(retArg, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
                     val coercedPtr = coerceRenderedExprToExpectedPointerType(retArg, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
-                    coerceTailFmtUnitToResultOk(retArg, coercedPtr, selfTypeName)
+                    val coercedDeref = coerceExprViaDerefIfNeeded(retArg, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
+                    coerceTailFmtUnitToResultOk(retArg, coercedDeref, selfTypeName)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw
@@ -921,11 +922,42 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         currentTypedLocals = currentTypedLocals + boundNames.associateWith { prevTupleElemType }
                     }
                 } else if (prevSingleParamType != null && expr.inputs.size == 1 && renderedParam != null && ':' !in renderedParam) {
-                    currentTypedLocals = currentTypedLocals + (renderedParam to prevSingleParamType)
-                    if (prevSingleParamType.endsWith("?")) {
-                        currentNullableLocals = currentNullableLocals + renderedParam
+                    val unwrappedParamPat = unwrapTransparentPat(pat)
+                    if (unwrappedParamPat is Pat.Tuple) {
+                        fun bindClosureTuplePat(p: Pat, ty: String) {
+                            when (val up = unwrapTransparentPat(p)) {
+                                is Pat.Ident -> {
+                                    val raw = up.ident.toString().removePrefix("r#").takeIf { it.isNotEmpty() && it != "_" } ?: return
+                                    val kt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                                    currentTypedLocals = currentTypedLocals + (kt to ty)
+                                    if (ty.endsWith("?")) {
+                                        currentNullableLocals = currentNullableLocals + kt
+                                    } else {
+                                        currentNullableLocals = currentNullableLocals - kt
+                                    }
+                                }
+                                is Pat.Tuple -> {
+                                    val elemTypes =
+                                        ty.removeSuffix("?").trim().asKotlinRenderedType()
+                                            ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
+                                            ?.typeArgs
+                                            ?: return
+                                    val elems = up.elems.toList()
+                                    for (i in 0 until minOf(elems.size, elemTypes.size)) {
+                                        bindClosureTuplePat(elems[i], elemTypes[i].trim())
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                        bindClosureTuplePat(unwrappedParamPat, prevSingleParamType)
                     } else {
-                        currentNullableLocals = currentNullableLocals - renderedParam
+                        currentTypedLocals = currentTypedLocals + (renderedParam to prevSingleParamType)
+                        if (prevSingleParamType.endsWith("?")) {
+                            currentNullableLocals = currentNullableLocals + renderedParam
+                        } else {
+                            currentNullableLocals = currentNullableLocals - renderedParam
+                        }
                     }
                 }
                 renderedParam

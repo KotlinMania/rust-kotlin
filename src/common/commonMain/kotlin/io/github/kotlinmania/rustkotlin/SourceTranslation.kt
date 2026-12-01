@@ -168,6 +168,7 @@ internal class KotlinJ2KEmitter(
     internal var callArgumentNestingDepth: Int = 0
     internal var activeLocalBlockItems: List<Item> = emptyList()
     internal var activeEnclosingEnumVariantNames: Set<String> = emptySet()
+    internal var inTopLevelExtensionImpl: Boolean = false
     internal var activeLocalForeignFnRenames: Map<String, String> = emptyMap()
     internal var renamedTypeParamIdentifiers: Map<String, String> = emptyMap()
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
@@ -287,8 +288,16 @@ internal class KotlinJ2KEmitter(
             if (item is Item.Impl && !shouldOmitItemForUnportedQuickcheckOrRand(item)) {
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
-                    localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
-                    continue
+                    val ownerGenerics = inspector.attachableGenericsByName[ownerType]
+                    val extraConstrainedInherentInstanceImpl =
+                        item.traitPath == null &&
+                            ownerGenerics != null &&
+                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath) &&
+                            item.items.all { it !is ImplItem.Fn || it.sig.hasSelfReceiver() }
+                    if (!extraConstrainedInherentInstanceImpl) {
+                        localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
+                        continue
+                    }
                 }
             }
             standaloneItems += item
