@@ -137,6 +137,12 @@ internal class CallLoweringContext(
                 leadingPkgSegs.joinToString(".")
             } else {
                 emitter.importedSimpleNameToPkg[calleeParts.first()]
+                    ?: emitter.scopeBuilder
+                        .resolveModuleBinding(calleeParts.first())
+                        ?.takeIf { !it.isModuleImport }
+                        ?.importedPath
+                        ?.substringBeforeLast('.', missingDelimiterValue = "")
+                        ?.takeIf { it.isNotEmpty() }
             }
         val selfNsPrefix = emitter.currentNamespacePrefix()
         val isExternalCalleePkg =
