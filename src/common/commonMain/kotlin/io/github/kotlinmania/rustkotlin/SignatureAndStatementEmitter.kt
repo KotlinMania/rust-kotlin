@@ -1779,7 +1779,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                                 }
                             )
                     if (isCrossFileBridgeImpl) {
-                        effectiveFnName = crossFileTraitImplMethodBridgeName(traitKt!!, fnName)
+                        effectiveFnName = crossFileTraitImplMethodBridgeName(traitKt, fnName)
                     } else if (traitKt != null &&
                         selfDesc == "Char" &&
                         ((traitKt to "U16") in standaloneTraitImplKeys || (traitKt to "UShort") in standaloneTraitImplKeys)

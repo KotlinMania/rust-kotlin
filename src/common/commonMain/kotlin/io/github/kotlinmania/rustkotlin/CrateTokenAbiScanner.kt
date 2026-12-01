@@ -1083,7 +1083,6 @@ private class CrateAbiSessionScanner(
                                 is Item.Struct -> Triple(item.ident.toString(), item.generics, item.vis)
                                 is Item.Enum -> Triple(item.ident.toString(), item.generics, item.vis)
                                 is Item.Union -> Triple(item.ident.toString(), item.generics, item.vis)
-                                else -> continue
                             }
                         val ktName = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
                         val isPub = vis is Visibility.Public || vis is Visibility.Restricted
