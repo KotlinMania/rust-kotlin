@@ -280,7 +280,7 @@ internal fun KotlinJ2KEmitter.inferArrayElementNumericKind(expr: Expr, selfTypeN
 internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: String, selfTypeName: String?): String? =
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
         PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
-            ?: parsed.singleArgOf("List", "MutableList", "Array")
+            ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Set", "MutableSet")
     }
 
 internal fun KotlinJ2KEmitter.isKnownNonNullableNonOptionReceiver(
@@ -1120,6 +1120,25 @@ private class ExprTypeInferenceEngine(
             if (emitter.isFmtStringBuilderReceiver(expr.receiver, "", selfTypeName)) {
                 FMT_DEBUG_BUILDER_RETURNS[rawMethod]?.let { return it }
             }
+            if (recvRendered != null &&
+                !emitter.isKnownTaggedOptionExpr(expr.receiver, "", selfTypeName) &&
+                !emitter.isKnownNullableOptionExpr(expr.receiver, "", selfTypeName)
+            ) {
+                val elemTy = emitter.extractIndexedElementRenderedType(recvRendered, selfTypeName)?.trim()
+                if (elemTy != null) {
+                    when {
+                        rawMethod in setOf("iter", "iter_mut", "into_iter") && expr.args.isEmpty() ->
+                            return "ArrayDeque<$elemTy>"
+                        rawMethod == "map" && expr.args.size == 1 -> {
+                            val closureExpr = expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Closure
+                            val cbTy = closureExpr?.let { emitter.inferTaggedOptionClosureReturnType(it, elemTy, selfTypeName) }
+                            if (!cbTy.isNullOrEmpty()) return "List<$cbTy>"
+                        }
+                        (rawMethod == "max" || rawMethod == "min") && expr.args.isEmpty() ->
+                            return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                    }
+                }
+            }
         }
         val recvNumericKind =
             when (expr.receiver) {
@@ -1134,6 +1153,14 @@ private class ExprTypeInferenceEngine(
         }
         return when {
             rawMethod in RAW_POINTER_ARITH_METHODS && expr.args.size == 1 -> lazyRecvType
+            (rawMethod == "as_ref" || rawMethod == "as_mut") && expr.args.isEmpty() -> {
+                val pointee = rawPointerPointeeType(lazyRecvType)
+                if (pointee != null) {
+                    if (pointee.endsWith("?")) pointee else "$pointee?"
+                } else {
+                    null
+                }
+            }
             (rawMethod == "cast_mut" || rawMethod == "cast_const") && expr.args.isEmpty() -> {
                 val recvTy = lazyRecvType
                 val pointee = rawPointerPointeeType(recvTy)

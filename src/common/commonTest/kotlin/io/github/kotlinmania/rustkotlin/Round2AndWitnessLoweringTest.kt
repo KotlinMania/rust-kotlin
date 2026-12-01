@@ -365,4 +365,187 @@ class Round2AndWitnessLoweringTest {
         val callerKt = out.entries.first { it.key.endsWith("Caller.kt") }.value
         assertContains(callerKt, "import io.github.kotlinmania.sample.crate.src.extdef.measure")
     }
+
+    @Test
+    fun batch1bTupleReassignCfgStructOrderingInterpolatedPtrAndCrossFileMetadataWork() {
+        val singleRust =
+            """
+            use core::cmp::Ordering;
+            use core::marker::PhantomData;
+            use core::cell::UnsafeCell;
+
+            #[repr(transparent)]
+            pub struct SyncCell<T: ?Sized> {
+                inner: UnsafeCell<T>,
+            }
+
+            impl<T> SyncCell<T> {
+                pub const fn new(value: T) -> Self {
+                    Self { inner: UnsafeCell::new(value) }
+                }
+            }
+
+            pub struct Pool;
+            pub struct PoolGuard<'p> {
+                #[cfg(all(debug_assertions, not(feature = "unstable-autoreleasesafe")))]
+                inner: Option<&'p Pool>,
+                #[cfg(not(all(debug_assertions, not(feature = "unstable-autoreleasesafe"))))]
+                inner: PhantomData<&'p Pool>,
+            }
+
+            impl<'p> PoolGuard<'p> {
+                pub fn make(_inner: Option<&'p Pool>) -> Self {
+                    Self {
+                        #[cfg(all(debug_assertions, not(feature = "unstable-autoreleasesafe")))]
+                        inner: _inner,
+                        #[cfg(not(all(debug_assertions, not(feature = "unstable-autoreleasesafe"))))]
+                        inner: PhantomData,
+                    }
+                }
+                pub unsafe fn ptr_as_ref<T: ?Sized>(self, ptr: *const T) -> &'p T {
+                    unsafe { &*ptr }
+                }
+            }
+
+            pub fn strip_prefix_mut(mut selector: &[u8]) -> usize {
+                (selector, _) = match selector {
+                    [b'a', rest @ ..] => (rest, true),
+                    _ => (selector, false),
+                };
+                selector.len()
+            }
+
+            #[derive(PartialEq, Eq)]
+            pub struct Ver(pub u32);
+
+            impl PartialOrd for Ver {
+                fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                    self.0.partial_cmp(&other.0)
+                }
+            }
+
+            pub fn ver_le(a: Ver, b: Ver) -> bool {
+                a <= b
+            }
+
+            pub unsafe fn panic_with_ptr_interp<T>(ptr: *const T) -> &'static T {
+                let r = unsafe { ptr.as_ref() };
+                r.unwrap_or_else(|| panic!("invalid object {ptr:?}"))
+            }
+
+            pub fn sum_and_max_opt(items: &[Option<usize>]) -> (Option<usize>, Option<usize>) {
+                let s = items.iter().map(|x| *x).sum();
+                let m = items.iter().map(|x| *x).max().flatten();
+                (s, m)
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
+        assertContains(kt, "UnsafeCell.new(value, typeLayoutT)")
+        assertContains(kt, "PoolGuard(inner = Unit)")
+        assertContains(kt, "var selector1 = selector")
+        assertContains(kt, "public open operator fun compareTo(other: Ver): Int")
+        assertTrue("ConstPtr<" !in kt, "Did not expect unstripped ConstPtr<...> in interpolated panic:\n$kt")
+        assertContains(kt, "r ?: error(")
+        assertContains(kt, "optElems.sumOf { it!! }")
+        assertContains(kt, ".filterNotNull().maxOrNull()")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    mod types;
+                    mod consumer;
+                    """.trimIndent(),
+                "/crate/src/types.rs" to
+                    """
+                    use core::ffi::CStr;
+
+                    #[derive(Clone, Copy)]
+                    pub enum Prim { IntKind }
+                    impl Prim {
+                        pub fn equivalents(&self) -> &[Self] { &[] }
+                        pub fn tag(&self) -> i32 { 1 }
+                    }
+
+                    pub enum Helper<E> {
+                        Primitive(Prim),
+                        Other(E),
+                    }
+                    impl<E: ?Sized> Helper<E> {
+                        pub fn sized_helper_method(&self) -> usize { 0 }
+                    }
+
+                    pub struct BoxErr;
+                    pub struct ParseErr;
+                    impl From<BoxErr> for ParseErr {
+                        fn from(_: BoxErr) -> Self { ParseErr }
+                    }
+                    impl ParseErr {
+                        pub fn decode(flag: bool) -> Result<i32, BoxErr> {
+                            if flag { Ok(1) } else { Err(BoxErr) }
+                        }
+                    }
+
+                    pub struct EncIter<'a> { pub raw: &'a str }
+                    impl<'a> Iterator for EncIter<'a> {
+                        type Item = Result<i32, BoxErr>;
+                        fn next(&mut self) -> Option<Self::Item> { Some(Ok(1)) }
+                    }
+                    impl<'a> EncIter<'a> {
+                        pub fn step(&mut self) -> Result<i32, BoxErr> { Ok(1) }
+                    }
+
+                    pub struct Klass;
+                    impl Klass {
+                        pub fn make_iter() -> EncIter<'static> { EncIter { raw: "" } }
+                        pub fn lookup(&self, _name: &CStr) -> usize { 0 }
+                    }
+                    pub fn accept_cstr(_name: &CStr) -> usize { 0 }
+                    pub struct Guard;
+                    impl Guard {
+                        pub fn ptr_as_ref(&self, _ptr: *const u8) -> usize { 0 }
+                    }
+                    """.trimIndent(),
+                "/crate/src/consumer.rs" to
+                    """
+                    use crate::types::{accept_cstr, EncIter, Guard, Helper, Klass, ParseErr};
+                    use std::ffi::CString;
+
+                    pub fn match_helper_tag(h: Helper<i32>) -> i32 {
+                        match h {
+                            Helper::Primitive(prim) => prim.equivalents().iter().map(|p| p.tag()).next().unwrap_or(0),
+                            Helper::Other(v) => v,
+                        }
+                    }
+
+                    pub fn check_try_and_deref(k: Klass, g: Guard, p: *mut u8) -> Result<i32, ParseErr> {
+                        let mut iter = Klass::make_iter();
+                        let a = iter.step()?;
+                        let b = match iter.next() {
+                            Some(res) => res?,
+                            None => 0,
+                        };
+                        let name = CString::new("abc").unwrap();
+                        let _ = accept_cstr(&name);
+                        let _ = k.lookup(&name);
+                        let _ = g.ptr_as_ref(p);
+                        Ok(a + b)
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+            )
+        val consumerKt = out.entries.first { it.key.endsWith("Consumer.kt") }.value
+        assertTrue(
+            "import io.github.kotlinmania.sample.crate.src.types.sizedHelperMethod" !in consumerKt,
+            "Did not expect ?Sized bound to trigger companion extension import:\n$consumerKt",
+        )
+        assertContains(consumerKt, "ArrayDeque(prim.equivalents())")
+        assertContains(consumerKt, "ParseErr.from(tryResult.errValue())")
+        assertContains(consumerKt, "g.ptrAsRef((p).asConstPtr())")
+    }
 }

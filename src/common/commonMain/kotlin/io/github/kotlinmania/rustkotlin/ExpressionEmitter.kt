@@ -745,15 +745,20 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
             }
         }
     }
-    val seenFieldNames = hashSetOf<String>()
-    val fieldArgs =
-        expr.fields.toList().mapNotNull { fv: FieldValue ->
-            val fieldName =
+    val activeFields =
+        expr.fields
+            .toList()
+            .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+            .groupBy { fv: FieldValue ->
                 when (val m = fv.member) {
                     is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
                     is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), expr.fields.len())
                 }
-            if (!seenFieldNames.add(fieldName)) return@mapNotNull null
+            }.map { (fieldName, group) ->
+                fieldName to (group.maxByOrNull { cfgAttrPreferenceScore(it.attrs) } ?: group.first())
+            }
+    val fieldArgs =
+        activeFields.mapNotNull { (fieldName, fv) ->
             val fieldSynTy = inspector.structFieldSynTypesByType[ctorBase]?.get(fieldName)
             val renderedFieldTy =
                 fieldSynTy?.let { renderType(it, selfTypeName) }

@@ -1138,6 +1138,17 @@ internal open class RustTypeSliceInspector(
         return inner.takeIf { it.isNotEmpty() }
     }
 
+    fun extractResultAngleInnerTokens(): Pair<List<TokenTree>, List<TokenTree>>? {
+        val tailIdx = findPathTailIdentIndex() ?: return null
+        if (identAt(tailIdx) != "Result") return null
+        if (punctCharAt(tailIdx + 1) != '<' || punctCharAt(size - 1) != '>') return null
+        val inner = trees.subList(tailIdx + 2, size - 1)
+        if (inner.isEmpty()) return null
+        val parts = RustTokenCursor(inner).splitByTopLevelPunct(',')
+        if (parts.size != 2 || parts[0].isEmpty() || parts[1].isEmpty()) return null
+        return parts[0] to parts[1]
+    }
+
     fun isVariadicDotsClause(): Boolean {
         val stripped = stripLeadingScannerAttrs()
         return stripped.size == 3 && stripped.all { (it as? TokenTree.Punct)?.value?.asChar() == '.' }
@@ -1280,6 +1291,26 @@ internal open class RustTypeSliceInspector(
                 ) ?: return null
             return if (innerKt.endsWith("?")) innerKt else "$innerKt?"
         }
+        val resultInner = extractResultAngleInnerTokens()
+        if (resultInner != null) {
+            val okKt =
+                RustTypeSliceInspector(resultInner.first).mapFieldTypeQuick(
+                    rawAbiMode = rawAbiMode,
+                    selfOwnerKt = selfOwnerKt,
+                    insideExternBlock = insideExternBlock,
+                    numericKinds = numericKinds,
+                    subpkg = subpkg,
+                ) ?: "*"
+            val errKt =
+                RustTypeSliceInspector(resultInner.second).mapFieldTypeQuick(
+                    rawAbiMode = rawAbiMode,
+                    selfOwnerKt = selfOwnerKt,
+                    insideExternBlock = insideExternBlock,
+                    numericKinds = numericKinds,
+                    subpkg = subpkg,
+                ) ?: "*"
+            return "Result<$okKt, $errKt>"
+        }
         if (punctCharAt(0) == '*') {
             if (rawAbiMode) return "Long"
             val mutOrConst = identAt(1)
@@ -1408,6 +1439,7 @@ internal class RustItemHeaderTokenScanner(
         rawAbiMode: Boolean,
         selfOwnerKt: String? = null,
         insideExternBlock: Boolean = false,
+        implAssocTypes: Map<String, List<TokenTree>> = emptyMap(),
     ): String? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx, endIdx) ?: return null
         var afterIdent = fnIdx + 2
@@ -1428,7 +1460,9 @@ internal class RustItemHeaderTokenScanner(
                         retTokens += trees[r]
                         r++
                     }
-                    val unwrapped = RustTypeSliceInspector(retTokens).unwrapPaddingOrMaybeUninit()
+                    val expandedTokens =
+                        if (implAssocTypes.isEmpty()) retTokens else substituteSelfAssocTokens(retTokens, implAssocTypes)
+                    val unwrapped = RustTypeSliceInspector(expandedTokens).unwrapPaddingOrMaybeUninit()
                     return RustTypeSliceInspector(unwrapped).mapFieldTypeQuick(
                         rawAbiMode = rawAbiMode,
                         selfOwnerKt = selfOwnerKt,
@@ -1439,6 +1473,35 @@ internal class RustItemHeaderTokenScanner(
             k++
         }
         return "Unit"
+    }
+
+    private fun substituteSelfAssocTokens(
+        tokens: List<TokenTree>,
+        assocMap: Map<String, List<TokenTree>>,
+    ): List<TokenTree> {
+        val out = mutableListOf<TokenTree>()
+        var idx = 0
+        while (idx < tokens.size) {
+            val tok = tokens[idx]
+            if (tok is TokenTree.Ident &&
+                tok.value.toString() == "Self" &&
+                idx + 3 < tokens.size &&
+                (tokens[idx + 1] as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                (tokens[idx + 2] as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                tokens[idx + 3] is TokenTree.Ident
+            ) {
+                val assocName = (tokens[idx + 3] as TokenTree.Ident).value.toString().removePrefix("r#")
+                val replacement = assocMap[assocName]
+                if (replacement != null) {
+                    out += replacement
+                    idx += 4
+                    continue
+                }
+            }
+            out += tok
+            idx++
+        }
+        return out
     }
 
     fun extractHeaderGenericTypeParams(
@@ -1558,6 +1621,21 @@ internal class RustItemHeaderTokenScanner(
             when {
                 prevSimple == null -> out[ktVar] = typeArity
                 (typeArity > 0 && prevSimple != typeArity) || (typeArity == 0 && prevSimple > 0) -> out[ktVar] = -1
+            }
+            if (payloadDelim == Delimiter.Parenthesis) {
+                val parenGrp = clauseCursor.groupAt(1, Delimiter.Parenthesis)
+                val tupleFields =
+                    parenGrp
+                        ?.let { grp ->
+                            RustTokenCursor(grp.stream().toList()).splitByTopLevelPunct(',').map { slice ->
+                                RustTypeSliceInspector(slice)
+                                    .mapFieldTypeQuick(rawAbiMode = rawAbiMode, selfOwnerKt = ktEnum, subpkg = subpkg)
+                                    .orEmpty()
+                            }
+                        }.orEmpty()
+                if (tupleFields.isNotEmpty() && tupleFields.any { it.isNotEmpty() }) {
+                    sink.recordEnumVariantTupleFieldTypes(subpkg, ktEnum, ktVar, tupleFields)
+                }
             }
         }
     }
@@ -1735,7 +1813,10 @@ internal class RustItemHeaderTokenScanner(
         return endIdx
     }
 
-    fun extractNonMethodFnParamTokenLists(startIdx: Int): List<List<TokenTree>>? {
+    fun extractNonMethodFnParamTokenLists(
+        startIdx: Int,
+        skipLeadingSelfReceiver: Boolean = false,
+    ): List<List<TokenTree>>? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx) ?: return null
         var afterIdent = fnIdx + 2
         if (punctCharAt(afterIdent) == '<') {
@@ -1747,11 +1828,15 @@ internal class RustItemHeaderTokenScanner(
                 .splitByTopLevelPunct(',')
                 .filter { it.isNotEmpty() && !RustTypeSliceInspector(it).isVariadicDotsClause() }
         val paramTypes = mutableListOf<List<TokenTree>>()
-        for (clause in clauses) {
+        for ((clauseIdx, clause) in clauses.withIndex()) {
             val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
             val c = RustTokenCursor(stripped)
-            if (c.identAt(0) == "self" || c.identAt(1) == "self" || c.punctCharAt(0) == '&') {
-                if ((0 until c.size).any { c.identAt(it) == "self" }) return null
+            val hasSelfIdent =
+                (c.identAt(0) == "self" || c.identAt(1) == "self" || c.punctCharAt(0) == '&') &&
+                    (0 until c.size).any { c.identAt(it) == "self" }
+            if (hasSelfIdent) {
+                if (skipLeadingSelfReceiver && clauseIdx == 0) continue
+                return null
             }
             paramTypes += RustTypeSliceInspector(stripped).extractBareFnParamTypeTokens()
         }
@@ -1822,24 +1907,68 @@ internal class RustItemHeaderTokenScanner(
             } else {
                 emptyList()
             }
-        if (scanIdx < beforeCursor.size &&
-            beforeCursor.anyTopLevelOutsideAngles(scanIdx) { beforeCursor.identAt(it) == "for" }
-        ) {
-            return
+        var forIdx: Int? = null
+        if (scanIdx < beforeCursor.size) {
+            var angleDepth = 0
+            for (idx in scanIdx until beforeCursor.size) {
+                when (beforeCursor.punctCharAt(idx)) {
+                    '<' -> angleDepth++
+                    '>' -> if (angleDepth > 0 && !beforeCursor.isRArrowEndAt(idx)) angleDepth--
+                    else -> {
+                        val id = beforeCursor.identAt(idx)
+                        if (angleDepth == 0 && id == "for") {
+                            forIdx = idx
+                            break
+                        } else if (angleDepth == 0 && id == "where") {
+                            break
+                        }
+                    }
+                }
+            }
         }
+        val ownerStartIdx = if (forIdx != null) forIdx + 1 else scanIdx
+        if (forIdx != null && beforeCursor.punctCharAt(ownerStartIdx) == '&') return
         val typeHeadTokens =
             beforeBrace
-                .subList(scanIdx, beforeBrace.size)
+                .subList(ownerStartIdx, beforeBrace.size)
                 .takeWhile {
                     val c = (it as? TokenTree.Punct)?.value?.asChar()
                     val kw = (it as? TokenTree.Ident)?.value?.toString()
                     c != '<' && kw != "where"
                 }
         val ownerLeaf = RustTokenCursor(typeHeadTokens).simplePathLeafIdent() ?: return
+        if (forIdx != null && ownerLeaf in implHeaderTypeParams) return
         val ownerKt = KotlinNamingPolicy.Default.toTypeIdentifier(ownerLeaf, allowRawAbi = rawAbiMode)
         if (ownerKt.isEmpty()) return
 
-        val bodyScanner = RustItemHeaderTokenScanner(braceTree.value.stream().toList())
+        val bodyTrees = braceTree.value.stream().toList()
+        val bodyScanner = RustItemHeaderTokenScanner(bodyTrees)
+        val implAssocTypes = linkedMapOf<String, List<TokenTree>>()
+        if (forIdx != null) {
+            var aIdx = 0
+            while (aIdx < bodyScanner.size) {
+                bodyScanner.consumeAttribute(aIdx, mutableListOf(), allowInnerAttr = false)?.let {
+                    aIdx = it
+                    continue
+                }
+                if (bodyScanner.identAt(aIdx) == "type") {
+                    val assocName = bodyScanner.cleanIdentAt(aIdx + 1)
+                    val endIdx = bodyScanner.skipAfterItemHeader(aIdx, semicolonOnly = true)
+                    var eqIdx = aIdx + 2
+                    while (eqIdx < endIdx && bodyScanner.punctCharAt(eqIdx) != '=') eqIdx++
+                    if (assocName != null && eqIdx + 1 < endIdx - 1) {
+                        implAssocTypes[assocName] = bodyTrees.subList(eqIdx + 1, endIdx - 1)
+                    }
+                    aIdx = endIdx
+                    continue
+                }
+                if (bodyScanner.groupAt(aIdx, Delimiter.Brace) == null && bodyScanner.punctCharAt(aIdx) == ';') {
+                    aIdx++
+                    continue
+                }
+                aIdx++
+            }
+        }
         val pendingAttrs = mutableListOf<List<TokenTree>>()
         var i = 0
         while (i < bodyScanner.size) {
@@ -1848,13 +1977,17 @@ internal class RustItemHeaderTokenScanner(
                 continue
             }
             val skipped = ScannerAttrGroupInspector(pendingAttrs).hasSkippedAttrs()
-            if (bodyScanner.identAt(i) == "pub") {
+            val startsFnItem =
+                bodyScanner.identAt(i) == "pub" ||
+                    (forIdx != null && bodyScanner.identAt(i) in setOf("fn", "unsafe", "const", "async"))
+            if (startsFnItem) {
                 val kwIdx = bodyScanner.copyOptionalPubVisibility(i)
                 val fnIdent = bodyScanner.findFnIdentAfterQualifiers(kwIdx)
                 val endFnIdx = bodyScanner.skipAfterItemHeader(kwIdx, semicolonOnly = fnIdent == null)
-                if (fnIdent != null && !skipped) {
+                val isTraitNext = forIdx != null && fnIdent == "next"
+                if (fnIdent != null && !skipped && (bodyScanner.identAt(i) == "pub" || isTraitNext)) {
                     val ktMethod = rustFunctionIdentToKotlin(fnIdent)
-                    val pLists = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx)
+                    val pLists = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = true)
                     val fnKwIdx = bodyScanner.skipFnQualifiersToFnKeyword(kwIdx, endFnIdx)
                     val fnHeaderTypeParams =
                         if (fnKwIdx != null && bodyScanner.punctCharAt(fnKwIdx + 2) == '<') {
@@ -1863,7 +1996,14 @@ internal class RustItemHeaderTokenScanner(
                             emptySet()
                         }
                     val unboundTypeParams = implHeaderTypeParams + fnHeaderTypeParams
-                    val rawRetTy = bodyScanner.extractFnReturnTypeFromHeader(kwIdx, endFnIdx, rawAbiMode, ownerKt)
+                    val rawRetTy =
+                        bodyScanner.extractFnReturnTypeFromHeader(
+                            kwIdx,
+                            endFnIdx,
+                            rawAbiMode,
+                            ownerKt,
+                            implAssocTypes = implAssocTypes,
+                        )
                     val retTy = sanitizeUnboundTypeParamsForCrateReturn(rawRetTy, unboundTypeParams)
                     if (pLists != null || retTy != null) {
                         sink.registerFnSig(subpkg, "$ownerKt.$ktMethod", pLists, retTy, false)

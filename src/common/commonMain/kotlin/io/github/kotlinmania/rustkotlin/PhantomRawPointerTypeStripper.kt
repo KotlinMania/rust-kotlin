@@ -36,7 +36,7 @@ internal object PhantomRawPointerTypeStripper {
     ) : KotlinTokenRewriter(code) {
         override fun emitAt(index: Int, out: StringBuilder): Int {
             val tok = tokens[index]
-            if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident) {
+            if (tok is KotlinLexToken.Ident) {
                 val ident = tok.rawText
                 val prev = previousNonTriviaToken(index)
                 val precededByDot = prev is KotlinLexToken.Punct && prev.ch == '.'

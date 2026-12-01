@@ -1376,6 +1376,7 @@ private class StructDeclarationEmitter(
                         extraCompanionMembers = extraCompanionMembers,
                         isLocalClass = isLocalItem,
                         structFieldNames = fieldNameAndTypes.mapTo(linkedSetOf()) { it.first },
+                        isFinalClass = isDataClass || !classKeyword.startsWith("open "),
                         emitEmptyCompanion =
                             (!isLocalItem && !isDataClass && !useFinalAbiLayout && vis != "private " && isMultiFileCrate) ||
                                 emitter.hasStandaloneCompanionExtensionImpl(typeName),
@@ -1713,6 +1714,7 @@ private class UnionDeclarationEmitter(
                 extraCompanionMembers = extraUnionCompanionMembers,
                 isLocalClass = isLocalItem,
                 structFieldNames = fieldNameAndTypes.mapTo(linkedSetOf()) { it.first },
+                isFinalClass = isDataClass || !classKeyword.startsWith("open "),
             )
         if (memberLines.isNotEmpty()) {
             sb.append(" {\n$memberLines\n$indent}")
@@ -2113,6 +2115,7 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
                 enumFilteredImpls,
                 "$indent    ",
                 isLocalClass = isLocalItem,
+                isEnumClass = true,
                 emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
             )
         }

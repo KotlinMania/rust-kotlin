@@ -1209,9 +1209,10 @@ private class SourcePointerLayoutResolver(
         if (rendered in visiting) return null
         emitter.runtimeCellField(resolved)?.let { fieldType ->
             val fieldLayout = resolve(fieldType, selfType, available, substitutions, visiting + rendered) ?: return null
+            val rawHead = rendered.headKotlinTypePath()
             val ctorLambda =
                 if (emitter.transparentDeclaration(rendered) == null) {
-                    "{ ptr, layout -> $rendered.new(layout.readNative(ptr.rawAddress), layout) }"
+                    "{ ptr, layout -> $rawHead.new(layout.readNative(ptr.rawAddress), layout) }"
                 } else {
                     "{ ptr, layout -> $rendered(ptr, layout) }"
                 }

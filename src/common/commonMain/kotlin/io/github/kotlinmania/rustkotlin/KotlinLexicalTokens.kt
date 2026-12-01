@@ -930,7 +930,7 @@ internal open class KotlinTokenWalker(
         val limit = minOf(endTokenExclusive, tokens.size)
         for (k in startTokenIdx until limit) {
             val tok = tokens[k]
-            if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident) {
+            if (tok is KotlinLexToken.Ident) {
                 out += tok.rawText
             }
         }

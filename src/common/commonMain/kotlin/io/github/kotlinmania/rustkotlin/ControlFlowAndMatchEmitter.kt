@@ -1028,9 +1028,16 @@ internal class MatchArmBindingExtractor(
         }
         val variantType = qualifiedVariantType(pat.path, subjectText)
         val castVariantType = emitter.parameterizedVariantCastType(variantType, subjectText, selfTypeName)
-        val variantFieldTys =
-            emitter.inspector.enumVariantFieldTypes[variantType]
-                ?: emitter.inspector.enumVariantFieldTypes[variantType.substringAfterLast('.')]
+        val variantFieldRenderedTys: List<String>? =
+            (
+                emitter.inspector.enumVariantFieldTypes[variantType]
+                    ?: emitter.inspector.enumVariantFieldTypes[variantType.substringAfterLast('.')]
+            )?.map { fieldSynTy -> emitter.renderType(fieldSynTy, selfTypeName) }
+                ?: emitter
+                    .scopedAbiKeysForRenderedType(variantType)
+                    .firstNotNullOfOrNull { emitter.headerContext.crateEnumVariantTupleFieldTypes[it] }
+                ?: emitter.headerContext.crateEnumVariantTupleFieldTypes[variantType]
+                ?: emitter.headerContext.crateEnumVariantTupleFieldTypes[variantType.substringAfterLast('.')]
         val mutableVariantWriteback = mutRefWritebackTarget != null && writebackLinesOut != null
         val names =
             elems.mapIndexed { idx, sub ->
@@ -1059,8 +1066,8 @@ internal class MatchArmBindingExtractor(
                         }
                     if (subNames.size == 1) {
                         val boundName = subNames[0]
-                        variantFieldTys?.getOrNull(idx)?.let { fieldSynTy ->
-                            emitter.currentTypedLocals = emitter.currentTypedLocals + (boundName to emitter.renderType(fieldSynTy, selfTypeName))
+                        variantFieldRenderedTys?.getOrNull(idx)?.takeIf { it.isNotEmpty() }?.let { renderedFieldTy ->
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (boundName to renderedFieldTy)
                         }
                         boundName
                     } else {
@@ -2204,7 +2211,13 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
     val tps = inspector.enumTypeParamsByVariant[variantType] ?: inspector.enumTypeParamsByVariant[parsed.simpleName]
-    if (!tps.isNullOrEmpty()) {
+    val effectiveArity =
+        if (!tps.isNullOrEmpty()) {
+            tps.size
+        } else {
+            lookupEnumVariantTypeArity(variantType)
+        }
+    if (effectiveArity > 0) {
         val scrutineeParsed =
             subjectText
                 ?.let { resolveScrutineeRenderedType(it, selfTypeName, fallbackToSelf = (it == "this")) }
@@ -2212,13 +2225,16 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
                 ?.trim()
                 ?.asKotlinRenderedType()
         if (scrutineeParsed != null &&
-            scrutineeParsed.typeArgs.size == tps.size &&
+            scrutineeParsed.typeArgs.size == effectiveArity &&
             scrutineeParsed.typeArgs.none { it == "*" }
         ) {
             return "${parsed.headPath}<${scrutineeParsed.typeArgs.joinToString(", ")}>"
         }
-        val args = if (tps.all { it in activeTypeParamNames }) tps else List(tps.size) { "*" }
-        return "${parsed.headPath}<${args.joinToString(", ")}>"
+        if (!tps.isNullOrEmpty()) {
+            val args = if (tps.all { it in activeTypeParamNames }) tps else List(tps.size) { "*" }
+            return "${parsed.headPath}<${args.joinToString(", ")}>"
+        }
+        return "${parsed.headPath}<${List(effectiveArity) { "*" }.joinToString(", ")}>"
     }
     return starProjectedVariantIsType(variantType)
 }

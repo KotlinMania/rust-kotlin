@@ -1233,7 +1233,7 @@ private class UntypedLocalNumericKindInferrer(
 
     override fun visitExprAssign(e: Expr.Assign) {
         if (inferred != null || shadowed) return
-        if (emitter.extractAssignedRootIdent(e.left) == rawLocalIdent) {
+        if (rawLocalIdent in emitter.extractAssignedRootIdents(e.left)) {
             emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
                 inferred = it
                 return
@@ -1252,7 +1252,7 @@ private class UntypedLocalNumericKindInferrer(
         val op = e.op
         if (emitter.isCompoundAssignOp(op)) {
             if (op !is BinOp.ShlAssign && op !is BinOp.ShrAssign) {
-                if (emitter.extractAssignedRootIdent(e.left) == rawLocalIdent) {
+                if (rawLocalIdent in emitter.extractAssignedRootIdents(e.left)) {
                     emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
                         inferred = it
                         return

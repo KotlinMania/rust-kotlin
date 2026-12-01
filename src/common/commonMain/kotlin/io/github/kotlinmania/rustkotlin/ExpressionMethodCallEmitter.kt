@@ -450,29 +450,51 @@ private class MethodCallLoweringContext(
         if (recvOwnerSimple != null && method.isNotEmpty()) {
             emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
         }
-        val methodParamPtrKinds: List<String>? =
+        val methodLookupKeys: List<String> =
             if (recvOwnerSimple != null && method.isNotEmpty()) {
+                (
+                    emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).map { "$it.$method" } +
+                        listOf("$recvOwnerSimple.$method")
+                ).distinct()
+            } else {
+                emptyList()
+            }
+        val methodTypedInputs: List<FnArg.Typed>? =
+            if (methodLookupKeys.isNotEmpty()) {
                 val arity = allMethodArgs.size
-                val keys =
-                    (
-                        emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).map { "$it.$method" } +
-                            listOf("$recvOwnerSimple.$method")
-                    ).distinct()
-                keys.firstNotNullOfOrNull { k ->
+                emitter
+                    .resolveMethodSignatureForOwner(recvOwnerSimple!!, method)
+                    ?.second
+                    ?.inputs
+                    ?.toList()
+                    ?.filterIsInstance<FnArg.Typed>()
+                    ?.takeIf { it.size == arity }
+            } else {
+                null
+            }
+        val methodParamPtrKinds: List<String>? =
+            if (methodLookupKeys.isNotEmpty()) {
+                val arity = allMethodArgs.size
+                methodLookupKeys.firstNotNullOfOrNull { k ->
                     emitter.currentFunctionParamPointerKinds["$k#$arity"]
                         ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity }
-                } ?: emitter.resolveMethodSignatureForOwner(recvOwnerSimple, method)?.second?.let { fnSig ->
-                    val typed = fnSig.inputs.toList().filterIsInstance<FnArg.Typed>()
-                    if (typed.size == arity) {
-                        typed.map { input ->
-                            when (val u = unwrapSynType(input.patType.ty)) {
-                                is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
-                                else -> ""
-                            }
-                        }
-                    } else {
-                        null
+                } ?: methodTypedInputs?.map { input ->
+                    when (val u = unwrapSynType(input.patType.ty)) {
+                        is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                        else -> ""
                     }
+                }
+            } else {
+                null
+            }
+        val methodParamSimpleTypes: List<String>? =
+            if (methodLookupKeys.isNotEmpty()) {
+                val arity = allMethodArgs.size
+                methodLookupKeys.firstNotNullOfOrNull { k ->
+                    emitter.headerContext.crateFnParamSimpleTypes["$k#$arity"]
+                        ?: emitter.headerContext.crateFnParamSimpleTypes[k]?.takeIf { it.size == arity }
+                } ?: methodTypedInputs?.map { input ->
+                    emitter.renderType(input.patType.ty, selfTypeName).trim()
                 }
             } else {
                 null
@@ -507,11 +529,14 @@ private class MethodCallLoweringContext(
                                 emitter.renderExpr(argExpr, indent, selfTypeName)
                             }
                         val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                        val sigSimpleTy = methodParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                         when {
                             sigPtrKind != null ->
                                 emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
                             recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
                                 coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                            sigSimpleTy != null ->
+                                emitter.coerceExprViaDerefIfNeeded(argExpr, renderedArg, sigSimpleTy, selfTypeName)
                             else -> renderedArg
                         }
                     }
@@ -1319,6 +1344,9 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
     private val RAW_ABI_BYTE_OFFSET_METHODS: Set<String>
         get() = activeRules().words("rawAbiByteOffsetMethods")
 
+    private val COMPARABLE_SCALAR_ELEM_TYPES: Set<String> =
+        wordSet("Int UInt Long ULong Byte UByte Short UShort Float Double Char String")
+
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.rawMethod == "collect" && ctx.renderedValueArgs.isEmpty()) return tryRenderCollect(ctx)
         if (ctx.typeArgs.isNotEmpty()) return null
@@ -1331,6 +1359,20 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val elemTy = ctx.inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }?.trim()
             if (elemTy in setOf("Int?", "UInt?", "Long?", "ULong?", "Double?")) {
                 return "(${ctx.recvAtom}).let { optElems -> if (optElems.any { it == null }) null else optElems.sumOf { it!! } }"
+            }
+        }
+        if ((rawMethod == "max" || rawMethod == "min") && args.isEmpty()) {
+            val elemTy = ctx.inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }?.trim()
+            if (elemTy != null) {
+                val kotlinFn = if (rawMethod == "max") "maxOrNull" else "minOrNull"
+                val baseElemTy = elemTy.removeSuffix("?").trim()
+                if (baseElemTy in COMPARABLE_SCALAR_ELEM_TYPES) {
+                    return if (elemTy.endsWith("?")) {
+                        "(${ctx.recvAtom}).filterNotNull().$kotlinFn()"
+                    } else {
+                        "(${ctx.recvAtom}).$kotlinFn()"
+                    }
+                }
             }
         }
         if (rawMethod == "into" && args.isEmpty()) {

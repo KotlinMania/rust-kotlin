@@ -550,6 +550,8 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
     structFieldNames: Set<String> = emptySet(),
     isObjectOwner: Boolean = false,
     emitEmptyCompanion: Boolean = false,
+    isFinalClass: Boolean = false,
+    isEnumClass: Boolean = false,
 ): String {
     val prevObjectOwner = currentAttachedImplIsObjectOwner
     currentAttachedImplIsObjectOwner = isObjectOwner
@@ -668,6 +670,19 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             }
         }
 
+        appendOrderingCompareToBridgeIfEligible(
+            attachedImpls = attachedImpls,
+            typeName = typeName,
+            ownerBaseName = ownerBaseName,
+            indent = indent,
+            isLocalClass = isLocalClass,
+            isObjectOwner = isObjectOwner,
+            isFinalClass = isFinalClass,
+            isEnumClass = isEnumClass,
+            instanceSignatures = instanceSignatures,
+            instanceMembers = instanceMembers,
+        )
+
         if (companionMembers.isNotEmpty()) {
             instanceMembers += "${indent}public companion object {\n${companionMembers.joinToString("\n\n")}\n$indent}"
         } else if (emitEmptyCompanion && routeToCompanion) {
@@ -677,6 +692,64 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
     } finally {
         currentAttachedImplIsObjectOwner = prevObjectOwner
     }
+}
+
+private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
+    attachedImpls: List<Item.Impl>,
+    typeName: String,
+    ownerBaseName: String,
+    indent: String,
+    isLocalClass: Boolean,
+    isObjectOwner: Boolean,
+    isFinalClass: Boolean,
+    isEnumClass: Boolean,
+    instanceSignatures: MutableMap<String, Int>,
+    instanceMembers: MutableList<String>,
+) {
+    if (isEnumClass || isLocalClass || isObjectOwner) return
+    if (instanceSignatures.keys.any { it.startsWith("compareTo(") }) return
+    fun implMatchesSelfOrderingTrait(traitName: String, methodName: String): Boolean =
+        attachedImpls.any { impl ->
+            if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) return@any false
+            val traitSeg = impl.traitPath?.path?.segments?.last() ?: return@any false
+            if (traitSeg.ident.toString().removePrefix("r#") != traitName) return@any false
+            val args = traitSeg.arguments
+            val rhsIsSelf =
+                when (args) {
+                    is PathArguments.None -> true
+                    is PathArguments.AngleBracketed -> {
+                        val argTy = (args.args.toList().singleOrNull() as? GenericArgument.TypeArg)?.type
+                        val argPath = (argTy?.let(::unwrapSynType) as? SynType.Path)?.path
+                        argPath?.segments?.last()?.ident?.toString()?.let { it == "Self" || rustTypeIdentToKotlin(it) == ownerBaseName } == true
+                    }
+                    else -> false
+                }
+            rhsIsSelf &&
+                impl.items.any { fn ->
+                    fn is ImplItem.Fn &&
+                        !implItemHasDocOnlyCfg(fn) &&
+                        fn.sig.cleanFnName() == methodName &&
+                        fn.sig.inputs.len() == 2 &&
+                        fn.sig.generics.params.isEmpty()
+                }
+        }
+    val hasSelfCmp =
+        implMatchesSelfOrderingTrait("Ord", "cmp") &&
+            instanceSignatures.keys.any { it == "cmp($typeName)" || it == "cmp($ownerBaseName)" }
+    val hasSelfPartialCmp =
+        implMatchesSelfOrderingTrait("PartialOrd", "partial_cmp") &&
+            instanceSignatures.keys.any { it == "partialCmp($typeName)" || it == "partialCmp($ownerBaseName)" }
+    if (!hasSelfCmp && !hasSelfPartialCmp) return
+    if (!reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) return
+    val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
+    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || isFinalClass
+    val openMod = if (!useFinalAbiLayout && indent.isNotEmpty()) "open " else ""
+    instanceMembers +=
+        if (hasSelfCmp) {
+            "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.cmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; $ordName.Equal -> 0 }"
+        } else {
+            "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+        }
 }
 
 private fun matchesSelfAssocTypePath(t: SynType.Path, rawAssocName: String): Boolean {

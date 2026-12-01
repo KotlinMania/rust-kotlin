@@ -178,14 +178,22 @@ internal class CallLoweringContext(
         }
     }
 
-    private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? {
+    private fun resolveCalleeParamList(
+        plainCalleeBase: String,
+        byFn: Map<String, List<String>>,
+    ): List<String>? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (isExternalCalleePkg) return null
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            emitter.currentFunctionParamPointerKinds["$k#${rawArgs.size}"]
-                ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == rawArgs.size }
+            byFn["$k#${rawArgs.size}"] ?: byFn[k]?.takeIf { it.size == rawArgs.size }
         }
     }
+
+    private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? =
+        resolveCalleeParamList(plainCalleeBase, emitter.currentFunctionParamPointerKinds)
+
+    private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? =
+        resolveCalleeParamList(plainCalleeBase, emitter.headerContext.crateFnParamSimpleTypes)
 
     private fun resolveCalleeReturnRenderedType(plainCalleeBase: String): String? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
@@ -213,6 +221,7 @@ internal class CallLoweringContext(
                 path.segments.toList().map { it.ident.toString().removePrefix("r#") }
             }
         val calleeParamPointerKinds = resolveCalleeParamPointerKinds(plainCalleeBase)
+        val calleeParamSimpleTypes = resolveCalleeParamSimpleTypes(plainCalleeBase)
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
                 val subsliceSpec =
@@ -237,6 +246,7 @@ internal class CallLoweringContext(
                             null
                         }
                 val expectedPointerKind = calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                val expectedParamSimpleType = calleeParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                 when {
                     (callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2 ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
@@ -246,7 +256,7 @@ internal class CallLoweringContext(
                         emitter.currentExpectedParseTargetType = null
                         emitter.renderTypedNumericInitializer(argExpr, paramKind, indent, selfTypeName)
                     }
-                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind)
+                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType)
                 }
             }
         } finally {
@@ -283,6 +293,7 @@ internal class CallLoweringContext(
         argExpr: Expr,
         rawCallSegs: List<String>,
         expectedPointerKind: String? = null,
+        expectedParamSimpleType: String? = null,
     ): String {
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
@@ -333,10 +344,19 @@ internal class CallLoweringContext(
                         if (it.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
                     }
                 }
-        return if (effectivePtrKind != null) {
-            emitter.coerceRenderedExprToPointerKind(argExpr, adapterCoerced, effectivePtrKind, selfTypeName)
+        val coerced =
+            if (effectivePtrKind != null) {
+                emitter.coerceRenderedExprToPointerKind(argExpr, adapterCoerced, effectivePtrKind, selfTypeName)
+            } else {
+                adapterCoerced
+            }
+        val derefTargetTy =
+            expectedParamSimpleType
+                ?: paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
+        return if (derefTargetTy != null && effectivePtrKind == null) {
+            emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)
         } else {
-            adapterCoerced
+            coerced
         }
     }
 

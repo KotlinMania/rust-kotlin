@@ -48,6 +48,7 @@ internal data class CrateRawAbiMetadata(
     val fnPtrInvokeTemplates: Map<String, String> = emptyMap(),
     val fnParamNumericKinds: Map<String, List<String>> = emptyMap(),
     val fnParamPointerKinds: Map<String, List<String>> = emptyMap(),
+    val fnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     val sharedInlineModuleRelFiles: Set<String> = emptySet(),
     val traitDefaultlessAssocTypes: Map<String, List<String>> = emptyMap(),
     val traitResultMethods: Map<String, List<String>> = emptyMap(),
@@ -57,6 +58,7 @@ internal data class CrateRawAbiMetadata(
     val fnConstParamNames: Map<String, Pair<Int, List<String>>> = emptyMap(),
     val fnConstArrayParamBindings: Map<String, Map<String, Pair<Int, String>>> = emptyMap(),
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
+    val enumVariantTupleFieldTypes: Map<String, List<String>> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
     val simpleEnumReprs: Map<String, String> = emptyMap(),
     val transparentNewtypes: Map<String, String> = emptyMap(),
@@ -79,6 +81,11 @@ internal data class ExternalCrateAbiMetadata(
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
 )
+
+private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
+    wordSet(
+        "Unit Any Nothing CVoid Boolean Byte UByte Short UShort Int UInt Long ULong Float Double Char String",
+    )
 
 private val diskCrateRawAbiMetadataCache = BoundedDiskCache<CrateRawAbiMetadata>(maxEntries = 32)
 private val diskExternalCrateAbiCache = BoundedDiskCache<ExternalCrateAbiMetadata>(maxEntries = 32)
@@ -324,11 +331,34 @@ internal open class CrateTokenScanSink(
     val fnConstArrayParamBindings = linkedMapOf<String, Map<String, Pair<Int, String>>>()
     val fnGenericLiftingSpecs = linkedMapOf<String, FnGenericLiftingSpec>()
     val enumVariantTypeArity = linkedMapOf<String, Int>()
+    val enumVariantTupleFieldTypes = linkedMapOf<String, List<String>>()
+    val ambiguousSimpleEnumVariantTupleFields = hashSetOf<String>()
     val unitEnumVariants = linkedSetOf<String>()
     val transparentNewtypeDecls = mutableListOf<RawTransparentNewtypeDecl>()
     val selfAliases = linkedSetOf<String>()
     val rawPubUseLeaves = mutableListOf<PendingPubUseLeaf>()
     val rawPubUseGlobs = linkedMapOf<String, MutableList<List<String>>>()
+
+    fun recordEnumVariantTupleFieldTypes(
+        subpkg: String,
+        ktEnum: String,
+        ktVar: String,
+        fieldTypes: List<String>,
+    ) {
+        enumVariantTupleFieldTypes.putIfMissing("$ktEnum.$ktVar", fieldTypes)
+        if (subpkg.isNotEmpty()) {
+            enumVariantTupleFieldTypes.putIfMissing("$subpkg.$ktEnum.$ktVar", fieldTypes)
+        }
+        if (ktVar !in ambiguousSimpleEnumVariantTupleFields) {
+            val prev = enumVariantTupleFieldTypes[ktVar]
+            if (prev == null) {
+                enumVariantTupleFieldTypes[ktVar] = fieldTypes
+            } else if (prev != fieldTypes) {
+                enumVariantTupleFieldTypes.remove(ktVar)
+                ambiguousSimpleEnumVariantTupleFields += ktVar
+            }
+        }
+    }
 
     fun registerSymbol(ktIdent: String, subpkg: String) {
         if (ktIdent.isEmpty() || ktIdent == "_") return
@@ -458,6 +488,7 @@ private class CrateAbiSessionScanner(
         }
         val fnParamNumericKinds = resolveAgreedFnParamNumericKinds()
         val fnParamPointerKinds = resolveAgreedFnParamPointerKinds()
+        val fnParamSimpleTypes = resolveAgreedFnParamSimpleTypes()
         populateSamDefaultsAndInvokeTemplates()
         collectExpandedTraitsAndClosure(normalizedSources, sharedInlineRelFiles)
         val resolvedTransparentNewtypes = resolveTransparentNewtypes()
@@ -539,6 +570,7 @@ private class CrateAbiSessionScanner(
             fnPtrInvokeTemplates = fnPtrInvokeTemplates,
             fnParamNumericKinds = fnParamNumericKinds,
             fnParamPointerKinds = fnParamPointerKinds,
+            fnParamSimpleTypes = fnParamSimpleTypes,
             sharedInlineModuleRelFiles = sharedInlineRelFiles,
             traitDefaultlessAssocTypes = traitDefaultlessAssocTypes,
             traitResultMethods = traitResultMethods,
@@ -548,6 +580,7 @@ private class CrateAbiSessionScanner(
             fnConstParamNames = fnConstParamNames,
             fnConstArrayParamBindings = fnConstArrayParamBindings,
             enumVariantTypeArity = enumVariantTypeArity,
+            enumVariantTupleFieldTypes = enumVariantTupleFieldTypes,
             unitEnumVariants = unitEnumVariants,
             simpleEnumReprs = simpleEnumReprs,
             transparentNewtypes = resolvedTransparentNewtypes,
@@ -988,6 +1021,26 @@ private class CrateAbiSessionScanner(
             }
         }
 
+    private fun resolveAgreedFnParamSimpleTypes(): Map<String, List<String>> =
+        resolveAgreedFnParamKinds { pTokens, fnSubpkg, isExtern ->
+            val mapped =
+                RustTypeSliceInspector(pTokens).mapFieldTypeQuick(
+                    rawAbiMode = rawAbiMode,
+                    insideExternBlock = isExtern,
+                    subpkg = fnSubpkg,
+                )
+            mapped
+                ?.trim()
+                ?.takeIf {
+                    it.isNotEmpty() &&
+                        '<' !in it &&
+                        !it.endsWith("?") &&
+                        '*' !in it &&
+                        '(' !in it &&
+                        it !in NON_DEREF_SIMPLE_PARAM_TYPES
+                }
+        }
+
     private fun populateSamDefaultsAndInvokeTemplates() {
         for ((_, spec) in fnTypeSpecs) {
             val samName = spec.samKtName
@@ -1277,7 +1330,12 @@ private class CrateAbiSessionScanner(
                             val hasExtraImplBounds =
                                 item.generics.whereClause != null ||
                                     item.generics.params.toList().any { gp ->
-                                        gp is GenericParam.TypeParam && !gp.bounds.isEmpty()
+                                        gp is GenericParam.TypeParam &&
+                                            gp.bounds.toList().any { bound ->
+                                                bound is TypeParamBound.Trait &&
+                                                    bound.modifier !is TraitBoundModifier.Maybe &&
+                                                    bound.path.lastIdentText() != "Sized"
+                                            }
                                     }
                             val selfAngleOnlyTypeParams =
                                 selfPathSegs.lastOrNull()?.arguments.let { arg ->

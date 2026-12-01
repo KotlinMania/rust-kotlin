@@ -2413,7 +2413,7 @@ private class IdentReassignmentScanner(
     private val targetRawIdent: String,
 ) : ScopedMutationAstScanner(emitter) {
     override fun matchesLhs(lhs: Expr): Boolean =
-        emitter.extractAssignedRootIdent(lhs) == targetRawIdent
+        targetRawIdent in emitter.extractAssignedRootIdents(lhs)
 
     override fun visitExprMatch(e: Expr.Match) {
         if (matched) return
@@ -2435,7 +2435,7 @@ private class BindingSetMutationScanner(
     private val rawBindings: Set<String>,
 ) : ScopedMutationAstScanner(emitter) {
     override fun matchesLhs(lhs: Expr): Boolean =
-        emitter.extractAssignedRootIdent(lhs) in rawBindings
+        emitter.extractAssignedRootIdents(lhs).any { it in rawBindings }
 }
 
 internal fun KotlinJ2KEmitter.blockReassignsDirectSelf(block: Block): Boolean =
@@ -2511,6 +2511,15 @@ internal fun KotlinJ2KEmitter.extractAssignedRootIdent(lhs: Expr): String? =
         is Expr.Group -> extractAssignedRootIdent(lhs.expr)
         is Expr.Unary -> if (lhs.op is UnOp.Deref) extractAssignedRootIdent(lhs.expr) else null
         else -> null
+    }
+
+internal fun KotlinJ2KEmitter.extractAssignedRootIdents(lhs: Expr): Set<String> =
+    when (lhs) {
+        is Expr.Tuple -> lhs.elems.toList().flatMapTo(linkedSetOf()) { extractAssignedRootIdents(it) }
+        is Expr.Paren -> extractAssignedRootIdents(lhs.expr)
+        is Expr.Group -> extractAssignedRootIdents(lhs.expr)
+        is Expr.Unary -> if (lhs.op is UnOp.Deref) extractAssignedRootIdents(lhs.expr) else emptySet()
+        else -> extractAssignedRootIdent(lhs)?.let(::setOf) ?: emptySet()
     }
 
 internal fun KotlinJ2KEmitter.isCompoundAssignOp(op: BinOp): Boolean =
