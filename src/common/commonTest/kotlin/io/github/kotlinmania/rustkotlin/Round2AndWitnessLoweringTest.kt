@@ -1944,7 +1944,8 @@ class Round2AndWitnessLoweringTest {
                 recognizeRust(protocolRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.protocol"),
             )
-        assertFalse("ImplementedBy" in protocolKt, "Expected #[doc(hidden)] unit-const marker bound suppressed:\n$protocolKt")
+        assertContains(protocolKt, "public fun <T, P> fromRef(obj: T): ProtocolObject<P>")
+        assertFalse(": ImplementedBy" in protocolKt, "Expected #[doc(hidden)] unit-const marker bound suppressed:\n$protocolKt")
 
         val callerRs =
             """
