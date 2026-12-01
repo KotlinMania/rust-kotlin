@@ -1691,7 +1691,7 @@ private class CrateAbiSessionScanner(
                                                 ?: STDLIB_DEFAULTLESS_ASSOC_TYPES[ktTrait].orEmpty()
                                         },
                                     )
-                                val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig)
+                                val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, prependedOwner)
                                 val strippedOrphans = extractStrippedOrphanTypeParams(implItem.sig, implItem.block)
                                 val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
                                 if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {

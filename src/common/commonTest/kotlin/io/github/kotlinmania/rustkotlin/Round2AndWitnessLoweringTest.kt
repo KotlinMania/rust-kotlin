@@ -1346,4 +1346,105 @@ class Round2AndWitnessLoweringTest {
         assertFalse("Option.Some<" in kt, "Tuple Option elements should lower to nullable Pair(p, q):\n$kt")
         assertContains(kt, "Retained.fromRaw<Item>(p)")
     }
+
+    @Test
+    fun batch2gOwnerStrippedPointerSamAndOverloadableMemImports() {
+        val rust =
+            """
+            pub struct Retained<T>(*mut T);
+
+            impl<T> Retained<T> {
+                pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
+                    if ptr.is_null() { None } else { Some(Self(ptr)) }
+                }
+            }
+
+            pub struct Item;
+
+            pub fn call_owner_stripped(p: *mut Item) -> Option<Retained<Item>> {
+                unsafe { Retained::from_raw(p) }
+            }
+
+            pub unsafe fn call_sam_fn(
+                cb: unsafe extern "C" fn(*const u8, usize) -> u8,
+                len: usize,
+            ) -> bool {
+                let ptr: *const u8 = core::ptr::null();
+                cb(ptr, len) != 0
+            }
+
+            pub fn use_both_as_ptr(s: &[u8]) -> (*const u8, *const u8) {
+                let arr: [u8; 4] = [1, 2, 3, 4];
+                (arr.as_ptr(), s.as_ptr())
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "fun <T> fromRaw(ptr: Long)")
+        assertContains(kt, "Retained.fromRaw<Item>(p)")
+        assertContains(kt, "!= 0u.toUByte()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asPtr")
+    }
+
+    @Test
+    fun batch2gTupleUnsafeLocalCrossFileDirectMethodAndFmtClosureOk() {
+        val headerWithCrossFileMethod =
+            stdHeader.copy(
+                crateFnReturnTypes = mapOf("Wrapper.isKindOf" to "Boolean"),
+                crateDerefTargetSpecs =
+                    mapOf(
+                        "Wrapper" to CrateDerefTargetSpec(targetRenderedType = "Inner"),
+                    ),
+            )
+        val rust =
+            """
+            use core::fmt;
+            use core::ops::Deref;
+
+            pub struct Inner;
+            impl Inner {
+                pub fn is_kind_of(&self) -> bool {
+                    true
+                }
+            }
+
+            pub struct Wrapper(Inner);
+            impl Deref for Wrapper {
+                type Target = Inner;
+                fn deref(&self) -> &Self::Target {
+                    &self.0
+                }
+            }
+
+            pub struct PairHolder;
+            impl PairHolder {
+                pub unsafe fn first(&self) -> Wrapper { Wrapper(Inner) }
+                pub unsafe fn second(&self) -> Inner { Inner }
+            }
+
+            pub fn check_tuple_and_direct(h: &PairHolder) -> bool {
+                let (w, _i) = unsafe { (h.first(), h.second()) };
+                w.is_kind_of()
+            }
+
+            fn with_str<R>(f: impl FnOnce(&str) -> R) -> R {
+                f("ok")
+            }
+
+            pub struct MyErr;
+            impl fmt::Display for MyErr {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    with_str(|s| {
+                        f.write_str(s)?;
+                        Ok(())
+                    })
+                }
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), headerWithCrossFileMethod)
+        assertContains(kt, "w.isKindOf()")
+        assertFalse("w.deref().isKindOf()" in kt, "Cross-file direct method should not insert .deref():\n$kt")
+        assertFalse("Result.Ok(Unit)" in kt, "Ok(()) inside fmt closure should lower to Unit:\n$kt")
+        assertFalse("Result.success(Unit)" in kt, "Ok(()) inside fmt closure should lower to Unit:\n$kt")
+    }
 }

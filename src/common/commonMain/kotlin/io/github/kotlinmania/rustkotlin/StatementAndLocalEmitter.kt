@@ -1272,7 +1272,18 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 !ty.contains("uninferred", ignoreCase = true)
         val unwrappedPat = pat?.let(this::unwrapTransparentPat) as? Pat.Tuple ?: return
         val patElems = unwrappedPat.elems.toList()
-        val unwrappedInit = unwrapParenOrGroupExpr(initExpr)
+        var unwrappedInit = unwrapParenOrGroupExpr(initExpr)
+        while (true) {
+            val block =
+                when (unwrappedInit) {
+                    is Expr.Unsafe -> unwrappedInit.block
+                    is Expr.BlockExpr -> if (unwrappedInit.label == null) unwrappedInit.block else null
+                    else -> null
+                } ?: break
+            val singleStmt = block.stmts.toList().singleOrNull() as? Stmt.ExprStmt ?: break
+            if (singleStmt.semiToken != null) break
+            unwrappedInit = unwrapParenOrGroupExpr(singleStmt.expr)
+        }
         if (unwrappedInit is Expr.Tuple) {
             val initElems = unwrappedInit.elems.toList()
             for (idx in 0 until minOf(patElems.size, initElems.size)) {

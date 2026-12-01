@@ -301,13 +301,18 @@ internal fun extractStrippedOrphanTypeParams(
     return candidates.filterTo(linkedSetOf()) { it !in bounded && it !in nonPhantomUsed }
 }
 
-internal fun extractStrippedPointerParamTypeParams(sig: Signature): List<Pair<Int, String>> {
+internal fun extractStrippedPointerParamTypeParams(
+    sig: Signature,
+    extraOwnerTypeParams: List<String> = emptyList(),
+): List<Pair<Int, String>> {
     val formalSet =
-        sig.generics.params
-            .toList()
-            .filterIsInstance<GenericParam.TypeParam>()
-            .map { rustTypeIdentToKotlin(it.ident.toString()) }
-            .toSet()
+        (
+            sig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .map { rustTypeIdentToKotlin(it.ident.toString()) } +
+                extraOwnerTypeParams
+        ).toSet()
     if (formalSet.isEmpty()) return emptyList()
     val out = mutableListOf<Pair<Int, String>>()
     sig.inputs.toList().filterIsInstance<FnArg.Typed>().forEachIndexed { idx, arg ->
@@ -412,7 +417,7 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                             ownerWhere = null,
                             fnWhere = implItem.sig.generics.whereClause,
                         )
-                    val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig)
+                    val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, ownerTps)
                     val strippedOrphans = extractStrippedOrphanTypeParams(implItem.sig, implItem.block)
                     val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
                     if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {

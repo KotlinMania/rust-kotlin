@@ -188,7 +188,13 @@ internal fun KotlinJ2KEmitter.isSourceResultConstructor(expression: Expr): Boole
 internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, variant: String, indent: String, selfType: String?): String {
     val rawArgs = call.args.toList()
     val nonUnitArgs = rawArgs.filter { !(it is Expr.Tuple && it.elems.isEmpty()) }
-    if (variant == "Ok" && nonUnitArgs.isEmpty() && currentEnclosingReturnRenderedType == "Unit") {
+    if (variant == "Ok" &&
+        nonUnitArgs.isEmpty() &&
+        (
+            currentEnclosingReturnRenderedType == "Unit" ||
+                (currentEnclosingReturnsFmtResult && currentEnclosingReturnRenderedType == null && currentExpectedParseTargetType == null)
+        )
+    ) {
         return "Unit"
     }
     if (!usesTaggedCoreResult()) {

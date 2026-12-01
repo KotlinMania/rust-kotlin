@@ -1196,7 +1196,10 @@ private object OptionAndResultCtorCallRule : CalleeDispatchRule() {
             return emitter.renderSourceResultConstructor(ctx.expr, calleeTail, ctx.indent, ctx.selfTypeName)
         }
         if ((callee == "Ok" || callee.endsWith(".Ok")) && ctx.rawArgs.size == 1 && args.isEmpty()) {
-            return if (emitter.currentEnclosingReturnRenderedType == "Unit") "Unit" else "$callee(Unit)"
+            val returnsUnit =
+                emitter.currentEnclosingReturnRenderedType == "Unit" ||
+                    (emitter.currentEnclosingReturnsFmtResult && emitter.currentEnclosingReturnRenderedType == null && emitter.currentExpectedParseTargetType == null)
+            return if (returnsUnit) "Unit" else "$callee(Unit)"
         }
         return null
     }

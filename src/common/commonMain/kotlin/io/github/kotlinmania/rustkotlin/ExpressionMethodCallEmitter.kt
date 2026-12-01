@@ -8,6 +8,7 @@ import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -1920,7 +1921,8 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 .sameFileUniqueImplMethod(inferredRecvOwnerSimple, rawMethod)
                                 ?.first
                                 ?.sig
-                                ?.hasSelfReceiver() == true
+                                ?.hasSelfReceiver() == true ||
+                            emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod)
                     )
             val derefTarget =
                 if (!directReceiverMethod && inferredRecvOwnerSimple != null) {
@@ -1970,8 +1972,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     ?.first
                                     ?.sig
                                     ?.hasSelfReceiver() == true ||
-                                emitter.scopedAbiKeysForRenderedType(targetOwner).any { "$it.$method" in emitter.headerContext.crateFnReturnTypes } ||
-                                "$targetOwner.$method" in emitter.headerContext.crateFnReturnTypes
+                                emitter.hasCrossFileDirectReceiverMethod(targetOwner, method, rawMethod)
                         )
                 } else {
                     false
@@ -1984,6 +1985,42 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     } else {
         "run { ${methodSubslicePre.joinToString("; ")}; val subCall0 = $finalMethodCall; ${methodSubslicePost.joinToString("; ")}; subCall0 }"
     }
+}
+
+private fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
+    ownerSimple: String,
+    methodKt: String,
+    rawMethod: String,
+): Boolean {
+    val recvKeys = (scopedAbiKeysForRenderedType(ownerSimple) + ownerSimple).distinct()
+    if (recvKeys.any { "$it.$methodKt" in headerContext.crateFnReturnTypes }) {
+        return true
+    }
+    if (headerContext.crateCrossFileTraitImpls.isEmpty()) return false
+    val traitSpecs =
+        (
+            recvKeys.flatMap { headerContext.crateCrossFileTraitImpls[it].orEmpty() } +
+                headerContext.crateCrossFileTraitImpls.values
+                    .flatten()
+                    .filter { it.ownerSimpleName == ownerSimple }
+        ).distinct()
+    if (traitSpecs.isEmpty()) return false
+    val visited = hashSetOf<String>()
+    val queue = ArrayDeque(traitSpecs.map { it.traitSimpleName to (null as Path?) })
+    while (queue.isNotEmpty()) {
+        val (trName, trPath) = queue.removeFirst()
+        if (!visited.add(trName)) continue
+        val decl = lookupDeclaredTraitAst(trName, trPath) ?: continue
+        if (decl.items.any { tItem -> tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver() }) {
+            return true
+        }
+        for (sup in decl.supertraits.toList()) {
+            val supPath = (sup as? TypeParamBound.Trait)?.path ?: continue
+            val supName = supPath.lastKotlinTypeName() ?: continue
+            queue.addLast(supName to supPath)
+        }
+    }
+    return false
 }
 
 internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(

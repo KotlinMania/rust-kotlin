@@ -973,7 +973,7 @@ private class ExprTypeInferenceEngine(
                     raw == "Self" -> selfTypeName?.headKotlinTypePath()
                     scopeBuilder.resolveLocalKotlinName(raw) != null -> {
                         val localKt = scopeBuilder.resolveLocalKotlinName(raw)!!
-                        extractCallableReturnRenderedType(emitter.currentTypedLocals[localKt])
+                        resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
                     }
                     raw.isNotEmpty() && raw.first().isUpperCase() && raw !in inspector.declaredTopLevelFnRawNames -> {
                         val ktType = rustTypeIdentToKotlin(raw)
@@ -984,15 +984,14 @@ private class ExprTypeInferenceEngine(
                         if (ktType in inspector.declaredTypeNames || knownCrateType) {
                             ktType
                         } else {
-                            inspector.enumVariantsByOwner.entries
-                                .singleOrNull { ktType in it.value }
-                                ?.key
+                            val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                            resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
                                 ?: resolveDeclaredOrCrateFnRet(rustFunctionIdentToKotlin(raw), raw)
                         }
                     }
                     else -> {
                         val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                        extractCallableReturnRenderedType(emitter.currentTypedLocals[localKt])
+                        resolveLocalCallableReturnType(emitter.currentTypedLocals[localKt])
                             ?: resolveDeclaredOrCrateFnRet(emitter.activeLocalForeignFnRenames[raw] ?: rustFunctionIdentToKotlin(raw), raw)
                     }
                 }
@@ -2147,6 +2146,15 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         findInBlockItems(includeRegularFns = !preferLocalForeign, includeForeignFns = true)?.let { return it }
         val localClosureKt = scopeBuilder.resolveLocalKotlinName(rawCalleeIdent) ?: methodKt
         currentLocalClosureParamSynTypes[localClosureKt]?.getOrNull(argIdx)?.let { return it }
+        currentTypedLocals[localClosureKt]
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.let { synthesizedSamFnPtrByName[it] }
+            ?.inputs
+            ?.toList()
+            ?.getOrNull(argIdx)
+            ?.ty
+            ?.let { return it }
         val fnIndex = getFnLookupIndex()
         val candidateSet = linkedSetOf<IndexedFnEntry>()
         fnIndex.entriesByKey[rawCalleeIdent]?.let(candidateSet::addAll)
@@ -2664,6 +2672,19 @@ internal fun KotlinJ2KEmitter.primitiveArrayTypeForElementRenderedType(elemTy: S
 
 private fun extractCallableReturnRenderedType(renderedCallableType: String?): String? =
     renderedCallableType.asKotlinRenderedType()?.callableReturnType
+
+private fun ExprTypeInferenceEngine.resolveLocalCallableReturnType(localRenderedType: String?): String? {
+    extractCallableReturnRenderedType(localRenderedType)?.let { return it }
+    val cleanSam = localRenderedType?.removeSuffix("?")?.trim() ?: return null
+    val fnPtr = emitter.synthesizedSamFnPtrByName[cleanSam] ?: return null
+    val prevExtern = emitter.inExternAbiSignature
+    if (fnPtr.abi != null) emitter.inExternAbiSignature = true
+    return try {
+        extractReturnSynType(fnPtr.output)?.let { emitter.renderType(it, selfTypeName) } ?: "Unit"
+    } finally {
+        emitter.inExternAbiSignature = prevExtern
+    }
+}
 
 internal fun KotlinJ2KEmitter.inferExplicitArrayElementRenderedType(
     elem: Expr,

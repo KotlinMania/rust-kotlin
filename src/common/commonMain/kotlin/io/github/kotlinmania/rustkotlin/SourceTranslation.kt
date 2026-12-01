@@ -97,6 +97,7 @@ internal class KotlinJ2KEmitter(
     internal val sharedDeclaredTypeNames: MutableSet<String>? = null,
     internal val sharedSamNamesByShape: MutableMap<String, String>? = null,
     internal val sharedSamDefaultsByName: MutableMap<String, String>? = null,
+    internal val sharedSamFnPtrByName: MutableMap<String, SynType.FnPtr>? = null,
     internal val itemEmitterRegistry: RustItemEmitterRegistry = RustItemEmitterRegistry.Default,
 ) {
     internal val inspector =
@@ -160,6 +161,7 @@ internal class KotlinJ2KEmitter(
     internal val synthesizedSamDeclarations = linkedMapOf<String, String>()
     internal val synthesizedSamNamesByShape = sharedSamNamesByShape ?: linkedMapOf<String, String>()
     internal val synthesizedSamDefaultsByName = sharedSamDefaultsByName ?: linkedMapOf<String, String>()
+    internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
@@ -1322,7 +1324,7 @@ private class KotlinFileImportSynthesizer(
     private companion object {
         val EXPERIMENTAL_INFIX_BITWISE_OPS = listOf("and", "or", "xor")
         val OVERLOADABLE_CORE_SUBPKGS =
-            setOf("ptr", "ptr.constptr", "ptr.mutptr", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
+            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }
 }
 

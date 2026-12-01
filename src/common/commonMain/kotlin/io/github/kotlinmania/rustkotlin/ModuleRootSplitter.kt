@@ -640,6 +640,7 @@ internal fun translateModuleRootIntoFocusedChunks(
         val sharedDeclaredTypeNames = fullInspector.declaredTypeNames.toMutableSet()
         val sharedSamNamesByShape = linkedMapOf<String, String>()
         val sharedSamDefaultsByName = linkedMapOf<String, String>()
+        val sharedSamFnPtrByName = linkedMapOf<String, SynType.FnPtr>()
         var latestEmitter: KotlinJ2KEmitter? = null
         val sharedFfiCollector =
             FfiInteropCollector(
@@ -680,6 +681,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                 sharedDeclaredTypeNames = if (includeSharedState) sharedDeclaredTypeNames else null,
                 sharedSamNamesByShape = if (includeSharedState) sharedSamNamesByShape else null,
                 sharedSamDefaultsByName = if (includeSharedState) sharedSamDefaultsByName else null,
+                sharedSamFnPtrByName = if (includeSharedState) sharedSamFnPtrByName else null,
             )
         }
 

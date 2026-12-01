@@ -2265,6 +2265,9 @@ internal fun KotlinJ2KEmitter.renderBareFnSamInterface(
         if (shapeKey !in synthesizedSamNamesByShape) {
             synthesizedSamNamesByShape[shapeKey] = samName
         }
+        if (samName !in synthesizedSamFnPtrByName) {
+            synthesizedSamFnPtrByName[samName] = bareFn
+        }
         if (samName !in synthesizedSamDefaultsByName) {
             val retDefault = if (retType == "Unit") "" else renderFallbackDefaultForRenderedType(retType)
             val lambdaParams = if (paramTypes.isEmpty()) "" else paramTypes.indices.joinToString(", ") { "_" } + " -> "
