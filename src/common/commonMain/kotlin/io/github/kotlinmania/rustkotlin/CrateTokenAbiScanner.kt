@@ -769,11 +769,11 @@ private class CrateAbiSessionScanner(
                 val tt = trees[idx]
                 if (tt is TokenTree.Ident && tt.toString().removePrefix("r#") == "extern") {
                     val next = trees.getOrNull(idx + 1)
-                    if (next is TokenTree.Literal || (next is TokenTree.Group && next.delimiter() == Delimiter.Brace)) {
+                    if (next is TokenTree.Literal || (next is TokenTree.Group && next.value.delimiter() == Delimiter.Brace)) {
                         return true
                     }
                 }
-                if (tt is TokenTree.Group && hasExternBlock(tt.stream().toList())) {
+                if (tt is TokenTree.Group && hasExternBlock(tt.value.stream().toList())) {
                     return true
                 }
             }
@@ -784,15 +784,15 @@ private class CrateAbiSessionScanner(
                 val tt = trees[idx]
                 if (tt is TokenTree.Ident && tt.toString().removePrefix("r#") in targets) {
                     val next = trees.getOrNull(idx + 1)
-                    if (next is TokenTree.Punct && next.ch == '!') return true
+                    if (next is TokenTree.Punct && next.value.asChar() == '!') return true
                 }
-                if (tt is TokenTree.Group && invokesAny(tt.stream().toList(), targets)) return true
+                if (tt is TokenTree.Group && invokesAny(tt.value.stream().toList(), targets)) return true
             }
             return false
         }
         val result = linkedSetOf<String>()
         for ((name, def) in macroDefs) {
-            if (def.branches.any { hasExternBlock(it.bodyTokens) }) {
+            if (def.branches.any { hasExternBlock(it.bodyTokens.toList()) }) {
                 result += name
             }
         }
@@ -800,7 +800,7 @@ private class CrateAbiSessionScanner(
         while (changed) {
             changed = false
             for ((name, def) in macroDefs) {
-                if (name !in result && def.branches.any { invokesAny(it.bodyTokens, result) }) {
+                if (name !in result && def.branches.any { invokesAny(it.bodyTokens.toList(), result) }) {
                     result += name
                     changed = true
                 }
@@ -1473,7 +1473,7 @@ private class CrateAbiSessionScanner(
                         val traitRawName = traitPath.lastIdentText() ?: continue
                         if (traitRawName == "From") {
                             val ownerKt = (item.selfType as? SynType.Path)?.path?.lastKotlinTypeName()
-                            val traitLastSeg = traitPath.segments.lastOrNull()
+                            val traitLastSeg = traitPath.segments.toList().lastOrNull()
                             val fromTy =
                                 (traitLastSeg?.arguments as? PathArguments.AngleBracketed)
                                     ?.args
