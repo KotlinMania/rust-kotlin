@@ -238,7 +238,10 @@ class Round2AndWitnessLoweringTest {
                     match self {
                         Pair(sz, None) => *sz as u64,
                         Pair(_, Some((off, _item))) => *off,
-                        Ref(_item) => 1,
+                        Ref(item) => {
+                            let _used = item;
+                            1
+                        }
                         NoneInvalid => 0,
                     }
                 }
@@ -310,7 +313,7 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
         assertTrue("Gen.None" !in kt, "Did not expect bogus Gen.None in:\n$kt")
-        assertContains(kt, "matchVal.field1 == null")
+        assertContains(kt, "(this as Gen.Pair<E>).field1 == null")
         assertContains(kt, "as Gen.Ref<E>")
         assertTrue("extGet(name).inner" !in kt, "Did not expect .inner on raw pointer .cast() in:\n$kt")
         assertTrue("ivarAt<I>" !in kt, "Expected orphan type arg <I> to be stripped in:\n$kt")
