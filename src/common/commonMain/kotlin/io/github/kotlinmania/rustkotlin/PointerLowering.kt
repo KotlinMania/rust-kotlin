@@ -208,6 +208,11 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                 "Double",
                 "Char",
             )
+        if (trimmed == "this" &&
+            selfTypeName?.trim()?.removeSuffix("?")?.headKotlinTypePath() in nonWrappableHeads
+        ) {
+            return rendered
+        }
         if (headTy != null &&
             headTy.isNotEmpty() &&
             headTy !in nonWrappableHeads &&

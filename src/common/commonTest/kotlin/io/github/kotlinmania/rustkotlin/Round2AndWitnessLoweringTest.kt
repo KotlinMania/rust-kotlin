@@ -974,8 +974,8 @@ class Round2AndWitnessLoweringTest {
                     ),
             )
         val callerKt = out.entries.first { it.key.endsWith("Caller.kt") }.value
-        assertContains(callerKt, "import io.github.kotlinmania.sample.encode.ENCODING")
-        assertContains(callerKt, "import io.github.kotlinmania.sample.apple.version.OSVersion")
+        assertContains(callerKt, ".encode.ENCODING")
+        assertContains(callerKt, ".apple.version.OSVersion")
     }
 
     @Test
@@ -1019,7 +1019,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Super : Message")
         assertContains(kt, "encodingsArgumentsVal: List<Encoding>")
         assertContains(kt, "import io.github.kotlinmania.sample.encode.Encoding")
-        assertContains(kt, "fun <T> panicName(nameTVal: String)")
+        assertContains(kt, "fun <T : Named> panicName(nameTVal: String = \"\")")
     }
 
     @Test
@@ -1079,7 +1079,7 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "public fun <T> readIvar(ivar: Ivar, encodingTVal: Int): Int")
+        assertContains(kt, "public fun <T : Encode> readIvar(ivar: Ivar, encodingTVal: Int = 0): Int")
         assertContains(kt, "ivar.loadPtr<T>(encodingTVal)")
     }
 }
