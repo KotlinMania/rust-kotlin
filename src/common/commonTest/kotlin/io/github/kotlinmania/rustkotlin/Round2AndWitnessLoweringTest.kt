@@ -2001,14 +2001,19 @@ class Round2AndWitnessLoweringTest {
         val recvRs =
             """
             pub trait Message {}
+            pub trait EncodeArgs {
+                const ARGS_CODE: usize;
+            }
             pub unsafe trait MessageReceiver {
-                unsafe fn send_super_message(&self, sel: usize) -> usize;
+                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize, args: A) -> usize;
             }
             impl<T: Message> MessageReceiver for *const T {
-                unsafe fn send_super_message(&self, sel: usize) -> usize { sel }
+                unsafe fn send_super_message<A: EncodeArgs>(&self, sel: usize, _args: A) -> usize {
+                    sel + A::ARGS_CODE
+                }
             }
-            pub fn forward_super<T: MessageReceiver>(obj: &T, sel: usize) -> usize {
-                unsafe { MessageReceiver::send_super_message(&*obj, sel) }
+            pub fn forward_super<T: MessageReceiver, A: EncodeArgs>(obj: &T, sel: usize, args: A) -> usize {
+                unsafe { MessageReceiver::send_super_message(&*obj, sel, args) }
             }
             """.trimIndent()
         val nsobjRs =
@@ -2105,9 +2110,9 @@ class Round2AndWitnessLoweringTest {
                 recognizeRust(recvRs),
                 baseHeader.copy(packageName = "io.github.kotlinmania.crate.recv"),
             )
-        assertContains(recvKt, "fun ConstPtr.sendSuperMessage(")
-        assertFalse("fun <T : Message> ConstPtr.sendSuperMessage(" in recvKt, recvKt)
-        assertContains(recvKt, "sendSuperMessageFn(")
+        assertContains(recvKt, "fun <A> ConstPtr.sendSuperMessage(")
+        assertFalse("T : Message" in recvKt, recvKt)
+        assertContains(recvKt, "obj.sendSuperMessage(sel, args,")
 
         val nsobjKt =
             translateRustSourceToKotlin(
