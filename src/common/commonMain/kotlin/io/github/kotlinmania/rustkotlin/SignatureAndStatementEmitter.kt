@@ -1235,7 +1235,11 @@ internal fun unifyCalleeParamTypeBindings(
     fun matchTypes(formal: SynType, actual: SynType) {
         val f = unwrapSynType(formal)
         val a = unwrapSynType(actual)
-        if (f is SynType.Path && f.qself == null && f.path.segments.len() == 1 && f.path.segments.first()?.arguments is PathArguments.None) {
+        if (f is SynType.Path && f.qself == null && f.path.segments.len() == 1 &&
+            f.path.segments
+                .first()
+                ?.arguments is PathArguments.None
+        ) {
             val fKt = rustTypeIdentToKotlin(f.path.lastCleanIdent().orEmpty())
             if (fKt in calleeParamNames && fKt !in out) {
                 out[fKt] = a
@@ -1248,13 +1252,32 @@ internal fun unifyCalleeParamTypeBindings(
             f is SynType.Slice && a is SynType.Slice -> matchTypes(f.elem, a.elem)
             f is SynType.Array && a is SynType.Array -> matchTypes(f.elem, a.elem)
             f is SynType.Tuple && a is SynType.Tuple ->
-                f.elems.toList().zip(a.elems.toList()).forEach { (fe, ae) -> matchTypes(fe, ae) }
+                f.elems
+                    .toList()
+                    .zip(a.elems.toList())
+                    .forEach { (fe, ae) -> matchTypes(fe, ae) }
             f is SynType.Path && a is SynType.Path && f.qself == null && a.qself == null -> {
-                val fLast = f.path.segments.toList().lastOrNull() ?: return
-                val aLast = a.path.segments.toList().lastOrNull() ?: return
+                val fLast =
+                    f.path.segments
+                        .toList()
+                        .lastOrNull() ?: return
+                val aLast =
+                    a.path.segments
+                        .toList()
+                        .lastOrNull() ?: return
                 if (fLast.cleanIdent() != aLast.cleanIdent()) return
-                val fArgs = (fLast.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty().filterIsInstance<GenericArgument.TypeArg>()
-                val aArgs = (aLast.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty().filterIsInstance<GenericArgument.TypeArg>()
+                val fArgs =
+                    (fLast.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        .orEmpty()
+                        .filterIsInstance<GenericArgument.TypeArg>()
+                val aArgs =
+                    (aLast.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        .orEmpty()
+                        .filterIsInstance<GenericArgument.TypeArg>()
                 fArgs.zip(aArgs).forEach { (fa, aa) -> matchTypes(fa.type, aa.type) }
             }
         }
@@ -1288,7 +1311,12 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             val argSyns =
                 rawCallArgs.map { argExpr ->
                     val unwrapped = unwrapParenOrGroupExpr(argExpr)
-                    val pathIdent = (unwrapped as? Expr.Path)?.takeIf { it.qself == null }?.path?.singleSegment()?.cleanIdent()
+                    val pathIdent =
+                        (unwrapped as? Expr.Path)
+                            ?.takeIf { it.qself == null }
+                            ?.path
+                            ?.singleSegment()
+                            ?.cleanIdent()
                     (pathIdent?.let { currentSourceParameterTypes[rustValueIdentToKotlin(it)] })
                         ?: sourceInitializerType(argExpr)
                 }

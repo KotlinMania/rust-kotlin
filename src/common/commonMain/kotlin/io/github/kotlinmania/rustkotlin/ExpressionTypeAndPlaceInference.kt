@@ -856,6 +856,8 @@ private class ExprTypeInferenceEngine(
                 .map { emitter.renderType(it.type, selfTypeName) }
         val isFactoryCtor = lastRaw == "new" || lastRaw == "with_capacity" || lastRaw == "from"
         when {
+            penultRaw == "ptr" && lastRaw == "null_mut" && "null_mut" !in inspector.declaredTopLevelFnRawNames -> return "MutPtr"
+            penultRaw == "ptr" && lastRaw == "null" && "null" !in inspector.declaredTopLevelFnRawNames -> return "ConstPtr"
             penultRaw == "String" && isFactoryCtor && "String" !in inspector.declaredTypeNames -> return "String"
             penultRaw == "Vec" && isFactoryCtor && "Vec" !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size == 1) "MutableList<${penultTypeArgs[0]}>" else "MutableList<*>"
