@@ -14,7 +14,9 @@ import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitBoundModifier
 import io.github.kotlinmania.syn.TraitItem
+import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.io.files.Path as KmPath

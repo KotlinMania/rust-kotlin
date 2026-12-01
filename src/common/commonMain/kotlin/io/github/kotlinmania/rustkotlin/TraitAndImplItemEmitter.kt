@@ -711,7 +711,11 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
     fun implMatchesSelfOrderingTrait(traitName: String, methodName: String): Boolean =
         attachedImpls.any { impl ->
             if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) return@any false
-            val traitSeg = impl.traitPath?.path?.segments?.last() ?: return@any false
+            val traitSeg =
+                impl.traitPath
+                    ?.path
+                    ?.segments
+                    ?.last() ?: return@any false
             if (traitSeg.ident.toString().removePrefix("r#") != traitName) return@any false
             val args = traitSeg.arguments
             val rhsIsSelf =
@@ -720,7 +724,12 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
                     is PathArguments.AngleBracketed -> {
                         val argTy = (args.args.toList().singleOrNull() as? GenericArgument.TypeArg)?.type
                         val argPath = (argTy?.let(::unwrapSynType) as? SynType.Path)?.path
-                        argPath?.segments?.last()?.ident?.toString()?.let { it == "Self" || rustTypeIdentToKotlin(it) == ownerBaseName } == true
+                        argPath
+                            ?.segments
+                            ?.last()
+                            ?.ident
+                            ?.toString()
+                            ?.let { it == "Self" || rustTypeIdentToKotlin(it) == ownerBaseName } == true
                     }
                     else -> false
                 }
@@ -730,7 +739,8 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
                         !implItemHasDocOnlyCfg(fn) &&
                         fn.sig.cleanFnName() == methodName &&
                         fn.sig.inputs.len() == 2 &&
-                        fn.sig.generics.params.isEmpty()
+                        fn.sig.generics.params
+                            .isEmpty()
                 }
         }
     val hasSelfCmp =
@@ -741,6 +751,7 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
             instanceSignatures.keys.any { it == "partialCmp($typeName)" || it == "partialCmp($ownerBaseName)" }
     if (!hasSelfCmp && !hasSelfPartialCmp) return
     if (!reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) return
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
     val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || isFinalClass
     val openMod = if (!useFinalAbiLayout && indent.isNotEmpty()) "open " else ""
