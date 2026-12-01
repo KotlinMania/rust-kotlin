@@ -1738,8 +1738,10 @@ class Round2AndWitnessLoweringTest {
 
             pub trait BaseClass {
                 type Super: Msg;
+                fn as_base(&self) -> &Self;
             }
             pub trait SubClass: BaseClass {
+                fn as_sub(&self) -> &Self;
                 fn read_ptr(&self) -> u32 {
                     use_sub(self)
                 }
@@ -1774,7 +1776,8 @@ class Round2AndWitnessLoweringTest {
                     crateCompanionExtensionSubpackages = mapOf("Unit.ENCODINGS" to listOf("testpkg")),
                 ),
             )
-        assertContains(kt, "public fun <Args, Callee, F> root(func: F)")
+        assertContains(kt, "public fun <F : MethodImpl<UByte, Unit>> root(func: F): Builder")
+        assertContains(kt, "b.add(func, Unit.ENCODINGS)")
         assertContains(kt, "Unit.ENCODINGS")
         assertFalse("encodingsArgsVal" in kt && "root(" in kt && "b.add(func, encodings" in kt)
         assertContains(kt, "prepMFn: (R) -> ULong")

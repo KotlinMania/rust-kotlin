@@ -648,8 +648,8 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 null -> Unit
             }
             if (!headerContext.rawAbiMode &&
-                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") &&
-                currentExpectedParseTargetType?.removeSuffix("?")?.trim() == "NonNull"
+                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr") &&
+                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.simpleKotlinTypeName() == "NonNull"
             ) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")

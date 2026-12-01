@@ -478,15 +478,19 @@ private class MethodCallLoweringContext(
         val methodParamPtrKinds: List<String>? =
             if (methodLookupKeys.isNotEmpty()) {
                 val arity = allMethodArgs.size
-                methodLookupKeys.firstNotNullOfOrNull { k ->
-                    emitter.currentFunctionParamPointerKinds["$k#$arity"]
-                        ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity }
-                } ?: methodTypedInputs?.map { input ->
-                    when (val u = unwrapSynType(input.patType.ty)) {
-                        is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
-                        else -> ""
-                    }
-                } ?: emitter.resolveTraitBoundMethodParamPointerKinds(recvOwnerSimple!!, rawMethod, arity)
+                methodLookupKeys
+                    .firstNotNullOfOrNull { k ->
+                        emitter.currentFunctionParamPointerKinds["$k#$arity"]
+                            ?: emitter.currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity }
+                    }?.takeIf { list -> list.any(String::isNotEmpty) }
+                    ?: methodTypedInputs
+                        ?.map { input ->
+                            when (val u = unwrapSynType(input.patType.ty)) {
+                                is SynType.Ptr -> if (u.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                                else -> ""
+                            }
+                        }?.takeIf { list -> list.any(String::isNotEmpty) }
+                    ?: emitter.resolveTraitBoundMethodParamPointerKinds(recvOwnerSimple!!, rawMethod, arity)
             } else {
                 null
             }
