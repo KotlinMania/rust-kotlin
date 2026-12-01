@@ -1082,4 +1082,131 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public fun <T : Encode> readIvar(ivar: Ivar, encodingTVal: Int = 0): Int")
         assertContains(kt, "ivar.loadPtr<T>(encodingTVal)")
     }
+
+    @Test
+    fun batch2ePointerAliasesShadowingModuleCallAndPhantomStripLowering() {
+        val customHeader =
+            stdHeader.copy(
+                externalCrateSymbolPackages =
+                    stdHeader.externalCrateSymbolPackages +
+                        mapOf(
+                            "core" to
+                                mapOf(
+                                    "NonNull" to setOf("io.github.kotlinmania.rustlang.core.ptr.nonnull"),
+                                ),
+                        ),
+            )
+        val rust =
+            """
+            use core::ffi::c_void;
+            use core::ptr::NonNull;
+
+            pub type CFStringRef = *mut c_void;
+            pub type Boolean = u8;
+
+            pub fn take_const_ptr(p: *const c_void) {}
+            pub fn take_nonnull(p: NonNull<u8>) {}
+
+            pub struct Obj;
+            pub struct Boxed;
+            impl Boxed {
+                pub fn load_ptr<T>(&self, p: *const c_void) -> *const c_void {
+                    p
+                }
+                pub fn use_load(&self, p: *const c_void) -> *const c_void {
+                    self.load_ptr::<u8>(p)
+                }
+            }
+
+            pub trait Enc {
+                fn invoke(&self) -> u32;
+            }
+            mod inner {
+                use super::Enc;
+                pub fn send<A: Enc>(a: &A) -> u32 {
+                    a.invoke()
+                }
+            }
+
+            pub fn check_shadow_and_aliases(p: *mut Obj, raw_mut: *mut u8, cf: CFStringRef, ret: Boolean) -> bool {
+                let p: *const Obj = p;
+                take_const_ptr(cf);
+                take_nonnull(NonNull::new_unchecked(raw_mut));
+                let buf = [1u8, 2u8, 3u8];
+                let n = 2usize;
+                let buf = &buf[..n];
+                let _slice_len = buf.len();
+                let _called = inner::send::<Obj>(&Obj);
+                ret != 0
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), customHeader)
+        assertContains(kt, "fun loadPtr(")
+        assertFalse("fun <T> loadPtr" in kt, "Orphaned pointer type param T should be stripped:\n$kt")
+        assertFalse("loadPtr<UByte>" in kt, "Call site type arg to emptied loadPtr should be stripped:\n$kt")
+        assertContains(kt, "io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull")
+        assertContains(kt, "cf.asConstPtr()")
+        assertContains(kt, "0u.toUByte()")
+    }
+
+    @Test
+    fun batch2eClosuresDeferredBoundsDerefWriteMacroAndErasedGenericsLowering() {
+        val rust =
+            """
+            use core::fmt::Write;
+            use core::marker::PhantomData;
+            use core::ops::Deref;
+
+            pub struct Deferred<F: FnOnce()>(pub F);
+
+            pub trait Retainable {
+                fn retain(&self);
+            }
+
+            pub struct Retained<T: ?Sized>(PhantomData<T>);
+            impl<T: ?Sized> Deref for Retained<T> {
+                type Target = T;
+                fn deref(&self) -> &T {
+                    loop {}
+                }
+            }
+
+            pub fn clone_retained<T: Retainable>(r: &Retained<T>) {
+                r.retain();
+            }
+
+            pub fn format_and_write(name: &str) -> String {
+                let mut s = format!("hello {}", name);
+                write!(&mut s, "!").unwrap();
+                s
+            }
+
+            pub fn apply_fn(f: fn(u32) -> u32) -> u32 {
+                f(1)
+            }
+
+            pub fn call_closure() -> u32 {
+                apply_fn(|x| x + 1)
+            }
+
+            pub struct Item;
+            pub struct Helper<T> {
+                _marker: PhantomData<T>,
+            }
+
+            pub unsafe fn ptr_helpers(p: *mut Item, bytes: *mut u8, len: usize) -> Helper<u32> {
+                core::ptr::drop_in_place(p);
+                let _s = core::slice::from_raw_parts_mut(bytes, len);
+                Helper { _marker: PhantomData }
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
+        assertContains(kt, "Deferred<F : () -> Unit>")
+        assertContains(kt, "r.deref().retain()")
+        assertContains(kt, "StringBuilder(")
+        assertFalse("write(" in kt && ".unwrap()" in kt, "Write macro unwrap should be stripped:\n$kt")
+        assertContains(kt, "dropInPlace<Item>")
+        assertContains(kt, "sliceFromRawPartsMut<UByte>")
+        assertContains(kt, "Helper<UInt>(")
+    }
 }

@@ -151,6 +151,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
     rendered: String,
     ptrKind: String,
     selfTypeName: String?,
+    preInferredArgType: String? = null,
 ): String {
     val unwrapped = unwrapParenOrGroupExpr(expr)
     val refPlace = (unwrapped as? Expr.Reference)?.expr
@@ -161,12 +162,20 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
             return if (ptrKind == "CONST_PTR") "$storage.asConstPtr()" else "$storage.asMutPtr()"
         }
     }
-    val inferredArgTy =
-        if (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.isIdent("self")) {
-            selfTypeName ?: inferExprRenderedType(expr, selfTypeName)
-        } else {
-            inferExprRenderedType(expr, selfTypeName)
-        }
+    val rawInferredArgTy =
+        preInferredArgType
+            ?: if (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.isIdent("self")) {
+                selfTypeName ?: inferExprRenderedType(expr, selfTypeName)
+            } else {
+                inferExprRenderedType(expr, selfTypeName)
+            }
+    val aliasTargetTy =
+        rawInferredArgTy
+            ?.trim()
+            ?.removeSuffix("?")
+            ?.headKotlinTypePath()
+            ?.let { base -> inspector.typeAliasTargets[base]?.let { renderType(it, selfTypeName) } }
+    val inferredArgTy = aliasTargetTy ?: rawInferredArgTy
     if (mutableReferencePointeeType(inferredArgTy) != null) {
         val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
         return if (ptrKind == "CONST_PTR") "$recvAtom.asMutPtr().asConstPtr()" else "$recvAtom.asMutPtr()"
@@ -226,7 +235,12 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
             !trimmed.startsWith("MutPtr")
         ) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.NonNull")
+            val nonNullPkg =
+                headerContext.externalCrateSymbolPackages["core"]
+                    ?.get("NonNull")
+                    ?.firstOrNull()
+                    ?: "$coreNs.ptr.nonnull"
+            CoreIntrinsicLowering.registerCoreImport(this, "$nonNullPkg.NonNull")
             return "NonNull.from($trimmed).asPtr().asConstPtr()"
         }
         return mutCoerced
@@ -239,6 +253,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToExpectedPointerType(
     rendered: String,
     expectedType: String?,
     selfTypeName: String?,
+    preInferredArgType: String? = null,
 ): String {
     val expectedBase = expectedType?.trim()?.removeSuffix("?")?.headKotlinTypePath() ?: return rendered
     val ptrKind =
@@ -247,7 +262,7 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToExpectedPointerType(
             expectedBase == "MutPtr" || expectedBase.endsWith(".MutPtr") -> "MUT_PTR"
             else -> return rendered
         }
-    return coerceRenderedExprToPointerKind(expr, rendered, ptrKind, selfTypeName)
+    return coerceRenderedExprToPointerKind(expr, rendered, ptrKind, selfTypeName, preInferredArgType)
 }
 
 private fun isZeroSizedOpaqueMarkerFieldType(type: SynType): Boolean {

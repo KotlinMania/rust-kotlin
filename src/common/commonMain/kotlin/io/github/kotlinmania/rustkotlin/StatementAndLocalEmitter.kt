@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Arm
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
@@ -1125,6 +1126,117 @@ internal fun KotlinJ2KEmitter.recordLocalClosureParamSynTypes(
     }
 }
 
+private fun hasRemainingWriteMacroTarget(
+    rawIdent: String,
+    remainingStmts: List<Stmt>,
+): Boolean {
+    var matched = false
+    val scanner =
+        object : ScopedBlockAstVisitor() {
+            private fun checkMacro(mac: Macro) {
+                if (matched) return
+                if (mac.path.lastCleanIdent() !in setOf("write", "writeln")) return
+                val trees = mac.tokens.clone().toList()
+                val firstArg = mutableListOf<TokenTree>()
+                for (tt in trees) {
+                    if (tt is TokenTree.Punct && tt.value.asChar() == ',') break
+                    firstArg += tt
+                }
+                if (firstArg.isNotEmpty() &&
+                    RustTokenCursor.containsAnyIdentRecursive(TokenStream.fromTokenTrees(firstArg), setOf(rawIdent))
+                ) {
+                    matched = true
+                }
+            }
+
+            override fun visitExprMacro(e: Expr.Macro) {
+                checkMacro(e.mac)
+                super.visitExprMacro(e)
+            }
+
+            override fun visitStmtMacro(s: Stmt.MacroStmt) {
+                checkMacro(s.mac)
+                super.visitStmtMacro(s)
+            }
+        }
+    remainingStmts.forEach(scanner::visitStmt)
+    return matched
+}
+
+private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
+    localRawName: String,
+    closure: Expr.Closure,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): Map<Int, String> {
+    val inputs = closure.inputs.toList()
+    val untypedIdxs =
+        inputs.mapIndexedNotNull { idx, pat ->
+            idx.takeIf { unwrapTransparentPat(pat) is Pat.Ident }
+        }
+    if (untypedIdxs.isEmpty()) return emptyMap()
+    val untypedIdxSet = untypedIdxs.toSet()
+
+    fun isConcreteParamType(ty: String?): Boolean {
+        val clean = ty?.trim() ?: return false
+        return clean.isNotEmpty() &&
+            clean !in setOf("Any", "Any?", "Nothing", "Nothing?", "Unit", "_") &&
+            !clean.contains("uninferred", ignoreCase = true)
+    }
+
+    val inferred = linkedMapOf<Int, String>()
+    val callSiteScanner =
+        object : ScopedBlockAstVisitor() {
+            override fun visitExprCall(e: Expr.Call) {
+                val path = (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+                if (path?.singleSegment()?.cleanIdent() == localRawName) {
+                    val args = e.args.toList()
+                    for (idx in untypedIdxs) {
+                        if (idx in inferred) continue
+                        val argExpr = args.getOrNull(idx) ?: continue
+                        val candidate =
+                            inferExprRenderedType(argExpr, selfTypeName)
+                                ?: sourceInitializerType(argExpr)?.let { renderType(it, selfTypeName) }
+                        if (isConcreteParamType(candidate)) {
+                            inferred[idx] = candidate!!.trim()
+                        }
+                    }
+                }
+                super.visitExprCall(e)
+            }
+        }
+    remainingStmts.forEach(callSiteScanner::visitStmt)
+
+    if (inferred.size < untypedIdxSet.size) {
+        val rawParamByIdx =
+            untypedIdxs.mapNotNull { idx ->
+                val raw = (unwrapTransparentPat(inputs[idx]) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#")
+                raw?.takeIf { it.isNotEmpty() && it != "_" }?.let { idx to it }
+            }
+        val idxByRaw = rawParamByIdx.associate { (idx, raw) -> raw to idx }
+        if (idxByRaw.isNotEmpty()) {
+            val bodyScanner =
+                object : ScopedBlockAstVisitor(skipNestedClosures = true) {
+                    override fun visitExprCall(e: Expr.Call) {
+                        for ((argIdx, argExpr) in e.args.toList().withIndex()) {
+                            val rawArg = singlePlainPathCleanIdent(unwrapTransparentCastExpr(argExpr)) ?: continue
+                            val targetParamIdx = idxByRaw[rawArg] ?: continue
+                            if (targetParamIdx in inferred) continue
+                            val paramSyn = resolveCalleeExprParamSynType(e.func, argIdx, selfTypeName) ?: continue
+                            val candidate = renderType(paramSyn, selfTypeName)
+                            if (isConcreteParamType(candidate)) {
+                                inferred[targetParamIdx] = candidate.trim()
+                            }
+                        }
+                        super.visitExprCall(e)
+                    }
+                }
+            bodyScanner.visitExpr(closure.body)
+        }
+    }
+    return inferred
+}
+
 internal fun KotlinJ2KEmitter.recordLocalInferredType(
     patText: String,
     typeAnnotation: String?,
@@ -1133,6 +1245,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     selfTypeName: String?,
     inferredLocalNumKind: NumericKind? = null,
     pat: Pat? = null,
+    preInferredInitType: String? = null,
 ) {
     if (patText.startsWith("(")) {
         fun isConcreteTupleElemType(ty: String?): Boolean =
@@ -1184,7 +1297,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         currentTypedLocals = currentTypedLocals + (patText to numericKindToPureTypeName(inferredLocalNumKind))
         return
     }
-    val inferredRenderedTy = inferExprRenderedType(initExpr, selfTypeName)
+    val inferredRenderedTy = preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName)
     if (inferredRenderedTy != null) {
         val isMutListInit =
             rhs.startsWith("MutableList(") ||
@@ -1495,9 +1608,24 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         return "$indent$keyword $patText$typeSuffix = $renderedBlockRhs"
     }
 
+    val localClosureRawName = (unwrapTransparentPat(pat) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#")
+    val inferredLocalClosureParamTys =
+        if (localClosureRawName != null && unwrappedInitExpr is Expr.Closure) {
+            inferLocalClosureParamTypes(localClosureRawName, unwrappedInitExpr, remainingStmts, selfTypeName)
+        } else {
+            emptyMap()
+        }
+    val prevClosureInferredParamTys = currentClosureInferredParamTypes
+    if (inferredLocalClosureParamTys.isNotEmpty()) {
+        currentClosureInferredParamTypes = inferredLocalClosureParamTys
+    }
     var rhs =
-        withLocalInitRenderScope(expectedTarget) {
-            renderTypedNumericInitializer(initExpr, localNumKind, indent, selfTypeName)
+        try {
+            withLocalInitRenderScope(expectedTarget) {
+                renderTypedNumericInitializer(initExpr, localNumKind, indent, selfTypeName)
+            }
+        } finally {
+            currentClosureInferredParamTypes = prevClosureInferredParamTys
         }
     if (explicitLocalAnnotation != null) {
         rhs = coerceExprViaDerefIfNeeded(initExpr, rhs, explicitLocalAnnotation, selfTypeName)
@@ -1554,6 +1682,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
+    val preBindInitType = if (diverge == null) inferExprRenderedType(initExpr, selfTypeName) else null
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
@@ -1580,7 +1709,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         rhs = coerceExprViaConditionalTraitAdapterIfNeeded(initExpr, rhs, typeAnnotation, selfTypeName)
     }
     if (typeAnnotation != null && diverge == null) {
-        rhs = coerceRenderedExprToExpectedPointerType(initExpr, rhs, typeAnnotation, selfTypeName)
+        rhs = coerceRenderedExprToExpectedPointerType(initExpr, rhs, typeAnnotation, selfTypeName, preInferredArgType = preBindInitType)
     }
     if (rhs == "null" && typeAnnotation == null && !patText.startsWith("(")) {
         val inferredNullTy = inferExprRenderedType(initExpr, selfTypeName)?.trim()
@@ -1632,9 +1761,20 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             typeAnnotation = if (inferredSomeTy.endsWith("?")) inferredSomeTy else "$inferredSomeTy?"
         }
     }
+    val writeBuilderTarget =
+        diverge == null &&
+            !patText.startsWith("(") &&
+            localClosureRawName != null &&
+            (typeAnnotation == null || typeAnnotation == "String") &&
+            (preBindInitType == "String" || (unwrappedInitExpr as? Expr.Macro)?.mac?.path?.lastCleanIdent() == "format") &&
+            hasRemainingWriteMacroTarget(localClosureRawName, remainingStmts)
+    if (writeBuilderTarget) {
+        rhs = if (rhs == "\"\"") "StringBuilder()" else "StringBuilder($rhs)"
+        if (typeAnnotation == "String") typeAnnotation = "StringBuilder"
+    }
     currentAddressableLocals = currentAddressableLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
-    recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat)
+    recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else preBindInitType)
     recordLocalClosureParamSynTypes(patText, initExpr)
     if (!patText.startsWith("(")) {
         if (rhs.startsWith("ArrayDeque(")) {

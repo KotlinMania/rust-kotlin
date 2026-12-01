@@ -539,16 +539,17 @@ internal class CallLoweringContext(
                 return rule.witnessMethods.flatMap { collectForwardedWitnesses(it, renderedArgList) }
             }
         }
-        val singleSeg =
-            plainFuncPath
-                ?.path
-                ?.segments
-                ?.toList()
-                ?.singleOrNull()
-        val sameFileFn = singleSeg?.cleanIdent()?.let { emitter.sameFileUniqueTopFn(it) }
+        val segs = plainFuncPath?.path?.segments?.toList().orEmpty()
+        val targetSeg =
+            when {
+                segs.size == 1 -> segs[0]
+                segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent().firstOrNull()?.isLowerCase() == true -> segs.last()
+                else -> null
+            }
+        val sameFileFn = targetSeg?.cleanIdent()?.let { emitter.sameFileUniqueTopFn(it) }
         if (sameFileFn != null) {
             val explicitTypeArgs =
-                (singleSeg.arguments as? PathArguments.AngleBracketed)
+                (targetSeg.arguments as? PathArguments.AngleBracketed)
                     ?.args
                     ?.toList()
                     ?.filterIsInstance<GenericArgument.TypeArg>()

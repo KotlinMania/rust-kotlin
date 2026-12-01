@@ -11,6 +11,8 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
+import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 
 private val ITER_RECEIVER_METHODS: Set<String> get() = activeRules().words("iterReceiverMethods")
@@ -1755,8 +1757,21 @@ private object UnsafeCellGetPointerRule : MethodLoweringRule() {
     }
 }
 
+private object WriteMacroUnwrapMethodRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if ((ctx.rawMethod == "unwrap" || ctx.rawMethod == "unwrap_unchecked" || ctx.rawMethod == "expect") &&
+            ctx.typeArgs.isEmpty() &&
+            ctx.emitter.isFmtWriteOrUnitExpr(ctx.expr.receiver, ctx.selfTypeName)
+        ) {
+            return ctx.receiver
+        }
+        return null
+    }
+}
+
 private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
+        WriteMacroUnwrapMethodRule,
         AddressableLocalGetMethodRule,
         UnsafeCellGetPointerRule,
         PostArgArithmeticAndHashRule,
@@ -1895,7 +1910,52 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 ?: "${CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)}.ffi.cstr"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$allocLossyPkg.toStringLossy")
     }
-    val callRendered = "$receiver.$method$typeArgs($args)"
+    val callRendered =
+        run {
+            val directReceiverMethod =
+                inferredRecvOwnerSimple != null &&
+                    (
+                        method in emitter.inspector.instanceMethodsByType[inferredRecvOwnerSimple].orEmpty() ||
+                            emitter.sameFileUniqueImplMethod(inferredRecvOwnerSimple, rawMethod) != null
+                    )
+            val derefTarget =
+                if (!directReceiverMethod && inferredRecvOwnerSimple != null) {
+                    val recvFullTy =
+                        if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
+                            selfTypeName
+                        } else {
+                            emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)
+                        }?.removeSuffix("?")?.trim()
+                    recvFullTy?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
+                } else {
+                    null
+                }
+            val derefTp = derefTarget?.headKotlinTypePath()?.takeIf { it in emitter.activeTypeParamNames }
+            val derefTraitHasMethod =
+                if (derefTp != null) {
+                    val visited = linkedSetOf<String>()
+                    val queue = ArrayDeque(emitter.currentTypeParamTraitBounds[derefTp].orEmpty())
+                    var matched = false
+                    while (queue.isNotEmpty()) {
+                        val tr = queue.removeFirst()
+                        if (!visited.add(tr)) continue
+                        val decl = emitter.lookupDeclaredTraitAst(tr) ?: continue
+                        if (decl.items.any { tItem -> tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver() }) {
+                            matched = true
+                            break
+                        }
+                        for (sup in decl.supertraits.toList()) {
+                            if (sup is TypeParamBound.Trait && sup.maybe == null) {
+                                sup.path.lastKotlinTypeName()?.let(queue::addLast)
+                            }
+                        }
+                    }
+                    matched
+                } else {
+                    false
+                }
+            if (derefTraitHasMethod) "$receiver.deref().$method$typeArgs($args)" else "$receiver.$method$typeArgs($args)"
+        }
     val finalMethodCall = if (method == "zip") "($callRendered)" else callRendered
     return if (methodSubslicePre.isEmpty()) {
         finalMethodCall

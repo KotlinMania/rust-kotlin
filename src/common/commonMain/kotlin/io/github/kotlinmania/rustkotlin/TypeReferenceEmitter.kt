@@ -1559,6 +1559,7 @@ internal fun KotlinJ2KEmitter.renderGenericArgument(
 internal class TypeParameterClauseEmitter(
     private val emitter: KotlinJ2KEmitter,
     private val selfTypeName: String?,
+    private val allowFnTypeBounds: Boolean = false,
 ) {
     fun renderTypeParameters(generics: Generics, excludeNames: Set<String> = emptySet()): String {
         val ownerSimple = selfTypeName?.simpleKotlinTypeName()
@@ -1621,7 +1622,7 @@ internal class TypeParameterClauseEmitter(
                         val hasValid =
                             pred.bounds.toList().any { bound ->
                                 val b = renderTypeParamBound(bound)
-                                b != null && b != "Any" && b != boundedTy && !b.contains("->") && !b.startsWith("SimdElement")
+                                b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")
                             }
                         if (hasValid) result += boundedTy
                     } finally {
@@ -1681,7 +1682,7 @@ internal class TypeParameterClauseEmitter(
                 try {
                     for (bound in pred.bounds.toList()) {
                         val b = renderTypeParamBound(bound)
-                        if (b != null && b != "Any" && b != boundedTy && !b.contains("->") && !b.startsWith("SimdElement")) {
+                        if (b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")) {
                             clauses += "$boundedTy : $b"
                         }
                     }
@@ -1759,7 +1760,7 @@ internal class TypeParameterClauseEmitter(
                 .filter {
                     it != "Any" &&
                         it != boundedName &&
-                        !it.contains("->") &&
+                        (allowFnTypeBounds || !it.contains("->")) &&
                         (!excludeSimdElement || !it.startsWith("SimdElement"))
                 }
         } finally {
@@ -1772,8 +1773,9 @@ internal fun KotlinJ2KEmitter.renderTypeParameters(
     generics: Generics,
     selfTypeName: String?,
     excludeNames: Set<String> = emptySet(),
+    allowFnTypeBounds: Boolean = false,
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParameters(generics, excludeNames)
+    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderTypeParameters(generics, excludeNames)
 
 internal fun KotlinJ2KEmitter.renderTypeParametersFromParams(
     params: List<GenericParam>,
@@ -1802,6 +1804,7 @@ internal fun KotlinJ2KEmitter.renderWhereClause(
     selfTypeName: String?,
     ownerGenerics: Generics? = null,
     extraDeclaredNames: Set<String> = emptySet(),
+    allowFnTypeBounds: Boolean = false,
 ): String {
     val ownerSimple = selfTypeName?.simpleKotlinTypeName()
     val assocDeclared = ownerGenerics?.let { sourceAssociatedParameters(it, ownerSimple).map { a -> a.associated } }.orEmpty()
@@ -1811,6 +1814,7 @@ internal fun KotlinJ2KEmitter.renderWhereClause(
         params = ownerGenerics?.params?.toList().orEmpty(),
         selfTypeName = selfTypeName,
         extraDeclaredNames = extraDeclaredNames + assocDeclared,
+        allowFnTypeBounds = allowFnTypeBounds,
     )
 }
 
@@ -1822,8 +1826,9 @@ internal fun KotlinJ2KEmitter.renderCombinedWhereClause(
     excludeNames: Set<String> = emptySet(),
     extraDeclaredNames: Set<String> = emptySet(),
     implWhere: WhereClause? = null,
+    allowFnTypeBounds: Boolean = false,
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
+    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
 
 internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?, forImplOrTraitType: Boolean = false): String? =
     TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound, forImplOrTraitType)

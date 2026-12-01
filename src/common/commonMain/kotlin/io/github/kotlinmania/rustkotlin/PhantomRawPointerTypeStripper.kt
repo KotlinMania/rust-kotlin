@@ -24,7 +24,15 @@ internal object PhantomRawPointerTypeStripper {
         if (strippedIdents.isEmpty() || "fun <" !in pass1) {
             return pass1
         }
-        return OrphanedFunTypeParamRewriter(pass1, strippedIdents).rewrite()
+        val emptiedFnNames = linkedSetOf<String>()
+        val stillGenericFnNames = linkedSetOf<String>()
+        val pass2 = OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNames, stillGenericFnNames).rewrite()
+        val callStripTargets = emptiedFnNames - stillGenericFnNames
+        return if (callStripTargets.isEmpty()) {
+            pass2
+        } else {
+            CallSiteErasedTypeArgRewriter(pass2, callStripTargets).rewrite()
+        }
     }
 
     internal fun splitTopLevelCommaList(segment: String): List<String> =
@@ -58,7 +66,32 @@ internal object PhantomRawPointerTypeStripper {
     private class OrphanedFunTypeParamRewriter(
         code: String,
         private val strippedIdents: Set<String>,
+        private val emptiedFnNamesOut: MutableSet<String>,
+        private val stillGenericFnNamesOut: MutableSet<String>,
     ) : KotlinTokenRewriter(code) {
+        private fun extractDeclaredFnNameAfterAngle(closeAngleIdx: Int, declEndIdx: Int): String? {
+            var cur = nextNonTriviaIndex(closeAngleIdx + 1, declEndIdx)
+            while (cur < declEndIdx) {
+                val tok = tokens[cur]
+                if (tok is KotlinLexToken.Ident || tok is KotlinLexToken.BacktickIdent) {
+                    val name = identTextAt(cur)
+                    var afterName = nextNonTriviaIndex(cur + 1, declEndIdx)
+                    if (punctAt(afterName) == '<') {
+                        val innerClose = findMatchingTypeAngleToken(afterName)
+                        if (innerClose > afterName) afterName = nextNonTriviaIndex(innerClose + 1, declEndIdx)
+                    }
+                    when (punctAt(afterName)) {
+                        '(' -> return name
+                        '.' -> cur = nextNonTriviaIndex(afterName + 1, declEndIdx)
+                        else -> cur = afterName
+                    }
+                } else {
+                    cur = nextNonTriviaIndex(cur + 1, declEndIdx)
+                }
+            }
+            return null
+        }
+
         override fun emitAt(index: Int, out: StringBuilder): Int {
             val tok = tokens[index]
             if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText == "fun") {
@@ -68,6 +101,7 @@ internal object PhantomRawPointerTypeStripper {
                     val openAngleTok = tokens[wsIdx]
                     val closeAngleTok = tokens[closeAngleIdx]
                     val declEndIdx = findFunctionDeclarationEndToken(closeAngleIdx + 1)
+                    val declFnName = extractDeclaredFnNameAfterAngle(closeAngleIdx, declEndIdx)
                     val bodyIdents = linkedSetOf<String>()
                     collectCodeIdentifiers(closeAngleIdx + 1, declEndIdx, bodyIdents)
                     val rawTypeParams = splitTopLevelCommaList(source.substring(openAngleTok.end, closeAngleTok.start))
@@ -102,6 +136,13 @@ internal object PhantomRawPointerTypeStripper {
                         }
                     } while (changed)
                     val retainedParams = rawTypeParams.filterIndexed { pIdx, _ -> retainedFlags[pIdx] }
+                    if (declFnName != null) {
+                        if (retainedParams.isEmpty() && rawTypeParams.isNotEmpty()) {
+                            emptiedFnNamesOut += declFnName
+                        } else if (retainedParams.isNotEmpty()) {
+                            stillGenericFnNamesOut += declFnName
+                        }
+                    }
                     if (retainedParams.size != rawTypeParams.size) {
                         out.append("fun")
                         return if (retainedParams.isNotEmpty()) {
@@ -110,6 +151,32 @@ internal object PhantomRawPointerTypeStripper {
                         } else {
                             out.append(' ')
                             skipHorizontalWhitespace(closeAngleIdx + 1)
+                        }
+                    }
+                }
+            }
+            out.append(tok.rawText)
+            return index + 1
+        }
+    }
+
+    private class CallSiteErasedTypeArgRewriter(
+        code: String,
+        private val targetFnNames: Set<String>,
+    ) : KotlinTokenRewriter(code) {
+        override fun emitAt(index: Int, out: StringBuilder): Int {
+            val tok = tokens[index]
+            if (tok is KotlinLexToken.Ident && tok.rawText in targetFnNames) {
+                val prev = previousNonTriviaToken(index)
+                val isFunDecl = prev is KotlinLexToken.Ident && prev.rawText == "fun"
+                if (!isFunDecl) {
+                    val wsIdx = skipHorizontalWhitespace(index + 1)
+                    val closeAngleIdx = findMatchingTypeAngleToken(wsIdx)
+                    if (closeAngleIdx > wsIdx) {
+                        val afterAngle = nextNonTriviaIndex(closeAngleIdx + 1, tokens.size)
+                        if (punctAt(afterAngle) == '(') {
+                            out.append(tok.rawText)
+                            return closeAngleIdx + 1
                         }
                     }
                 }

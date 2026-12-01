@@ -5,10 +5,15 @@ import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.Stmt
+import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.gen.Visit
@@ -840,8 +845,87 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
         val baseText = renderExpr(restExpr, indent, selfTypeName)
         "$baseText.copy(${fieldArgs.joinToString(", ")})"
     } else {
-        "$ctorPath(${constructorArgs.joinToString(", ")})"
+        val typeArgsSuffix =
+            if ('<' !in ctorPath) {
+                val structItem = sameFileLayoutIndex().structsByKtName[ctorBase]?.singleOrNull()
+                val structTypeParams =
+                    structItem
+                        ?.generics
+                        ?.params
+                        ?.toList()
+                        ?.filterIsInstance<GenericParam.TypeParam>()
+                        ?.map { rustTypeIdentToKotlin(it.ident.toString()) }
+                        .orEmpty()
+                val fieldTypes = inspector.structFieldSynTypesByType[ctorBase]?.values.orEmpty()
+                val hasErasedTypeParam =
+                    structTypeParams.isNotEmpty() &&
+                        structTypeParams.any { tp -> !fieldTypes.any { synTypeReferencesIdentOutsideErased(it, tp) } }
+                if (hasErasedTypeParam) {
+                    val explicitAngleArgs =
+                        (expr.path.segments.last()?.arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let { ty -> renderType(ty, selfTypeName) } }
+                            .orEmpty()
+                    val expectedArgs =
+                        currentExpectedParseTargetType
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.takeIf {
+                                it.substringBefore('<').substringAfterLast('.') == ctorBase && it.endsWith(">")
+                            }
+                            ?.let { target ->
+                                KotlinTokenWalker
+                                    .splitTopLevelCommaList(target.substringAfter('<').dropLast(1))
+                                    .map { it.trim() }
+                            }
+                            .orEmpty()
+                    val resolvedArgs =
+                        when {
+                            explicitAngleArgs.size == structTypeParams.size -> explicitAngleArgs
+                            expectedArgs.size == structTypeParams.size &&
+                                expectedArgs.none { it.isEmpty() || it == "*" || it == "Any?" || it == "CVoid" } -> expectedArgs
+                            structTypeParams.all { it in activeTypeParamNames } -> structTypeParams
+                            else -> emptyList()
+                        }
+                    if (resolvedArgs.isNotEmpty()) "<${resolvedArgs.joinToString(", ")}>" else ""
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        "$ctorPath$typeArgsSuffix(${constructorArgs.joinToString(", ")})"
     }
+}
+
+private fun synTypeReferencesIdentOutsideErased(
+    ty: SynType,
+    identKt: String,
+): Boolean {
+    var found = false
+    object : Visit() {
+        override fun visitType(t: SynType) {
+            if (found) return
+            when (t) {
+                is SynType.Ptr -> return
+                is SynType.Path -> {
+                    val last = t.path.segments.last()?.cleanIdent()
+                    if (last == "PhantomData" || last == "NonNull") return
+                }
+                else -> Unit
+            }
+            super.visitType(t)
+        }
+
+        override fun visitPath(p: Path) {
+            if (!found && p.segments.any { rustTypeIdentToKotlin(it.cleanIdent()) == identKt }) {
+                found = true
+            }
+            super.visitPath(p)
+        }
+    }.visitType(ty)
+    return found
 }
 
 internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
@@ -903,9 +987,11 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val prevTypedLocals = currentTypedLocals
     val prevTupleElemType = currentClosureTupleElemType
     val prevSingleParamType = currentClosureSingleParamType
+    val prevClosureInferredParamTypes = currentClosureInferredParamTypes
     val prevInLocalInit = inLocalInitializerPosition
     currentClosureTupleElemType = null
     currentClosureSingleParamType = null
+    currentClosureInferredParamTypes = emptyMap()
     currentLoopBreakLabel = null
     inLocalInitializerPosition = false
     val assignedLabel =
@@ -993,8 +1079,22 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             currentNullableLocals = currentNullableLocals - renderedParam
                         }
                     }
+                    renderedParam
+                } else {
+                    val inferredParamTy =
+                        if (renderedParam != null && ':' !in renderedParam) prevClosureInferredParamTypes[idx] else null
+                    if (inferredParamTy != null) {
+                        currentTypedLocals = currentTypedLocals + (renderedParam!! to inferredParamTy)
+                        if (inferredParamTy.endsWith("?")) {
+                            currentNullableLocals = currentNullableLocals + renderedParam
+                        } else {
+                            currentNullableLocals = currentNullableLocals - renderedParam
+                        }
+                        "$renderedParam: $inferredParamTy"
+                    } else {
+                        renderedParam
+                    }
                 }
-                renderedParam
             }
         scopeBuilder.scopeData.mutScope(scopeBuilder.topScopeId()).setParamCount(params.size)
         val body = expr.body
@@ -1063,6 +1163,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentTypedLocals = prevTypedLocals
         currentClosureTupleElemType = prevTupleElemType
         currentClosureSingleParamType = prevSingleParamType
+        currentClosureInferredParamTypes = prevClosureInferredParamTypes
         inLocalInitializerPosition = prevInLocalInit
     }
 }

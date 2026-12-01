@@ -2235,6 +2235,89 @@ internal fun KotlinJ2KEmitter.coerceExprViaConditionalTraitAdapterIfNeeded(
     }
 }
 
+internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
+    val parsed = curTy.asKotlinRenderedType() ?: return null
+    val ownerSimple = parsed.simpleName
+    if (ownerSimple.isEmpty()) return null
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        if (itemHasDocOnlyCfg(impl)) continue
+        if (impl.traitPath?.path?.lastIdentText() != "Deref") continue
+        val directOwner = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
+        if (directOwner != ownerSimple) continue
+        val selfAngle =
+            (unwrapSynType(impl.selfType) as? SynType.Path)
+                ?.path
+                ?.segments
+                ?.toList()
+                ?.lastOrNull()
+                ?.arguments as? PathArguments.AngleBracketed
+        val implTpNames = impl.generics.kotlinTypeParamNames().toSet()
+        val paramNames =
+            selfAngle
+                ?.args
+                ?.toList()
+                .orEmpty()
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .mapNotNull { tArg ->
+                    (unwrapSynType(tArg.type) as? SynType.Path)
+                        ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                        ?.path
+                        ?.lastCleanIdent()
+                        ?.let(::rustTypeIdentToKotlin)
+                        ?.takeIf { it in implTpNames }
+                }
+        val substMap = paramNames.zip(parsed.typeArgs).toMap()
+        val targetSyn =
+            impl.items
+                .filterIsInstance<ImplItem.AssocType>()
+                .firstOrNull { it.ident.toString().removePrefix("r#") == "Target" }
+                ?.ty
+                ?: impl.items
+                    .filterIsInstance<ImplItem.Fn>()
+                    .firstOrNull {
+                        it.sig.ident
+                            .toString()
+                            .removePrefix("r#") == "deref"
+                    }?.sig
+                    ?.output
+                    ?.let { (it as? ReturnType.TypeReturn)?.ty }
+                    ?.let { retSyn ->
+                        val r = unwrapSynType(retSyn)
+                        if (r is SynType.Reference) r.elem else r
+                    }
+        if (targetSyn != null) {
+            val prevSubst = substitutedTypeParamTypes
+            substitutedTypeParamTypes = prevSubst + substMap
+            val rendered =
+                try {
+                    renderType(targetSyn, curTy)
+                } finally {
+                    substitutedTypeParamTypes = prevSubst
+                }.removeSuffix("?").trim()
+            if (rendered.isNotEmpty() && !rendered.endsWith(".Target") && rendered != "Target") {
+                return rendered
+            }
+        }
+    }
+    val crateSpec =
+        scopedAbiKeysForRenderedType(curTy).firstNotNullOfOrNull { headerContext.crateDerefTargetSpecs[it] }
+            ?: headerContext.crateDerefTargetSpecs[ownerSimple]
+    if (crateSpec == null) {
+        if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
+            return "CStr"
+        }
+        return null
+    }
+    if (crateSpec.targetRenderedType.isEmpty()) return null
+    val substMap =
+        crateSpec.ownerTypeParams
+            .map { rustTypeIdentToKotlin(it) }
+            .zip(parsed.typeArgs)
+            .toMap()
+    return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
+}
+
 internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     sourceExpr: Expr,
     renderedExpr: String,
@@ -2285,95 +2368,16 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         }
     }
 
-    fun resolveDirectDerefTarget(curTy: String): String? {
-        val parsed = curTy.asKotlinRenderedType() ?: return null
-        val ownerSimple = parsed.simpleName
-        if (ownerSimple.isEmpty()) return null
-        for (item in file.items) {
-            val impl = item as? Item.Impl ?: continue
-            if (itemHasDocOnlyCfg(impl)) continue
-            if (impl.traitPath?.path?.lastIdentText() != "Deref") continue
-            val directOwner = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
-            if (directOwner != ownerSimple) continue
-            val selfAngle =
-                (unwrapSynType(impl.selfType) as? SynType.Path)
-                    ?.path
-                    ?.segments
-                    ?.toList()
-                    ?.lastOrNull()
-                    ?.arguments as? PathArguments.AngleBracketed
-            val implTpNames = impl.generics.kotlinTypeParamNames().toSet()
-            val paramNames =
-                selfAngle
-                    ?.args
-                    ?.toList()
-                    .orEmpty()
-                    .filterIsInstance<GenericArgument.TypeArg>()
-                    .mapNotNull { tArg ->
-                        (unwrapSynType(tArg.type) as? SynType.Path)
-                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
-                            ?.path
-                            ?.lastCleanIdent()
-                            ?.let(::rustTypeIdentToKotlin)
-                            ?.takeIf { it in implTpNames }
-                    }
-            val substMap = paramNames.zip(parsed.typeArgs).toMap()
-            val targetSyn =
-                impl.items
-                    .filterIsInstance<ImplItem.AssocType>()
-                    .firstOrNull { it.ident.toString().removePrefix("r#") == "Target" }
-                    ?.ty
-                    ?: impl.items
-                        .filterIsInstance<ImplItem.Fn>()
-                        .firstOrNull {
-                            it.sig.ident
-                                .toString()
-                                .removePrefix("r#") == "deref"
-                        }?.sig
-                        ?.output
-                        ?.let { (it as? ReturnType.TypeReturn)?.ty }
-                        ?.let { retSyn ->
-                            val r = unwrapSynType(retSyn)
-                            if (r is SynType.Reference) r.elem else r
-                        }
-            if (targetSyn != null) {
-                val prevSubst = substitutedTypeParamTypes
-                substitutedTypeParamTypes = prevSubst + substMap
-                val rendered =
-                    try {
-                        renderType(targetSyn, curTy)
-                    } finally {
-                        substitutedTypeParamTypes = prevSubst
-                    }.removeSuffix("?").trim()
-                if (rendered.isNotEmpty() && !rendered.endsWith(".Target") && rendered != "Target") {
-                    return rendered
-                }
-            }
-        }
-        val crateSpec =
-            scopedAbiKeysForRenderedType(curTy).firstNotNullOfOrNull { headerContext.crateDerefTargetSpecs[it] }
-                ?: headerContext.crateDerefTargetSpecs[ownerSimple]
-        if (crateSpec == null) {
-            if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
-                return "CStr"
-            }
-            return null
-        }
-        if (crateSpec.targetRenderedType.isEmpty()) return null
-        val substMap =
-            crateSpec.ownerTypeParams
-                .map { rustTypeIdentToKotlin(it) }
-                .zip(parsed.typeArgs)
-                .toMap()
-        return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
-    }
-
     var curTy =
         (
             currentTypedLocals[trimmedExpr]
                 ?: inferExprRenderedType(sourceExpr, selfTypeName)
                 ?: if (trimmedExpr == "this") selfTypeName else null
         )?.removeSuffix("?")?.trim() ?: return renderedExpr
+    if (curTy == "StringBuilder" && cleanExpected == "String") {
+        val atom = if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) renderedExpr else "($renderedExpr)"
+        return "$atom.toString()"
+    }
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
     val cleanCurTy = curTy.removePrefix("kotlin.").trim()
     val alreadyRenderedAsList =

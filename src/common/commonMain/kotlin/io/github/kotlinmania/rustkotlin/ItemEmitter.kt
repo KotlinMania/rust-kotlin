@@ -1214,12 +1214,13 @@ private class StructDeclarationEmitter(
             }
         val structAssocs = emitter.sourceAssociatedParameters(item.generics, typeName).map { it.associated }
         return emitter.withGenericParamScope(item.generics, extraTraitAssocs = structAssocs) {
-            val typeParams = emitter.renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics)
+            val typeParams = emitter.renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics, allowFnTypeBounds = true)
             val whereClause =
                 emitter.renderWhereClause(
                     item.generics.whereClause,
                     selfTypeName = selfTypeWithGenerics,
                     ownerGenerics = item.generics,
+                    allowFnTypeBounds = true,
                 )
             val superTraits = mutableListOf<String>()
             val extraMembers = mutableListOf<String>()
@@ -1958,7 +1959,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
         val namedEnumAssocs = sourceAssociatedParameters(item.generics, typeName).map { it.associated }
         val (typeParams, rawSuperTraits) =
             withGenericParamScope(item.generics, extraTypeParams = enumParamRenames.values + namedEnumAssocs) {
-                renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics) to
+                renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics, allowFnTypeBounds = true) to
                     renderDistinctSuperTraits(attachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public "))
             }
         val superTraits = rawSuperTraits.toMutableList()

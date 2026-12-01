@@ -196,6 +196,7 @@ internal class KotlinJ2KEmitter(
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
     internal var currentLocalClosureParamSynTypes: Map<String, List<SynType?>> = emptyMap()
+    internal var currentClosureInferredParamTypes: Map<Int, String> = emptyMap()
     internal var currentSourceParameterTypes: Map<String, SynType> = emptyMap()
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
