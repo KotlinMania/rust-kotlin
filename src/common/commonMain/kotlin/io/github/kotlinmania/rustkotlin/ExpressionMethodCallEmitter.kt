@@ -1836,7 +1836,6 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 unwrapMaybeUninitRenderedInner(recvType) != null ||
                 receiver in emitter.currentAddressableLocals.values
         val isPrimitiveArrayReceiver = recvOwnerSimple in PRIMITIVE_ARRAY_TYPES
-        val isStringAsPtrReceiver = method == "asPtr" && (recvType == "String" || recvType == "CharSequence")
         val isKnownSliceOrArrayType =
             recvType != null &&
                 (
@@ -1844,16 +1843,10 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         recvType.startsWith("MutableList<") ||
                         recvType.startsWith("Slice<") ||
                         isPrimitiveArrayReceiver ||
-                        isStringAsPtrReceiver ||
                         recvOwnerSimple?.endsWith("Slice") == true
                 )
         if (!isStorageOrMaybeUninit && !hasUserMethod && recvOwnerSimple !in NON_SLICE_CORE_OWNER_TYPES && (recvType == null || isKnownSliceOrArrayType)) {
-            val importPkg =
-                when {
-                    isPrimitiveArrayReceiver -> "mem"
-                    isStringAsPtrReceiver -> "str"
-                    else -> "slice"
-                }
+            val importPkg = if (isPrimitiveArrayReceiver) "mem" else "slice"
             registerCoreSubpkgImport(importPkg, method)
         }
     }
