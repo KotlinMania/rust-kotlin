@@ -20,6 +20,7 @@ import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.SynTypeList
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
@@ -27,6 +28,7 @@ import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
+import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Const
 import io.github.kotlinmania.syn.token.Mut
 import io.github.kotlinmania.syn.token.Star
@@ -1445,6 +1447,19 @@ private class SourceAstTypeInferrer(
             is Expr.Cast -> source.ty
             is Expr.Repeat -> inferInitializer(source.expr)?.let { SynType.Array(it, source.len) }
             is Expr.Array -> inferArrayLiteralInitializer(source, expression)
+            is Expr.Tuple -> {
+                val elemList = SynTypeList()
+                var allKnown = true
+                for (elem in source.elems.toList()) {
+                    val inferredElem = inferInitializer(elem)
+                    if (inferredElem == null) {
+                        allKnown = false
+                        break
+                    }
+                    elemList.push(inferredElem) { Comma.default() }
+                }
+                if (allKnown) SynType.Tuple(source.parenToken, elemList) else null
+            }
             is Expr.Lit -> inferLiteralInitializer(source.lit, expression)
             else -> null
         }
