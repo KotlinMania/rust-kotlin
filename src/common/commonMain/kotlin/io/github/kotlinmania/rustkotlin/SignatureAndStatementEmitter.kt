@@ -1751,9 +1751,11 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
     ownerSimple: String?,
     rawMethod: String,
 ): Triple<Signature, Block, Generics>? {
-    sameFileUniqueImplMethod(ownerSimple, rawMethod)?.let { (fnItem, generics) ->
-        return Triple(fnItem.sig, fnItem.block, generics)
-    }
+    sameFileUniqueImplMethod(ownerSimple, rawMethod)
+        ?.takeIf { it.first.sig.hasSelfReceiver() }
+        ?.let { (fnItem, generics) ->
+            return Triple(fnItem.sig, fnItem.block, generics)
+        }
     val traitMatches = mutableListOf<Triple<TraitItem.Fn, Item.Trait, Block>>()
     for (traitDecl in sameFileNestedItems(file.items).filterIsInstance<Item.Trait>()) {
         val fnItem =
@@ -1786,6 +1788,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     val start = calleeSig.ident.span().start()
     val key = "${calleeSig.ident.cleanIdent()}@${start.line}:${start.column}"
     if (!activeWitnessInspectionKeys.add(key)) return emptyList()
+    val prevTypeParamTraitBounds = currentTypeParamTraitBounds
     return try {
         val ownerParams = ownerGenerics?.params?.toList().orEmpty()
         val calleeParams = calleeSig.generics.params.toList()
@@ -1809,6 +1812,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
             extraOrderedTypeParams = lifted,
         )
     } finally {
+        currentTypeParamTraitBounds = prevTypeParamTraitBounds
         activeWitnessInspectionKeys.remove(key)
     }
 }
