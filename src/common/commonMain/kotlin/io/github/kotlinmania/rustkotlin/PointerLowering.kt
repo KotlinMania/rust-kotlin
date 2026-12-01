@@ -42,7 +42,7 @@ private fun synPtrType(
         elem,
     )
 
-private fun singleUnqualifiedPathIdent(type: SynType?): String? =
+internal fun singleUnqualifiedPathIdent(type: SynType?): String? =
     (type as? SynType.Path)
         ?.takeIf { it.qself == null && it.path.segments.size == 1 }
         ?.path

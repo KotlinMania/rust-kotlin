@@ -986,6 +986,7 @@ private class TypeParamWitnessAnalyzer(
                     val lastArgs =
                         (
                             b.path.segments
+                                .toList()
                                 .lastOrNull()
                                 ?.arguments as? PathArguments.AngleBracketed
                         )?.args?.toList().orEmpty()
@@ -1837,7 +1838,7 @@ internal fun extractAssocProjectionNameFromType(ty: SynType): String? {
     return if (lastRaw.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(lastRaw) else null
 }
 
-private fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
+internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
     liftedAssocs: List<String>,
     combinedParams: List<GenericParam>,
     activeWhereClauses: List<WhereClause>,
@@ -2037,8 +2038,12 @@ internal fun buildTraitBoundTypeSubstitutions(
             .filterIsInstance<GenericParam.TypeParam>()
             .map { it.ident.toString().removePrefix("r#") }
     val boundTypeArgs =
-        (boundPath.segments.lastOrNull()?.arguments as? PathArguments.AngleBracketed)
-            ?.args
+        (
+            boundPath.segments
+                .toList()
+                .lastOrNull()
+                ?.arguments as? PathArguments.AngleBracketed
+        )?.args
             ?.toList()
             .orEmpty()
             .filterIsInstance<GenericArgument.TypeArg>()

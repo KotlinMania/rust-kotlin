@@ -655,7 +655,7 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
                 val ptrExpr = renderExpr(inner, indent, selfTypeName)
-                return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.targetPointerWidth}L).readNative(($ptrExpr).rawAddress))"
+                return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
             }
             borrowedPlaceLocalName(inner)?.let { return it }
             renderBorrowedPlace(inner, indent, selfTypeName)?.let { return it }
