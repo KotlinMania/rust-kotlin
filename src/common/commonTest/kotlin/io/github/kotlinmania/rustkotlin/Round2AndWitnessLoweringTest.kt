@@ -1824,7 +1824,7 @@ class Round2AndWitnessLoweringTest {
 
             pub trait MessageReceiver {
                 fn send_message<A: EncodeArguments, R>(self, args: A) -> R {
-                    let _ = self;
+                    let _ = (self, A::ENCODINGS);
                     unsafe { A::invoke(args) }
                 }
             }
@@ -1865,12 +1865,13 @@ class Round2AndWitnessLoweringTest {
             use core::fmt;
             use core::marker::PhantomData;
 
+            pub trait Marker {}
             pub trait ImplementedBy<T: ?Sized> {
                 #[doc(hidden)]
                 const __INNER: ();
             }
             pub struct ProtocolObject<P: ?Sized>(PhantomData<P>);
-            impl<P: ?Sized> fmt::Debug for ProtocolObject<P> {
+            impl<P: ?Sized + Marker> fmt::Debug for ProtocolObject<P> {
                 fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result {
                     Ok(())
                 }
@@ -1881,12 +1882,14 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val meta =
             buildCrateRawAbiMetadataFromSources(
-                listOf(
-                    "encode.rs" to encodeRs,
-                    "receiver.rs" to receiverRs,
-                    "builder.rs" to builderRs,
-                    "protocol.rs" to protocolRs,
-                ),
+                sources =
+                    listOf(
+                        "encode.rs" to encodeRs,
+                        "receiver.rs" to receiverRs,
+                        "builder.rs" to builderRs,
+                        "protocol.rs" to protocolRs,
+                    ),
+                splitModuleRoots = true,
             )
         assertTrue(
             "Unit.ENCODINGS" in meta.companionExtensionSubpackages,

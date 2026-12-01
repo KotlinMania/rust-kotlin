@@ -1470,7 +1470,7 @@ private class CrateAbiSessionScanner(
                             item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) }
                         val hasAnyConst =
                             item.items.any { m -> m is ImplItem.Const && !implItemHasDocOnlyCfg(m) }
-                        if (hasAnyFn || hasAnyConst) {
+                        if (hasAnyFn || hasAnyConst || rawTrait != null) {
                             val cOwnerKt = resolveImplSelfTargetOwnerKt(item.selfType)
                             val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }
                             val selfPathSegs =

@@ -852,7 +852,7 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
                         ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
                         else -> null
                     }
-                if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else null
+                if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else extSubpkgs.singleOrNull()
             } else if (ownerSimple in inspector.declaredTypeNames) {
                 if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
             } else {
