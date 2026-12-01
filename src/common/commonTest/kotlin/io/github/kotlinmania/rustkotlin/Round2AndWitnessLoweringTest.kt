@@ -1904,6 +1904,8 @@ class Round2AndWitnessLoweringTest {
 
         val baseHeader =
             stdHeader.copy(
+                projectNamespace = "io.github.kotlinmania.crate",
+                rootProjectNamespace = "io.github.kotlinmania.crate",
                 crateSymbolSubpackages = meta.symbolSubpackages,
                 crateTraitDefaultlessAssocTypes = meta.traitDefaultlessAssocTypes,
                 crateTraitAstRegistryKey = meta.traitAstRegistryKey,
@@ -1919,7 +1921,7 @@ class Round2AndWitnessLoweringTest {
         val receiverKt =
             translateRustSourceToKotlin(
                 recognizeRust(receiverRs),
-                baseHeader.copy(filePackageSubpath = "receiver"),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.receiver"),
             )
         assertContains(receiverKt, "invokeAFn: (A) -> R")
         assertFalse("invokeAFn: (A) -> Any?" in receiverKt, "Propagated witness return type R should not erase to Any?:\n$receiverKt")
@@ -1929,7 +1931,7 @@ class Round2AndWitnessLoweringTest {
         val builderKt =
             translateRustSourceToKotlin(
                 recognizeRust(builderRs),
-                baseHeader.copy(filePackageSubpath = "builder"),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.builder"),
             )
         assertContains(builderKt, "encodingsArgsVal: Int")
         assertContains(builderKt, "this.inner.addMethod<F>(func, encodingsArgsVal)")
@@ -1937,7 +1939,7 @@ class Round2AndWitnessLoweringTest {
         val protocolKt =
             translateRustSourceToKotlin(
                 recognizeRust(protocolRs),
-                baseHeader.copy(filePackageSubpath = "protocol"),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.protocol"),
             )
         assertFalse("ImplementedBy" in protocolKt, "Expected #[doc(hidden)] unit-const marker bound suppressed:\n$protocolKt")
 
@@ -1959,7 +1961,7 @@ class Round2AndWitnessLoweringTest {
         val callerKt =
             translateRustSourceToKotlin(
                 recognizeRust(callerRs),
-                baseHeader.copy(filePackageSubpath = "caller"),
+                baseHeader.copy(packageName = "io.github.kotlinmania.crate.caller"),
             )
         assertContains(callerKt, "MyObj.ENCODING_REF")
         assertContains(callerKt, "import io.github.kotlinmania.crate.encode.ENCODINGS")
