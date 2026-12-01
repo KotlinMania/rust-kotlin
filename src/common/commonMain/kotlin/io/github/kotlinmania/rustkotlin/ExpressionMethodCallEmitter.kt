@@ -1301,9 +1301,34 @@ private object StringAsPtrMethodRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.cleanMethod != "as_ptr" || ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val recvTy = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim() ?: return null
-        if (recvTy != "String") return null
-        ctx.registerCoreSubpkgImport("mem", "asPtr")
-        return "${ctx.recvAtom}.encodeToByteArray().asPtr()"
+        return when (recvTy) {
+            "String" -> {
+                ctx.registerCoreSubpkgImport("mem", "asPtr")
+                "${ctx.recvAtom}.encodeToByteArray().asPtr()"
+            }
+            "ByteArray", "UByteArray" -> {
+                ctx.registerCoreSubpkgImport("mem", "asPtr")
+                "${ctx.recvAtom}.asPtr()"
+            }
+            else -> null
+        }
+    }
+}
+
+private object NullableOptionAsDerefRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.cleanMethod !in setOf("as_deref", "as_deref_mut") ||
+            ctx.nonUnitArgs.isNotEmpty() ||
+            ctx.expr.turbofish != null ||
+            ctx.emitter.hasDeclaredOptionEnum()
+        ) {
+            return null
+        }
+        val recvTy = ctx.inferredRecvTy?.trim() ?: return null
+        if (!recvTy.endsWith("?") || taggedOptionPayloadType(recvTy) != null) return null
+        val innerTy = recvTy.removeSuffix("?").trim()
+        if (innerTy.headKotlinTypePath() == "CString") return null
+        return ctx.emitter.resolveDirectDerefTarget(innerTy)?.let { "${ctx.recvAtom}?.deref()" }
     }
 }
 
@@ -1313,6 +1338,7 @@ private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
         StringAsPtrMethodRule,
         EarlyPrimitiveAndBitsMethodRule,
         TaggedOptionMethodRule,
+        NullableOptionAsDerefRule,
         DeclarativePreArgMethodRule,
         DisambiguatedTraitArgMethodCallRule,
         TryIntoStdlibIntegerMethodRule,
@@ -1993,20 +2019,21 @@ private fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
     rawMethod: String,
 ): Boolean {
     val recvKeys = (scopedAbiKeysForRenderedType(ownerSimple) + ownerSimple).distinct()
-    if (recvKeys.any { "$it.$methodKt" in headerContext.crateFnReturnTypes }) {
+    if (recvKeys.any { "$it.$methodKt" in headerContext.crateInstanceMethodKeys }) {
         return true
     }
-    if (headerContext.crateCrossFileTraitImpls.isEmpty()) return false
-    val traitSpecs =
+    val traitNames =
         (
-            recvKeys.flatMap { headerContext.crateCrossFileTraitImpls[it].orEmpty() } +
+            recvKeys.flatMap { headerContext.crateOwnerImplementedTraits[it].orEmpty() } +
+                recvKeys.flatMap { headerContext.crateCrossFileTraitImpls[it].orEmpty() }.map { it.traitSimpleName } +
                 headerContext.crateCrossFileTraitImpls.values
                     .flatten()
                     .filter { it.ownerSimpleName == ownerSimple }
+                    .map { it.traitSimpleName }
         ).distinct()
-    if (traitSpecs.isEmpty()) return false
+    if (traitNames.isEmpty()) return false
     val visited = hashSetOf<String>()
-    val queue = ArrayDeque(traitSpecs.map { it.traitSimpleName to (null as Path?) })
+    val queue = ArrayDeque(traitNames.map { it to (null as Path?) })
     while (queue.isNotEmpty()) {
         val (trName, trPath) = queue.removeFirst()
         if (!visited.add(trName)) continue

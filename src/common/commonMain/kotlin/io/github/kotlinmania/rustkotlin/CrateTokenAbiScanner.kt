@@ -72,6 +72,8 @@ internal data class CrateRawAbiMetadata(
     val companionExtensionSubpackages: Map<String, List<String>> = emptyMap(),
     val derefTargetSpecs: Map<String, CrateDerefTargetSpec> = emptyMap(),
     val fromImplPairs: Set<Pair<String, String>> = emptySet(),
+    val instanceMethodKeys: Set<String> = emptySet(),
+    val ownerImplementedTraits: Map<String, List<String>> = emptyMap(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -463,6 +465,8 @@ private class CrateAbiSessionScanner(
     private val companionExtensionSubpackages = linkedMapOf<String, MutableList<String>>()
     private val derefTargetSpecs = linkedMapOf<String, CrateDerefTargetSpec>()
     private val fromImplPairs = linkedSetOf<Pair<String, String>>()
+    private val instanceMethodKeys = linkedSetOf<String>()
+    private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
 
     private val cfgProfile = TranslationSession.cfgTargetProfile
     private val ptrWidth = cfgProfile.pointerWidth
@@ -604,6 +608,8 @@ private class CrateAbiSessionScanner(
             companionExtensionSubpackages = companionExtensionSubpackages,
             derefTargetSpecs = derefTargetSpecs,
             fromImplPairs = fromImplPairs,
+            instanceMethodKeys = instanceMethodKeys,
+            ownerImplementedTraits = ownerImplementedTraits.mapValues { (_, traits) -> traits.toList() },
         )
     }
 
@@ -1660,12 +1666,25 @@ private class CrateAbiSessionScanner(
                     is Item.Impl -> {
                         val implOwnerKt = extractUnwrappedNominalOwnerName(item.selfType)
                         if (implOwnerKt != null) {
+                            val implTraitKt = item.traitPath?.path?.lastKotlinTypeName()
+                            if (implTraitKt != null) {
+                                ownerImplementedTraits.getOrPut(implOwnerKt) { linkedSetOf() }.add(implTraitKt)
+                                if (curSubpkg.isNotEmpty()) {
+                                    ownerImplementedTraits.getOrPut("$curSubpkg.$implOwnerKt") { linkedSetOf() }.add(implTraitKt)
+                                }
+                            }
                             val ownerTps = extractGenericTypeParamsReferencedInSelfType(item.selfType, item.generics)
-                            for (implItem in item.items) {
-                                if (implItem !is ImplItem.Fn) continue
+
+                            fun recordImplFnMetadata(implItem: ImplItem.Fn) {
                                 val rawIdent = implItem.sig.ident.toString()
                                 val cleanRaw = rawIdent.removePrefix("r#")
                                 val ktFn = rustFunctionIdentToKotlin(rawIdent)
+                                if (implItem.sig.hasSelfReceiver()) {
+                                    instanceMethodKeys += "$implOwnerKt.$ktFn"
+                                    if (curSubpkg.isNotEmpty()) {
+                                        instanceMethodKeys += "$curSubpkg.$implOwnerKt.$ktFn"
+                                    }
+                                }
                                 val prependedOwner = if (!implItem.sig.hasSelfReceiver()) ownerTps else emptyList()
                                 val fnTps =
                                     implItem.sig.generics.params
@@ -1709,6 +1728,25 @@ private class CrateAbiSessionScanner(
                                     if (cleanRaw != ktFn) {
                                         fnGenericLiftingSpecs.putScopedAndSimpleIfMissing(curSubpkg, "$implOwnerKt.$cleanRaw", spec)
                                     }
+                                }
+                            }
+
+                            for (implItem in item.items) {
+                                when (implItem) {
+                                    is ImplItem.Fn -> recordImplFnMetadata(implItem)
+                                    is ImplItem.Macro -> {
+                                        val macName =
+                                            implItem.mac.path
+                                                .lastIdentText()
+                                                ?.removePrefix("r#")
+                                        if (macName != null && macName in activeRules().implExternMethodMacroRulesByName) {
+                                            SynAstFragmentParser
+                                                .parseNormalizedImplItems(rewriteBodylessExternFnSemisToEmptyBlocks(implItem.mac.tokens.clone()))
+                                                ?.filterIsInstance<ImplItem.Fn>()
+                                                ?.forEach(::recordImplFnMetadata)
+                                        }
+                                    }
+                                    else -> Unit
                                 }
                             }
                         }

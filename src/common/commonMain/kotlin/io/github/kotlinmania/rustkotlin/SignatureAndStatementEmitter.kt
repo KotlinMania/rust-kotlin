@@ -496,31 +496,87 @@ private fun extractPointeeRenderedFromKotlinType(renderedTy: String?): String? {
     return arg.takeIf { it.isNotEmpty() && it != "CVoid" && it != "*" && it != "Any?" }
 }
 
+private fun extractOuterPointerElemSynType(synTy: SynType?): SynType? {
+    var cur = synTy?.let(::unwrapSynType) ?: return null
+    while (cur is SynType.Reference) cur = unwrapSynType(cur.elem)
+    return when (cur) {
+        is SynType.Ptr -> cur.elem
+        is SynType.Path -> {
+            val last = cur.path.segments.last()
+            if (last?.cleanIdent() in setOf("NonNull", "PhantomData")) {
+                (last?.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.singleOrNull()
+                    ?.let { (it as? GenericArgument.TypeArg)?.type }
+            } else {
+                null
+            }
+        }
+        else -> null
+    }
+}
+
 private fun KotlinJ2KEmitter.extractPointeeRenderedFromSynType(
     synTy: SynType?,
     selfTypeName: String?,
 ): String? {
-    var cur = synTy?.let(::unwrapSynType) ?: return null
-    while (cur is SynType.Reference) cur = unwrapSynType(cur.elem)
-    val innerSyn: SynType? =
-        when (cur) {
-            is SynType.Ptr -> cur.elem
-            is SynType.Path -> {
-                val last = cur.path.segments.last()
-                if (last?.cleanIdent() in setOf("NonNull", "PhantomData")) {
-                    (last?.arguments as? PathArguments.AngleBracketed)
-                        ?.args
-                        ?.toList()
-                        ?.singleOrNull()
-                        ?.let { (it as? GenericArgument.TypeArg)?.type }
-                } else {
-                    null
-                }
-            }
-            else -> null
-        }
+    val innerSyn = extractOuterPointerElemSynType(synTy)
     val rendered = innerSyn?.let { renderType(it, selfTypeName).trim() } ?: return null
     return rendered.takeIf { it.isNotEmpty() && it != "CVoid" && it != "*" && it != "Any?" }
+}
+
+private fun KotlinJ2KEmitter.inferInnerPointerTargetSynType(
+    argExpr: Expr,
+    selfTypeName: String?,
+): SynType? {
+    val unwrapped = unwrapParenOrGroupExpr(unwrapTransparentCastExpr(argExpr))
+    when (unwrapped) {
+        is Expr.Unary -> {
+            if (unwrapped.op is UnOp.Deref) {
+                inferInnerPointerTargetSynType(unwrapped.expr, selfTypeName)
+                    ?.let(::extractOuterPointerElemSynType)
+                    ?.let { return it }
+            }
+        }
+        is Expr.MethodCall -> {
+            val rawMethod = unwrapped.method.toString().removePrefix("r#")
+            if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && unwrapped.args.isEmpty()) {
+                sourceInitializerType(unwrapped)?.let(::extractOuterPointerElemSynType)?.let { return it }
+                inferInnerPointerTargetSynType(unwrapped.receiver, selfTypeName)?.let { return it }
+            }
+        }
+        is Expr.Cast -> extractOuterPointerElemSynType(unwrapped.ty)?.let { return it }
+        is Expr.Path -> {
+            if (unwrapped.qself == null) {
+                unwrapped.path.segments.toList().singleOrNull()?.let { seg ->
+                    val raw = seg.cleanIdent()
+                    val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                    currentSourceParameterTypes[localKt]?.let(::extractOuterPointerElemSynType)?.let { return it }
+                }
+            }
+        }
+        is Expr.Field -> {
+            val owner = inferExprRenderedType(unwrapped.base, selfTypeName)?.headKotlinTypePath()
+            if (!owner.isNullOrEmpty()) {
+                val fieldKtName =
+                    when (val m = unwrapped.member) {
+                        is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
+                        is Member.Unnamed ->
+                            tupleFieldPropertyName(
+                                m.index.index.toInt(),
+                                inspector.tupleStructArityByType[owner] ?: 1,
+                            )
+                    }
+                inspector.structFieldSynTypesByType[owner]
+                    ?.get(fieldKtName)
+                    ?.let(::extractOuterPointerElemSynType)
+                    ?.let { return it }
+            }
+        }
+        else -> Unit
+    }
+    return sourceInitializerType(unwrapped)?.let(::extractOuterPointerElemSynType)
 }
 
 private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
@@ -529,6 +585,13 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
 ): String? {
     val unwrapped = unwrapParenOrGroupExpr(unwrapTransparentCastExpr(argExpr))
     when (unwrapped) {
+        is Expr.Unary -> {
+            if (unwrapped.op is UnOp.Deref) {
+                inferInnerPointerTargetSynType(unwrapped.expr, selfTypeName)
+                    ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
+                    ?.let { return it }
+            }
+        }
         is Expr.MethodCall -> {
             val rawMethod = unwrapped.method.toString().removePrefix("r#")
             if (rawMethod in setOf("cast", "cast_mut", "cast_const") && unwrapped.args.isEmpty()) {
@@ -786,12 +849,7 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
         rawArgs.size == spec.valueArity
     ) {
         val inferredByFormal = linkedMapOf<String, String>()
-        for ((paramIdx, formalTp) in spec.strippedPointerParamTypeParams) {
-            val argExpr = rawArgs.getOrNull(paramIdx) ?: continue
-            val renderedInner = inferErasedPointerPointeeRenderedType(argExpr, selfTypeName) ?: continue
-            inferredByFormal[formalTp] = renderedInner
-        }
-        if (inferredByFormal.size < spec.formalTypeParams.size && spec.formalTypeParams.size == 1) {
+        if (spec.formalTypeParams.size == 1) {
             val singleFormal = spec.formalTypeParams.single()
             val ownerSimple =
                 if ('.' in plainCalleeBase) {
@@ -812,6 +870,12 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                     inferredByFormal[singleFormal] = fallbackArg
                 }
             }
+        }
+        for ((paramIdx, formalTp) in spec.strippedPointerParamTypeParams) {
+            if (formalTp in inferredByFormal) continue
+            val argExpr = rawArgs.getOrNull(paramIdx) ?: continue
+            val renderedInner = inferErasedPointerPointeeRenderedType(argExpr, selfTypeName) ?: continue
+            inferredByFormal[formalTp] = renderedInner
         }
         if (inferredByFormal.size == spec.formalTypeParams.size) {
             val formalArgs = spec.formalTypeParams.mapNotNull(inferredByFormal::get)

@@ -384,8 +384,16 @@ internal class CallLoweringContext(
                 ?: if (isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx)) {
                     "CONST_PTR"
                 } else {
-                    (paramSynTy?.let(::unwrapSynType) as? SynType.Ptr)?.let {
-                        if (it.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                    val unwrappedParam = paramSynTy?.let(::unwrapSynType)
+                    when {
+                        unwrappedParam is SynType.Ptr ->
+                            if (unwrappedParam.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+                        else ->
+                            when (paramSynTy?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }) {
+                                "MutPtr" -> "MUT_PTR"
+                                "ConstPtr" -> "CONST_PTR"
+                                else -> null
+                            }
                     }
                 }
         val coerced =

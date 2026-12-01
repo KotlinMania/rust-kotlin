@@ -1390,6 +1390,7 @@ class Round2AndWitnessLoweringTest {
         val headerWithCrossFileMethod =
             stdHeader.copy(
                 crateFnReturnTypes = mapOf("Wrapper.isKindOf" to "Boolean"),
+                crateInstanceMethodKeys = setOf("Wrapper.isKindOf"),
                 crateDerefTargetSpecs =
                     mapOf(
                         "Wrapper" to CrateDerefTargetSpec(targetRenderedType = "Inner"),
@@ -1445,5 +1446,115 @@ class Round2AndWitnessLoweringTest {
         assertFalse("w.deref().isKindOf()" in kt, "Cross-file direct method should not insert .deref():\n$kt")
         assertFalse("Result.Ok(Unit)" in kt, "Ok(()) inside fmt closure should lower to Unit:\n$kt")
         assertFalse("Result.success(Unit)" in kt, "Ok(()) inside fmt closure should lower to Unit:\n$kt")
+    }
+
+    @Test
+    fun batch2hInstanceMethodTraitsExpectedTargetTransmuteAsPtrAndOptionAsDeref() {
+        val header =
+            stdHeader.copy(
+                crateFnReturnTypes = mapOf("Retained.retain" to "Retained<T>?"),
+                crateOwnerImplementedTraits = mapOf("Holder" to listOf("Proto")),
+                crateDerefTargetSpecs =
+                    mapOf(
+                        "Holder" to CrateDerefTargetSpec(targetRenderedType = "Inner"),
+                        "Retained" to CrateDerefTargetSpec(ownerTypeParams = listOf("T"), targetRenderedType = "T"),
+                    ),
+            )
+        val rust =
+            """
+            use core::ffi::c_void;
+            use core::marker::PhantomData;
+            use core::ops::Deref;
+            use core::ptr::NonNull;
+
+            pub trait Message {
+                fn retain(&self) -> Retained<Self>;
+            }
+
+            pub struct Retained<T: ?Sized>(NonNull<T>, PhantomData<T>);
+            impl<T: ?Sized + Message> Retained<T> {
+                pub unsafe fn retain(ptr: *mut T) -> Option<Self> {
+                    if ptr.is_null() { None } else { todo!() }
+                }
+                pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
+                    if ptr.is_null() { None } else { todo!() }
+                }
+            }
+            impl<T: ?Sized> Deref for Retained<T> {
+                type Target = T;
+                fn deref(&self) -> &T { todo!() }
+            }
+            impl<T: Message> Clone for Retained<T> {
+                fn clone(&self) -> Self {
+                    self.deref().retain()
+                }
+            }
+
+            pub struct Weak<T: ?Sized>(*mut *mut c_void, PhantomData<T>);
+            impl<T: ?Sized + Message> Weak<T> {
+                pub fn load(&self) -> Option<Retained<T>> {
+                    let obj: *mut c_void = core::ptr::null_mut();
+                    unsafe { Retained::from_raw(obj.cast()) }
+                }
+            }
+
+            pub struct Writeback<T: Message> {
+                ptr: NonNull<*mut T>,
+            }
+            impl<T: Message> Writeback<T> {
+                pub fn drop_like(&mut self) {
+                    let _new: Option<Retained<T>> = unsafe { Retained::retain(*self.ptr.as_ptr()) };
+                }
+            }
+
+            pub trait Proto {
+                fn is_kind(&self) -> bool;
+            }
+            pub struct Inner;
+            impl Inner {
+                pub fn is_kind(&self) -> bool { false }
+            }
+            pub struct Holder(Inner);
+            impl Deref for Holder {
+                type Target = Inner;
+                fn deref(&self) -> &Self::Target { &self.0 }
+            }
+            impl Proto for Holder {
+                fn is_kind(&self) -> bool { true }
+            }
+
+            pub fn check_holder(h: &Holder) -> bool {
+                h.is_kind()
+            }
+
+            pub unsafe fn call_transmuted(raw_ptr: *mut c_void, a: *mut c_void, b: *mut c_void) -> bool {
+                let fn_ptr = {
+                    core::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *const c_void) -> u8>(raw_ptr)
+                };
+                fn_ptr(a, b) != 0
+            }
+
+            pub fn byte_str_ptr() -> *const u8 {
+                b"kCFAllocatorNull\0".as_ptr()
+            }
+
+            pub struct NSObject;
+            fn nsstring_to_str(_obj: &NSObject) -> &str {
+                "ok"
+            }
+            pub fn option_as_deref_map(name: Option<Retained<NSObject>>) -> alloc::string::String {
+                let s = name.as_deref().map(|n| nsstring_to_str(n));
+                alloc::string::String::from(s.unwrap_or_default())
+            }
+            """.trimIndent()
+        val kt = translateRustSourceToKotlin(recognizeRust(rust), header)
+        assertContains(kt, "this.deref().retain()")
+        assertContains(kt, "Retained.fromRaw<T>(obj.cast())")
+        assertContains(kt, "Retained.retain<T>(this.ptr.asPtr())")
+        assertContains(kt, "h.isKind()")
+        assertFalse("h.deref().isKind()" in kt, "Trait method on Holder should not insert .deref():\n$kt")
+        assertContains(kt, "fnPtr(a, b.asConstPtr()) != 0u.toUByte()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.asPtr")
+        assertContains(kt, "?.deref()?.let")
     }
 }

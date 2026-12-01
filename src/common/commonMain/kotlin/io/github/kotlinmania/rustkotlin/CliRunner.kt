@@ -1298,6 +1298,8 @@ private fun executeTranslate(
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateFromImplPairs = crateMetadata.fromImplPairs,
+                crateInstanceMethodKeys = crateMetadata.instanceMethodKeys,
+                crateOwnerImplementedTraits = crateMetadata.ownerImplementedTraits,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,

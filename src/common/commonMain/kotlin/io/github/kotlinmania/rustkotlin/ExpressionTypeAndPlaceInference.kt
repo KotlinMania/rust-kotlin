@@ -591,6 +591,13 @@ private class ExprTypeInferenceEngine(
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
             }
+            is Expr.Lit ->
+                when (expr.lit) {
+                    is Lit.Str -> "String"
+                    is Lit.ByteStr -> "ByteArray"
+                    is Lit.Bool -> "Boolean"
+                    else -> null
+                }
             is Expr.Tuple -> inferTupleType(expr)
             is Expr.Closure -> inferClosureType(expr)
             is Expr.Array -> {
@@ -970,6 +977,9 @@ private class ExprTypeInferenceEngine(
             segs.size == 1 -> {
                 val raw = segs[0].cleanIdent()
                 when {
+                    raw in setOf("transmute", "transmute_copy", "transmute_unchecked") &&
+                        raw !in inspector.declaredTopLevelFnRawNames ->
+                        extractTransmuteReturnType(segs[0])
                     raw == "Self" -> selfTypeName?.headKotlinTypePath()
                     scopeBuilder.resolveLocalKotlinName(raw) != null -> {
                         val localKt = scopeBuilder.resolveLocalKotlinName(raw)!!
@@ -1001,6 +1011,16 @@ private class ExprTypeInferenceEngine(
         }
     }
 
+    private fun extractTransmuteReturnType(seg: PathSegment): String? =
+        (seg.arguments as? PathArguments.AngleBracketed)
+            ?.args
+            ?.toList()
+            ?.filterIsInstance<GenericArgument.TypeArg>()
+            ?.lastOrNull()
+            ?.type
+            ?.takeUnless { it is SynType.Infer }
+            ?.let { emitter.renderType(it, selfTypeName) }
+
     private fun inferMultiSegmentCallType(segs: List<PathSegment>): String? {
         val penultSeg = segs[segs.size - 2]
         val lastSeg = segs[segs.size - 1]
@@ -1015,6 +1035,10 @@ private class ExprTypeInferenceEngine(
                 .map { emitter.renderType(it.type, selfTypeName) }
         val isFactoryCtor = lastRaw == "new" || lastRaw == "with_capacity" || lastRaw == "from"
         when {
+            penultRaw == "mem" &&
+                lastRaw in setOf("transmute", "transmute_copy", "transmute_unchecked") &&
+                lastRaw !in inspector.declaredTopLevelFnRawNames ->
+                return extractTransmuteReturnType(lastSeg)
             penultRaw == "ptr" && lastRaw == "null_mut" && "null_mut" !in inspector.declaredTopLevelFnRawNames -> return "MutPtr"
             penultRaw == "ptr" && lastRaw == "null" && "null" !in inspector.declaredTopLevelFnRawNames -> return "ConstPtr"
             penultRaw == "String" && isFactoryCtor && "String" !in inspector.declaredTypeNames -> return "String"
@@ -1138,6 +1162,13 @@ private class ExprTypeInferenceEngine(
                         return taggedPayload
                     (rawMethod == "or" || rawMethod == "or_else" || rawMethod == "xor" || rawMethod == "filter") && expr.args.size == 1 ->
                         return optRecvTy
+                    (rawMethod == "as_deref" || rawMethod == "as_deref_mut") && expr.args.isEmpty() -> {
+                        val derefTarget =
+                            emitter
+                                .resolveDirectDerefTarget(taggedPayload)
+                                ?.takeIf { taggedPayload.headKotlinTypePath() != "CString" }
+                        return if (derefTarget != null) "${emitter.peekSourceOptionName()}<$derefTarget>" else optRecvTy
+                    }
                     (rawMethod in OPTION_ZERO_ARG_IDENTITY_METHODS || rawMethod == "take") && expr.args.isEmpty() ->
                         return optRecvTy
                     rawMethod == "replace" && expr.args.size == 1 ->
@@ -1173,6 +1204,14 @@ private class ExprTypeInferenceEngine(
                 when {
                     (rawMethod == "or" || rawMethod == "or_else" || rawMethod == "filter") && expr.args.size == 1 ->
                         return optRecvTy ?: "Any?"
+                    (rawMethod == "as_deref" || rawMethod == "as_deref_mut") && expr.args.isEmpty() -> {
+                        val innerTy = optRecvTy?.removeSuffix("?")?.trim()
+                        val derefTarget =
+                            innerTy
+                                ?.let { emitter.resolveDirectDerefTarget(it) }
+                                ?.takeIf { innerTy.headKotlinTypePath() != "CString" }
+                        return if (derefTarget != null) "$derefTarget?" else (optRecvTy ?: "Any?")
+                    }
                     rawMethod in OPTION_ZERO_ARG_IDENTITY_METHODS && expr.args.isEmpty() ->
                         return optRecvTy ?: "Any?"
                     rawMethod == "flatten" && expr.args.isEmpty() ->
