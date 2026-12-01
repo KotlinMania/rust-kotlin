@@ -2318,6 +2318,31 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
 }
 
+private fun substituteTypeParamsLexical(
+    rendered: String,
+    substMap: Map<String, String>,
+): String {
+    if (substMap.isEmpty()) return rendered
+    val tokens = KotlinTokenWalker(rendered).tokens
+    if (tokens.isEmpty()) return rendered
+    val sb = StringBuilder(rendered.length)
+    var cursor = 0
+    for (i in tokens.indices) {
+        val tok = tokens[i]
+        if (tok.start > cursor) sb.append(rendered, cursor, tok.start)
+        val prev = tokens.getOrNull(i - 1)
+        val isMember = prev is KotlinLexToken.Punct && prev.ch == '.'
+        if (!isMember && tok is KotlinLexToken.Ident && tok.rawText in substMap) {
+            sb.append(substMap[tok.rawText])
+        } else {
+            sb.append(rendered, tok.start, tok.end)
+        }
+        cursor = tok.end
+    }
+    if (cursor < rendered.length) sb.append(rendered, cursor, rendered.length)
+    return sb.toString()
+}
+
 internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     sourceExpr: Expr,
     renderedExpr: String,
@@ -2331,31 +2356,6 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     if (currentEnclosingFunctionName == "deref" && renderedExpr == "this") return renderedExpr
     val trimmedExpr = renderedExpr.trim()
     if (trimmedExpr == "null" || trimmedExpr.startsWith("error(") || trimmedExpr.startsWith("\"")) return renderedExpr
-
-    fun substituteTypeParamsLexical(
-        rendered: String,
-        substMap: Map<String, String>,
-    ): String {
-        if (substMap.isEmpty()) return rendered
-        val tokens = KotlinTokenWalker(rendered).tokens
-        if (tokens.isEmpty()) return rendered
-        val sb = StringBuilder(rendered.length)
-        var cursor = 0
-        for (i in tokens.indices) {
-            val tok = tokens[i]
-            if (tok.start > cursor) sb.append(rendered, cursor, tok.start)
-            val prev = tokens.getOrNull(i - 1)
-            val isMember = prev is KotlinLexToken.Punct && prev.ch == '.'
-            if (!isMember && tok is KotlinLexToken.Ident && tok.rawText in substMap) {
-                sb.append(substMap[tok.rawText])
-            } else {
-                sb.append(rendered, tok.start, tok.end)
-            }
-            cursor = tok.end
-        }
-        if (cursor < rendered.length) sb.append(rendered, cursor, rendered.length)
-        return sb.toString()
-    }
 
     fun matchesExpectedDerefTarget(candTy: String): Boolean {
         val cand = candTy.removeSuffix("?").trim().asKotlinRenderedType() ?: return false

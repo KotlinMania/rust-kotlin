@@ -923,7 +923,7 @@ private fun synTypeReferencesIdentOutsideErased(
         }
 
         override fun visitPath(p: Path) {
-            if (!found && p.segments.any { rustTypeIdentToKotlin(it.cleanIdent()) == identKt }) {
+            if (!found && p.segments.toList().any { rustTypeIdentToKotlin(it.cleanIdent()) == identKt }) {
                 found = true
             }
             super.visitPath(p)
