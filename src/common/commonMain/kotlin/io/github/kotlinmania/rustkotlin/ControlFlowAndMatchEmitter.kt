@@ -145,7 +145,7 @@ internal abstract class MatchPatternTraversal(
         if (bypassCast) {
             subjectText
         } else {
-            "($subjectText as ${emitter.parameterizedVariantCastType(variantType)})"
+            "($subjectText as ${emitter.parameterizedVariantCastType(variantType, subjectText, selfTypeName)})"
         }
 
     protected fun renderPathMatchCondition(
@@ -967,7 +967,7 @@ internal class MatchArmBindingExtractor(
             return extractResultOrControlFlowPayload(elems[0], subjectText, indent, subjectAlreadySmartCast, coreResultInfo)
         }
         val variantType = qualifiedVariantType(pat.path, subjectText)
-        val castVariantType = emitter.parameterizedVariantCastType(variantType)
+        val castVariantType = emitter.parameterizedVariantCastType(variantType, subjectText, selfTypeName)
         val variantFieldTys =
             emitter.inspector.enumVariantFieldTypes[variantType]
                 ?: emitter.inspector.enumVariantFieldTypes[variantType.substringAfterLast('.')]
@@ -2135,11 +2135,27 @@ internal fun KotlinJ2KEmitter.starProjectedVariantIsType(variantType: String): S
     return parsed.withStarProjection(lookupEnumVariantTypeArity(variantType))
 }
 
-internal fun KotlinJ2KEmitter.parameterizedVariantCastType(variantType: String): String {
+internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
+    variantType: String,
+    subjectText: String? = null,
+    selfTypeName: String? = null,
+): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
     val tps = inspector.enumTypeParamsByVariant[variantType] ?: inspector.enumTypeParamsByVariant[parsed.simpleName]
     if (!tps.isNullOrEmpty()) {
+        val scrutineeParsed =
+            subjectText
+                ?.let { resolveScrutineeRenderedType(it, selfTypeName, fallbackToSelf = false) }
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+        if (scrutineeParsed != null &&
+            scrutineeParsed.typeArgs.size == tps.size &&
+            scrutineeParsed.typeArgs.none { it == "*" }
+        ) {
+            return "${parsed.headPath}<${scrutineeParsed.typeArgs.joinToString(", ")}>"
+        }
         val args = if (tps.all { it in activeTypeParamNames }) tps else List(tps.size) { "*" }
         return "${parsed.headPath}<${args.joinToString(", ")}>"
     }

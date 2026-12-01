@@ -389,4 +389,122 @@ class BatchTransliterationDefectsTest {
         assertContains(pyo3Kt, ": PyClassObjectBase<ImmutableClass, Unit, ImmutableClass, MutableClass>")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(pyo3Kt, "PycellImpl.kt")
     }
+
+    @Test
+    fun preservesReceiverMethodTraitBoundsAndEmitsBuiltinCompanionConsts() {
+        val convertSource =
+            """
+            pub trait ConvertArgument {
+                type __Inner;
+                type __WritebackOnDrop;
+                fn __into_argument(self) -> (Self::__Inner, Self::__WritebackOnDrop);
+            }
+            impl ConvertArgument for bool {
+                type __Inner = i8;
+                type __WritebackOnDrop = ();
+                fn __into_argument(self) -> (Self::__Inner, Self::__WritebackOnDrop) {
+                    (if self { 1 } else { 0 }, ())
+                }
+            }
+            pub trait ConvertArguments {
+                type __Inner;
+                type __WritebackOnDrop;
+                fn __into_arguments(self) -> (Self::__Inner, Self::__WritebackOnDrop);
+            }
+            impl<A: ConvertArgument, B: ConvertArgument> ConvertArguments for (A, B) {
+                type __Inner = (A::__Inner, B::__Inner);
+                type __WritebackOnDrop = (A::__WritebackOnDrop, B::__WritebackOnDrop);
+                fn __into_arguments(self) -> (Self::__Inner, Self::__WritebackOnDrop) {
+                    let (a, b) = self;
+                    let a = a.__into_argument();
+                    let b = b.__into_argument();
+                    ((a.0, b.0), (a.1, b.1))
+                }
+            }
+            """.trimIndent()
+        val convertKt =
+            renderSingleKotlinFile(
+                convertSource,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.sample",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(convertKt, "A : ConvertArgument<Inner, WritebackOnDrop>")
+        assertContains(convertKt, "B : ConvertArgument<Inner, WritebackOnDrop>")
+
+        val encodeSource =
+            """
+            pub enum Encoding {
+                Short,
+                LongLong,
+                Pointer(&'static Encoding),
+            }
+            pub trait Encode {
+                const ENCODING: Encoding;
+            }
+            pub trait RefEncode {
+                const ENCODING_REF: Encoding;
+            }
+            impl Encode for i16 {
+                const ENCODING: Encoding = Encoding::Short;
+            }
+            impl Encode for i64 {
+                const ENCODING: Encoding = Encoding::LongLong;
+            }
+            impl Encode for isize {
+                const ENCODING: Encoding = i64::ENCODING;
+            }
+            impl RefEncode for i16 {
+                const ENCODING_REF: Encoding = Encoding::Pointer(&i16::ENCODING);
+            }
+            """.trimIndent()
+        val encodeKt =
+            renderSingleKotlinFile(
+                encodeSource,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.sample",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(encodeKt, "public val Short.Companion.ENCODING: Encoding get() = Encoding.Short")
+        assertContains(encodeKt, "public val Long.Companion.ENCODING: Encoding get() = Encoding.LongLong")
+        assertContains(encodeKt, "public val Short.Companion.ENCODING_REF: Encoding get() = Encoding.Pointer(Short.ENCODING)")
+        assertFalse(encodeKt.contains("ENCODING1"))
+
+        val helperVariantSource =
+            """
+            pub enum Helper<E> {
+                BitField(u8, Option<(i64, E)>),
+                Indirection(E),
+            }
+            pub trait EncodingType: Sized {
+                fn helper(&self) -> Helper<Self>;
+            }
+            pub fn compare<E1: EncodingType, E2: EncodingType>(enc1: &E1, enc2: &E2) -> bool {
+                match (enc1.helper(), enc2.helper()) {
+                    (Helper::BitField(s1, Some((o1, t1))), Helper::BitField(s2, Some((o2, t2)))) => {
+                        s1 == s2 && o1 == o2 && compare(&t1, &t2)
+                    }
+                    (Helper::Indirection(t1), Helper::Indirection(t2)) => compare(&t1, &t2),
+                    _ => false,
+                }
+            }
+            """.trimIndent()
+        val helperKt =
+            renderSingleKotlinFile(
+                helperVariantSource,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.sample",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(helperKt, "as Helper.BitField<E1>")
+        assertContains(helperKt, "as Helper.BitField<E2>")
+        assertContains(helperKt, "as Helper.Indirection<E1>")
+        assertContains(helperKt, "as Helper.Indirection<E2>")
+    }
 }

@@ -489,6 +489,25 @@ private class CrateAbiSessionScanner(
         )
     }
 
+    private fun resolveRelativeTokenSubpkg(
+        baseSubpkg: String,
+        prefixSegments: List<String>,
+    ): String {
+        val segs = if (baseSubpkg.isEmpty()) mutableListOf() else baseSubpkg.split('.').toMutableList()
+        for (raw in prefixSegments) {
+            when (raw) {
+                "crate" -> segs.clear()
+                "self" -> {}
+                "super" -> if (segs.isNotEmpty()) segs.removeLast()
+                else -> {
+                    val ktSeg = rustModuleIdentToKotlin(raw.replace('-', '_'))
+                    if (ktSeg.isNotEmpty()) segs += ktSeg
+                }
+            }
+        }
+        return segs.joinToString(".")
+    }
+
     private fun resolveTransparentNewtypes(): Map<String, String> {
         val out = linkedMapOf<String, String>()
         for (decl in transparentNewtypeDecls) {
@@ -502,9 +521,21 @@ private class CrateAbiSessionScanner(
                     else -> {
                         val leaf = fSlice.simplePathLeafIdent()
                         val ktLeaf = leaf?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = rawAbiMode) }
+                        val targetSubpkg =
+                            if (headIdents.size > 1) {
+                                resolveRelativeTokenSubpkg(decl.subpkg, headIdents.dropLast(1))
+                            } else {
+                                null
+                            }
                         val ptrAlias =
                             ktLeaf?.let { k ->
-                                if (decl.subpkg.isNotEmpty()) pointerAliases["${decl.subpkg}.$k"] ?: pointerAliases[k] else pointerAliases[k]
+                                val targetAlias =
+                                    if (targetSubpkg != null) {
+                                        if (targetSubpkg.isEmpty()) pointerAliases[k] else pointerAliases["$targetSubpkg.$k"]
+                                    } else {
+                                        null
+                                    }
+                                targetAlias ?: if (decl.subpkg.isNotEmpty()) pointerAliases["${decl.subpkg}.$k"] ?: pointerAliases[k] else pointerAliases[k]
                             }
                         if (ptrAlias != null) {
                             "${decl.fieldKtName}:OPAQUE_PTR:${if (ptrAlias.first) "MUT_PTR" else "CONST_PTR"}"
@@ -920,6 +951,7 @@ private class CrateAbiSessionScanner(
             if (insideExternBlock && firstCh == '*') return "OPAQUE_PTR"
             return null
         }
+        val pathIdents = cursor.extractLeadingPathIdents(0).first
         val leaf = cursor.simplePathLeafIdent() ?: return null
         if ((0 until cursor.size).any { cursor.punctCharAt(it) == '<' }) return null
         when (leaf) {
@@ -929,6 +961,12 @@ private class CrateAbiSessionScanner(
         (SCANNER_RUST_TO_SCALAR_KIND[leaf] ?: SCANNER_C_ALIAS_TO_SCALAR_KIND[leaf])?.let { return it }
         val ktIdent = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
         val scopedKey = if (subpkg.isEmpty()) ktIdent else "$subpkg.$ktIdent"
+        if (pathIdents.size > 1) {
+            val targetSubpkg = resolveRelativeTokenSubpkg(subpkg, pathIdents.dropLast(1))
+            val targetScopedKey = if (targetSubpkg.isEmpty()) ktIdent else "$targetSubpkg.$ktIdent"
+            numericKinds[targetScopedKey]?.let { return it }
+            if (aliasDefaults[targetScopedKey] == "false") return "BOOL"
+        }
         numericKinds[scopedKey]?.let { return it }
         numericKinds[ktIdent]?.let { return it }
         if ((aliasDefaults[scopedKey] ?: aliasDefaults[ktIdent]) == "false") return "BOOL"

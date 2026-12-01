@@ -17,6 +17,7 @@ import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.Visibility
@@ -1271,7 +1272,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES }
         if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.AngleBracketed) {
             renderStdlibGenericType(ctx, emitter, rawName, rawSegments)?.let { return it }
-        } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames) {
+        } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && rawName !in emitter.inspector.declaredTypeNames) {
             return "List<*>"
         }
 
@@ -1309,7 +1310,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 return "RustChar"
             }
         }
-        if (rawName == "AnyObject" && rawName in emitter.inspector.declaredTypeNames) return null
+        if (rawName == "AnyObject" && emitter.isDeclaredInCurrentFileOrCrate(rawName)) return null
         builtinScalarMap[rawName]?.let { return emitter.kotlinBuiltinTypeName(it) }
         if (rawName == "c_void" &&
             !emitter.headerContext.rawAbiMode &&
@@ -1341,6 +1342,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         }
         val segmentIdents = rawSegments.map { it.ident.toString() }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val crateDeclaredTypes = emitter.headerContext.crateSymbolSubpackages.keys
         for (rule in activeRules().typeRulesByName[rawName].orEmpty()) {
             val rendered =
                 rule.tryMatchAndRender(
@@ -1348,6 +1350,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                     segmentIdents = segmentIdents,
                     typeArgs = typeArgs,
                     declaredTypeNames = emitter.inspector.declaredTypeNames,
+                    crateDeclaredTypes = crateDeclaredTypes,
                     coreNs = coreNs,
                     onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
                 )
@@ -1385,6 +1388,10 @@ private val EARLY_TYPE_PATH_RULES: List<TypePathLoweringRule> =
         StdlibFmtAndFfiTypePathRule,
         StdlibResultTypePathRule,
     )
+
+internal fun KotlinJ2KEmitter.isDeclaredInCurrentFileOrCrate(rawName: String): Boolean =
+    rawName in inspector.declaredTypeNames ||
+        rustTypeIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
 
 internal fun KotlinJ2KEmitter.renderPathAsType(path: Path, selfTypeName: String?): String {
     val rawSegments = path.segments.toList()
@@ -1628,6 +1635,10 @@ internal class TypeParameterClauseEmitter(
 
     private fun isFixedScalarCodecAssocTrait(last: String, ktTrait: String, boundPath: Path): Boolean {
         if (emitter.lookupTraitDefaultlessAssocTypes(ktTrait, boundPath).isEmpty()) return false
+        val traitDecl = emitter.lookupDeclaredTraitAst(ktTrait, boundPath)
+        if (traitDecl != null && traitDecl.items.any { it is TraitItem.Fn && it.sig.hasSelfReceiver() }) {
+            return false
+        }
         return sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { implItem ->
             val traitPath = implItem.traitPath?.path
             val traitSegs = traitPath?.segments?.toList()

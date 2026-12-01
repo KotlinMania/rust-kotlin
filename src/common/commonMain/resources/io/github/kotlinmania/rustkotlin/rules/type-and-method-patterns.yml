@@ -75,7 +75,7 @@ stdlibGenericTypeRules:
 
   - match: "Retained Allocated ProtocolObject"
     minArity: 1
-    unlessDeclared: true
+    unlessDeclaredInCrate: true
     replace: "{0}"
 
   - match: "HashMap BTreeMap"

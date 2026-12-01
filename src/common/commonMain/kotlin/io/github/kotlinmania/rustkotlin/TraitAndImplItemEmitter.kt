@@ -24,6 +24,23 @@ import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 
+private val KOTLIN_COMPANION_BUILTIN_TYPES: Set<String> =
+    setOf(
+        "Byte",
+        "Short",
+        "Int",
+        "Long",
+        "UByte",
+        "UShort",
+        "UInt",
+        "ULong",
+        "Float",
+        "Double",
+        "Char",
+        "Boolean",
+        "String",
+    )
+
 internal fun KotlinJ2KEmitter.extractFnTraitSubstitutions(
     params: List<GenericParam>,
     whereClause: WhereClause?,
@@ -310,6 +327,8 @@ private class ImplBlockMemberEmitter(
             if (implItemHasDocOnlyCfg(implItem)) continue
             when (implItem) {
                 is ImplItem.Const -> {
+                    val targetList = if (routeStaticsAndConstsToCompanion) companionMembers else instanceMembers
+                    val targetSigs = if (routeStaticsAndConstsToCompanion) companionSignatures else instanceSignatures
                     if (asTopLevelExtension && !routeStaticsAndConstsToCompanion) {
                         val implGenericNames =
                             emitter.collectGenericTypeParamNames(implGenerics) +
@@ -317,9 +336,27 @@ private class ImplBlockMemberEmitter(
                         if (implGenericNames.isNotEmpty() || "->" in selfTypeName || selfTypeName in emitter.activeTypeParamNames) {
                             continue
                         }
+                        if (!isLocalItem && (selfTypeName in KOTLIN_COMPANION_BUILTIN_TYPES || selfTypeName == "Unit")) {
+                            val receiver = if (selfTypeName == "Unit") "Unit" else "$selfTypeName.Companion"
+                            val constName = rustConstIdentToKotlin(implItem.ident.toString())
+                            val sigKey = "$receiver.$constName"
+                            if (sigKey in targetSigs) continue
+                            val renderedExt =
+                                emitter.renderBuiltinCompanionExtensionConst(
+                                    item = implItem,
+                                    indent = companionIndent,
+                                    selfTypeName = selfTypeName,
+                                    receiver = receiver,
+                                    constName = constName,
+                                    isLocalItem = isLocalItem,
+                                )
+                            if (renderedExt.isNotBlank()) {
+                                targetSigs[sigKey] = 1
+                                targetList += renderedExt
+                            }
+                            continue
+                        }
                     }
-                    val targetList = if (routeStaticsAndConstsToCompanion) companionMembers else instanceMembers
-                    val targetSigs = if (routeStaticsAndConstsToCompanion) companionSignatures else instanceSignatures
                     targetList += emitter.renderImplItemConst(implItem, companionIndent, selfTypeName, targetSigs, isLocalItem = isLocalItem)
                 }
                 is ImplItem.Fn -> {
@@ -1541,6 +1578,21 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
         out += "${indent}${adapterVis}fun $extTypePrefix$selfTypeRendered.$asMethodName(): $traitKt$whereClause = $adapterName$typeArgs(this)"
     }
     return out
+}
+
+internal fun KotlinJ2KEmitter.renderBuiltinCompanionExtensionConst(
+    item: ImplItem.Const,
+    indent: String,
+    selfTypeName: String,
+    receiver: String,
+    constName: String,
+    isLocalItem: Boolean = false,
+): String {
+    val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
+    val ty = renderType(item.ty, selfTypeName)
+    val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
+    if (expr == "$selfTypeName.$constName") return ""
+    return sb.append("${indent}${vis}val $receiver.$constName: $ty get() = $expr").toString()
 }
 
 internal fun KotlinJ2KEmitter.renderImplItemConst(

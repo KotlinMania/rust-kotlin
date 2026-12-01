@@ -219,8 +219,8 @@ class ObjcExternMacrosTest {
             }
             """.trimIndent()
         val rendered = renderSingleKotlinFile(source, objcContext()).text
-        assertContains(rendered, "public val ENCODING: Int = 1")
-        assertContains(rendered, "public val ENCODINGS: List<Int> = listOf()")
+        assertContains(rendered, "public val Byte.Companion.ENCODING: Int get() = 1")
+        assertContains(rendered, "public val Unit.ENCODINGS: List<Int> get() = listOf()")
         assertFalse(rendered.contains("ENCODINGS1"))
         assertFalse(rendered.contains("A.ENCODING"))
         assertFalse(rendered.contains("fun interface FnCallback"))
@@ -429,5 +429,45 @@ class ObjcExternMacrosTest {
         assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassClassAddMethod")
         assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassClassRespondsToSelector")
         assertFalse(nativeActuals.contains("= \n    Bool()"))
+    }
+
+    @Test
+    fun declarativeExprMsgSendSelClassOverrideLocalMacroRulesCleanly() {
+        val source =
+            """
+            #[macro_export]
+            macro_rules! msg_send {
+                (${'$'}(${'$'}tt:tt)*) => {
+                    msg_send_parse!(${'$'}(${'$'}tt)*)
+                };
+            }
+            pub struct Sel;
+            pub struct AnyClass;
+            pub trait NSObjectProtocol {
+                fn is_equal(&self, other: i32) -> bool {
+                    msg_send![self, isEqual: other]
+                }
+                fn hash(&self) -> usize {
+                    msg_send![self, hash]
+                }
+            }
+            pub fn call_super_and_lookup(this: &AnyClass, cls: &AnyClass) -> u32 {
+                let _s: Sel = sel!(setFoo:bar:);
+                let _c: &AnyClass = class!(NSObject);
+                let _i: &AnyClass = __class_inner!("NSObject", "NSObject");
+                msg_send![super(this, cls), foo]
+            }
+            """.trimIndent()
+        val rendered = renderSingleKotlinFile(source, objcContext()).text
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSend")
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSendSuper")
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcSel")
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcClass")
+        assertContains(rendered, "objcMsgSend<Boolean>(this, \"isEqual:\", other)")
+        assertContains(rendered, "objcMsgSend<Int>(this, \"hash\")")
+        assertContains(rendered, "objcSel(\"setFoo:bar:\")")
+        assertContains(rendered, "objcClass(\"NSObject\")")
+        assertContains(rendered, "objcMsgSendSuper<UInt>(thisRef, cls, \"foo\")")
+        assertFalse(rendered.contains("return msgSendParse"))
     }
 }

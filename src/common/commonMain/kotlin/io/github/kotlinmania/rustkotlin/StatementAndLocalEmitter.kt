@@ -952,7 +952,11 @@ internal fun KotlinJ2KEmitter.renderStmt(
             is Stmt.MacroStmt -> {
                 val macName = stmt.mac.path.lastCleanIdent()
                 val savedMacTarget = currentExpectedParseTargetType
-                if (stmt.semiToken == null && isTailReturn && macName == "vec" && currentExpectedParseTargetType == null) {
+                if (stmt.semiToken == null &&
+                    isTailReturn &&
+                    (macName == "vec" || macName in activeRules().exprExternDispatchMacroRulesByName) &&
+                    currentExpectedParseTargetType == null
+                ) {
                     currentExpectedParseTargetType = currentEnclosingReturnRenderedType
                 }
                 val rawRendered =

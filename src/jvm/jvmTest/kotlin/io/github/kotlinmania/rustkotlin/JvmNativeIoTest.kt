@@ -310,4 +310,77 @@ class JvmNativeIoTest {
             SystemFileSystem.delete(caseDir, mustExist = false)
         }
     }
+
+    @Test
+    fun transparentBoolNewtypeWithSplitSubmoduleAliasBridgesAcrossNativeJvmAndJs() {
+        val sources =
+            linkedMapOf(
+                "lib.rs" to
+                    """
+                    pub mod runtime;
+                    pub mod ffi;
+                    """.trimIndent(),
+                "runtime/mod.rs" to
+                    """
+                    pub mod bool;
+                    """.trimIndent(),
+                "runtime/bool.rs" to
+                    """
+                    mod inner {
+                        pub(crate) type BOOL = bool;
+                    }
+                    #[repr(transparent)]
+                    pub struct Bool {
+                        value: inner::BOOL,
+                    }
+                    """.trimIndent(),
+                "ffi/class.rs" to
+                    """
+                    use crate::runtime::bool::Bool;
+                    extern "C" {
+                        pub fn check(b: Bool) -> Bool;
+                    }
+                    """.trimIndent(),
+            )
+        val written =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.objc2",
+                        "-o",
+                        "proj/src/common/commonMain/kotlin/io/github/kotlinmania/objc2",
+                        "crate/src",
+                    ),
+                sources = sources.mapKeys { "crate/src/${it.key}" },
+                dirRoot = "crate/src",
+                metadataStripPrefix = "crate/src/",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.objc2",
+                        projectName = "objc2-kotlin",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        projectFfiName = "Objc2",
+                    ),
+            )
+        val nativeActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassNativeActuals.kt") }?.value
+                ?: error("Missing ClassNativeActuals.kt in ${written.keys}")
+        val jvmActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJvmActuals.kt") }?.value
+                ?: error("Missing ClassJvmActuals.kt in ${written.keys}")
+        val jsActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJsActuals.kt") }?.value
+                ?: error("Missing ClassJsActuals.kt in ${written.keys}")
+
+        assertContains(nativeActuals, "Bool(objc2FfiClsClassCheck(b.value))")
+        assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassCheck(b.value))")
+        assertContains(jsActuals, "if (ffiClsClassNapiAddon != null) Bool((ffiClsClassNapiAddon.objc2FfiClsClassCheck(b.value) as Boolean))")
+        assertFalse(nativeActuals.contains("Bool()"))
+        assertFalse(jvmActuals.contains("Bool()"))
+        assertFalse(jsActuals.contains(": Bool =\n    throw UnsupportedOperationException"))
+    }
 }

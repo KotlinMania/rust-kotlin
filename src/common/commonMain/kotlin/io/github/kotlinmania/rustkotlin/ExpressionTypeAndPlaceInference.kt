@@ -1105,8 +1105,14 @@ private class ExprTypeInferenceEngine(
         val methodKt = rustFunctionIdentToKotlin(rawMethod)
         emitter.mutablePlaceReturnType(ownerKt, rawMethod)?.let { return it }
         inspector.implMethodReturnSynTypes[ownerKt to methodKt]?.let { return emitter.renderType(it, ownerKt) }
-        return emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }
-            ?: headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]
+        emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
+        headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
+        emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.second?.let { sig ->
+            extractReturnSynType(sig.output)?.let { retSyn ->
+                return emitter.renderType(retSyn, selfTypeName = recvTy)
+            }
+        }
+        return null
     }
 
     private fun inferTupleType(expr: Expr.Tuple): String? {
@@ -1635,7 +1641,7 @@ internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
     candidateTraits.addAll(currentTypeParamTraitBounds[ownerKt].orEmpty())
     if (canonicalOwner in traitByName) candidateTraits += canonicalOwner
     for (traitKt in candidateTraits) {
-        val traitItem = traitByName[traitKt] ?: continue
+        val traitItem = traitByName[traitKt] ?: lookupDeclaredTraitAst(traitKt) ?: continue
         for (tItem in traitItem.items) {
             if (tItem is TraitItem.Fn &&
                 !traitItemHasDocOnlyCfg(tItem) &&

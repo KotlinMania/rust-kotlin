@@ -97,6 +97,7 @@ internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
     selfTypeName: String?,
 ): String {
     CoreIntrinsicLowering.renderConstEvalSelectMacro(mac, this, indent, selfTypeName)?.let { return it }
+    renderRuleDrivenExternExprMacro(mac, indent, selfTypeName)?.let { return it }
     val macroName = mac.path.lastIdentText() ?: "macroCall"
     val ctx =
         MacroInvocationContext(

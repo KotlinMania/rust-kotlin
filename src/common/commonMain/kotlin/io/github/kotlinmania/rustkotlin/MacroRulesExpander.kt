@@ -975,6 +975,10 @@ internal class MacroRulesFileExpander(
                     }
                 }
             }
+            val exprDispatchName = e.mac.path.lastIdentText()
+            if (exprDispatchName != null && exprDispatchName in activeRules().exprExternDispatchMacroRulesByName) {
+                return super.foldExpr(e)
+            }
             if (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) {
                 val expandedExpr =
                     expandMacroSyntaxRecursive(
@@ -1209,6 +1213,11 @@ internal class MacroRulesFileExpander(
                 }
             }
             if (stmt is Stmt.MacroStmt) {
+                val stmtMacName = stmt.mac.path.lastIdentText()
+                if (stmtMacName != null && stmtMacName in activeRules().exprExternDispatchMacroRulesByName) {
+                    result.add(foldStmt(stmt))
+                    continue
+                }
                 val def = resolveLocalMacroDefinition(stmt.mac)
                 val builtinCfgName = if (def == null) resolveBuiltinCfgMacroName(stmt.mac) else null
                 if (builtinCfgName != null) {

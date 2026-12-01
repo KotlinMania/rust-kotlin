@@ -815,6 +815,7 @@ internal class DeclarativeTypePathPatternRule(
     val arity: Int?,
     val minArity: Int?,
     val unlessDeclared: Boolean,
+    val unlessDeclaredInCrate: Boolean,
     val anySegmentIn: Set<String>,
     val arg0Equals: String?,
     val action: DeclarativeReplacementAction,
@@ -824,11 +825,13 @@ internal class DeclarativeTypePathPatternRule(
         segmentIdents: List<String>,
         typeArgs: List<String>,
         declaredTypeNames: Set<String>,
+        crateDeclaredTypes: Set<String> = emptySet(),
         coreNs: String,
         onImport: (String) -> Unit,
     ): String? {
         if (rawName !in names) return null
         if (unlessDeclared && rawName in declaredTypeNames) return null
+        if (unlessDeclaredInCrate && (rawName in declaredTypeNames || rustTypeIdentToKotlin(rawName) in crateDeclaredTypes)) return null
         if (arity != null && typeArgs.size != arity) return null
         if (minArity != null && typeArgs.size < minArity) return null
         if (anySegmentIn.isNotEmpty() && segmentIdents.none { it in anySegmentIn }) return null
@@ -851,6 +854,7 @@ internal class DeclarativeTypePathPatternRule(
                 arity = node.optionalInt("arity"),
                 minArity = node.optionalInt("minArity"),
                 unlessDeclared = node.bool("unlessDeclared", default = false),
+                unlessDeclaredInCrate = node.bool("unlessDeclaredInCrate", default = false),
                 anySegmentIn = node.optionalWordSet("anySegmentIn"),
                 arg0Equals = node.optionalString("arg0Equals"),
                 action = DeclarativeReplacementAction.fromYaml(node),
@@ -1198,6 +1202,39 @@ internal class DeclarativeImplExternMethodMacroRule(
     }
 }
 
+internal class DeclarativeExprExternDispatchMacroRule(
+    val macros: Set<String>,
+    val mode: String,
+    val runtimeCrate: String,
+    val runtimeSubpkg: String,
+    val callTemplate: YamlTemplate?,
+    val typedCallTemplate: YamlTemplate?,
+    val untypedCallTemplate: YamlTemplate?,
+    val unitCallTemplate: YamlTemplate?,
+    val superTypedCallTemplate: YamlTemplate?,
+    val superUntypedCallTemplate: YamlTemplate?,
+    val superUnitCallTemplate: YamlTemplate?,
+    val runtimeFunctions: Set<String>,
+) {
+    companion object {
+        fun fromYaml(node: YamlNode.Mapping): DeclarativeExprExternDispatchMacroRule =
+            DeclarativeExprExternDispatchMacroRule(
+                macros = node.wordSet("match"),
+                mode = node.string("mode"),
+                runtimeCrate = node.string("runtimeCrate"),
+                runtimeSubpkg = node.string("runtimeSubpkg"),
+                callTemplate = node.optionalString("callTemplate")?.let(YamlTemplate::compile),
+                typedCallTemplate = node.optionalString("typedCallTemplate")?.let(YamlTemplate::compile),
+                untypedCallTemplate = node.optionalString("untypedCallTemplate")?.let(YamlTemplate::compile),
+                unitCallTemplate = node.optionalString("unitCallTemplate")?.let(YamlTemplate::compile),
+                superTypedCallTemplate = node.optionalString("superTypedCallTemplate")?.let(YamlTemplate::compile),
+                superUntypedCallTemplate = node.optionalString("superUntypedCallTemplate")?.let(YamlTemplate::compile),
+                superUnitCallTemplate = node.optionalString("superUnitCallTemplate")?.let(YamlTemplate::compile),
+                runtimeFunctions = node.optionalWordSet("runtimeFunctions"),
+            )
+    }
+}
+
 internal fun activeRules(): RuntimeRuleRegistry =
     TranslationSession.activeRuleRegistryOverride ?: RuntimeRuleRegistry.default()
 
@@ -1394,6 +1431,22 @@ internal class RuntimeRuleRegistry(
     val implExternMethodMacroRulesByName: Map<String, DeclarativeImplExternMethodMacroRule> by lazy {
         val out = LinkedHashMap<String, DeclarativeImplExternMethodMacroRule>()
         for (rule in implExternMethodRules) {
+            for (name in rule.macros) out[name] = rule
+        }
+        out
+    }
+
+    val exprExternDispatchRules: List<DeclarativeExprExternDispatchMacroRule> by lazy {
+        if ("exprExternDispatchMacros" !in root.entries) {
+            emptyList()
+        } else {
+            mappings("exprExternDispatchMacros").map(DeclarativeExprExternDispatchMacroRule::fromYaml)
+        }
+    }
+
+    val exprExternDispatchMacroRulesByName: Map<String, DeclarativeExprExternDispatchMacroRule> by lazy {
+        val out = LinkedHashMap<String, DeclarativeExprExternDispatchMacroRule>()
+        for (rule in exprExternDispatchRules) {
             for (name in rule.macros) out[name] = rule
         }
         out

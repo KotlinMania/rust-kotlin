@@ -1,10 +1,12 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.parse2
@@ -85,11 +87,139 @@ internal fun KotlinJ2KEmitter.renderRuleDrivenExternMethodBody(
                 ret = currentEnclosingReturnRenderedType ?: "Unit",
                 paramNames = typedParams.map { it.key },
             )
-        registerExternMethodRuntimeImports(rule, renderedCall)
+        registerExternMethodRuntimeImports(rule.runtimeCrate, rule.runtimeSubpkg, rule.runtimeFunctions, renderedCall)
         return "{\n$bodyIndent    $renderedCall\n$bodyIndent}"
     }
     return null
 }
+
+/**
+ * Renders an expression/statement macro invocation matching `exprExternDispatchMacros`
+ * (such as `msg_send!`, `sel!`, `class!`, and `__class_inner!`).
+ */
+internal fun KotlinJ2KEmitter.renderRuleDrivenExternExprMacro(
+    mac: Macro,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val macroName = mac.path.lastIdentText() ?: return null
+    val rule = activeRules().exprExternDispatchMacroRulesByName[macroName] ?: return null
+    val rendered =
+        when (rule.mode) {
+            "selector" -> {
+                val selectorText = unquoteMacroArg(flattenSelectorTokens(mac.tokens.clone().toList()))
+                if (selectorText.isEmpty()) return null
+                rule.callTemplate?.render { key -> if (key == "selector") selectorText else null }
+            }
+            "class_lookup" -> {
+                val firstArgTrees = takeFirstCommaArg(mac.tokens.clone().toList())
+                val className = unquoteMacroArg(flattenSelectorTokens(firstArgTrees).trim())
+                if (className.isEmpty()) return null
+                rule.callTemplate?.render { key -> if (key == "name") className else null }
+            }
+            "message_send" -> renderRuleDrivenMessageSend(rule, mac, indent, selfTypeName)
+            else -> null
+        } ?: return null
+    registerExternMethodRuntimeImports(rule.runtimeCrate, rule.runtimeSubpkg, rule.runtimeFunctions, rendered)
+    return rendered
+}
+
+private fun KotlinJ2KEmitter.renderRuleDrivenMessageSend(
+    rule: DeclarativeExprExternDispatchMacroRule,
+    mac: Macro,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val commaArgs = RustTokenCursor.splitMacroArguments(mac.tokens.clone())
+    if (commaArgs.size < 2) return null
+    val recvTrees = commaArgs[0]
+    val recvCursor = RustTokenCursor(recvTrees)
+    var isSuper = false
+    var superClassExpr = "null"
+    val receiverExpr: String
+    if (recvCursor.size == 2 && recvCursor.identAt(0) == "super" && recvCursor.groupAt(1, Delimiter.Parenthesis) != null) {
+        val superParts = RustTokenCursor.splitMacroArguments(recvCursor.groupAt(1, Delimiter.Parenthesis)!!.stream())
+        if (superParts.isEmpty()) return null
+        isSuper = true
+        receiverExpr = parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(superParts[0]), indent, selfTypeName)
+        if (superParts.size >= 2) {
+            superClassExpr = parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(superParts[1]), indent, selfTypeName)
+        }
+    } else {
+        receiverExpr = parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(recvTrees), indent, selfTypeName)
+    }
+
+    val restArgs = commaArgs.drop(1)
+    val selectorBuilder = StringBuilder()
+    val renderedArgs = ArrayList<String>()
+    if (restArgs.size == 1 && findFirstSingleColonIndex(restArgs[0]) == null) {
+        selectorBuilder.append(flattenSelectorTokens(restArgs[0]).trim())
+    } else {
+        for (argTrees in restArgs) {
+            val colonIdx = findFirstSingleColonIndex(argTrees) ?: return null
+            val labelTokens = argTrees.subList(0, colonIdx)
+            val labelText = flattenSelectorTokens(labelTokens).trim()
+            selectorBuilder.append(labelText).append(':')
+            val valTokens = argTrees.subList(colonIdx + 1, argTrees.size)
+            if (valTokens.isNotEmpty()) {
+                val savedExpected = currentExpectedParseTargetType
+                currentExpectedParseTargetType = null
+                renderedArgs +=
+                    try {
+                        parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(valTokens), indent, selfTypeName)
+                    } finally {
+                        currentExpectedParseTargetType = savedExpected
+                    }
+            }
+        }
+    }
+    val selectorText = unquoteMacroArg(selectorBuilder.toString())
+    if (selectorText.isEmpty()) return null
+
+    val expectedRet = currentExpectedParseTargetType?.trim()
+    val isUnit = expectedRet == "Unit"
+    val typedRet = expectedRet?.takeIf { !isUnit && it.isNotEmpty() && it != "*" && !it.contains("uninferred") }
+    val template =
+        if (isSuper) {
+            when {
+                isUnit -> rule.superUnitCallTemplate ?: rule.superUntypedCallTemplate
+                typedRet != null -> rule.superTypedCallTemplate ?: rule.superUntypedCallTemplate
+                else -> rule.superUntypedCallTemplate ?: rule.superTypedCallTemplate
+            }
+        } else {
+            when {
+                isUnit -> rule.unitCallTemplate ?: rule.untypedCallTemplate
+                typedRet != null -> rule.typedCallTemplate ?: rule.untypedCallTemplate
+                else -> rule.untypedCallTemplate ?: rule.typedCallTemplate
+            }
+        } ?: return null
+    val argsPrefix = if (renderedArgs.isEmpty()) "" else ", ${renderedArgs.joinToString(", ")}"
+    return template.render { key ->
+        when (key) {
+            "receiver" -> receiverExpr
+            "superClass" -> superClassExpr
+            "selector" -> selectorText
+            "ret" -> typedRet ?: "Any?"
+            "argsPrefix" -> argsPrefix
+            else -> null
+        }
+    }
+}
+
+private fun findFirstSingleColonIndex(trees: List<TokenTree>): Int? {
+    val cursor = RustTokenCursor(trees)
+    for (idx in 0 until cursor.size) {
+        if (cursor.isSingleColonAt(idx)) return idx
+    }
+    return null
+}
+
+private fun unquoteMacroArg(raw: String): String =
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+        raw.substring(1, raw.length - 1)
+    } else {
+        raw
+    }
 
 private fun renderExternMethodDispatchCall(
     rule: DeclarativeImplExternMethodMacroRule,
@@ -132,17 +262,19 @@ private fun renderExternMethodDispatchCall(
 }
 
 private fun KotlinJ2KEmitter.registerExternMethodRuntimeImports(
-    rule: DeclarativeImplExternMethodMacroRule,
+    runtimeCrate: String,
+    runtimeSubpkg: String,
+    runtimeFunctions: Set<String>,
     renderedCall: String,
 ) {
     val crateNs =
-        headerContext.crateNamespaces[rule.runtimeCrate]
+        headerContext.crateNamespaces[runtimeCrate]
             ?.trim()
             ?.removeSuffix(".")
             ?.takeIf { it.isNotEmpty() }
-            ?: "io.github.kotlinmania.${rule.runtimeCrate.replace('-', '_').lowercase()}"
-    val runtimePkg = if (rule.runtimeSubpkg.isEmpty()) crateNs else "$crateNs.${rule.runtimeSubpkg}"
-    for (fnSym in rule.runtimeFunctions) {
+            ?: "io.github.kotlinmania.${runtimeCrate.replace('-', '_').lowercase()}"
+    val runtimePkg = if (runtimeSubpkg.isEmpty()) crateNs else "$crateNs.$runtimeSubpkg"
+    for (fnSym in runtimeFunctions) {
         if (renderedCall.contains("$fnSym(") || renderedCall.contains("$fnSym<")) {
             CoreIntrinsicLowering.registerCoreImport(this, "$runtimePkg.$fnSym")
         }
