@@ -1824,8 +1824,12 @@ class Round2AndWitnessLoweringTest {
 
             pub trait MessageReceiver {
                 fn send_message<A: EncodeArguments, R>(self, args: A) -> R {
-                    let _ = (self, A::ENCODINGS);
+                    let _ = self;
                     unsafe { A::invoke(args) }
+                }
+                fn send_enc<A: EncodeArguments>(self) -> i32 {
+                    let _ = self;
+                    A::ENCODINGS
                 }
             }
             impl<T> MessageReceiver for *mut T {}
@@ -1957,8 +1961,9 @@ class Round2AndWitnessLoweringTest {
             }
             pub fn call_site(ptr: *mut u8, n: usize) -> (i32, usize) {
                 let c = <*mut MyObj as crate::encode::Encode>::ENCODING;
+                let e = ptr.send_enc::<()>();
                 let r: usize = ptr.send_message(());
-                let _ = n;
+                let _ = (e, n);
                 (c, r)
             }
             """.trimIndent()
