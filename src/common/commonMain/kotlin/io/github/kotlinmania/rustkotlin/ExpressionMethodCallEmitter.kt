@@ -215,8 +215,9 @@ internal fun KotlinJ2KEmitter.renderExprMethodCall(expr: Expr.MethodCall, indent
             val unwrappedRecv = unwrapParenOrGroupExpr(effectiveReceiverExpr)
             val isUnionNullableFieldRecv =
                 unwrappedRecv is Expr.Field &&
+                    !headerContext.rawAbiMode &&
+                    !headerContext.finalClasses &&
                     (inferExprRenderedType(unwrappedRecv.base, selfTypeName)?.headKotlinTypePath() in inspector.unionTypeNames) &&
-                    inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.trim()?.endsWith("?") == true &&
                     cleanMethod !in NON_ASSERTED_OPTION_FIELD_METHODS &&
                     !value.endsWith("!!")
             when {
