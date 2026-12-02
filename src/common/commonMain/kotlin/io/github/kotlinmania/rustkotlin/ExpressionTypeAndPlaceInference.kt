@@ -2000,7 +2000,7 @@ internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? {
     parsed.singleArgOf("MaybeUninit")?.let { return it }
     val elem = parsed.singleArgOf("List") ?: parsed.singleArgOf("MutableList") ?: return null
     val elemInner = elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit") ?: return null
-    val outerName = parsed.rawName.substringAfterLast('.')
+    val outerName = parsed.simpleName
     return "$outerName<$elemInner>"
 }
 
