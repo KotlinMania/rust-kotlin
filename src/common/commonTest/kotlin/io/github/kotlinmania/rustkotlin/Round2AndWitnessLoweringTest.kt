@@ -2975,7 +2975,7 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "public typealias RawOsError = Int")
         assertContains(kt, "1u.toUByte()")
-        assertContains(kt, "I128.fromInt(1)")
+        assertContains(kt, "I128(0x0L, 0x1uL)")
         assertContains(kt, "checkedAddUnsigned(")
         assertContains(kt, ")!!")
         assertFalse("unwrapUnchecked" in kt, kt)
