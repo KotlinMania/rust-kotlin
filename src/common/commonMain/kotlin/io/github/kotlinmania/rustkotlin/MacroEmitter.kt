@@ -2343,7 +2343,13 @@ private class ExprPathResolutionEmitter(
             if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase() && !emitter.isScreamingSnakeIdent(lastRaw)) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val varKt = rustTypeIdentToKotlin(lastRaw)
-                val arity = inspector.tupleEnumVariantArity[enumKt to varKt]
+                val scopedVarKey = "$enumKt.$varKt"
+                val arity =
+                    inspector.tupleEnumVariantArity[enumKt to varKt]
+                        ?: emitter
+                            .scopedAbiKeysForRenderedType(enumKt)
+                            .firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes["$it.$varKt"]?.size }
+                        ?: headerContext.crateEnumVariantTupleFieldTypes[scopedVarKey]?.size
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
             }
             val validStaticOwner =
@@ -2595,6 +2601,13 @@ private class ExprPathResolutionEmitter(
         if (norm.size == 2) {
             val prim = norm[0]
             val c = norm[1]
+            if (prim == "char" && !headerContext.scalarChar) {
+                when (c) {
+                    "REPLACEMENT_CHARACTER" -> return "'\\uFFFD'"
+                    "MAX_LEN_UTF8" -> return "4"
+                    "MAX_LEN_UTF16" -> return "2"
+                }
+            }
             if (prim == "f32") {
                 val f32Name = emitter.kotlinF32TypeName()
                 return activeRules().templates("f32AssocConstTemplates")[c]?.render { if (it == "typeName") f32Name else null }

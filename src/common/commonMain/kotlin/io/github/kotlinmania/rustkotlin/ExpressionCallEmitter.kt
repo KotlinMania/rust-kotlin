@@ -507,6 +507,7 @@ internal class CallLoweringContext(
             renderedParamTy.startsWith("List<") ||
                 renderedParamTy.startsWith("MutableList<") ||
                 renderedParamTy in PRIMITIVE_ARRAY_TYPES ||
+                renderedParamTy.startsWith("Range<") ||
                 renderedParamTy.startsWith("RangeInclusive<") ||
                 (renderedParamTy != "Unit" && isInferCastArg) ||
                 isConcreteConvTarget
@@ -1373,9 +1374,27 @@ private object StdlibCollectionFactoryCallRule : CalleeDispatchRule() {
 private object ScalarCharConversionCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         val emitter = ctx.emitter
-        if (!emitter.headerContext.scalarChar || ctx.nonUnitArgs.size != 1) return null
+        if (ctx.nonUnitArgs.size != 1) return null
         val arg0 = ctx.nonUnitArgs[0]
         val cb = ctx.calleeBase
+        if (!emitter.headerContext.scalarChar) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            if ("Char" !in emitter.inspector.declaredTypeNames &&
+                emitter.headerContext.packageName != "$coreNs.char"
+            ) {
+                if (cb == "Char.fromU32Unchecked") {
+                    val u32Arg = emitter.renderTypedNumericInitializer(arg0, NumericKind.U32, ctx.indent, ctx.selfTypeName)
+                    val argAtom = if (emitter.isAtomicPostfixReceiver(arg0, u32Arg)) u32Arg else "($u32Arg)"
+                    return "$argAtom.toInt().toChar()"
+                }
+                if (cb == "Char.from" && emitter.inferExprNumericKind(arg0, ctx.selfTypeName) == NumericKind.U8) {
+                    val u8Arg = ctx.renderArg(0)
+                    val argAtom = if (emitter.isAtomicPostfixReceiver(arg0, u8Arg)) u8Arg else "($u8Arg)"
+                    return "$argAtom.toInt().toChar()"
+                }
+            }
+            return null
+        }
         if ("Char" !in emitter.inspector.declaredTypeNames && "RustChar" !in emitter.inspector.declaredTypeNames) {
             val charMethod =
                 when (cb) {

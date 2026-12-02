@@ -26,6 +26,54 @@ private val INDEXED_ITER_UNWRAP_METHODS: Set<String> get() = activeRules().words
 private val NUMERIC_RECEIVER_KIND_METHODS: Set<String> get() = activeRules().words("numericReceiverKindMethods")
 private val U32_SHIFT_OR_EXP_METHODS: Set<String> get() = activeRules().words("u32ShiftOrExpMethods")
 
+private val NON_ASSERTED_OPTION_FIELD_METHODS: Set<String> =
+    setOf(
+        "is_some",
+        "is_none",
+        "is_some_and",
+        "is_none_or",
+        "unwrap",
+        "unwrap_unchecked",
+        "unwrap_or",
+        "unwrap_or_else",
+        "unwrap_or_default",
+        "expect",
+        "map",
+        "map_or",
+        "map_or_else",
+        "and_then",
+        "or",
+        "or_else",
+        "ok_or",
+        "ok_or_else",
+        "as_ref",
+        "as_mut",
+        "as_deref",
+        "as_deref_mut",
+        "take",
+        "replace",
+        "filter",
+        "cloned",
+        "copied",
+    )
+
+private val DEREF_FORWARDED_SLICE_METHODS: Set<String> =
+    setOf(
+        "first",
+        "last",
+        "split_first",
+        "split_last",
+        "get",
+        "get_unchecked",
+        "chunks",
+        "windows",
+        "starts_with",
+        "ends_with",
+        "contains",
+        "as_ptr",
+        "as_mut_ptr",
+    )
+
 private fun unwrapTrailingIterReceiver(expr: Expr): Expr {
     val mc = expr as? Expr.MethodCall ?: return expr
     val rawName = mc.method.toString().removePrefix("r#")
@@ -164,10 +212,18 @@ internal fun KotlinJ2KEmitter.renderExprMethodCall(expr: Expr.MethodCall, indent
                 }
             }
             val value = renderExpr(effectiveReceiverExpr, indent, selfTypeName)
-            if (mutableReferencePointeeType(inferExprRenderedType(effectiveReceiverExpr, selfTypeName)) != null) {
-                "($value).read()"
-            } else {
-                value
+            val unwrappedRecv = unwrapParenOrGroupExpr(effectiveReceiverExpr)
+            val isUnionNullableFieldRecv =
+                unwrappedRecv is Expr.Field &&
+                    (inferExprRenderedType(unwrappedRecv.base, selfTypeName)?.headKotlinTypePath() in inspector.unionTypeNames) &&
+                    inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.trim()?.endsWith("?") == true &&
+                    cleanMethod !in NON_ASSERTED_OPTION_FIELD_METHODS &&
+                    !value.endsWith("!!")
+            when {
+                mutableReferencePointeeType(inferExprRenderedType(effectiveReceiverExpr, selfTypeName)) != null -> "($value).read()"
+                isUnionNullableFieldRecv ->
+                    if (isAtomicPostfixReceiver(effectiveReceiverExpr, value)) "$value!!" else "($value)!!"
+                else -> value
             }
         }
     val allMethodArgs =
@@ -2173,7 +2229,34 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     false
                 }
-            if (derefTraitHasMethod || derefConcreteHasMethod) "$receiver.deref().$method$typeArgs($args)" else "$receiver.$method$typeArgs($args)"
+            val derefSliceOrStringProp =
+                if (!derefTraitHasMethod && !derefConcreteHasMethod && derefTarget != null && derefTp == null) {
+                    val targetOwner = derefTarget.headKotlinTypePath()
+                    val isSliceLike = targetOwner in setOf("List", "MutableList") || derefTarget in PRIMITIVE_ARRAY_TYPES
+                    when {
+                        targetOwner == "String" && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
+                            "$receiver.deref().length"
+                        isSliceLike && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
+                            "$receiver.deref().size"
+                        (isSliceLike || targetOwner == "String") && rawMethod == "is_empty" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
+                            "$receiver.deref().isEmpty()"
+                        else -> null
+                    }
+                } else {
+                    null
+                }
+            val derefSliceExtMethod =
+                !derefTraitHasMethod &&
+                    !derefConcreteHasMethod &&
+                    derefSliceOrStringProp == null &&
+                    derefTarget != null &&
+                    derefTarget.headKotlinTypePath() in setOf("List", "MutableList") &&
+                    rawMethod in DEREF_FORWARDED_SLICE_METHODS
+            when {
+                derefSliceOrStringProp != null -> derefSliceOrStringProp
+                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$typeArgs($args)"
+                else -> "$receiver.$method$typeArgs($args)"
+            }
         }
     val finalMethodCall = if (method == "zip") "($callRendered)" else callRendered
     return if (methodSubslicePre.isEmpty()) {

@@ -2652,4 +2652,135 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(sipWitnessKt, "{ wArg0 -> Sip13Rounds.cRounds(wArg0) }")
     }
+
+    @Test
+    fun batch2uForLoopDerefSliceLenMemTakeCrossFileTupleVariantRangeUnionAndCharHelpers() {
+        val derefForLoopRs =
+            """
+            use crate::mem::take;
+
+            pub fn drain_slices(bufs: &mut [IoSlice]) -> usize {
+                let _ = take(bufs);
+                let mut total = 0;
+                for buf in bufs {
+                    total += buf.len();
+                    consume_bytes(buf);
+                }
+                total
+            }
+
+            pub fn consume_bytes(_b: &[u8]) {}
+            """.trimIndent()
+        val derefForLoopKt =
+            translateRustSourceToKotlin(
+                recognizeRust(derefForLoopRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.ioslice",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "take" to listOf("mem", "io.util"),
+                            "IoSlice" to listOf("io.ioslice"),
+                        ),
+                    crateDerefTargetSpecs =
+                        mapOf(
+                            "IoSlice" to CrateDerefTargetSpec(emptyList(), "List<UByte>"),
+                        ),
+                ),
+            )
+        assertContains(derefForLoopKt, "import io.github.kotlinmania.rustlang.core.mem.take")
+        assertFalse("io.util.take" in derefForLoopKt, derefForLoopKt)
+        assertContains(derefForLoopKt, "buf.deref().size")
+        assertContains(derefForLoopKt, "consumeBytes(buf.deref())")
+
+        val tupleVarRs =
+            """
+            pub fn parse_ip(v: Option<Ipv4Addr>) -> Option<IpAddr> {
+                v.map(IpAddr::V4)
+            }
+            """.trimIndent()
+        val tupleVarKt =
+            translateRustSourceToKotlin(
+                recognizeRust(tupleVarRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateEnumVariantTupleFieldTypes = mapOf("IpAddr.V4" to listOf("Ipv4Addr")),
+                ),
+            )
+        assertContains(tupleVarKt, "{ v0 -> IpAddr.V4(v0) }")
+
+        val rangeAndUnionRs =
+            """
+            pub union MaybeEscapedData<const N: usize> {
+                pub escape_seq: [u8; N],
+                pub literal: char,
+            }
+
+            pub struct EscapeIter<const N: usize> {
+                data: MaybeEscapedData<N>,
+                alive: core::ops::Range<u8>,
+            }
+
+            pub fn make_seq() -> ([u8; 2], core::ops::Range<u8>) {
+                ([1, 2], 0..2)
+            }
+
+            pub fn empty_iter<const N: usize>(data: MaybeEscapedData<N>) -> EscapeIter<N> {
+                EscapeIter { data, alive: 0..0 }
+            }
+
+            pub fn read_first<const N: usize>(e: &EscapeIter<N>) -> &u8 {
+                unsafe { e.data.escape_seq.get_unchecked(0) }
+            }
+            """.trimIndent()
+        val rangeAndUnionKt =
+            translateRustSourceToKotlin(
+                recognizeRust(rangeAndUnionRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.escape",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(rangeAndUnionKt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
+        assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 2u.toUByte())")
+        assertContains(rangeAndUnionKt, "Range(start = 0u.toUByte(), end = 0u.toUByte())")
+        assertContains(rangeAndUnionKt, "e.data.escapeSeq!!.getUnchecked(0)")
+
+        val charHelpersRs =
+            """
+            pub fn from_byte(b: u8) -> char {
+                char::from(b)
+            }
+
+            pub fn unchecked_char(v: u32) -> char {
+                unsafe { char::from_u32_unchecked(v) }
+            }
+
+            pub fn repl() -> char {
+                char::REPLACEMENT_CHARACTER
+            }
+            """.trimIndent()
+        val charHelpersKt =
+            translateRustSourceToKotlin(
+                recognizeRust(charHelpersRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.wtf8",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateCompanionExtensionSubpackages =
+                        mapOf(
+                            "Char.fromU32Unchecked" to listOf("char.methods"),
+                            "Char.REPLACEMENT_CHARACTER" to listOf("char.methods"),
+                        ),
+                ),
+            )
+        assertContains(charHelpersKt, "b.toInt().toChar()")
+        assertContains(charHelpersKt, "v.toInt().toChar()")
+        assertContains(charHelpersKt, "'\\uFFFD'")
+        assertFalse("char.methods" in charHelpersKt, charHelpersKt)
+    }
 }

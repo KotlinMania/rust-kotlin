@@ -1849,6 +1849,13 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             rawIterText
         }
     val prevSmart = currentSmartCastNonNullLocals
+    val prevTyped = currentTypedLocals
+    val prevNullable = currentNullableLocals
+    val iterElemTy =
+        inferExprRenderedType(effectiveIterExpr, selfTypeName)
+            ?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
     scopeBuilder.enterCompr()
     return try {
         val bindings =
@@ -1858,6 +1865,16 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 includeCtorInTupleStruct = false,
                 bindToScope = true,
             )
+        if (iterElemTy != null && bindings.size == 1 && unwrapTransparentPat(expr.pat) is Pat.Ident) {
+            val loopVar = bindings[0]
+            currentTypedLocals = currentTypedLocals + (loopVar to iterElemTy)
+            currentNullableLocals =
+                if (iterElemTy.endsWith("?")) {
+                    currentNullableLocals + loopVar
+                } else {
+                    currentNullableLocals - loopVar
+                }
+        }
         val loopHeader =
             when {
                 bindings.isEmpty() -> scopeBuilder.bindLocal("_unused", "unused", expr.pat.span()).kotlinName
@@ -1869,6 +1886,8 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
     } finally {
         scopeBuilder.exitCompr()
         currentSmartCastNonNullLocals = prevSmart
+        currentTypedLocals = prevTyped
+        currentNullableLocals = prevNullable
     }
 }
 

@@ -399,10 +399,11 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         unwrapped.method.toString().removePrefix("r#") == "into" &&
                         unwrapped.args.isEmpty()
                 }
+            val hasRangeElem = elems.any { unwrapParenOrGroupExpr(it) is Expr.Range }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem || hasIntoElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem) currentEnclosingReturnRenderedType else null
                 ).asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed
@@ -441,10 +442,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.Struct -> renderExprStruct(expr, indent, selfTypeName)
         is Expr.Assign -> renderExprAssign(expr, indent, selfTypeName)
         is Expr.Range -> {
-            val elemTy =
-                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
-                    .asKotlinRenderedType()
-                    ?.singleArgOf("RangeInclusive")
+            val expectedRangeParsed = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType).asKotlinRenderedType()
+            val elemTy = expectedRangeParsed?.singleArgOf("RangeInclusive")
+            val halfOpenRangeElemTy = expectedRangeParsed?.singleArgOf("Range")
             val exprStart = expr.start
             val exprEnd = expr.end
             if (expr.limits is RangeLimits.Closed &&
@@ -472,6 +472,32 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
                 }
                 "RangeInclusive($startRendered, $endRendered, false)"
+            } else if (expr.limits is RangeLimits.HalfOpen &&
+                halfOpenRangeElemTy != null &&
+                exprStart != null &&
+                exprEnd != null
+            ) {
+                val elemKind = resolveNumericKind(halfOpenRangeElemTy)
+                val savedKind = currentExpectedNumericKind
+                val savedParseTarget = currentExpectedParseTargetType
+                val (startRendered, endRendered) =
+                    try {
+                        currentExpectedNumericKind = elemKind
+                        currentExpectedParseTargetType = halfOpenRangeElemTy
+                        renderNarrowCoercedNumericExpr(exprStart, elemKind, indent, selfTypeName) to
+                            renderNarrowCoercedNumericExpr(exprEnd, elemKind, indent, selfTypeName)
+                    } finally {
+                        currentExpectedNumericKind = savedKind
+                        currentExpectedParseTargetType = savedParseTarget
+                    }
+                if ("Range" !in inspector.declaredTypeNames &&
+                    "Range" !in importedSimpleNameToPkg &&
+                    ("core" in headerContext.crateNamespaces || headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
+                ) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
+                }
+                "Range(start = $startRendered, end = $endRendered)"
             } else {
                 val start = exprStart?.let { renderExpr(it, indent, selfTypeName) }
                 val end = exprEnd?.let { renderExpr(it, indent, selfTypeName) }
