@@ -972,7 +972,9 @@ private class ErasedDefaultBodyKotlinTokenChecker(
         for (idx in tokens.indices) {
             val ident = anyIdentAt(idx) ?: continue
             if (ident == "as" && anyIdentAt(nextNonTriviaIndex(idx + 1)) == selfParamName) {
-                return true
+                if (anyIdentAt(previousNonTriviaIndex(idx)) != "this") {
+                    return true
+                }
             }
             if (ident != "this") continue
             val prevIdx = previousNonTriviaIndex(idx)

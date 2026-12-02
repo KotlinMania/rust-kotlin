@@ -1096,7 +1096,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         nestedTuple = false,
                         hoistedDestructurings = hoistedDestructurings,
                         allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
-                    ).takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
+                    ).let { if (it.isEmpty() && rawInputCount > 1) "_" else it }
+                        .takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
                 if (prevTupleElemType != null && pat is Pat.Tuple) {
                     val boundNames =
                         pat.elems
