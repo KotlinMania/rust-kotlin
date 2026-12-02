@@ -1190,6 +1190,14 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                     return rawName
             }
         }
+        if (ctx.rawSegments.size == 1 && rawName == "Formatter" && "Formatter" !in emitter.inspector.declaredTypeNames) {
+            val fmtImported =
+                emitter.importedSimpleNameToPkg["Formatter"]?.endsWith(".fmt") == true ||
+                    emitter.scopeBuilder.resolveModuleBinding("Formatter")?.importedPath?.let {
+                        it.endsWith(".fmt.Formatter") || it == "fmt.Formatter"
+                    } == true
+            if (fmtImported) return "StringBuilder"
+        }
         if (ctx.rawSegments.size == 1 && ctx.lastSeg.arguments is PathArguments.None) {
             if (rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames) {
                 return rawName

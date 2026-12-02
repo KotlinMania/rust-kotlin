@@ -2607,6 +2607,8 @@ private class ExprPathResolutionEmitter(
             val c = norm[1]
             if (prim == "char" && !headerContext.scalarChar) {
                 when (c) {
+                    "MIN" -> return "Char.MIN_VALUE"
+                    "MAX" -> return "Char.MAX_VALUE"
                     "REPLACEMENT_CHARACTER" -> return "'\\uFFFD'"
                     "MAX_LEN_UTF8" -> return "4"
                     "MAX_LEN_UTF16" -> return "2"

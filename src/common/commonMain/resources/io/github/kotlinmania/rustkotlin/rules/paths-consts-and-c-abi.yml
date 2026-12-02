@@ -254,8 +254,9 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "clone", symbols: "clone" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getUnchecked getUncheckedMut"
-  - { condition: always, subpkg: "str", symbols: "len isCharBoundary splitAt" }
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getUnchecked getUncheckedMut copyFromSlice"
+  - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
+  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut" }
   - condition: atomicIdent
     subpkg: "sync.atomic"
     symbols:

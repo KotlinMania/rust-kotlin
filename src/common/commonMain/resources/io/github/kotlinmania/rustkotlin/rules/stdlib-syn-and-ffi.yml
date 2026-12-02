@@ -50,8 +50,10 @@ knownOptionReturningMethods:
   - "take pop pop_front removeFirstOrNull removeLastOrNull next next_back"
   - "first first_mut last last_mut get get_mut getOrNull punct punct_mut"
   - "find position rposition checked_add checked_sub checked_mul checked_div"
-  - "checked_rem checked_shl checked_shr checked_neg strip_prefix strip_suffix"
-  - "split_once rsplit_once get_key_value"
+  - "checked_add_unsigned checked_sub_unsigned checked_add_signed checked_sub_signed"
+  - "checked_rem checked_neg checked_shl checked_shr checked_pow checked_abs"
+  - "checked_ilog checked_ilog2 checked_ilog10 checked_next_multiple_of checked_next_power_of_two"
+  - "strip_prefix strip_suffix split_once rsplit_once get_key_value"
 
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 

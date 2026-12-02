@@ -725,6 +725,7 @@ internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericK
 internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
     path: Path,
     qself: QSelf?,
+    selfTypeName: String? = null,
 ): NumericKind? {
     val rawSegs = path.segments.toList()
     val segs = rawSegs.map { it.ident.toString().removePrefix("r#") }
@@ -735,6 +736,7 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
             rustPrimitivePathNameToKind(segs[segs.size - 3])?.takeIf(PrimitiveNumericOpCatalog::isFloatKind)
         } else {
             PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(path, qself)?.let(::rustPrimitivePathNameToKind)
+                ?: if (qself == null && segs.size == 2 && segs[0] == "Self") selfTypeName?.let(::resolveNumericKind) else null
         } ?: return null
     val isFloatConstsModule =
         qself == null && segs.size >= 3 && segs[segs.size - 2] == "consts" && segs.dropLast(3).all { it in allowedPrefixes }

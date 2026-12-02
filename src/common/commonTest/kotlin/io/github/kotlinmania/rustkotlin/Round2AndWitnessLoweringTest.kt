@@ -2893,4 +2893,97 @@ class Round2AndWitnessLoweringTest {
         assertContains(memTakeKt, "take(bufs, { mutableListOf() })")
         assertContains(memTakeKt, "take(x, defaultTFn)")
     }
+
+    @Test
+    fun batch2wCfgSelectTypeSelfPrimConstUncheckedOptionSingleSliceFmtAndVariantNumeric() {
+        val rs =
+            """
+            use core::fmt::Formatter;
+
+            pub type RawOsError = cfg_select! {
+                target_os = "uefi" => usize,
+                target_pointer_width = "16" => i16,
+                _ => i32,
+            };
+
+            pub trait Step {
+                fn forward(start: Self, n: usize) -> Self;
+                fn forward_unchecked(start: Self, n: usize) -> Self;
+            }
+
+            impl Step for u8 {
+                fn forward(start: Self, n: usize) -> Self {
+                    let _ = Self::MAX + 1;
+                    start + (n as u8)
+                }
+                fn forward_unchecked(start: Self, n: usize) -> Self {
+                    start.wrapping_add(n as u8)
+                }
+            }
+
+            impl Step for i128 {
+                fn forward(start: Self, n: usize) -> Self {
+                    let _ = Self::MIN - 1;
+                    start
+                }
+                fn forward_unchecked(start: Self, n: usize) -> Self {
+                    unsafe { start.checked_add_unsigned(n as u128).unwrap_unchecked() }
+                }
+            }
+
+            pub fn char_bounds() -> (char, char) {
+                (char::MIN, char::MAX)
+            }
+
+            pub fn unpack_single<T>(array: [T; 1]) -> T {
+                let [t] = array;
+                t
+            }
+
+            pub fn use_fmt(fmt: &mut Formatter<'_>) -> usize {
+                let _ = fmt;
+                0
+            }
+
+            pub enum SeekFrom {
+                Start(u64),
+            }
+
+            pub fn rewind_seek() -> SeekFrom {
+                SeekFrom::Start(0)
+            }
+
+            pub struct Hasher<S>(S);
+            impl<S> Hasher<S> {
+                pub fn new_with_keys(key0: u64, key1: u64) -> Self {
+                    let _ = (key0, key1);
+                    loop {}
+                }
+            }
+            pub fn default_hasher<S>() -> Hasher<S> {
+                Hasher::new_with_keys(0, 0)
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.batch2w",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "public typealias RawOsError = Int")
+        assertContains(kt, "1u.toUByte()")
+        assertContains(kt, "I128.fromInt(1)")
+        assertContains(kt, "checkedAddUnsigned(")
+        assertContains(kt, ")!!")
+        assertFalse("unwrapUnchecked" in kt, kt)
+        assertContains(kt, "Char.MIN_VALUE")
+        assertContains(kt, "Char.MAX_VALUE")
+        assertContains(kt, "val t = array[0]")
+        assertContains(kt, "fmt: StringBuilder")
+        assertContains(kt, "SeekFrom.Start(0uL)")
+        assertContains(kt, "Hasher.newWithKeys(0uL, 0uL)")
+    }
 }

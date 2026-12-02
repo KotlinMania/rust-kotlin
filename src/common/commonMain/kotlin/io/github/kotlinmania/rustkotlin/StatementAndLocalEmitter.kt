@@ -1702,7 +1702,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     if (unwrappedPat is Pat.Slice && diverge == null) {
         val elems = unwrappedPat.elems.toList()
-        if (elems.size > 5 &&
+        if ((elems.size == 1 || elems.size > 5) &&
+            elems.any { unwrapTransparentPat(it) !is Pat.Rest } &&
             elems.all { elem ->
                 when (val u = unwrapTransparentPat(elem)) {
                     is Pat.Rest, is Pat.Wild -> true

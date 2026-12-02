@@ -890,7 +890,7 @@ private class FileFunctionNumericParamIndexer(
         }
         val implTraitsByOwner = linkedMapOf<String, MutableSet<String>>()
         for (item in implScanItems) {
-            if (item is Item.Impl && item.generics.params.isEmpty() && !itemHasDocOnlyCfg(item)) {
+            if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
                 val ownerType = emitter.extractDirectOwnerTypeName(item.selfType, item.generics) ?: continue
                 val traitKt = item.traitPath?.path?.lastKotlinTypeName()
                 if (traitKt != null) {
@@ -947,6 +947,12 @@ private class FileFunctionNumericParamIndexer(
                         if (aliasKey !in topLevelFnParamKinds) topLevelFnParamKinds[aliasKey] = v
                     }
                 }
+            }
+        }
+        for ((variantKey, fieldSynTys) in inspector.enumVariantFieldTypes) {
+            val kinds = fieldSynTys.map { emitter.resolveNumericKind(emitter.renderType(it, null)) }
+            if (kinds.any { it != null }) {
+                topLevelFnParamKinds.recordOverloadable(variantKey, kinds)
             }
         }
         for ((crateFnKey, kindCodes) in headerContext.crateFnParamNumericKinds) {

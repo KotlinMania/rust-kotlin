@@ -951,6 +951,27 @@ internal class MacroRulesFileExpander(
         }
 
     override fun foldType(t: SynType): SynType {
+        if (t is SynType.Macro && activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH) {
+            val typeCfgMacroName = resolveBuiltinCfgMacroName(t.mac)
+            if (typeCfgMacroName == "cfg_select" || typeCfgMacroName == "cfg_if") {
+                val rawToks = t.mac.clonedTokenList()
+                val selected =
+                    if (typeCfgMacroName == "cfg_select") {
+                        chooseSingleActiveCfgSelectBody(rawToks)
+                    } else {
+                        selectActiveCfgIfBodies(rawToks)?.firstOrNull()
+                    }
+                if (selected != null && selected.isNotEmpty()) {
+                    val parsedType =
+                        parse2(SynType.Companion::parse, TokenStream.fromTokenTrees(selected))
+                            .getOrNull()
+                            ?.let(RustNextAstNormalizer::foldType)
+                    if (parsedType != null) {
+                        return withExpansionDepth(activeExpansionDepth + 1) { super.foldType(parsedType) }
+                    }
+                }
+            }
+        }
         if (t is SynType.Macro &&
             (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) &&
             activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH

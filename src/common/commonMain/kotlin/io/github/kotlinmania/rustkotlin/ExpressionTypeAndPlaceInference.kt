@@ -645,7 +645,7 @@ private class ExprTypeInferenceEngine(
     }
 
     private fun inferPathType(expr: Expr.Path): String? {
-        emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself)?.let { return emitter.numericKindToPureTypeName(it) }
+        emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself, selfTypeName)?.let { return emitter.numericKindToPureTypeName(it) }
         val segs = expr.path.segments.toList()
         if (!emitter.hasDeclaredOptionEnum() && !inspector.hasLocalNoneVariant && expr.qself == null && isStdlibOptionNoneExpr(expr, false)) {
             val explicitInner = emitter.explicitOptionTurbofishInnerType(expr.path, selfTypeName)
@@ -1637,7 +1637,7 @@ private class ExprTypeInferenceEngine(
         }
 
     private fun inferPathNumericKind(expr: Expr.Path): NumericKind? {
-        emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself)?.let { return it }
+        emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself, selfTypeName)?.let { return it }
         if (!hasOnlyIgnoredPathPrefixes(expr)) return null
         val segs = expr.path.segments.toList()
         val raw = segs.last().cleanIdent()
