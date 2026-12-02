@@ -2710,7 +2710,7 @@ class Round2AndWitnessLoweringTest {
                     crateEnumVariantTupleFieldTypes = mapOf("IpAddr.V4" to listOf("Ipv4Addr")),
                 ),
             )
-        assertContains(tupleVarKt, "{ v0 -> IpAddr.V4(v0) }")
+        assertContains(tupleVarKt, "{ IpAddr.V4(it) }")
 
         val rangeAndUnionRs =
             """

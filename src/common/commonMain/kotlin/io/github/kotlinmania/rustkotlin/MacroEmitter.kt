@@ -2350,7 +2350,7 @@ private class ExprPathResolutionEmitter(
         }
         val joined = fullParts.joinToString(".")
         if (!asCallee && fullParts.size >= 2) {
-            if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase() && !emitter.isScreamingSnakeIdent(lastRaw)) {
+            if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase()) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val varKt = rustTypeIdentToKotlin(lastRaw)
                 val arity = resolveTupleVariantArity(enumKt, varKt)
@@ -2763,6 +2763,7 @@ private class ExprPathResolutionEmitter(
         val directKey = "$enumKt.$varKt"
         if (directKey in headerContext.crateEnumVariantTypeArity ||
             directKey in headerContext.externalEnumVariantTypeArity ||
+            directKey in headerContext.crateEnumVariantTupleFieldTypes ||
             directKey in inspector.enumVariantFieldTypes ||
             (enumKt to varKt) in inspector.tupleEnumVariantArity ||
             (enumKt in inspector.enumTypeNames && varKt in inspector.enumVariantSimpleNames)
@@ -2772,11 +2773,19 @@ private class ExprPathResolutionEmitter(
         emitter.importedSimpleNameToPkg[enumKt]?.let { pkg ->
             val ns = emitter.currentNamespacePrefix()
             val sub = if (ns != null && pkg.startsWith("$ns.")) pkg.removePrefix("$ns.") else pkg.substringAfterLast('.')
-            if (sub.isNotEmpty() && "$sub.$directKey" in headerContext.crateEnumVariantTypeArity) {
+            if (sub.isNotEmpty() &&
+                (
+                    "$sub.$directKey" in headerContext.crateEnumVariantTypeArity ||
+                        "$sub.$directKey" in headerContext.crateEnumVariantTupleFieldTypes
+                )
+            ) {
                 return true
             }
         }
-        return emitter.scopedAbiKeysForRenderedType(enumKt).any { "$it.$varKt" in headerContext.crateEnumVariantTypeArity }
+        return emitter.scopedAbiKeysForRenderedType(enumKt).any {
+            "$it.$varKt" in headerContext.crateEnumVariantTypeArity ||
+                "$it.$varKt" in headerContext.crateEnumVariantTupleFieldTypes
+        }
     }
 
     companion object {
