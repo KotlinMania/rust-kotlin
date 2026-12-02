@@ -115,8 +115,8 @@ internal fun collectDefaultlessAssocTypesFromBounds(
             if (b is TypeParamBound.Trait) {
                 val lastSeg = b.path.segments.last() ?: continue
                 val rawIdent = lastSeg.ident.toString().removePrefix("r#")
-                if (rawIdent in IGNORED_TRAIT_BOUNDS || rawIdent == "MaskElement") continue
                 val ktTrait = rustTypeIdentToKotlin(rawIdent)
+                if ((rawIdent in IGNORED_TRAIT_BOUNDS && ktTrait !in inspector.declaredTraitsByName) || rawIdent == "MaskElement") continue
                 if (isIgnoredTraitBound(rawIdent, ktTrait, b.path)) continue
                 val boundAssocs =
                     when (val args = lastSeg.arguments) {

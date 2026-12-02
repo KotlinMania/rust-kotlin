@@ -237,7 +237,7 @@ coreAutoImportRoutes:
     symbols:
       - "isAscii isAsciiAlphabetic isAsciiUppercase isAsciiLowercase isAsciiAlphanumeric"
       - "isAsciiDigit isAsciiHexdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
-      - "isAsciiControl toAsciiLowercase toAsciiUppercase"
+      - "isAsciiControl toAsciiLowercase toAsciiUppercase eqIgnoreAsciiCase"
 
   # Managed-ABI `core` hint, layout, unaligned pointer, `error`, and `cmp` symbols
   - { condition: coreManagedAbi, subpkg: "error", symbols: "Error" }

@@ -2362,4 +2362,51 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(repeatKt, "MutableList<AsciiChar>(4) { AsciiChar.Null }")
     }
+
+    @Test
+    fun batch2rLocallyDeclaredHasherBoundAndCoreAsciiCharMethodsImport() {
+        val hasherRs =
+            """
+            pub trait Hasher {
+                fn write_u8(&mut self, i: u8);
+            }
+
+            pub fn hash_u8<H: Hasher>(x: u8, state: &mut H) {
+                state.write_u8(x);
+            }
+            """.trimIndent()
+        val hasherKt =
+            translateRustSourceToKotlin(
+                recognizeRust(hasherRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.hash",
+                ),
+            )
+        assertContains(hasherKt, "fun <H : Hasher> hashU8(")
+
+        val asciiRs =
+            """
+            pub fn check_ascii(b: u8, other: u8) -> bool {
+                b.is_ascii_lowercase() && b.eq_ignore_ascii_case(&other)
+            }
+            """.trimIndent()
+        val asciiKt =
+            translateRustSourceToKotlin(
+                recognizeRust(asciiRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.ascii.asciichar",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateCompanionExtensionSubpackages =
+                        mapOf(
+                            "UByte.isAsciiLowercase" to listOf("num"),
+                            "UByte.eqIgnoreAsciiCase" to listOf("num"),
+                        ),
+                ),
+            )
+        assertContains(asciiKt, "import io.github.kotlinmania.rustlang.core.char.methods.isAsciiLowercase")
+        assertContains(asciiKt, "import io.github.kotlinmania.rustlang.core.char.methods.eqIgnoreAsciiCase")
+        assertFalse("core.num.isAsciiLowercase" in asciiKt, asciiKt)
+    }
 }

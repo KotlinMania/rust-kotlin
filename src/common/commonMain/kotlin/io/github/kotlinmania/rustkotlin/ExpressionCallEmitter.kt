@@ -899,8 +899,17 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
             } else {
                 extSubpkgs.singleOrNull()
             }
-        if (targetSubpkg != null && targetSubpkg != curSub) {
-            val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
+        val effectiveSubpkg =
+            if (targetSubpkg == "num" &&
+                nsPrefix == CoreIntrinsicLowering.resolveCoreNamespace(headerContext) &&
+                activeRules().coreImportRoutes("coreAutoImportRoutes").any { it.subpkg == "char.methods" && methodPart in it.symbols }
+            ) {
+                "char.methods"
+            } else {
+                targetSubpkg
+            }
+        if (effectiveSubpkg != null && effectiveSubpkg != curSub) {
+            val fq = if (effectiveSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$effectiveSubpkg.$methodPart"
             CoreIntrinsicLowering.registerCoreImport(this, fq)
         }
         return
