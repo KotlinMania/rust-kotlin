@@ -1412,4 +1412,165 @@ class SingleFileTranslationTest {
         assertFalse(result.text.contains("= 1.inv()"), "Unsigned bitwise !1 must not emit signed Int 1.inv():\n${result.text}")
         assertFalse(result.text.contains("= (1).inv()"), "Unsigned bitwise !1 must not emit signed Int (1).inv():\n${result.text}")
     }
+
+    @Test
+    fun constGenericArrayLengthDefaultAndCallSiteInference() {
+        val source =
+            """
+            type Block16 = [u8; 16];
+
+            fn optimizer_hide(value: u8) -> u8 {
+                value
+            }
+
+            fn constant_time_ne_n<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u8 {
+                let mut tmp = 0;
+                for i in 0..N {
+                    tmp |= a[i] ^ b[i];
+                }
+                optimizer_hide(tmp)
+            }
+
+            pub fn constant_time_eq_n<const N: usize>(a: &[u8; N], b: &[u8; N]) -> bool {
+                constant_time_ne_n(a, b) == 0
+            }
+
+            pub fn constant_time_eq_16(a: &[u8; 16], b: &[u8; 16]) -> bool {
+                constant_time_eq_n(a, b)
+            }
+
+            pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+                constant_time_eq_n(a, b)
+            }
+
+            pub fn constant_time_eq_64(a: &[u8; 64], b: &[u8; 64]) -> bool {
+                constant_time_eq_n(a, b)
+            }
+
+            pub fn eq_outer<const M: usize>(a: &[u8; M], b: &[u8; M]) -> bool {
+                constant_time_eq_n(a, b)
+            }
+
+            pub fn eq_block(a: &Block16, b: &Block16) -> bool {
+                constant_time_eq_n(a, b)
+            }
+
+            pub fn eq_literals() -> bool {
+                let lhs = [3u8; 20];
+                let rhs = [7u8; 20];
+                constant_time_eq_n(&lhs, &rhs) && constant_time_eq_n(&[1u8, 2u8, 3u8, 4u8], &[1u8, 2u8, 3u8, 4u8])
+            }
+            """.trimIndent()
+
+        val result = renderSingleKotlinFile(source)
+        ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "ConstantTimeEqN.kt")
+        assertContains(result.text, "fun constantTimeNeN(a: UByteArray, b: UByteArray, n: Int = a.size): UByte")
+        assertContains(result.text, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Int = a.size): Boolean")
+        assertContains(result.text, "constantTimeNeN(a, b, n) == 0u.toUByte()")
+        assertContains(result.text, "return constantTimeEqN(a, b, 16)")
+        assertContains(result.text, "return constantTimeEqN(a, b, 32)")
+        assertContains(result.text, "return constantTimeEqN(a, b, 64)")
+        assertContains(result.text, "public fun eqOuter(a: UByteArray, b: UByteArray, m: Int = a.size): Boolean")
+        assertContains(result.text, "return constantTimeEqN(a, b, m)")
+        assertContains(result.text, "constantTimeEqN(lhs, rhs, 20)")
+        assertContains(result.text, ", 4)")
+        assertFalse(result.text.contains("n: Int = 0"), "Array-length const N must default to a.size, not 0:\n${result.text}")
+
+        val chunks =
+            translateModuleRootIntoFocusedChunks(
+                source = source,
+                modulePascalName = "ConstantTimeEq",
+                headerContext =
+                    FileHeaderContext(
+                        portLintSourcePath = null,
+                        packageName = "io.github.kotlinmania.constanttimeeq",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.constanttimeeq",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        portLintDirective = "none",
+                    ),
+            )
+        val fnChunk = chunks.first { it.fileName == "ConstantTimeEqFunctions.kt" }.text
+        assertContains(fnChunk, "public fun constantTimeEqN(a: UByteArray, b: UByteArray, n: Int = a.size): Boolean")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 16)")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 32)")
+        assertContains(fnChunk, "return constantTimeEqN(a, b, 64)")
+    }
+
+    @Test
+    fun unusedUnderscoreLocalBindingsPreserveSideEffectsAndTryPropagation() {
+        val source =
+            """
+            pub struct WavReader {
+                pub pos: u32,
+            }
+
+            impl WavReader {
+                pub fn read_le_u16(&mut self) -> Result<u16, i32> {
+                    self.pos += 2;
+                    Ok(0)
+                }
+
+                pub fn read_le_u32(&mut self) -> Result<u32, i32> {
+                    self.pos += 4;
+                    Ok(4)
+                }
+
+                pub fn consume_fact(&mut self) -> u32 {
+                    self.pos += 4;
+                    self.pos
+                }
+            }
+
+            pub struct WavWriter {
+                pub finalized: bool,
+                pub updates: u32,
+            }
+
+            impl WavWriter {
+                pub fn update_header(&mut self) -> Result<(), i32> {
+                    self.updates += 1;
+                    Ok(())
+                }
+
+                pub fn finish_if_needed(&mut self) {
+                    if !self.finalized {
+                        let _r = self.update_header();
+                    }
+                }
+            }
+
+            pub fn parse_wave_header(reader: &mut WavReader) -> Result<u32, i32> {
+                let _samples_per_channel = reader.consume_fact();
+                let _cb_size = try!(reader.read_le_u16());
+                let _channel_mask = reader.read_le_u32()?;
+                let _pure_lit = 42;
+                let _pure_fn = |x: i32| x + 1;
+                let _used_val = reader.consume_fact();
+                Ok(_used_val)
+            }
+            """.trimIndent()
+
+        val batchHeader =
+            FileHeaderContext(
+                portLintSourcePath = "src/read.rs",
+                packageName = "io.github.kotlinmania.hound",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.hound",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                isBatchCrateOutput = true,
+            )
+        val batchOut = renderSingleKotlinFile(source, batchHeader).text
+        ZeroUnderscoreIdentifierValidator.requireZeroViolations(batchOut, "HoundRead.kt")
+        assertContains(batchOut, "this.updateHeader()")
+        assertContains(batchOut, "reader.consumeFact()")
+        assertContains(batchOut, "reader.readLeU16()")
+        assertContains(batchOut, "reader.readLeU32()")
+        assertContains(batchOut, "val usedVal = reader.consumeFact()")
+        assertFalse(batchOut.contains("samplesPerChannel"), "Unused _samples_per_channel binding must not declare unused val:\n$batchOut")
+        assertFalse(batchOut.contains("cbSize"), "Unused _cb_size binding must not declare unused val:\n$batchOut")
+        assertFalse(batchOut.contains("channelMask"), "Unused _channel_mask binding must not declare unused val:\n$batchOut")
+        assertFalse(batchOut.contains("pureLit"), "Pure _pure_lit must be elided:\n$batchOut")
+        assertFalse(batchOut.contains("pureFn"), "Pure _pure_fn closure must be elided:\n$batchOut")
+    }
 }

@@ -124,7 +124,7 @@ stdlibCoreUnitStructs:
 
 externalReexportSearchCrates: [core, alloc, libm]
 coreRootPrimitiveWrapperSymbols: "U128 I128 F16 F128"
-coreMemSubpkgSymbols: "sizeOf sizeOfVal alignOf alignOfVal transmute transmuteUnchecked needsDrop forget drop"
+coreMemSubpkgSymbols: "sizeOf sizeOfVal alignOf alignOfVal transmute transmuteUnchecked needsDrop forget drop take replace swap"
 
 defaultKotlinmaniaCrateAliases:
   proc_macro: procmacro2
@@ -236,8 +236,8 @@ coreAutoImportRoutes:
     subpkg: "char.methods"
     symbols:
       - "isAscii isAsciiAlphabetic isAsciiUppercase isAsciiLowercase isAsciiAlphanumeric"
-      - "isAsciiDigit isAsciiHexdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
-      - "isAsciiControl toAsciiLowercase toAsciiUppercase"
+      - "isAsciiDigit isAsciiHexdigit isAsciiOctdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
+      - "isAsciiControl toAsciiLowercase toAsciiUppercase eqIgnoreAsciiCase"
 
   # Managed-ABI `core` hint, layout, unaligned pointer, `error`, and `cmp` symbols
   - { condition: coreManagedAbi, subpkg: "error", symbols: "Error" }
@@ -254,8 +254,10 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "clone", symbols: "clone" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut"
-  - { condition: always, subpkg: "str", symbols: "len isCharBoundary splitAt" }
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getMut getUnchecked getUncheckedMut copyFromSlice"
+  - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
+  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut writeCopyOfSlice" }
+  - { condition: always, subpkg: "fmt", symbols: "width precision fmt writeFmt" }
   - condition: atomicIdent
     subpkg: "sync.atomic"
     symbols:
@@ -415,6 +417,8 @@ macroCallPatternRules:
   - { match: "offset_of", replace: "{zeroIntLit}" }
   - { match: "addr_of addr_of_mut", imports: ["{coreNs}.mem.{macroKtName}"], replace: "{macroKtName}({expr})" }
   - { match: "asm naked_asm global_asm", replace: "Unit" }
+  - { match: "ns_string", arity: 1, replace: "NSString({arg0})" }
+  - { match: "sel", emptyTokens: false, replace: "{quotedRawTokens}" }
 
 # Syn `Punctuated` parser methods that auto-forward implicit `Parse` / `Peek` type-param witnesses.
 synForwardedWitnessRules:

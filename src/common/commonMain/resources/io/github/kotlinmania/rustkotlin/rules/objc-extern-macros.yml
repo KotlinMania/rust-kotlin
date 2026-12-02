@@ -1,0 +1,62 @@
+# ==============================================================================
+# Declarative External Class / Protocol / Method Macro Rules (`objc2`, etc.)
+# ==============================================================================
+# Authoritative declarative rules for:
+# - `MacroRulesExpander.kt` (`itemWrapperMacros`, `implExternMethodMacros`)
+# - `ExternMacroLowering.kt` (`extractRuleDrivenSuperClass`, `renderRuleDrivenExternMethodBody`)
+
+itemWrapperMacros:
+  - match: "extern_class"
+    mode: "unwrap_items"
+    superAttr: "super"
+    superCtorTemplate: "{super}()"
+    forceOpenClass: true
+
+  - match: "extern_protocol extern_conformance"
+    mode: "unwrap_items"
+
+implExternMethodMacros:
+  - match: "extern_methods"
+    methodAttr: "method"
+    familyAttr: "method_family"
+    optionalAttr: "optional"
+    initParamType: "Allocated"
+    errorSelectorSuffix: "error:_"
+    runtimeCrate: "objc2"
+    runtimeSubpkg: "runtime"
+    instanceCallTemplate: "return objcMsgSend<{ret}>(this, \"{selector}\"{argsPrefix})"
+    instanceUnitCallTemplate: "objcMsgSendUnit(this, \"{selector}\"{argsPrefix})"
+    instanceErrorCallTemplate: "return objcMsgSendError<{okRet}, {errRet}>(this, \"{selector}\"{argsPrefix})"
+    classCallTemplate: "return objcClassMsgSend<{ret}>(\"{owner}\", \"{selector}\"{argsPrefix})"
+    classUnitCallTemplate: "objcClassMsgSendUnit(\"{owner}\", \"{selector}\"{argsPrefix})"
+    classErrorCallTemplate: "return objcClassMsgSendError<{okRet}, {errRet}>(\"{owner}\", \"{selector}\"{argsPrefix})"
+    initCallTemplate: "return objcInitMsgSend<{ret}>({firstArg}, \"{selector}\"{restArgsPrefix})"
+    initErrorCallTemplate: "return objcInitMsgSendError<{okRet}, {errRet}>({firstArg}, \"{selector}\"{restArgsPrefix})"
+    runtimeFunctions: "objcMsgSend objcMsgSendUnit objcMsgSendError objcClassMsgSend objcClassMsgSendUnit objcClassMsgSendError objcInitMsgSend objcInitMsgSendError"
+
+exprExternDispatchMacros:
+  - match: "msg_send"
+    mode: "message_send"
+    runtimeCrate: "objc2"
+    runtimeSubpkg: "runtime"
+    typedCallTemplate: "objcMsgSend<{ret}>({receiver}, \"{selector}\"{argsPrefix})"
+    untypedCallTemplate: "objcMsgSend({receiver}, \"{selector}\"{argsPrefix})"
+    unitCallTemplate: "objcMsgSendUnit({receiver}, \"{selector}\"{argsPrefix})"
+    superTypedCallTemplate: "objcMsgSendSuper<{ret}>({receiver}, {superClass}, \"{selector}\"{argsPrefix})"
+    superUntypedCallTemplate: "objcMsgSendSuper({receiver}, {superClass}, \"{selector}\"{argsPrefix})"
+    superUnitCallTemplate: "objcMsgSendSuperUnit({receiver}, {superClass}, \"{selector}\"{argsPrefix})"
+    runtimeFunctions: "objcMsgSend objcMsgSendUnit objcMsgSendSuper objcMsgSendSuperUnit"
+
+  - match: "sel __sel_inner"
+    mode: "selector"
+    runtimeCrate: "objc2"
+    runtimeSubpkg: "runtime"
+    callTemplate: "objcSel(\"{selector}\")"
+    runtimeFunctions: "objcSel"
+
+  - match: "class __class_inner"
+    mode: "class_lookup"
+    runtimeCrate: "objc2"
+    runtimeSubpkg: "runtime"
+    callTemplate: "objcClass(\"{name}\")"
+    runtimeFunctions: "objcClass"

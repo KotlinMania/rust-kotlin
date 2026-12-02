@@ -66,6 +66,12 @@ internal data class CAbiEnumParamSpec(
     val valueNumericKind: NumericKind? = null,
 )
 
+internal data class TransparentNewtypeAbiSpec(
+    val fieldName: String,
+    val bridgeKind: CAbiBridgeKind,
+    val wrapKind: String,
+)
+
 internal enum class CAbiBridgeKind {
     VOID,
     NEVER,
@@ -554,11 +560,53 @@ internal class FfiInteropCollector(
         return CAbiEnumParamSpec(bridgeKind = bridgeKind, usesValueProperty = true, valueNumericKind = numKind)
     }
 
+    internal fun lookupTransparentNewtypeSpec(renderedKotlinType: String): TransparentNewtypeAbiSpec? {
+        val rawMap = headerContext.crateTransparentNewtypes
+        if (rawMap.isEmpty()) return null
+        val clean = renderedKotlinType.removeSuffix("?").trim()
+        val simple = clean.substringAfterLast('.')
+        val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+        val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
+        val curSub = currentSubpackageKey()
+        val rawSpec =
+            (
+                if ('.' in clean && !clean.startsWith("kotlin.")) {
+                    val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
+                    rawMap[relKey]
+                } else {
+                    listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { rawMap["$it.$simple"] }
+                }
+            ) ?: rawMap[simple] ?: return null
+        val parts = rawSpec.split(':')
+        if (parts.size != 3) return null
+        val bridgeKind = CAbiBridgeKind.entries.firstOrNull { it.name == parts[1] } ?: return null
+        return TransparentNewtypeAbiSpec(fieldName = parts[0], bridgeKind = bridgeKind, wrapKind = parts[2])
+    }
+
+    internal fun isCrossFileFnPtrAlias(renderedKotlinType: String): Boolean {
+        val fnSet = headerContext.crateFnPtrTypeAliases
+        if (fnSet.isEmpty()) return false
+        val clean = renderedKotlinType.removeSuffix("?").trim()
+        val simple = clean.substringAfterLast('.')
+        val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+        if ('.' in clean && !clean.startsWith("kotlin.")) {
+            val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
+            if (relKey in fnSet) return true
+        }
+        val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
+        val curSub = currentSubpackageKey()
+        return listOfNotNull(curSub, curRel).distinct().any { "$it.$simple" in fnSet } || simple in fnSet
+    }
+
     private fun classifyScopedAbiBridge(
         synType: SynType?,
         renderedKotlinType: String,
         allowEnumParamBridge: Boolean = false,
     ): CAbiBridgeKind {
+        lookupTransparentNewtypeSpec(renderedKotlinType)?.let { return it.bridgeKind }
+        if (isCrossFileFnPtrAlias(renderedKotlinType)) {
+            return CAbiBridgeKind.CALLBACK_PTR
+        }
         if (!renderedKotlinType.endsWith("?") && isScopedStructType(renderedKotlinType)) {
             return CAbiBridgeKind.BY_VALUE_OBJECT
         }
@@ -959,49 +1007,70 @@ internal class FfiInteropCollector(
         val retNonNullNumeric = if (!kotlinReturnType.endsWith("?")) resolveNumericKind(kotlinReturnType) else null
         val isRawPointerReturn = headerContext.rawAbiMode || kotlinReturnType == "Long" || retNonNullNumeric != null
         val desc = bridgeDescriptorFor(returnBridgeKind)
+        val transSpec = lookupTransparentNewtypeSpec(kotlinReturnType)
+        val wrapScalarIfTransparent: (String) -> String = { expr ->
+            if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
+                val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
+                "$ctorName($expr)"
+            } else {
+                expr
+            }
+        }
         return when (returnBridgeKind) {
             CAbiBridgeKind.VOID -> rawCall
-            CAbiBridgeKind.BOOL -> profile.boolExpr
-            CAbiBridgeKind.F32 -> profile.f32Expr
-            CAbiBridgeKind.F64 -> profile.f64Expr
+            CAbiBridgeKind.BOOL ->
+                if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
+                    val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
+                    "$ctorName(${profile.boolExpr})"
+                } else {
+                    profile.boolExpr
+                }
+            CAbiBridgeKind.F32 -> wrapScalarIfTransparent(profile.f32Expr)
+            CAbiBridgeKind.F64 -> wrapScalarIfTransparent(profile.f64Expr)
             CAbiBridgeKind.I8, CAbiBridgeKind.U8,
             CAbiBridgeKind.I16, CAbiBridgeKind.U16,
             CAbiBridgeKind.I32, CAbiBridgeKind.U32,
             -> {
                 val targetKind = desc.numericKind!!
-                if (retNonNullNumeric != null && retNonNullNumeric != targetKind) {
-                    "${profile.subIntBase}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
-                } else if (profile.nativeTypedIntegrals) {
-                    profile.subIntBase
-                } else {
-                    val isUnsigned =
-                        returnBridgeKind == CAbiBridgeKind.U8 ||
-                            returnBridgeKind == CAbiBridgeKind.U16 ||
-                            returnBridgeKind == CAbiBridgeKind.U32
-                    val conv = if (profile.signedSubIntKeepsRaw && !isUnsigned) null else desc.defaultReturnConv
-                    if (conv == null) profile.subIntBase else "${profile.subIntBase}.$conv()"
-                }
+                val baseScalar =
+                    if (retNonNullNumeric != null && retNonNullNumeric != targetKind) {
+                        "${profile.subIntBase}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
+                    } else if (profile.nativeTypedIntegrals) {
+                        profile.subIntBase
+                    } else {
+                        val isUnsigned =
+                            returnBridgeKind == CAbiBridgeKind.U8 ||
+                                returnBridgeKind == CAbiBridgeKind.U16 ||
+                                returnBridgeKind == CAbiBridgeKind.U32
+                        val conv = if (profile.signedSubIntKeepsRaw && !isUnsigned) null else desc.defaultReturnConv
+                        if (conv == null) profile.subIntBase else "${profile.subIntBase}.$conv()"
+                    }
+                wrapScalarIfTransparent(baseScalar)
             }
             CAbiBridgeKind.I64 ->
-                if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.I64) {
-                    "${profile.i64Base}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
-                } else {
-                    profile.i64Base
-                }
+                wrapScalarIfTransparent(
+                    if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.I64) {
+                        "${profile.i64Base}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
+                    } else {
+                        profile.i64Base
+                    },
+                )
             CAbiBridgeKind.U64 ->
-                if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.U64) {
-                    "${profile.u64Base}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
-                } else if (!profile.nativeTypedIntegrals && profile.u64Base == rawCall) {
-                    "$rawCall.toULong()"
-                } else {
-                    profile.u64Base
-                }
+                wrapScalarIfTransparent(
+                    if (retNonNullNumeric != null && retNonNullNumeric != NumericKind.U64) {
+                        "${profile.u64Base}.${conversionMethodForNumericKind(retNonNullNumeric)}()"
+                    } else if (!profile.nativeTypedIntegrals && profile.u64Base == rawCall) {
+                        "$rawCall.toULong()"
+                    } else {
+                        profile.u64Base
+                    },
+                )
             CAbiBridgeKind.CALLBACK_PTR ->
                 if (isRawPointerReturn) {
                     profile.pointerImport?.let { importsOut += it }
                     renderRawPointerNumericReturn(profile, kotlinReturnType, retNonNullNumeric, profile.callbackConvertsNonLongNumeric)
                 } else {
-                    returnDefaultExpr
+                    "run { $rawCall; $returnDefaultExpr }"
                 }
             CAbiBridgeKind.CONST_CSTR,
             CAbiBridgeKind.MUT_CSTR,
@@ -1012,6 +1081,37 @@ internal class FfiInteropCollector(
                 profile.pointerImport?.let { importsOut += it }
                 if (isRawPointerReturn) {
                     renderRawPointerNumericReturn(profile, kotlinReturnType, retNonNullNumeric, allowNonLongConversion = true)
+                } else if (transSpec != null) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    val simpleRet = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
+                    when (transSpec.wrapKind) {
+                        "NON_NULL_PTR" -> {
+                            importsOut += "$coreNs.ptr.nonnull.NonNull"
+                            if (pkgName != "$coreNs.ptr") importsOut += "$coreNs.ptr.MutPtr"
+                            if (kotlinReturnType.endsWith("?")) {
+                                "(${profile.ptrLongExpr}).let { if (it == 0L) null else $simpleRet(NonNull.newUnchecked(MutPtr(it))) }"
+                            } else {
+                                "$simpleRet(NonNull.newUnchecked(MutPtr(${profile.ptrLongExpr})))"
+                            }
+                        }
+                        "CONST_PTR" -> {
+                            if (pkgName != "$coreNs.ptr") importsOut += "$coreNs.ptr.ConstPtr"
+                            "$simpleRet(ConstPtr(${profile.ptrLongExpr}))"
+                        }
+                        "MUT_PTR" -> {
+                            if (pkgName != "$coreNs.ptr") importsOut += "$coreNs.ptr.MutPtr"
+                            "$simpleRet(MutPtr(${profile.ptrLongExpr}))"
+                        }
+                        else ->
+                            wrapLongAddressForPointerReturn(
+                                addrExpr = profile.ptrLongExpr,
+                                kotlinReturnType = kotlinReturnType,
+                                returnBridgeKind = returnBridgeKind,
+                                returnDefaultExpr = returnDefaultExpr,
+                                pkgName = pkgName,
+                                importsOut = importsOut,
+                            )
+                    }
                 } else {
                     wrapLongAddressForPointerReturn(
                         addrExpr = profile.ptrLongExpr,
@@ -1160,6 +1260,9 @@ internal class FfiInteropCollector(
             returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
                 "${visibilityPrefix}actual fun $kotlinName($paramsSig): Nothing =\n" +
                     "    error(\"Unreachable noreturn C function $kotlinName\")"
+            returnBridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT ->
+                "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
+                    "    throw UnsupportedOperationException(\"Unsupported C ABI aggregate bridge for $kotlinName\")"
             else ->
                 "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
                     "    $returnDefaultExpr"
@@ -1213,11 +1316,26 @@ internal class FfiInteropCollector(
         return "$wrapperClass($addrExpr)"
     }
 
+    internal fun renderBoolParamArg(param: InteropParamSpec): String {
+        val spec = lookupTransparentNewtypeSpec(param.kotlinType)
+        return if (spec != null && spec.bridgeKind == CAbiBridgeKind.BOOL) {
+            "${param.kotlinName}.${spec.fieldName}"
+        } else {
+            param.kotlinName
+        }
+    }
+
     internal fun renderScalarParamArg(
         param: InteropParamSpec,
         targetKind: NumericKind,
         convMethod: String,
     ): String {
+        val transSpec = lookupTransparentNewtypeSpec(param.kotlinType)
+        if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
+            val unwrappedExpr = "${param.kotlinName}.${transSpec.fieldName}"
+            val transNk = NUMERIC_KIND_TO_BRIDGE_KIND.entries.firstOrNull { it.value == transSpec.bridgeKind }?.key
+            return if (transNk == targetKind) unwrappedExpr else "$unwrappedExpr.$convMethod()"
+        }
         val paramKind = if (!param.kotlinType.endsWith("?")) resolveNumericKind(param.kotlinType) else null
         if (paramKind != null) {
             return if (paramKind == targetKind) param.kotlinName else "${param.kotlinName}.$convMethod()"
@@ -1232,6 +1350,14 @@ internal class FfiInteropCollector(
 
     internal fun renderPointerParamToLong(param: InteropParamSpec): String {
         val ktType = param.kotlinType
+        val transSpec = lookupTransparentNewtypeSpec(ktType)
+        if (transSpec != null && transSpec.wrapKind in setOf("NON_NULL_PTR", "CONST_PTR", "MUT_PTR")) {
+            return if (ktType.endsWith("?")) {
+                "${param.kotlinName}?.${transSpec.fieldName}?.rawAddress ?: 0L"
+            } else {
+                "${param.kotlinName}.${transSpec.fieldName}.rawAddress"
+            }
+        }
         val simpleKt = ktType.substringAfterLast('.')
         if (simpleKt.startsWith("RustMutableReference")) {
             return "${param.kotlinName}.pointer.rawAddress"
@@ -1983,44 +2109,78 @@ internal fun buildNapiPackageJsonContent(ffiModName: String): String =
     }
     """.trimIndent() + "\n"
 
+internal fun buildNapiStandaloneModuleCppContent(): String =
+    """
+    #include <napi.h>
+
+    struct KmNapiRegistrarNode {
+        void (*register_fn)(Napi::Env, Napi::Object);
+        KmNapiRegistrarNode* next;
+    };
+    #if defined(__GNUC__) || defined(__clang__)
+    __attribute__((visibility("hidden")))
+    #endif
+    KmNapiRegistrarNode* km_napi_registrar_head = nullptr;
+
+    static Napi::Object KmNapiStandaloneInit(Napi::Env env, Napi::Object exports) {
+        for (KmNapiRegistrarNode* cur = km_napi_registrar_head; cur != nullptr; cur = cur->next) {
+            cur->register_fn(env, exports);
+        }
+        return exports;
+    }
+
+    NODE_API_MODULE(NODE_GYP_MODULE_NAME, KmNapiStandaloneInit)
+    """.trimIndent() + "\n"
+
 internal fun buildNapiBindingGypContent(
     ffiModName: String,
     cSymbolPrefix: String,
 ): String =
-    """
-    {
-      "targets": [
+    buildNapiBindingGypContent(
+        ffiModName = ffiModName,
+        sources = listOf("../src/${ffiModName}_napi_module.cpp", "../src/${cSymbolPrefix}_bindings.cpp"),
+    )
+
+internal fun buildNapiBindingGypContent(
+    ffiModName: String,
+    sources: List<String>,
+): String {
+    val sourcesLines = sources.joinToString(",\n            ") { "\"$it\"" }
+    return """
         {
-          "target_name": "${ffiModName}_native",
-          "sources": [
-            "../src/${cSymbolPrefix}_bindings.cpp"
-          ],
-          "include_dirs": [
-            "<!@(node -p \"require('node-addon-api').include\")"
-          ],
-          "dependencies": [
-            "<!(node -p \"require('node-addon-api').gyp\")"
-          ],
-          "cflags!": [ "-fno-exceptions" ],
-          "cflags_cc!": [ "-fno-exceptions" ],
-          "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
-          "conditions": [
-            [
-              "OS=='linux'",
-              {
-                "libraries": [ "-lm" ]
+          "targets": [
+            {
+              "target_name": "${ffiModName}_native",
+              "sources": [
+                $sourcesLines
+              ],
+              "include_dirs": [
+                "<!@(node -p \"require('node-addon-api').include\")"
+              ],
+              "dependencies": [
+                "<!(node -p \"require('node-addon-api').gyp\")"
+              ],
+              "cflags!": [ "-fno-exceptions" ],
+              "cflags_cc!": [ "-fno-exceptions" ],
+              "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
+              "conditions": [
+                [
+                  "OS=='linux'",
+                  {
+                    "libraries": [ "-lm" ]
+                  }
+                ]
+              ],
+              "xcode_settings": {
+                "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
+                "CLANG_CXX_LIBRARY": "libc++",
+                "MACOSX_DEPLOYMENT_TARGET": "11.0"
               }
-            ]
-          ],
-          "xcode_settings": {
-            "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
-            "CLANG_CXX_LIBRARY": "libc++",
-            "MACOSX_DEPLOYMENT_TARGET": "11.0"
-          }
+            }
+          ]
         }
-      ]
-    }
-    """.trimIndent() + "\n"
+        """.trimIndent() + "\n"
+}
 
 internal fun buildNapiIndexJsContent(ffiModName: String): String {
     val binNames =
@@ -2114,18 +2274,18 @@ public fun resolveCompanionOutputPath(
     batchOutputRoot: String? = null,
 ): String {
     val normalizedTarget = targetKotlinPath.replace('\\', '/')
-    for (commonMarker in listOf("src/common/commonMain/kotlin/", "src/common/commonTest/kotlin/")) {
-        val markerIdx =
-            when {
-                normalizedTarget.startsWith(commonMarker) -> 0
-                normalizedTarget.contains("/$commonMarker") -> normalizedTarget.lastIndexOf("/$commonMarker") + 1
-                else -> -1
-            }
-        if (markerIdx >= 0) {
-            val projectRootPrefix = normalizedTarget.substring(0, markerIdx)
-            val afterKotlin = normalizedTarget.substring(markerIdx + commonMarker.length)
+    val detectedRootPrefix = extractProjectRootPrefixFromKotlinPath(normalizedTarget)
+    if (detectedRootPrefix != null) {
+        val kotlinMarkerIdx = normalizedTarget.lastIndexOf("/kotlin/")
+        if (kotlinMarkerIdx >= 0) {
+            val sourceSetKotlinRoot = normalizedTarget.substring(0, kotlinMarkerIdx + "/kotlin/".length)
+            val afterKotlin = normalizedTarget.substring(kotlinMarkerIdx + "/kotlin/".length)
             val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
-            return renderStructuredKmpCompanionPath(projectRootPrefix, pkgDir, companion)
+            if (companion.kind is CompanionInteropKind.CommonKotlinSupport) {
+                val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
+                return "$sourceSetKotlinRoot$relKtPath"
+            }
+            return renderStructuredKmpCompanionPath(detectedRootPrefix, pkgDir, companion)
         }
     }
     if (batchOutputRoot != null) {

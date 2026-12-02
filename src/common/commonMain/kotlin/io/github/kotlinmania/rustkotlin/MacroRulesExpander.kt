@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.Group
 import io.github.kotlinmania.procmacro2.Literal
+import io.github.kotlinmania.procmacro2.Punct
 import io.github.kotlinmania.procmacro2.Spacing
 import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.procmacro2.TokenStream
@@ -23,6 +24,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.parse2
@@ -165,7 +167,7 @@ internal fun cfgAttrPreferenceScore(attrs: List<Attribute>): Int {
     return 0
 }
 
-private val UNSUPPORTED_RUST_TARGET_OS =
+internal val UNSUPPORTED_RUST_TARGET_OS =
     wordSet(
         "hermit motor solid_asp3 teeos uefi vexos xous zkvm l4re nuttx psp psx trusty vita vxworks",
         "espidf horizon hurd cygwin aix haiku illumos netbsd openbsd dragonfly freebsd solaris redox",
@@ -173,9 +175,9 @@ private val UNSUPPORTED_RUST_TARGET_OS =
         "netbsdlike solarish managarm zos",
     )
 
-private val UNSUPPORTED_RUST_TARGET_ENV = wordSet("sgx relibc ohos uclibc newlib p2 p3")
+internal val UNSUPPORTED_RUST_TARGET_ENV = wordSet("sgx relibc ohos uclibc newlib p2 p3")
 
-private val UNSUPPORTED_RUST_TARGET_VENDOR = wordSet("fortanix kmc nintendo sony uwp win7")
+internal val UNSUPPORTED_RUST_TARGET_VENDOR = wordSet("fortanix kmc nintendo sony uwp win7")
 
 private val PRUNED_UNSUPPORTED_TARGET_PATH_SEGMENTS =
     UNSUPPORTED_RUST_TARGET_OS +
@@ -230,6 +232,29 @@ private fun itemDeclarationKey(item: Item): String? =
         is Item.Mod -> "mod:${item.ident}"
         else -> null
     }
+
+internal fun rewriteBodylessExternFnSemisToEmptyBlocks(tokens: TokenStream): TokenStream {
+    val out = ArrayList<TokenTree>()
+    var seenFn = false
+    for (tt in tokens.toList()) {
+        when {
+            tt is TokenTree.Ident && tt.value.toString().removePrefix("r#") == "fn" -> {
+                seenFn = true
+                out += tt
+            }
+            tt is TokenTree.Group && tt.value.delimiter() == Delimiter.Brace && seenFn -> {
+                seenFn = false
+                out += tt
+            }
+            tt is TokenTree.Punct && tt.value.asChar() == ';' && seenFn -> {
+                seenFn = false
+                out += TokenTree.Group(Group(Delimiter.Brace, TokenStream.fromTokenTrees(emptyList())))
+            }
+            else -> out += tt
+        }
+    }
+    return TokenStream.fromTokenTrees(out)
+}
 
 private fun implItemDeclarationKey(item: ImplItem): String? =
     when (item) {
@@ -443,30 +468,30 @@ private class CfgPredicateTokenEvaluator(
         private val ATOMIC_WIDTHS_64 = setOf("8", "16", "32", "64", "ptr")
         private val ATOMIC_WIDTHS_32 = setOf("8", "16", "32", "ptr")
         private val ATOMIC_WIDTHS_16 = setOf("8", "16", "ptr")
+    }
+}
 
-        private fun unquoteCfgStringLiteral(tt: TokenTree.Literal): String? {
-            val decoded = tt.value.strValue().value
-            if (decoded != null) return decoded
-            val raw = tt.value.toString()
-            if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
-                return raw.substring(1, raw.length - 1)
+internal fun unquoteCfgStringLiteral(tt: TokenTree.Literal): String? {
+    val decoded = tt.value.strValue().value
+    if (decoded != null) return decoded
+    val raw = tt.value.toString()
+    if (raw.length >= 2 && raw.startsWith('"') && raw.endsWith('"')) {
+        return raw.substring(1, raw.length - 1)
+    }
+    if (raw.startsWith('r')) {
+        val quoteStart = raw.indexOf('"')
+        val quoteEnd = raw.lastIndexOf('"')
+        if (quoteStart > 0 && quoteEnd > quoteStart) {
+            val prefixHashes = quoteStart - 1
+            val suffixHashes = raw.length - 1 - quoteEnd
+            val validPrefix = (1 until quoteStart).all { raw[it] == '#' }
+            val validSuffix = (quoteEnd + 1 until raw.length).all { raw[it] == '#' }
+            if (prefixHashes == suffixHashes && validPrefix && validSuffix) {
+                return raw.substring(quoteStart + 1, quoteEnd)
             }
-            if (raw.startsWith('r')) {
-                val quoteStart = raw.indexOf('"')
-                val quoteEnd = raw.lastIndexOf('"')
-                if (quoteStart > 0 && quoteEnd > quoteStart) {
-                    val prefixHashes = quoteStart - 1
-                    val suffixHashes = raw.length - 1 - quoteEnd
-                    val validPrefix = (1 until quoteStart).all { raw[it] == '#' }
-                    val validSuffix = (quoteEnd + 1 until raw.length).all { raw[it] == '#' }
-                    if (prefixHashes == suffixHashes && validPrefix && validSuffix) {
-                        return raw.substring(quoteStart + 1, quoteEnd)
-                    }
-                }
-            }
-            return null
         }
     }
+    return null
 }
 
 internal fun isRawPointerLiteralMacroBranches(branches: List<MacroRuleBranch>): Boolean {
@@ -678,8 +703,10 @@ private class MacroPatternTokenParser(
  */
 internal class MacroRulesFileExpander(
     definitions: Map<String, MacroRulesDef>,
+    private val qualifiedExports: Map<String, MacroRulesDef> = emptyMap(),
 ) : Fold() {
     private val activeDefinitions: MutableMap<String, MacroRulesDef> = definitions.toMutableMap()
+    private var importedExports: Map<String, MacroRulesDef> = emptyMap()
     val macroWrapperSpansByTargetOffset: MutableMap<Int, MutableList<Span>> = linkedMapOf()
     private var activeExpansionDepth: Int = 0
 
@@ -755,7 +782,59 @@ internal class MacroRulesFileExpander(
                 .toString()
                 .removePrefix("r#")
         if (macName == "Token") return null
-        return activeDefinitions[macName]
+        if (segs.size == 2 && (segs.first().ident.toString() in setOf("crate", "\$crate"))) {
+            qualifiedExports[macName]?.let { return it }
+        }
+        return activeDefinitions[macName] ?: importedExports[macName].takeIf { segs.size == 1 }
+    }
+
+    private fun collectExplicitImports(
+        tree: UseTree,
+        prefix: List<String>,
+        onLeaf: (binding: String, target: List<String>) -> Unit,
+    ) {
+        when (tree) {
+            is UseTree.Path -> tree.tree?.let { collectExplicitImports(it, prefix + tree.ident.cleanIdent(), onLeaf) }
+            is UseTree.Group -> tree.items.toList().forEach { collectExplicitImports(it, prefix, onLeaf) }
+            is UseTree.Name -> {
+                val leaf = tree.ident.cleanIdent()
+                val binding = tree.rename?.ident?.cleanIdent() ?: leaf
+                if (binding != "_" && leaf != "self") onLeaf(binding, prefix + leaf)
+            }
+            is UseTree.Glob -> Unit
+        }
+    }
+
+    private inline fun <T> withMacroImports(items: List<Item>, inherit: Boolean, block: () -> T): T {
+        if (qualifiedExports.isEmpty()) return block()
+        val previous = importedExports
+        val candidates = mutableMapOf<String, MutableList<MacroRulesDef?>>()
+        for (item in items) {
+            if (item !is Item.Use) continue
+            val unconditional = item.attrs.none { it.path().isIdent("cfg") || it.path().isIdent("cfg_attr") }
+            collectExplicitImports(item.tree, emptyList()) { binding, target ->
+                val directExport =
+                    if (unconditional && item.leadingColon == null && target.size == 2 && target.first() == "crate") {
+                        qualifiedExports[target.last()]
+                    } else {
+                        null
+                    }
+                candidates.getOrPut(binding) { mutableListOf() }.add(directExport)
+            }
+        }
+        importedExports =
+            buildMap {
+                if (inherit) putAll(previous)
+                for ((binding, choices) in candidates) {
+                    val target = choices.distinct().singleOrNull()
+                    if (target == null) remove(binding) else put(binding, target)
+                }
+            }
+        return try {
+            block()
+        } finally {
+            importedExports = previous
+        }
     }
 
     private inline fun <T> withSavedMacroDefs(block: () -> T): T {
@@ -773,7 +852,8 @@ internal class MacroRulesFileExpander(
 
     override fun foldFile(file: File): File {
         val foldedAttrs = file.attrs.map(::foldAttribute)
-        val expandedAndFoldedItems = expandAndFoldItemList(file.items, depth = activeExpansionDepth)
+        val expandedAndFoldedItems =
+            withMacroImports(file.items, inherit = false) { expandAndFoldItemList(file.items, depth = activeExpansionDepth) }
         return file.copy(attrs = foldedAttrs, items = expandedAndFoldedItems)
     }
 
@@ -782,7 +862,8 @@ internal class MacroRulesFileExpander(
         if (content is ModContent.Inline) {
             return withSavedMacroDefs {
                 val foldedShell = super.foldItemMod(item.copy(content = content.copy(items = emptyList())))
-                val expanded = expandAndFoldItemList(content.items, depth = activeExpansionDepth)
+                val expanded =
+                    withMacroImports(content.items, inherit = false) { expandAndFoldItemList(content.items, depth = activeExpansionDepth) }
                 val foldedContent = foldedShell.content as ModContent.Inline
                 foldedShell.copy(content = foldedContent.copy(items = expanded))
             }
@@ -798,7 +879,10 @@ internal class MacroRulesFileExpander(
 
     override fun foldBlock(block: Block): Block =
         withSavedMacroDefs {
-            block.copy(stmts = expandAndFoldBlockStmts(block.stmts, depth = activeExpansionDepth))
+            val items = block.stmts.mapNotNull { (it as? Stmt.ItemStmt)?.item }
+            withMacroImports(items, inherit = true) {
+                block.copy(stmts = expandAndFoldBlockStmts(block.stmts, depth = activeExpansionDepth))
+            }
         }
 
     private fun <A> retainPreferredCfgArgs(
@@ -867,7 +951,31 @@ internal class MacroRulesFileExpander(
         }
 
     override fun foldType(t: SynType): SynType {
-        if (t is SynType.Macro && activeDefinitions.isNotEmpty() && activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH) {
+        if (t is SynType.Macro && activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH) {
+            val typeCfgMacroName = resolveBuiltinCfgMacroName(t.mac)
+            if (typeCfgMacroName == "cfg_select" || typeCfgMacroName == "cfg_if") {
+                val rawToks = t.mac.clonedTokenList()
+                val selected =
+                    if (typeCfgMacroName == "cfg_select") {
+                        chooseSingleActiveCfgSelectBody(rawToks)
+                    } else {
+                        selectActiveCfgIfBodies(rawToks)?.firstOrNull()
+                    }
+                if (selected != null && selected.isNotEmpty()) {
+                    val parsedType =
+                        parse2(SynType.Companion::parse, TokenStream.fromTokenTrees(selected))
+                            .getOrNull()
+                            ?.let(RustNextAstNormalizer::foldType)
+                    if (parsedType != null) {
+                        return withExpansionDepth(activeExpansionDepth + 1) { super.foldType(parsedType) }
+                    }
+                }
+            }
+        }
+        if (t is SynType.Macro &&
+            (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) &&
+            activeExpansionDepth <= MAX_MACRO_EXPANSION_DEPTH
+        ) {
             val expandedType =
                 expandMacroSyntaxRecursive(
                     mac = t.mac,
@@ -912,7 +1020,12 @@ internal class MacroRulesFileExpander(
                     }
                 }
             }
-            if (activeDefinitions.isNotEmpty()) {
+            val exprDispatchName = e.mac.path.lastIdentText()
+            val dispatchRule = exprDispatchName?.let { activeRules().exprExternDispatchMacroRulesByName[it] }
+            if (dispatchRule != null) {
+                return super.foldExpr(expandDispatchMacroArgsIfNeeded(e, dispatchRule))
+            }
+            if (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) {
                 val expandedExpr =
                     expandMacroSyntaxRecursive(
                         mac = e.mac,
@@ -926,6 +1039,51 @@ internal class MacroRulesFileExpander(
             }
         }
         return super.foldExpr(e)
+    }
+
+    private fun expandDispatchMacroArgsIfNeeded(
+        e: Expr.Macro,
+        rule: DeclarativeExprExternDispatchMacroRule,
+    ): Expr.Macro {
+        if (rule.mode != "selector" && rule.mode != "class_lookup") return e
+        val argSlices = RustTokenCursor(e.mac.clonedTokenList()).splitByTopLevelPunct(',')
+        if (argSlices.isEmpty()) return e
+        var anyChanged = false
+        val expandedSlices =
+            argSlices.map { slice ->
+                var cur = RustTokenCursor.unwrapNoneGroupSlice(slice)
+                var sliceChanged = false
+                repeat(6) {
+                    if (cur.isEmpty()) return@repeat
+                    val macroExpr =
+                        parse2(ExprParse::parse, TokenStream.fromTokenTrees(cur)).getOrNull() as? Expr.Macro
+                            ?: return@repeat
+                    val def = resolveLocalMacroDefinition(macroExpr.mac)
+                    if (def != null) {
+                        val next = expandMacroToTokenStream(def, macroExpr.mac)?.toList() ?: return@repeat
+                        cur = RustTokenCursor.unwrapNoneGroupSlice(next)
+                        sliceChanged = true
+                    } else {
+                        val evalStr = evaluateCompileTimeMacroString(cur) ?: return@repeat
+                        cur = listOf(TokenTree.Literal(Literal.string(evalStr)))
+                        sliceChanged = true
+                        return@repeat
+                    }
+                }
+                if (sliceChanged) {
+                    anyChanged = true
+                    cur
+                } else {
+                    slice
+                }
+            }
+        if (!anyChanged) return e
+        val rebuilt = ArrayList<TokenTree>()
+        for ((idx, slice) in expandedSlices.withIndex()) {
+            if (idx > 0) rebuilt += TokenTree.Punct(Punct(',', Spacing.Alone))
+            rebuilt += slice
+        }
+        return e.copy(mac = e.mac.copy(tokens = TokenStream.fromTokenTrees(rebuilt)))
     }
 
     private fun <N : Any> expandMacroSyntaxRecursive(
@@ -979,6 +1137,24 @@ internal class MacroRulesFileExpander(
                         continue
                     }
                 }
+                if (def == null && builtinCfgName == null) {
+                    val wrapperMacroName =
+                        item.mac.path
+                            .lastIdentText()
+                            ?.removePrefix("r#")
+                    val wrapperRule = wrapperMacroName?.let { activeRules().itemWrapperMacroRulesByName[it] }
+                    if (wrapperRule != null && wrapperRule.mode == "unwrap_items") {
+                        val wrapperSpans = collectTransitiveWrapperSpansForItem(item)
+                        val normalized = SynAstFragmentParser.parseNormalizedFile(item.mac.tokens.clone())
+                        if (normalized != null) {
+                            val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
+                            val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
+                            attachWrapperSpansToFirstExpandedItem(wrapperSpans, propagated)
+                            result.addAll(propagated)
+                            continue
+                        }
+                    }
+                }
             }
             result.add(foldItem(item))
         }
@@ -1006,6 +1182,22 @@ internal class MacroRulesFileExpander(
                         }
                     if (selectedItems != null) {
                         val expanded = withExpansionDepth(depth + 1) { expandAndFoldImplItemList(selectedItems, depth + 1) }
+                        result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
+                        continue
+                    }
+                }
+                val implMacroName =
+                    item.mac.path
+                        .lastIdentText()
+                        ?.removePrefix("r#")
+                val externRule = implMacroName?.let { activeRules().implExternMethodMacroRulesByName[it] }
+                if (builtinCfgName == null && externRule != null) {
+                    val parsed =
+                        SynAstFragmentParser.parseNormalizedImplItems(
+                            rewriteBodylessExternFnSemisToEmptyBlocks(item.mac.tokens.clone()),
+                        )
+                    if (parsed != null) {
+                        val expanded = withExpansionDepth(depth + 1) { expandAndFoldImplItemList(parsed, depth + 1) }
                         result.addAll(propagateOuterAttrsToImplItems(item.attrs, expanded))
                         continue
                     }
@@ -1087,6 +1279,11 @@ internal class MacroRulesFileExpander(
                 }
             }
             if (stmt is Stmt.MacroStmt) {
+                val stmtMacName = stmt.mac.path.lastIdentText()
+                if (stmtMacName != null && stmtMacName in activeRules().exprExternDispatchMacroRulesByName) {
+                    result.add(foldStmt(stmt))
+                    continue
+                }
                 val def = resolveLocalMacroDefinition(stmt.mac)
                 val builtinCfgName = if (def == null) resolveBuiltinCfgMacroName(stmt.mac) else null
                 if (builtinCfgName != null) {
@@ -1863,23 +2060,24 @@ private class MacroTemplateTokenCursor(
     }
 }
 
-private var crateMacroDefsCache: Map<String, Map<String, MacroRulesDef>> = emptyMap()
+private var crateMacroDefsCache: Map<Pair<String, Boolean>, Map<String, MacroRulesDef>> = emptyMap()
 
-private fun collectExternalMacroDefs(sourceText: String): Map<String, MacroRulesDef> {
+private fun collectExternalMacroDefs(sourceText: String, exportedOnly: Boolean = false): Map<String, MacroRulesDef> {
     if (!sourceText.contains("macro_rules") && !sourceText.contains("macro ")) {
         return emptyMap()
     }
-    crateMacroDefsCache[sourceText]?.let { return it }
+    val cacheKey = sourceText to exportedOnly
+    crateMacroDefsCache[cacheKey]?.let { return it }
     val defs = linkedMapOf<String, MacroRulesDef>()
     val trees = lexRustTokenTrees(sourceText)
     if (trees.isNotEmpty()) {
-        collectMacroRulesFromTokenTrees(trees, defs)
+        MacroDeclarativeTokenScanner(trees, exportedOnly).collectMacroRules(defs)
     }
     val result = defs.toMap()
     if (crateMacroDefsCache.size >= 64) {
-        crateMacroDefsCache = mapOf(sourceText to result)
+        crateMacroDefsCache = mapOf(cacheKey to result)
     } else {
-        crateMacroDefsCache = crateMacroDefsCache + (sourceText to result)
+        crateMacroDefsCache = crateMacroDefsCache + (cacheKey to result)
     }
     return result
 }
@@ -1903,8 +2101,12 @@ public fun extractMacroUseModuleNames(rustSource: String): List<String> {
     return MacroDeclarativeTokenScanner(trees).extractMacroUseModules()
 }
 
+internal fun extractOrdinaryExternalModuleNames(rustSource: String): List<String> =
+    MacroDeclarativeTokenScanner(lexRustTokenTrees(rustSource)).extractOrdinaryExternalModules()
+
 private class MacroDeclarativeTokenScanner(
     trees: List<TokenTree>,
+    private val exportedOnly: Boolean = false,
 ) : RustTokenCursor(trees) {
     fun tryExtractDeclarativeMacro2(skipCfgTest: Boolean): MacroRulesDef? {
         val attrGroups = mutableListOf<List<TokenTree>>()
@@ -1960,8 +2162,10 @@ private class MacroDeclarativeTokenScanner(
             if (identAt(afterVis) == "mod" && trees.getOrNull(afterVis + 1) is TokenTree.Ident) {
                 val modBrace = groupAt(afterVis + 2, Delimiter.Brace)
                 if (modBrace != null) {
-                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true)) {
-                        MacroDeclarativeTokenScanner(modBrace.stream().toList()).collectMacroRules(out)
+                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+                        (!exportedOnly || pendingAttrs.none(::isCfgAttribute))
+                    ) {
+                        MacroDeclarativeTokenScanner(modBrace.stream().toList(), exportedOnly).collectMacroRules(out)
                     }
                     i = afterVis + 3
                     pendingAttrs.clear()
@@ -2001,6 +2205,31 @@ private class MacroDeclarativeTokenScanner(
                     }
                 }
             }
+            i++
+        }
+        return names.distinct()
+    }
+
+    fun extractOrdinaryExternalModules(): List<String> {
+        val names = mutableListOf<String>()
+        val pendingAttrs = mutableListOf<List<TokenTree>>()
+        var i = 0
+        while (i < size) {
+            val afterAttr = consumeAttribute(i, pendingAttrs)
+            if (afterAttr != null) {
+                i = afterAttr
+                continue
+            }
+            val afterVis = copyOptionalPubVisibility(i)
+            if (identAt(afterVis) == "mod" && punctCharAt(afterVis + 2) == ';') {
+                if (pendingAttrs.none { RustTokenCursor(it).identAt(0) in setOf("macro_use", "cfg", "cfg_attr", "path") }) {
+                    cleanIdentAt(afterVis + 1)?.let(names::add)
+                }
+                i = afterVis + 3
+                pendingAttrs.clear()
+                continue
+            }
+            if (punctCharAt(i) == ';' || groupAt(i, Delimiter.Brace) != null) pendingAttrs.clear()
             i++
         }
         return names.distinct()
@@ -2077,7 +2306,11 @@ private class MacroDeclarativeTokenScanner(
         pendingAttrs: List<List<TokenTree>>,
         out: MutableMap<String, MacroRulesDef>,
     ) {
+        val isUnconditionalExport =
+            pendingAttrs.any { RustTokenCursor(it).identAt(0) == "macro_export" } &&
+                pendingAttrs.none(::isCfgAttribute)
         if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+            (!exportedOnly || isUnconditionalExport) &&
             macroName != "offset_of" &&
             macroName !in out &&
             branches.isNotEmpty() &&
@@ -2086,6 +2319,9 @@ private class MacroDeclarativeTokenScanner(
             out[macroName] = MacroRulesDef(macroName, branches)
         }
     }
+
+    private fun isCfgAttribute(tokens: List<TokenTree>): Boolean =
+        RustTokenCursor(tokens).identAt(0) in setOf("cfg", "cfg_attr")
 
     companion object {
         fun endsWithAsPtrCall(rawTrees: List<TokenTree>): Boolean {
@@ -2157,6 +2393,7 @@ internal fun collectHeaderSourceSpans(node: ToTokens): List<Span> {
 internal fun expandFileMacroRules(
     file: File,
     crateMacroSources: List<String> = emptyList(),
+    crateExportedMacroSources: List<String> = emptyList(),
 ): ExpandedFileMacroRules {
     val mergedDefs = linkedMapOf<String, MacroRulesDef>()
     for (macroSrc in crateMacroSources) {
@@ -2165,7 +2402,11 @@ internal fun expandFileMacroRules(
     val fileCollector = MacroRulesCollector(skipCfgTestModules = false, skipBlockLocals = true)
     fileCollector.visitFile(file)
     mergedDefs.putAll(fileCollector.definitions)
-    val expander = MacroRulesFileExpander(mergedDefs)
+    val qualifiedExports = linkedMapOf<String, MacroRulesDef>()
+    for (source in crateExportedMacroSources) {
+        qualifiedExports.putAll(collectExternalMacroDefs(source, exportedOnly = true))
+    }
+    val expander = MacroRulesFileExpander(mergedDefs, qualifiedExports)
     val expandedFile = expander.foldFile(file)
     return ExpandedFileMacroRules(
         file = expandedFile,

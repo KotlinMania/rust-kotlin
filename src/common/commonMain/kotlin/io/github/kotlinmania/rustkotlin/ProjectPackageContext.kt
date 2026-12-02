@@ -13,6 +13,7 @@ public data class RustKotlinProperties(
     public val projectFfiName: String? = null,
     public val rawAbi: Boolean = false,
     public val finalStructs: Boolean = false,
+    public val partitionDirs: Map<String, Pair<String, String>> = emptyMap(),
 ) {
     public constructor(
         projectGroup: String?,
@@ -28,6 +29,26 @@ public data class RustKotlinProperties(
         projectFfiName = projectFfiName,
         rawAbi = false,
         finalStructs = false,
+        partitionDirs = emptyMap(),
+    )
+
+    public constructor(
+        projectGroup: String?,
+        projectNamespace: String?,
+        projectName: String?,
+        crateNamespaces: Map<String, String>,
+        projectFfiName: String?,
+        rawAbi: Boolean,
+        finalStructs: Boolean,
+    ) : this(
+        projectGroup = projectGroup,
+        projectNamespace = projectNamespace,
+        projectName = projectName,
+        crateNamespaces = crateNamespaces,
+        projectFfiName = projectFfiName,
+        rawAbi = rawAbi,
+        finalStructs = finalStructs,
+        partitionDirs = emptyMap(),
     )
 }
 
@@ -82,6 +103,56 @@ private fun extractCrateNamespaceOverrides(map: Map<String, String>): Map<String
     return overrides
 }
 
+private fun extractPartitionDirOverrides(map: Map<String, String>): Map<String, Pair<String, String>> {
+    val overrides = linkedMapOf<String, Pair<String, String>>()
+    for ((rawKey, rawValue) in map) {
+        val trimmedValue = rawValue.trim()
+        if (trimmedValue.isEmpty()) continue
+        val normalizedKey =
+            when {
+                rawKey == "partition.feature.default" -> "feature.default"
+                rawKey.startsWith("partition.feature.") -> {
+                    val featSlug =
+                        rawKey
+                            .removePrefix("partition.feature.")
+                            .trim()
+                            .lowercase()
+                            .replace('_', '-')
+                    if (featSlug.isEmpty()) null else "feature.$featSlug"
+                }
+                rawKey.startsWith("partition.target.") -> {
+                    val targetName = rawKey.removePrefix("partition.target.").trim().lowercase()
+                    if (targetName.isEmpty()) null else "target.$targetName"
+                }
+                else -> null
+            } ?: continue
+        val sep = trimmedValue.indexOf('|')
+        val pair =
+            if (sep >= 0) {
+                trimmedValue.substring(0, sep).trim().trim('/') to
+                    trimmedValue.substring(sep + 1).trim().trim('/')
+            } else {
+                val cleanBase = trimmedValue.trimEnd('/')
+                if (normalizedKey == "feature.default") {
+                    "$cleanBase/{camel}Main" to "$cleanBase/{camel}Test"
+                } else {
+                    val stemSlug = normalizedKey.substringAfter('.')
+                    val stem =
+                        stemSlug
+                            .split('-')
+                            .filter { it.isNotEmpty() }
+                            .mapIndexed { idx, part ->
+                                if (idx == 0) part else part.replaceFirstChar { it.uppercase() }
+                            }.joinToString("")
+                            .ifEmpty { stemSlug }
+                    "$cleanBase/${stem}Main" to "$cleanBase/${stem}Test"
+                }
+            }
+        overrides[normalizedKey] = pair
+    }
+    return overrides
+}
+
 private fun parseRustKotlinPropertiesFromMap(
     map: Map<String, String>,
     preserveExplicitFfiName: Boolean = false,
@@ -131,6 +202,7 @@ private fun parseRustKotlinPropertiesFromMap(
         projectFfiName = if (isTemplateFfiPlaceholder) null else rawFfiName,
         rawAbi = map.firstNonEmpty("project.rawAbi", "rawAbi")?.equals("true", ignoreCase = true) == true,
         finalStructs = map.firstNonEmpty("project.finalStructs", "finalStructs")?.equals("true", ignoreCase = true) == true,
+        partitionDirs = extractPartitionDirOverrides(map),
     )
 }
 
@@ -392,6 +464,47 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         val selfKey = pathKey(resolvedFile)
         return collectMacroSourceEntries(inputDir).mapNotNull { (k, v) -> if (k != selfKey) v else null }
     }
+
+    internal fun collectQualifiedExportSources(crateSrcRoot: Node): List<Pair<String, String>> {
+        val root = childNamed(crateSrcRoot, "lib.rs")?.takeIf(::isRegularFile) ?: return emptyList()
+        val visited = linkedSetOf<String>()
+        val results = mutableListOf<Pair<String, String>>()
+        val queue = ArrayDeque<Pair<Node, String>>()
+        val rootCanon = canonicalize(root)
+        visited.add(pathKey(rootCanon))
+        queue.add(rootCanon to readText(rootCanon))
+
+        while (queue.isNotEmpty()) {
+            val (fileNode, text) = queue.removeFirst()
+            if ("macro_export" in text) {
+                results += pathKey(fileNode) to text
+            }
+            val fileName = nameOf(fileNode)
+            val parentDir = parentOf(fileNode) ?: continue
+            val searchDir =
+                if (fileName == "lib.rs" || fileName == "mod.rs") {
+                    parentDir
+                } else {
+                    childNamed(parentDir, fileName.removeSuffix(".rs"))?.takeIf(::isDirectory) ?: continue
+                }
+            val childMods =
+                (extractOrdinaryExternalModuleNames(text) + extractMacroUseModuleNames(text)).distinct()
+            for (mod in childMods) {
+                val flat = childNamed(searchDir, "$mod.rs")?.takeIf(::isRegularFile)
+                val nested = childNamed(searchDir, mod)?.let { childNamed(it, "mod.rs") }?.takeIf(::isRegularFile)
+                val childFile =
+                    when {
+                        flat != null && nested == null -> flat
+                        flat == null && nested != null -> nested
+                        else -> continue
+                    }
+                val childCanon = canonicalize(childFile)
+                if (!visited.add(pathKey(childCanon))) continue
+                queue.add(childCanon to readText(childCanon))
+            }
+        }
+        return results
+    }
 }
 
 internal object KmPathFileTreeNavigator : CrateFileTreeNavigator<KmPath>() {
@@ -443,6 +556,28 @@ public fun findNearestPackageProperties(startPath: String?): FolderPackageProper
         startPath?.takeIf { it.isNotBlank() }?.let(::KmPath),
     )
 
+public data class CrossFileTraitImplSpec(
+    public val ownerSimpleName: String,
+    public val ownerSubpkg: String,
+    public val traitSimpleName: String,
+    public val traitSubpkg: String,
+    public val implSubpkg: String,
+)
+
+public data class CrateDerefTargetSpec(
+    public val ownerTypeParams: List<String> = emptyList(),
+    public val targetRenderedType: String = "",
+)
+
+public data class FnGenericLiftingSpec(
+    public val formalTypeParams: List<String>,
+    public val liftedAssocs: List<String>,
+    public val valueArity: Int,
+    public val strippedPointerParamTypeParams: List<Pair<Int, String>> = emptyList(),
+    public val prependedOwnerTypeParams: List<String> = emptyList(),
+    public val strippedOrphanTypeParams: Set<String> = emptySet(),
+)
+
 public data class FileHeaderContext(
     public val portLintSourcePath: String? = null,
     public val packageName: String? = null,
@@ -472,6 +607,8 @@ public data class FileHeaderContext(
     public val crateValueReturnUnpackTemplates: Map<String, String> = emptyMap(),
     public val crateFnPtrInvokeTemplates: Map<String, String> = emptyMap(),
     public val crateFnParamNumericKinds: Map<String, List<String>> = emptyMap(),
+    public val crateFnParamPointerKinds: Map<String, List<String>> = emptyMap(),
+    public val crateFnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     public val cfgTargetProfile: CfgTargetProfile? = null,
     public val isBatchCrateOutput: Boolean = false,
     public val currentRelativeSourceDir: String? = null,
@@ -483,9 +620,14 @@ public data class FileHeaderContext(
     public val crateTraitSupertraits: Map<String, List<String>> = emptyMap(),
     public val crateTraitAstRegistryKey: String? = null,
     public val crateFnConstParamNames: Map<String, Pair<Int, List<String>>> = emptyMap(),
+    public val crateFnConstArrayParamBindings: Map<String, Map<String, Pair<Int, String>>> = emptyMap(),
     public val crateEnumVariantTypeArity: Map<String, Int> = emptyMap(),
+    public val crateEnumVariantTupleFieldTypes: Map<String, List<String>> = emptyMap(),
     public val crateUnitEnumVariants: Set<String> = emptySet(),
     public val crateSimpleEnumReprs: Map<String, String> = emptyMap(),
+    public val crateTransparentNewtypes: Map<String, String> = emptyMap(),
+    public val crateOpaqueFfiHandleStructs: Set<String> = emptySet(),
+    public val crateFnPtrTypeAliases: Set<String> = emptySet(),
     public val scalarChar: Boolean = false,
     public val externalCrateSymbolPackages: Map<String, Map<String, List<String>>> = emptyMap(),
     public val externalCrateTwoFieldResultFns: Set<String> = emptySet(),
@@ -494,9 +636,25 @@ public data class FileHeaderContext(
     public val externalCrateTupleStructArity: Map<String, Int> = emptyMap(),
     public val externalEnumVariantTypeArity: Map<String, Int> = emptyMap(),
     public val externalUnitEnumVariants: Set<String> = emptySet(),
+    public val externalCompanionExtensionPackages: Map<String, List<String>> = emptyMap(),
+    public val externalCrateFnReturnTypes: Map<String, String> = emptyMap(),
+    public val externalCrateFnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
+    public val externalTraitConstTypes: Map<String, String> = emptyMap(),
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,
+    public val crateExportedMacroSources: List<String> = emptyList(),
+    public val crateFnGenericLiftingSpecs: Map<String, FnGenericLiftingSpec> = emptyMap(),
+    public val crateCrossFileTraitImpls: Map<String, List<CrossFileTraitImplSpec>> = emptyMap(),
+    public val cratePubUseReexports: Map<String, List<String>> = emptyMap(),
+    public val cratePubUseGlobs: Map<String, List<List<String>>> = emptyMap(),
+    public val crateCompanionExtensionSubpackages: Map<String, List<String>> = emptyMap(),
+    public val crateDerefTargetSpecs: Map<String, CrateDerefTargetSpec> = emptyMap(),
+    public val crateFromImplPairs: Set<Pair<String, String>> = emptySet(),
+    public val cratePointerTraitConstDelegations: Map<String, String> = emptyMap(),
+    public val crateInstanceMethodKeys: Set<String> = emptySet(),
+    public val crateOwnerImplementedTraits: Map<String, List<String>> = emptyMap(),
+    public val crateFnAstRegistryKey: String? = null,
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -574,6 +732,7 @@ internal class BoundedDiskCache<V : Any>(
 }
 
 private val diskMacroSourcesByDirCache = BoundedDiskCache<List<Pair<String, String>>>()
+private val diskExportSourcesByRootCache = BoundedDiskCache<List<Pair<String, String>>>()
 private val diskFlatFileModulesByRootCache = BoundedDiskCache<Set<String>>()
 
 internal fun discoverCrateFlatFileModulesFromDisk(
@@ -598,6 +757,19 @@ internal fun discoverCrateMacroSourcesFromDisk(inputPath: String?): List<String>
             KmPathFileTreeNavigator.collectMacroSourceEntries(inputDir)
         }
     return entries.mapNotNull { (k, v) -> if (k != resolvedFileStr) v else null }
+}
+
+internal fun discoverCrateExportSourcesFromDisk(inputPath: String?): List<String> {
+    if (inputPath.isNullOrBlank()) return emptyList()
+    val path = KmPath(inputPath)
+    if (!isKmRegularFile(path)) return emptyList()
+    val file = SystemFileSystem.resolve(path)
+    val parent = file.parent ?: return emptyList()
+    val (crateSrcRoot, _) = KmPathFileTreeNavigator.findCrateSrcRootAndAncestors(parent)
+    return diskExportSourcesByRootCache
+        .getOrPut(crateSrcRoot.toString()) {
+            KmPathFileTreeNavigator.collectQualifiedExportSources(crateSrcRoot)
+        }.mapNotNull { (key, source) -> if (key == file.toString()) null else source }
 }
 
 public fun inferFileHeaderContext(
@@ -646,6 +818,7 @@ internal fun inferFileHeaderContextWithResolvers(
     resolvePackageProperties: (String?) -> FolderPackageProperties? = ::findNearestPackageProperties,
     resolveCrateMacroSources: (String?) -> List<String> = ::discoverCrateMacroSourcesFromDisk,
     resolveCrateFlatFileModules: (String?, String?) -> Set<String> = ::discoverCrateFlatFileModulesFromDisk,
+    resolveCrateExportSources: (String?) -> List<String> = ::discoverCrateExportSourcesFromDisk,
 ): FileHeaderContext {
     val resolvedDirective =
         if (portLintDirective == "auto") inferPortLintDirectiveFromPaths(inputPath, outputPath) else portLintDirective
@@ -675,10 +848,10 @@ internal fun inferFileHeaderContextWithResolvers(
             resolvedProps?.crateNamespaces?.let { putAll(it) }
             folderOverride?.crateNamespaces?.let { putAll(it) }
         }
-    val subcrateName = inputPath?.let { extractTmpSubcrateName(it) }
+    val subcrateName = inputPath?.let { extractTmpSubcrateName(it, effectiveCrateNamespaces.keys) }
     val subcrateNamespace =
         subcrateName?.let { subcrate ->
-            val subcrateIdent = rustModuleIdentToKotlin(subcrate)
+            val subcrateIdent = rustModuleIdentToKotlin(subcrate.replace('-', '_'))
             effectiveCrateNamespaces[subcrateIdent]
                 ?: effectiveGroup
                     ?.trim()
@@ -706,6 +879,7 @@ internal fun inferFileHeaderContextWithResolvers(
         projectFfiName = resolvedProps?.projectFfiName,
         portLintDirective = resolvedDirective,
         crateMacroSources = crateMacros,
+        crateExportedMacroSources = resolveCrateExportSources(inputPath),
         crateFlatFileModules = crateFlatModules,
         rawAbiMode = resolvedProps?.rawAbi == true,
         finalClasses = resolvedProps?.finalStructs == true,
@@ -713,6 +887,9 @@ internal fun inferFileHeaderContextWithResolvers(
         externalCrateTwoFieldResultFns = externalAbi.twoFieldResultFns,
         externalCrateNullableReturnFns = externalAbi.nullableReturnFns,
         externalCrateFnConstParams = externalAbi.fnConstParams,
+        externalCrateFnReturnTypes = externalAbi.fnReturnTypes,
+        externalCrateFnParamSimpleTypes = externalAbi.fnParamSimpleTypes,
+        externalTraitConstTypes = externalAbi.traitConstTypes,
         sourceFilePath = inputPath,
         rootProjectNamespace = resolvedProps?.projectNamespace,
     )
@@ -742,13 +919,22 @@ private fun stripSourceRootPrefix(normalizedPath: String, root: String?): String
     return normalizedPath.removePrefix(rootPrefix).takeIf { it.isNotEmpty() }
 }
 
-internal fun extractTmpSubcrateName(inputPath: String): String? {
+internal fun extractTmpSubcrateName(
+    inputPath: String,
+    mappedCrateKeys: Set<String> = emptySet(),
+): String? {
     val (repoName, insideRepo) = extractAfterTmpRepoAndInside(inputPath) ?: return null
     if (repoName.isEmpty()) return null
     val srcIdx = insideRepo.indexOf("/src/")
-    if (srcIdx <= 0) return null
-    val subcrate = insideRepo.substring(0, srcIdx).substringAfterLast('/')
-    return subcrate.takeIf { it.isNotEmpty() && it != repoName }
+    if (srcIdx > 0) {
+        val subcrate = insideRepo.substring(0, srcIdx).substringAfterLast('/')
+        return subcrate.takeIf { it.isNotEmpty() && it != repoName }
+    }
+    if (mappedCrateKeys.isNotEmpty() && (insideRepo.startsWith("src/") || insideRepo == "src")) {
+        val key = rustModuleIdentToKotlin(repoName.replace('-', '_'))
+        if (key in mappedCrateKeys) return repoName
+    }
+    return null
 }
 
 internal fun inferPackageFromNamespaceAndSource(
@@ -786,12 +972,12 @@ internal fun inferPortLintRelativePath(
     stripSourceRootPrefix(normalized, sourceRoot)?.let { return it }
     val srcIdx = normalized.lastIndexOf("/src/")
     if (srcIdx >= 0) return normalized.substring(srcIdx + "/src/".length)
-    extractAfterTmpRepoAndInside(normalized)?.let { (_, insideRepo) ->
-        return insideRepo.removePrefix("src/")
-    }
     val testsIdx = normalized.lastIndexOf("/tests/")
     if (testsIdx >= 0) return normalized.substring(testsIdx + 1)
     if (normalized.startsWith("tests/")) return normalized
+    extractAfterTmpRepoAndInside(normalized)?.let { (_, insideRepo) ->
+        return insideRepo.removePrefix("src/")
+    }
     return stripSourceRootPrefix(normalized, fallbackSourceRoot)
 }
 
@@ -813,14 +999,33 @@ public fun emittedKotlinImportsRustLang(kotlinSource: String): Boolean =
 
 public fun extractProjectRootPrefixFromKotlinPath(kotlinPath: String): String? {
     val normalized = kotlinPath.replace('\\', '/')
-    val markers =
+    val structuredRootMarkers =
         listOf(
-            "src/common/commonMain/kotlin/",
-            "src/common/commonTest/kotlin/",
+            "src/common/",
+            "src/features/",
+            "src/targets/",
+            "src/apple/",
+            "src/native/",
+            "src/android/",
+            "src/js/",
+        )
+    for (rootMarker in structuredRootMarkers) {
+        val startIdx =
+            when {
+                normalized.startsWith(rootMarker) -> 0
+                normalized.contains("/$rootMarker") -> normalized.lastIndexOf("/$rootMarker") + 1
+                else -> -1
+            }
+        if (startIdx >= 0 && "/kotlin/" in normalized.substring(startIdx + rootMarker.length - 1)) {
+            return normalized.substring(0, startIdx)
+        }
+    }
+    val legacyMarkers =
+        listOf(
             "src/commonMain/kotlin/",
             "src/commonTest/kotlin/",
         )
-    for (marker in markers) {
+    for (marker in legacyMarkers) {
         when {
             normalized.startsWith(marker) -> return ""
             normalized.contains("/$marker") -> return normalized.substring(0, normalized.lastIndexOf("/$marker") + 1)

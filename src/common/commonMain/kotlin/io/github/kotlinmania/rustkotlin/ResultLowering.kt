@@ -56,7 +56,7 @@ internal fun KotlinJ2KEmitter.isSelfParameterizedTraitName(ktTrait: String): Boo
 private val CORE_OPS_OUTPUT_ASSOC_TRAITS: Set<String>
     get() = activeRules().words("coreOpsOutputAssocTraits")
 
-private val STDLIB_DEFAULTLESS_ASSOC_TYPES: Map<String, List<String>>
+internal val STDLIB_DEFAULTLESS_ASSOC_TYPES: Map<String, List<String>>
     get() = activeRules().stdlibDefaultlessAssocTypes
 
 internal fun KotlinJ2KEmitter.lookupTraitDefaultlessAssocTypes(ktTrait: String, traitPath: Path? = null): List<String> {
@@ -101,22 +101,34 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
         if (aliasPair != null) {
             return singleOk to aliasPair.second
         }
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val resultUseLeafPrefixes =
+            inspector.allUseItems
+                .flatMap { useItem ->
+                    buildList { collectUseLeaves(useItem.tree, emptyList(), this) }
+                }.filter { leaf ->
+                    leaf.alias == null &&
+                        !leaf.isSelfImport &&
+                        leaf.segments.lastOrNull()?.removePrefix("r#") == "Result"
+                }.map { leaf ->
+                    leaf.segments.dropLast(1).map { it.removePrefix("r#") }
+                }
+        val inCoreIoPackage = headerContext.packageName == "$coreNs.io" || headerContext.packageName?.startsWith("$coreNs.io.") == true
+        val importsCoreIoErrorResult =
+            importedSimpleNameToPkg["Result"] == "$coreNs.io.error" ||
+                extraTypePathImports.any { it.endsWith(".io.error.Result") } ||
+                resultUseLeafPrefixes.any { segs ->
+                    segs.windowed(2).any { it == listOf("io", "error") } ||
+                        (inCoreIoPackage && ("error" in segs || segs.lastOrNull() == "io" || segs == listOf("super")))
+                }
         val importsIoResult =
             importedSimpleNameToPkg["Result"]?.let { it.endsWith(".io") || it.endsWith(".io.error") } == true ||
                 extraTypePathImports.any { (".io." in it || it.endsWith(".io.Result")) && it.endsWith(".Result") } ||
-                inspector.allUseItems.any { useItem ->
-                    val leaves = mutableListOf<UseLeaf>()
-                    collectUseLeaves(useItem.tree, emptyList(), leaves)
-                    leaves.any { leaf ->
-                        leaf.alias == null &&
-                            !leaf.isSelfImport &&
-                            leaf.segments.lastOrNull()?.removePrefix("r#") == "Result" &&
-                            leaf.segments.dropLast(1).any { it.removePrefix("r#") == "io" }
-                    }
-                }
-        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                resultUseLeafPrefixes.any { segs -> "io" in segs }
         val errName =
             when {
+                importsCoreIoErrorResult ->
+                    if (headerContext.packageName == "$coreNs.io.error") "Error" else "$coreNs.io.error.Error"
                 importsIoResult ->
                     if (headerContext.packageName == "$coreNs.error") "Error" else "$coreNs.error.Error"
                 "Error" in importedSimpleNameToPkg || "Error" in inspector.declaredTypeNames -> "Error"
@@ -188,7 +200,13 @@ internal fun KotlinJ2KEmitter.isSourceResultConstructor(expression: Expr): Boole
 internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, variant: String, indent: String, selfType: String?): String {
     val rawArgs = call.args.toList()
     val nonUnitArgs = rawArgs.filter { !(it is Expr.Tuple && it.elems.isEmpty()) }
-    if (variant == "Ok" && nonUnitArgs.isEmpty() && currentEnclosingReturnRenderedType == "Unit") {
+    if (variant == "Ok" &&
+        nonUnitArgs.isEmpty() &&
+        (
+            currentEnclosingReturnRenderedType == "Unit" ||
+                (currentEnclosingReturnsFmtResult && currentEnclosingReturnRenderedType == null && currentExpectedParseTargetType == null)
+        )
+    ) {
         return "Unit"
     }
     if (!usesTaggedCoreResult()) {
@@ -258,6 +276,35 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
     return "${sourceResultName()}.$variant$typeArguments($value)"
 }
 
+internal fun KotlinJ2KEmitter.hasMatchingFromImplInFile(
+    targetSimple: String,
+    sourceSimple: String,
+): Boolean {
+    val srcHead = sourceSimple.substringBefore('.')
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        if (itemHasDocOnlyCfg(impl)) continue
+        val traitSeg =
+            impl.traitPath
+                ?.path
+                ?.segments
+                ?.last() ?: continue
+        if (traitSeg.ident.toString().removePrefix("r#") != "From") continue
+        val ownerKt = extractDirectOwnerTypeName(impl.selfType, impl.generics) ?: continue
+        if (ownerKt != targetSimple) continue
+        val angle = traitSeg.arguments as? PathArguments.AngleBracketed ?: continue
+        val fromTy =
+            angle.args
+                .toList()
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .firstOrNull()
+                ?.type ?: continue
+        val fromKtSimple = renderType(fromTy, ownerKt).simpleKotlinTypeName()
+        if (fromKtSimple == sourceSimple || fromKtSimple == srcHead) return true
+    }
+    return false
+}
+
 internal fun renderTaggedTwoArmTry(
     scrutineeExpr: String,
     returnKeyword: String,
@@ -269,12 +316,19 @@ internal fun renderTaggedTwoArmTry(
     earlyReturnTypeArgs: String,
     castEarlyPayloadTo: String?,
     isUntypedScrutinee: Boolean,
+    fromWrapperTarget: String? = null,
 ): String {
-    val payloadExpr =
+    val rawPayload =
         if (isUntypedScrutinee && castEarlyPayloadTo != null) {
             "(tryResult.$earlyReturnAccessor as $castEarlyPayloadTo)"
         } else {
             "tryResult.$earlyReturnAccessor"
+        }
+    val payloadExpr =
+        if (fromWrapperTarget != null) {
+            "$fromWrapperTarget.from($rawPayload)"
+        } else {
+            rawPayload
         }
     val elseArm =
         if (isUntypedScrutinee) {
@@ -300,6 +354,26 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         } else {
             null
         }
+    val enclosingErrSimple = enclosingPair?.second?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
+    val sourceErrSimple =
+        sourceType
+            ?.let { rustResultTypeArguments(it)?.second }
+            ?.simpleKotlinTypeName()
+            ?.takeIf { it.isNotEmpty() }
+    val fromWrapperTarget =
+        if (enclosingErrSimple != null &&
+            sourceErrSimple != null &&
+            enclosingErrSimple != sourceErrSimple &&
+            (
+                hasMatchingFromImplInFile(enclosingErrSimple, sourceErrSimple) ||
+                    (enclosingErrSimple to sourceErrSimple) in headerContext.crateFromImplPairs ||
+                    (enclosingErrSimple to sourceErrSimple.substringBefore('.')) in headerContext.crateFromImplPairs
+            )
+        ) {
+            enclosingErrSimple
+        } else {
+            null
+        }
     return renderTaggedTwoArmTry(
         scrutineeExpr = expression,
         returnKeyword = returnKeyword,
@@ -311,6 +385,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, enclosingPair?.second),
         castEarlyPayloadTo = enclosingPair?.second?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
+        fromWrapperTarget = fromWrapperTarget,
     )
 }
 
@@ -548,7 +623,7 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
             }
         }
     }
-    val inferred = inferExprRenderedType(core, selfTypeName)?.removeSuffix("?")?.trim()
+    val inferred = inferExprRenderedType(core, selfTypeName)?.trim()
     return inferred in setOf("Unit", "Appendable", "StringBuilder")
 }
 

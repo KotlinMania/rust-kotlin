@@ -606,8 +606,9 @@ internal fun FfiInteropCollector.renderNativeParamConversion(
         }
     }
     if (desc.isPointerAddress) return renderPointerParamToCPointer(param, importsOut)
+    if (param.bridgeKind == CAbiBridgeKind.BOOL) return renderBoolParamArg(param)
     val nk = desc.numericKind
-    if (nk != null && nk.isIntegerNumericKind()) {
+    if (nk != null && (nk.isIntegerNumericKind() || nk == NumericKind.F32 || nk == NumericKind.F64)) {
         return renderScalarParamArg(param, nk, conversionMethodForNumericKind(nk))
     }
     return param.kotlinName

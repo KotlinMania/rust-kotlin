@@ -511,7 +511,7 @@ internal fun KotlinJ2KEmitter.renderForwardToDeserializeAnyMembers(
 
     val vis = if (isLocalItem) "" else "public "
     val openMod = if (!isInterface && !asTopLevelExtension && !isLocalItem && indent.isNotEmpty()) "open " else ""
-    val receiverPrefix = if (asTopLevelExtension && !selfTypeName.isNullOrBlank()) "$selfTypeName." else ""
+    val receiverPrefix = if (asTopLevelExtension && !selfTypeName.isNullOrBlank()) formatExtensionReceiverPrefix(selfTypeName) else ""
     val receiverKey = computeReceiverSignatureKey(receiverPrefix)
     val errorType = currentImplAssocTypes["Error"]?.let { renderType(it, selfTypeName) } ?: "Error"
 

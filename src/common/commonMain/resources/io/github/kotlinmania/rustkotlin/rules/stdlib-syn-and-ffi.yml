@@ -32,7 +32,7 @@ rustStdImplicitSupertraitsExtra:
   - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop"
   - "Send Sync Unpin UnwindSafe RefUnwindSafe"
   - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator Extend"
-  - "Index IndexMut Deref DerefMut From TryFrom Into TryInto"
+  - "Index IndexMut Deref DerefMut From TryFrom Into TryInto FromStr"
 
 stdlibTraitSubmodules: "error fmt cmp hash ops convert iter borrow marker panic any clone default"
 stdlibExplicitSupertraitsExtra: "Error Borrow"
@@ -50,8 +50,10 @@ knownOptionReturningMethods:
   - "take pop pop_front removeFirstOrNull removeLastOrNull next next_back"
   - "first first_mut last last_mut get get_mut getOrNull punct punct_mut"
   - "find position rposition checked_add checked_sub checked_mul checked_div"
-  - "checked_rem checked_shl checked_shr checked_neg strip_prefix strip_suffix"
-  - "split_once rsplit_once get_key_value"
+  - "checked_add_unsigned checked_sub_unsigned checked_add_signed checked_sub_signed"
+  - "checked_rem checked_neg checked_shl checked_shr checked_pow checked_abs"
+  - "checked_ilog checked_ilog2 checked_ilog10 checked_next_multiple_of checked_next_power_of_two"
+  - "strip_prefix strip_suffix split_once rsplit_once get_key_value"
 
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 
@@ -140,7 +142,7 @@ stdlibConstPtrFirstArgCalls:
   - "copy_nonoverlapping copy read read_unaligned read_volatile slice_from_raw_parts"
   - "align_offset for_value_raw is_dangling Arc::from_raw Arc::from_raw_in"
   - "Rc::from_raw Rc::from_raw_in Weak::from_raw Weak::from_raw_in"
-  - "UniqueArc::from_raw_with_allocator ptr::hash"
+  - "UniqueArc::from_raw_with_allocator ptr::hash CStr::from_ptr from_ptr"
 
 stdlibConstPtrTwoArgCalls: "ptr::eq ptr::addr_eq"
 

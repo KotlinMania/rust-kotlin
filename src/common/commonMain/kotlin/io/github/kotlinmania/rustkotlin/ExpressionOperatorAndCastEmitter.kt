@@ -374,8 +374,14 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     val rightOperand = expr.right
     val savedKind = currentExpectedNumericKind
-    val directLeftKind = inferExprNumericKind(leftOperand, selfTypeName)
-    val directRightKind = inferExprNumericKind(rightOperand, selfTypeName)
+    fun inferAliasedExprNumericKind(operand: Expr): NumericKind? {
+        inferExprNumericKind(operand, selfTypeName)?.let { return it }
+        val base = inferExprRenderedType(operand, selfTypeName)?.trim()?.removeSuffix("?")?.headKotlinTypePath() ?: return null
+        val aliasTarget = inspector.typeAliasTargets[base] ?: return null
+        return resolveNumericKind(renderType(aliasTarget, selfTypeName))
+    }
+    val directLeftKind = inferAliasedExprNumericKind(leftOperand)
+    val directRightKind = inferAliasedExprNumericKind(rightOperand)
     val isOrderingOp = expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge
     val allowNullableScalarFieldUnwrap = !isCompoundAssignOp(expr.op) && (!isBoolOrCmpOp || isOrderingOp)
     val rightIsNumericOrLit =
@@ -640,6 +646,16 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 DerefPlaceKind.MUTABLE_PLACE -> return "(${renderExpr(inner, indent, selfTypeName)}).get()"
                 DerefPlaceKind.REF_CELL_GUARD -> return "(${renderExpr(inner, indent, selfTypeName)}).value"
                 null -> Unit
+            }
+            if (!headerContext.rawAbiMode &&
+                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr") &&
+                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.simpleKotlinTypeName() == "NonNull"
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                val ptrExpr = renderExpr(inner, indent, selfTypeName)
+                return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
             }
             borrowedPlaceLocalName(inner)?.let { return it }
             renderBorrowedPlace(inner, indent, selfTypeName)?.let { return it }

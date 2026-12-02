@@ -6,6 +6,34 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 class SingleFileTranslationFfiAndAbiTest {
+    @Test
+    fun rawPointerParametersConsumeAddressableLocalStorage() {
+        // Reduced from webbrowser's macOS LaunchServices call, with a supported layout.
+        val source =
+            """
+            #[repr(C)]
+            struct Spec {
+                launch_flags: u32,
+            }
+
+            extern "C" {
+                fn LSOpenFromURLSpec(in_launch_spec: *const Spec, out_launched_url: *mut u32) -> i32;
+            }
+
+            pub fn launch() -> i32 {
+                let spec: Spec = Spec { launch_flags: 42 };
+                let mut launched_app = 0u32;
+                unsafe { LSOpenFromURLSpec(&spec, &mut launched_app) }
+            }
+            """.trimIndent()
+        val text = renderSingleKotlinFile(source).text
+        assertContains(text, "Spec.typeLayout()")
+        val locals = Regex("""val (localStorage\w+) = AddressableLocal\(""").findAll(text).map { it.groupValues[1] }.toList()
+        assertEquals(2, locals.size)
+        assertContains(text, "(${locals[0]}.asConstPtr(), ${locals[1]}.asMutPtr())")
+        assertFalse(text.contains("(spec,"))
+    }
+
     @Test fun libcMacrosExpandStructsUnionsTupleStructsCfgIfCEnumsAndFunctions() {
         val libcMacrosRs =
             """

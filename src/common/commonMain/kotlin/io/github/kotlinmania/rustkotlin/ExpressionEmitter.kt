@@ -5,10 +5,15 @@ import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.Stmt
+import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.gen.Visit
@@ -122,9 +127,12 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     selfTypeName: String?,
 ): String {
     val targetTy = currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+    val effectiveContainerTy = targetTy ?: currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
     val resolvedArrayTy =
         targetTy?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
-            ?: if (targetTy == null || (!targetTy.startsWith("List<") && !targetTy.startsWith("MutableList<") && !targetTy.startsWith("Slice<"))) {
+            ?: if (effectiveContainerTy == null ||
+                (!effectiveContainerTy.startsWith("List<") && !effectiveContainerTy.startsWith("MutableList<") && !effectiveContainerTy.startsWith("Slice<"))
+            ) {
                 inferPrimitiveArrayTypeForArrayLiteral(containerExpr, selfTypeName)
             } else {
                 null
@@ -138,7 +146,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
-    val isMutableList = targetTy?.startsWith("MutableList<") == true
+    val isMutableList =
+        (targetTy ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 }?.removeSuffix("?")?.trim())
+            ?.startsWith("MutableList<") == true
     return if (elems != null) {
         val renderedElems =
             try {
@@ -156,14 +166,42 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
                 currentExpectedParseTargetType = prevParseTarget
             }
         val len = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(lenExpr, NumericKind.I32, indent, selfTypeName), lenExpr, selfTypeName)
+        val baseCtorName = if (isMutableList) "MutableList" else "List"
+        val repeatElemPrefix = renderedElem.substringBefore('(').trim()
+        val repeatVariantOwnerType =
+            if ('.' in repeatElemPrefix && '<' !in repeatElemPrefix) {
+                val ownerPart = repeatElemPrefix.substringBeforeLast('.').trim()
+                val variantPart = repeatElemPrefix.substringAfterLast('.').trim()
+                val ownerSimple = ownerPart.substringAfterLast('.')
+                val isEnumOrSealedVariant =
+                    ownerPart.isNotEmpty() &&
+                        variantPart.isNotEmpty() &&
+                        variantPart.first().isUpperCase() &&
+                        !isScreamingSnakeIdent(variantPart) &&
+                        ownerSimple.isNotEmpty() &&
+                        ownerSimple.first().isUpperCase() &&
+                        resolveNumericKind(ownerSimple) == null &&
+                        ownerSimple !in NON_SEALED_VARIANT_OWNER_BUILTINS &&
+                        (
+                            ownerSimple in inspector.enumTypeNames ||
+                                ownerSimple in headerContext.crateSymbolSubpackages ||
+                                inferExprRenderedType(repExpr, selfTypeName)?.removeSuffix("?")?.trim()?.substringAfterLast('.') == ownerSimple
+                        )
+                if (isEnumOrSealedVariant) ownerPart else null
+            } else {
+                null
+            }
         renderRepeatCollectionExpr(
             repExpr = repExpr,
             elemText = renderedElem,
             lenText = len,
-            ctorName = if (isMutableList) "MutableList" else "List",
+            ctorName = if (repeatVariantOwnerType != null) "$baseCtorName<$repeatVariantOwnerType>" else baseCtorName,
         )
     }
 }
+
+private val NON_SEALED_VARIANT_OWNER_BUILTINS: Set<String> =
+    setOf("UByte", "UShort", "UInt", "ULong", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "Boolean", "String", "Unit")
 
 internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeName: String?): String =
     when (expr) {
@@ -356,10 +394,18 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             ?.ident
                             ?.toString() in setOf("transmute", "transmute_unchecked")
                 }
+            val hasIntoElem =
+                elems.any { e ->
+                    val unwrapped = unwrapParenOrGroupExpr(e)
+                    unwrapped is Expr.MethodCall &&
+                        unwrapped.method.toString().removePrefix("r#") == "into" &&
+                        unwrapped.args.isEmpty()
+                }
+            val hasRangeElem = elems.any { unwrapParenOrGroupExpr(it) is Expr.Range }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem) currentEnclosingReturnRenderedType else null
                 ).asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed
@@ -398,10 +444,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.Struct -> renderExprStruct(expr, indent, selfTypeName)
         is Expr.Assign -> renderExprAssign(expr, indent, selfTypeName)
         is Expr.Range -> {
-            val elemTy =
-                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
-                    .asKotlinRenderedType()
-                    ?.singleArgOf("RangeInclusive")
+            val expectedRangeParsed = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType).asKotlinRenderedType()
+            val elemTy = expectedRangeParsed?.singleArgOf("RangeInclusive")
+            val halfOpenRangeElemTy = expectedRangeParsed?.singleArgOf("Range")
             val exprStart = expr.start
             val exprEnd = expr.end
             if (expr.limits is RangeLimits.Closed &&
@@ -429,6 +474,32 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
                 }
                 "RangeInclusive($startRendered, $endRendered, false)"
+            } else if (expr.limits is RangeLimits.HalfOpen &&
+                halfOpenRangeElemTy != null &&
+                exprStart != null &&
+                exprEnd != null
+            ) {
+                val elemKind = resolveNumericKind(halfOpenRangeElemTy)
+                val savedKind = currentExpectedNumericKind
+                val savedParseTarget = currentExpectedParseTargetType
+                val (startRendered, endRendered) =
+                    try {
+                        currentExpectedNumericKind = elemKind
+                        currentExpectedParseTargetType = halfOpenRangeElemTy
+                        renderNarrowCoercedNumericExpr(exprStart, elemKind, indent, selfTypeName) to
+                            renderNarrowCoercedNumericExpr(exprEnd, elemKind, indent, selfTypeName)
+                    } finally {
+                        currentExpectedNumericKind = savedKind
+                        currentExpectedParseTargetType = savedParseTarget
+                    }
+                if ("Range" !in inspector.declaredTypeNames &&
+                    "Range" !in importedSimpleNameToPkg &&
+                    ("core" in headerContext.crateNamespaces || headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
+                ) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
+                }
+                "Range(start = $startRendered, end = $endRendered)"
             } else {
                 val start = exprStart?.let { renderExpr(it, indent, selfTypeName) }
                 val end = exprEnd?.let { renderExpr(it, indent, selfTypeName) }
@@ -450,8 +521,21 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.While -> renderExprWhile(expr, indent, selfTypeName)
         is Expr.ForLoop -> renderExprForLoop(expr, indent, selfTypeName)
         is Expr.Loop -> {
-            val body = renderBlock(expr.body, indent, selfTypeName)
-            "while (true) $body"
+            if (loopHasValueBreak(expr.body)) {
+                val loopLabel = "loopBlock${closureLabelCounter++}"
+                val prevLoopLabel = currentLoopBreakLabel
+                currentLoopBreakLabel = loopLabel
+                val body =
+                    try {
+                        renderBlock(expr.body, "$indent    ", selfTypeName)
+                    } finally {
+                        currentLoopBreakLabel = prevLoopLabel
+                    }
+                "run $loopLabel@{\n$indent    while (true) $body\n$indent    error(\"unreachable\")\n$indent}"
+            } else {
+                val body = renderBlock(expr.body, indent, selfTypeName)
+                "while (true) $body"
+            }
         }
         is Expr.Match -> renderExprMatch(expr, indent, selfTypeName)
         is Expr.BlockExpr -> renderBlockAsExpression(expr.block, indent, selfTypeName)
@@ -466,7 +550,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val savedInLocalInit = inLocalInitializerPosition
                     inLocalInitializerPosition = false
                     if (currentExpectedParseTargetType == null &&
-                        (unwrapParenOrGroupExpr(retArg) is Expr.Macro || containsTaggedCoreOptionType(currentEnclosingReturnRenderedType))
+                        shouldPropagateEnclosingReturnAsParseTarget(retArg, currentEnclosingReturnRenderedType)
                     ) {
                         currentExpectedParseTargetType = currentEnclosingReturnRenderedType
                     }
@@ -478,14 +562,22 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             inLocalInitializerPosition = savedInLocalInit
                         }
                     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(retArg, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
-                    coerceTailFmtUnitToResultOk(retArg, coercedTrait, selfTypeName)
+                    val coercedPtr = coerceRenderedExprToExpectedPointerType(retArg, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
+                    val coercedDeref = coerceExprViaDerefIfNeeded(retArg, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
+                    val coercedSelf = castTraitDefaultThisToSelfIfNeeded(coercedDeref, currentEnclosingReturnRenderedType)
+                    coerceTailFmtUnitToResultOk(retArg, coercedSelf, selfTypeName)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw
         }
         is Expr.Break -> {
-            expr.expr?.let { renderExpr(it, indent, selfTypeName) }
-            "break"
+            val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
+            val activeLoopLabel = currentLoopBreakLabel
+            if (valExpr != null && activeLoopLabel != null) {
+                "return@$activeLoopLabel $valExpr"
+            } else {
+                "break"
+            }
         }
         is Expr.Continue -> "continue"
         is Expr.Let -> renderIfLetCondition(expr.pat, expr.expr, indent, selfTypeName)
@@ -743,15 +835,20 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
             }
         }
     }
-    val seenFieldNames = hashSetOf<String>()
-    val fieldArgs =
-        expr.fields.toList().mapNotNull { fv: FieldValue ->
-            val fieldName =
+    val activeFields =
+        expr.fields
+            .toList()
+            .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+            .groupBy { fv: FieldValue ->
                 when (val m = fv.member) {
                     is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
                     is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), expr.fields.len())
                 }
-            if (!seenFieldNames.add(fieldName)) return@mapNotNull null
+            }.map { (fieldName, group) ->
+                fieldName to (group.maxByOrNull { cfgAttrPreferenceScore(it.attrs) } ?: group.first())
+            }
+    val fieldArgs =
+        activeFields.mapNotNull { (fieldName, fv) ->
             val fieldSynTy = inspector.structFieldSynTypesByType[ctorBase]?.get(fieldName)
             val renderedFieldTy =
                 fieldSynTy?.let { renderType(it, selfTypeName) }
@@ -798,12 +895,14 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                     valText = "object : $renderedFieldTy { ${methodStubs.joinToString("; ")} }"
                 }
             }
+            valText = coerceRenderedExprToExpectedPointerType(fv.expr, valText, renderedFieldTy, selfTypeName)
+            valText = coerceExprViaDerefIfNeeded(fv.expr, valText, renderedFieldTy, selfTypeName)
             "$fieldName = $valText"
         }
     val declaration = transparentDeclaration(ctorBase)
     val layoutArgs =
         if (declaration != null && sourceTransparentField(declaration, ctorPath) != null) {
-            listOf("fieldLayout = ${transparentConstructionLayout(declaration, selfTypeName)}")
+            renderTransparentFieldLayoutArg(transparentConstructionLayout(declaration, selfTypeName), declaration)
         } else {
             emptyList()
         }
@@ -813,8 +912,91 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
         val baseText = renderExpr(restExpr, indent, selfTypeName)
         "$baseText.copy(${fieldArgs.joinToString(", ")})"
     } else {
-        "$ctorPath(${constructorArgs.joinToString(", ")})"
+        val typeArgsSuffix =
+            if ('<' !in ctorPath) {
+                val structItem = sameFileLayoutIndex().structsByKtName[ctorBase]?.singleOrNull()
+                val structTypeParams =
+                    structItem
+                        ?.generics
+                        ?.params
+                        ?.toList()
+                        ?.filterIsInstance<GenericParam.TypeParam>()
+                        ?.map { rustTypeIdentToKotlin(it.ident.toString()) }
+                        .orEmpty()
+                val fieldTypes = inspector.structFieldSynTypesByType[ctorBase]?.values.orEmpty()
+                val hasErasedTypeParam =
+                    structTypeParams.isNotEmpty() &&
+                        structTypeParams.any { tp -> !fieldTypes.any { synTypeReferencesIdentOutsideErased(it, tp) } }
+                if (hasErasedTypeParam) {
+                    val explicitAngleArgs =
+                        (
+                            expr.path.segments
+                                .last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let { ty -> renderType(ty, selfTypeName) } }
+                            .orEmpty()
+                    val expectedArgs =
+                        (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 })
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.takeIf {
+                                it.substringBefore('<').substringAfterLast('.') == ctorBase && it.endsWith(">")
+                            }?.let { target ->
+                                KotlinTokenWalker
+                                    .splitTopLevelCommaList(target.substringAfter('<').dropLast(1))
+                                    .map { it.trim() }
+                            }.orEmpty()
+                    val resolvedArgs =
+                        when {
+                            explicitAngleArgs.size == structTypeParams.size -> explicitAngleArgs
+                            expectedArgs.size == structTypeParams.size &&
+                                expectedArgs.none { it.isEmpty() || it == "*" || it == "Any?" || it == "CVoid" } -> expectedArgs
+                            structTypeParams.all { it in activeTypeParamNames } -> structTypeParams
+                            else -> emptyList()
+                        }
+                    if (resolvedArgs.isNotEmpty()) "<${resolvedArgs.joinToString(", ")}>" else ""
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+        "$ctorPath$typeArgsSuffix(${constructorArgs.joinToString(", ")})"
     }
+}
+
+private fun synTypeReferencesIdentOutsideErased(
+    ty: SynType,
+    identKt: String,
+): Boolean {
+    var found = false
+    object : Visit() {
+        override fun visitType(t: SynType) {
+            if (found) return
+            when (t) {
+                is SynType.Ptr -> return
+                is SynType.Path -> {
+                    val last =
+                        t.path.segments
+                            .last()
+                            ?.cleanIdent()
+                    if (last == "PhantomData" || last == "NonNull") return
+                }
+                else -> Unit
+            }
+            super.visitType(t)
+        }
+
+        override fun visitPath(p: Path) {
+            if (!found && p.segments.toList().any { rustTypeIdentToKotlin(it.cleanIdent()) == identKt }) {
+                found = true
+            }
+            super.visitPath(p)
+        }
+    }.visitType(ty)
+    return found
 }
 
 internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
@@ -868,6 +1050,7 @@ internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
 internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: String, selfTypeName: String?): String {
     val hasDirectReturn = exprContainsDirectClosureReturn(expr.body)
     val prevLabel = currentClosureLabel
+    val prevLoopBreakLabel = currentLoopBreakLabel
     val prevEnclosingRet = currentEnclosingReturnRenderedType
     val prevEnclosingSynRet = currentEnclosingReturnSynType
     val prevExpectedKind = currentExpectedNumericKind
@@ -875,9 +1058,16 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val prevTypedLocals = currentTypedLocals
     val prevTupleElemType = currentClosureTupleElemType
     val prevSingleParamType = currentClosureSingleParamType
+    val prevClosureInferredParamTypes = currentClosureInferredParamTypes
+    val prevClosureExpectedParamTypes = currentClosureExpectedParamTypes
+    val prevClosureExpectedReturnType = currentClosureExpectedReturnType
     val prevInLocalInit = inLocalInitializerPosition
     currentClosureTupleElemType = null
     currentClosureSingleParamType = null
+    currentClosureInferredParamTypes = emptyMap()
+    currentClosureExpectedParamTypes = emptyMap()
+    currentClosureExpectedReturnType = null
+    currentLoopBreakLabel = null
     inLocalInitializerPosition = false
     val assignedLabel =
         if (hasDirectReturn) {
@@ -888,14 +1078,16 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         }
     currentClosureLabel = assignedLabel
     val explicitClosureRet = extractReturnSynType(expr.output)?.let { renderType(it, selfTypeName) }
-    val closureRetKind = explicitClosureRet?.let(this::resolveNumericKind)
-    currentEnclosingReturnRenderedType = explicitClosureRet
+    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType
+    val closureRetKind = effectiveClosureRet?.let(this::resolveNumericKind)
+    currentEnclosingReturnRenderedType = effectiveClosureRet
     currentEnclosingReturnSynType = extractReturnSynType(expr.output)
     currentExpectedNumericKind = null
     scopeBuilder.enterDef()
     return try {
         val hoistedDestructurings = mutableListOf<String>()
         var nestedTupleCounter = 0
+        val rawInputCount = expr.inputs.toList().size
         val params =
             expr.inputs.toList().mapIndexedNotNull { idx, pat ->
                 val renderedParam =
@@ -906,7 +1098,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         nestedTuple = false,
                         hoistedDestructurings = hoistedDestructurings,
                         allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
-                    ).takeIf { it.isNotEmpty() && it != "_" }
+                    ).let { if (it.isEmpty() && rawInputCount > 1) "_" else it }
+                        .takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
                 if (prevTupleElemType != null && pat is Pat.Tuple) {
                     val boundNames =
                         pat.elems
@@ -920,14 +1113,72 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         currentTypedLocals = currentTypedLocals + boundNames.associateWith { prevTupleElemType }
                     }
                 } else if (prevSingleParamType != null && expr.inputs.size == 1 && renderedParam != null && ':' !in renderedParam) {
-                    currentTypedLocals = currentTypedLocals + (renderedParam to prevSingleParamType)
-                    if (prevSingleParamType.endsWith("?")) {
-                        currentNullableLocals = currentNullableLocals + renderedParam
+                    val unwrappedParamPat = unwrapTransparentPat(pat)
+                    if (unwrappedParamPat is Pat.Tuple) {
+                        fun bindClosureTuplePat(p: Pat, ty: String) {
+                            when (val up = unwrapTransparentPat(p)) {
+                                is Pat.Ident -> {
+                                    val raw =
+                                        up.ident
+                                            .toString()
+                                            .removePrefix("r#")
+                                            .takeIf { it.isNotEmpty() && it != "_" } ?: return
+                                    val kt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                                    currentTypedLocals = currentTypedLocals + (kt to ty)
+                                    if (ty.endsWith("?")) {
+                                        currentNullableLocals = currentNullableLocals + kt
+                                    } else {
+                                        currentNullableLocals = currentNullableLocals - kt
+                                    }
+                                }
+                                is Pat.Tuple -> {
+                                    val elemTypes =
+                                        ty
+                                            .removeSuffix("?")
+                                            .trim()
+                                            .asKotlinRenderedType()
+                                            ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
+                                            ?.typeArgs
+                                            ?: return
+                                    val elems = up.elems.toList()
+                                    for (i in 0 until minOf(elems.size, elemTypes.size)) {
+                                        bindClosureTuplePat(elems[i], elemTypes[i].trim())
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        }
+                        bindClosureTuplePat(unwrappedParamPat, prevSingleParamType)
                     } else {
-                        currentNullableLocals = currentNullableLocals - renderedParam
+                        currentTypedLocals = currentTypedLocals + (renderedParam to prevSingleParamType)
+                        if (prevSingleParamType.endsWith("?")) {
+                            currentNullableLocals = currentNullableLocals + renderedParam
+                        } else {
+                            currentNullableLocals = currentNullableLocals - renderedParam
+                        }
                     }
+                    renderedParam
+                } else {
+                    val inferredParamTy =
+                        if (renderedParam != null && renderedParam != "_" && ':' !in renderedParam) prevClosureInferredParamTypes[idx] else null
+                    val expectedParamTy =
+                        if (inferredParamTy == null && renderedParam != null && renderedParam != "_" && ':' !in renderedParam) {
+                            prevClosureExpectedParamTypes[idx]
+                        } else {
+                            null
+                        }
+                    val trackedParamTy = inferredParamTy ?: expectedParamTy
+                    if (trackedParamTy != null) {
+                        currentTypedLocals = currentTypedLocals + (renderedParam!! to trackedParamTy)
+                        currentNullableLocals =
+                            if (trackedParamTy.endsWith("?")) {
+                                currentNullableLocals + renderedParam
+                            } else {
+                                currentNullableLocals - renderedParam
+                            }
+                    }
+                    if (inferredParamTy != null) "$renderedParam: $inferredParamTy" else renderedParam
                 }
-                renderedParam
             }
         scopeBuilder.scopeData.mutScope(scopeBuilder.topScopeId()).setParamCount(params.size)
         val body = expr.body
@@ -948,7 +1199,14 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             currentExpectedNumericKind = if (isLastValueExpr) closureRetKind else null
                             currentExpectedParseTargetType = if (isLastValueExpr) prevExpectedParseTarget else null
                             try {
-                                renderStmt(stmt, innerIndent, selfTypeName, isTailReturn = false)
+                                renderStmt(
+                                    stmt = stmt,
+                                    indent = innerIndent,
+                                    selfTypeName = selfTypeName,
+                                    isTailReturn = false,
+                                    isLastExecutableStmt = (stmtIdx == stmts.lastIndex),
+                                    remainingStmts = stmts.drop(stmtIdx + 1),
+                                )
                             } finally {
                                 currentExpectedNumericKind = null
                                 currentExpectedParseTargetType = null
@@ -981,6 +1239,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     } finally {
         scopeBuilder.exitDef()
         currentClosureLabel = prevLabel
+        currentLoopBreakLabel = prevLoopBreakLabel
         currentEnclosingReturnRenderedType = prevEnclosingRet
         currentEnclosingReturnSynType = prevEnclosingSynRet
         currentExpectedNumericKind = prevExpectedKind
@@ -988,6 +1247,9 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentTypedLocals = prevTypedLocals
         currentClosureTupleElemType = prevTupleElemType
         currentClosureSingleParamType = prevSingleParamType
+        currentClosureInferredParamTypes = prevClosureInferredParamTypes
+        currentClosureExpectedParamTypes = prevClosureExpectedParamTypes
+        currentClosureExpectedReturnType = prevClosureExpectedReturnType
         inLocalInitializerPosition = prevInLocalInit
     }
 }
@@ -1000,6 +1262,23 @@ internal fun KotlinJ2KEmitter.exprContainsDirectClosureReturn(body: Expr): Boole
             override fun visitExprTry(e: Expr.Try) = markMatched()
         }
     visitor.visitExpr(body)
+    return visitor.matched
+}
+
+internal fun loopHasValueBreak(block: Block): Boolean {
+    val visitor =
+        object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
+            override fun visitExprLoop(e: Expr.Loop) {}
+
+            override fun visitExprWhile(e: Expr.While) {}
+
+            override fun visitExprForLoop(e: Expr.ForLoop) {}
+
+            override fun visitExprBreak(e: Expr.Break) {
+                if (e.expr != null) markMatched()
+            }
+        }
+    visitor.visitBlock(block)
     return visitor.matched
 }
 

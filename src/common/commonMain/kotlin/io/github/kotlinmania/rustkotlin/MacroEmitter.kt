@@ -87,8 +87,12 @@ internal fun KotlinJ2KEmitter.registerCrateSubpackageSymbolImport(
 
 internal fun KotlinJ2KEmitter.ensureCrateSubpackageTypeImport(typeName: String) {
     if (typeName in inspector.declaredTypeNames || typeName in importedSimpleNameToPkg) return
-    val pkg = resolveCrateSubpackageTargetPkg(typeName) ?: return
-    registerCrateSubpackageSymbolImport(typeName, pkg)
+    val pkg = resolveCrateSubpackageTargetPkg(typeName)
+    if (pkg != null) {
+        registerCrateSubpackageSymbolImport(typeName, pkg)
+    } else {
+        tryRegisterExternalStdSymbolImport(typeName)
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
@@ -97,6 +101,7 @@ internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
     selfTypeName: String?,
 ): String {
     CoreIntrinsicLowering.renderConstEvalSelectMacro(mac, this, indent, selfTypeName)?.let { return it }
+    renderRuleDrivenExternExprMacro(mac, indent, selfTypeName)?.let { return it }
     val macroName = mac.path.lastIdentText() ?: "macroCall"
     val ctx =
         MacroInvocationContext(
@@ -175,7 +180,12 @@ private class MacroInvocationContext(
                     positional += renderTreesAsExpr(argTrees)
                 }
             }
-            return renderRustFormatAsKotlinTemplate(rawFormatBody, positional, named)
+            return renderRustFormatAsKotlinTemplate(
+                rawFormatContent = rawFormatBody,
+                positionalExprs = positional,
+                namedExprs = named,
+                identFallbackTransform = { raw -> emitter.scopeBuilder.resolveLocalKotlinName(raw) ?: rustIdentToKotlin(raw) },
+            )
         }
         return parts.joinToString(" + ", transform = ::renderTreesAsExpr)
     }
@@ -263,6 +273,13 @@ private class MacroInvocationContext(
                     (startPos.column + 1).toString()
                 }
                 "quotedSourcePath" -> renderKotlinDoubleQuotedString(headerCtx.portLintSourcePath.orEmpty())
+                "quotedRawTokens" ->
+                    renderKotlinDoubleQuotedString(
+                        tokens
+                            .clone()
+                            .toList()
+                            .joinToString("") { it.toString().removePrefix("r#") },
+                    )
                 "plainFallbackNamed" -> renderPlainFnCallFallback(macroName)
                 "quoteUnspanned" ->
                     QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
@@ -805,6 +822,8 @@ private class QuoteMacroTokenEmitter(
         return out
     }
 }
+
+internal fun evaluateCompileTimeMacroString(trees: List<TokenTree>): String? = CompileTimeMacroStringEvaluator(trees).evaluate()
 
 private class CompileTimeMacroStringEvaluator(
     rawTrees: List<TokenTree>,
@@ -1601,15 +1620,60 @@ internal fun KotlinJ2KEmitter.renderCalleeExpr(funcExpr: Expr, indent: String, s
     return renderExpr(funcExpr, indent, selfTypeName)
 }
 
-internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String =
-    ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath)
+private fun KotlinJ2KEmitter.qualifyShadowedEnclosingEnumExprPath(
+    path: Path,
+    selfTypeName: String?,
+    rendered: String,
+    isQSelf: Boolean,
+): String {
+    if (isQSelf || path.leadingColon != null || activeEnclosingEnumVariantNames.isEmpty()) return rendered
+    val firstRaw = path.firstCleanIdent() ?: return rendered
+    if (firstRaw in setOf("Self", "crate", "self", "super")) return rendered
+    val firstKt = rustTypeIdentToKotlin(firstRaw)
+    if (firstKt !in activeEnclosingEnumVariantNames ||
+        firstKt == selfTypeName?.headKotlinTypePath() ||
+        firstKt in activeTypeParamNames ||
+        !rendered.startsWith("$firstKt.")
+    ) {
+        return rendered
+    }
+    val outerPkg =
+        importedSimpleNameToPkg[firstKt]
+            ?: headerContext.packageName?.takeIf {
+                it.isNotEmpty() &&
+                    (firstKt in inspector.declaredTypeNames || firstKt in headerContext.moduleDeclaredTypeNames)
+            }
+            ?: resolveBestSubpackageForSymbol(firstKt)?.let { sub ->
+                currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
+            }
+    return if (!outerPkg.isNullOrEmpty()) "$outerPkg.$rendered" else rendered
+}
+
+internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String {
+    val rendered =
+        qualifyShadowedEnclosingEnumExprPath(
+            path = exprPath.path,
+            selfTypeName = selfTypeName,
+            rendered = ExprPathResolutionEmitter(this, selfTypeName).renderExprPath(exprPath),
+            isQSelf = exprPath.qself != null,
+        )
+    if ('.' in rendered) {
+        registerCompanionExtensionImportIfNeeded(rendered)
+    }
+    return rendered
+}
 
 internal fun KotlinJ2KEmitter.renderPathAsExpression(
     path: Path,
     selfTypeName: String?,
     asCallee: Boolean = true,
 ): String =
-    ExprPathResolutionEmitter(this, selfTypeName).renderPath(path, asCallee)
+    qualifyShadowedEnclosingEnumExprPath(
+        path = path,
+        selfTypeName = selfTypeName,
+        rendered = ExprPathResolutionEmitter(this, selfTypeName).renderPath(path, asCallee),
+        isQSelf = false,
+    )
 
 internal fun KotlinJ2KEmitter.isKotlinFloatShadowed(): Boolean =
     "Float" in inspector.declaredTypeNames ||
@@ -1685,10 +1749,71 @@ private class ExprPathResolutionEmitter(
             ?.key
     }
 
+    private fun renderBlanketTraitConstCall(
+        spec: BlanketTraitConstSpec,
+        targetArgSyn: SynType,
+    ): String {
+        val (synSig, synBlock) = emitter.syntheticBlanketImplConstFn(spec)
+        val explicitTypeArgs = listOf(targetArgSyn)
+        val baseTypeKt = emitter.renderType(targetArgSyn, selfTypeName)
+        val liftedAssocs =
+            emitter
+                .liftDefaultlessAssocTypesFromBounds(
+                    combinedParams = synSig.generics.params.toList(),
+                    ownerWhere = null,
+                    fnWhere = synSig.generics.whereClause,
+                ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
+        val assocArgs =
+            if (liftedAssocs.isEmpty()) {
+                emptyList()
+            } else if (liftedAssocs.all { it in emitter.activeTypeParamNames }) {
+                liftedAssocs
+            } else {
+                val ownerAssocs = emitter.inspector.ownerAssocTypes[baseTypeKt.headKotlinTypePath()]
+                liftedAssocs
+                    .mapNotNull { assoc ->
+                        if (assoc in emitter.activeTypeParamNames) {
+                            assoc
+                        } else {
+                            ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
+                        }
+                    }.takeIf { it.size == liftedAssocs.size }
+                    .orEmpty()
+            }
+        val typeArgsSuffix =
+            when {
+                assocArgs.isNotEmpty() -> "<${(assocArgs + baseTypeKt).joinToString(", ")}>"
+                liftedAssocs.isEmpty() -> "<$baseTypeKt>"
+                else -> "<$baseTypeKt>"
+            }
+        val layoutArgs =
+            CoreIntrinsicLowering.resolveCalleeTypeLayoutArgs(
+                calleeSig = synSig,
+                calleeBlock = synBlock,
+                explicitTypes = explicitTypeArgs,
+                callArgsList = emptyList(),
+                selfTypeName = selfTypeName,
+                emitter = emitter,
+            )
+        val witnessArgs =
+            emitter.resolveForwardedWitnessArgsForSignature(
+                calleeSig = synSig,
+                calleeBlock = synBlock,
+                explicitTypeArgs = explicitTypeArgs,
+                renderedExistingArgs = emptyList(),
+                selfTypeName = selfTypeName,
+            )
+        val allArgs = (layoutArgs + witnessArgs).joinToString(", ")
+        return "${spec.helperFnName}$typeArgsSuffix($allArgs)"
+    }
+
     private fun tryRenderTypeParamWitnessAssocConst(ownerKt: String, tailSeg: PathSegment): String? {
-        if (ownerKt !in emitter.activeTypeParamNames || tailSeg.arguments !is PathArguments.None) return null
+        if (tailSeg.arguments !is PathArguments.None) return null
         val constRaw = tailSeg.ident.toString().removePrefix("r#")
         if (!emitter.isScreamingSnakeIdent(constRaw) || constRaw in SIZED_TYPE_PROPERTY_NAMES) return null
+        if (ownerKt !in emitter.activeTypeParamNames) return null
+        emitter.currentTypeParamWitnessCalls[ownerKt to constRaw]?.let { return it }
+        if (emitter.findBlanketTraitConstSpec(traitNameOrNull = null, constRaw = constRaw) != null) return null
         return resolveTypeParamWitnessExpr(ownerKt)?.let { "$it.${rustConstIdentToKotlin(constRaw)}" }
     }
 
@@ -1717,6 +1842,23 @@ private class ExprPathResolutionEmitter(
         val baseTy = emitter.renderType(qself.ty, selfTypeName)
         if (lastConst != null) {
             emitter.currentTypeParamWitnessCalls[baseTy to lastConst]?.let { return it }
+        }
+        val unwrappedPtrQSelf = unwrapSynType(qself.ty) as? SynType.Ptr
+        if (unwrappedPtrQSelf != null && lastConst != null && emitter.isScreamingSnakeIdent(lastConst)) {
+            val delegatedConst = emitter.headerContext.cratePointerTraitConstDelegations[rustConstIdentToKotlin(lastConst)]
+            if (delegatedConst != null) {
+                val elemType = emitter.renderType(unwrappedPtrQSelf.elem, selfTypeName).headKotlinTypePath()
+                if (elemType.isNotEmpty()) {
+                    emitter.registerCompanionExtensionImportIfNeeded("$elemType.$delegatedConst")
+                    return "$elemType.$delegatedConst"
+                }
+            }
+        }
+        if (lastConst != null && lastConst !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(lastConst)) {
+            val traitHint = if (qself.position > 0) allSegs.getOrNull(qself.position - 1)?.cleanIdent() else null
+            emitter.findBlanketTraitConstSpec(traitHint, lastConst)?.let { spec ->
+                return renderBlanketTraitConstCall(spec, qself.ty)
+            }
         }
         if (qself.position > 0 && qself.position < allSegs.size) {
             val traitSegs = allSegs.take(qself.position)
@@ -1755,6 +1897,16 @@ private class ExprPathResolutionEmitter(
             )?.let { return it }
         }
         val receiverBase = baseTy.headKotlinTypePath()
+        if (tailRawSegs.size >= 2) {
+            val assocSeg = tailRawSegs[tailRawSegs.lastIndex - 1]
+            val assocKt = rustTypeIdentToKotlin(assocSeg.cleanIdent())
+            val memberSeg = tailRawSegs.last()
+            val memberRaw = memberSeg.cleanIdent()
+            emitter.currentTypeParamWitnessCalls[assocKt to memberRaw]?.let { return it }
+            if (assocKt in emitter.activeTypeParamNames) {
+                tryRenderTypeParamWitnessAssocConst(assocKt, memberSeg)?.let { return it }
+            }
+        }
         if (tailRawSegs.size == 1) {
             tryRenderTypeParamWitnessAssocConst(receiverBase, tailRawSegs[0])?.let { return it }
         }
@@ -1775,6 +1927,18 @@ private class ExprPathResolutionEmitter(
             val ktMethod = rustFunctionIdentToKotlin(rawSegNames[1])
             val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
             return if (asCallee) "this.$ktMethod$methodTypeArgs" else "this::$ktMethod"
+        }
+        if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty()) {
+            val traitRaw = emitter.currentStandaloneImplTraitPath?.lastCleanIdent()
+            val hasTypeParamWitness =
+                rawSegNames[0] != "Self" &&
+                    emitter.currentTypeParamWitnessCalls.keys.any { it.second == rawSegNames[1] }
+            if (!hasTypeParamWitness && (rawSegNames[0] == "Self" || (traitRaw != null && rawSegNames[0] == traitRaw))) {
+                emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
+                    val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
+                    return "$target$methodTypeArgs"
+                }
+            }
         }
         if (!asCallee && rawSegments.size >= 2) {
             val constIdent = rawSegNames.last()
@@ -1801,6 +1965,13 @@ private class ExprPathResolutionEmitter(
         )?.let { return it }
         if (rawSegNames.size == 2 && rawSegments[0].arguments is PathArguments.None) {
             tryRenderTypeParamWitnessAssocConst(rustTypeIdentToKotlin(rawSegNames[0]), rawSegments[1])?.let { return it }
+        }
+        if (rawSegNames.size >= 3 && rawSegments.last().arguments is PathArguments.None) {
+            val headKt = rustTypeIdentToKotlin(rawSegNames[0])
+            val assocKt = rustTypeIdentToKotlin(rawSegNames[rawSegments.lastIndex - 1])
+            if (headKt in emitter.activeTypeParamNames || assocKt in emitter.activeTypeParamNames) {
+                tryRenderTypeParamWitnessAssocConst(assocKt, rawSegments.last())?.let { return it }
+            }
         }
         val stdlibFfiDropCount = computeStdlibFfiDropCount(rawSegNames)
         val effectiveRawSegments = if (stdlibFfiDropCount > 0) rawSegments.drop(stdlibFfiDropCount) else rawSegments
@@ -1870,6 +2041,23 @@ private class ExprPathResolutionEmitter(
         if (filtered.size == 1 && filtered[0].ident.toString() == "PhantomData" && "PhantomData" !in inspector.declaredTypeNames) {
             return "Unit"
         }
+        val isStdStrFromUtf8 =
+            !headerContext.rawAbiMode &&
+                "str" !in inspector.declaredTypeNames &&
+                scopeBuilder.resolveLocalKotlinName("str") == null &&
+                (
+                    (rawSegNames.size == 2 && rawSegNames[0] == "str") ||
+                        (rawSegNames.size == 3 && (rawSegNames[0] == "core" || rawSegNames[0] == "std") && rawSegNames[1] == "str")
+                ) &&
+                rawSegNames.last() in setOf("from_utf8", "from_utf8_mut", "from_utf8_unchecked", "from_utf8_unchecked_mut", "from_utf8_lossy")
+        if (isStdStrFromUtf8) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val ktFn = rustFunctionIdentToKotlin(rawSegNames.last())
+            if (headerContext.packageName != "$coreNs.str") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.str.$ktFn")
+            }
+            return ktFn
+        }
         if (filtered.size == 2 && filtered[0].arguments is PathArguments.None) {
             tryRenderTwoSegmentPrimitiveOrWitness(filtered[0], filtered[1], asCallee)?.let { return it }
         }
@@ -1897,7 +2085,7 @@ private class ExprPathResolutionEmitter(
             val ownerKt = if (ownerRaw == "Self") selfBase else rustTypeIdentToKotlin(ownerRaw)
             if (ownerKt != null &&
                 ownerKt in emitter.activeTypeParamNames &&
-                cleanMember.firstOrNull()?.isLowerCase() == true &&
+                cleanMember.firstOrNull()?.let { it.isLowerCase() || it == '_' } == true &&
                 !emitter.isScreamingSnakeIdent(memberRaw)
             ) {
                 val memberRendered = renderSegment(memberRaw, filtered[1].arguments, isLast = true, asCallee = asCallee)
@@ -2019,6 +2207,23 @@ private class ExprPathResolutionEmitter(
         }
         val firstWitnessKey = if (firstRaw == "Self" && selfBase != null) selfBase else firstKtType
         emitter.currentTypeParamWitnessCalls[firstWitnessKey to cleanSecond]?.let { return it }
+        if (firstRaw == "Self" &&
+            emitter.inTraitDefaultMethodBody &&
+            secondSeg.arguments is PathArguments.None &&
+            emitter.isScreamingSnakeIdent(cleanSecond) &&
+            cleanSecond !in SIZED_TYPE_PROPERTY_NAMES
+        ) {
+            return "this.${rustConstIdentToKotlin(cleanSecond)}"
+        }
+        if (secondSeg.arguments is PathArguments.None &&
+            firstRaw != "Self" &&
+            emitter.isScreamingSnakeIdent(cleanSecond) &&
+            cleanSecond !in SIZED_TYPE_PROPERTY_NAMES
+        ) {
+            emitter.findBlanketTraitConstSpec(traitNameOrNull = null, constRaw = cleanSecond)?.let { spec ->
+                return renderBlanketTraitConstCall(spec, SynType.Path(null, Path.from(firstSeg.ident)))
+            }
+        }
         if (firstRaw == "Default" && cleanSecond == "default") {
             val targetTp = emitter.currentExpectedParseTargetType?.trim()
             if (targetTp != null) {
@@ -2131,6 +2336,16 @@ private class ExprPathResolutionEmitter(
         asCallee: Boolean,
         allowImportedOrPrimStaticOwner: Boolean,
     ): String {
+        fun resolveTupleVariantArity(
+            enumKt: String,
+            varKt: String,
+        ): Int? =
+            inspector.tupleEnumVariantArity[enumKt to varKt]
+                ?: emitter
+                    .scopedAbiKeysForRenderedType(enumKt)
+                    .firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes["$it.$varKt"]?.size }
+                ?: headerContext.crateEnumVariantTupleFieldTypes["$enumKt.$varKt"]?.size
+
         if (fullParts.size >= 2 && isKnownEnumVariantPair(prevRaw, lastRaw)) {
             val varKt = rustTypeIdentToKotlin(lastRaw)
             val prevRendered = fullParts[fullParts.lastIndex]
@@ -2139,7 +2354,7 @@ private class ExprPathResolutionEmitter(
             val joined = fullParts.joinToString(".")
             if (!asCallee && prevRaw.first().isUpperCase()) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
-                val arity = inspector.tupleEnumVariantArity[enumKt to varKt]
+                val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
                 if (enumKt.isNotEmpty() && emitter.isGenericUnitEnumVariant("$enumKt.$varKt")) return "$joined()"
             }
@@ -2147,10 +2362,10 @@ private class ExprPathResolutionEmitter(
         }
         val joined = fullParts.joinToString(".")
         if (!asCallee && fullParts.size >= 2) {
-            if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase() && !emitter.isScreamingSnakeIdent(lastRaw)) {
+            if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase()) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val varKt = rustTypeIdentToKotlin(lastRaw)
-                val arity = inspector.tupleEnumVariantArity[enumKt to varKt]
+                val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
             }
             val validStaticOwner =
@@ -2188,7 +2403,7 @@ private class ExprPathResolutionEmitter(
             when {
                 rawIdent == "self" -> scopeBuilder.resolveLocalKotlinName("self") ?: "this"
                 rawIdent == "Self" -> selfBase ?: "Self"
-                isSingleSegment && isLast && arguments is PathArguments.None && !asCallee && localKotlinName != null -> localKotlinName
+                isSingleSegment && isLast && arguments is PathArguments.None && localKotlinName != null -> localKotlinName
                 isLast && emitter.isScreamingSnakeIdent(rawIdent) ->
                     if (cleanIdent in inspector.declaredTopLevelFnRawNames ||
                         (asCallee && cleanIdent !in inspector.declaredConstNames && cleanIdent !in inspector.declaredTypeNames)
@@ -2213,6 +2428,11 @@ private class ExprPathResolutionEmitter(
                                     .firstOrNull { it.endsWith(".$ktSym") && '.' in it }
                                     ?.substringBeforeLast('.')
                         if (ownerEnum != null && ownerEnum !in emitter.activeTypeParamNames) "$ownerEnum.$ktSym" else ktSym
+                    } else if (isSingleSegment &&
+                        emitter.activeBlockEnumGlobOwners.isNotEmpty() &&
+                        (ktSym !in inspector.declaredTypeNames || asCallee || arguments !is PathArguments.None)
+                    ) {
+                        emitter.findActiveBlockEnumGlobOwner(ktSym)?.let { blockOwner -> "$blockOwner.$ktSym" } ?: ktSym
                     } else {
                         ktSym
                     }
@@ -2283,6 +2503,75 @@ private class ExprPathResolutionEmitter(
                 base
             }
         val typeArgs = if (isLast) renderAngleTypeArgs(arguments, rawIdent) else ""
+        if (!asCallee &&
+            isLast &&
+            arguments is PathArguments.AngleBracketed &&
+            !rawIdent.first().isUpperCase() &&
+            !rawIdent.first().isDigit()
+        ) {
+            val fnSpec = emitter.resolveFnGenericLiftingSpec(resolvedBase)
+            if (fnSpec != null) {
+                val explicitArgs = arguments.args.toList()
+                val explicitTypeArgs = explicitArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
+                val fullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
+                val sameFileFn = emitter.sameFileUniqueTopFn(rawIdent)
+                val typedInputs =
+                    sameFileFn
+                        ?.sig
+                        ?.inputs
+                        ?.toList()
+                        ?.filterIsInstance<FnArg.Typed>()
+                        .orEmpty()
+                val lambdaParams =
+                    (0 until fnSpec.valueArity).map { idx ->
+                        val paramTy =
+                            typedInputs
+                                .getOrNull(idx)
+                                ?.patType
+                                ?.ty
+                                ?.let { emitter.renderType(it, selfTypeName) }
+                        if (paramTy != null) "arg$idx: $paramTy" else "arg$idx"
+                    }
+                val lambdaCallArgs = (0 until fnSpec.valueArity).map { "arg$it" }
+                val extraArgs =
+                    if (sameFileFn != null) {
+                        val constArgs =
+                            explicitArgs.mapNotNull { arg ->
+                                when (arg) {
+                                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                    is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
+                                    else -> null
+                                }
+                            }
+                        val layoutArgs =
+                            CoreIntrinsicLowering.resolveCalleeTypeLayoutArgs(
+                                calleeSig = sameFileFn.sig,
+                                calleeBlock = sameFileFn.block,
+                                explicitTypes = explicitTypeArgs,
+                                callArgsList = emptyList(),
+                                selfTypeName = selfTypeName,
+                                emitter = emitter,
+                            )
+                        val witnessArgs =
+                            emitter.resolveForwardedWitnessArgsForSignature(
+                                calleeSig = sameFileFn.sig,
+                                calleeBlock = sameFileFn.block,
+                                explicitTypeArgs = explicitTypeArgs,
+                                renderedExistingArgs = lambdaCallArgs,
+                                selfTypeName = selfTypeName,
+                            )
+                        constArgs + layoutArgs + witnessArgs
+                    } else {
+                        emptyList()
+                    }
+                val allCallArgs = (lambdaCallArgs + extraArgs).joinToString(", ")
+                return if (lambdaParams.isEmpty()) {
+                    "{ $resolvedBase$fullTypeArgs($allCallArgs) }"
+                } else {
+                    "{ ${lambdaParams.joinToString(", ")} -> $resolvedBase$fullTypeArgs($allCallArgs) }"
+                }
+            }
+        }
         return "$resolvedBase$typeArgs"
     }
 
@@ -2292,6 +2581,36 @@ private class ExprPathResolutionEmitter(
     ): String? {
         if (hasTrailingArgs || rawSegNames.isEmpty()) return null
         if (rawSegNames.size == 1 && scopeBuilder.resolveLocalKotlinName(rawSegNames[0]) != null) return null
+        if (rawSegNames.size == 2 && rawSegNames[0] == "Self" && (rawSegNames[1] == "MIN" || rawSegNames[1] == "MAX")) {
+            val selfParsed = selfTypeName?.asKotlinRenderedType()
+            if (selfParsed?.simpleName == "NonZero" && selfParsed.typeArgs.size == 2) {
+                val prim = selfParsed.typeArgs[0].trim()
+                val inner = selfParsed.typeArgs[1].trim()
+                val constName = rawSegNames[1]
+                val valExpr =
+                    when (prim) {
+                        "UByte" -> if (constName == "MIN") "1u.toUByte()" else "UByte.MAX_VALUE"
+                        "UShort" -> if (constName == "MIN") "1u.toUShort()" else "UShort.MAX_VALUE"
+                        "UInt" -> if (constName == "MIN") "1u" else "UInt.MAX_VALUE"
+                        "ULong" -> if (constName == "MIN") "1uL" else "ULong.MAX_VALUE"
+                        "U128" -> if (constName == "MIN") "U128.ONE" else "U128.MAX_VALUE"
+                        "Byte" -> if (constName == "MIN") "Byte.MIN_VALUE" else "Byte.MAX_VALUE"
+                        "Short" -> if (constName == "MIN") "Short.MIN_VALUE" else "Short.MAX_VALUE"
+                        "Int" ->
+                            when {
+                                inner == "NonZeroUsizeInner" && constName == "MIN" -> "1"
+                                constName == "MIN" -> "Int.MIN_VALUE"
+                                else -> "Int.MAX_VALUE"
+                            }
+                        "Long" -> if (constName == "MIN") "Long.MIN_VALUE" else "Long.MAX_VALUE"
+                        "I128" -> if (constName == "MIN") "I128.MIN_VALUE" else "I128.MAX_VALUE"
+                        else -> null
+                    }
+                if (valExpr != null) {
+                    return "NonZero.newUnchecked<$inner, $prim>($valExpr)"
+                }
+            }
+        }
         val mappedSelfSegs =
             when {
                 rawSegNames.size == 2 && rawSegNames[0] == "Self" && selfBase != null -> {
@@ -2328,6 +2647,15 @@ private class ExprPathResolutionEmitter(
         if (norm.size == 2) {
             val prim = norm[0]
             val c = norm[1]
+            if (prim == "char" && !headerContext.scalarChar) {
+                when (c) {
+                    "MIN" -> return "Char.MIN_VALUE"
+                    "MAX" -> return "Char.MAX_VALUE"
+                    "REPLACEMENT_CHARACTER" -> return "'\\uFFFD'"
+                    "MAX_LEN_UTF8" -> return "4"
+                    "MAX_LEN_UTF16" -> return "2"
+                }
+            }
             if (prim == "f32") {
                 val f32Name = emitter.kotlinF32TypeName()
                 return activeRules().templates("f32AssocConstTemplates")[c]?.render { if (it == "typeName") f32Name else null }
@@ -2479,6 +2807,7 @@ private class ExprPathResolutionEmitter(
         val directKey = "$enumKt.$varKt"
         if (directKey in headerContext.crateEnumVariantTypeArity ||
             directKey in headerContext.externalEnumVariantTypeArity ||
+            directKey in headerContext.crateEnumVariantTupleFieldTypes ||
             directKey in inspector.enumVariantFieldTypes ||
             (enumKt to varKt) in inspector.tupleEnumVariantArity ||
             (enumKt in inspector.enumTypeNames && varKt in inspector.enumVariantSimpleNames)
@@ -2488,11 +2817,19 @@ private class ExprPathResolutionEmitter(
         emitter.importedSimpleNameToPkg[enumKt]?.let { pkg ->
             val ns = emitter.currentNamespacePrefix()
             val sub = if (ns != null && pkg.startsWith("$ns.")) pkg.removePrefix("$ns.") else pkg.substringAfterLast('.')
-            if (sub.isNotEmpty() && "$sub.$directKey" in headerContext.crateEnumVariantTypeArity) {
+            if (sub.isNotEmpty() &&
+                (
+                    "$sub.$directKey" in headerContext.crateEnumVariantTypeArity ||
+                        "$sub.$directKey" in headerContext.crateEnumVariantTupleFieldTypes
+                )
+            ) {
                 return true
             }
         }
-        return emitter.scopedAbiKeysForRenderedType(enumKt).any { "$it.$varKt" in headerContext.crateEnumVariantTypeArity }
+        return emitter.scopedAbiKeysForRenderedType(enumKt).any {
+            "$it.$varKt" in headerContext.crateEnumVariantTypeArity ||
+                "$it.$varKt" in headerContext.crateEnumVariantTupleFieldTypes
+        }
     }
 
     companion object {

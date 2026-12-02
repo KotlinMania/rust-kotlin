@@ -37,7 +37,7 @@ internal fun translateRustSourceToKotlinArtifacts(
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext "" to emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
         val flattenedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile
@@ -97,6 +97,7 @@ internal class KotlinJ2KEmitter(
     internal val sharedDeclaredTypeNames: MutableSet<String>? = null,
     internal val sharedSamNamesByShape: MutableMap<String, String>? = null,
     internal val sharedSamDefaultsByName: MutableMap<String, String>? = null,
+    internal val sharedSamFnPtrByName: MutableMap<String, SynType.FnPtr>? = null,
     internal val itemEmitterRegistry: RustItemEmitterRegistry = RustItemEmitterRegistry.Default,
 ) {
     internal val inspector =
@@ -160,6 +161,7 @@ internal class KotlinJ2KEmitter(
     internal val synthesizedSamDeclarations = linkedMapOf<String, String>()
     internal val synthesizedSamNamesByShape = sharedSamNamesByShape ?: linkedMapOf<String, String>()
     internal val synthesizedSamDefaultsByName = sharedSamDefaultsByName ?: linkedMapOf<String, String>()
+    internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
@@ -168,20 +170,24 @@ internal class KotlinJ2KEmitter(
     internal var callArgumentNestingDepth: Int = 0
     internal var activeLocalBlockItems: List<Item> = emptyList()
     internal var activeEnclosingEnumVariantNames: Set<String> = emptySet()
+    internal var inTopLevelExtensionImpl: Boolean = false
     internal var activeLocalForeignFnRenames: Map<String, String> = emptyMap()
     internal var renamedTypeParamIdentifiers: Map<String, String> = emptyMap()
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
+    internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
     internal var currentAttachedImplTraitPath: Path? = null
     internal var currentAttachedImplIsRefSelf: Boolean = false
     internal var currentStandaloneImplTraitPath: Path? = null
     internal var currentStandaloneImplSelfSynType: SynType? = null
+    internal var currentStandaloneImplReceiverlessFnTargets: Map<String, String> = emptyMap()
     internal var currentBoundedTypeName: String? = null
     internal var substitutedTypeParamTypes: Map<String, String> = emptyMap()
     internal var currentIntoSubstitutedTypeParams: Set<String> = emptySet()
     internal var currentIntoSubstitutedParams: Set<String> = emptySet()
     internal var activeGuardBindingSubstitutions: Map<String, String> = emptyMap()
+    internal var activeBlockEnumGlobOwners: List<String> = emptyList()
     internal var activeTypeParamNames: Set<String> = emptySet()
     internal var currentSamNameHint: String? = null
     internal var currentEnclosingFunctionName: String? = null
@@ -192,16 +198,27 @@ internal class KotlinJ2KEmitter(
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
+    internal var currentLocalClosureParamSynTypes: Map<String, List<SynType?>> = emptyMap()
+    internal var currentClosureInferredParamTypes: Map<Int, String> = emptyMap()
+    internal var currentClosureExpectedParamTypes: Map<Int, String> = emptyMap()
+    internal var currentClosureExpectedReturnType: String? = null
     internal var currentSourceParameterTypes: Map<String, SynType> = emptyMap()
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
     internal var currentWitnessedTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentTypeParamTraitBounds: Map<String, Set<String>> = emptyMap()
+    internal var currentTypeParamAssocBindings: Map<String, Map<String, SynType>> = emptyMap()
+    internal var currentTypeParamBoundTraitPaths: Map<String, List<Path>> = emptyMap()
+    internal var currentEnclosingTraitDecl: Item.Trait? = null
     internal var currentStructOverrideMethodNames: Set<String> = emptySet()
     internal var currentAttachedStructSuperTraitBaseNames: Set<String> = emptySet()
+    internal var currentStructAbstractConstSpecs: Map<String, String> = emptyMap()
+    internal var currentStructAbstractReceiverlessFnNames: Set<String> = emptySet()
     internal var currentAttachedImplIsObjectOwner: Boolean = false
     internal var inTraitDefaultMethodBody: Boolean = false
+    internal var currentTraitSelfTypeParam: String? = null
+    internal var currentTraitDefaultMethodNeedsUncheckedCastSuppress: Boolean = false
     internal var currentTraitMethodRawNames: Set<String> = emptySet()
     internal var currentModPathPrefix: List<String> = emptyList()
     internal var currentHasherStateParam: String? = null
@@ -209,8 +226,10 @@ internal class KotlinJ2KEmitter(
     internal var currentSmartCastNonNullLocals: Set<String> = emptySet()
     internal var currentExpectedNumericKind: NumericKind? = null
     internal var currentFunctionParamNumericKinds: Map<String, List<NumericKind?>> = emptyMap()
+    internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
     internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
+    internal var currentLoopBreakLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
     internal var currentClosureSingleParamType: String? = null
     internal var closureLabelCounter: Int = 0
@@ -283,8 +302,36 @@ internal class KotlinJ2KEmitter(
             if (item is Item.Impl && !shouldOmitItemForUnportedQuickcheckOrRand(item)) {
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
-                    localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
-                    continue
+                    val ownerGenerics = inspector.attachableGenericsByName[ownerType]
+                    val extraConstrainedInherentInstanceImpl =
+                        item.traitPath == null &&
+                            ownerGenerics != null &&
+                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath) &&
+                            item.items.all { it !is ImplItem.Fn || it.sig.hasSelfReceiver() }
+                    if (!extraConstrainedInherentInstanceImpl) {
+                        val (promotedFns, keptItems) =
+                            if (item.traitPath == null && ownerGenerics != null) {
+                                val ownerTpNames = collectGenericTypeParamNames(ownerGenerics).toSet()
+                                item.items.partition { member ->
+                                    member is ImplItem.Fn &&
+                                        !implItemHasDocOnlyCfg(member) &&
+                                        member.sig.hasSelfReceiver() &&
+                                        fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames)
+                                }
+                            } else {
+                                emptyList<ImplItem>() to item.items.toList()
+                            }
+                        if (promotedFns.isEmpty()) {
+                            localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item)
+                            continue
+                        } else {
+                            if (keptItems.isNotEmpty()) {
+                                localTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(item.copy(items = keptItems))
+                            }
+                            standaloneItems += item.copy(items = promotedFns)
+                            continue
+                        }
+                    }
                 }
             }
             standaloneItems += item
@@ -308,7 +355,10 @@ internal class KotlinJ2KEmitter(
         for (item in standaloneItems) {
             if (item is Item.Impl) {
                 val traitKt = item.traitPath?.path?.lastKotlinTypeName() ?: continue
-                val selfDesc = describeSynTypeForDisambiguation(item.selfType)
+                val selfDesc =
+                    withGenericParamScope(item.generics) {
+                        describeSynTypeForDisambiguation(item.selfType)
+                    }
                 if (traitKt.isNotEmpty() && selfDesc.isNotEmpty()) {
                     standaloneTraitImplKeys += (traitKt to selfDesc)
                 }
@@ -501,7 +551,13 @@ internal class KotlinJ2KEmitter(
                 assocName !in implementedOrImportedTraitNames &&
                 assocName !in KOTLIN_STDLIB_SHADOWED_IMPORTS
             ) {
-                val targetType = renderType(assocDecl.ty, selfTypeName = null)
+                val targetType =
+                    renderTypeAliasRhs(
+                        rawIdent = assocName,
+                        ktName = assocName,
+                        ty = assocDecl.ty,
+                        hasTypeParams = assocDecl.generics.kotlinTypeParamNames().isNotEmpty(),
+                    )
                 if (targetType.isEmpty() || targetType == assocName) continue
                 val candidateParams = assocDecl.generics.kotlinTypeParamNames().distinct()
                 val strippedTarget = targetType.trim().removeSuffix("?")
@@ -586,7 +642,8 @@ internal class KotlinJ2KEmitter(
         selfTy: SynType,
         generics: Generics,
         scopeItems: List<Item> = file.items,
-    ): String? = ownerMatcher.extractDirectOwnerTypeName(selfTy, generics, scopeItems)
+        allowOmittedTrailingDefaults: Boolean = false,
+    ): String? = ownerMatcher.extractDirectOwnerTypeName(selfTy, generics, scopeItems, allowOmittedTrailingDefaults)
 
     internal fun extractAttachableDirectOwnerTypeName(
         impl: Item.Impl,
@@ -836,7 +893,7 @@ private class FileFunctionNumericParamIndexer(
         }
         val implTraitsByOwner = linkedMapOf<String, MutableSet<String>>()
         for (item in implScanItems) {
-            if (item is Item.Impl && item.generics.params.isEmpty() && !itemHasDocOnlyCfg(item)) {
+            if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
                 val ownerType = emitter.extractDirectOwnerTypeName(item.selfType, item.generics) ?: continue
                 val traitKt = item.traitPath?.path?.lastKotlinTypeName()
                 if (traitKt != null) {
@@ -895,6 +952,12 @@ private class FileFunctionNumericParamIndexer(
                 }
             }
         }
+        for ((variantKey, fieldSynTys) in inspector.enumVariantFieldTypes) {
+            val kinds = fieldSynTys.map { emitter.resolveNumericKind(emitter.renderType(it, null)) }
+            if (kinds.any { it != null }) {
+                topLevelFnParamKinds.recordOverloadable(variantKey, kinds)
+            }
+        }
         for ((crateFnKey, kindCodes) in headerContext.crateFnParamNumericKinds) {
             if (crateFnKey !in topLevelFnParamKinds) {
                 topLevelFnParamKinds[crateFnKey] =
@@ -905,6 +968,7 @@ private class FileFunctionNumericParamIndexer(
             topLevelFnParamKinds.entries
                 .mapNotNull { (k, v) -> v?.let { k to it } }
                 .toMap()
+        emitter.currentFunctionParamPointerKinds = headerContext.crateFnParamPointerKinds
         return topLevelFnParamKinds.keys.toSet()
     }
 
@@ -937,8 +1001,34 @@ private class KotlinFileImportSynthesizer(
     ): List<String> {
         val useImportLines =
             inspector.allUseItems
-                .flatMap { emitter.renderItemUse(it, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines() }
-                .map(String::trim)
+                .flatMap { useItem ->
+                    val renderedLines = emitter.renderItemUse(useItem, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines()
+                    if (useItem in inspector.blockLocalUseItems) {
+                        renderedLines.mapNotNull { line ->
+                            val trimmed = line.trim()
+                            if (trimmed.endsWith(".*")) {
+                                val target = trimmed.removePrefix("import ").removeSuffix(".*").trim()
+                                val ownerSeg = target.substringAfterLast('.')
+                                if (ownerSeg.firstOrNull()?.isUpperCase() == true) {
+                                    val ownerPkg = target.substringBeforeLast('.', missingDelimiterValue = "")
+                                    if ((headerContext.packageName != null && ownerPkg == headerContext.packageName) ||
+                                        ownerSeg in inspector.declaredTypeNames
+                                    ) {
+                                        null
+                                    } else {
+                                        "import $target"
+                                    }
+                                } else {
+                                    trimmed
+                                }
+                            } else {
+                                trimmed
+                            }
+                        }
+                    } else {
+                        renderedLines
+                    }
+                }.map(String::trim)
                 .filter(String::isNotEmpty)
 
         val extraImports = mutableListOf<String>()
@@ -1243,7 +1333,7 @@ private class KotlinFileImportSynthesizer(
             }
         }
         if (emitter.aliasedUnderlyingSelfCalls.isNotEmpty()) {
-            val fallbackPkg = projNs ?: headerContext.packageName.nonBlankNormalizedNs()
+            val fallbackPkg = headerContext.packageName.nonBlankNormalizedNs() ?: projNs
             for ((aliasKt, targetSpec) in emitter.aliasedUnderlyingSelfCalls) {
                 val fqcn = if ('.' in targetSpec) targetSpec else fallbackPkg?.let { "$it.$targetSpec" }
                 if (fqcn != null) {
@@ -1268,8 +1358,32 @@ private class KotlinFileImportSynthesizer(
     private companion object {
         val EXPERIMENTAL_INFIX_BITWISE_OPS = listOf("and", "or", "xor")
         val OVERLOADABLE_CORE_SUBPKGS =
-            setOf("ptr", "ptr.constptr", "ptr.mutptr", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
+            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }
+}
+
+private fun KotlinJ2KEmitter.fnWhereClauseConstrainsOwnerTypeParams(
+    sig: Signature,
+    ownerTpNames: Set<String>,
+): Boolean {
+    if (ownerTpNames.isEmpty()) return false
+    val fnOwnTpNames = collectGenericTypeParamNames(sig.generics).toSet()
+    return sig.generics.whereClause
+        ?.predicates
+        ?.toList()
+        .orEmpty()
+        .any { pred ->
+            if (pred !is WherePredicate.TypePredicate) return@any false
+            val seg = unwrapSynType(pred.boundedTy).unqualifiedPath()?.singleSegment() ?: return@any false
+            val tpKt = rustTypeIdentToKotlin(seg.ident.toString())
+            if (tpKt !in ownerTpNames || tpKt in fnOwnTpNames) return@any false
+            pred.bounds.toList().any { bound ->
+                bound is TypeParamBound.Trait &&
+                    bound.maybe == null &&
+                    bound.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
+                    !isImplicitStdlibSupertraitPath(bound.path)
+            }
+        }
 }
 
 private class BlanketImplAndOwnerMatcher(
@@ -1281,16 +1395,17 @@ private class BlanketImplAndOwnerMatcher(
         selfTy: SynType,
         generics: Generics,
         scopeItems: List<Item>,
+        allowOmittedTrailingDefaults: Boolean = false,
     ): String? {
         val typeParamNames = generics.kotlinTypeParamNames().toSet()
         return when (val unwrapped = unwrapSynType(selfTy)) {
-            is SynType.Reference -> extractDirectOwnerTypeName(unwrapped.elem, generics, scopeItems)
+            is SynType.Reference -> extractDirectOwnerTypeName(unwrapped.elem, generics, scopeItems, allowOmittedTrailingDefaults)
             is SynType.Path -> {
                 val seg = unwrapped.unqualifiedPath()?.singleSegment() ?: return null
                 val rawSeg = seg.ident.toString()
                 if (rawSeg == "Box" && "Box" !in inspector.declaredTypeNames) {
                     val innerTy = seg.arguments.firstAngleTypeArg() ?: return null
-                    return extractDirectOwnerTypeName(innerTy, generics, scopeItems)
+                    return extractDirectOwnerTypeName(innerTy, generics, scopeItems, allowOmittedTrailingDefaults)
                 }
                 if (rawSeg in PRIMITIVE_TYPE_NAMES) return null
                 val name = rustTypeIdentToKotlin(rawSeg)
@@ -1298,7 +1413,7 @@ private class BlanketImplAndOwnerMatcher(
                     findDeclGenericsForOwner(scopeItems) { it == rawSeg }
                         ?: findDeclGenericsForOwner(emitter.file.items) { it == rawSeg }
                 if (declarationGenerics != null &&
-                    !matchesUnspecializedOwnerGenerics(seg.arguments, declarationGenerics)
+                    !matchesUnspecializedOwnerGenerics(seg.arguments, declarationGenerics, allowOmittedTrailingDefaults)
                 ) {
                     return null
                 }
@@ -1312,7 +1427,19 @@ private class BlanketImplAndOwnerMatcher(
         impl: Item.Impl,
         scopeItems: List<Item>,
     ): String? {
-        val ownerType = extractDirectOwnerTypeName(impl.selfType, impl.generics, scopeItems) ?: return null
+        val isReceiverlessInherentImpl =
+            impl.traitPath == null &&
+                impl.items.isNotEmpty() &&
+                impl.items.none { item ->
+                    item is ImplItem.Fn && item.sig.inputs.any { it is FnArg.Receiver }
+                }
+        val ownerType =
+            extractDirectOwnerTypeName(
+                selfTy = impl.selfType,
+                generics = impl.generics,
+                scopeItems = scopeItems,
+                allowOmittedTrailingDefaults = isReceiverlessInherentImpl,
+            ) ?: return null
         val ownerDeclGenerics =
             findDeclGenericsForOwner(scopeItems) { rustTypeIdentToKotlin(it) == ownerType }
                 ?: findDeclGenericsForOwner(emitter.file.items) { rustTypeIdentToKotlin(it) == ownerType }
@@ -1321,10 +1448,17 @@ private class BlanketImplAndOwnerMatcher(
         if (emitter.collectGenericTypeParamNames(impl.generics).any { it !in ownerTypeParamNames }) {
             return null
         }
-        if (impl.traitPath != null &&
+        val hasExtraBounds =
             declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, emitter::isImplicitStdlibSupertraitPath)
-        ) {
-            return null
+        if (hasExtraBounds) {
+            if (impl.traitPath != null) return null
+            val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)
+            if (activeImplItems.none { it is ImplItem.Const } &&
+                activeImplItems.any { it is ImplItem.Fn } &&
+                activeImplItems.filterIsInstance<ImplItem.Fn>().all { it.sig.hasSelfReceiver() }
+            ) {
+                return null
+            }
         }
         return ownerType
     }

@@ -55,6 +55,8 @@ internal class ScopeNames(
      * Indexed by LocalSlotId, values are variable names.
      */
     val used: MutableList<String> = mutableListOf(),
+    /** Kotlin identifier names bound in this scope to prevent shadowing collisions across aliases/const-generics. */
+    val usedKotlinNames: MutableList<String> = mutableListOf(),
     /** The names that are currently visible in this scope. */
     val mp: MutableMap<String, Pair<LocalSlotIdCapturedOrNot, BindingId>> = linkedMapOf(),
     /** Slots to copy from the parent. */
@@ -400,13 +402,25 @@ internal class ModuleScopeBuilder(
         assignCount: AssignCount = AssignCount.AtMostOnce,
     ): Binding {
         val currentScope = scopeData.mutScope(topScopeId())
-        val occurrenceCount = (1 until locals.size).sumOf { level -> scopeAtLevel(level).used.count { it == rawName } }
-        val emittedKotlinName =
+        val activeRange = if (locals.size > 1) (1 until locals.size) else (0 until 1)
+        val occurrenceCount = activeRange.sumOf { level -> scopeAtLevel(level).used.count { it == rawName } }
+        fun isUsedKotlinName(candidate: String): Boolean =
+            activeRange.any { level -> candidate in scopeAtLevel(level).usedKotlinNames }
+        var emittedKotlinName =
             if (occurrenceCount == 0) {
                 baseKotlinName
             } else {
                 "${baseKotlinName}$occurrenceCount"
             }
+        if (isUsedKotlinName(emittedKotlinName)) {
+            var suffix = maxOf(occurrenceCount, 1)
+            emittedKotlinName = "${baseKotlinName}$suffix"
+            while (isUsedKotlinName(emittedKotlinName)) {
+                suffix++
+                emittedKotlinName = "${baseKotlinName}$suffix"
+            }
+        }
+        currentScope.usedKotlinNames += emittedKotlinName
         val (bindingId, binding) =
             scopeData.newBinding(
                 name = rawName,

@@ -501,7 +501,10 @@ public object StructLayoutComputer {
         val memPkg = "$coreNs.mem"
         val unwrappedRaw = emitter.unwrapPaddingSynType(rawType)
         val resolved = emitter.resolveLayoutType(unwrappedRaw, emptyMap())
-        if (resolved is SynType.Tuple && resolved.elems.isEmpty() && cleanRenderedKt == "Unit") {
+        val isPhantomUnit =
+            cleanRenderedKt == "Unit" &&
+                resolved.unqualifiedPath()?.lastCleanIdent() in setOf("PhantomData", "PhantomPinned")
+        if ((resolved is SynType.Tuple && resolved.elems.isEmpty() && cleanRenderedKt == "Unit") || isPhantomUnit) {
             val primitiveLayoutsRef = qualOrImportMemSymbol("PrimitiveLayouts", memPkg, emitter)
             return FieldLayoutSpec(0L, 1L, "0L", "1L", "$primitiveLayoutsRef.UNIT")
         }
@@ -578,6 +581,9 @@ public object StructLayoutComputer {
         val targetLeaf = path.lastCleanIdent() ?: return null
         scalarLayoutSpec(targetLeaf, cleanRenderedKt, ptrBytes, memPkg, emitter)?.let { return it }
         val targetKt = rustTypeIdentToKotlin(targetLeaf)
+        if (emitter.isOpaqueFfiHandleType(targetKt)) {
+            return FieldLayoutSpec(0L, 1L, "0L", "1L", "$cleanRenderedKt.typeLayout()")
+        }
         val nestedDecl = emitter.sameFileUniqueSimpleStruct(targetKt)
         if (nestedDecl != null &&
             nestedDecl.generics.params.none { it is GenericParam.TypeParam } &&
@@ -788,6 +794,33 @@ public object StructLayoutComputer {
         sb.append("$indent        }")
         return sb.toString()
     }
+
+    internal fun renderOpaqueHandleTypeLayoutMethod(
+        structKotlinName: String,
+        selfTypeWithGenerics: String,
+        coreNamespace: String,
+        indent: String,
+        emitter: KotlinJ2KEmitter? = null,
+    ): String {
+        val memPkg = "$coreNamespace.mem"
+        val typeLayoutRef =
+            if (emitter != null) {
+                qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
+            } else {
+                "$memPkg.TypeLayout"
+            }
+        return buildString {
+            append("$indent    public fun typeLayout(): $typeLayoutRef<$selfTypeWithGenerics> =\n")
+            append("$indent        object : $typeLayoutRef<$selfTypeWithGenerics> {\n")
+            append("$indent            override val alignBytes: Long = 1L\n")
+            append("$indent            override val sizeBytes: Long = 0L\n")
+            append("$indent            override fun readNative(addr: Long): $selfTypeWithGenerics = $structKotlinName(MutPtr(addr))\n")
+            append("$indent            override fun writeNative(addr: Long, value: $selfTypeWithGenerics) {}\n")
+            append("$indent            override fun readBytes(buf: ByteArray, offset: Int): $selfTypeWithGenerics = $structKotlinName(MutPtr(0L))\n")
+            append("$indent            override fun writeBytes(buf: ByteArray, offset: Int, value: $selfTypeWithGenerics) {}\n")
+            append("$indent        }")
+        }
+    }
 }
 
 private val KNOWN_STDLIB_FIRST_TYPE_LAYOUT_FUNCTIONS: Set<String>
@@ -823,7 +856,22 @@ internal fun KotlinJ2KEmitter.computeRequiredTypeLayoutParameters(
                 if (raw !in this) add(raw)
             }
         }
-    if (rawTypeParams.isEmpty()) return emptyList()
+    val traitSelfAssocKtSet =
+        selfTypeName
+            ?.headKotlinTypePath()
+            ?.takeIf { it in inspector.declaredTraitsByName }
+            ?.let(::lookupTraitDefaultlessAssocTypes)
+            .orEmpty()
+    val liftedAssocKtSet =
+        (
+            liftDefaultlessAssocTypesFromBounds(
+                combinedParams = ownerGenerics?.params?.toList().orEmpty() + sig.generics.params.toList(),
+                ownerWhere = ownerGenerics?.whereClause,
+                fnWhere = sig.generics.whereClause,
+            ).mapNotNull { it.substringBefore(':').trim().takeIf(String::isNotEmpty) } +
+                traitSelfAssocKtSet
+        ).toSet()
+    if (rawTypeParams.isEmpty() && liftedAssocKtSet.isEmpty()) return emptyList()
     val identStart = sig.ident.span().start()
     val cacheKey = "${selfTypeName.orEmpty()}::${sig.ident}@${identStart.line}:${identStart.column}"
     requiredTypeLayoutParamsCache[cacheKey]?.let { return it }
@@ -832,6 +880,8 @@ internal fun KotlinJ2KEmitter.computeRequiredTypeLayoutParameters(
             emitter = this,
             sig = sig,
             rawTypeParamSet = rawTypeParams.toSet(),
+            liftedAssocKtSet = liftedAssocKtSet,
+            isTraitOwner = traitSelfAssocKtSet.isNotEmpty(),
             cacheKey = cacheKey,
             visitingFnKeys = visitingFnKeys,
         ).analyze(block)
@@ -855,6 +905,8 @@ private class RequiredTypeLayoutAnalyzer(
     private val emitter: KotlinJ2KEmitter,
     private val sig: Signature,
     private val rawTypeParamSet: Set<String>,
+    private val liftedAssocKtSet: Set<String>,
+    private val isTraitOwner: Boolean,
     private val cacheKey: String,
     private val visitingFnKeys: Set<String>,
 ) : Visit() {
@@ -866,9 +918,33 @@ private class RequiredTypeLayoutAnalyzer(
     private val synTypeParamRecorder =
         object : Visit() {
             override fun visitTypePath(t: SynType.Path) {
-                if (t.qself == null && t.path.segments.size == 1) {
+                val segs = t.path.segments.toList()
+                if (t.qself == null && segs.size == 1) {
                     val raw = t.path.lastCleanIdent()
                     if (raw != null && raw in rawTypeParamSet) requiredRawParams += raw
+                } else if (t.qself == null && segs.size >= 2) {
+                    val firstRaw = segs[0].cleanIdent()
+                    val lastKt = segs.last().cleanIdent().let(::rustTypeIdentToKotlin)
+                    if ((firstRaw in rawTypeParamSet || (firstRaw == "Self" && isTraitOwner)) && lastKt in liftedAssocKtSet) {
+                        requiredRawParams += lastKt
+                    }
+                } else if (t.qself != null) {
+                    val qself = t.qself
+                    val qPath = if (qself != null) unwrapSynType(qself.ty) as? SynType.Path else null
+                    val qRaw =
+                        if (qPath != null && qPath.qself == null && qPath.path.segments.size == 1) {
+                            qPath.path.lastCleanIdent()
+                        } else {
+                            null
+                        }
+                    val lastKt = segs.lastOrNull()?.cleanIdent()?.let(::rustTypeIdentToKotlin)
+                    if (qRaw != null &&
+                        (qRaw in rawTypeParamSet || (qRaw == "Self" && isTraitOwner)) &&
+                        lastKt != null &&
+                        lastKt in liftedAssocKtSet
+                    ) {
+                        requiredRawParams += lastKt
+                    }
                 }
                 super.visitTypePath(t)
             }
@@ -967,7 +1043,60 @@ private class RequiredTypeLayoutAnalyzer(
                 recordRequiredFromSynType(SynType.Path(null, Path.from(segs[0].ident)))
             }
         }
+        val segs = e.path.segments.toList()
+        if (constIdent != null && constIdent !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(constIdent)) {
+            val qself = e.qself
+            val traitHint = if (qself != null && qself.position > 0) segs.getOrNull(qself.position - 1)?.cleanIdent() else null
+            val blanketSpec =
+                if (qself != null || (segs.size == 2 && segs[1].arguments is PathArguments.None)) {
+                    emitter.findBlanketTraitConstSpec(traitHint, constIdent)
+                } else {
+                    null
+                }
+            if (blanketSpec != null) {
+                val targetArg = qself?.ty ?: SynType.Path(null, Path.from(segs[0].ident))
+                inspectBlanketConstExpr(blanketSpec, targetArg)
+            }
+        }
+        if (e.qself == null && segs.size == 1 && segs[0].arguments is PathArguments.AngleBracketed) {
+            inspectSameFileCallee(segs[0].cleanIdent(), segs[0].arguments.angleTypeArgs())
+        }
         super.visitExprPath(e)
+    }
+
+    private fun recordLiftedAssocTarget(targetArgSyn: SynType, assocKt: String) {
+        val unwrapped = unwrapSynType(targetArgSyn)
+        if (unwrapped is SynType.Path && unwrapped.qself == null && unwrapped.path.segments.size == 1) {
+            val segIdent = unwrapped.path.lastCleanIdent()
+            if (segIdent != null &&
+                (segIdent in rawTypeParamSet || (segIdent == "Self" && isTraitOwner)) &&
+                assocKt in liftedAssocKtSet
+            ) {
+                requiredRawParams += assocKt
+                return
+            }
+        }
+        recordRequiredFromSynType(targetArgSyn)
+    }
+
+    private fun inspectBlanketConstExpr(spec: BlanketTraitConstSpec, targetArgSyn: SynType) {
+        val blanketKey = "blanket::${spec.helperFnName}"
+        if (blanketKey in visitingFnKeys) return
+        val (blanketSig, blanketBlock) = emitter.syntheticBlanketImplConstFn(spec)
+        val calleeReqs =
+            emitter.computeRequiredTypeLayoutParameters(
+                sig = blanketSig,
+                block = blanketBlock,
+                visitingFnKeys = visitingFnKeys + cacheKey + blanketKey,
+            )
+        for ((reqParamName, _) in calleeReqs) {
+            val calleeKtParam = reqParamName.removePrefix("typeLayout")
+            if (calleeKtParam == spec.selfTypeParamKt) {
+                recordRequiredFromSynType(targetArgSyn)
+            } else {
+                recordLiftedAssocTarget(targetArgSyn, calleeKtParam)
+            }
+        }
     }
 
     override fun visitExprCall(e: Expr.Call) {
@@ -1027,7 +1156,11 @@ private class RequiredTypeLayoutAnalyzer(
         for ((reqParamName, _) in calleeReqs) {
             val calleeKtParam = reqParamName.removePrefix("typeLayout")
             val paramIdx = calleeParams.indexOfFirst { rustTypeIdentToKotlin(it) == calleeKtParam }
-            if (paramIdx >= 0) explicitTypeArgs.getOrNull(paramIdx)?.let(::recordRequiredFromSynType)
+            if (paramIdx >= 0) {
+                explicitTypeArgs.getOrNull(paramIdx)?.let(::recordRequiredFromSynType)
+            } else if (calleeParams.size == 1 && explicitTypeArgs.size == 1) {
+                recordLiftedAssocTarget(explicitTypeArgs[0], calleeKtParam)
+            }
         }
     }
 }

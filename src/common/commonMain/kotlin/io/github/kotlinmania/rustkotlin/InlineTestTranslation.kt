@@ -84,7 +84,8 @@ internal fun renderInlineRustTests(
         }
     // This is still the same Rust file. Reuse its macro-expanded declarations for test-body type/import lowering,
     // without emitting product declarations a second time or resolving another source file.
-    val expandedFullFile = expandFileMacroRules(recognized.file, headerContext.crateMacroSources).file
+    val expandedFullFile =
+        expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources).file
     val previousSharedFile = TranslationSession.sharedModuleFile
     TranslationSession.sharedModuleFile = expandedFullFile
     val emitted =

@@ -63,6 +63,7 @@ internal fun FfiInteropCollector.renderJvmParamConversion(
     when {
         param.isDirectStringBridge(noStringConvEnabled) -> param.kotlinName
         bridgeDescriptorFor(param.bridgeKind).isPointerAddress -> renderPointerParamToLong(param)
+        param.bridgeKind == CAbiBridgeKind.BOOL -> renderBoolParamArg(param)
         param.bridgeKind == CAbiBridgeKind.I8 || param.bridgeKind == CAbiBridgeKind.U8 -> renderScalarParamArg(param, NumericKind.I8, "toByte")
         param.bridgeKind == CAbiBridgeKind.I16 || param.bridgeKind == CAbiBridgeKind.U16 -> renderScalarParamArg(param, NumericKind.I16, "toShort")
         param.bridgeKind == CAbiBridgeKind.I32 || param.bridgeKind == CAbiBridgeKind.U32 -> renderScalarParamArg(param, NumericKind.I32, "toInt")
@@ -417,6 +418,7 @@ internal fun FfiInteropCollector.renderJsOrWasmParamConversion(
     when {
         param.isDirectStringBridge(noStringConvEnabled) -> param.kotlinName
         bridgeDescriptorFor(param.bridgeKind).isPointerAddress -> "${renderPointerParamToLong(param)}.toString()"
+        param.bridgeKind == CAbiBridgeKind.BOOL -> renderBoolParamArg(param)
         param.bridgeKind == CAbiBridgeKind.I64 || param.bridgeKind == CAbiBridgeKind.U64 ->
             "${renderScalarParamArg(param, NumericKind.I64, "toLong")}.toString()"
         param.bridgeKind in listOf(CAbiBridgeKind.I8, CAbiBridgeKind.U8, CAbiBridgeKind.I16, CAbiBridgeKind.U16, CAbiBridgeKind.I32, CAbiBridgeKind.U32) ->

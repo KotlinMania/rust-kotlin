@@ -815,6 +815,7 @@ internal class DeclarativeTypePathPatternRule(
     val arity: Int?,
     val minArity: Int?,
     val unlessDeclared: Boolean,
+    val unlessDeclaredInCrate: Boolean,
     val anySegmentIn: Set<String>,
     val arg0Equals: String?,
     val action: DeclarativeReplacementAction,
@@ -824,11 +825,13 @@ internal class DeclarativeTypePathPatternRule(
         segmentIdents: List<String>,
         typeArgs: List<String>,
         declaredTypeNames: Set<String>,
+        crateDeclaredTypes: Set<String> = emptySet(),
         coreNs: String,
         onImport: (String) -> Unit,
     ): String? {
         if (rawName !in names) return null
         if (unlessDeclared && rawName in declaredTypeNames) return null
+        if (unlessDeclaredInCrate && (rawName in declaredTypeNames || rustTypeIdentToKotlin(rawName) in crateDeclaredTypes)) return null
         if (arity != null && typeArgs.size != arity) return null
         if (minArity != null && typeArgs.size < minArity) return null
         if (anySegmentIn.isNotEmpty() && segmentIdents.none { it in anySegmentIn }) return null
@@ -851,6 +854,7 @@ internal class DeclarativeTypePathPatternRule(
                 arity = node.optionalInt("arity"),
                 minArity = node.optionalInt("minArity"),
                 unlessDeclared = node.bool("unlessDeclared", default = false),
+                unlessDeclaredInCrate = node.bool("unlessDeclaredInCrate", default = false),
                 anySegmentIn = node.optionalWordSet("anySegmentIn"),
                 arg0Equals = node.optionalString("arg0Equals"),
                 action = DeclarativeReplacementAction.fromYaml(node),
@@ -1136,6 +1140,101 @@ internal class DeclarativeCoreImportRouteRule(
     }
 }
 
+internal class DeclarativeItemWrapperMacroRule(
+    val macros: Set<String>,
+    val mode: String,
+    val superAttr: String?,
+    val superCtorTemplate: YamlTemplate?,
+    val forceOpenClass: Boolean,
+) {
+    companion object {
+        fun fromYaml(node: YamlNode.Mapping): DeclarativeItemWrapperMacroRule =
+            DeclarativeItemWrapperMacroRule(
+                macros = node.wordSet("match"),
+                mode = node.optionalString("mode") ?: "unwrap_items",
+                superAttr = node.optionalString("superAttr"),
+                superCtorTemplate = node.optionalString("superCtorTemplate")?.let(YamlTemplate::compile),
+                forceOpenClass = node.bool("forceOpenClass", default = false),
+            )
+    }
+}
+
+internal class DeclarativeImplExternMethodMacroRule(
+    val macros: Set<String>,
+    val methodAttr: String,
+    val familyAttr: String?,
+    val optionalAttr: String?,
+    val initParamType: String,
+    val errorSelectorSuffix: String,
+    val runtimeCrate: String,
+    val runtimeSubpkg: String,
+    val instanceCallTemplate: YamlTemplate,
+    val instanceUnitCallTemplate: YamlTemplate,
+    val instanceErrorCallTemplate: YamlTemplate,
+    val classCallTemplate: YamlTemplate,
+    val classUnitCallTemplate: YamlTemplate,
+    val classErrorCallTemplate: YamlTemplate,
+    val initCallTemplate: YamlTemplate,
+    val initErrorCallTemplate: YamlTemplate,
+    val runtimeFunctions: Set<String>,
+) {
+    companion object {
+        fun fromYaml(node: YamlNode.Mapping): DeclarativeImplExternMethodMacroRule =
+            DeclarativeImplExternMethodMacroRule(
+                macros = node.wordSet("match"),
+                methodAttr = node.string("methodAttr"),
+                familyAttr = node.optionalString("familyAttr"),
+                optionalAttr = node.optionalString("optionalAttr"),
+                initParamType = node.string("initParamType"),
+                errorSelectorSuffix = node.string("errorSelectorSuffix"),
+                runtimeCrate = node.string("runtimeCrate"),
+                runtimeSubpkg = node.string("runtimeSubpkg"),
+                instanceCallTemplate = YamlTemplate.compile(node.string("instanceCallTemplate")),
+                instanceUnitCallTemplate = YamlTemplate.compile(node.string("instanceUnitCallTemplate")),
+                instanceErrorCallTemplate = YamlTemplate.compile(node.string("instanceErrorCallTemplate")),
+                classCallTemplate = YamlTemplate.compile(node.string("classCallTemplate")),
+                classUnitCallTemplate = YamlTemplate.compile(node.string("classUnitCallTemplate")),
+                classErrorCallTemplate = YamlTemplate.compile(node.string("classErrorCallTemplate")),
+                initCallTemplate = YamlTemplate.compile(node.string("initCallTemplate")),
+                initErrorCallTemplate = YamlTemplate.compile(node.string("initErrorCallTemplate")),
+                runtimeFunctions = node.optionalWordSet("runtimeFunctions"),
+            )
+    }
+}
+
+internal class DeclarativeExprExternDispatchMacroRule(
+    val macros: Set<String>,
+    val mode: String,
+    val runtimeCrate: String,
+    val runtimeSubpkg: String,
+    val callTemplate: YamlTemplate?,
+    val typedCallTemplate: YamlTemplate?,
+    val untypedCallTemplate: YamlTemplate?,
+    val unitCallTemplate: YamlTemplate?,
+    val superTypedCallTemplate: YamlTemplate?,
+    val superUntypedCallTemplate: YamlTemplate?,
+    val superUnitCallTemplate: YamlTemplate?,
+    val runtimeFunctions: Set<String>,
+) {
+    companion object {
+        fun fromYaml(node: YamlNode.Mapping): DeclarativeExprExternDispatchMacroRule =
+            DeclarativeExprExternDispatchMacroRule(
+                macros = node.wordSet("match"),
+                mode = node.string("mode"),
+                runtimeCrate = node.string("runtimeCrate"),
+                runtimeSubpkg = node.string("runtimeSubpkg"),
+                callTemplate = node.optionalString("callTemplate")?.let(YamlTemplate::compile),
+                typedCallTemplate = node.optionalString("typedCallTemplate")?.let(YamlTemplate::compile),
+                untypedCallTemplate = node.optionalString("untypedCallTemplate")?.let(YamlTemplate::compile),
+                unitCallTemplate = node.optionalString("unitCallTemplate")?.let(YamlTemplate::compile),
+                superTypedCallTemplate = node.optionalString("superTypedCallTemplate")?.let(YamlTemplate::compile),
+                superUntypedCallTemplate = node.optionalString("superUntypedCallTemplate")?.let(YamlTemplate::compile),
+                superUnitCallTemplate = node.optionalString("superUnitCallTemplate")?.let(YamlTemplate::compile),
+                runtimeFunctions = node.optionalWordSet("runtimeFunctions"),
+            )
+    }
+}
+
 internal fun activeRules(): RuntimeRuleRegistry =
     TranslationSession.activeRuleRegistryOverride ?: RuntimeRuleRegistry.default()
 
@@ -1297,6 +1396,58 @@ internal class RuntimeRuleRegistry(
         for (node in mappings("macroCallPatternRules")) {
             val rule = DeclarativeMacroPatternRule.fromYaml(node)
             for (name in rule.macros) out.getOrPut(name) { ArrayList() }.add(rule)
+        }
+        out
+    }
+
+    val itemWrapperMacroRules: List<DeclarativeItemWrapperMacroRule> by lazy {
+        if ("itemWrapperMacros" !in root.entries) {
+            emptyList()
+        } else {
+            mappings("itemWrapperMacros").map(DeclarativeItemWrapperMacroRule::fromYaml)
+        }
+    }
+
+    val itemWrapperMacroRulesByName: Map<String, DeclarativeItemWrapperMacroRule> by lazy {
+        val out = LinkedHashMap<String, DeclarativeItemWrapperMacroRule>()
+        for (rule in itemWrapperMacroRules) {
+            for (name in rule.macros) out[name] = rule
+        }
+        out
+    }
+
+    val classSuperAttrRules: List<DeclarativeItemWrapperMacroRule> by lazy {
+        itemWrapperMacroRules.filter { it.superAttr != null }
+    }
+
+    val implExternMethodRules: List<DeclarativeImplExternMethodMacroRule> by lazy {
+        if ("implExternMethodMacros" !in root.entries) {
+            emptyList()
+        } else {
+            mappings("implExternMethodMacros").map(DeclarativeImplExternMethodMacroRule::fromYaml)
+        }
+    }
+
+    val implExternMethodMacroRulesByName: Map<String, DeclarativeImplExternMethodMacroRule> by lazy {
+        val out = LinkedHashMap<String, DeclarativeImplExternMethodMacroRule>()
+        for (rule in implExternMethodRules) {
+            for (name in rule.macros) out[name] = rule
+        }
+        out
+    }
+
+    val exprExternDispatchRules: List<DeclarativeExprExternDispatchMacroRule> by lazy {
+        if ("exprExternDispatchMacros" !in root.entries) {
+            emptyList()
+        } else {
+            mappings("exprExternDispatchMacros").map(DeclarativeExprExternDispatchMacroRule::fromYaml)
+        }
+    }
+
+    val exprExternDispatchMacroRulesByName: Map<String, DeclarativeExprExternDispatchMacroRule> by lazy {
+        val out = LinkedHashMap<String, DeclarativeExprExternDispatchMacroRule>()
+        for (rule in exprExternDispatchRules) {
+            for (name in rule.macros) out[name] = rule
         }
         out
     }

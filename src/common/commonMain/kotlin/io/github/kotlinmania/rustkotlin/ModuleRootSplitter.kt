@@ -27,6 +27,8 @@ internal object TranslationSessionGuard {
         val prevOptionFnTypes = TranslationSession.crateOptionFnTypes
         val prevStructFields = TranslationSession.crateStructFieldTypes
         val prevFnReturns = TranslationSession.crateFnReturnTypes
+        val prevFnParamPointerKinds = TranslationSession.crateFnParamPointerKinds
+        val prevOpaqueFfiHandles = TranslationSession.crateOpaqueFfiHandleStructs
         val prevSharedMod = TranslationSession.sharedModuleFile
         TranslationSession.rawAbiMode = headerContext.rawAbiMode
         TranslationSession.finalStructs = headerContext.finalClasses
@@ -41,6 +43,8 @@ internal object TranslationSessionGuard {
         TranslationSession.crateOptionFnTypes = headerContext.crateOptionFnTypes
         TranslationSession.crateStructFieldTypes = headerContext.crateStructFieldTypes
         TranslationSession.crateFnReturnTypes = headerContext.crateFnReturnTypes
+        TranslationSession.crateFnParamPointerKinds = headerContext.crateFnParamPointerKinds
+        TranslationSession.crateOpaqueFfiHandleStructs = headerContext.crateOpaqueFfiHandleStructs
         val allowStdlibDestructors =
             prevAllowDestructors ||
                 headerContext.crateNamespaces.containsKey("core") ||
@@ -68,6 +72,8 @@ internal object TranslationSessionGuard {
             TranslationSession.crateOptionFnTypes = prevOptionFnTypes
             TranslationSession.crateStructFieldTypes = prevStructFields
             TranslationSession.crateFnReturnTypes = prevFnReturns
+            TranslationSession.crateFnParamPointerKinds = prevFnParamPointerKinds
+            TranslationSession.crateOpaqueFfiHandleStructs = prevOpaqueFfiHandles
         }
     }
 }
@@ -529,7 +535,7 @@ internal fun translateModuleRootIntoFocusedChunks(
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = sessionAllowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
         val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (TranslationSession.sourceLayoutFile == null) TranslationSession.sourceLayoutFile = expandedFile
 
@@ -634,6 +640,7 @@ internal fun translateModuleRootIntoFocusedChunks(
         val sharedDeclaredTypeNames = fullInspector.declaredTypeNames.toMutableSet()
         val sharedSamNamesByShape = linkedMapOf<String, String>()
         val sharedSamDefaultsByName = linkedMapOf<String, String>()
+        val sharedSamFnPtrByName = linkedMapOf<String, SynType.FnPtr>()
         var latestEmitter: KotlinJ2KEmitter? = null
         val sharedFfiCollector =
             FfiInteropCollector(
@@ -674,6 +681,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                 sharedDeclaredTypeNames = if (includeSharedState) sharedDeclaredTypeNames else null,
                 sharedSamNamesByShape = if (includeSharedState) sharedSamNamesByShape else null,
                 sharedSamDefaultsByName = if (includeSharedState) sharedSamDefaultsByName else null,
+                sharedSamFnPtrByName = if (includeSharedState) sharedSamFnPtrByName else null,
             )
         }
 

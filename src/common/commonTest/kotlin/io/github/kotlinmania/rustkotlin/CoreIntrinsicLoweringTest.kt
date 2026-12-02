@@ -167,7 +167,8 @@ class CoreIntrinsicLoweringTest {
         val kt = renderSingleKotlinFile(rustSource).text
         assertContains(kt, "fun cloneFixed(): Int")
         assertContains(kt, "AddressableArrayLocal")
-        assertContains(kt, "constPtrFromRustCast(")
+        assertContains(kt, "s.encodeToByteArray().asPtr()")
+        assertContains(kt, "ConstPtr(ptrSrc.rawAddress, ptrSrc.rawMeta)")
         assertFalse(kt.contains("__"))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "StdlibConstructs.kt")
     }

@@ -897,48 +897,14 @@ public object CoreIntrinsicLowering {
         if (segCount == 1) {
             val sameFileFn = emitter.sameFileUniqueTopFn(rawName)
             if (sameFileFn != null) {
-                val required =
-                    emitter.computeRequiredTypeLayoutParameters(
-                        sig = sameFileFn.sig,
-                        block = sameFileFn.block,
-                        ownerGenerics = null,
-                        selfTypeName = null,
-                    )
-                if (required.isNotEmpty()) {
-                    val sigGenerics = sameFileFn.sig.generics
-                    val fnGenericParams = sigGenerics.params.toList()
-                    val fnTypeParams =
-                        fnGenericParams
-                            .filterIsInstance<GenericParam.TypeParam>()
-                            .map { it.ident.toString().removePrefix("r#") }
-                    val fnInputs = sameFileFn.sig.inputs.toList()
-                    val typedInputs = fnInputs.filterIsInstance<FnArg.Typed>()
-                    return required.mapNotNull { (reqLayoutParamName, _) ->
-                        val calleeKtParam = reqLayoutParamName.removePrefix("typeLayout")
-                        val paramIdx = fnTypeParams.indexOfFirst { rustTypeIdentToKotlin(it) == calleeKtParam }
-                        val rawParamName = fnTypeParams.getOrNull(paramIdx) ?: return@mapNotNull null
-                        val specified = explicitTypes.nonInferAt(paramIdx)
-                        val inferredFromArg =
-                            if (specified == null) {
-                                val argIdx =
-                                    typedInputs.indexOfFirst { input ->
-                                        val ty = input.patType.ty
-                                        (ty is SynType.Path && ty.path.isIdent(rawParamName)) ||
-                                            (ty is SynType.Ptr && (ty.elem as? SynType.Path)?.path?.isIdent(rawParamName) == true)
-                                    }
-                                val initTy = callArgsList.getOrNull(argIdx)?.let { emitter.sourceInitializerType(it) }
-                                if (initTy is SynType.Ptr && typedInputs.getOrNull(argIdx)?.patType?.ty is SynType.Ptr) {
-                                    initTy.elem
-                                } else {
-                                    initTy
-                                }
-                            } else {
-                                null
-                            }
-                        val actualTy = specified ?: inferredFromArg ?: return@mapNotNull null
-                        "$reqLayoutParamName = ${resolveTypeLayoutExpression(actualTy, selfTypeName, emitter)}"
-                    }
-                }
+                return resolveCalleeTypeLayoutArgs(
+                    calleeSig = sameFileFn.sig,
+                    calleeBlock = sameFileFn.block,
+                    explicitTypes = explicitTypes,
+                    callArgsList = callArgsList,
+                    selfTypeName = selfTypeName,
+                    emitter = emitter,
+                )
             }
         }
 
@@ -991,6 +957,94 @@ public object CoreIntrinsicLowering {
             }
         }
         return emptyList()
+    }
+
+    internal fun resolveCalleeTypeLayoutArgs(
+        calleeSig: Signature,
+        calleeBlock: Block?,
+        explicitTypes: List<SynType>,
+        callArgsList: List<Expr>,
+        selfTypeName: String?,
+        emitter: KotlinJ2KEmitter,
+    ): List<String> {
+        val required =
+            emitter.computeRequiredTypeLayoutParameters(
+                sig = calleeSig,
+                block = calleeBlock,
+                ownerGenerics = null,
+                selfTypeName = null,
+            )
+        if (required.isEmpty()) return emptyList()
+        val fnTypeParams =
+            calleeSig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .map { it.ident.toString().removePrefix("r#") }
+        val typedInputs = calleeSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+        return required.mapNotNull { (reqLayoutParamName, _) ->
+            val calleeKtParam = reqLayoutParamName.removePrefix("typeLayout")
+            val paramIdx = fnTypeParams.indexOfFirst { rustTypeIdentToKotlin(it) == calleeKtParam }
+            if (paramIdx >= 0) {
+                val rawParamName = fnTypeParams[paramIdx]
+                val specified = explicitTypes.nonInferAt(paramIdx)
+                val inferredFromArg =
+                    if (specified == null && callArgsList.isNotEmpty()) {
+                        val argIdx =
+                            typedInputs.indexOfFirst { input ->
+                                val ty = input.patType.ty
+                                (ty is SynType.Path && ty.path.isIdent(rawParamName)) ||
+                                    (ty is SynType.Ptr && (ty.elem as? SynType.Path)?.path?.isIdent(rawParamName) == true)
+                            }
+                        val initTy = callArgsList.getOrNull(argIdx)?.let { emitter.sourceInitializerType(it) }
+                        if (initTy is SynType.Ptr && typedInputs.getOrNull(argIdx)?.patType?.ty is SynType.Ptr) {
+                            initTy.elem
+                        } else {
+                            initTy
+                        }
+                    } else {
+                        null
+                    }
+                val actualTy = specified ?: inferredFromArg ?: return@mapNotNull null
+                "$reqLayoutParamName = ${resolveTypeLayoutExpression(actualTy, selfTypeName, emitter)}"
+            } else {
+                val resolvedLayoutExpr =
+                    resolveLiftedAssocTypeLayoutExpr(
+                        calleeKtParam = calleeKtParam,
+                        targetTy = explicitTypes.nonInferAt(0),
+                        selfTypeName = selfTypeName,
+                        emitter = emitter,
+                    ) ?: return@mapNotNull null
+                "$reqLayoutParamName = $resolvedLayoutExpr"
+            }
+        }
+    }
+
+    private fun resolveLiftedAssocTypeLayoutExpr(
+        calleeKtParam: String,
+        targetTy: SynType?,
+        selfTypeName: String?,
+        emitter: KotlinJ2KEmitter,
+    ): String? {
+        val unwrapped = targetTy?.let(::unwrapSynType)
+        val ownerSimple =
+            when {
+                unwrapped is SynType.Path && unwrapped.qself == null && unwrapped.path.segments.size == 1 -> {
+                    val segRaw = unwrapped.path.lastCleanIdent()
+                    if (segRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(segRaw.orEmpty())
+                }
+                else -> targetTy?.let { emitter.renderType(it, selfTypeName).headKotlinTypePath() }
+            }
+        if (ownerSimple != null) {
+            val concreteAssocTy =
+                emitter.inspector.ownerAssocTypes[ownerSimple]
+                    ?.entries
+                    ?.firstOrNull { rustTypeIdentToKotlin(it.key) == calleeKtParam }
+                    ?.value
+            if (concreteAssocTy != null) {
+                return resolveTypeLayoutExpression(concreteAssocTy, selfTypeName, emitter)
+            }
+        }
+        return resolveRenderedTypeLayoutExpression(calleeKtParam, emitter)
     }
 
     internal fun resolveTypeLayoutExpression(

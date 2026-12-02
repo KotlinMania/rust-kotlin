@@ -73,6 +73,11 @@ stdlibGenericTypeRules:
     unlessDeclared: true
     replace: "{0}"
 
+  - match: "Retained Allocated ProtocolObject"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    replace: "{0}"
+
   - match: "HashMap BTreeMap"
     minArity: 2
     unlessDeclared: true
@@ -99,6 +104,7 @@ builtinScalarTypes:
   bool: Boolean
   str: String
   char: Char
+  AnyObject: Any
 
 # Self-contained `libc::<ty>` scalar typedefs when no external `libc` crate namespace is bound.
 libcSelfContainedPtrWidth64Types:
@@ -442,7 +448,7 @@ methodCallPatternRules:
   - { phase: preArg, receiver: dequeIter, match: "clone", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
   - { phase: preArg, receiver: vec, match: "pop", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
   - { phase: preArg, receiver: vec, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
-  - { phase: preArg, receiver: vec, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
+  - { phase: preArg, receiver: listOrIterable, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
   - { phase: preArg, receiver: vec, match: "clone", arity: 0, noTurbofish: true, replace: "{recv}.toMutableList()" }
   - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.lastOrNull()" }
   - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.firstOrNull()" }
@@ -450,6 +456,7 @@ methodCallPatternRules:
   - { phase: preArg, receiver: sharedBorrowRecv, match: "into_token_stream", arity: 0, noTurbofish: true, replace: "TokenStream.new().also {{ tokens -> {recvAtom}.toTokens(tokens) }}" }
 
   # --- Post-argument phase (`phase: postArg`): unified predicate-driven method lowering ---
+  - { receiver: dequeIter, match: "chain", arity: 1, noTurbofish: true, replace: "ArrayDeque(({recv}) + ({arg0}))" }
   - receiver: stringOrCharSeq
     match: "chars"
     arity: 0
@@ -480,6 +487,8 @@ methodCallPatternRules:
   - { receiver: fmtBuilder, match: "write_str write_char pad write_fmt", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
 
   - { receiver: any, match: "append_all", arity: 1, noTurbofish: true, replace: "for (item in {arg0}) item.toTokens({recv})" }
+  - { receiver: stringOrStrLit, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
+  - { receiver: any, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.find({arg0})" }
   - { receiver: any, match: "find", arity: 1, noTurbofish: true, replace: "{recv}.indexOf({arg0}).takeIf {{ it >= 0 }}" }
   - { receiver: any, match: "position", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
   - { receiver: any, match: "rposition", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfLast({arg0}).takeIf {{ it >= 0 }}" }
@@ -503,6 +512,12 @@ methodCallPatternRules:
 
   - { receiver: stringOrUninferred, match: "strip_prefix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.startsWith({arg0}) }}?.removePrefix({arg0})" }
   - { receiver: stringOrUninferred, match: "strip_suffix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.endsWith({arg0}) }}?.removeSuffix({arg0})" }
+  - { receiver: stringSplitRecv, match: "trim_start_matches", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{derefStrRecv}.trimStart({charArg0})" }
+  - { receiver: stringSplitRecv, match: "trim_end_matches", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{derefStrRecv}.trimEnd({charArg0})" }
+  - { receiver: stringSplitRecv, match: "trim_matches", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{derefStrRecv}.trim({charArg0})" }
+  - { receiver: stringSplitRecv, match: "trim_start_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trimStart({cb0})" }
+  - { receiver: stringSplitRecv, match: "trim_end_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trimEnd({cb0})" }
+  - { receiver: stringSplitRecv, match: "trim_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trim({cb0})" }
 
   - receiver: stringSplitRecv
     match: "split_once"
@@ -692,6 +707,10 @@ calleePatternRules:
     arity: 1
     imports: ["{coreNs}.mem.maybeuninit.MaybeUninit"]
     replace: "MaybeUninit.new({arg0}, {maybeUninitArg0Layout})"
+
+  - matchSuffix: "slice.fromRef slice.from_ref slice.fromMut slice.from_mut"
+    arity: 1
+    replace: "listOf({arg0})"
 
   - match: "fromRef from_ref fromMut from_mut"
     matchSuffix: "ptr.fromRef ptr.from_ref ptr.fromMut ptr.from_mut"
@@ -943,6 +962,7 @@ zeroArgSelfProducerMethods:
 externalOverridableStdlibTraits:
   - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator"
   - "BitOr BitAnd BitXor Not Add Sub Mul Div Rem Neg Shl Shr PanicPayload"
+  - "AsRef AsMut Borrow BorrowMut"
 
 coreOpsForwardRefTraits:
   - "Add Sub Mul Div Rem BitAnd BitOr BitXor Shl Shr Neg Not"

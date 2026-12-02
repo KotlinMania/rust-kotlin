@@ -930,7 +930,7 @@ internal open class KotlinTokenWalker(
         val limit = minOf(endTokenExclusive, tokens.size)
         for (k in startTokenIdx until limit) {
             val tok = tokens[k]
-            if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident) {
+            if (tok is KotlinLexToken.Ident) {
                 out += tok.rawText
             }
         }
@@ -1219,13 +1219,13 @@ internal data class KotlinRenderedType(
                 if (closeParen > firstIdx) {
                     val arrowIdx = walker.nextNonTriviaIndex(closeParen + 1, coreEndExclusive)
                     if (walker.tokens.getOrNull(arrowIdx) is KotlinLexToken.Arrow) {
-                        val retText = trimmed.substring(walker.tokens[arrowIdx].end, walker.tokens[coreLastIdx].end).trim()
+                        val retText = trimmed.substring(walker.tokens[arrowIdx].end, walker.tokens[lastIdx].end).trim()
                         return KotlinRenderedType(
                             rawTrimmed = trimmed,
-                            nonNullText = nonNull,
-                            headPath = nonNull,
+                            nonNullText = trimmed,
+                            headPath = trimmed,
                             simpleName = "",
-                            isNullable = isNullable,
+                            isNullable = false,
                             typeArgs = emptyList(),
                             callableReturnType = retText.ifEmpty { null },
                         )
@@ -1577,8 +1577,8 @@ internal class KotlinCodeTokenIndex(
         return commas
     }
 
-    private companion object {
-        val ATOMIC_TYPE_IDENT_NAMES: Set<String> =
+    internal companion object {
+        internal val ATOMIC_TYPE_IDENT_NAMES: Set<String> =
             setOf(
                 "Atomic",
                 "AtomicBool",

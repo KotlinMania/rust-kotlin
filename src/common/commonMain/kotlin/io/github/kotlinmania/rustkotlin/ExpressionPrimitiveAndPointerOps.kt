@@ -456,9 +456,14 @@ internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
     val structDecl = sameFileUniqueSimpleStruct(structSimple)
     if (structDecl != null) {
         val computed = StructLayoutComputer.computeStructLayout(structDecl, this)
-        if (computed != null && computed.requiredTypeLayoutParams.isEmpty()) {
+        if ((computed != null && computed.requiredTypeLayoutParams.isEmpty()) ||
+            (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl))
+        ) {
             return "$structSimple.typeLayout()"
         }
+    }
+    if (!headerContext.rawAbiMode && isOpaqueFfiHandleType(structSimple)) {
+        return "$structSimple.typeLayout()"
     }
     CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.UnresolvedTypeLayout")
     return "UnresolvedTypeLayout<$pointeeKt>()"
@@ -720,6 +725,7 @@ internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericK
 internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
     path: Path,
     qself: QSelf?,
+    selfTypeName: String? = null,
 ): NumericKind? {
     val rawSegs = path.segments.toList()
     val segs = rawSegs.map { it.ident.toString().removePrefix("r#") }
@@ -730,11 +736,16 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveAssociatedConstKind(
             rustPrimitivePathNameToKind(segs[segs.size - 3])?.takeIf(PrimitiveNumericOpCatalog::isFloatKind)
         } else {
             PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(path, qself)?.let(::rustPrimitivePathNameToKind)
+                ?: if (qself == null && segs.size == 2 && segs[0] == "Self") selfTypeName?.let(::resolveNumericKind) else null
         } ?: return null
+    val isFloatConstsModule =
+        qself == null && segs.size >= 3 && segs[segs.size - 2] == "consts" && segs.dropLast(3).all { it in allowedPrefixes }
+    if (isFloatConstsModule) return primKind
     return when (segs.last()) {
         "BITS", "RADIX", "MANTISSA_DIGITS", "DIGITS" -> NumericKind.U32
         "MIN_EXP", "MAX_EXP", "MIN_10_EXP", "MAX_10_EXP" -> NumericKind.I32
-        else -> primKind
+        "MIN", "MAX", "EPSILON", "INFINITY", "NEG_INFINITY", "NAN" -> primKind
+        else -> null
     }
 }
 
@@ -829,12 +840,15 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
         }
     val extraExprs = nonUnitArgs.drop(1)
     val extraExpectedKind = PrimitiveNumericOpCatalog.expectedExtraArgKind(spec.methodName, spec.primKind)
+    val savedParseTarget = currentExpectedParseTargetType
     val extraRendered =
         try {
             currentExpectedNumericKind = extraExpectedKind
+            currentExpectedParseTargetType = extraExpectedKind.let(::numericKindToPureTypeName)
             extraExprs.map { renderExpr(it, indent, selfTypeName) }
         } finally {
             currentExpectedNumericKind = savedKind
+            currentExpectedParseTargetType = savedParseTarget
         }
     if (spec.methodName == "to_bits" && spec.turbofishType == null && extraExprs.isEmpty()) {
         renderFloatToBitsExpr(nonUnitArgs[0], recvRendered, spec.primKind)?.let { return it }

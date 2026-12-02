@@ -17,6 +17,7 @@ import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.Visibility
@@ -90,9 +91,17 @@ internal class CastExpressionLowering(
             return if (emitter.inferExprRenderedType(sourceExpr, selfTypeName) == "RustAny") inner else "RustAny.from($inner)"
         }
         val targetBase = targetType.removeSuffix("?").trim()
+        val targetHead = targetBase.headKotlinTypePath().substringAfterLast('.')
         val aliasPtrTarget = (emitter.inspector.typeAliasTargets[targetBase] as? SynType.Ptr)?.let { emitter.renderType(it, selfTypeName) }
-        val resolvedPtrTarget = if (rawPointerPointeeType(targetType) != null) targetType else aliasPtrTarget
-        val pointerPointee = rawPointerPointeeType(resolvedPtrTarget)
+        val resolvedPtrTarget =
+            when {
+                rawPointerPointeeType(targetType) != null -> targetType
+                targetHead == "ConstPtr" || targetHead == "MutPtr" -> targetBase
+                else -> aliasPtrTarget
+            }
+        val pointerPointee =
+            rawPointerPointeeType(resolvedPtrTarget)
+                ?: if (resolvedPtrTarget == targetBase && (targetHead == "ConstPtr" || targetHead == "MutPtr")) "" else null
         if (pointerPointee != null) {
             return renderRawPointerTargetCast(resolvedPtrTarget, pointerPointee)
         }
@@ -125,9 +134,17 @@ internal class CastExpressionLowering(
 
     private fun renderRawPointerTargetCast(resolvedPtrTarget: String?, pointerPointee: String): String {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-        val ptrCtor = if (isMutRawPointerRenderedType(resolvedPtrTarget)) "MutPtr" else "ConstPtr"
+        val targetHead =
+            resolvedPtrTarget
+                ?.trim()
+                ?.removeSuffix("?")
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
+        val isMutTarget = isMutRawPointerRenderedType(resolvedPtrTarget) || targetHead == "MutPtr"
+        val ptrCtor = if (isMutTarget) "MutPtr" else "ConstPtr"
+        val ptrArgs = if (pointerPointee.isEmpty()) "" else "<$pointerPointee>"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.$ptrCtor")
-        if (isZeroOrNullLit) return "$ptrCtor<$pointerPointee>(0L)"
+        if (isZeroOrNullLit) return "$ptrCtor$ptrArgs(0L)"
 
         val reference = emitter.unwrapParenOrGroupExpr(sourceExpr) as? Expr.Reference
         val referencePlace = reference?.expr?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path
@@ -138,9 +155,9 @@ internal class CastExpressionLowering(
         val referenceStorage = referenceLocal?.let { emitter.currentAddressableLocals[it] }
         if (referenceStorage != null) {
             return if (referenceLocal in emitter.currentAddressableArrayElementTypes) {
-                "$ptrCtor<$pointerPointee>($referenceStorage.elementMutPtr(0).rawAddress)"
+                "$ptrCtor$ptrArgs($referenceStorage.elementMutPtr(0).rawAddress)"
             } else {
-                "$ptrCtor<$pointerPointee>($referenceStorage.asMutPtr().rawAddress)"
+                "$ptrCtor$ptrArgs($referenceStorage.asMutPtr().rawAddress)"
             }
         }
 
@@ -152,33 +169,53 @@ internal class CastExpressionLowering(
         ) {
             val declaration = emitter.transparentDeclaration(selfTypeName)
             if (declaration != null && emitter.sourceTransparentField(declaration, selfTypeName) != null) {
-                return "$ptrCtor<$pointerPointee>(this.fieldStorage.rawAddress)"
+                return "$ptrCtor$ptrArgs(this.fieldStorage.rawAddress)"
+            }
+            val opaqueChain = emitter.resolveOpaqueStorageFieldChain(selfTypeName)
+            if (opaqueChain != null) {
+                return "$ptrCtor$ptrArgs(this.$opaqueChain.rawAddress)"
             }
         }
+        val exprOpaqueChain = emitter.resolveOpaqueStorageFieldChain(sourceType)
+        if (exprOpaqueChain != null) {
+            return "$ptrCtor$ptrArgs($atomicRecv.$exprOpaqueChain.rawAddress)"
+        }
         if (mutableReferencePointeeType(sourceType) != null) {
-            return "$ptrCtor<$pointerPointee>($atomicRecv.asMutPtr().rawAddress)"
+            return "$ptrCtor$ptrArgs($atomicRecv.asMutPtr().rawAddress)"
         }
         val sourceAliasPtr =
             sourceType?.removeSuffix("?")?.trim()?.let { st ->
                 (emitter.inspector.typeAliasTargets[st] as? SynType.Ptr)?.let { emitter.renderType(it, selfTypeName) }
             }
         val effectiveSourcePtrType = if (rawPointerPointeeType(sourceType) != null) sourceType else sourceAliasPtr
+        val sourceHead =
+            sourceType
+                ?.trim()
+                ?.removeSuffix("?")
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
         if (rawPointerPointeeType(effectiveSourcePtrType) != null ||
+            sourceHead == "ConstPtr" ||
+            sourceHead == "MutPtr" ||
             (sourceType != null && emitter.scopedAbiKeysForRenderedType(sourceType.removeSuffix("?")).any { it in emitter.headerContext.cratePointerTypeAliases })
         ) {
-            if (effectiveSourcePtrType == resolvedPtrTarget && sourceType == targetType) return inner
-            if (emitter.unwrapParenOrGroupExpr(sourceExpr) is Expr.Path && emitter.isAtomicPostfixReceiver(sourceExpr, inner)) {
-                return "$ptrCtor<$pointerPointee>($inner.rawAddress, $inner.rawMeta)"
+            if ((effectiveSourcePtrType == resolvedPtrTarget && sourceType == targetType) ||
+                (pointerPointee.isEmpty() && sourceHead == ptrCtor && targetType == sourceType)
+            ) {
+                return inner
             }
-            return "($inner).let { ptrSrc -> $ptrCtor<$pointerPointee>(ptrSrc.rawAddress, ptrSrc.rawMeta) }"
+            if (emitter.unwrapParenOrGroupExpr(sourceExpr) is Expr.Path && emitter.isAtomicPostfixReceiver(sourceExpr, inner)) {
+                return "$ptrCtor$ptrArgs($inner.rawAddress, $inner.rawMeta)"
+            }
+            return "($inner).let { ptrSrc -> $ptrCtor$ptrArgs(ptrSrc.rawAddress, ptrSrc.rawMeta) }"
         }
         if (isIntegerOrNumericSource(includeBitwiseNot = true)) {
             val longArg = emitter.convertNumericReceiver(atomicRecv, "Long", emitter.inferExprNumericKind(sourceExpr, selfTypeName))
-            return "$ptrCtor<$pointerPointee>($longArg)"
+            return "$ptrCtor$ptrArgs($longArg)"
         }
         val castHelper = if (ptrCtor == "MutPtr") "mutPtrFromRustCast" else "constPtrFromRustCast"
         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.$castHelper")
-        return "$castHelper<$pointerPointee>($inner)"
+        return "$castHelper$ptrArgs($inner)"
     }
 
     private fun renderNumericTargetCast(
@@ -282,6 +319,15 @@ internal class CastExpressionLowering(
                     lastRaw.first().isUpperCase() &&
                     (!emitter.isScreamingSnakeIdent(lastRaw) || !prevRaw.first().isUpperCase())
                 ) {
+                    if (prevKtType in emitter.inspector.fieldlessEnumWithoutDiscriminantsByName &&
+                        !emitter.headerContext.rawAbiMode &&
+                        !emitter.headerContext.finalClasses
+                    ) {
+                        val variantIndex = emitter.inspector.enumVariantsByOwner[prevKtType]?.indexOf(rustTypeIdentToKotlin(lastRaw)) ?: -1
+                        if (variantIndex >= 0) {
+                            return emitter.convertNumericReceiver(variantIndex.toString(), canonicalNumericTarget, NumericKind.I32)
+                        }
+                    }
                     val enumKind =
                         emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull {
                             emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[it])
@@ -550,12 +596,12 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
                 inExternParamType = prevParam
             }
         }
-        is SynType.ImplTrait -> ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName) } ?: "Any"
+        is SynType.ImplTrait -> ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
         is SynType.TraitObject ->
             if (isStdlibDynAnyTraitObject(ty)) {
                 "RustAny"
             } else {
-                ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName) } ?: "Any"
+                ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
             }
         is SynType.Paren -> renderType(ty.elem, selfTypeName)
         is SynType.Group -> renderType(ty.elem, selfTypeName)
@@ -659,7 +705,11 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
                     isOptionFnTypeAliasRenderedType(elemRendered) -> "${elemRendered}Fn"
                     else -> elemRendered
                 }
-            "List<$nonNullElem>"
+            if (nonNullElem.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
+                "MutableList<$nonNullElem>"
+            } else {
+                "List<$nonNullElem>"
+            }
         }
     }
 }
@@ -694,7 +744,13 @@ internal class TypePathLoweringContext(
     }
     private val cachedRenderedAngleArgs: List<String> by lazy {
         val angle = lastSeg.arguments as? PathArguments.AngleBracketed ?: return@lazy emptyList()
-        angle.args.toList().mapNotNull { emitter.renderGenericArgument(it, selfTypeName) }
+        val isPureTypeContainer =
+            rawName == "Option" ||
+                rawName == "Result" ||
+                rawName in activeRules().typeRulesByName
+        angle.args.toList().mapNotNull {
+            emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
+        }
     }
     var externalQualifiedOverride: String? = null
     var prefixQualifier: String = ""
@@ -754,6 +810,19 @@ internal class TypePathLoweringContext(
             } else {
                 mappedRawBaseIdent
             }
+        if (rawSegments.size == 1 &&
+            prefixQualifier.isEmpty() &&
+            externalQualifiedOverride == null &&
+            ktBaseIdent in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+            ktBaseIdent !in emitter.inspector.declaredTypeNames &&
+            lastSeg.arguments is PathArguments.None
+        ) {
+            val shadowedAliasTarget = emitter.inspector.typeAliasTargets[ktBaseIdent]
+            val targetLeaf = (shadowedAliasTarget?.let(::unwrapSynType) as? SynType.Path)?.path?.lastKotlinTypeName()
+            if (shadowedAliasTarget != null && targetLeaf != ktBaseIdent) {
+                return emitter.renderType(shadowedAliasTarget, selfTypeName)
+            }
+        }
         qualifyEnumVariantShadowedOuterTypeIfNeeded(ktBaseIdent)
         bindSameCrateSubpackageSymbolIfNeeded(ktBaseIdent)
 
@@ -761,6 +830,8 @@ internal class TypePathLoweringContext(
             when {
                 rawName == "Self" -> selfTypeName ?: "Any"
                 externalQualifiedOverride != null -> externalQualifiedOverride!!
+                prefixQualifier.isEmpty() && ktBaseIdent in KOTLIN_BUILTIN_VALUE_TYPE_NAMES && ktBaseIdent !in emitter.inspector.declaredTypeNames ->
+                    emitter.kotlinBuiltinTypeName(ktBaseIdent)
                 else -> prefixQualifier + ktBaseIdent
             }
 
@@ -811,6 +882,9 @@ internal class TypePathLoweringContext(
                 }
             CoreIntrinsicLowering.registerCoreImport(emitter, opsFqcn)
         }
+        if (prefixQualifier.isEmpty() && externalQualifiedOverride == null) {
+            emitter.tryRegisterExternalStdSymbolImport(ktBaseIdent)
+        }
 
         return when (val args = lastSeg.arguments) {
             is PathArguments.None ->
@@ -839,6 +913,12 @@ internal class TypePathLoweringContext(
         }
         val outerPkg =
             emitter.importedSimpleNameToPkg[ktBaseIdent]
+                ?: emitter.scopeBuilder
+                    .resolveModuleBinding(rawName)
+                    ?.takeIf { !it.isModuleImport }
+                    ?.importedPath
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it.isNotEmpty() }
                 ?: emitter.headerContext.packageName?.takeIf {
                     it.isNotEmpty() &&
                         (ktBaseIdent in emitter.inspector.declaredTypeNames || ktBaseIdent in emitter.headerContext.moduleDeclaredTypeNames)
@@ -846,8 +926,20 @@ internal class TypePathLoweringContext(
                 ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)?.let { sub ->
                     emitter.currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
                 }
-        if (!outerPkg.isNullOrEmpty()) {
-            externalQualifiedOverride = "$outerPkg.$ktBaseIdent"
+                ?: emitter.headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { symMap ->
+                    symMap[ktBaseIdent]?.firstOrNull()
+                }
+        val normalizedOuterPkg =
+            if (ktBaseIdent == "String" &&
+                outerPkg != null &&
+                (outerPkg == "alloc.string" || outerPkg == "std.string" || outerPkg.endsWith(".alloc.string") || outerPkg.endsWith(".std.string"))
+            ) {
+                "kotlin"
+            } else {
+                outerPkg
+            }
+        if (!normalizedOuterPkg.isNullOrEmpty()) {
+            externalQualifiedOverride = "$normalizedOuterPkg.$ktBaseIdent"
         }
     }
 
@@ -1044,7 +1136,12 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
                     emitter.currentImplAssocTypes = prev
                 }
             }
-            return rustTypeIdentToKotlin(assocIdent)
+            val assocKt = rustTypeIdentToKotlin(assocIdent)
+            val selfBase = ctx.selfTypeName?.headKotlinTypePath()
+            if (selfBase != null && emitter.enumOwnerContainsVariant(selfBase, assocKt)) {
+                return "$selfBase.$assocKt"
+            }
+            return assocKt
         }
         if (segs.size == 1 && segs[0].arguments is PathArguments.None) {
             val singleKt = rustTypeIdentToKotlin(segs[0].ident.toString())
@@ -1075,7 +1172,18 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
         val attachedTraitSegs = emitter.currentAttachedImplTraitPath?.segments?.toList()
         val attachedTraitLast = attachedTraitSegs?.lastOrNull()?.ident?.toString()
         val isStdlibFmtModule =
-            (fmtSegNames.size >= 3 && fmtSegNames[0] in STDLIB_CRATE_ROOTS && fmtSegNames[1] == "fmt") ||
+            (
+                fmtSegNames.size >= 3 &&
+                    (
+                        fmtSegNames[0] in STDLIB_CRATE_ROOTS ||
+                            (
+                                fmtSegNames[0] == "crate" &&
+                                    emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.core") == true &&
+                                    emitter.headerContext.packageName != "io.github.kotlinmania.rustlang.core.fmt"
+                            )
+                    ) &&
+                    fmtSegNames[1] == "fmt"
+            ) ||
                 (
                     fmtSegNames.size == 2 &&
                         fmtSegNames[0] == "fmt" &&
@@ -1096,6 +1204,14 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                 rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames ->
                     return rawName
             }
+        }
+        if (ctx.rawSegments.size == 1 && rawName == "Formatter" && "Formatter" !in emitter.inspector.declaredTypeNames) {
+            val fmtImported =
+                emitter.importedSimpleNameToPkg["Formatter"]?.endsWith(".fmt") == true ||
+                    emitter.scopeBuilder.resolveModuleBinding("Formatter")?.importedPath?.let {
+                        it.endsWith(".fmt.Formatter") || it == "fmt.Formatter"
+                    } == true
+            if (fmtImported) return "StringBuilder"
         }
         if (ctx.rawSegments.size == 1 && ctx.lastSeg.arguments is PathArguments.None) {
             if (rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames) {
@@ -1167,11 +1283,12 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
         if ("Ok" !in emitter.inspector.declaredTypeNames) {
             fun matchesCoreOrStdMod(expected: String): Boolean {
                 val modIdx = rawSegNames.size - 2
-                return (modIdx >= 0 && rawSegNames[modIdx] == expected && (modIdx == 0 || rawSegNames[modIdx - 1] in setOf("core", "std", "alloc"))) ||
+                return (modIdx >= 0 && rawSegNames[modIdx] == expected && (modIdx == 0 || rawSegNames[modIdx - 1] in setOf("core", "std", "alloc", "crate"))) ||
                     resolvedModImp == expected ||
                     resolvedModImp == "core.$expected" ||
                     resolvedModImp == "std.$expected" ||
-                    resolvedModImp == "alloc.$expected"
+                    resolvedModImp == "alloc.$expected" ||
+                    resolvedModImp == "crate.$expected"
             }
             if (ctx.lastSeg.arguments is PathArguments.None &&
                 rawSegNames.size >= 2 &&
@@ -1265,7 +1382,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES }
         if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.AngleBracketed) {
             renderStdlibGenericType(ctx, emitter, rawName, rawSegments)?.let { return it }
-        } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames) {
+        } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && rawName !in emitter.inspector.declaredTypeNames) {
             return "List<*>"
         }
 
@@ -1303,6 +1420,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 return "RustChar"
             }
         }
+        if (rawName == "AnyObject" && emitter.isDeclaredInCurrentFileOrCrate(rawName)) return null
         builtinScalarMap[rawName]?.let { return emitter.kotlinBuiltinTypeName(it) }
         if (rawName == "c_void" &&
             !emitter.headerContext.rawAbiMode &&
@@ -1334,6 +1452,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         }
         val segmentIdents = rawSegments.map { it.ident.toString() }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val crateDeclaredTypes = emitter.headerContext.crateSymbolSubpackages.keys
         for (rule in activeRules().typeRulesByName[rawName].orEmpty()) {
             val rendered =
                 rule.tryMatchAndRender(
@@ -1341,6 +1460,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                     segmentIdents = segmentIdents,
                     typeArgs = typeArgs,
                     declaredTypeNames = emitter.inspector.declaredTypeNames,
+                    crateDeclaredTypes = crateDeclaredTypes,
                     coreNs = coreNs,
                     onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
                 )
@@ -1378,6 +1498,32 @@ private val EARLY_TYPE_PATH_RULES: List<TypePathLoweringRule> =
         StdlibFmtAndFfiTypePathRule,
         StdlibResultTypePathRule,
     )
+
+internal fun KotlinJ2KEmitter.isDeclaredInCurrentFileOrCrate(rawName: String): Boolean =
+    rawName in inspector.declaredTypeNames ||
+        rustTypeIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
+
+private val STDLIB_AUTO_IMPORT_EXT_SYMBOLS: Set<String> =
+    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned")
+
+internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String) {
+    if (headerContext.rawAbiMode || ktName in inspector.declaredTypeNames || ktName in importedSimpleNameToPkg) return
+    if (ktName !in STDLIB_AUTO_IMPORT_EXT_SYMBOLS) return
+    val coreExtPkg =
+        if ("core" in headerContext.crateNamespaces) {
+            headerContext.externalCrateSymbolPackages["core"]?.get(ktName)?.firstOrNull()
+        } else {
+            null
+        }
+    val allocExtPkg =
+        if (coreExtPkg == null && ktName == "ToOwned" && "alloc" in headerContext.crateNamespaces) {
+            headerContext.externalCrateSymbolPackages["alloc"]?.get(ktName)?.firstOrNull()
+        } else {
+            null
+        }
+    val targetPkg = coreExtPkg ?: allocExtPkg ?: return
+    CoreIntrinsicLowering.registerCoreImport(this, "$targetPkg.$ktName")
+}
 
 internal fun KotlinJ2KEmitter.renderPathAsType(path: Path, selfTypeName: String?): String {
     val rawSegments = path.segments.toList()
@@ -1425,10 +1571,14 @@ internal fun KotlinJ2KEmitter.runtimeConstTypeArgument(arg: GenericArgument.Type
     return null
 }
 
-internal fun KotlinJ2KEmitter.renderGenericArgument(arg: GenericArgument, selfTypeName: String?): String? =
+internal fun KotlinJ2KEmitter.renderGenericArgument(
+    arg: GenericArgument,
+    selfTypeName: String?,
+    allowConstArgDrop: Boolean = true,
+): String? =
     when (arg) {
         is GenericArgument.LifetimeArg -> null
-        is GenericArgument.TypeArg -> if (arg.type is SynType.Infer || runtimeConstTypeArgument(arg) != null) null else renderType(arg.type, selfTypeName)
+        is GenericArgument.TypeArg -> if (arg.type is SynType.Infer || (allowConstArgDrop && runtimeConstTypeArgument(arg) != null)) null else renderType(arg.type, selfTypeName)
         is GenericArgument.ConstArg -> null
         is GenericArgument.AssocTypeArg -> renderType(arg.assoc.ty, selfTypeName)
         is GenericArgument.AssocConstArg -> null
@@ -1442,6 +1592,7 @@ internal fun KotlinJ2KEmitter.renderGenericArgument(arg: GenericArgument, selfTy
 internal class TypeParameterClauseEmitter(
     private val emitter: KotlinJ2KEmitter,
     private val selfTypeName: String?,
+    private val allowFnTypeBounds: Boolean = false,
 ) {
     fun renderTypeParameters(generics: Generics, excludeNames: Set<String> = emptySet()): String {
         val ownerSimple = selfTypeName?.simpleKotlinTypeName()
@@ -1504,7 +1655,7 @@ internal class TypeParameterClauseEmitter(
                         val hasValid =
                             pred.bounds.toList().any { bound ->
                                 val b = renderTypeParamBound(bound)
-                                b != null && b != "Any" && b != boundedTy && !b.contains("->") && !b.startsWith("SimdElement")
+                                b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")
                             }
                         if (hasValid) result += boundedTy
                     } finally {
@@ -1555,8 +1706,14 @@ internal class TypeParameterClauseEmitter(
             }
         for (pred in predicates) {
             if (pred is WherePredicate.TypePredicate) {
-                if (!emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) continue
-                val boundedTy = emitter.renderType(pred.boundedTy, selfTypeName)
+                val assocTarget =
+                    if (!emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) {
+                        extractAssocProjectionNameFromType(pred.boundedTy)
+                    } else {
+                        null
+                    }
+                if (assocTarget == null && !emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) continue
+                val boundedTy = assocTarget ?: emitter.renderType(pred.boundedTy, selfTypeName)
                 if (boundedTy in excludeNames || !emitter.isValidKotlinIdentifierText(boundedTy)) continue
                 if (boundedTy !in declaredTypeParamNames) continue
                 val prevBounded = emitter.currentBoundedTypeName
@@ -1564,7 +1721,7 @@ internal class TypeParameterClauseEmitter(
                 try {
                     for (bound in pred.bounds.toList()) {
                         val b = renderTypeParamBound(bound)
-                        if (b != null && b != "Any" && b != boundedTy && !b.contains("->") && !b.startsWith("SimdElement")) {
+                        if (b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")) {
                             clauses += "$boundedTy : $b"
                         }
                     }
@@ -1577,7 +1734,7 @@ internal class TypeParameterClauseEmitter(
         return if (distinct.isEmpty()) "" else " where ${distinct.joinToString(", ")}"
     }
 
-    fun renderTypeParamBound(bound: TypeParamBound): String? {
+    fun renderTypeParamBound(bound: TypeParamBound, forImplOrTraitType: Boolean = false): String? {
         if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
         val segs = bound.path.segments.toList()
         val lastSeg = segs.lastOrNull() ?: return null
@@ -1586,13 +1743,18 @@ internal class TypeParameterClauseEmitter(
         val boundedTp = emitter.currentBoundedTypeName
         val isPrivateSealedBound = segs.size >= 2 && segs[segs.size - 2].ident.toString() in setOf("private", "sealed") && last == "Sealed"
         if (isPrivateSealedBound ||
-            last in IGNORED_TRAIT_BOUNDS ||
+            (
+                last in IGNORED_TRAIT_BOUNDS && emitter.inspector.declaredTraitsByName[ktTrait]
+                    ?.items
+                    ?.isNotEmpty() != true
+            ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
+            isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null
         }
-        if (boundedTp != null &&
+        if ((boundedTp != null || forImplOrTraitType) &&
             (last == "IntoIterator" || last in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator")) &&
             ktTrait !in emitter.inspector.declaredTypeNames
         ) {
@@ -1615,8 +1777,29 @@ internal class TypeParameterClauseEmitter(
         return emitter.renderPathAsType(bound.path, selfTypeName)
     }
 
+    private fun isDocHiddenUnitMarkerTrait(ktTrait: String, boundPath: Path): Boolean {
+        val traitDecl = emitter.lookupDeclaredTraitAst(ktTrait, boundPath) ?: return false
+        if (traitDecl.supertraits.toList().isNotEmpty() || traitDecl.items.isEmpty()) return false
+        return traitDecl.items.all { tItem ->
+            tItem is TraitItem.Const &&
+                (unwrapSynType(tItem.ty) as? SynType.Tuple)?.elems?.isEmpty() == true &&
+                tItem.attrs.any { attr ->
+                    attr.path().isIdent("doc") &&
+                        (attr.meta as? Meta.List)
+                            ?.tokens
+                            ?.clone()
+                            ?.toString()
+                            ?.contains("hidden") == true
+                }
+        }
+    }
+
     private fun isFixedScalarCodecAssocTrait(last: String, ktTrait: String, boundPath: Path): Boolean {
         if (emitter.lookupTraitDefaultlessAssocTypes(ktTrait, boundPath).isEmpty()) return false
+        val traitDecl = emitter.lookupDeclaredTraitAst(ktTrait, boundPath)
+        if (traitDecl != null && traitDecl.items.any { it is TraitItem.Fn && it.sig.hasSelfReceiver() }) {
+            return false
+        }
         return sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { implItem ->
             val traitPath = implItem.traitPath?.path
             val traitSegs = traitPath?.segments?.toList()
@@ -1638,7 +1821,7 @@ internal class TypeParameterClauseEmitter(
                 .filter {
                     it != "Any" &&
                         it != boundedName &&
-                        !it.contains("->") &&
+                        (allowFnTypeBounds || !it.contains("->")) &&
                         (!excludeSimdElement || !it.startsWith("SimdElement"))
                 }
         } finally {
@@ -1651,8 +1834,9 @@ internal fun KotlinJ2KEmitter.renderTypeParameters(
     generics: Generics,
     selfTypeName: String?,
     excludeNames: Set<String> = emptySet(),
+    allowFnTypeBounds: Boolean = false,
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParameters(generics, excludeNames)
+    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderTypeParameters(generics, excludeNames)
 
 internal fun KotlinJ2KEmitter.renderTypeParametersFromParams(
     params: List<GenericParam>,
@@ -1681,6 +1865,7 @@ internal fun KotlinJ2KEmitter.renderWhereClause(
     selfTypeName: String?,
     ownerGenerics: Generics? = null,
     extraDeclaredNames: Set<String> = emptySet(),
+    allowFnTypeBounds: Boolean = false,
 ): String {
     val ownerSimple = selfTypeName?.simpleKotlinTypeName()
     val assocDeclared = ownerGenerics?.let { sourceAssociatedParameters(it, ownerSimple).map { a -> a.associated } }.orEmpty()
@@ -1690,6 +1875,7 @@ internal fun KotlinJ2KEmitter.renderWhereClause(
         params = ownerGenerics?.params?.toList().orEmpty(),
         selfTypeName = selfTypeName,
         extraDeclaredNames = extraDeclaredNames + assocDeclared,
+        allowFnTypeBounds = allowFnTypeBounds,
     )
 }
 
@@ -1701,11 +1887,12 @@ internal fun KotlinJ2KEmitter.renderCombinedWhereClause(
     excludeNames: Set<String> = emptySet(),
     extraDeclaredNames: Set<String> = emptySet(),
     implWhere: WhereClause? = null,
+    allowFnTypeBounds: Boolean = false,
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
+    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
 
-internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?): String? =
-    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound)
+internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?, forImplOrTraitType: Boolean = false): String? =
+    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound, forImplOrTraitType)
 
 internal fun KotlinJ2KEmitter.renderVisibility(vis: Visibility): String =
     when (vis) {
@@ -1855,6 +2042,8 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     val base = kotlinType.trim()
     if (base.endsWith("?")) return null
     when (base) {
+        "Boolean", "kotlin.Boolean", "Char", "kotlin.Char", "String", "kotlin.String" -> return null
+        "Unit", "kotlin.Unit", "Any", "kotlin.Any", "Nothing", "kotlin.Nothing" -> return null
         "Byte" -> return NumericKind.I8
         "Short" -> return NumericKind.I16
         "Int" -> return NumericKind.I32
@@ -1986,9 +2175,10 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
         } finally {
             currentExpectedNumericKind = prev
         }
-    if (kind == null || isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
+    if (kind == null) return rendered
     val core = unwrapTransparentCastExpr(expr)
     val isCompound = core is Expr.Binary || (core is Expr.Unary && (core.op is UnOp.NotOp || core.op is UnOp.Neg))
+    if (!hasTopLevelOperatorOutsidePostfix(rendered) && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
     val recv = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
     if (!isCompound) {
         if (core is Expr.Lit) return rendered
@@ -2015,7 +2205,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     }
     if (kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.I8 || kind == NumericKind.I16) {
         val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
-        return if (rendered.endsWith(suffix)) rendered else "$recv$suffix"
+        return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
     }
     return rendered
 }
@@ -2135,6 +2325,9 @@ internal fun KotlinJ2KEmitter.renderBareFnSamInterface(
         val shapeKey = "(${paramTypes.joinToString(", ")})->$retType"
         if (shapeKey !in synthesizedSamNamesByShape) {
             synthesizedSamNamesByShape[shapeKey] = samName
+        }
+        if (samName !in synthesizedSamFnPtrByName) {
+            synthesizedSamFnPtrByName[samName] = bareFn
         }
         if (samName !in synthesizedSamDefaultsByName) {
             val retDefault = if (retType == "Unit") "" else renderFallbackDefaultForRenderedType(retType)

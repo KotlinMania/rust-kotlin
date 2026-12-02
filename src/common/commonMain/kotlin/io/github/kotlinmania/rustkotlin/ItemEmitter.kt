@@ -20,6 +20,7 @@ import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Variant
 import io.github.kotlinmania.syn.Visibility
@@ -105,7 +106,11 @@ private fun KotlinJ2KEmitter.hasStandaloneCompanionExtensionImpl(typeName: Strin
         val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path
         val selfBase = selfPath?.firstKotlinTypeName()
         if (selfBase != typeName) continue
-        if (item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.inputs.firstOrNull() !is FnArg.Receiver }) {
+        if (item.items.any { m ->
+                !implItemHasDocOnlyCfg(m) &&
+                    ((m is ImplItem.Fn && m.sig.inputs.firstOrNull() !is FnArg.Receiver) || m is ImplItem.Const)
+            }
+        ) {
             return true
         }
     }
@@ -175,24 +180,33 @@ internal inline fun <R> KotlinJ2KEmitter.withOwnerSupertraitScope(
 ): R {
     val prevOverrideNames = currentStructOverrideMethodNames
     val prevSuperTraitBases = currentAttachedStructSuperTraitBaseNames
+    val prevAbstractConstSpecs = currentStructAbstractConstSpecs
+    val prevAbstractReceiverlessFns = currentStructAbstractReceiverlessFnNames
     if (clearOverrides) {
         currentStructOverrideMethodNames = emptySet()
         currentAttachedStructSuperTraitBaseNames = emptySet()
+        currentStructAbstractConstSpecs = emptyMap()
+        currentStructAbstractReceiverlessFnNames = emptySet()
     } else {
-        currentStructOverrideMethodNames =
-            collectLocalSupertraitMethodNames(
+        val (methodNames, abstractConsts, receiverlessFns) =
+            collectLocalSupertraitMemberSpecs(
                 superTraits,
                 includeReceiverlessMethods = includeReceiverlessMethods,
                 ownerIsPublic = ownerIsPublic,
             )
+        currentStructOverrideMethodNames = methodNames
         currentAttachedStructSuperTraitBaseNames =
             superTraits.mapTo(linkedSetOf()) { it.simpleKotlinTypeName() }
+        currentStructAbstractConstSpecs = abstractConsts
+        currentStructAbstractReceiverlessFnNames = receiverlessFns
     }
     return try {
         block()
     } finally {
         currentStructOverrideMethodNames = prevOverrideNames
         currentAttachedStructSuperTraitBaseNames = prevSuperTraitBases
+        currentStructAbstractConstSpecs = prevAbstractConstSpecs
+        currentStructAbstractReceiverlessFnNames = prevAbstractReceiverlessFns
     }
 }
 
@@ -228,6 +242,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val resetHasherState: Boolean,
 ) {
     private val prevClosureLabel = emitter.currentClosureLabel
+    private val prevLoopBreakLabel = emitter.currentLoopBreakLabel
     private val prevEnclosingFn = emitter.currentEnclosingFunctionName
     private val prevEnclosingRet = emitter.currentEnclosingReturnRenderedType
     private val prevEnclosingSynRet = emitter.currentEnclosingReturnSynType
@@ -240,6 +255,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevTypedLocals = emitter.currentTypedLocals
     private val prevWitnessedBounds = emitter.currentWitnessedTraitBounds
     private val prevTypeParamBounds = emitter.currentTypeParamTraitBounds
+    private val prevTypeParamAssocBindings = emitter.currentTypeParamAssocBindings
+    private val prevTypeParamBoundTraitPaths = emitter.currentTypeParamBoundTraitPaths
     private val prevHasherState = emitter.currentHasherStateParam
     private val prevNullableLocals = emitter.currentNullableLocals
     private val prevSmartCastLocals = emitter.currentSmartCastNonNullLocals
@@ -260,6 +277,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         implGenerics: Generics?,
     ) {
         emitter.currentClosureLabel = null
+        emitter.currentLoopBreakLabel = null
         if (updateEnclosingFunctionName) {
             emitter.currentEnclosingFunctionName = rustFunctionIdentToKotlin(sig.ident.toString())
         }
@@ -276,6 +294,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypedLocals = emptyMap()
         emitter.currentWitnessedTraitBounds = emptyMap()
         emitter.currentTypeParamTraitBounds = emptyMap()
+        emitter.currentTypeParamAssocBindings = emptyMap()
+        emitter.currentTypeParamBoundTraitPaths = emptyMap()
         if (resetHasherState) emitter.currentHasherStateParam = null
         emitter.currentNullableLocals = emptySet()
         emitter.currentSmartCastNonNullLocals = emptySet()
@@ -324,6 +344,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     fun restore() {
         emitter.scopeBuilder.exitDef()
         emitter.currentClosureLabel = prevClosureLabel
+        emitter.currentLoopBreakLabel = prevLoopBreakLabel
         if (updateEnclosingFunctionName) emitter.currentEnclosingFunctionName = prevEnclosingFn
         emitter.currentEnclosingReturnRenderedType = prevEnclosingRet
         emitter.currentEnclosingReturnSynType = prevEnclosingSynRet
@@ -336,6 +357,8 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypedLocals = prevTypedLocals
         emitter.currentWitnessedTraitBounds = prevWitnessedBounds
         emitter.currentTypeParamTraitBounds = prevTypeParamBounds
+        emitter.currentTypeParamAssocBindings = prevTypeParamAssocBindings
+        emitter.currentTypeParamBoundTraitPaths = prevTypeParamBoundTraitPaths
         if (resetHasherState) emitter.currentHasherStateParam = prevHasherState
         emitter.currentNullableLocals = prevNullableLocals
         emitter.currentSmartCastNonNullLocals = prevSmartCastLocals
@@ -417,10 +440,12 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
     val numKind = resolveNumericKind(renderedTy)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = renderedTy
+    scopeBuilder.enterDef()
     val initExpr =
         try {
             renderTypedNumericInitializer(expr, numKind, indent, selfTypeName = null)
         } finally {
+            scopeBuilder.exitDef()
             currentExpectedParseTargetType = prevParseTarget
         }
     return KotlinDeclarationEmitter(baseIndent = indent)
@@ -539,17 +564,38 @@ internal fun KotlinJ2KEmitter.renderItemType(
         }
     }
     val rawIdent = item.ident.toString().removePrefix("r#")
+    val rhs = renderTypeAliasRhs(rawIdent = rawIdent, ktName = name, ty = item.ty, hasTypeParams = typeParams.isNotEmpty())
+    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams") {
+        inspector.declaredTypeNames.remove(name)
+        return ""
+    }
+    return KotlinDeclarationEmitter(baseIndent = indent)
+        .emitTypeAliasDeclaration(
+            leadingHeader = sb.toString(),
+            visibilityPrefix = vis,
+            name = name,
+            typeParamsSuffix = typeParams,
+            rhsType = rhs,
+        ).render()
+}
+
+internal fun KotlinJ2KEmitter.renderTypeAliasRhs(
+    rawIdent: String,
+    ktName: String,
+    ty: SynType,
+    hasTypeParams: Boolean,
+): String {
     val isFfiAlias =
         headerContext.rawAbiMode ||
-            name in inspector.ffiReferencedTypeNames ||
+            ktName in inspector.ffiReferencedTypeNames ||
             rawIdent in inspector.ffiReferencedTypeNames
     val cPointerWidthRhs =
-        if (typeParams.isEmpty()) {
-            when (extractSinglePrimitiveTargetIdent(item.ty)) {
+        if (!hasTypeParams) {
+            when (extractSinglePrimitiveTargetIdent(ty)) {
                 "usize" ->
                     if (isFfiAlias ||
                         isCPointerWidthUnsignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(name).any { headerContext.crateNumericTypeKinds[it] in setOf("U64", "U32", "U16") }
+                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("U64", "U32", "U16") }
                     ) {
                         when (activeCfgProfile.pointerWidth) {
                             64 -> "ULong"
@@ -562,7 +608,7 @@ internal fun KotlinJ2KEmitter.renderItemType(
                 "isize" ->
                     if (isFfiAlias ||
                         isCPointerWidthSignedTypeName(rawIdent) ||
-                        scopedAbiKeysForRenderedType(name).any { headerContext.crateNumericTypeKinds[it] in setOf("I64", "I32", "I16") }
+                        scopedAbiKeysForRenderedType(ktName).any { headerContext.crateNumericTypeKinds[it] in setOf("I64", "I32", "I16") }
                     ) {
                         when (activeCfgProfile.pointerWidth) {
                             64 -> "Long"
@@ -577,23 +623,10 @@ internal fun KotlinJ2KEmitter.renderItemType(
         } else {
             null
         }
-    val rhs =
-        cPointerWidthRhs
-            ?: withSamHintScope(hint = "${name}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
-                renderType(item.ty, selfTypeName = name)
-            }
-    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams") {
-        inspector.declaredTypeNames.remove(name)
-        return ""
-    }
-    return KotlinDeclarationEmitter(baseIndent = indent)
-        .emitTypeAliasDeclaration(
-            leadingHeader = sb.toString(),
-            visibilityPrefix = vis,
-            name = name,
-            typeParamsSuffix = typeParams,
-            rhsType = rhs,
-        ).render()
+    return cPointerWidthRhs
+        ?: withSamHintScope(hint = "${ktName}Callback", externAbi = inExternAbiSignature || isFfiAlias) {
+            renderType(ty, selfTypeName = ktName)
+        }
 }
 
 internal fun KotlinJ2KEmitter.renderItemFn(
@@ -1191,29 +1224,67 @@ private class StructDeclarationEmitter(
             }
         val structAssocs = emitter.sourceAssociatedParameters(item.generics, typeName).map { it.associated }
         return emitter.withGenericParamScope(item.generics, extraTraitAssocs = structAssocs) {
-            val typeParams = emitter.renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics)
+            val typeParams = emitter.renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics, allowFnTypeBounds = true)
             val whereClause =
                 emitter.renderWhereClause(
                     item.generics.whereClause,
                     selfTypeName = selfTypeWithGenerics,
                     ownerGenerics = item.generics,
+                    allowFnTypeBounds = true,
                 )
             val superTraits = mutableListOf<String>()
             val extraMembers = mutableListOf<String>()
+            val ruleSuperSpec = extractRuleDrivenSuperClass(item.attrs, emitter)
+            if (ruleSuperSpec != null) {
+                superTraits += ruleSuperSpec.first
+            }
             superTraits.addAll(emitter.renderDistinctSuperTraits(effectiveAttachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public ")))
+            if (!isLocalItem) {
+                emitter.applyCrossFileTraitImpls(
+                    typeName = typeName,
+                    selfTypeWithGenerics = selfTypeWithGenerics,
+                    ownerGenerics = item.generics,
+                    attachedImpls = effectiveAttachedImpls,
+                    indent = "$indent    ",
+                    superTraitsOut = superTraits,
+                    bridgeMembersOut = extraMembers,
+                )
+            }
             appendIteratorSupertraitIfApplicable(effectiveAttachedImpls, superTraits, extraMembers)
-            collectStructFields(effectiveAttachedImpls)
+            val isOpaqueHandle = !emitter.headerContext.rawAbiMode && isOpaqueFfiHandleStruct(item)
+            if (isOpaqueHandle) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutPtr")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.TypeLayout")
+                ctorParams += "public val fieldStorage: MutPtr"
+                fieldNameAndTypes += "fieldStorage" to "MutPtr"
+            } else {
+                collectStructFields(effectiveAttachedImpls)
+            }
 
-            val liveField = emitter.sourceTransparentField(item, selfTypeWithGenerics)
+            val liveField = if (isOpaqueHandle) null else emitter.sourceTransparentField(item, selfTypeWithGenerics)
             val extraCompanionMembers = mutableListOf<String>()
             var forceInternalPrimaryCtor = false
             val swiftSafeBodyProps = mutableListOf<String>()
             val useBodyPropertiesForLargeStruct =
-                liveField == null && useFinalAbiLayout && ctorParams.size > 64 && fieldSpecs.all { it.defaultExpr != null }
+                !isOpaqueHandle && liveField == null && useFinalAbiLayout && ctorParams.size > 64 && fieldSpecs.all { it.defaultExpr != null }
 
-            if (liveField != null) {
+            if (isOpaqueHandle) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                extraCompanionMembers +=
+                    "$indent        public fun fromFieldStorage(fieldStorage: MutPtr): $selfTypeWithGenerics = " +
+                    "$selfTypeWithGenerics(fieldStorage)"
+                extraCompanionMembers +=
+                    StructLayoutComputer.renderOpaqueHandleTypeLayoutMethod(
+                        structKotlinName = typeName,
+                        selfTypeWithGenerics = selfTypeWithGenerics,
+                        coreNamespace = coreNs,
+                        indent = "$indent    ",
+                        emitter = emitter,
+                    )
+            } else if (liveField != null) {
                 forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, extraMembers, extraCompanionMembers)
-            } else if (!emitter.headerContext.rawAbiMode && !isLocalItem) {
+            } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode && !isLocalItem) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
                     extraCompanionMembers +=
                         StructLayoutComputer.renderStructTypeLayoutMethod(
@@ -1238,13 +1309,17 @@ private class StructDeclarationEmitter(
             }
 
             val needsSwiftSafeStructCtor =
-                liveField == null &&
+                !isOpaqueHandle &&
+                    liveField == null &&
                     !useBodyPropertiesForLargeStruct &&
                     !isLocalItem &&
                     vis == "public " &&
                     fieldSpecs.any { it.vis == "public " && it.isConcreteGenericForSwift }
+            val forceOpenFromRule = ruleSuperSpec?.second == true
             val wouldHaveBeenDataClass =
-                liveField == null &&
+                !isOpaqueHandle &&
+                    !forceOpenFromRule &&
+                    liveField == null &&
                     useFinalAbiLayout &&
                     ctorParams.size in 1..16 &&
                     superTraits.isEmpty() &&
@@ -1287,10 +1362,12 @@ private class StructDeclarationEmitter(
                     }
             }
             appendAutoCloseableDropBridgeIfEligible(effectiveAttachedImpls, liveField, isDataClass, useBodyPropertiesForLargeStruct, superTraits, extraMembers)
+            appendAppendableWriteBridgesIfEligible(effectiveAttachedImpls, useFinalAbiLayout, superTraits, extraMembers)
 
             val classKeyword =
                 when {
                     isDataClass -> "data class "
+                    forceOpenFromRule -> "open class "
                     useFinalAbiLayout -> "class "
                     else -> "open class "
                 }
@@ -1302,7 +1379,7 @@ private class StructDeclarationEmitter(
             sb.append(whereClause)
 
             val constGenericProps = collectConstGenericProperties()
-            val tupleAliases = emitter.buildTupleStructAliasProperties(item.fields, selfTypeWithGenerics, "$indent    ")
+            val tupleAliases = if (isOpaqueHandle) emptyList() else emitter.buildTupleStructAliasProperties(item.fields, selfTypeWithGenerics, "$indent    ")
             val extraProps =
                 when {
                     useBodyPropertiesForLargeStruct -> bodyFieldProps + tupleAliases
@@ -1322,6 +1399,7 @@ private class StructDeclarationEmitter(
                         extraCompanionMembers = extraCompanionMembers,
                         isLocalClass = isLocalItem,
                         structFieldNames = fieldNameAndTypes.mapTo(linkedSetOf()) { it.first },
+                        isFinalClass = isDataClass || !classKeyword.startsWith("open "),
                         emitEmptyCompanion =
                             (!isLocalItem && !isDataClass && !useFinalAbiLayout && vis != "private " && isMultiFileCrate) ||
                                 emitter.hasStandaloneCompanionExtensionImpl(typeName),
@@ -1370,6 +1448,8 @@ private class StructDeclarationEmitter(
 
     private fun collectStructFields(effectiveAttachedImpls: List<Item.Impl>) {
         val includeDefaults = useFinalAbiLayout || emitter.hasReprSimdAttr(item.attrs)
+        val escapingUnsafeCells = emitter.escapingUnsafeCellFieldsForStruct(typeName)
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
         when (val fields = item.fields) {
             is Fields.Named -> {
                 val seenFieldNames = hashSetOf<String>()
@@ -1382,6 +1462,21 @@ private class StructDeclarationEmitter(
                     val combinedFieldHeader = emitter.renderLeadingTrivia(field, "$indent    ") + emitter.renderKDocFromAttributes(field.attrs, "$indent    ")
                     val docPrefix = if (combinedFieldHeader.isNotEmpty()) "\n$combinedFieldHeader$indent    " else ""
                     val fVis = emitter.renderVisibility(field.vis)
+                    val escapingSpec = escapingUnsafeCells[fName]
+                    if (escapingSpec != null) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableLocal")
+                        val fType = "AddressableLocal<${escapingSpec.innerRenderedType}>"
+                        val defExpr =
+                            if (includeDefaults) {
+                                emitter.renderStructFieldDefaultOrNull(escapingSpec.innerSynType, escapingSpec.innerRenderedType, selfTypeWithGenerics)?.let { innerDef ->
+                                    "AddressableLocal<${escapingSpec.innerRenderedType}>($innerDef, ${escapingSpec.layoutExpr})"
+                                }
+                            } else {
+                                null
+                            }
+                        recordField(fName, fType, fVis, defExpr, combinedFieldHeader, docPrefix)
+                        continue
+                    }
                     val unwrappedFieldTy = emitter.unwrapPaddingSynType(field.ty)
                     if (useFinalAbiLayout && unwrappedFieldTy is SynType.Tuple && unwrappedFieldTy.elems.len() >= 2) {
                         for ((tIdx, elemTy) in unwrappedFieldTy.elems.toList().withIndex()) {
@@ -1408,6 +1503,21 @@ private class StructDeclarationEmitter(
                 for ((idx, field) in fieldList.withIndex()) {
                     val fVis = emitter.renderVisibility(field.vis)
                     val propName = tupleFieldPropertyName(idx, fieldList.size)
+                    val escapingSpec = escapingUnsafeCells[propName]
+                    if (escapingSpec != null) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableLocal")
+                        val fType = "AddressableLocal<${escapingSpec.innerRenderedType}>"
+                        val defExpr =
+                            if (includeDefaults) {
+                                emitter.renderStructFieldDefaultOrNull(escapingSpec.innerSynType, escapingSpec.innerRenderedType, selfTypeWithGenerics)?.let { innerDef ->
+                                    "AddressableLocal<${escapingSpec.innerRenderedType}>($innerDef, ${escapingSpec.layoutExpr})"
+                                }
+                            } else {
+                                null
+                            }
+                        recordField(propName, fType, fVis, defExpr, "", "")
+                        continue
+                    }
                     val fType = renderFieldTypeWithCallbackHint(field.ty, "Field${idx}Callback", extraTraitAssocs = unnamedAssocs)
                     val defExpr = if (includeDefaults) emitter.renderStructFieldDefaultOrNull(field.ty, fType, selfTypeWithGenerics) else null
                     recordField(propName, fType, fVis, defExpr, "", "")
@@ -1461,6 +1571,41 @@ private class StructDeclarationEmitter(
                 "$selfTypeWithGenerics(fieldStorage, fieldLayout)"
         }
         return transparentConcreteForSwift
+    }
+
+    private fun appendAppendableWriteBridgesIfEligible(
+        effectiveAttachedImpls: List<Item.Impl>,
+        useFinalAbiLayout: Boolean,
+        superTraits: List<String>,
+        extraMembers: MutableList<String>,
+    ) {
+        if (superTraits.none { it.headKotlinTypePath() == "Appendable" }) return
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeStr")) return
+        val mIndent = "$indent    "
+        val openMod = if (useFinalAbiLayout) "" else "open "
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "append")) {
+            extraMembers += "${mIndent}public override fun append(csq: CharSequence?): Appendable { this.writeStr(csq?.toString() ?: \"null\"); return this }"
+            extraMembers += "${mIndent}public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable { this.writeStr((csq ?: \"null\").subSequence(start, end).toString()); return this }"
+            extraMembers += "${mIndent}public override fun append(c: Char): Appendable { this.writeStr(c.toString()); return this }"
+        }
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeFmt")) {
+            val isRustLangTagged =
+                emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true &&
+                    emitter.usesTaggedCoreResult()
+            if (isRustLangTagged) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val errRef = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
+                val resName =
+                    when {
+                        emitter.hasDeclaredResultEnum() -> "Result"
+                        "Result" in emitter.inspector.declaredTypeNames -> "$coreNs.result.Result"
+                        else -> emitter.sourceResultName()
+                    }
+                extraMembers += "${mIndent}public ${openMod}fun writeFmt(s: String): $resName<Unit, $errRef> = this.writeStr(s)"
+            } else {
+                extraMembers += "${mIndent}public ${openMod}fun writeFmt(s: String) { this.writeStr(s) }"
+            }
+        }
     }
 
     private fun appendAutoCloseableDropBridgeIfEligible(
@@ -1627,6 +1772,7 @@ private class UnionDeclarationEmitter(
                 extraCompanionMembers = extraUnionCompanionMembers,
                 isLocalClass = isLocalItem,
                 structFieldNames = fieldNameAndTypes.mapTo(linkedSetOf()) { it.first },
+                isFinalClass = isDataClass || !classKeyword.startsWith("open "),
             )
         if (memberLines.isNotEmpty()) {
             sb.append(" {\n$memberLines\n$indent}")
@@ -1731,6 +1877,99 @@ private val ENUM_SCALAR_CONVERSION_SPECS =
         "toULong" to "ULong",
     )
 
+internal fun KotlinJ2KEmitter.applyCrossFileTraitImpls(
+    typeName: String,
+    selfTypeWithGenerics: String,
+    ownerGenerics: Generics,
+    attachedImpls: List<Item.Impl>,
+    indent: String,
+    superTraitsOut: MutableList<String>,
+    bridgeMembersOut: MutableList<String>,
+) {
+    if (headerContext.rawAbiMode || headerContext.crateCrossFileTraitImpls.isEmpty()) return
+    val curSub = currentSubpackageString()
+    val scopedSpecs =
+        if (curSub.isNotEmpty()) {
+            headerContext.crateCrossFileTraitImpls["$curSub.$typeName"].orEmpty()
+        } else {
+            emptyList()
+        }
+    val specs =
+        scopedSpecs
+            .ifEmpty { headerContext.crateCrossFileTraitImpls[typeName].orEmpty() }
+            .filter { it.ownerSubpkg == curSub }
+            .distinct()
+    if (specs.isEmpty()) return
+
+    val traitAsts = CrateTraitAstRegistry.lookup(headerContext.crateTraitAstRegistryKey)
+    if (traitAsts.isEmpty()) return
+    val existingSuperBases = superTraitsOut.mapTo(hashSetOf()) { it.headKotlinTypePath() }
+    val attachedFnNames =
+        attachedImpls.flatMapTo(hashSetOf()) { impl ->
+            impl.items.filterIsInstance<ImplItem.Fn>().map { rustFunctionIdentToKotlin(it.sig.ident.toString()) }
+        }
+    val bridgeSignatures = linkedMapOf<String, Int>()
+    val ns = currentNamespacePrefix()
+
+    for (spec in specs) {
+        if (spec.traitSimpleName in existingSuperBases || spec.traitSimpleName in inspector.declaredTraitsByName) continue
+        val traitDecl =
+            traitAsts["${spec.traitSubpkg}.${spec.traitSimpleName}"]
+                ?: traitAsts[spec.traitSimpleName]
+                ?: continue
+        val traitFqcn =
+            when {
+                ns.isNullOrEmpty() -> spec.traitSimpleName
+                spec.traitSubpkg.isEmpty() -> "$ns.${spec.traitSimpleName}"
+                else -> "$ns.${spec.traitSubpkg}.${spec.traitSimpleName}"
+            }
+        val traitRef =
+            if (spec.traitSubpkg == curSub) {
+                spec.traitSimpleName
+            } else {
+                bindOrQualifyResolvedCrossSymbol(traitFqcn)
+            }
+        val isSelfParam =
+            spec.traitSimpleName in headerContext.crateSelfParameterizedTraits ||
+                "${spec.traitSubpkg}.${spec.traitSimpleName}" in headerContext.crateSelfParameterizedTraits
+        existingSuperBases += spec.traitSimpleName
+        superTraitsOut += if (isSelfParam) "$traitRef<$selfTypeWithGenerics>" else traitRef
+
+        for (tItem in traitDecl.items) {
+            if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || !tItem.sig.hasSelfReceiver()) continue
+            val methodKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+            if (methodKt in attachedFnNames) continue
+            val bridgeFn = crossFileTraitImplMethodBridgeName(spec.traitSimpleName, methodKt)
+            if (spec.implSubpkg != curSub && !ns.isNullOrEmpty()) {
+                val implPkg = if (spec.implSubpkg.isEmpty()) ns else "$ns.${spec.implSubpkg}"
+                if (implPkg != headerContext.packageName) {
+                    extraTypePathImports += "import $implPkg.$bridgeFn"
+                }
+            }
+            val sigHeader =
+                withGenericParamScope(tItem.sig.generics) {
+                    withSignatureInspectionDefScope {
+                        renderFunctionSignature(
+                            sig = tItem.sig,
+                            visPrefix = "public ",
+                            openPrefix = "override ",
+                            selfTypeName = selfTypeWithGenerics,
+                            ownerGenerics = ownerGenerics,
+                            implGenerics = null,
+                            scopeSignatures = bridgeSignatures,
+                            isInterfaceMethod = false,
+                            asTopLevelExtension = false,
+                            isCompanionMember = false,
+                            fnBlock = null,
+                        )
+                    }
+                } ?: continue
+            val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
+            bridgeMembersOut += "$indent$sigHeader = this.$bridgeFn(${forwardArgs.joinToString(", ")})"
+        }
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderItemEnum(
     item: Item.Enum,
     attachedImpls: List<Item.Impl>,
@@ -1764,11 +2003,26 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
         val typeArgsUse = renderTypeArgumentsFromGenerics(item.generics, ownerTypeSimpleName = typeName)
         val selfTypeWithGenerics = typeName + typeArgsUse
         val namedEnumAssocs = sourceAssociatedParameters(item.generics, typeName).map { it.associated }
-        val (typeParams, superTraits) =
+        val (typeParams, rawSuperTraits) =
             withGenericParamScope(item.generics, extraTypeParams = enumParamRenames.values + namedEnumAssocs) {
-                renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics) to
+                renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics, allowFnTypeBounds = true) to
                     renderDistinctSuperTraits(attachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public "))
             }
+        val superTraits = rawSuperTraits.toMutableList()
+        val crossFileBridgeMembers = mutableListOf<String>()
+        if (!isLocalItem) {
+            withGenericParamScope(item.generics, extraTypeParams = enumParamRenames.values + namedEnumAssocs) {
+                applyCrossFileTraitImpls(
+                    typeName = typeName,
+                    selfTypeWithGenerics = selfTypeWithGenerics,
+                    ownerGenerics = item.generics,
+                    attachedImpls = attachedImpls,
+                    indent = "$indent    ",
+                    superTraitsOut = superTraits,
+                    bridgeMembersOut = crossFileBridgeMembers,
+                )
+            }
+        }
         if (variants.isEmpty() && typeParams.isEmpty() && superTraits.isEmpty() && attachedImpls.isEmpty()) {
             val emptyClassKw = if (useFinalAbiLayout) "class " else "open class "
             val ctorSig = if (multilineHeader) "(\n$indent    public val handle: Long = -1L,\n$indent)" else "(public val handle: Long = -1L)"
@@ -1783,6 +2037,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                         ownerGenerics = item.generics,
                         attachedImpls = attachedImpls,
                         indent = "$indent    ",
+                        extraMembers = crossFileBridgeMembers,
                         isLocalClass = isLocalItem,
                         isObjectOwner = true,
                     )
@@ -1807,6 +2062,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                         item.generics,
                         attachedImpls,
                         "$indent    ",
+                        extraMembers = crossFileBridgeMembers,
                         isLocalClass = isLocalItem,
                         emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
                     )
@@ -1872,15 +2128,16 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
             }
         }
         if (hasDeriveTrait(item.attrs, "PartialEq")) {
-            sb.append("\n$indent    public fun rustEquals(other: $selfTypeWithGenerics): Boolean = this == other\n")
+            sb.append("\n$indent    public fun rustEquals(other: $selfTypeWithGenerics): ${kotlinBuiltinTypeName("Boolean")} = this == other\n")
         }
         if (isSimpleEnum && typeParams.isEmpty() && variants.isNotEmpty()) {
             if (reprKotlinType != null) {
                 appendDiscriminantConversionMethods(sb, indent, attachedMembers, "value", reprKotlinType)
             } else {
+                val intRetType = kotlinBuiltinTypeName("Int")
                 val variantBranches = variants.mapIndexed { idx, v -> "$indent        ${rustTypeIdentToKotlin(v.ident.toString())} -> $idx" }
-                sb.append("\n$indent    private fun kmDiscriminant(): Int =\n$indent        when (this) {\n${variantBranches.joinToString("\n")}\n$indent        }\n")
-                appendDiscriminantConversionMethods(sb, indent, attachedMembers, "kmDiscriminant()", "Int")
+                sb.append("\n$indent    private fun kmDiscriminant(): $intRetType =\n$indent        when (this) {\n${variantBranches.joinToString("\n")}\n$indent        }\n")
+                appendDiscriminantConversionMethods(sb, indent, attachedMembers, "kmDiscriminant()", intRetType)
             }
         }
         if (attachedMembers.isNotEmpty()) sb.append('\n').append(attachedMembers).append('\n')
@@ -1916,6 +2173,7 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
                 enumFilteredImpls,
                 "$indent    ",
                 isLocalClass = isLocalItem,
+                isEnumClass = true,
                 emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
             )
         }
@@ -1994,8 +2252,9 @@ private fun KotlinJ2KEmitter.appendDiscriminantConversionMethods(
     val memberWalker = KotlinTokenWalker(attachedMembers)
     for ((fnName, retType) in ENUM_SCALAR_CONVERSION_SPECS) {
         if (!memberWalker.declaresFunctionNamed(fnName)) {
-            val bodyExpr = if (retType == directType) sourceExpr else "$sourceExpr.$fnName()"
-            sb.append("\n$indent    public fun $fnName(): $retType = $bodyExpr\n")
+            val renderedRet = kotlinBuiltinTypeName(retType)
+            val bodyExpr = if (renderedRet == directType) sourceExpr else "$sourceExpr.$fnName()"
+            sb.append("\n$indent    public fun $fnName(): $renderedRet = $bodyExpr\n")
         }
     }
 }

@@ -88,6 +88,47 @@ class JvmNativeIoTest {
     }
 
     @Test
+    fun discoverExternalCrateAbiFromDiskFallsBackToGradlePropertiesForSubpackageCrate() {
+        val base = prepareScratchDir()
+        val suffix = randomLong().toULong().toString()
+        val repoRoot = base.resolve("gradle-props-$suffix")
+        val encodeDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/objc2/encode/encoding")
+        val runtimeDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/objc2/runtime")
+        val gradlePropsPath = repoRoot.resolve("gradle.properties").toString()
+        val encodingKtPath = encodeDir.resolve("Encoding.kt").toString()
+        val anchorPath = runtimeDir.resolve("RuntimeStructs.kt").toString()
+        val crateNamespaces = mapOf("objc2Encode" to "io.github.kotlinmania.objc2.encode")
+        try {
+            listOf(encodeDir, runtimeDir).forEach { dir ->
+                SystemFileSystem.createDirectories(dir, mustCreate = false)
+            }
+            writeOverwrite(
+                gradlePropsPath,
+                "project.namespace=io.github.kotlinmania.objc2\ncrate.objc2_encode=io.github.kotlinmania.objc2.encode\n",
+            )
+            writeOverwrite(
+                encodingKtPath,
+                "package io.github.kotlinmania.objc2.encode.encoding\npublic sealed class Encoding\n",
+            )
+            writeOverwrite(
+                anchorPath,
+                "package io.github.kotlinmania.objc2.runtime\npublic class AnyObject\n",
+            )
+
+            val scan = discoverExternalCrateAbiFromDisk(anchorPath, crateNamespaces)
+            val encodeSyms = scan.symbolPackages["objc2Encode"].orEmpty()
+            assertEquals(
+                listOf("io.github.kotlinmania.objc2.encode.encoding"),
+                encodeSyms["Encoding"],
+            )
+        } finally {
+            listOf(encodingKtPath, anchorPath, gradlePropsPath).forEach { path ->
+                SystemFileSystem.delete(KmPath(path), mustExist = false)
+            }
+        }
+    }
+
+    @Test
     fun discoverExternalCrateAbiFromDiskFindsMultiCrateSymbolsAndInvalidatesOnNewFiles() {
         val base = prepareScratchDir()
         val suffix = randomLong().toULong().toString()
@@ -268,5 +309,78 @@ class JvmNativeIoTest {
             SystemFileSystem.delete(subDir, mustExist = false)
             SystemFileSystem.delete(caseDir, mustExist = false)
         }
+    }
+
+    @Test
+    fun transparentBoolNewtypeWithSplitSubmoduleAliasBridgesAcrossNativeJvmAndJs() {
+        val sources =
+            linkedMapOf(
+                "lib.rs" to
+                    """
+                    pub mod runtime;
+                    pub mod ffi;
+                    """.trimIndent(),
+                "runtime/mod.rs" to
+                    """
+                    pub mod bool;
+                    """.trimIndent(),
+                "runtime/bool.rs" to
+                    """
+                    mod inner {
+                        pub(crate) type BOOL = bool;
+                    }
+                    #[repr(transparent)]
+                    pub struct Bool {
+                        value: inner::BOOL,
+                    }
+                    """.trimIndent(),
+                "ffi/class.rs" to
+                    """
+                    use crate::runtime::bool::Bool;
+                    extern "C" {
+                        pub fn check(b: Bool) -> Bool;
+                    }
+                    """.trimIndent(),
+            )
+        val written =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.objc2",
+                        "-o",
+                        "proj/src/common/commonMain/kotlin/io/github/kotlinmania/objc2",
+                        "crate/src",
+                    ),
+                sources = sources.mapKeys { "crate/src/${it.key}" },
+                dirRoot = "crate/src",
+                metadataStripPrefix = "crate/src/",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.objc2",
+                        projectName = "objc2-kotlin",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        projectFfiName = "Objc2",
+                    ),
+            )
+        val nativeActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassNativeActuals.kt") }?.value
+                ?: error("Missing ClassNativeActuals.kt in ${written.keys}")
+        val jvmActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJvmActuals.kt") }?.value
+                ?: error("Missing ClassJvmActuals.kt in ${written.keys}")
+        val jsActuals =
+            written.entries.firstOrNull { it.key.endsWith("ClassJsActuals.kt") }?.value
+                ?: error("Missing ClassJsActuals.kt in ${written.keys}")
+
+        assertContains(nativeActuals, "Bool(objc2FfiClsClassCheck(b.value))")
+        assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassCheck(b.value))")
+        assertContains(jsActuals, "if (ffiClsClassNapiAddon != null) Bool((ffiClsClassNapiAddon.objc2FfiClsClassCheck(b.value) as Boolean))")
+        assertFalse(nativeActuals.contains("Bool()"))
+        assertFalse(jvmActuals.contains("Bool()"))
+        assertFalse(jsActuals.contains(": Bool =\n    throw UnsupportedOperationException"))
     }
 }
