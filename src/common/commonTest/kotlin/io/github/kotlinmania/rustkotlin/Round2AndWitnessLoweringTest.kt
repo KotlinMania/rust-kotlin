@@ -3137,4 +3137,55 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "val a = stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "return stepForwardCheckedNonZeroUByte(start, count)")
     }
+
+    @Test
+    fun batch2aaDefaultWitnessNotInterceptedNonZeroMinMaxFmtImportsAndMutableMaybeUninitArray() {
+        val rs =
+            """
+            pub struct NonZeroU8Inner;
+            pub struct NonZero<T, Inner>(T, Inner);
+            pub struct MaybeUninit<T>(T);
+            pub struct Formatter;
+            pub trait Default {
+                fn default() -> Self;
+            }
+            impl<T: Default, U: Default> Default for (T, U) {
+                fn default() -> Self {
+                    ({ let x: T = Default::default(); x }, { let x: U = Default::default(); x })
+                }
+            }
+            pub fn use_nonzero_minmax() -> (NonZero<u8, NonZeroU8Inner>, NonZero<u8, NonZeroU8Inner>) {
+                (NonZero::<u8, NonZeroU8Inner>::MIN, NonZero::<u8, NonZeroU8Inner>::MAX)
+            }
+            impl NonZero<u8, NonZeroU8Inner> {
+                pub fn min_and_max() -> (Self, Self) {
+                    (Self::MIN, Self::MAX)
+                }
+            }
+            pub fn format_parts(f: &mut Formatter, s: &str, x: u8) {
+                let _ = f.write_fmt(s);
+                let _ = x.fmt(f);
+            }
+            pub fn make_buf() -> [MaybeUninit<u8>; 8] {
+                [const { MaybeUninit::uninit() }; 8]
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.iter.range",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "defaultTFn()")
+        assertContains(kt, "defaultUFn()")
+        assertContains(kt, "NonZero.newUnchecked<NonZeroU8Inner, UByte>(1u.toUByte())")
+        assertContains(kt, "NonZero.newUnchecked<NonZeroU8Inner, UByte>(UByte.MAX_VALUE)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.writeFmt")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.fmt")
+        assertContains(kt, "public fun makeBuf(): MutableList<MaybeUninit<UByte>>")
+        assertContains(kt, "MutableList(8) { MaybeUninit.uninit(PrimitiveLayouts.U8) }")
+    }
 }

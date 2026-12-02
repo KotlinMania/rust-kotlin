@@ -705,7 +705,11 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
                     isOptionFnTypeAliasRenderedType(elemRendered) -> "${elemRendered}Fn"
                     else -> elemRendered
                 }
-            "List<$nonNullElem>"
+            if (nonNullElem.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
+                "MutableList<$nonNullElem>"
+            } else {
+                "List<$nonNullElem>"
+            }
         }
     }
 }

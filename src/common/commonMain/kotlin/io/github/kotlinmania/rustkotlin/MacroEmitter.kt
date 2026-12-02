@@ -1930,7 +1930,10 @@ private class ExprPathResolutionEmitter(
         }
         if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty()) {
             val traitRaw = emitter.currentStandaloneImplTraitPath?.lastCleanIdent()
-            if (rawSegNames[0] == "Self" || (traitRaw != null && rawSegNames[0] == traitRaw)) {
+            val hasTypeParamWitness =
+                rawSegNames[0] != "Self" &&
+                    emitter.currentTypeParamWitnessCalls.keys.any { it.second == rawSegNames[1] }
+            if (!hasTypeParamWitness && (rawSegNames[0] == "Self" || (traitRaw != null && rawSegNames[0] == traitRaw))) {
                 emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
                     val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
                     return "$target$methodTypeArgs"
@@ -2578,6 +2581,36 @@ private class ExprPathResolutionEmitter(
     ): String? {
         if (hasTrailingArgs || rawSegNames.isEmpty()) return null
         if (rawSegNames.size == 1 && scopeBuilder.resolveLocalKotlinName(rawSegNames[0]) != null) return null
+        if (rawSegNames.size == 2 && rawSegNames[0] == "Self" && (rawSegNames[1] == "MIN" || rawSegNames[1] == "MAX")) {
+            val selfParsed = selfTypeName?.asKotlinRenderedType()
+            if (selfParsed?.simpleName == "NonZero" && selfParsed.typeArgs.size == 2) {
+                val prim = selfParsed.typeArgs[0].trim()
+                val inner = selfParsed.typeArgs[1].trim()
+                val constName = rawSegNames[1]
+                val valExpr =
+                    when (prim) {
+                        "UByte" -> if (constName == "MIN") "1u.toUByte()" else "UByte.MAX_VALUE"
+                        "UShort" -> if (constName == "MIN") "1u.toUShort()" else "UShort.MAX_VALUE"
+                        "UInt" -> if (constName == "MIN") "1u" else "UInt.MAX_VALUE"
+                        "ULong" -> if (constName == "MIN") "1uL" else "ULong.MAX_VALUE"
+                        "U128" -> if (constName == "MIN") "U128.ONE" else "U128.MAX_VALUE"
+                        "Byte" -> if (constName == "MIN") "Byte.MIN_VALUE" else "Byte.MAX_VALUE"
+                        "Short" -> if (constName == "MIN") "Short.MIN_VALUE" else "Short.MAX_VALUE"
+                        "Int" ->
+                            when {
+                                inner == "NonZeroUsizeInner" && constName == "MIN" -> "1"
+                                constName == "MIN" -> "Int.MIN_VALUE"
+                                else -> "Int.MAX_VALUE"
+                            }
+                        "Long" -> if (constName == "MIN") "Long.MIN_VALUE" else "Long.MAX_VALUE"
+                        "I128" -> if (constName == "MIN") "I128.MIN_VALUE" else "I128.MAX_VALUE"
+                        else -> null
+                    }
+                if (valExpr != null) {
+                    return "NonZero.newUnchecked<$inner, $prim>($valExpr)"
+                }
+            }
+        }
         val mappedSelfSegs =
             when {
                 rawSegNames.size == 2 && rawSegNames[0] == "Self" && selfBase != null -> {
