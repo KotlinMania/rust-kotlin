@@ -315,7 +315,7 @@ internal class CallLoweringContext(
                     callee == "syscall" || callee.endsWith(".syscall") ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = argIdx > 0, preferI64Init = argIdx == 0)
                     paramKind != null -> {
-                        emitter.currentExpectedParseTargetType = expectedParamSimpleType ?: numericKindToPureTypeName(paramKind)
+                        emitter.currentExpectedParseTargetType = expectedParamSimpleType ?: emitter.numericKindToPureTypeName(paramKind)
                         try {
                             emitter.renderTypedNumericInitializer(argExpr, paramKind, indent, selfTypeName)
                         } finally {
@@ -384,7 +384,7 @@ internal class CallLoweringContext(
                     if (rawCallSegs[0] == "Self") {
                         selfTypeName?.simpleKotlinTypeName()
                     } else {
-                        rustPrimitivePathNameToKind(rawCallSegs[0])?.let(::numericKindToPureTypeName)
+                        emitter.rustPrimitivePathNameToKind(rawCallSegs[0])?.let(emitter::numericKindToPureTypeName)
                     }
                 primOwner?.takeIf { emitter.resolveNumericKind(it) != null }
             } else {
