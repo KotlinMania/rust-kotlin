@@ -368,7 +368,7 @@ internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
         fnWhere = fnWhere,
         implWhere = implWhere,
         ownerTypeSimpleName = ownerTypeSimpleName ?: currentBoundedTypeName?.headKotlinTypePath(),
-        declaredTraitNames = inspector.declaredTraitsByName.keys,
+        declaredTraitNames = inspector.declaredTraitsByName.filterValues { it.items.isNotEmpty() }.keys,
         isIgnoredTraitBound = { rawIdent, ktTrait, path ->
             ktTrait !in inspector.declaredTypeNames &&
                 rawIdent !in ITERATOR_ASSOC_TRAITS &&

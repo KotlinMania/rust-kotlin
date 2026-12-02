@@ -1719,7 +1719,11 @@ internal class TypeParameterClauseEmitter(
         val boundedTp = emitter.currentBoundedTypeName
         val isPrivateSealedBound = segs.size >= 2 && segs[segs.size - 2].ident.toString() in setOf("private", "sealed") && last == "Sealed"
         if (isPrivateSealedBound ||
-            (last in IGNORED_TRAIT_BOUNDS && ktTrait !in emitter.inspector.declaredTraitsByName) ||
+            (
+                last in IGNORED_TRAIT_BOUNDS && emitter.inspector.declaredTraitsByName[ktTrait]
+                    ?.items
+                    ?.isNotEmpty() != true
+            ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
