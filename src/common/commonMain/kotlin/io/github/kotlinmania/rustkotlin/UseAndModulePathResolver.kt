@@ -459,6 +459,21 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
     var guard = 0
     while (guard++ < 6) {
         val firstRaw = cur.firstOrNull()?.removePrefix("r#") ?: break
+        if (firstRaw == "self" && cur.size >= 3) {
+            val secondRaw = cur[1].removePrefix("r#")
+            val overrideStem = inspector.localExternalModulePathOverrides[secondRaw]
+            if (overrideStem != null) {
+                cur = listOf("self", overrideStem) + cur.drop(2)
+                continue
+            }
+        }
+        if (cur.size >= 2) {
+            val overrideStem = inspector.localExternalModulePathOverrides[firstRaw]
+            if (overrideStem != null) {
+                cur = listOf("self", overrideStem) + cur.drop(1)
+                continue
+            }
+        }
         val isCrateRootPrefix = firstRaw == "crate" || firstRaw in headerContext.selfCrateAliases
         if (isCrateRootPrefix && cur.size >= 3) {
             tryRewriteSeg(cur[1].removePrefix("r#"), cur.drop(2), checkLocalShadow = true)?.let {

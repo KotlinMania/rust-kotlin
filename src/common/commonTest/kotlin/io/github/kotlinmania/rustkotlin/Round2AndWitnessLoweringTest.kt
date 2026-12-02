@@ -2409,4 +2409,54 @@ class Round2AndWitnessLoweringTest {
         assertContains(asciiKt, "import io.github.kotlinmania.rustlang.core.char.methods.eqIgnoreAsciiCase")
         assertFalse("core.num.isAsciiLowercase" in asciiKt, asciiKt)
     }
+
+    @Test
+    fun batch2sCfgAttrPathModuleOverrideAndLargeTupleParamDestructuring() {
+        val modRs =
+            """
+            #[cfg_attr(target_pointer_width = "64", path = "error/repr_bitpacked.rs")]
+            mod repr;
+
+            use repr::Repr;
+
+            pub fn f(r: Repr) -> Repr {
+                r
+            }
+            """.trimIndent()
+        val modKt =
+            translateRustSourceToKotlin(
+                recognizeRust(modRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.io.error",
+                ),
+            )
+        assertContains(modKt, "import io.github.kotlinmania.crate.io.error.reprbitpacked.Repr")
+        assertFalse(".repr.Repr" in modKt, modKt)
+
+        val tupleRs =
+            """
+            pub fn from_tuple5<T>(tuple: (T, T, T, T, T)) -> [T; 5] {
+                let (e, d, c, b, a) = tuple;
+                [e, d, c, b, a]
+            }
+
+            #[allow(non_snake_case)]
+            pub fn from_tuple12<T>(tuple: (T, T, T, T, T, T, T, T, T, T, T, T)) -> [T; 12] {
+                let (E, D, C, B, A, Z, Y, X, W, V, U, T) = tuple;
+                [E, D, C, B, A, Z, Y, X, W, V, U, T]
+            }
+            """.trimIndent()
+        val tupleKt =
+            translateRustSourceToKotlin(
+                recognizeRust(tupleRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.tuple",
+                ),
+            )
+        assertContains(tupleKt, "tuple[0] as T")
+        assertContains(tupleKt, "listOf(")
+        assertFalse("floatArrayOf(" in tupleKt, tupleKt)
+    }
 }

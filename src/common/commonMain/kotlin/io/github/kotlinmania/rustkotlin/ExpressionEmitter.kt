@@ -127,9 +127,12 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     selfTypeName: String?,
 ): String {
     val targetTy = currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+    val effectiveContainerTy = targetTy ?: currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
     val resolvedArrayTy =
         targetTy?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
-            ?: if (targetTy == null || (!targetTy.startsWith("List<") && !targetTy.startsWith("MutableList<") && !targetTy.startsWith("Slice<"))) {
+            ?: if (effectiveContainerTy == null ||
+                (!effectiveContainerTy.startsWith("List<") && !effectiveContainerTy.startsWith("MutableList<") && !effectiveContainerTy.startsWith("Slice<"))
+            ) {
                 inferPrimitiveArrayTypeForArrayLiteral(containerExpr, selfTypeName)
             } else {
                 null

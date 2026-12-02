@@ -213,6 +213,37 @@ internal fun extractStringMetaAttribute(attrs: List<Attribute>, attrIdent: Strin
     return null
 }
 
+internal fun extractActiveModulePathOverrideStem(attrs: List<Attribute>): String? {
+    fun normalizeStem(rawPath: String): String? =
+        rawPath
+            .trim()
+            .substringAfterLast('/')
+            .removeSuffix(".rs")
+            .takeIf { it.isNotEmpty() }
+
+    extractStringMetaAttribute(attrs, "path")?.let { raw ->
+        return normalizeStem(raw)
+    }
+    for (attr in attrs) {
+        val meta = attr.meta
+        if (meta is Meta.List && meta.path.isIdent("cfg_attr")) {
+            val clauses = RustTokenCursor(meta.tokens.clone().toList()).splitByTopLevelPunct(',')
+            if (clauses.size < 2 || !evalCfgExpressionTokens(clauses[0])) continue
+            for (clause in clauses.drop(1)) {
+                if (clause.size >= 3 &&
+                    (clause[0] as? TokenTree.Ident)?.value?.toString() == "path" &&
+                    (clause[1] as? TokenTree.Punct)?.value?.asChar() == '='
+                ) {
+                    val lit = clause[2] as? TokenTree.Literal ?: continue
+                    val strVal = unquoteCfgStringLiteral(lit) ?: continue
+                    return normalizeStem(strVal)
+                }
+            }
+        }
+    }
+    return null
+}
+
 internal enum class NumericKind {
     I8,
     I16,
@@ -526,6 +557,7 @@ internal class CrateSymbolInspector(
     val traitResultMethods: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val localInlineModuleNames: MutableSet<String> = linkedSetOf()
     val localExternalModuleNames: MutableSet<String> = linkedSetOf()
+    val localExternalModulePathOverrides: MutableMap<String, String> = linkedMapOf()
     val declaredTopLevelFnRawNames: MutableSet<String> = linkedSetOf()
     val externFnKotlinNames: MutableSet<String> = linkedSetOf()
     val fnConstParamNames: MutableMap<String, Pair<Int, List<String>>> = linkedMapOf()
@@ -577,6 +609,7 @@ internal class CrateSymbolInspector(
         implMethodOwnerSynTypes.putAll(other.implMethodOwnerSynTypes)
         localInlineModuleNames.addAll(other.localInlineModuleNames)
         localExternalModuleNames.addAll(other.localExternalModuleNames)
+        localExternalModulePathOverrides.putAll(other.localExternalModulePathOverrides)
         allUseItems.addAll(other.allUseItems)
         blockLocalUseItems.addAll(other.blockLocalUseItems)
         enumTypeNames.addAll(other.enumTypeNames)
@@ -696,6 +729,9 @@ internal class CrateSymbolInspector(
                             localInlineModuleNames += modRaw
                         } else if (item.content == null) {
                             localExternalModuleNames += modRaw
+                            extractActiveModulePathOverrideStem(item.attrs)?.takeIf { it != modRaw }?.let { stem ->
+                                localExternalModulePathOverrides[modRaw] = stem
+                            }
                         }
                     }
                     else -> {}
@@ -1220,6 +1256,9 @@ internal class CrateSymbolInspector(
                 localInlineModuleNames += rawMod
             } else {
                 localExternalModuleNames += rawMod
+                extractActiveModulePathOverrideStem(i.attrs)?.takeIf { it != rawMod }?.let { stem ->
+                    localExternalModulePathOverrides[rawMod] = stem
+                }
             }
         }
         val pushedMod = blockDepth == 0 && i.content is ModContent.Inline
