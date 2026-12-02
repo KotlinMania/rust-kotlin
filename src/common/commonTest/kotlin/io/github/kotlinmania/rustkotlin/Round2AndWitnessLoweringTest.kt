@@ -2986,4 +2986,50 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "SeekFrom.Start(0uL)")
         assertContains(kt, "Hasher.newWithKeys(0uL, 0uL)")
     }
+
+    @Test
+    fun batch2xStepComparableCrateFmtResultAppendableBridgeAndAutoImports() {
+        val rs =
+            """
+            pub trait Step: Clone + PartialOrd + Sized {
+                fn forward(start: Self, n: usize) -> Self;
+            }
+
+            pub struct DisplayBuffer {
+                len: usize,
+            }
+
+            impl crate::fmt::Write for DisplayBuffer {
+                fn write_str(&mut self, _s: &str) -> crate::fmt::Result {
+                    self.len += 1;
+                    Ok(())
+                }
+            }
+
+            pub fn check_fmt_and_oct(f: &mut crate::fmt::Formatter<'_>, b: u8) -> (bool, bool) {
+                let has_fmt = f.width().is_some() || f.precision().is_some();
+                (has_fmt, b.is_ascii_octdigit())
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.displaybuffer",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "public interface Step<T> : Comparable<T>")
+        assertContains(kt, "public open class DisplayBuffer internal constructor")
+        assertContains(kt, ") : Appendable")
+        assertContains(kt, "public open fun writeStr(s: String): Result<Unit, Error>")
+        assertContains(kt, "public override fun append(csq: CharSequence?): Appendable")
+        assertContains(kt, "public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable")
+        assertContains(kt, "public override fun append(c: Char): Appendable")
+        assertContains(kt, "public open fun writeFmt(s: String): Result<Unit, Error> = this.writeStr(s)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.width")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.precision")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.isAsciiOctdigit")
+    }
 }

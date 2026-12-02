@@ -1172,10 +1172,36 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         val (superBounds, whereClause) =
             withBoundedTypeScope(boundedType = memberSelfType) {
                 val superList = item.supertraits.toList()
-                val sbList =
+                val baseSuperBounds =
                     superList
                         .mapNotNull { renderTypeParamBound(it, selfTypeName = memberSelfType) }
                         .distinctBy { it.simpleKotlinTypeName() }
+                val hasOrderingSuperBound =
+                    selfParamName != null &&
+                        traitName !in setOf("PartialOrd", "Ord", "PartialEq", "Eq") &&
+                        baseSuperBounds.none { it.simpleKotlinTypeName() in setOf("Comparable", "PartialOrd", "Ord") } &&
+                        superList.any { bound ->
+                            val tPath = (bound as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: return@any false
+                            val lastSeg = tPath.segments.lastOrNull() ?: return@any false
+                            val rawIdent = lastSeg.cleanIdent()
+                            val isOrderingTrait = rawIdent == "PartialOrd" || rawIdent == "Ord"
+                            val argMatchesSelf =
+                                lastSeg.arguments is PathArguments.None ||
+                                    (
+                                        lastSeg.arguments is PathArguments.AngleBracketed &&
+                                            (lastSeg.arguments as PathArguments.AngleBracketed)
+                                                .args
+                                                .singleOrNull()
+                                                ?.let { (it as? GenericArgument.TypeArg)?.type }
+                                                ?.unqualifiedPath()
+                                                ?.singleSegment()
+                                                ?.cleanIdent() == "Self"
+                                    )
+                            isOrderingTrait &&
+                                argMatchesSelf &&
+                                rustTypeIdentToKotlin(rawIdent) !in inspector.declaredTraitsByName
+                        }
+                val sbList = if (hasOrderingSuperBound) baseSuperBounds + "Comparable<$selfParamName>" else baseSuperBounds
                 val withDropSuper =
                     if (!headerContext.rawAbiMode &&
                         headerContext.packageName == "$coreNsForOps.ops.drop" &&

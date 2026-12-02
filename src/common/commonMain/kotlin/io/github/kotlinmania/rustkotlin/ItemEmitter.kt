@@ -1362,6 +1362,7 @@ private class StructDeclarationEmitter(
                     }
             }
             appendAutoCloseableDropBridgeIfEligible(effectiveAttachedImpls, liveField, isDataClass, useBodyPropertiesForLargeStruct, superTraits, extraMembers)
+            appendAppendableWriteBridgesIfEligible(effectiveAttachedImpls, useFinalAbiLayout, superTraits, extraMembers)
 
             val classKeyword =
                 when {
@@ -1570,6 +1571,41 @@ private class StructDeclarationEmitter(
                 "$selfTypeWithGenerics(fieldStorage, fieldLayout)"
         }
         return transparentConcreteForSwift
+    }
+
+    private fun appendAppendableWriteBridgesIfEligible(
+        effectiveAttachedImpls: List<Item.Impl>,
+        useFinalAbiLayout: Boolean,
+        superTraits: List<String>,
+        extraMembers: MutableList<String>,
+    ) {
+        if (superTraits.none { it.headKotlinTypePath() == "Appendable" }) return
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeStr")) return
+        val mIndent = "$indent    "
+        val openMod = if (useFinalAbiLayout) "" else "open "
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "append")) {
+            extraMembers += "${mIndent}public override fun append(csq: CharSequence?): Appendable { this.writeStr(csq?.toString() ?: \"null\"); return this }"
+            extraMembers += "${mIndent}public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable { this.writeStr((csq ?: \"null\").subSequence(start, end).toString()); return this }"
+            extraMembers += "${mIndent}public override fun append(c: Char): Appendable { this.writeStr(c.toString()); return this }"
+        }
+        if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeFmt")) {
+            val isRustLangTagged =
+                emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true &&
+                    emitter.usesTaggedCoreResult()
+            if (isRustLangTagged) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val errRef = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
+                val resName =
+                    when {
+                        emitter.hasDeclaredResultEnum() -> "Result"
+                        "Result" in emitter.inspector.declaredTypeNames -> "$coreNs.result.Result"
+                        else -> emitter.sourceResultName()
+                    }
+                extraMembers += "${mIndent}public ${openMod}fun writeFmt(s: String): $resName<Unit, $errRef> = this.writeStr(s)"
+            } else {
+                extraMembers += "${mIndent}public ${openMod}fun writeFmt(s: String) { this.writeStr(s) }"
+            }
+        }
     }
 
     private fun appendAutoCloseableDropBridgeIfEligible(

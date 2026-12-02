@@ -1268,11 +1268,12 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
         if ("Ok" !in emitter.inspector.declaredTypeNames) {
             fun matchesCoreOrStdMod(expected: String): Boolean {
                 val modIdx = rawSegNames.size - 2
-                return (modIdx >= 0 && rawSegNames[modIdx] == expected && (modIdx == 0 || rawSegNames[modIdx - 1] in setOf("core", "std", "alloc"))) ||
+                return (modIdx >= 0 && rawSegNames[modIdx] == expected && (modIdx == 0 || rawSegNames[modIdx - 1] in setOf("core", "std", "alloc", "crate"))) ||
                     resolvedModImp == expected ||
                     resolvedModImp == "core.$expected" ||
                     resolvedModImp == "std.$expected" ||
-                    resolvedModImp == "alloc.$expected"
+                    resolvedModImp == "alloc.$expected" ||
+                    resolvedModImp == "crate.$expected"
             }
             if (ctx.lastSeg.arguments is PathArguments.None &&
                 rawSegNames.size >= 2 &&

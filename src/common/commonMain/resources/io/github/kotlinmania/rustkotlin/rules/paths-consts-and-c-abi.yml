@@ -236,7 +236,7 @@ coreAutoImportRoutes:
     subpkg: "char.methods"
     symbols:
       - "isAscii isAsciiAlphabetic isAsciiUppercase isAsciiLowercase isAsciiAlphanumeric"
-      - "isAsciiDigit isAsciiHexdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
+      - "isAsciiDigit isAsciiHexdigit isAsciiOctdigit isAsciiPunctuation isAsciiGraphic isAsciiWhitespace"
       - "isAsciiControl toAsciiLowercase toAsciiUppercase eqIgnoreAsciiCase"
 
   # Managed-ABI `core` hint, layout, unaligned pointer, `error`, and `cmp` symbols
@@ -254,9 +254,10 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "clone", symbols: "clone" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getUnchecked getUncheckedMut copyFromSlice"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getMut getUnchecked getUncheckedMut copyFromSlice"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
-  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut" }
+  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut writeCopyOfSlice" }
+  - { condition: always, subpkg: "fmt", symbols: "width precision" }
   - condition: atomicIdent
     subpkg: "sync.atomic"
     symbols:
