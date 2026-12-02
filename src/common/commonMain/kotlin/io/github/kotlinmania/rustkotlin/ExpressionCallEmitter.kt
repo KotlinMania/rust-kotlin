@@ -1120,7 +1120,7 @@ private object MemTakeCallRule : CalleeDispatchRule() {
                             importedPkg?.let { it.endsWith(".core.mem") || it.endsWith(".mem") || it == "mem" } == true ||
                                 resolvedBinding?.let { it.endsWith(".mem.take") || it == "mem.take" } == true ||
                                 emitter.extraTypePathImports.any { it.endsWith(".core.mem.take") || it.endsWith(".mem.take") } ||
-                                emitter.headerContext.packageName.endsWith(".core.mem")
+                                emitter.headerContext.packageName?.endsWith(".core.mem") == true
                         )
                 )
         if (!isMemTake) return null
