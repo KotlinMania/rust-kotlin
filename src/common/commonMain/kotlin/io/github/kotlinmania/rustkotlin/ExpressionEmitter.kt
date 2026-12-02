@@ -146,7 +146,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
-    val isMutableList = targetTy?.startsWith("MutableList<") == true
+    val isMutableList =
+        (targetTy ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 }?.removeSuffix("?")?.trim())
+            ?.startsWith("MutableList<") == true
     return if (elems != null) {
         val renderedElems =
             try {
