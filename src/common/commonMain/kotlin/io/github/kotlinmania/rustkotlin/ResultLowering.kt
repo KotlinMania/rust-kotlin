@@ -101,6 +101,10 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
         if (aliasPair != null) {
             return singleOk to aliasPair.second
         }
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val importsCoreIoErrorResult =
+            importedSimpleNameToPkg["Result"] == "$coreNs.io.error" ||
+                extraTypePathImports.any { it.endsWith(".io.error.Result") }
         val importsIoResult =
             importedSimpleNameToPkg["Result"]?.let { it.endsWith(".io") || it.endsWith(".io.error") } == true ||
                 extraTypePathImports.any { (".io." in it || it.endsWith(".io.Result")) && it.endsWith(".Result") } ||
@@ -114,9 +118,10 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
                             leaf.segments.dropLast(1).any { it.removePrefix("r#") == "io" }
                     }
                 }
-        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val errName =
             when {
+                importsCoreIoErrorResult ->
+                    if (headerContext.packageName == "$coreNs.io.error") "Error" else "$coreNs.io.error.Error"
                 importsIoResult ->
                     if (headerContext.packageName == "$coreNs.error") "Error" else "$coreNs.error.Error"
                 "Error" in importedSimpleNameToPkg || "Error" in inspector.declaredTypeNames -> "Error"

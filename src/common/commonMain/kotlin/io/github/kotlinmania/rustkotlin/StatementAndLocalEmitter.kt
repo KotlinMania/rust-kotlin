@@ -1661,10 +1661,10 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     val expectsMutableList = keyword == "var" || inferredArrayTarget?.startsWith("MutableList<") == true
     if (expectsMutableList && explicitLocalAnnotation == null && diverge == null) {
-        if (unwrappedInitExpr is Expr.Repeat && rhs.startsWith("List(")) {
+        if (unwrappedInitExpr is Expr.Repeat && (rhs.startsWith("List(") || rhs.startsWith("List<"))) {
             rhs = "Mutable$rhs"
-        } else if (unwrappedInitExpr is Expr.Repeat && rhs.startsWith("run { val repeatElem") && "; List(" in rhs) {
-            rhs = rhs.replaceFirst("; List(", "; MutableList(")
+        } else if (unwrappedInitExpr is Expr.Repeat && rhs.startsWith("run { val repeatElem") && ("; List(" in rhs || "; List<" in rhs)) {
+            rhs = rhs.replaceFirst("; List", "; MutableList")
         } else if (unwrappedInitExpr is Expr.Array && rhs.startsWith("listOf(")) {
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }

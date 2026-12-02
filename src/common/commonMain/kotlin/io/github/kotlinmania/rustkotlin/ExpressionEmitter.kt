@@ -161,14 +161,42 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
                 currentExpectedParseTargetType = prevParseTarget
             }
         val len = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(lenExpr, NumericKind.I32, indent, selfTypeName), lenExpr, selfTypeName)
+        val baseCtorName = if (isMutableList) "MutableList" else "List"
+        val repeatElemPrefix = renderedElem.substringBefore('(').trim()
+        val repeatVariantOwnerType =
+            if ('.' in repeatElemPrefix && '<' !in repeatElemPrefix) {
+                val ownerPart = repeatElemPrefix.substringBeforeLast('.').trim()
+                val variantPart = repeatElemPrefix.substringAfterLast('.').trim()
+                val ownerSimple = ownerPart.substringAfterLast('.')
+                val isEnumOrSealedVariant =
+                    ownerPart.isNotEmpty() &&
+                        variantPart.isNotEmpty() &&
+                        variantPart.first().isUpperCase() &&
+                        !isScreamingSnakeIdent(variantPart) &&
+                        ownerSimple.isNotEmpty() &&
+                        ownerSimple.first().isUpperCase() &&
+                        resolveNumericKind(ownerSimple) == null &&
+                        ownerSimple !in NON_SEALED_VARIANT_OWNER_BUILTINS &&
+                        (
+                            ownerSimple in inspector.enumTypeNames ||
+                                ownerSimple in headerContext.crateSymbolSubpackages ||
+                                inferExprRenderedType(repExpr, selfTypeName)?.removeSuffix("?")?.trim()?.substringAfterLast('.') == ownerSimple
+                        )
+                if (isEnumOrSealedVariant) ownerPart else null
+            } else {
+                null
+            }
         renderRepeatCollectionExpr(
             repExpr = repExpr,
             elemText = renderedElem,
             lenText = len,
-            ctorName = if (isMutableList) "MutableList" else "List",
+            ctorName = if (repeatVariantOwnerType != null) "$baseCtorName<$repeatVariantOwnerType>" else baseCtorName,
         )
     }
 }
+
+private val NON_SEALED_VARIANT_OWNER_BUILTINS: Set<String> =
+    setOf("UByte", "UShort", "UInt", "ULong", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "Boolean", "String", "Unit")
 
 internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeName: String?): String =
     when (expr) {

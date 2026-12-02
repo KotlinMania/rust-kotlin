@@ -2310,4 +2310,56 @@ class Round2AndWitnessLoweringTest {
         }
         assertFalse("val (a, b, c, d, e, f, g, h)" in kt, kt)
     }
+
+    @Test
+    fun batch2qCoreIoErrorResultAndSealedVariantRepeatListTypeArg() {
+        val ioUtilRs =
+            """
+            use crate::error::Error;
+            use crate::io::error::Result;
+
+            pub fn ok_unit() -> Result<()> {
+                Ok(())
+            }
+            """.trimIndent()
+        val ioUtilKt =
+            translateRustSourceToKotlin(
+                recognizeRust(ioUtilRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.util",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "Error" to listOf("error", "io.error"),
+                            "Result" to listOf("io.error"),
+                        ),
+                ),
+            )
+        assertContains(ioUtilKt, "io.github.kotlinmania.rustlang.core.io.error.Error")
+        assertFalse("core.error.Error>(Unit)" in ioUtilKt, ioUtilKt)
+
+        val repeatRs =
+            """
+            pub enum AsciiChar {
+                Null,
+                ReverseSolidus,
+            }
+
+            pub fn make_buf() -> Vec<AsciiChar> {
+                let mut out = [AsciiChar::Null; 4];
+                out[0] = AsciiChar::ReverseSolidus;
+                out.to_vec()
+            }
+            """.trimIndent()
+        val repeatKt =
+            translateRustSourceToKotlin(
+                recognizeRust(repeatRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.escape",
+                ),
+            )
+        assertContains(repeatKt, "MutableList<AsciiChar>(4) { AsciiChar.Null }")
+    }
 }
