@@ -3090,4 +3090,46 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "NonNull.newUnchecked(p)")
         assertContains(kt, "AtomicPtr.new(f)")
     }
+
+    @Test
+    fun batch2zMaybeUninitRepeatLayoutErasedPtrNoTypeArgsStepCompanionAndSameImplSiblingCalls() {
+        val rs =
+            """
+            pub struct MaybeUninit<T>(T);
+            pub struct NonNull<T>(*mut T);
+            pub struct AtomicPtr<T>(*mut T);
+            pub struct NonZero<T>(T);
+            pub trait Step: Clone + PartialOrd {
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+            impl Step for NonZero<u8> {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    let _a = Self::forward_checked(start, count);
+                    Step::forward_checked(start, count)
+                }
+            }
+            pub fn uninit_buf() -> [MaybeUninit<u8>; 4] {
+                [const { MaybeUninit::uninit() }; 4]
+            }
+            pub unsafe fn raw_ptr_no_turbofish(p: *mut u8, f: *mut u32) {
+                let _nn = unsafe { NonNull::new_unchecked(p) };
+                let _ap = AtomicPtr::new(f);
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.iter.range",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "PrimitiveLayouts.U8")
+        assertContains(kt, "NonNull.newUnchecked(p)")
+        assertContains(kt, "AtomicPtr.new(f)")
+        assertContains(kt, "public fun <T : Step<T>> forwardChecked(start: T, count: Int): T? = start.forwardChecked(start, count)")
+        assertContains(kt, "val a = stepForwardCheckedNonZeroUByte(start, count)")
+        assertContains(kt, "return stepForwardCheckedNonZeroUByte(start, count)")
+    }
 }

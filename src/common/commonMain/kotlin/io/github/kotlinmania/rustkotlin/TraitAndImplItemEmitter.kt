@@ -1327,6 +1327,15 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             prevTraitConstParams = prevTraitConstParams,
             members = members,
         )
+        appendSelfParamReceiverlessTraitCompanion(
+            item = item,
+            traitName = traitName,
+            selfParamName = selfParamName,
+            isLocalItem = isLocalItem,
+            assocTypeNames = assocTypeNames,
+            indent = indent,
+            members = members,
+        )
 
         if (members.isNotEmpty()) {
             sb.append(" {\n${members.joinToString("\n\n")}\n$indent}")
@@ -1669,6 +1678,60 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
     }
 }
 
+private fun KotlinJ2KEmitter.appendSelfParamReceiverlessTraitCompanion(
+    item: Item.Trait,
+    traitName: String,
+    selfParamName: String?,
+    isLocalItem: Boolean,
+    assocTypeNames: List<String>,
+    indent: String,
+    members: MutableList<String>,
+) {
+    if (isLocalItem || selfParamName == null || !item.generics.params.isEmpty() || assocTypeNames.isNotEmpty()) return
+    if (members.any { it.trimStart().startsWith("public companion object") }) return
+    val companionSigs = linkedMapOf<String, Int>()
+    val companionMethods =
+        item.items
+            .filterIsInstance<TraitItem.Fn>()
+            .filter {
+                !traitItemHasDocOnlyCfg(it) && !it.sig.hasSelfReceiver() &&
+                    it.sig.generics.params
+                        .isEmpty()
+            }.mapNotNull { tFn ->
+                val firstTyped =
+                    tFn.sig.inputs
+                        .toList()
+                        .firstOrNull() as? FnArg.Typed ?: return@mapNotNull null
+                if ((firstTyped.pat as? Pat.Ident) == null) return@mapNotNull null
+                val firstParamRendered = renderType(firstTyped.ty, selfTypeName = selfParamName).removeSuffix("?").trim()
+                if (firstParamRendered != selfParamName) return@mapNotNull null
+                val sigHeader =
+                    withSignatureInspectionDefScope {
+                        renderFunctionSignature(
+                            sig = tFn.sig,
+                            visPrefix = "public ",
+                            openPrefix = "",
+                            selfTypeName = selfParamName,
+                            ownerGenerics = null,
+                            scopeSignatures = companionSigs,
+                            isInterfaceMethod = false,
+                            isCompanionMember = true,
+                            fnBlock = tFn.default,
+                        )
+                    } ?: return@mapNotNull null
+                if (!sigHeader.startsWith("public fun ") || sigHeader.startsWith("public fun <")) return@mapNotNull null
+                val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
+                val recvArg = forwardArgs.firstOrNull() ?: return@mapNotNull null
+                val ktFnName = rustFunctionIdentToKotlin(tFn.sig.ident.toString())
+                val boundHeader = sigHeader.replaceFirst("public fun ", "public fun <$selfParamName : $traitName<$selfParamName>> ")
+                val doc = renderKDocFromAttributes(tFn.attrs, "$indent        ")
+                "$doc$indent        $boundHeader = $recvArg.$ktFnName(${forwardArgs.joinToString(", ")})"
+            }
+    if (companionMethods.isNotEmpty()) {
+        members += "$indent    public companion object {\n${companionMethods.joinToString("\n")}\n$indent    }"
+    }
+}
+
 internal fun extractSigHeaderForwardArgs(sigHeader: String): List<String> =
     SignatureForwardArgWalker(sigHeader).extractArgs()
 
@@ -1825,6 +1888,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevSubst = substitutedTypeParamTypes
     val prevStandaloneTraitPath = currentStandaloneImplTraitPath
     val prevStandaloneSelfTy = currentStandaloneImplSelfSynType
+    val prevStandaloneReceiverlessTargets = currentStandaloneImplReceiverlessFnTargets
     val prevAssocTypes = currentImplAssocTypes
     val prevInTopLevelExtension = inTopLevelExtensionImpl
     if (closureRecv != null) {
@@ -1909,6 +1973,32 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                 }
         }
         if (earlyExit) return ""
+        currentStandaloneImplReceiverlessFnTargets =
+            if (!isLocalItem && traitPath != null && closureRecv == null) {
+                val baseType = selfTypeRendered.headKotlinTypePath()
+                val rawStandaloneTrait = traitPath.lastCleanIdent()
+                buildMap {
+                    for (implItem in item.items) {
+                        if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem) || implItem.sig.hasSelfReceiver()) continue
+                        val rawFnName = implItem.sig.cleanFnName()
+                        val ktFnName = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
+                        val target =
+                            if (baseType in COMPANION_CAPABLE_VALUE_TYPES &&
+                                rawStandaloneTrait in setOf("From", "TryFrom", "Step") &&
+                                implItem.sig.inputs
+                                    .toList()
+                                    .isNotEmpty()
+                            ) {
+                                "$baseType.$ktFnName"
+                            } else {
+                                disambiguateReceiverlessTraitImplFnName(traitPath, ktFnName, item.selfType)
+                            }
+                        put(rawFnName, target)
+                    }
+                }
+            } else {
+                emptyMap()
+            }
         val renderedMembers = mutableListOf<String>()
         for ((idx, implItem) in item.items.withIndex()) {
             val activeGen = if (useFilteredForItem[idx]) filteredImplGenerics else item.generics
@@ -2000,6 +2090,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         currentImplAssocTypes = prevAssocTypes
         currentStandaloneImplTraitPath = prevStandaloneTraitPath
         currentStandaloneImplSelfSynType = prevStandaloneSelfTy
+        currentStandaloneImplReceiverlessFnTargets = prevStandaloneReceiverlessTargets
         inTopLevelExtensionImpl = prevInTopLevelExtension
         substitutedTypeParamTypes = prevSubst
     }

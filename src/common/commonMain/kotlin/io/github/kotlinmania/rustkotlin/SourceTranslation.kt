@@ -181,6 +181,7 @@ internal class KotlinJ2KEmitter(
     internal var currentAttachedImplIsRefSelf: Boolean = false
     internal var currentStandaloneImplTraitPath: Path? = null
     internal var currentStandaloneImplSelfSynType: SynType? = null
+    internal var currentStandaloneImplReceiverlessFnTargets: Map<String, String> = emptyMap()
     internal var currentBoundedTypeName: String? = null
     internal var substitutedTypeParamTypes: Map<String, String> = emptyMap()
     internal var currentIntoSubstitutedTypeParams: Set<String> = emptySet()

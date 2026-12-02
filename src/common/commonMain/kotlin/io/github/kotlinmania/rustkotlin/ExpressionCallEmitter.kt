@@ -819,7 +819,6 @@ internal class CallLoweringContext(
             }
         val erasedPtrNoTypeArgCall =
             rewrittenTraitElemCallee == null &&
-                calleeShape.typeArgsSuffix.isNotEmpty() &&
                 nonZeroTail in setOf("NonNull.newUnchecked", "NonNull.new", "AtomicPtr.new", "Unique.newUnchecked", "Unique.new")
         val callExpr =
             when {

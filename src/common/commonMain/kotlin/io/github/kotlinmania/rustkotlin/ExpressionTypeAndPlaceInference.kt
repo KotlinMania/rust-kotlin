@@ -1999,9 +1999,7 @@ internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? {
     val parsed = rendered.asKotlinRenderedType()?.takeIf { !it.isNullable } ?: return null
     parsed.singleArgOf("MaybeUninit")?.let { return it }
     val elem = parsed.singleArgOf("List") ?: parsed.singleArgOf("MutableList") ?: return null
-    val elemInner = elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit") ?: return null
-    val outerName = parsed.simpleName
-    return "$outerName<$elemInner>"
+    return elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit")
 }
 
 internal fun KotlinJ2KEmitter.resolveMaybeUninitElementRenderedType(
