@@ -1703,8 +1703,8 @@ private fun KotlinJ2KEmitter.appendSelfParamReceiverlessTraitCompanion(
                     tFn.sig.inputs
                         .toList()
                         .firstOrNull() as? FnArg.Typed ?: return@mapNotNull null
-                if ((firstTyped.pat as? Pat.Ident) == null) return@mapNotNull null
-                val firstParamRendered = renderType(firstTyped.ty, selfTypeName = selfParamName).removeSuffix("?").trim()
+                if ((firstTyped.patType.pat as? Pat.Ident) == null) return@mapNotNull null
+                val firstParamRendered = renderType(firstTyped.patType.ty, selfTypeName = selfParamName).removeSuffix("?").trim()
                 if (firstParamRendered != selfParamName) return@mapNotNull null
                 val sigHeader =
                     withSignatureInspectionDefScope {
