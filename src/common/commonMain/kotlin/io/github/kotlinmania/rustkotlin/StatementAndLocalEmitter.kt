@@ -1689,7 +1689,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         if (rawId == "self") currentStandaloneImplSelfSynType else currentSourceParameterTypes[rawId]
                     }
             val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
-            if (elems.size > 5 || elemSynTys != null) {
+            if (elems.size > 12 || elemSynTys != null) {
                 val rhsTrimmed = rhs.trim()
                 val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
                 val lines = mutableListOf<String>()

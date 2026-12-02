@@ -384,7 +384,8 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
     if (headerContext.rootSelfDirModuleAliases.isEmpty() &&
         headerContext.rootExternalModuleReexports.isEmpty() &&
         headerContext.cratePubUseReexports.isEmpty() &&
-        headerContext.cratePubUseGlobs.isEmpty()
+        headerContext.cratePubUseGlobs.isEmpty() &&
+        inspector.localExternalModulePathOverrides.isEmpty()
     ) {
         return segs
     }
