@@ -1097,6 +1097,64 @@ private object DefaultTraitCallRule : CalleeDispatchRule() {
     }
 }
 
+private object MemTakeCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.size != 1) return null
+        val emitter = ctx.emitter
+        val segs =
+            ctx.plainFuncPath
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.segments
+                ?.toList()
+                .orEmpty()
+        if (segs.lastOrNull()?.cleanIdent() != "take") return null
+        val importedPkg = emitter.importedSimpleNameToPkg["take"]
+        val resolvedBinding = emitter.scopeBuilder.resolveModuleBinding("take")?.importedPath
+        val isMemTake =
+            (segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent() == "mem") ||
+                (
+                    segs.size == 1 &&
+                        ctx.calleeBase == "take" &&
+                        (
+                            importedPkg?.let { it.endsWith(".core.mem") || it.endsWith(".mem") || it == "mem" } == true ||
+                                resolvedBinding?.let { it.endsWith(".mem.take") || it == "mem.take" } == true ||
+                                emitter.extraTypePathImports.any { it.endsWith(".core.mem.take") || it.endsWith(".mem.take") } ||
+                                emitter.headerContext.packageName.endsWith(".core.mem")
+                        )
+                )
+        if (!isMemTake) return null
+        val rawArg0 = ctx.nonUnitArgs[0]
+        val inferredRaw =
+            emitter.inferExprRenderedType(rawArg0, ctx.selfTypeName)
+                ?: (emitter.unwrapParenOrGroupExpr(rawArg0) as? Expr.Reference)?.let {
+                    emitter.inferExprRenderedType(it.expr, ctx.selfTypeName)
+                }
+        val unwrappedArgTy =
+            inferredRaw
+                ?.let { mutableReferencePointeeType(it) ?: it }
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "Any" && it != "Unit" }
+                ?: return null
+        val defaultArg =
+            emitter.currentTypeParamWitnessCalls[unwrappedArgTy to "default"]
+                ?: run {
+                    val defaultExpr =
+                        when (unwrappedArgTy) {
+                            "Byte" -> "0.toByte()"
+                            "Short" -> "0.toShort()"
+                            "UByte" -> "0u.toUByte()"
+                            "UShort" -> "0u.toUShort()"
+                            else -> emitter.resolveDefaultTraitExpr(unwrappedArgTy)
+                        }
+                    defaultExpr?.let { "{ $it }" }
+                }
+                ?: return null
+        return "${ctx.callee}(${ctx.renderArg(0)}, $defaultArg)"
+    }
+}
+
 private object YamlCalleePatternDispatchRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? =
         tryRenderDeclarativeCalleeRules(
@@ -1439,6 +1497,7 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
+        MemTakeCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
         OptionAndResultCtorCallRule,

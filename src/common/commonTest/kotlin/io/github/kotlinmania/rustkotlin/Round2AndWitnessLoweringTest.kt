@@ -2783,4 +2783,114 @@ class Round2AndWitnessLoweringTest {
         assertContains(charHelpersKt, "'\\uFFFD'")
         assertFalse("char.methods" in charHelpersKt, charHelpersKt)
     }
+
+    @Test
+    fun batch2vCrossFileStandaloneDefaultsSupertraitMarkerAndMemTakeWitness() {
+        val traitsRs =
+            """
+            pub trait Step {
+                fn forward(start: Self, n: usize) -> Self;
+            }
+            pub trait TrustedStep: Step {}
+            pub trait MyIter {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn extra(&self) -> usize {
+                    helper_fn()
+                }
+            }
+            fn helper_fn() -> usize {
+                1
+            }
+            """.trimIndent()
+        val extStructRs =
+            """
+            pub struct ExternalStruct {
+                pub x: usize,
+            }
+            """.trimIndent()
+        val myEnumRs =
+            """
+            pub enum MyEnum {
+                A = 0,
+                B = 1,
+            }
+            """.trimIndent()
+        val implsRs =
+            """
+            use crate::ext_struct::ExternalStruct;
+            use crate::my_enum::MyEnum;
+            use crate::traits::{MyIter, TrustedStep};
+
+            impl MyIter for ExternalStruct {
+                type Item = usize;
+                fn next(&mut self) -> Option<usize> {
+                    Some(self.x)
+                }
+            }
+
+            unsafe impl TrustedStep for MyEnum {}
+            """.trimIndent()
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                sources =
+                    listOf(
+                        "traits.rs" to traitsRs,
+                        "ext_struct.rs" to extStructRs,
+                        "my_enum.rs" to myEnumRs,
+                        "impls.rs" to implsRs,
+                    ),
+                splitModuleRoots = true,
+            )
+        val implsHeader =
+            FileHeaderContext(
+                projectNamespace = "io.github.kotlinmania.crate",
+                rootProjectNamespace = "io.github.kotlinmania.crate",
+                packageName = "io.github.kotlinmania.crate.impls",
+                crateNamespaces = mapOf("crate" to "io.github.kotlinmania.crate"),
+                crateSymbolSubpackages = meta.symbolSubpackages,
+                crateTraitAstRegistryKey = meta.traitAstRegistryKey,
+                crateSelfParameterizedTraits = meta.selfParameterizedTraits,
+                crateCrossFileTraitImpls = meta.crossFileTraitImpls,
+                crateOwnerImplementedTraits = meta.ownerImplementedTraits,
+            )
+        val implsKt =
+            translateRustSourceToKotlin(
+                recognizeRust(implsRs),
+                implsHeader,
+            )
+        assertContains(implsKt, "fun ExternalStruct.next(")
+        assertFalse("fun ExternalStruct.extra(" in implsKt, "Cross-file trait defaults must not be materialized:\n$implsKt")
+
+        val myEnumKt =
+            translateRustSourceToKotlin(
+                recognizeRust(myEnumRs),
+                implsHeader.copy(packageName = "io.github.kotlinmania.crate.my_enum"),
+            )
+        assertFalse("TrustedStep" in myEnumKt, "Cross-file supertrait with abstract methods must not attach TrustedStep:\n$myEnumKt")
+
+        val memTakeRs =
+            """
+            use core::mem;
+
+            pub fn take_slice(bufs: &mut &mut [u8]) -> &mut [u8] {
+                mem::take(bufs)
+            }
+
+            pub fn take_generic<T: Default>(x: &mut T) -> T {
+                mem::take(x)
+            }
+            """.trimIndent()
+        val memTakeKt =
+            translateRustSourceToKotlin(
+                recognizeRust(memTakeRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.ioslice",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(memTakeKt, "take(bufs, { mutableListOf() })")
+        assertContains(memTakeKt, "take(x, defaultTFn)")
+    }
 }

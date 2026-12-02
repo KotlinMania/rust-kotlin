@@ -1693,7 +1693,35 @@ private class CrateAbiSessionScanner(
                                     else -> true
                                 }
                             }
-                        if (!traitSupported) continue
+                        var superTraitsSupported = true
+                        val superQueue = ArrayDeque(traitDecl.supertraits.toList())
+                        val visitedSupertraits = linkedSetOf(traitKt)
+                        while (superQueue.isNotEmpty()) {
+                            val bound = superQueue.removeFirst()
+                            if (bound !is TypeParamBound.Trait || bound.maybe != null) continue
+                            val superKt = bound.path.lastKotlinTypeName() ?: continue
+                            if (!visitedSupertraits.add(superKt)) continue
+                            val superDecl =
+                                declaredTraitAsts["$traitSubpkg.$superKt"]
+                                    ?: declaredTraitAsts[superKt]
+                                    ?: declaredTraitAsts.entries.firstOrNull { it.key.endsWith(".$superKt") }?.value
+                                    ?: continue
+                            val superHasAbstractMember =
+                                superDecl.items.any { stItem ->
+                                    when {
+                                        stItem is TraitItem.AssocType -> stItem.default == null
+                                        stItem is TraitItem.Const -> stItem.default == null
+                                        stItem is TraitItem.Fn -> stItem.default == null
+                                        else -> false
+                                    }
+                                }
+                            if (superHasAbstractMember) {
+                                superTraitsSupported = false
+                                break
+                            }
+                            superQueue.addAll(superDecl.supertraits.toList())
+                        }
+                        if (!traitSupported || !superTraitsSupported) continue
                         val spec =
                             CrossFileTraitImplSpec(
                                 ownerSimpleName = ownerKt,

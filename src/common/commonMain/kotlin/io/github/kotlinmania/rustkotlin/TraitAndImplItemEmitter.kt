@@ -1900,7 +1900,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                     selfBase !in setOf("Unit", "Any", "String") &&
                     (rawSelfUnwrapped is SynType.Ptr || (rawSelfUnwrapped is SynType.Path && rawSelfUnwrapped.qself == null))
             if (isExternalConcreteReceiver) {
-                val traitDecl = lookupDeclaredTraitAst(standaloneTraitKt, traitPath)
+                val traitDecl = inspector.declaredTraitsByName[standaloneTraitKt]
                 if (traitDecl != null) {
                     val explicitMethodNames =
                         item.items
