@@ -102,22 +102,29 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
             return singleOk to aliasPair.second
         }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val resultUseLeafPrefixes =
+            inspector.allUseItems
+                .flatMap { useItem ->
+                    buildList { collectUseLeaves(useItem.tree, emptyList(), this) }
+                }.filter { leaf ->
+                    leaf.alias == null &&
+                        !leaf.isSelfImport &&
+                        leaf.segments.lastOrNull()?.removePrefix("r#") == "Result"
+                }.map { leaf ->
+                    leaf.segments.dropLast(1).map { it.removePrefix("r#") }
+                }
+        val inCoreIoPackage = headerContext.packageName == "$coreNs.io" || headerContext.packageName?.startsWith("$coreNs.io.") == true
         val importsCoreIoErrorResult =
             importedSimpleNameToPkg["Result"] == "$coreNs.io.error" ||
-                extraTypePathImports.any { it.endsWith(".io.error.Result") }
+                extraTypePathImports.any { it.endsWith(".io.error.Result") } ||
+                resultUseLeafPrefixes.any { segs ->
+                    segs.windowed(2).any { it == listOf("io", "error") } ||
+                        (inCoreIoPackage && "error" in segs)
+                }
         val importsIoResult =
             importedSimpleNameToPkg["Result"]?.let { it.endsWith(".io") || it.endsWith(".io.error") } == true ||
                 extraTypePathImports.any { (".io." in it || it.endsWith(".io.Result")) && it.endsWith(".Result") } ||
-                inspector.allUseItems.any { useItem ->
-                    val leaves = mutableListOf<UseLeaf>()
-                    collectUseLeaves(useItem.tree, emptyList(), leaves)
-                    leaves.any { leaf ->
-                        leaf.alias == null &&
-                            !leaf.isSelfImport &&
-                            leaf.segments.lastOrNull()?.removePrefix("r#") == "Result" &&
-                            leaf.segments.dropLast(1).any { it.removePrefix("r#") == "io" }
-                    }
-                }
+                resultUseLeafPrefixes.any { segs -> "io" in segs }
         val errName =
             when {
                 importsCoreIoErrorResult ->
