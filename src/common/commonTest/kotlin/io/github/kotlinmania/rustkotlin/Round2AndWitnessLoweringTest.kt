@@ -3108,6 +3108,11 @@ class Round2AndWitnessLoweringTest {
                     Step::forward_checked(start, count)
                 }
             }
+            impl Step for u16 {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    None
+                }
+            }
             pub fn uninit_buf() -> [MaybeUninit<u8>; 4] {
                 [const { MaybeUninit::uninit() }; 4]
             }
