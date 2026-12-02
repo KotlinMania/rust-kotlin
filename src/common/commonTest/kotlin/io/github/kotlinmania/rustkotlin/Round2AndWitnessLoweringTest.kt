@@ -3021,8 +3021,7 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "public interface Step<T> : Comparable<T>")
-        assertContains(kt, "public open class DisplayBuffer internal constructor")
-        assertContains(kt, ") : Appendable")
+        assertContains(kt, "public open class DisplayBuffer(public var len: Int) : Appendable")
         assertContains(kt, "public open fun writeStr(s: String): Result<Unit, Error>")
         assertContains(kt, "public override fun append(csq: CharSequence?): Appendable")
         assertContains(kt, "public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable")

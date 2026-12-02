@@ -1168,7 +1168,14 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
         val attachedTraitSegs = emitter.currentAttachedImplTraitPath?.segments?.toList()
         val attachedTraitLast = attachedTraitSegs?.lastOrNull()?.ident?.toString()
         val isStdlibFmtModule =
-            (fmtSegNames.size >= 3 && fmtSegNames[0] in STDLIB_CRATE_ROOTS && fmtSegNames[1] == "fmt") ||
+            (
+                fmtSegNames.size >= 3 &&
+                    (
+                        fmtSegNames[0] in STDLIB_CRATE_ROOTS ||
+                            (fmtSegNames[0] == "crate" && emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.core") == true)
+                    ) &&
+                    fmtSegNames[1] == "fmt"
+            ) ||
                 (
                     fmtSegNames.size == 2 &&
                         fmtSegNames[0] == "fmt" &&
@@ -1181,8 +1188,8 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                 )
         if (isStdlibFmtModule) {
             when {
-                rawName == "Formatter" -> return "StringBuilder"
-                rawName == "Write" -> return "Appendable"
+                rawName == "Formatter" && "Formatter" !in emitter.inspector.declaredTypeNames -> return "StringBuilder"
+                rawName == "Write" && "Write" !in emitter.inspector.declaredTypeNames -> return "Appendable"
                 (rawName == "Result" || rawName == "Error") &&
                     emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") != true ->
                     return "Unit"
