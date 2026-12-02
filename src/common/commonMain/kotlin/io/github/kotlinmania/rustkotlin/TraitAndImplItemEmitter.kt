@@ -1182,7 +1182,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         baseSuperBounds.none { it.simpleKotlinTypeName() in setOf("Comparable", "PartialOrd", "Ord") } &&
                         superList.any { bound ->
                             val tPath = (bound as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path ?: return@any false
-                            val lastSeg = tPath.segments.lastOrNull() ?: return@any false
+                            val lastSeg = tPath.segments.toList().lastOrNull() ?: return@any false
                             val rawIdent = lastSeg.cleanIdent()
                             val isOrderingTrait = rawIdent == "PartialOrd" || rawIdent == "Ord"
                             val argMatchesSelf =
@@ -1191,6 +1191,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                         lastSeg.arguments is PathArguments.AngleBracketed &&
                                             (lastSeg.arguments as PathArguments.AngleBracketed)
                                                 .args
+                                                .toList()
                                                 .singleOrNull()
                                                 ?.let { (it as? GenericArgument.TypeArg)?.type }
                                                 ?.unqualifiedPath()
