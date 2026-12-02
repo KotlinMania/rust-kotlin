@@ -1437,6 +1437,43 @@ private class TypeParamWitnessAnalyzer(
                         "Ok" -> recordWrappedSingleArgCallHint(e, fnResultOkPayload)
                         "Some" -> recordWrappedSingleArgCallHint(e, fnRetRendered?.takeIf { it.endsWith("?") }?.removeSuffix("?"))
                     }
+                    if (fnPath != null && e.args.size == 1 && defaultBoundedParams.isNotEmpty()) {
+                        val segs = fnPath.segments.toList()
+                        val lastRaw = segs.lastOrNull()?.cleanIdent()
+                        val isMemTakeCall =
+                            lastRaw == "take" &&
+                                (
+                                    (segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent() == "mem") ||
+                                        (
+                                            segs.size == 1 &&
+                                                (
+                                                    emitter.importedSimpleNameToPkg["take"]?.let {
+                                                        it.endsWith(".core.mem") || it.endsWith(".mem") || it == "mem"
+                                                    } == true ||
+                                                        emitter.scopeBuilder.resolveModuleBinding("take")?.importedPath?.let {
+                                                            it.endsWith(".mem.take") || it == "mem.take"
+                                                        } == true ||
+                                                        emitter.headerContext.packageName?.endsWith(".core.mem") == true
+                                                )
+                                        )
+                                )
+                        if (isMemTakeCall) {
+                            val rawArg = emitter.unwrapParenOrGroupExpr(e.args.toList().first())
+                            val innerArg = if (rawArg is Expr.Reference) rawArg.expr else rawArg
+                            val argSyn = inferLocalCallArgSynType(innerArg)
+                            val argBase =
+                                argSyn?.let {
+                                    val rendered = emitter.renderType(it, selfTypeName)
+                                    (mutableReferencePointeeType(rendered) ?: rendered).headKotlinTypePath()
+                                }
+                            val targetTp =
+                                argBase?.takeIf { it in defaultBoundedParams }
+                                    ?: defaultBoundedParams.singleOrNull()
+                            if (targetTp != null) {
+                                discovered.getOrPut(targetTp to "default") { targetTp }
+                            }
+                        }
+                    }
                     val witnessKey = extractWitnessCallKey(e.func)
                     if (witnessKey != null) {
                         val hint = pendingCallReturnHint?.takeIf { it.first === e }?.second
