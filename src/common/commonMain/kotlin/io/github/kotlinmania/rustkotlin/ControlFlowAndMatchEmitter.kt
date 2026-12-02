@@ -261,6 +261,13 @@ internal abstract class MatchPatternTraversal(
             emitter.currentSmartCastNonNullLocals = emitter.currentSmartCastNonNullLocals + subjectText
         }
         emitter.activeGuardBindingSubstitutions = prevSubstitutions + guardAccess
+        for ((rawName, access) in guardAccess) {
+            val accessTy = emitter.currentTypedLocals[access] ?: continue
+            emitter.currentTypedLocals =
+                emitter.currentTypedLocals +
+                (rawName to accessTy) +
+                (rustValueIdentToKotlin(rawName) to accessTy)
+        }
         return try {
             emitter.renderExpr(guardExpr, indent, selfTypeName)
         } finally {

@@ -999,10 +999,14 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val prevTupleElemType = currentClosureTupleElemType
     val prevSingleParamType = currentClosureSingleParamType
     val prevClosureInferredParamTypes = currentClosureInferredParamTypes
+    val prevClosureExpectedParamTypes = currentClosureExpectedParamTypes
+    val prevClosureExpectedReturnType = currentClosureExpectedReturnType
     val prevInLocalInit = inLocalInitializerPosition
     currentClosureTupleElemType = null
     currentClosureSingleParamType = null
     currentClosureInferredParamTypes = emptyMap()
+    currentClosureExpectedParamTypes = emptyMap()
+    currentClosureExpectedReturnType = null
     currentLoopBreakLabel = null
     inLocalInitializerPosition = false
     val assignedLabel =
@@ -1014,8 +1018,9 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         }
     currentClosureLabel = assignedLabel
     val explicitClosureRet = extractReturnSynType(expr.output)?.let { renderType(it, selfTypeName) }
-    val closureRetKind = explicitClosureRet?.let(this::resolveNumericKind)
-    currentEnclosingReturnRenderedType = explicitClosureRet
+    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType
+    val closureRetKind = effectiveClosureRet?.let(this::resolveNumericKind)
+    currentEnclosingReturnRenderedType = effectiveClosureRet
     currentEnclosingReturnSynType = extractReturnSynType(expr.output)
     currentExpectedNumericKind = null
     scopeBuilder.enterDef()
@@ -1094,17 +1099,23 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 } else {
                     val inferredParamTy =
                         if (renderedParam != null && ':' !in renderedParam) prevClosureInferredParamTypes[idx] else null
-                    if (inferredParamTy != null) {
-                        currentTypedLocals = currentTypedLocals + (renderedParam!! to inferredParamTy)
-                        if (inferredParamTy.endsWith("?")) {
-                            currentNullableLocals = currentNullableLocals + renderedParam
+                    val expectedParamTy =
+                        if (inferredParamTy == null && renderedParam != null && ':' !in renderedParam) {
+                            prevClosureExpectedParamTypes[idx]
                         } else {
-                            currentNullableLocals = currentNullableLocals - renderedParam
+                            null
                         }
-                        "$renderedParam: $inferredParamTy"
-                    } else {
-                        renderedParam
+                    val trackedParamTy = inferredParamTy ?: expectedParamTy
+                    if (trackedParamTy != null) {
+                        currentTypedLocals = currentTypedLocals + (renderedParam!! to trackedParamTy)
+                        currentNullableLocals =
+                            if (trackedParamTy.endsWith("?")) {
+                                currentNullableLocals + renderedParam
+                            } else {
+                                currentNullableLocals - renderedParam
+                            }
                     }
+                    if (inferredParamTy != null) "$renderedParam: $inferredParamTy" else renderedParam
                 }
             }
         scopeBuilder.scopeData.mutScope(scopeBuilder.topScopeId()).setParamCount(params.size)
@@ -1175,6 +1186,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentClosureTupleElemType = prevTupleElemType
         currentClosureSingleParamType = prevSingleParamType
         currentClosureInferredParamTypes = prevClosureInferredParamTypes
+        currentClosureExpectedParamTypes = prevClosureExpectedParamTypes
+        currentClosureExpectedReturnType = prevClosureExpectedReturnType
         inLocalInitializerPosition = prevInLocalInit
     }
 }

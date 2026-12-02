@@ -1669,7 +1669,7 @@ internal fun KotlinJ2KEmitter.renderItemTraitAlias(
     return sb.toString()
 }
 
-private fun KotlinJ2KEmitter.collectBoundsForNamedGenericParam(
+internal fun KotlinJ2KEmitter.collectBoundsForNamedGenericParam(
     generics: Generics,
     targetParamKt: String,
     selfTypeName: String? = null,

@@ -11,7 +11,9 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -485,19 +487,18 @@ private class MethodCallLoweringContext(
             } else {
                 emptyList()
             }
-        val methodTypedInputs: List<FnArg.Typed>? =
+        val methodSig: Signature? =
             if (methodLookupKeys.isNotEmpty()) {
-                val arity = allMethodArgs.size
-                emitter
-                    .resolveMethodSignatureForOwner(recvOwnerSimple!!, method)
-                    ?.second
-                    ?.inputs
-                    ?.toList()
-                    ?.filterIsInstance<FnArg.Typed>()
-                    ?.takeIf { it.size == arity }
+                emitter.resolveMethodSignatureForOwner(recvOwnerSimple!!, method)?.second
             } else {
                 null
             }
+        val methodTypedInputs: List<FnArg.Typed>? =
+            methodSig
+                ?.inputs
+                ?.toList()
+                ?.filterIsInstance<FnArg.Typed>()
+                ?.takeIf { it.size == allMethodArgs.size }
         val methodParamPtrKinds: List<String>? =
             if (methodLookupKeys.isNotEmpty()) {
                 val arity = allMethodArgs.size
@@ -552,9 +553,30 @@ private class MethodCallLoweringContext(
                                     (rawMethod in ATOMIC_SINGLE_VALUE_METHODS && argIdx == 0) ||
                                         ((rawMethod == "compare_exchange" || rawMethod == "compare_exchange_weak") && argIdx in 0..1)
                                 )
+                        val closureExpectation =
+                            if (!expectsAtomicArg && methodSig != null && emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure) {
+                                emitter.extractClosureExpectedParamAndReturnTypes(
+                                    methodSig,
+                                    argIdx,
+                                    recvOwnerSimple ?: selfTypeName,
+                                )
+                            } else {
+                                null
+                            }
                         val renderedArg =
                             if (expectsAtomicArg) {
                                 emitter.renderTypedNumericInitializer(argExpr, atomicArgKind, indent, selfTypeName)
+                            } else if (closureExpectation != null) {
+                                val prevClosureExpectedParamTys = emitter.currentClosureExpectedParamTypes
+                                val prevClosureExpectedRetTy = emitter.currentClosureExpectedReturnType
+                                try {
+                                    emitter.currentClosureExpectedParamTypes = closureExpectation.first
+                                    emitter.currentClosureExpectedReturnType = closureExpectation.second
+                                    emitter.renderExpr(argExpr, indent, selfTypeName)
+                                } finally {
+                                    emitter.currentClosureExpectedParamTypes = prevClosureExpectedParamTys
+                                    emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
+                                }
                             } else {
                                 emitter.renderExpr(argExpr, indent, selfTypeName)
                             }
@@ -2555,4 +2577,61 @@ private fun KotlinJ2KEmitter.erasedOptionMapProducesTaggedOption(ctx: MethodCall
         }
     }
     return false
+}
+
+private fun findFnTraitParenthesizedArgs(bounds: List<TypeParamBound>): PathArguments.Parenthesized? {
+    for (bound in bounds) {
+        if (bound !is TypeParamBound.Trait || bound.maybe != null) continue
+        val lastSeg = bound.path.segments.last() ?: continue
+        val rawName = lastSeg.ident.toString().removePrefix("r#")
+        if ((rawName == "Fn" || rawName == "FnMut" || rawName == "FnOnce") &&
+            lastSeg.arguments is PathArguments.Parenthesized
+        ) {
+            return lastSeg.arguments as PathArguments.Parenthesized
+        }
+    }
+    return null
+}
+
+private fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
+    sig: Signature,
+    paramIndex: Int,
+    selfTypeName: String?,
+): Pair<Map<Int, String>, String?>? {
+    val typedInputs = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
+    val paramTy =
+        typedInputs
+            .getOrNull(paramIndex)
+            ?.patType
+            ?.ty
+            ?.let(::unwrapSynType) ?: return null
+    val parenArgs =
+        when (paramTy) {
+            is SynType.ImplTrait -> findFnTraitParenthesizedArgs(paramTy.bounds.toList())
+            is SynType.TraitObject -> findFnTraitParenthesizedArgs(paramTy.bounds.toList())
+            is SynType.Path -> {
+                val segs = paramTy.path.segments.toList()
+                val lastSeg = segs.lastOrNull()
+                val rawName = lastSeg?.ident?.toString()?.removePrefix("r#")
+                if (lastSeg != null &&
+                    (rawName == "Fn" || rawName == "FnMut" || rawName == "FnOnce") &&
+                    lastSeg.arguments is PathArguments.Parenthesized
+                ) {
+                    lastSeg.arguments as PathArguments.Parenthesized
+                } else if (paramTy.qself == null && segs.size == 1 && lastSeg != null && lastSeg.arguments is PathArguments.None) {
+                    val tpName = rustTypeIdentToKotlin(lastSeg.ident.toString())
+                    findFnTraitParenthesizedArgs(collectBoundsForNamedGenericParam(sig.generics, tpName, selfTypeName))
+                } else {
+                    null
+                }
+            }
+            else -> null
+        } ?: return null
+    val paramTypes =
+        parenArgs.inputs
+            .toList()
+            .mapIndexed { i, input -> i to renderType(input.ty, selfTypeName).trim() }
+            .toMap()
+    val retType = extractReturnSynType(parenArgs.output)?.let { renderType(it, selfTypeName).trim() }
+    return paramTypes to retType
 }

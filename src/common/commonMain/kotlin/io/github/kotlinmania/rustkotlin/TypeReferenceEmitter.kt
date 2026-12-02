@@ -319,6 +319,15 @@ internal class CastExpressionLowering(
                     lastRaw.first().isUpperCase() &&
                     (!emitter.isScreamingSnakeIdent(lastRaw) || !prevRaw.first().isUpperCase())
                 ) {
+                    if (prevKtType in emitter.inspector.fieldlessEnumWithoutDiscriminantsByName &&
+                        !emitter.headerContext.rawAbiMode &&
+                        !emitter.headerContext.finalClasses
+                    ) {
+                        val variantIndex = emitter.inspector.enumVariantsByOwner[prevKtType]?.indexOf(rustTypeIdentToKotlin(lastRaw)) ?: -1
+                        if (variantIndex >= 0) {
+                            return emitter.convertNumericReceiver(variantIndex.toString(), canonicalNumericTarget, NumericKind.I32)
+                        }
+                    }
                     val enumKind =
                         emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull {
                             emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[it])

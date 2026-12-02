@@ -550,6 +550,7 @@ internal class CrateSymbolInspector(
     val blockLocalUseItems: MutableSet<Item.Use> = linkedSetOf()
     val enumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val enumVariantsByOwner: MutableMap<String, MutableSet<String>> = linkedMapOf()
+    val fieldlessEnumWithoutDiscriminantsByName: MutableSet<String> = linkedSetOf()
     val importedEnumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val cLikeReprEnumsByName: MutableMap<String, Item.Enum> = linkedMapOf()
     var hasImportedEnumGlob: Boolean = false
@@ -583,6 +584,7 @@ internal class CrateSymbolInspector(
         for ((owner, variants) in other.enumVariantsByOwner) {
             enumVariantsByOwner.getOrPut(owner) { linkedSetOf() }.addAll(variants)
         }
+        fieldlessEnumWithoutDiscriminantsByName.addAll(other.fieldlessEnumWithoutDiscriminantsByName)
         importedEnumVariantSimpleNames.addAll(other.importedEnumVariantSimpleNames)
         cLikeReprEnumsByName.putAll(other.cLikeReprEnumsByName)
         ffiReferencedTypeNames.addAll(other.ffiReferencedTypeNames)
@@ -1110,6 +1112,9 @@ internal class CrateSymbolInspector(
                 }
             if (hasScalarOrCRepr) {
                 cLikeReprEnumsByName[name] = i
+            }
+            if (variantsList.none { it.discriminant != null }) {
+                fieldlessEnumWithoutDiscriminantsByName += name
             }
         }
         for (v in variantsList) {

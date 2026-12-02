@@ -2196,4 +2196,68 @@ class Round2AndWitnessLoweringTest {
         assertFalse(".asSlice()" in kt, kt)
         assertFalse(".asMutSlice()" in kt, kt)
     }
+
+    @Test
+    fun batch2oGuardEnumDiscriminantCastAndHigherOrderClosureOptionTry() {
+        val rs =
+            """
+            pub enum ErrorKind {
+                NotFound,
+                PermissionDenied,
+            }
+
+            impl ErrorKind {
+                pub fn from_prim(ek: u32) -> Option<Self> {
+                    match ek {
+                        v if v == (ErrorKind::NotFound as _) => Some(ErrorKind::NotFound),
+                        v if v == (ErrorKind::PermissionDenied as _) => Some(ErrorKind::PermissionDenied),
+                        _ => None,
+                    }
+                }
+            }
+
+            pub struct Parser<'a> {
+                pub state: &'a [u8],
+            }
+
+            impl<'a> Parser<'a> {
+                pub fn read_atomically<T, F>(&mut self, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser<'_>) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                pub fn read_char(&mut self) -> Option<char> {
+                    None
+                }
+
+                pub fn read_given_char(&mut self, target: char) -> Option<()> {
+                    self.read_atomically(|p| p.read_char().and_then(|c| if c == target { Some(()) } else { None }))
+                }
+
+                pub fn read_sep(&mut self) -> Option<u8> {
+                    self.read_atomically(|p| {
+                        p.read_char()?;
+                        Some(1u8)
+                    })
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.test",
+                ),
+            )
+        assertContains(kt, "0.toUInt()")
+        assertContains(kt, "1.toUInt()")
+        assertFalse("as ErrorKind" in kt, kt)
+        assertContains(kt, "p.readChar()?.let")
+        assertContains(kt, "?: return@closure")
+        assertFalse("Result.Err" in kt, kt)
+        assertFalse(".andThen(" in kt, kt)
+    }
 }
