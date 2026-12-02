@@ -1698,6 +1698,52 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             }
         }
     }
+    if (unwrappedPat is Pat.Slice && diverge == null) {
+        val elems = unwrappedPat.elems.toList()
+        if (elems.size > 5 &&
+            elems.all { elem ->
+                when (val u = unwrapTransparentPat(elem)) {
+                    is Pat.Rest, is Pat.Wild -> true
+                    is Pat.Ident -> u.subpat == null
+                    else -> false
+                }
+            }
+        ) {
+            val rhsTrimmed = rhs.trim()
+            val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
+            val lines = mutableListOf<String>()
+            val receiverVar = bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_slice", "sliceVal", local.nonDrainingSpan(), indent, lines)
+            val elemTy = inferExprRenderedType(initExpr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            var seenRest = false
+            for ((i, elem) in elems.withIndex()) {
+                when (val u = unwrapTransparentPat(elem)) {
+                    is Pat.Rest -> seenRest = true
+                    is Pat.Wild -> Unit
+                    is Pat.Ident -> {
+                        val rawIdent = u.ident.toString().removePrefix("r#")
+                        if (rawIdent != "_") {
+                            val isMut = u.mutability != null
+                            val kw = if (isMut) "var" else "val"
+                            val ktVar = bindScopedValueIdent(rawIdent, u.ident.span(), isMut)
+                            val idxExpr = if (!seenRest) "$i" else "$receiverVar.size - ${elems.size - i}"
+                            lines += "$indent$kw $ktVar = $receiverVar[$idxExpr]"
+                            if (elemTy != null) {
+                                currentTypedLocals = currentTypedLocals + (ktVar to elemTy)
+                                currentNullableLocals =
+                                    if (elemTy.endsWith("?")) {
+                                        currentNullableLocals + ktVar
+                                    } else {
+                                        currentNullableLocals - ktVar
+                                    }
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            return if (lines.isEmpty()) renderDiscardedLocalInitStmt(initExpr, rhs, indent) else lines.joinToString("\n")
+        }
+    }
     val divergeBody =
         diverge?.expr?.let { divergeExpr ->
             if (divergeExpr is Expr.BlockExpr) {

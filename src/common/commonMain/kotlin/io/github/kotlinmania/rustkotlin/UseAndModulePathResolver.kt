@@ -969,6 +969,11 @@ private class CrossModulePathTargetResolver(
         nsPrefix: String,
         inTypePosition: Boolean,
     ): Pair<String, List<String>>? {
+        val candidateRaw = listOf("crate") + boundSubpkg.split('.').filter { it.isNotEmpty() } + rest
+        val rewritten = emitter.rewriteCrateRootAliasAndReexportSegments(candidateRaw)
+        if (rewritten != candidateRaw && rewritten.size >= 2) {
+            resolvePeeledImportTarget(rewritten.take(1), rewritten.drop(1), inTypePosition)?.let { return it }
+        }
         val subpkgLeafMap = headerContext.crateSubpackageRawLeafNames
         val symSubpkgMap = headerContext.crateSymbolSubpackages
         val boundExistsInCrate =

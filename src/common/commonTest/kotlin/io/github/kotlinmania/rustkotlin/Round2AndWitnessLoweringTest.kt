@@ -2260,4 +2260,54 @@ class Round2AndWitnessLoweringTest {
         assertFalse("Result.Err" in kt, kt)
         assertFalse(".andThen(" in kt, kt)
     }
+
+    @Test
+    fun batch2pImportedModulePubUseAliasTypeAliasVariantAndLargeSliceDestructure() {
+        val rs =
+            """
+            use crate::ascii;
+
+            pub enum ErrorData<T> {
+                Os(T),
+                Other,
+            }
+
+            pub type Inner = ErrorData<u32>;
+
+            pub fn f() -> ascii::Char {
+                ascii::Char::Null
+            }
+
+            pub fn match_inner(x: Inner) -> u32 {
+                match x {
+                    Inner::Os(c) => c,
+                    _ => 0,
+                }
+            }
+
+            pub fn unpack_segments(segs: [u16; 8]) -> u16 {
+                let [a, b, c, d, e, f, g, h] = segs;
+                a + b + c + d + e + f + g + h
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.crate",
+                    packageName = "io.github.kotlinmania.crate.test",
+                    cratePubUseReexports = mapOf("ascii.Char" to listOf("crate", "ascii", "ascii_char", "AsciiChar")),
+                    crateSymbolSubpackages = mapOf("AsciiChar" to listOf("ascii.asciichar")),
+                ),
+            )
+        assertContains(kt, "AsciiChar")
+        assertContains(kt, "AsciiChar.Null")
+        assertFalse("ascii.Char" in kt, kt)
+        assertContains(kt, "is ErrorData.Os<*>")
+        assertFalse("is Inner.Os" in kt, kt)
+        for (i in 0..7) {
+            assertContains(kt, "segs[$i]")
+        }
+        assertFalse("val (a, b, c, d, e, f, g, h)" in kt, kt)
+    }
 }

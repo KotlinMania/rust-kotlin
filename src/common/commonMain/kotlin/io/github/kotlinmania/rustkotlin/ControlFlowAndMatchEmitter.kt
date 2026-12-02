@@ -125,12 +125,27 @@ internal abstract class MatchPatternTraversal(
         return "$recv.${info.second}"
     }
 
-    protected fun qualifiedVariantType(path: Path, subjectText: String): String =
-        emitter.qualifyShadowedPatternVariantType(
-            emitter.renderPathAsType(path, selfTypeName),
+    protected fun qualifiedVariantType(path: Path, subjectText: String): String {
+        val rawVariantType = emitter.renderPathAsType(path, selfTypeName)
+        val normalizedVariantType =
+            if ('.' in rawVariantType) {
+                val ownerPart = rawVariantType.substringBeforeLast('.')
+                val variantPart = rawVariantType.substringAfterLast('.')
+                if (ownerPart in emitter.inspector.typeAliasTargets) {
+                    val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerPart)
+                    if (canonicalOwner != ownerPart) "$canonicalOwner.$variantPart" else rawVariantType
+                } else {
+                    rawVariantType
+                }
+            } else {
+                rawVariantType
+            }
+        return emitter.qualifyShadowedPatternVariantType(
+            normalizedVariantType,
             subjectText,
             selfTypeName,
         )
+    }
 
     protected fun canSmartCastSubject(isVariantType: String, subjectText: String, allowSmartCast: Boolean): Boolean =
         allowSmartCast &&
