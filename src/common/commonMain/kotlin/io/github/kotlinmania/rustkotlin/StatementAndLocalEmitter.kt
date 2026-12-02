@@ -1102,7 +1102,8 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(expr, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedPtr = coerceRenderedExprToExpectedPointerType(expr, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedDeref = coerceExprViaDerefIfNeeded(expr, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
-    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedDeref, selfTypeName) else coercedDeref
+    val coercedSelf = castTraitDefaultThisToSelfIfNeeded(coercedDeref, currentEnclosingReturnRenderedType)
+    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedSelf, selfTypeName) else coercedSelf
     if (rendered.isBlank()) return ""
     if ((headerContext.isBatchCrateOutput && rendered.trimStart().startsWith("error(")) || blockEndsWithUnconditionalDiverge(expr)) {
         return "$indent$rendered"

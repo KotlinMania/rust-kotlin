@@ -1995,8 +1995,14 @@ internal fun KotlinJ2KEmitter.mutableReferenceProjection(
     }
 }
 
-internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? =
-    rendered.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit")
+internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? {
+    val parsed = rendered.asKotlinRenderedType()?.takeIf { !it.isNullable } ?: return null
+    parsed.singleArgOf("MaybeUninit")?.let { return it }
+    val elem = parsed.singleArgOf("List") ?: parsed.singleArgOf("MutableList") ?: return null
+    val elemInner = elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit") ?: return null
+    val outerName = parsed.rawName.substringAfterLast('.')
+    return "$outerName<$elemInner>"
+}
 
 internal fun KotlinJ2KEmitter.resolveMaybeUninitElementRenderedType(
     callExpr: Expr.Call,
@@ -2503,6 +2509,30 @@ private fun substituteTypeParamsLexical(
     }
     if (cursor < rendered.length) sb.append(rendered, cursor, rendered.length)
     return sb.toString()
+}
+
+internal fun KotlinJ2KEmitter.castTraitDefaultThisToSelfIfNeeded(
+    renderedExpr: String,
+    expectedType: String? = null,
+    allowTypeParamTarget: Boolean = false,
+): String {
+    val selfTp = currentTraitSelfTypeParam ?: return renderedExpr
+    if (!inTraitDefaultMethodBody || renderedExpr.trim() != "this") return renderedExpr
+    val cleanExp = expectedType?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() } ?: return renderedExpr
+    val expSimple = cleanExp.simpleKotlinTypeName()
+    val enclosingTraitName = currentEnclosingTraitDecl?.ident?.toString()?.let(::rustTypeIdentToKotlin)
+    if (enclosingTraitName != null && expSimple == enclosingTraitName) return renderedExpr
+    val matchesSelf = cleanExp == selfTp || cleanExp == "Self"
+    val isTypeParamLike =
+        allowTypeParamTarget &&
+            expSimple.isNotEmpty() &&
+            expSimple[0].isUpperCase() &&
+            expSimple !in inspector.declaredTypeNames &&
+            resolveNumericKind(cleanExp) == null &&
+            cleanExp !in setOf("Unit", "Boolean", "Char", "String", "StringBuilder", "Any", "Nothing")
+    if (!matchesSelf && !isTypeParamLike) return renderedExpr
+    currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+    return "(this as $selfTp)"
 }
 
 internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(

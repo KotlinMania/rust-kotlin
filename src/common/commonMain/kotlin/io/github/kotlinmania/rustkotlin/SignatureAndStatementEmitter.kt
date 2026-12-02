@@ -3052,7 +3052,14 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 val okSyn = if (ktFn == "finish") currentImplAssocTypes["Output"] else null
                 val errSyn = currentImplAssocTypes["Err"] ?: currentImplAssocTypes["Error"]
                 val okTy = okSyn?.let { renderType(it, selfTypeName) } ?: "Unit"
-                val errTy = errSyn?.let { renderType(it, selfTypeName) } ?: "Unit"
+                val errTy =
+                    errSyn?.let { renderType(it, selfTypeName) }
+                        ?: if (usesTaggedCoreResult()) {
+                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                            bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
+                        } else {
+                            "Unit"
+                        }
                 if (usesTaggedCoreResult()) "${sourceResultName()}<$okTy, $errTy>" else "Result<$okTy>"
             } else {
                 null

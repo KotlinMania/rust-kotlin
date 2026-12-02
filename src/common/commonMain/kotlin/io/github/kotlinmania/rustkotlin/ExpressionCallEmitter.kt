@@ -101,10 +101,26 @@ internal class CallLoweringContext(
         val subslicePreStmts = mutableListOf<String>()
         val subslicePostStmts = mutableListOf<String>()
         val savedParseTarget = emitter.currentExpectedParseTargetType
-        val renderedArgList = renderCallArguments(plainCalleeBase, calleeParamNumericKinds, subslicePreStmts, subslicePostStmts)
-        val args = renderedArgList.joinToString(", ")
+        val rawArgList = renderCallArguments(plainCalleeBase, calleeParamNumericKinds, subslicePreStmts, subslicePostStmts)
 
-        tryRenderSelfOrUfcsTraitCall(plainCalleeBase, renderedArgList)?.let { return it }
+        tryRenderSelfOrUfcsTraitCall(plainCalleeBase, rawArgList)?.let { return it }
+
+        val renderedArgList =
+            if (emitter.inTraitDefaultMethodBody && emitter.currentTraitSelfTypeParam != null && rawArgList.any { it.trim() == "this" }) {
+                rawArgList.mapIndexed { idx, arg ->
+                    if (arg.trim() != "this") {
+                        arg
+                    } else {
+                        val expectedSimple =
+                            emitter.resolveCalleeExprParamSynType(expr.func, idx, selfTypeName)?.let { emitter.renderType(it, selfTypeName) }
+                                ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
+                        emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
+                    }
+                }
+            } else {
+                rawArgList
+            }
+        val args = renderedArgList.joinToString(", ")
 
         val forwardedWitnesses = resolveForwardedSynWitnesses(renderedArgList)
         val funcLastSeg = plainFuncPath?.path?.segments?.last()
@@ -801,11 +817,16 @@ internal class CallLoweringContext(
             } else {
                 null
             }
+        val erasedPtrNoTypeArgCall =
+            rewrittenTraitElemCallee == null &&
+                calleeShape.typeArgsSuffix.isNotEmpty() &&
+                nonZeroTail in setOf("NonNull.newUnchecked", "NonNull.new", "AtomicPtr.new", "Unique.newUnchecked", "Unique.new")
         val callExpr =
             when {
                 rewrittenTraitElemCallee != null -> "$rewrittenTraitElemCallee($fullArgs)"
                 callee.endsWith(".default()") && rawArgs.isNotEmpty() -> "${callee.removeSuffix(".default()")}.from($fullArgs)"
                 nonZeroTypeArgs != null -> "$callee<${nonZeroTypeArgs.first}, ${nonZeroTypeArgs.second}>($fullArgs)"
+                erasedPtrNoTypeArgCall -> "${calleeShape.basePath}($fullArgs)"
                 else -> {
                     val augmentedTypeArgs =
                         emitter.augmentCalleeGenericTypeArgs(

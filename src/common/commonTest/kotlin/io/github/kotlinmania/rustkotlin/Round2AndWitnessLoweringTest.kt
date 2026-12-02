@@ -3031,4 +3031,63 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.precision")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.isAsciiOctdigit")
     }
+
+    @Test
+    fun batch2yFmtResultErrorMaybeUninitListIterFindWildcardClosureTraitSelfCastAndPtrTurbofish() {
+        val rs =
+            """
+            pub struct Formatter;
+            pub struct NonNull<T>(*mut T);
+            pub struct AtomicPtr<T>(*mut T);
+            pub struct MaybeUninit<T>(T);
+            pub trait Display {
+                fn fmt(&self, f: &mut Formatter) -> core::fmt::Result;
+            }
+            pub trait Write {
+                fn write_str(&mut self, s: &str) -> Result<(), u32>;
+                fn by_ref(&mut self) -> &mut Self { self }
+                fn helper_wrap(&mut self) -> Result<(), u32> {
+                    default_write(self)
+                }
+            }
+            pub fn default_write<W: Write + ?Sized>(w: &mut W) -> Result<(), u32> {
+                w.write_str("")
+            }
+            pub fn find_positive(xs: &[i32]) -> Option<&i32> {
+                xs.iter().find(|&&x| x > 0)
+            }
+            pub fn find_char_idx(s: &str) -> Option<usize> {
+                s.find(|c: char| c == 'a')
+            }
+            pub fn fold_keep_second(xs: &[i32]) -> i32 {
+                xs.iter().fold(0, |_, &b| b)
+            }
+            pub unsafe fn assume_slice(buf: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+                unsafe { MaybeUninit::slice_assume_init_mut(buf) }
+            }
+            pub unsafe fn ptr_helpers(p: *mut u8, f: *mut u32) {
+                let _nn = unsafe { NonNull::new_unchecked::<()>(p) };
+                let _ap = AtomicPtr::<u32>::new(f);
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.write",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.Error")
+        assertContains(kt, "public fun fmt(f: Formatter): Result<Unit, Error>")
+        assertContains(kt, "@Suppress(\"UNCHECKED_CAST\")\n    public fun byRef(): T = (this as T)")
+        assertContains(kt, "@Suppress(\"UNCHECKED_CAST\")\n    public fun helperWrap(): Result<Unit, UInt> = defaultWrite((this as T))")
+        assertContains(kt, ".find { x -> x > 0 }")
+        assertContains(kt, "s.indexOfFirst { c: Char -> c == 'a' }.takeIf { it >= 0 }")
+        assertContains(kt, "{ _, b -> b }")
+        assertContains(kt, "MutableList<UByte>")
+        assertContains(kt, "NonNull.newUnchecked(p)")
+        assertContains(kt, "AtomicPtr.new(f)")
+    }
 }

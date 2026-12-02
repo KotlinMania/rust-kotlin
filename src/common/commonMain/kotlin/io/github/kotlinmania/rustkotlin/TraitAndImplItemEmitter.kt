@@ -1271,18 +1271,27 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                 val retType = extractReturnSynType(tItem.sig.output)
                                 val shadows = computeReassignedParamShadows(tItem.sig, defaultBlock, "$indent        ", selfTypeName = memberSelfType)
                                 val prevInTraitDefault = inTraitDefaultMethodBody
+                                val prevTraitSelfParam = currentTraitSelfTypeParam
+                                val prevNeedsCastSuppress = currentTraitDefaultMethodNeedsUncheckedCastSuppress
                                 inTraitDefaultMethodBody = true
+                                currentTraitSelfTypeParam = selfParamName
+                                currentTraitDefaultMethodNeedsUncheckedCastSuppress = false
+                                var needsCastSuppress = false
                                 val body =
                                     try {
                                         renderBlock(defaultBlock, "$indent    ", selfTypeName = memberSelfType, returnType = retType, leadingInjectedLines = shadows, allowExpressionBody = true)
                                     } finally {
+                                        needsCastSuppress = currentTraitDefaultMethodNeedsUncheckedCastSuppress
                                         inTraitDefaultMethodBody = prevInTraitDefault
+                                        currentTraitSelfTypeParam = prevTraitSelfParam
+                                        currentTraitDefaultMethodNeedsUncheckedCastSuppress = prevNeedsCastSuppress
                                     }
+                                val suppressPrefix = if (needsCastSuppress) "@Suppress(\"UNCHECKED_CAST\")\n$indent    " else ""
                                 members +=
                                     if (hasInvalidDefaultBodyOnErasedInterface(defaultBlock, tItem.sig, body, selfParamName, traitName, traitInstanceMethodRawNames)) {
                                         "${fnDoc}$indent    $sigHeader"
                                     } else {
-                                        "${fnDoc}$indent    $sigHeader $body"
+                                        "${fnDoc}$indent    $suppressPrefix$sigHeader $body"
                                     }
                             } else {
                                 members += "${fnDoc}$indent    $sigHeader"

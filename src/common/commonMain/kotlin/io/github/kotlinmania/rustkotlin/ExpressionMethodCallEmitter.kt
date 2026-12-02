@@ -852,10 +852,11 @@ private class MethodCallLoweringContext(
                 val argTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.removeSuffix("?")?.trim()
                 (emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Lit)?.lit is Lit.Char || argTy == "Char" || argTy == "RustChar"
             }
-            "charPatOrClosureArg0" -> {
+            "closureArg0" -> {
                 val argExpr = allMethodArgs.firstOrNull() ?: return false
-                matchesArgGuard("charPatArg0") || emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure
+                emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure
             }
+            "charPatOrClosureArg0" -> matchesArgGuard("charPatArg0") || matchesArgGuard("closureArg0")
             else -> throw IllegalArgumentException("Unknown method argGuard '$guard'")
         }
 

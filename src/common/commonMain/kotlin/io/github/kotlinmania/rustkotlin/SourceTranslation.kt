@@ -216,6 +216,8 @@ internal class KotlinJ2KEmitter(
     internal var currentStructAbstractReceiverlessFnNames: Set<String> = emptySet()
     internal var currentAttachedImplIsObjectOwner: Boolean = false
     internal var inTraitDefaultMethodBody: Boolean = false
+    internal var currentTraitSelfTypeParam: String? = null
+    internal var currentTraitDefaultMethodNeedsUncheckedCastSuppress: Boolean = false
     internal var currentTraitMethodRawNames: Set<String> = emptySet()
     internal var currentModPathPrefix: List<String> = emptyList()
     internal var currentHasherStateParam: String? = null

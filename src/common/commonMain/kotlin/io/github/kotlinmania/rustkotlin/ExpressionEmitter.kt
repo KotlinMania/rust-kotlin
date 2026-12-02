@@ -562,7 +562,8 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(retArg, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
                     val coercedPtr = coerceRenderedExprToExpectedPointerType(retArg, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
                     val coercedDeref = coerceExprViaDerefIfNeeded(retArg, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
-                    coerceTailFmtUnitToResultOk(retArg, coercedDeref, selfTypeName)
+                    val coercedSelf = castTraitDefaultThisToSelfIfNeeded(coercedDeref, currentEnclosingReturnRenderedType)
+                    coerceTailFmtUnitToResultOk(retArg, coercedSelf, selfTypeName)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw
@@ -1084,6 +1085,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     return try {
         val hoistedDestructurings = mutableListOf<String>()
         var nestedTupleCounter = 0
+        val rawInputCount = expr.inputs.toList().size
         val params =
             expr.inputs.toList().mapIndexedNotNull { idx, pat ->
                 val renderedParam =
@@ -1094,7 +1096,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         nestedTuple = false,
                         hoistedDestructurings = hoistedDestructurings,
                         allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
-                    ).takeIf { it.isNotEmpty() && it != "_" }
+                    ).takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
                 if (prevTupleElemType != null && pat is Pat.Tuple) {
                     val boundNames =
                         pat.elems
@@ -1155,9 +1157,9 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                     renderedParam
                 } else {
                     val inferredParamTy =
-                        if (renderedParam != null && ':' !in renderedParam) prevClosureInferredParamTypes[idx] else null
+                        if (renderedParam != null && renderedParam != "_" && ':' !in renderedParam) prevClosureInferredParamTypes[idx] else null
                     val expectedParamTy =
-                        if (inferredParamTy == null && renderedParam != null && ':' !in renderedParam) {
+                        if (inferredParamTy == null && renderedParam != null && renderedParam != "_" && ':' !in renderedParam) {
                             prevClosureExpectedParamTypes[idx]
                         } else {
                             null
