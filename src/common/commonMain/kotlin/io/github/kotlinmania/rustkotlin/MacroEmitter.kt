@@ -2324,6 +2324,16 @@ private class ExprPathResolutionEmitter(
         asCallee: Boolean,
         allowImportedOrPrimStaticOwner: Boolean,
     ): String {
+        fun resolveTupleVariantArity(
+            enumKt: String,
+            varKt: String,
+        ): Int? =
+            inspector.tupleEnumVariantArity[enumKt to varKt]
+                ?: emitter
+                    .scopedAbiKeysForRenderedType(enumKt)
+                    .firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes["$it.$varKt"]?.size }
+                ?: headerContext.crateEnumVariantTupleFieldTypes["$enumKt.$varKt"]?.size
+
         if (fullParts.size >= 2 && isKnownEnumVariantPair(prevRaw, lastRaw)) {
             val varKt = rustTypeIdentToKotlin(lastRaw)
             val prevRendered = fullParts[fullParts.lastIndex]
@@ -2332,7 +2342,7 @@ private class ExprPathResolutionEmitter(
             val joined = fullParts.joinToString(".")
             if (!asCallee && prevRaw.first().isUpperCase()) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
-                val arity = inspector.tupleEnumVariantArity[enumKt to varKt]
+                val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
                 if (enumKt.isNotEmpty() && emitter.isGenericUnitEnumVariant("$enumKt.$varKt")) return "$joined()"
             }
@@ -2343,13 +2353,7 @@ private class ExprPathResolutionEmitter(
             if (prevRaw.first().isUpperCase() && lastRaw.first().isUpperCase() && !emitter.isScreamingSnakeIdent(lastRaw)) {
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val varKt = rustTypeIdentToKotlin(lastRaw)
-                val scopedVarKey = "$enumKt.$varKt"
-                val arity =
-                    inspector.tupleEnumVariantArity[enumKt to varKt]
-                        ?: emitter
-                            .scopedAbiKeysForRenderedType(enumKt)
-                            .firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes["$it.$varKt"]?.size }
-                        ?: headerContext.crateEnumVariantTupleFieldTypes[scopedVarKey]?.size
+                val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
             }
             val validStaticOwner =
