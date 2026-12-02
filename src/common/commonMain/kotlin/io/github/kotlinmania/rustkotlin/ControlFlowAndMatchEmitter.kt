@@ -601,6 +601,7 @@ internal class SubjectMatchConditionEmitter(
             is Pat.Path -> renderPathMatchCondition(pat.path, rhs, includeSubjectReceiver = true, asCallee = true)
             is Pat.Lit -> "$rhs == ${emitter.renderMatchLit(pat.lit)}"
             is Pat.Range -> PatternBooleanConditionEmitter(emitter, selfTypeName).render(pat, rhs, indent)
+            is Pat.Slice -> PatternBooleanConditionEmitter(emitter, selfTypeName).render(pat, rhs, indent)
             is Pat.Or -> pat.cases.toList().joinToString(" || ") { renderIfLetAgainstRhs(it, rhs, indent) }
             is Pat.Ident -> {
                 val raw = pat.ident.toString()
@@ -982,9 +983,10 @@ internal class MatchArmBindingExtractor(
         subjectAlreadySmartCast: Boolean = false,
         mutRefWritebackTarget: String? = null,
         writebackLinesOut: MutableList<String>? = null,
+        knownSubjectType: String? = null,
     ): List<String> =
         when (val u = unwrapTransparent(pat)) {
-            is Pat.Ident -> extractIdent(u, subjectText, indent, subjectAlreadySmartCast)
+            is Pat.Ident -> extractIdent(u, subjectText, indent, subjectAlreadySmartCast, knownSubjectType)
             is Pat.TupleStruct ->
                 extractTupleStruct(
                     pat = u,
@@ -1013,24 +1015,29 @@ internal class MatchArmBindingExtractor(
                 lines
             }
             is Pat.Slice -> {
+                val sliceTy =
+                    knownSubjectType?.takeIf { it.isNotEmpty() }
+                        ?: emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+                val elemTy = sliceTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                val restTy = elemTy?.let { "List<$it>" }
                 val lines = mutableListOf<String>()
                 visitSlicePattern(
                     pat = u,
                     subjectText = subjectText,
                     onRestIdent = { restIdent, access ->
-                        lines += extract(restIdent, access, indent, subjectAlreadySmartCast = false)
+                        lines += extract(restIdent, access, indent, subjectAlreadySmartCast = false, knownSubjectType = restTy)
                     },
                     onElem = { sub, access ->
-                        lines += extract(sub, access, indent, subjectAlreadySmartCast = false)
+                        lines += extract(sub, access, indent, subjectAlreadySmartCast = false, knownSubjectType = elemTy)
                     },
                 )
                 lines
             }
             is Pat.Or -> {
                 val firstCase = u.cases.toList().firstOrNull()
-                if (firstCase != null) extract(firstCase, subjectText, indent, subjectAlreadySmartCast) else emptyList()
+                if (firstCase != null) extract(firstCase, subjectText, indent, subjectAlreadySmartCast, knownSubjectType = knownSubjectType) else emptyList()
             }
-            is Pat.Guard -> extract(u.pat, subjectText, indent, subjectAlreadySmartCast)
+            is Pat.Guard -> extract(u.pat, subjectText, indent, subjectAlreadySmartCast, knownSubjectType = knownSubjectType)
             else -> emptyList()
         }
 
@@ -1039,6 +1046,7 @@ internal class MatchArmBindingExtractor(
         subjectText: String,
         indent: String,
         subjectAlreadySmartCast: Boolean,
+        knownSubjectType: String? = null,
     ): List<String> {
         val raw = pat.ident.toString().removePrefix("r#")
         val selfLine =
@@ -1052,7 +1060,9 @@ internal class MatchArmBindingExtractor(
                     }
                 if (bindToScope) {
                     val cleanSubjectKey = subjectText.removeSuffix("!!")
-                    val resolvedSubjectTy = emitter.resolveScrutineeRenderedType(cleanSubjectKey, selfTypeName, fallbackToSelf = false)
+                    val resolvedSubjectTy =
+                        knownSubjectType?.takeIf { it.isNotEmpty() }
+                            ?: emitter.resolveScrutineeRenderedType(cleanSubjectKey, selfTypeName, fallbackToSelf = false)
                     if (resolvedSubjectTy != null) {
                         val boundTy =
                             if (subjectText.endsWith("!!") || (cleanSubjectKey == subjectText && '.' !in subjectText && !subjectText.startsWith("("))) {
@@ -1072,7 +1082,7 @@ internal class MatchArmBindingExtractor(
             } else {
                 emptyList()
             }
-        val subLines = pat.subpat?.let { extract(it, subjectText, indent, subjectAlreadySmartCast) }.orEmpty()
+        val subLines = pat.subpat?.let { extract(it, subjectText, indent, subjectAlreadySmartCast, knownSubjectType = knownSubjectType) }.orEmpty()
         return selfLine + subLines
     }
 
@@ -1416,7 +1426,8 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
             taggedOptionInfo != null ||
             coreResultInfo != null ||
             unwrappedPat is Pat.TupleStruct ||
-            unwrappedPat is Pat.Struct
+            unwrappedPat is Pat.Struct ||
+            unwrappedPat is Pat.Slice
     if (!isSupportedPat) return null
 
     val savedTailOk = currentTailExpectsUnitResultOk

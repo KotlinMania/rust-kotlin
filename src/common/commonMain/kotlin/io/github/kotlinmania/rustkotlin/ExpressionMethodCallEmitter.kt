@@ -563,6 +563,28 @@ private class MethodCallLoweringContext(
                             } else {
                                 null
                             }
+                        val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                        val sigSimpleTy = methodParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                        val isLiteralArg =
+                            emitter.unwrapParenOrGroupExpr(argExpr).let { u ->
+                                u is Expr.Lit || (u is Expr.Unary && u.op is UnOp.Neg && emitter.unwrapParenOrGroupExpr(u.expr) is Expr.Lit)
+                            }
+                        val canCoerceNumericArg = methodTypedInputs != null || isLiteralArg
+                        val argNumericKind =
+                            if (canCoerceNumericArg &&
+                                emitter.currentExpectedNumericKind == null &&
+                                rawMethod !in setOf("from", "try_from", "into", "try_into", "eq", "ne", "cmp", "partial_cmp")
+                            ) {
+                                sigSimpleTy?.let(emitter::resolveNumericKind)
+                            } else {
+                                null
+                            }
+                        val concreteParseTarget =
+                            sigSimpleTy?.takeIf {
+                                it !in setOf("Any", "Any?") &&
+                                    '*' !in it &&
+                                    it !in emitter.activeTypeParamNames
+                            }
                         val renderedArg =
                             if (expectsAtomicArg) {
                                 emitter.renderTypedNumericInitializer(argExpr, atomicArgKind, indent, selfTypeName)
@@ -578,10 +600,20 @@ private class MethodCallLoweringContext(
                                     emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
                                 }
                             } else {
-                                emitter.renderExpr(argExpr, indent, selfTypeName)
+                                val prevParseTarget = emitter.currentExpectedParseTargetType
+                                try {
+                                    if (concreteParseTarget != null) {
+                                        emitter.currentExpectedParseTargetType = concreteParseTarget
+                                    }
+                                    if (argNumericKind != null) {
+                                        emitter.renderTypedNumericInitializer(argExpr, argNumericKind, indent, selfTypeName)
+                                    } else {
+                                        emitter.renderExpr(argExpr, indent, selfTypeName)
+                                    }
+                                } finally {
+                                    emitter.currentExpectedParseTargetType = prevParseTarget
+                                }
                             }
-                        val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
-                        val sigSimpleTy = methodParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                         when {
                             sigPtrKind != null ->
                                 emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
@@ -2027,6 +2059,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 rawCallArgs = allMethodArgs,
                 ownerGenerics = methodWitnessTarget.third,
                 calleeSelfTypeName = inferredRecvOwnerSimple,
+                receiverRenderedType = inferredRecvTy,
             )
         } else {
             emptyList()

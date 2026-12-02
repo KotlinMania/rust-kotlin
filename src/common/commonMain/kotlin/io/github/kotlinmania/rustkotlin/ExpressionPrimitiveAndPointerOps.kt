@@ -838,12 +838,15 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
         }
     val extraExprs = nonUnitArgs.drop(1)
     val extraExpectedKind = PrimitiveNumericOpCatalog.expectedExtraArgKind(spec.methodName, spec.primKind)
+    val savedParseTarget = currentExpectedParseTargetType
     val extraRendered =
         try {
             currentExpectedNumericKind = extraExpectedKind
+            currentExpectedParseTargetType = extraExpectedKind.let(::numericKindToPureTypeName)
             extraExprs.map { renderExpr(it, indent, selfTypeName) }
         } finally {
             currentExpectedNumericKind = savedKind
+            currentExpectedParseTargetType = savedParseTarget
         }
     if (spec.methodName == "to_bits" && spec.turbofishType == null && extraExprs.isEmpty()) {
         renderFloatToBitsExpr(nonUnitArgs[0], recvRendered, spec.primKind)?.let { return it }

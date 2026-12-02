@@ -2459,4 +2459,197 @@ class Round2AndWitnessLoweringTest {
         assertContains(tupleKt, "listOf(")
         assertFalse("floatArrayOf(" in tupleKt, tupleKt)
     }
+
+    @Test
+    fun batch2tCoreIoResultOptionUnitTrySliceIfLetMethodNumericAndReceiverWitness() {
+        val writeRs =
+            """
+            use crate::io::{Error, Result};
+
+            pub trait Write {
+                fn write(&mut self, buf: &[u8]) -> Result<usize>;
+                fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+                    while !buf.is_empty() {
+                        match self.write(buf) {
+                            Ok(0) => return Err(Error::WRITE_ALL_EOF),
+                            Ok(n) => buf = &buf[n..],
+                            Err(_) => return Err(Error::WRITE_ALL_EOF),
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            """.trimIndent()
+        val writeKt =
+            translateRustSourceToKotlin(
+                recognizeRust(writeRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.write",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(writeKt, "RustResult.Ok<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(Unit)")
+        assertContains(writeKt, "RustResult.Err<Unit, io.github.kotlinmania.rustlang.core.io.error.Error>(Error.WRITE_ALL_EOF)")
+        assertFalse("core.error.Error>" in writeKt, writeKt)
+
+        val parserRs =
+            """
+            pub trait ReadNumberHelper: Sized {
+                fn checked_mul(&self, other: u32) -> Option<Self>;
+            }
+
+            impl ReadNumberHelper for u8 {
+                fn checked_mul(&self, other: u32) -> Option<Self> {
+                    Self::checked_mul(*self, other.try_into().ok()?)
+                }
+            }
+
+            pub struct Parser<'a> {
+                state: &'a [u8],
+            }
+
+            impl<'a> Parser<'a> {
+                fn read_atomically<T, F>(&mut self, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser<'_>) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                fn read_char(&mut self) -> Option<char> {
+                    self.state.split_first().map(|(&b, tail)| {
+                        self.state = tail;
+                        char::from(b)
+                    })
+                }
+
+                fn read_given_char(&mut self, target: char) -> Option<()> {
+                    self.read_atomically(|p| {
+                        p.read_char().and_then(|c| if c == target { Some(()) } else { None })
+                    })
+                }
+
+                fn read_separator<T, F>(&mut self, sep: char, index: usize, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser<'_>) -> Option<T>,
+                {
+                    self.read_atomically(move |p| {
+                        if index > 0 {
+                            p.read_given_char(sep)?;
+                        }
+                        inner(p)
+                    })
+                }
+
+                fn read_radix(&mut self, radix: u32, max_digits: u32) -> Option<u32> {
+                    Some(radix + max_digits)
+                }
+
+                fn call_radix(&mut self, ch: char, i: usize) -> Option<u32> {
+                    self.read_separator(ch, i, |p1| p1.read_radix(10, 3))
+                }
+            }
+            """.trimIndent()
+        val parserKt =
+            translateRustSourceToKotlin(
+                recognizeRust(parserRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(parserKt, "UByte.tryFrom(other)")
+        assertFalse("other.tryInto()" in parserKt, parserKt)
+        assertContains(parserKt, "p.readGivenChar(sep) ?: return@")
+        assertFalse("Result.Ok" in parserKt, parserKt)
+        assertContains(parserKt, "p1.readRadix(10u, 3u)")
+        assertContains(parserKt, "?.let({ (b, tail) ->")
+
+        val sliceIfLetAndEscapeRs =
+            """
+            pub struct Ipv6Addr([u16; 8]);
+            impl Ipv6Addr {
+                pub fn segments(&self) -> [u16; 8] {
+                    self.0
+                }
+                pub fn to_ipv4(&self) -> Option<(u8, u8)> {
+                    if let [0, 0, 0, 0, 0, 0 | 0xffff, ab, cd] = self.segments() {
+                        let [a, b] = ab.to_be_bytes();
+                        let [c, d] = cd.to_be_bytes();
+                        Some((a + b, c + d))
+                    } else {
+                        None
+                    }
+                }
+            }
+
+            pub struct EscapeIterInner<const N: usize, E> {
+                data: [u8; N],
+                marker: core::marker::PhantomData<E>,
+            }
+            impl<const N: usize, E> EscapeIterInner<N, E> {
+                const LITERAL_ESCAPE_START: u8 = 128;
+                pub fn limit(&self) -> u8 {
+                    unsafe { *self.data.get_unchecked(0) + Self::LITERAL_ESCAPE_START }
+                }
+            }
+            """.trimIndent()
+        val sliceIfLetAndEscapeKt =
+            translateRustSourceToKotlin(
+                recognizeRust(sliceIfLetAndEscapeRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.escape",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(sliceIfLetAndEscapeKt, ".size == 8")
+        assertContains(sliceIfLetAndEscapeKt, "ubyteArrayOf(((ab).toUInt() shr 8).toUByte(), (ab).toUByte())")
+        assertFalse("ab.toBeBytes()" in sliceIfLetAndEscapeKt, sliceIfLetAndEscapeKt)
+        assertContains(sliceIfLetAndEscapeKt, "import io.github.kotlinmania.rustlang.core.slice.getUnchecked")
+        assertContains(sliceIfLetAndEscapeKt, "public val EscapeIterInner.Companion.LITERAL_ESCAPE_START: UByte")
+
+        val sipWitnessRs =
+            """
+            pub struct State(pub u64);
+            pub trait Sip {
+                fn c_rounds(state: &mut State);
+                fn d_rounds(state: &mut State);
+            }
+            pub struct Sip13Rounds;
+            impl Sip for Sip13Rounds {
+                fn c_rounds(_state: &mut State) {}
+                fn d_rounds(_state: &mut State) {}
+            }
+            pub struct Hasher<S: Sip> {
+                state: State,
+                _marker: core::marker::PhantomData<S>,
+            }
+            impl<S: Sip> Hasher<S> {
+                pub fn write(&mut self) {
+                    S::c_rounds(&mut self.state);
+                }
+            }
+            pub struct SipHasher13 {
+                hasher: Hasher<Sip13Rounds>,
+            }
+            impl SipHasher13 {
+                pub fn write(&mut self) {
+                    self.hasher.write();
+                }
+            }
+            """.trimIndent()
+        val sipWitnessKt =
+            translateRustSourceToKotlin(
+                recognizeRust(sipWitnessRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.hash.sip",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(sipWitnessKt, "{ wArg0 -> Sip13Rounds.cRounds(wArg0) }")
+    }
 }

@@ -2246,6 +2246,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     rawCallArgs: List<Expr> = emptyList(),
     ownerGenerics: Generics? = null,
     calleeSelfTypeName: String? = null,
+    receiverRenderedType: String? = null,
 ): List<String> {
     val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, ownerGenerics, calleeSelfTypeName = calleeSelfTypeName)
     if (calleeWitnesses.isEmpty()) return emptyList()
@@ -2254,13 +2255,30 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             .toList()
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
-    val ownerOnlyTypeParamNames =
+    val ownerTypeParams =
         ownerGenerics
             ?.params
             ?.toList()
             .orEmpty()
             .filterIsInstance<GenericParam.TypeParam>()
-            .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) } - calleeTypeParams.toSet()
+            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    val ownerOnlyTypeParamNames = ownerTypeParams.toSet() - calleeTypeParams.toSet()
+    val recvTypeArgs =
+        receiverRenderedType
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.typeArgs
+            .orEmpty()
+    val ownerRecvBindings =
+        buildMap {
+            for (i in 0 until minOf(ownerTypeParams.size, recvTypeArgs.size)) {
+                val arg = recvTypeArgs[i].trim()
+                if (arg.isNotEmpty() && arg != "*") {
+                    put(ownerTypeParams[i], arg)
+                }
+            }
+        }
     val inferredBindings =
         if (explicitTypeArgs.isEmpty() && rawCallArgs.isNotEmpty()) {
             val argSyns =
@@ -2296,11 +2314,18 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                             callerAssocBindings = currentTypeParamAssocBindings,
                         )
             }
+        val ownerRecvBinding =
+            if (targetArgSyn == null && ws.actualTp in ownerOnlyTypeParamNames) {
+                ownerRecvBindings[ws.actualTp]
+            } else {
+                null
+            }
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
         val mappedKt =
             when {
                 mappedRaw == "Self" -> selfTypeName?.headKotlinTypePath() ?: "Self"
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
+                ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
                 else -> ws.actualTp
             }
         val resolvedExpr =
@@ -2320,7 +2345,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 "{ ${params.joinToString(", ")} -> this.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
-                    } else if (targetArgSyn != null && mappedKt.isNotEmpty() && mappedKt !in activeTypeParamNames) {
+                    } else if ((targetArgSyn != null || ownerRecvBinding != null) && mappedKt.isNotEmpty() && mappedKt !in activeTypeParamNames) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
                             registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")
@@ -2333,11 +2358,12 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     .substringBeforeLast(") ->")
                                     .trim()
                             val arity = if (fnParamsStr.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).size
+                            registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
                             if (arity == 0) {
-                                registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
                                 "{ $mappedKt.$ktMethod() }"
                             } else {
-                                null
+                                val params = (0 until arity).map { "wArg$it" }
+                                "{ ${params.joinToString(", ")} -> $mappedKt.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
                     } else {

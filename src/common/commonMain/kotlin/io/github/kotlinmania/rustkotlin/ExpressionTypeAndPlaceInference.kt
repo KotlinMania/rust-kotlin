@@ -1366,6 +1366,10 @@ private class ExprTypeInferenceEngine(
                         (rawMethod == "first" || rawMethod == "first_mut" || rawMethod == "last" || rawMethod == "last_mut") &&
                             expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "split_first" || rawMethod == "split_last") && expr.args.isEmpty() ->
+                            return "Pair<$elemTy, List<$elemTy>>?"
+                        (rawMethod == "split_first_mut" || rawMethod == "split_last_mut") && expr.args.isEmpty() ->
+                            return "Pair<$elemTy, MutableList<$elemTy>>?"
                     }
                 } else if (rawMethod in setOf("iter", "iter_mut") && expr.args.isEmpty()) {
                     val derefElem =

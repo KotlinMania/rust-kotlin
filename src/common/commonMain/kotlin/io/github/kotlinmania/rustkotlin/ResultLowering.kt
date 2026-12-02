@@ -119,7 +119,7 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
                 extraTypePathImports.any { it.endsWith(".io.error.Result") } ||
                 resultUseLeafPrefixes.any { segs ->
                     segs.windowed(2).any { it == listOf("io", "error") } ||
-                        (inCoreIoPackage && "error" in segs)
+                        (inCoreIoPackage && ("error" in segs || segs.lastOrNull() == "io" || segs == listOf("super")))
                 }
         val importsIoResult =
             importedSimpleNameToPkg["Result"]?.let { it.endsWith(".io") || it.endsWith(".io.error") } == true ||
@@ -623,7 +623,7 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
             }
         }
     }
-    val inferred = inferExprRenderedType(core, selfTypeName)?.removeSuffix("?")?.trim()
+    val inferred = inferExprRenderedType(core, selfTypeName)?.trim()
     return inferred in setOf("Unit", "Appendable", "StringBuilder")
 }
 

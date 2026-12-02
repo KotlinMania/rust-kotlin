@@ -20,6 +20,24 @@ private val COMPANION_CONVERT_PRIMITIVES: Set<String>
 private val KNOWN_STD_UFCS_RECEIVER_METHODS: Set<String>
     get() = activeRules().words("knownStdUfcsReceiverMethods")
 
+private val PRIMITIVE_BINARY_OP_ARG_METHODS: Set<String> =
+    setOf(
+        "checked_add",
+        "checked_sub",
+        "checked_mul",
+        "checked_div",
+        "checked_rem",
+        "wrapping_add",
+        "wrapping_sub",
+        "wrapping_mul",
+        "saturating_add",
+        "saturating_sub",
+        "saturating_mul",
+        "overflowing_add",
+        "overflowing_sub",
+        "overflowing_mul",
+    )
+
 private fun isFmtTraitMethodCallee(calleeBase: String): Boolean {
     if (!calleeBase.endsWith(".fmt")) return false
     val owner = calleeBase.removeSuffix(".fmt").substringAfterLast('.')
@@ -297,8 +315,12 @@ internal class CallLoweringContext(
                     callee == "syscall" || callee.endsWith(".syscall") ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = argIdx > 0, preferI64Init = argIdx == 0)
                     paramKind != null -> {
-                        emitter.currentExpectedParseTargetType = null
-                        emitter.renderTypedNumericInitializer(argExpr, paramKind, indent, selfTypeName)
+                        emitter.currentExpectedParseTargetType = expectedParamSimpleType ?: numericKindToPureTypeName(paramKind)
+                        try {
+                            emitter.renderTypedNumericInitializer(argExpr, paramKind, indent, selfTypeName)
+                        } finally {
+                            emitter.currentExpectedParseTargetType = null
+                        }
                     }
                     else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType)
                 }
@@ -356,6 +378,18 @@ internal class CallLoweringContext(
                         (unwrappedArg.args.isEmpty() && emitter.hasCollidingParameterizedTraitImpls(mName))
                 }
         val isTransmuteOrConversionArg = isTransmuteOrDefaultCall || isConversionMethodArg
+        val primBinaryOpTarget =
+            if (argIdx == 1 && rawCallSegs.size == 2 && rawCallSegs[1] in PRIMITIVE_BINARY_OP_ARG_METHODS) {
+                val primOwner =
+                    if (rawCallSegs[0] == "Self") {
+                        selfTypeName?.simpleKotlinTypeName()
+                    } else {
+                        rustPrimitivePathNameToKind(rawCallSegs[0])?.let(::numericKindToPureTypeName)
+                    }
+                primOwner?.takeIf { emitter.resolveNumericKind(it) != null }
+            } else {
+                null
+            }
         val paramParseTarget =
             resolveExplicitParamParseTarget(paramSynTy, unwrappedArg, rawCallSegs, isTransmuteOrConversionArg)
                 ?: emitter.resolveCallArgExpectedCollectionOrArrayType(
@@ -365,6 +399,7 @@ internal class CallLoweringContext(
                     selfTypeName = selfTypeName,
                 )
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)
+                ?: primBinaryOpTarget
         emitter.currentExpectedParseTargetType = paramParseTarget
         val renderedArg =
             try {
@@ -587,6 +622,7 @@ internal class CallLoweringContext(
                         rawCallArgs = rawArgs.drop(1),
                         ownerGenerics = methodWitnessTarget.third,
                         calleeSelfTypeName = recvOwnerSimple,
+                        receiverRenderedType = rawArgs.firstOrNull()?.let { emitter.inferExprRenderedType(it, selfTypeName) },
                     )
                 } else {
                     emptyList()

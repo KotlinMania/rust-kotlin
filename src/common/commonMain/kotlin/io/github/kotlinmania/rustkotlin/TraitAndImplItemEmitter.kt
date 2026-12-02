@@ -432,17 +432,43 @@ private class ImplBlockMemberEmitter(
                         continue
                     }
                     if (asTopLevelExtension && !routeStaticsAndConstsToCompanion) {
-                        val implGenericNames =
-                            emitter.collectGenericTypeParamNames(implGenerics) +
-                                emitter.collectGenericConstParamNames(implGenerics)
-                        if (implGenericNames.isNotEmpty() || "->" in selfTypeName || selfTypeName in emitter.activeTypeParamNames) {
+                        val implGenericRawNames =
+                            implGenerics.params
+                                .toList()
+                                .mapNotNull { gp ->
+                                    when (gp) {
+                                        is GenericParam.TypeParam -> gp.ident.cleanIdent()
+                                        is GenericParam.ConstParam -> gp.ident.cleanIdent()
+                                        else -> null
+                                    }
+                                }.toSet()
+                        val referencesImplGeneric =
+                            implGenericRawNames.isNotEmpty() &&
+                                implGenericRawNames.any { rawName ->
+                                    synNodeMentionsRawIdent(rawName) { v ->
+                                        v.visitType(implItem.ty)
+                                        v.visitExpr(implItem.expr)
+                                    }
+                                }
+                        if (referencesImplGeneric || "->" in selfTypeName || selfTypeName in emitter.activeTypeParamNames) {
                             continue
                         }
                         val isExternalCoreAtomic =
                             selfTypeName in CORE_ATOMIC_COMPANION_TYPES &&
                                 selfTypeName !in emitter.inspector.declaredTypeNames &&
                                 "core" in emitter.headerContext.crateNamespaces
-                        if (!isLocalItem && (selfTypeName in KOTLIN_COMPANION_BUILTIN_TYPES || selfTypeName == "Unit" || isExternalCoreAtomic)) {
+                        val isDeclaredCompanionType =
+                            selfTypeName in emitter.inspector.declaredTypeNames &&
+                                selfTypeName !in emitter.inspector.declaredTraitsByName &&
+                                selfTypeName !in emitter.inspector.typeAliasTargets
+                        if (!isLocalItem &&
+                            (
+                                selfTypeName in KOTLIN_COMPANION_BUILTIN_TYPES ||
+                                    selfTypeName == "Unit" ||
+                                    isExternalCoreAtomic ||
+                                    isDeclaredCompanionType
+                            )
+                        ) {
                             if (isExternalCoreAtomic) {
                                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                                 val extAtomicPkg =
@@ -1681,8 +1707,17 @@ internal fun KotlinJ2KEmitter.collectBoundsForNamedGenericParam(
         }
     }
     for (pred in generics.wherePredicatesList()) {
-        if (pred is WherePredicate.TypePredicate && renderType(pred.boundedTy, selfTypeName) == targetParamKt) {
-            bounds.addAll(pred.bounds.toList())
+        if (pred is WherePredicate.TypePredicate) {
+            val rawBoundedParam =
+                (unwrapSynType(pred.boundedTy) as? SynType.Path)
+                    ?.takeIf { it.qself == null }
+                    ?.path
+                    ?.singleSegment()
+                    ?.takeIf { it.arguments is PathArguments.None }
+                    ?.let { rustTypeIdentToKotlin(it.ident.toString()) }
+            if (rawBoundedParam == targetParamKt || renderType(pred.boundedTy, selfTypeName) == targetParamKt) {
+                bounds.addAll(pred.bounds.toList())
+            }
         }
     }
     return bounds
