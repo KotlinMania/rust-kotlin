@@ -2606,7 +2606,7 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(sliceIfLetAndEscapeKt, ".size == 8")
-        assertContains(sliceIfLetAndEscapeKt, "ubyteArrayOf(((ab).toUInt() shr 8).toUByte(), (ab).toUByte())")
+        assertContains(sliceIfLetAndEscapeKt, "ubyteArrayOf((rawBits shr 8).toUByte(), rawBits.toUByte())")
         assertFalse("ab.toBeBytes()" in sliceIfLetAndEscapeKt, sliceIfLetAndEscapeKt)
         assertContains(sliceIfLetAndEscapeKt, "import io.github.kotlinmania.rustlang.core.slice.getUnchecked")
         assertContains(sliceIfLetAndEscapeKt, "public val EscapeIterInner.Companion.LITERAL_ESCAPE_START: UByte")

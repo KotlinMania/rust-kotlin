@@ -106,7 +106,11 @@ private fun KotlinJ2KEmitter.hasStandaloneCompanionExtensionImpl(typeName: Strin
         val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path
         val selfBase = selfPath?.firstKotlinTypeName()
         if (selfBase != typeName) continue
-        if (item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.inputs.firstOrNull() !is FnArg.Receiver }) {
+        if (item.items.any { m ->
+                !implItemHasDocOnlyCfg(m) &&
+                    ((m is ImplItem.Fn && m.sig.inputs.firstOrNull() !is FnArg.Receiver) || m is ImplItem.Const)
+            }
+        ) {
             return true
         }
     }

@@ -453,18 +453,19 @@ private class ImplBlockMemberEmitter(
                         if (referencesImplGeneric || "->" in selfTypeName || selfTypeName in emitter.activeTypeParamNames) {
                             continue
                         }
+                        val selfOwnerHead = selfTypeName.headKotlinTypePath()
                         val isExternalCoreAtomic =
-                            selfTypeName in CORE_ATOMIC_COMPANION_TYPES &&
-                                selfTypeName !in emitter.inspector.declaredTypeNames &&
+                            selfOwnerHead in CORE_ATOMIC_COMPANION_TYPES &&
+                                selfOwnerHead !in emitter.inspector.declaredTypeNames &&
                                 "core" in emitter.headerContext.crateNamespaces
                         val isDeclaredCompanionType =
-                            selfTypeName in emitter.inspector.declaredTypeNames &&
-                                selfTypeName !in emitter.inspector.declaredTraitsByName &&
-                                selfTypeName !in emitter.inspector.typeAliasTargets
+                            selfOwnerHead in emitter.inspector.declaredTypeNames &&
+                                selfOwnerHead !in emitter.inspector.declaredTraitsByName &&
+                                selfOwnerHead !in emitter.inspector.typeAliasTargets
                         if (!isLocalItem &&
                             (
-                                selfTypeName in KOTLIN_COMPANION_BUILTIN_TYPES ||
-                                    selfTypeName == "Unit" ||
+                                selfOwnerHead in KOTLIN_COMPANION_BUILTIN_TYPES ||
+                                    selfOwnerHead == "Unit" ||
                                     isExternalCoreAtomic ||
                                     isDeclaredCompanionType
                             )
@@ -473,12 +474,12 @@ private class ImplBlockMemberEmitter(
                                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                                 val extAtomicPkg =
                                     emitter.headerContext.externalCrateSymbolPackages["core"]
-                                        ?.get(selfTypeName)
+                                        ?.get(selfOwnerHead)
                                         ?.firstOrNull()
                                         ?: "$coreNs.sync.atomic"
-                                CoreIntrinsicLowering.registerCoreImport(emitter, "$extAtomicPkg.$selfTypeName")
+                                CoreIntrinsicLowering.registerCoreImport(emitter, "$extAtomicPkg.$selfOwnerHead")
                             }
-                            val receiver = if (selfTypeName == "Unit") "Unit" else "$selfTypeName.Companion"
+                            val receiver = if (selfOwnerHead == "Unit") "Unit" else "$selfOwnerHead.Companion"
                             val constName = rustConstIdentToKotlin(implItem.ident.toString())
                             val sigKey = "$receiver.$constName"
                             if (sigKey in targetSigs) continue
