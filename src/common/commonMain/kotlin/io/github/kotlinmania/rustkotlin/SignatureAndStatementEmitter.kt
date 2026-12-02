@@ -91,6 +91,7 @@ internal fun collectDefaultlessAssocTypesFromBounds(
     fnWhere: WhereClause?,
     implWhere: WhereClause? = null,
     ownerTypeSimpleName: String? = null,
+    declaredTraitNames: Set<String> = emptySet(),
     isIgnoredTraitBound: (rawIdent: String, ktTrait: String, path: Path) -> Boolean,
     lookupDefaultlessAssocs: (ktTrait: String, path: Path) -> List<String>,
 ): List<String> {
@@ -116,7 +117,7 @@ internal fun collectDefaultlessAssocTypesFromBounds(
                 val lastSeg = b.path.segments.last() ?: continue
                 val rawIdent = lastSeg.ident.toString().removePrefix("r#")
                 val ktTrait = rustTypeIdentToKotlin(rawIdent)
-                if ((rawIdent in IGNORED_TRAIT_BOUNDS && ktTrait !in inspector.declaredTraitsByName) || rawIdent == "MaskElement") continue
+                if ((rawIdent in IGNORED_TRAIT_BOUNDS && ktTrait !in declaredTraitNames) || rawIdent == "MaskElement") continue
                 if (isIgnoredTraitBound(rawIdent, ktTrait, b.path)) continue
                 val boundAssocs =
                     when (val args = lastSeg.arguments) {
@@ -367,6 +368,7 @@ internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
         fnWhere = fnWhere,
         implWhere = implWhere,
         ownerTypeSimpleName = ownerTypeSimpleName ?: currentBoundedTypeName?.headKotlinTypePath(),
+        declaredTraitNames = inspector.declaredTraitsByName.keys,
         isIgnoredTraitBound = { rawIdent, ktTrait, path ->
             ktTrait !in inspector.declaredTypeNames &&
                 rawIdent !in ITERATOR_ASSOC_TRAITS &&
