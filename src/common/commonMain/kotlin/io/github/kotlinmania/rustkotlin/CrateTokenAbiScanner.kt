@@ -21,6 +21,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Visibility
+import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.io.files.Path as KmPath
 
@@ -1065,6 +1066,16 @@ private class CrateAbiSessionScanner(
                 }
             }
         }
+        val ambiguousUnqualifiedFieldKeys =
+            structFieldTypes.keys.filter { key ->
+                val dot = key.indexOf('.')
+                dot > 0 &&
+                    key.indexOf('.', dot + 1) < 0 &&
+                    symbolSubpackages[key.substring(0, dot)].orEmpty().size > 1
+            }
+        for (key in ambiguousUnqualifiedFieldKeys) {
+            structFieldTypes.remove(key)
+        }
     }
 
     private fun populateRawAbiPackTemplates() {
@@ -1485,15 +1496,25 @@ private class CrateAbiSessionScanner(
                                     ?.toList()
                                     .orEmpty()
                             val implGenNames = item.generics.kotlinTypeParamNames().toSet()
+                            fun isNonImplicitBound(bound: TypeParamBound): Boolean {
+                                if (bound !is TypeParamBound.Trait || bound.maybe != null) return false
+                                val rawBound = bound.path.lastCleanIdent() ?: return false
+                                if (rawBound == "Sized") return false
+                                val ktBound = rustTypeIdentToKotlin(rawBound)
+                                return ktBound !in RUST_STD_IMPLICIT_SUPERTRAITS || ktBound in fileLocalOwners
+                            }
+                            val hasExtraWhereBounds =
+                                item.generics.whereClause
+                                    ?.predicates
+                                    ?.toList()
+                                    .orEmpty()
+                                    .any { pred ->
+                                        pred is WherePredicate.TypePredicate && pred.bounds.toList().any(::isNonImplicitBound)
+                                    }
                             val hasExtraImplBounds =
-                                item.generics.whereClause != null ||
+                                hasExtraWhereBounds ||
                                     item.generics.params.toList().any { gp ->
-                                        gp is GenericParam.TypeParam &&
-                                            gp.bounds.toList().any { bound ->
-                                                bound is TypeParamBound.Trait &&
-                                                    bound.maybe == null &&
-                                                    bound.path.lastIdentText() != "Sized"
-                                            }
+                                        gp is GenericParam.TypeParam && gp.bounds.toList().any(::isNonImplicitBound)
                                     }
                             val selfAngleOnlyTypeParams =
                                 selfPathSegs.lastOrNull()?.arguments.let { arg ->
@@ -1520,7 +1541,7 @@ private class CrateAbiSessionScanner(
                                     cOwnerKt in fileLocalOwners &&
                                     selfPathSegs.size == 1 &&
                                     selfAngleOnlyTypeParams &&
-                                    (rawTrait == null || !hasExtraImplBounds || hasAnyReceiverlessInherentFn)
+                                    (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
                             if (cOwnerKt != null && !attachesLocally && cOwnerKt !in implGenNames) {
                                 val explicitMethodRawNames = hashSetOf<String>()
                                 for (memberItem in item.items) {
