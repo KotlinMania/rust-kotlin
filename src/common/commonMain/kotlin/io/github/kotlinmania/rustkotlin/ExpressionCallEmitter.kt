@@ -105,6 +105,33 @@ internal class CallLoweringContext(
 
         tryRenderSelfOrUfcsTraitCall(plainCalleeBase, rawArgList)?.let { return it }
 
+        val methodKt = calleeShape.memberName
+        if (methodKt.isNotEmpty() &&
+            (plainCalleeBase == "Step.$methodKt" || plainCalleeBase.endsWith(".Step.$methodKt")) &&
+            rawArgs.isNotEmpty()
+        ) {
+            val rawMethod =
+                plainFuncPath
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.lastOrNull()
+                    ?.cleanIdent() ?: methodKt
+            val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            if (arg0Ty != null && arg0Ty in COMPANION_CAPABLE_VALUE_TYPES) {
+                return "$arg0Ty.$methodKt(${rawArgList.joinToString(", ")})"
+            }
+            if (emitter.currentStandaloneImplTraitPath?.lastCleanIdent() == "Step" &&
+                arg0Ty != null &&
+                selfTypeName != null &&
+                arg0Ty == selfTypeName.removeSuffix("?").trim()
+            ) {
+                emitter.currentStandaloneImplReceiverlessFnTargets[rawMethod]?.let { target ->
+                    return "$target(${rawArgList.joinToString(", ")})"
+                }
+            }
+        }
+
         val renderedArgList =
             if (emitter.inTraitDefaultMethodBody && emitter.currentTraitSelfTypeParam != null && rawArgList.any { it.trim() == "this" }) {
                 rawArgList.mapIndexed { idx, arg ->
@@ -1769,6 +1796,32 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
     renderedArg: String,
 ): String {
     val trimmed = renderedArg.trim()
+    if (trimmed == "NonZero::new" ||
+        trimmed == "NonZero::newUnchecked" ||
+        trimmed.endsWith(".NonZero::new") ||
+        trimmed.endsWith(".NonZero::newUnchecked")
+    ) {
+        val hintCandidates = listOfNotNull(currentExpectedParseTargetType, currentEnclosingReturnRenderedType)
+        val hintParsed =
+            hintCandidates.firstNotNullOfOrNull { candidate ->
+                KotlinTokenWalker(candidate).firstGenericApplication { owner, topArgs ->
+                    val secondArg = topArgs.getOrNull(1)?.substringAfterLast('.')
+                    if (owner == "NonZero" &&
+                        topArgs.size == 2 &&
+                        secondArg != null &&
+                        secondArg.startsWith("NonZero") &&
+                        secondArg.endsWith("Inner")
+                    ) {
+                        topArgs[1] to topArgs[0]
+                    } else {
+                        null
+                    }
+                }
+            }
+        if (hintParsed != null) {
+            return "{ ${trimmed.replace("::", ".")}<${hintParsed.first}, ${hintParsed.second}>(it) }"
+        }
+    }
     if (trimmed.startsWith("{") || "::" in trimmed || trimmed.startsWith("it ->") || "->" in trimmed) {
         return renderedArg
     }

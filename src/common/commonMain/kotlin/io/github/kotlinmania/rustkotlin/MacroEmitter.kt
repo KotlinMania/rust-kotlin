@@ -1928,16 +1928,10 @@ private class ExprPathResolutionEmitter(
             val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
             return if (asCallee) "this.$ktMethod$methodTypeArgs" else "this::$ktMethod"
         }
-        if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty()) {
-            val traitRaw = emitter.currentStandaloneImplTraitPath?.lastCleanIdent()
-            val hasTypeParamWitness =
-                rawSegNames[0] != "Self" &&
-                    emitter.currentTypeParamWitnessCalls.keys.any { it.second == rawSegNames[1] }
-            if (!hasTypeParamWitness && (rawSegNames[0] == "Self" || (traitRaw != null && rawSegNames[0] == traitRaw))) {
-                emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
-                    val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
-                    return "$target$methodTypeArgs"
-                }
+        if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty() && rawSegNames[0] == "Self") {
+            emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
+                val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
+                return "$target$methodTypeArgs"
             }
         }
         if (!asCallee && rawSegments.size >= 2) {

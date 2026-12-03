@@ -100,6 +100,7 @@ selfTypeToRustPrim:
   ULong: u64
   I128: i128
   U128: u128
+  Char: char
 
 # Optional `syn::ParseStream::parse::<Option<T>>()` peek-token mappings.
 synOptionalParsePeekTokenAliases:

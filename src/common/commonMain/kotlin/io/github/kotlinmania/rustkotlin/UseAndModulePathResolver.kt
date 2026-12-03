@@ -2224,8 +2224,14 @@ private class UseItemImportEmitter(
             ) {
                 continue
             }
-            if (localBoundIdent != "*" && importPkg.isNotEmpty() && localBoundIdent !in emitter.importedSimpleNameToPkg) {
-                emitter.importedSimpleNameToPkg[localBoundIdent] = importPkg
+            if (localBoundIdent != "*" && importPkg.isNotEmpty()) {
+                val existingPkg = emitter.importedSimpleNameToPkg[localBoundIdent]
+                if (existingPkg != null && existingPkg != importPkg) {
+                    continue
+                }
+                if (existingPkg == null) {
+                    emitter.importedSimpleNameToPkg[localBoundIdent] = importPkg
+                }
             }
             val aliasSuffix = if (aliasIdent != null && aliasIdent != finalSimpleName) " as $aliasIdent" else ""
             lines += "${indent}import $fullImport$aliasSuffix"

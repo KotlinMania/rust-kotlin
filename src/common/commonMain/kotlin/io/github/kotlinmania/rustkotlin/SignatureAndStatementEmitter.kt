@@ -3604,6 +3604,9 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
 internal fun KotlinJ2KEmitter.blockReassignsIdent(block: Block, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitBlock(block) }.mutated
 
+internal fun KotlinJ2KEmitter.exprReassignsIdent(expr: Expr, targetRawIdent: String): Boolean =
+    IdentReassignmentScanner(this, targetRawIdent).also { it.visitExpr(expr) }.mutated
+
 internal fun KotlinJ2KEmitter.matchArmMutatesTupleVariantBinding(arm: Arm): Boolean {
     val pat = unwrapTransparentPat(armPattern(arm)) as? Pat.TupleStruct ?: return false
     if (isOptionSomeTupleStructPat(pat)) return false

@@ -975,6 +975,7 @@ internal class MatchArmBindingExtractor(
     selfTypeName: String?,
     private val bindToScope: Boolean,
     private val usedBodyIdents: Set<String>?,
+    private val armBody: Expr? = null,
 ) : MatchPatternTraversal(emitter, selfTypeName) {
     fun extract(
         pat: Pat,
@@ -1078,7 +1079,9 @@ internal class MatchArmBindingExtractor(
                         }
                     }
                 }
-                if (ktName == subjectText) emptyList() else listOf("${indent}val $ktName = $subjectText")
+                val isReassigned = pat.mutability != null || (armBody != null && emitter.exprReassignsIdent(armBody, raw))
+                val kw = if (isReassigned) "var" else "val"
+                if (ktName == subjectText) emptyList() else listOf("$indent$kw $ktName = $subjectText")
             } else {
                 emptyList()
             }
@@ -2391,6 +2394,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
                 usedBodyIdents = usedIdents,
                 mutRefWritebackTarget = if (needsWriteback) mutRefWritebackTarget else null,
                 writebackLinesOut = trailingLines,
+                armBody = arm.body,
             )
         val renderedBody =
             renderMatchArmBody(
@@ -2453,6 +2457,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 bindToScope = true,
                 subjectAlreadySmartCast = isSingleSmartCast,
                 usedBodyIdents = usedIdents,
+                armBody = arm.body,
             )
         val renderedBody = renderMatchArmBody(arm.body, bindings, indent, selfTypeName, wrapBodyBeforeInArm = false)
 
@@ -2612,12 +2617,14 @@ internal fun KotlinJ2KEmitter.extractMatchArmBindings(
     usedBodyIdents: Set<String>? = null,
     mutRefWritebackTarget: String? = null,
     writebackLinesOut: MutableList<String>? = null,
+    armBody: Expr? = null,
 ): List<String> =
     MatchArmBindingExtractor(
         emitter = this,
         selfTypeName = selfTypeName,
         bindToScope = bindToScope,
         usedBodyIdents = usedBodyIdents,
+        armBody = armBody,
     ).extract(
         pat = pat,
         subjectText = subjectText,

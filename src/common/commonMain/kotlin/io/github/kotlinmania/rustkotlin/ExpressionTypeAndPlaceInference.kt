@@ -878,6 +878,17 @@ private class ExprTypeInferenceEngine(
         }
         CoreIntrinsicLowering.inferCoreIntrinsicReturnRenderedType(expr, selfTypeName, emitter)?.let { return it }
         val fnPath = (expr.func as? Expr.Path)?.takeIf { it.qself == null } ?: return null
+        val fnPathCleanSegs = fnPath.path.cleanIdentStrings()
+        if (fnPathCleanSegs.size >= 2 && fnPathCleanSegs[fnPathCleanSegs.lastIndex - 1] == "Step" && expr.args.len() >= 1) {
+            val stepMethod = fnPathCleanSegs.last()
+            val arg0Ty = emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)?.removeSuffix("?")?.trim()
+            when (stepMethod) {
+                "forward_checked", "backward_checked" -> if (arg0Ty != null) return "$arg0Ty?"
+                "forward", "backward", "forward_unchecked", "backward_unchecked" -> if (arg0Ty != null) return arg0Ty
+                "forward_overflowing", "backward_overflowing" -> if (arg0Ty != null) return "Pair<$arg0Ty, Boolean>"
+                "steps_between" -> return "Pair<Int, Int?>"
+            }
+        }
         val lastCallIdent = fnPath.path.lastCleanIdent()
         if (lastCallIdent in LAYOUT_QUERY_FN_IDENTS) {
             return when {

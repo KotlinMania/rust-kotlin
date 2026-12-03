@@ -1895,6 +1895,21 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val singleTupleVariantLetElseType =
+        if (divergeBody != null &&
+            unwrappedPat is Pat.TupleStruct &&
+            !patText.startsWith("(") &&
+            taggedOptionLetElseInfo == null &&
+            coreResultLetElseInfo == null &&
+            !MatchPatternTraversal.isStdlibOptionVariantPath(unwrappedPat.path, "Some") &&
+            unwrappedPat.elems.toList().size == 1
+        ) {
+            renderType(SynType.Path(null, unwrappedPat.path), selfTypeName)
+                .substringBefore('<')
+                .takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
     if (divergeBody != null && !patText.startsWith("(")) {
         if (taggedOptionLetElseInfo != null) {
             val payloadTy = taggedOptionPayloadType(initRenderedForLetElse)
@@ -1939,6 +1954,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 }
             val tryVar = scopeBuilder.bindLocal("_try", "tryResult", initExpr.span()).kotlinName
             "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is ${coreResultLetElseInfo.first}<*, *> -> $tryVar.${coreResultLetElseInfo.second}; is $divergeVariant<*, *> -> $divergeBody }"
+        }
+        singleTupleVariantLetElseType != null && divergeBody != null -> {
+            val tryVar = scopeBuilder.bindLocal("_try", "tryVariant", initExpr.span()).kotlinName
+            val checkTy = starProjectedVariantIsType(singleTupleVariantLetElseType)
+            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $tryVar.value; else -> $divergeBody }"
         }
         divergeBody != null -> "$indent$keyword $patText$typeSuffix = $rhs ?: $divergeBody"
         headerContext.isBatchCrateOutput && rhs.contains('\n') ->

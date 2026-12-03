@@ -1266,9 +1266,18 @@ private class KotlinFileImportSynthesizer(
         bodyTokens: KotlinCodeTokenIndex,
         combinedExtraTypeImports: MutableSet<String>,
     ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val nsPrefixForExt = emitter.currentNamespacePrefix()
         for ((symSimple, symPkg) in emitter.importedSimpleNameToPkg.toList()) {
             if (symSimple.firstOrNull()?.isUpperCase() != true || symPkg == headerContext.packageName) continue
+            if (symSimple == "NonZero" && symPkg == "$coreNs.num.nonzero") {
+                if (canSynthesizeSymbolImport("checkedAdd", symPkg) && bodyTokens.hasMemberCall("checkedAdd")) {
+                    combinedExtraTypeImports += "import $symPkg.checkedAdd"
+                }
+                if (canSynthesizeSymbolImport("compareTo", symPkg)) {
+                    combinedExtraTypeImports += "import $symPkg.compareTo"
+                }
+            }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
             if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasMemberCall(camelFn)) {
                 continue

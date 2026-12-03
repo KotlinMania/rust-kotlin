@@ -3188,4 +3188,83 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public fun makeBuf(): MutableList<MaybeUninit<UByte>>")
         assertContains(kt, "MutableList(8) { MaybeUninit.uninit(PrimitiveLayouts.U8) }")
     }
+
+    @Test
+    fun batch2abUseCollisionStepArg0DispatchNonZeroNewRefLetElseVariantAndMutMatchBinding() {
+        val rs =
+            """
+            use crate::ops::Range;
+            use crate::range::Range as NewRange;
+            pub struct NonZeroU8Inner;
+            pub struct NonZero<T, Inner>(T, Inner);
+            pub enum ErrorData<C> {
+                Custom(C),
+                Empty,
+            }
+            pub trait Step: Clone + PartialOrd {
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+                fn backward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+            impl Step for char {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    let start1 = start as u32;
+                    let mut res = Step::forward_checked(start1, count)?;
+                    if res < 0xD800 {
+                        res = Step::forward_checked(res, 1)?;
+                    }
+                    let _m = Self::MAX;
+                    None
+                }
+                fn backward_checked(_start: Self, _count: usize) -> Option<Self> {
+                    let _m = Self::MIN;
+                    None
+                }
+            }
+            impl Step for NonZero<u8, NonZeroU8Inner> {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    if start <= Self::MAX {
+                        start.get().checked_add(count as u8).and_then(NonZero::new)
+                    } else {
+                        None
+                    }
+                }
+                fn backward_checked(start: Self, count: usize) -> Option<Self> {
+                    Step::forward_checked(start, count)
+                }
+            }
+            pub fn unwrap_custom<C>(d: ErrorData<C>) -> Option<C> {
+                let ErrorData::Custom(c) = d else {
+                    return None;
+                };
+                Some(c)
+            }
+            pub fn assign_in_match(mut p: (u32, u32)) -> u32 {
+                match p {
+                    (self_ref, next_v) => {
+                        self_ref = next_v;
+                        self_ref
+                    }
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.iter.range",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
+        assertContains(kt, "UInt.forwardChecked(start1, count)")
+        assertContains(kt, "res < 0xD800u")
+        assertContains(kt, "Char.MAX_VALUE")
+        assertContains(kt, "Char.MIN_VALUE")
+        assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
+        assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
+        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> tryVariant.value; else -> return null }")
+        assertContains(kt, "var selfRef = p.first")
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
+    }
 }
