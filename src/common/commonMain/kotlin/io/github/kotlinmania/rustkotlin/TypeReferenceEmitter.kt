@@ -2209,7 +2209,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
             currentExpectedNumericKind = prev
         }
     if (kind == null) return rendered
-    val core = unwrapTransparentCastExpr(expr)
+    val core = unwrapParenOrGroupExpr(unwrapTransparentCastExpr(expr))
     val isCompound = core is Expr.Binary || (core is Expr.Unary && (core.op is UnOp.NotOp || core.op is UnOp.Neg))
     if (!hasTopLevelOperatorOutsidePostfix(rendered) && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
     val recv = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"

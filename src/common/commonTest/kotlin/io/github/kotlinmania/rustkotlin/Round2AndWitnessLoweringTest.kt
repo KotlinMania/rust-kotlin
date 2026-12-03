@@ -4421,10 +4421,12 @@ class Round2AndWitnessLoweringTest {
                 }
             }
 
-            pub struct EscapeIter;
+            pub struct Range<Idx> { pub start: Idx, pub end: Idx }
+            pub struct EscapeIter { pub alive: Range<u8> }
             impl EscapeIter {
                 const LITERAL_ESCAPE_START: u8 = 128;
                 pub fn start_byte() -> u8 { Self::LITERAL_ESCAPE_START }
+                pub fn printable() -> Self { Self { alive: Self::LITERAL_ESCAPE_START..(Self::LITERAL_ESCAPE_START + 1) } }
             }
 
             pub fn cmp_quad_elem<T, U, V, W>(a: (T, U, V, W), b: (T, U, V, W)) -> Option<Ordering> {
@@ -4492,6 +4494,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "return ip.toBits()")
         assertTrue("ip.toBits().toUInt()" !in kt)
         assertContains(kt, "return EscapeIter.LITERAL_ESCAPE_START")
+        assertContains(kt, "Range(start = EscapeIter.LITERAL_ESCAPE_START, end = (EscapeIter.LITERAL_ESCAPE_START + 1u.toUByte()).toUByte())")
         assertTrue("LITERAL_ESCAPE_START.toUByte()" !in kt)
         assertContains(kt, "return code")
         assertTrue("code.toInt()" !in kt)
