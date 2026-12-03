@@ -797,6 +797,16 @@ private class ExprTypeInferenceEngine(
         return when (val member = expr.member) {
             is Member.Named -> {
                 val fieldKt = rustFieldIdentToKotlin(member.ident.toString())
+                if (ownerKt in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive") &&
+                    fieldKt in setOf("start", "end", "last")
+                ) {
+                    baseTy
+                        .asKotlinRenderedType()
+                        ?.singleTypeArg
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { return it }
+                }
                 inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt)?.let { return emitter.renderType(it, ownerKt) }
                 lookupScopedCrateFieldType(baseTy, ownerKt, fieldKt)
                     ?: if (aliasedOwnerKt != null && aliasedOwnerKt != rawOwnerKt) {

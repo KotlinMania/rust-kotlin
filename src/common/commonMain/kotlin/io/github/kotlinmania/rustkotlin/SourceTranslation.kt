@@ -1469,7 +1469,10 @@ private class BlanketImplAndOwnerMatcher(
             return null
         }
         val hasExtraBounds =
-            declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, emitter::isImplicitStdlibSupertraitPath)
+            declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics) { path ->
+                emitter.isImplicitStdlibSupertraitPath(path) &&
+                    !(impl.traitPath != null && path.lastKotlinTypeName() in setOf("Default", "Hasher"))
+            }
         if (hasExtraBounds) {
             if (impl.traitPath != null) return null
             val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)
