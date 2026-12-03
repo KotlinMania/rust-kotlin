@@ -1453,6 +1453,10 @@ private class ExprTypeInferenceEngine(
                         }
                         (rawMethod == "max" || rawMethod == "min") && expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "find" || rawMethod == "rfind") && expr.args.size == 1 ->
+                            return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "next" || rawMethod == "next_back") && expr.args.isEmpty() ->
+                            return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                         (rawMethod == "get" || rawMethod == "get_mut") &&
                             expr.args.size == 1 &&
                             expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) !is Expr.Range ->

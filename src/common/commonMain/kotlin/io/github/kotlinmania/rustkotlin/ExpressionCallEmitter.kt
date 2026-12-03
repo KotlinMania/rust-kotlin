@@ -906,7 +906,7 @@ internal class CallLoweringContext(
                         )
                     val pkgShadowQual =
                         if ('.' !in plainCalleeBase &&
-                            emitter.inTopLevelExtensionImpl &&
+                            (emitter.inTopLevelExtensionImpl || !selfTypeName.isNullOrEmpty()) &&
                             plainCalleeBase == emitter.currentEnclosingFunctionName &&
                             !emitter.headerContext.packageName.isNullOrEmpty() &&
                             plainFuncPath != null
