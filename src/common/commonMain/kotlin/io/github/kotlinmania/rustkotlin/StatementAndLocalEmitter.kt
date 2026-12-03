@@ -1638,7 +1638,14 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val unwrappedInitExpr = unwrapParenOrGroupExpr(initExpr)
     val inferredArrayTarget =
         if (explicitLocalAnnotation == null && (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat)) {
-            inferUntypedArrayLocalTargetTypeFromRemainingStmts(pat, remainingStmts, selfTypeName)
+            val allowPartialRangeSlice =
+                unwrappedInitExpr is Expr.Repeat && inferExplicitArrayElementRenderedType(unwrappedInitExpr.expr, selfTypeName) == null
+            inferUntypedArrayLocalTargetTypeFromRemainingStmts(
+                pat,
+                remainingStmts,
+                selfTypeName,
+                allowPartialRangeSlice = allowPartialRangeSlice,
+            )
         } else {
             null
         }

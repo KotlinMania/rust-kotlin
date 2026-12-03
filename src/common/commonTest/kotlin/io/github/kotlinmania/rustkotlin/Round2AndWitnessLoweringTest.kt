@@ -4004,8 +4004,12 @@ class Round2AndWitnessLoweringTest {
             use crate::ptr::NonNull;
             use crate::slice;
 
+            pub fn fmt_err(e: Error) -> Error {
+                e
+            }
+
             pub fn invalid_input_err() -> crate::result::Result<(), crate::io::error::Error> {
-                crate::result::Result::Err(crate::io::error::ErrorKind::InvalidInput.into())
+                Err(crate::io::error::ErrorKind::InvalidInput.into())
             }
 
             pub fn decode_kind(kind_bits: u32) -> crate::io::error::ErrorKind {
@@ -4160,6 +4164,11 @@ class Round2AndWitnessLoweringTest {
                     projectNamespace = "io.github.kotlinmania.rustlang.core",
                     packageName = "io.github.kotlinmania.rustlang.core.net.parser",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "ErrorKind" to listOf("io.error"),
+                            "Error" to listOf("io.error"),
+                        ),
                     crateFnReturnTypes = mapOf("ErrorKind.fromPrim" to "ErrorKind?"),
                     crateFromImplPairs =
                         setOf(
@@ -4170,15 +4179,15 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
-        assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: run {")
+        assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
         assertContains(kt, "sliceAsMaybeUninitMut(slice)")
         assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len.toInt(), UnresolvedTypeLayout<MaybeUninit<T>>())")
         assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
         assertContains(kt, "this.unfilledSlice().writeDefault(defaultTFn)")
-        assertContains(kt, "public open fun <T> readRadixMaxDigits(radix: UInt, tryFromUIntFn: (UInt) -> Result<T, *>): T?")
-        assertContains(kt, "tryFromUIntFn(result).ok()")
+        assertContains(kt, "public open fun <T> readRadixMaxDigits(radix: UInt, tryFromTFn: (UInt) -> Result<T, *>): T?")
+        assertContains(kt, "tryFromTFn(result).ok()")
         assertContains(kt, "checkedAddTFn(zeroTVal, first)")
         assertContains(kt, "checkedMulTFn(result, 10u)")
         assertContains(kt, "MutableList(4) { 0u.toUByte() }")

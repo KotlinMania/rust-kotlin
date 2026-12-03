@@ -1502,7 +1502,7 @@ private class SourceAstTypeInferrer(
         if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && source.args.isEmpty()) {
             val inferredElem =
                 emitter.sourceArrayLocal(source.receiver)?.second
-                    ?: unwrapPointerContainerElem(inferInitializer(source.receiver))
+                    ?: unwrapPointerContainerElem(inferInitializer(source.receiver), preserveSliceForNonNull = rawMethod == "as_ptr")
             if (inferredElem != null) {
                 return synPtrType(inferredElem, isMut = rawMethod == "as_mut_ptr")
             }
@@ -1513,10 +1513,13 @@ private class SourceAstTypeInferrer(
         return inferReceiverMethodReturn(source.receiver, rawMethod)
     }
 
-    private fun unwrapPointerContainerElem(ty: SynType?): SynType? {
+    private fun unwrapPointerContainerElem(
+        ty: SynType?,
+        preserveSliceForNonNull: Boolean = false,
+    ): SynType? {
         val u = ty?.let(::unwrapSynType) ?: return null
         return when (u) {
-            is SynType.Reference -> unwrapPointerContainerElem(u.elem) ?: u.elem
+            is SynType.Reference -> unwrapPointerContainerElem(u.elem, preserveSliceForNonNull) ?: u.elem
             is SynType.Slice -> u.elem
             is SynType.Array -> u.elem
             is SynType.Path -> {
@@ -1525,6 +1528,7 @@ private class SourceAstTypeInferrer(
                 if (ident == "str") return parseU8SynType()
                 if (ident !in POINTER_CONTAINER_WRAPPERS) return null
                 val firstArg = lastSeg.arguments.firstAngleTypeArg() ?: return null
+                if (ident == "NonNull" && preserveSliceForNonNull) return firstArg
                 when (val inner = unwrapSynType(firstArg)) {
                     is SynType.Slice -> inner.elem
                     is SynType.Array -> inner.elem

@@ -2825,6 +2825,7 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
     pat: Pat,
     remainingStmts: List<Stmt>,
     selfTypeName: String?,
+    allowPartialRangeSlice: Boolean = false,
 ): String? {
     val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
     val raw = identPat.ident.toString().removePrefix("r#")
@@ -2837,7 +2838,11 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
                     is Expr.Reference -> unwrapParenOrGroupExpr(cur.expr)
                     is Expr.Index -> {
                         val range = unwrapParenOrGroupExpr(cur.index) as? Expr.Range
-                        if (range != null) unwrapParenOrGroupExpr(cur.expr) else return cur
+                        if (range != null && (allowPartialRangeSlice || (range.start == null && range.end == null))) {
+                            unwrapParenOrGroupExpr(cur.expr)
+                        } else {
+                            return cur
+                        }
                     }
                     else -> return cur
                 }

@@ -1760,8 +1760,7 @@ internal class TypeParameterClauseEmitter(
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
-            (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty()) ||
-            (boundedTp != null && emitter.isPrimitiveOnlyLocalTrait(ktTrait))
+            (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null
         }
@@ -2446,7 +2445,15 @@ private fun distinctBaseAndSimpleKeys(base: String, simpleBase: String): List<St
     if (simpleBase != base) listOf(base, simpleBase) else listOf(base)
 
 internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolean {
-    if (ktTrait !in inspector.declaredTraitsByName) return false
+    val traitDecl = inspector.declaredTraitsByName[ktTrait] ?: return false
+    if (traitDecl.vis !is Visibility.Inherited) return false
+    val usedAsSupertrait =
+        inspector.declaredTraitsByName.values.any { other ->
+            other.supertraits.toList().any { sup ->
+                (sup as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() == ktTrait
+            }
+        }
+    if (usedAsSupertrait) return false
     val traitImpls =
         sameFileNestedItems(file.items).filterIsInstance<Item.Impl>().filter { implItem ->
             implItem.traitPath?.path?.lastKotlinTypeName() == ktTrait

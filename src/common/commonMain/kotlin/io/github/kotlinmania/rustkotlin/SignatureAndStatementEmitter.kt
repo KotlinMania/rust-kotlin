@@ -1092,10 +1092,16 @@ private class TypeParamWitnessAnalyzer(
         if (hasDirectTpReceiver) {
             val inDirectBound =
                 bounded.any { traitDecl ->
-                    traitDecl.items.any { tItem ->
-                        tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
+                    val traitKt = rustTypeIdentToKotlin(traitDecl.ident.toString().removePrefix("r#"))
+                    !emitter.isPrimitiveOnlyLocalTrait(traitKt) &&
+                        traitDecl.items.any { tItem ->
+                            tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
+                        }
+                } ||
+                    tpBounds.any { tr ->
+                        !emitter.isPrimitiveOnlyLocalTrait(tr) &&
+                            "$tr.$constRaw" in emitter.headerContext.externalTraitConstTypes
                     }
-                } || tpBounds.any { tr -> "$tr.$constRaw" in emitter.headerContext.externalTraitConstTypes }
             if (inDirectBound) return null
         }
         val searchTraits = (bounded + emitter.inspector.declaredTraitsByName.values).distinctBy { it.ident.toString() }
@@ -1824,7 +1830,8 @@ private class TypeParamWitnessAnalyzer(
                             emptyList()
                         }
                 }
-            for (tr in toSuppress) {
+            val primOnlyTraitBounds = tpBounds.filter { tr -> emitter.isPrimitiveOnlyLocalTrait(tr) }
+            for (tr in (toSuppress + primOnlyTraitBounds)) {
                 if (tr in tpBounds) {
                     suppressedBoundsOut.getOrPut(actualTp) { linkedSetOf() }.add(tr)
                     emitter.witnessedSuppressedTraitNames += tr

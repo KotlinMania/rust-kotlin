@@ -1162,7 +1162,7 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
                 } else {
                     null
                 }
-        val targetTp = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
+        val targetTp = dstSimple ?: (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
         if (targetTp != null) {
             emitter.currentTypeParamWitnessCalls[targetTp to "try_from"]?.let { witnessFn ->
                 return "$witnessFn(${ctx.receiver})"
@@ -2928,7 +2928,7 @@ private fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
             }
         }
     }
-    if (retType?.removeSuffix("?")?.trim() in sigTypeParams) {
+    if (retType?.removeSuffix("?")?.trim().let { base -> base in sigTypeParams && base !in activeTypeParamNames }) {
         retType = null
     }
     return paramTypes to retType
