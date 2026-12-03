@@ -2095,12 +2095,14 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
                     .second.traitPath
                     ?.path
                     ?.lastKotlinTypeName()
-            val arity = ownerMatches[0].first.inputs.size
+            val arity =
+                ownerMatches[0]
+                    .first.sig.inputs.size
             if (sharedTrait != null &&
                 ownerMatches.all {
                     it.second.traitPath
                         ?.path
-                        ?.lastKotlinTypeName() == sharedTrait && it.first.inputs.size == arity
+                        ?.lastKotlinTypeName() == sharedTrait && it.first.sig.inputs.size == arity
                 }
             ) {
                 return ownerMatches[0].first to ownerMatches[0].second.generics
