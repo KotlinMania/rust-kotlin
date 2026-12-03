@@ -4309,6 +4309,14 @@ class Round2AndWitnessLoweringTest {
                 pub fn make_lower(&mut self) {
                     self.bytes.make_ascii_lowercase()
                 }
+
+                pub fn count_chars(&self, s: &str) -> usize {
+                    s.chars().count()
+                }
+
+                pub unsafe fn clone_bytes(&self, dst: *mut ()) {
+                    unsafe { self.bytes.clone_to_uninit(dst) }
+                }
             }
 
             impl hash::Hash for Wtf8Wrap {
@@ -4358,7 +4366,10 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.error.Utf8Error")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.rustChars")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.clone.cloneToUninit")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.makeAsciiLowercase")
+        assertContains(kt, "s.rustChars()")
         assertContains(kt, "public inline fun <reified T> T.typeId(): TypeId")
         assertContains(kt, "return TypeId.of<T>()")
         assertContains(kt, "public inline fun <reified T> Any.isMatch(): Boolean")

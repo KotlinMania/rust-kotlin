@@ -463,9 +463,9 @@ methodCallPatternRules:
     noTurbofish: true
     unlessDeclaredTopFns: "chars"
     unlessAnyInstanceMethod: "chars"
-    unlessSelfRecursive: "{coreNs}.str#chars"
-    imports: ["{coreNs}.str.chars"]
-    replace: "{recvAtom}.chars()"
+    unlessSelfRecursive: "{coreNs}.str#rustChars"
+    imports: ["{coreNs}.str.rustChars"]
+    replace: "{recvAtom}.rustChars()"
 
   - receiver: charOrCharLit
     match: "to_digit"

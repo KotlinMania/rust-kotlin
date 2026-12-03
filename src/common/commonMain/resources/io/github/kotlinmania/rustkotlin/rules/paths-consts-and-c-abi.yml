@@ -252,7 +252,7 @@ coreEnumVariantImports:
   - { ownerSubpkg: "cmp.Ordering", variants: "Less Equal Greater" }
 
 coreExtensionImportRoutes:
-  - { condition: always, subpkg: "clone", symbols: "clone" }
+  - { condition: always, subpkg: "clone", symbols: "clone cloneToUninit" }
   - { condition: always, subpkg: "cmp", symbols: "cmp" }
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
