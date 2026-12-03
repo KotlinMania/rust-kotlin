@@ -110,8 +110,8 @@ internal class CallLoweringContext(
             emitter.resolveLocalDeriveDefaultStructCall(fp, rawArgs.size)?.let { (ownerKt, structItem) ->
                 val fieldItems =
                     when (val fields = structItem.fields) {
-                        is Fields.Named -> fields.named.toList()
-                        is Fields.Unnamed -> fields.unnamed.toList()
+                        is Fields.Named -> fields.fields.named.toList()
+                        is Fields.Unnamed -> fields.fields.unnamed.toList()
                         is Fields.Unit -> return ownerKt
                     }
                 val defaultArgs =
