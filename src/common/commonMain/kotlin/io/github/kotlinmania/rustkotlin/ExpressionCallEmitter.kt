@@ -1204,7 +1204,8 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
         val rawSegs = ctx.rawFuncPathSegs
         if (ctx.nonUnitArgs.isEmpty() &&
             rawSegs.lastOrNull() == "type_id" &&
-            "type_id" !in emitter.inspector.declaredTopLevelFnRawNames
+            "type_id" !in emitter.inspector.declaredTopLevelFnRawNames &&
+            "TypeId" !in emitter.inspector.declaredTypeNames
         ) {
             val explicitTypes =
                 (
@@ -1452,6 +1453,7 @@ private fun tryRenderDeclarativeCalleeRules(
                             emitter.inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)?.removeSuffix("?")?.trim() == "String"
                     )
             "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase)
+            "notPtrFromRawParts" -> ctx.rawFuncPathSegs.takeLast(2) !in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
             else -> throw IllegalArgumentException("Unknown calleeGuard '$guard'")
         }
 
@@ -2052,6 +2054,9 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
                         )
                 if (isCompanionFn) {
                     return "{ $ownerPart.$methodPart(it) }"
+                }
+                if (isInstanceMethod) {
+                    return "{ it.$methodPart() }"
                 }
             }
         }

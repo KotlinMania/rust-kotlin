@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Arm
 import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
@@ -256,7 +257,14 @@ internal abstract class MatchPatternTraversal(
         allowSmartCast: Boolean = true,
     ): String {
         val guardAccess = linkedMapOf<String, String>()
-        PatternGuardAccessCollector(emitter, selfTypeName).collect(basePat, subjectText, guardAccess, allowSmartCast)
+        val unwrappedGuard = emitter.unwrapParenOrGroupExpr(guardExpr)
+        val guardIsOnlyEquality =
+            (unwrappedGuard as? Expr.Binary)?.let { it.op is BinOp.Eq || it.op is BinOp.Ne } == true
+        PatternGuardAccessCollector(
+            emitter = emitter,
+            selfTypeName = selfTypeName,
+            forceBangOnTupleProjection = !guardIsOnlyEquality,
+        ).collect(basePat, subjectText, guardAccess, allowSmartCast)
         val prevSubstitutions = emitter.activeGuardBindingSubstitutions
         val prevTypedLocals = emitter.currentTypedLocals
         val prevNullableLocals = emitter.currentNullableLocals
@@ -277,7 +285,12 @@ internal abstract class MatchPatternTraversal(
         }
         emitter.activeGuardBindingSubstitutions = prevSubstitutions + guardAccess
         for ((rawName, access) in guardAccess) {
-            val accessTy = emitter.resolveScrutineeRenderedType(access, selfTypeName, fallbackToSelf = false) ?: continue
+            val lookupAccess = access.removeSuffix("!!")
+            val accessTy =
+                emitter
+                    .resolveScrutineeRenderedType(lookupAccess, selfTypeName, fallbackToSelf = false)
+                    ?.let { if (access.endsWith("!!")) it.removeSuffix("?") else it }
+                    ?: continue
             emitter.currentTypedLocals =
                 emitter.currentTypedLocals +
                 (rawName to accessTy) +
@@ -865,6 +878,7 @@ internal class PatternBooleanConditionEmitter(
 internal class PatternGuardAccessCollector(
     emitter: KotlinJ2KEmitter,
     selfTypeName: String?,
+    private val forceBangOnTupleProjection: Boolean = false,
 ) : MatchPatternTraversal(emitter, selfTypeName) {
     fun collect(
         pat: Pat,
@@ -931,7 +945,17 @@ internal class PatternGuardAccessCollector(
             return
         }
         if (emitter.isOptionSomeTupleStructPat(pat) && elems.size == 1) {
-            val needsBang = !allowSmartCast || subjectText.endsWith(".value")
+            val needsBang =
+                !allowSmartCast ||
+                    subjectText.endsWith(".value") ||
+                    (
+                        forceBangOnTupleProjection &&
+                            (
+                                subjectText.endsWith(".first") ||
+                                    subjectText.endsWith(".second") ||
+                                    subjectText.endsWith(".third")
+                            )
+                    )
             val erasedAccess =
                 if (!needsBang || subjectText.endsWith("!!")) {
                     subjectText
@@ -1292,6 +1316,9 @@ private class DerefedIdentMutationVisitor(
 
 internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTypeName: String?): String {
     val cond = expr.cond
+    if (cond !is Expr.Let && flattenAndChain(cond).any { it is Expr.Let }) {
+        tryRenderAndLetChainIf(expr, indent, selfTypeName)?.let { return it }
+    }
     if (cond is Expr.Let) {
         if ((!isSideEffectFreeExpr(cond.expr) || unwrapTransparentCastExpr(cond.expr) is Expr.Field) && armReferencesSubject(cond.pat)) {
             tryRenderSingleEvalIfLet(expr, cond, indent, selfTypeName)?.let { return it }
@@ -1398,6 +1425,54 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
     cond: Expr.Let,
     indent: String,
     selfTypeName: String?,
+): String? =
+    tryRenderLetCondIf(
+        ifExpr = ifExpr,
+        cond = cond,
+        preConds = emptyList(),
+        postConds = emptyList(),
+        indent = indent,
+        selfTypeName = selfTypeName,
+    )
+
+private fun KotlinJ2KEmitter.flattenAndChain(expr: Expr): List<Expr> {
+    val u = unwrapParenOrGroupExpr(expr)
+    return if (u is Expr.Binary && u.op is BinOp.And) {
+        flattenAndChain(u.left) + flattenAndChain(u.right)
+    } else {
+        listOf(u)
+    }
+}
+
+private fun KotlinJ2KEmitter.tryRenderAndLetChainIf(
+    ifExpr: Expr.If,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val parts = flattenAndChain(ifExpr.cond)
+    val letIdx = parts.indexOfFirst { it is Expr.Let }
+    if (letIdx < 0) return null
+    val preConds = parts.subList(0, letIdx)
+    val letExpr = parts[letIdx] as Expr.Let
+    val postConds = parts.subList(letIdx + 1, parts.size)
+    if (postConds.any { it is Expr.Let }) return null
+    return tryRenderLetCondIf(
+        ifExpr = ifExpr,
+        cond = letExpr,
+        preConds = preConds,
+        postConds = postConds,
+        indent = indent,
+        selfTypeName = selfTypeName,
+    )
+}
+
+private fun KotlinJ2KEmitter.tryRenderLetCondIf(
+    ifExpr: Expr.If,
+    cond: Expr.Let,
+    preConds: List<Expr>,
+    postConds: List<Expr>,
+    indent: String,
+    selfTypeName: String?,
 ): String? {
     val unwrappedPat = unwrapTransparentPat(cond.pat)
     val firstTupleSub = (unwrappedPat as? Pat.TupleStruct)?.elems?.toList()?.firstOrNull()
@@ -1502,18 +1577,68 @@ internal fun KotlinJ2KEmitter.tryRenderSingleEvalIfLet(
                     leadingInjectedLines = bindingLines,
                 )
             }
-        when {
-            isPlainSome ->
-                "when (val $subjectVar = $rhsText) {\n${armIndent}null -> $elseBody\n${armIndent}else -> $thenBlock\n$indent}"
-            boolCond != null -> {
-                val elsePart = if (ifExpr.elseBranch == null) "" else " else $elseBody"
-                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($boolCond) $thenBlock$elsePart\n$indent}"
+        val preCondText =
+            if (preConds.isEmpty()) {
+                null
+            } else {
+                preConds.joinToString(" && ") { pre ->
+                    withNeutralConditionContext { renderExpr(pre, armIndent, selfTypeName) }
+                }
             }
-            typeCheckTarget != null ->
+        val effectiveInitExpr =
+            if (preCondText != null) {
+                "if ($preCondText) ($rhsText) else null"
+            } else {
+                rhsText
+            }
+        val renderedThenBlock =
+            if (postConds.isEmpty()) {
+                thenBlock
+            } else {
+                val postCondText =
+                    withComprehensionTypedScope {
+                        extractMatchArmBindings(
+                            cond.pat,
+                            subjectVar,
+                            "$armIndent    ",
+                            selfTypeName,
+                            bindToScope = true,
+                            subjectAlreadySmartCast = smartCastInThen || isPlainSome,
+                            usedBodyIdents = usedInThen,
+                        )
+                        recordOptionLetPatternLocalTypes(cond.pat, cond.expr, selfTypeName)
+                        postConds.joinToString(" && ") { post ->
+                            withNeutralConditionContext { renderExpr(post, "$armIndent    ", selfTypeName) }
+                        }
+                    }
+                val elseTail = if (ifExpr.elseBranch == null) "" else " else $elseBody"
+                "{\n$armIndent    if ($postCondText) $thenBlock$elseTail\n$armIndent}"
+            }
+        val elsePart = if (ifExpr.elseBranch == null) "" else " else $elseBody"
+        when {
+            preCondText != null -> {
+                val condClause =
+                    when {
+                        isPlainSome -> "$subjectVar != null"
+                        boolCond != null -> "$subjectVar != null && ($boolCond)"
+                        typeCheckTarget != null -> "$subjectVar is $typeCheckTarget"
+                        else -> "$subjectVar != null"
+                    }
+                "run {\n${armIndent}val $subjectVar = $effectiveInitExpr\n${armIndent}if ($condClause) $renderedThenBlock$elsePart\n$indent}"
+            }
+            isPlainSome && postConds.isEmpty() ->
+                "when (val $subjectVar = $rhsText) {\n${armIndent}null -> $elseBody\n${armIndent}else -> $thenBlock\n$indent}"
+            isPlainSome ->
+                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($subjectVar != null) $renderedThenBlock$elsePart\n$indent}"
+            boolCond != null -> {
+                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($boolCond) $renderedThenBlock$elsePart\n$indent}"
+            }
+            typeCheckTarget != null && postConds.isEmpty() ->
                 "when (val $subjectVar = $rhsText) {\n${armIndent}is $typeCheckTarget -> $thenBlock\n${armIndent}else -> $elseBody\n$indent}"
+            typeCheckTarget != null ->
+                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($subjectVar is $typeCheckTarget) $renderedThenBlock$elsePart\n$indent}"
             else -> {
-                val elsePart = if (ifExpr.elseBranch == null) "" else " else $elseBody"
-                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if (true) $thenBlock$elsePart\n$indent}"
+                "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if (true) $renderedThenBlock$elsePart\n$indent}"
             }
         }
     }

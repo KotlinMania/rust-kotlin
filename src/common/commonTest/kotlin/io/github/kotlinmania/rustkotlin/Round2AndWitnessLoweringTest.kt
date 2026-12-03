@@ -4198,4 +4198,184 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
         assertContains(kt, "UShort.ZERO")
     }
+
+    @Test
+    fun batch2ajWtf8AndAnyLowering() {
+        val rs =
+            """
+            use crate::intrinsics::reflection::{type_id, type_id_vtable};
+            use crate::mem::type_info::{TraitImpl, TypeKind};
+            use crate::{hash, ptr, str};
+
+            pub trait Any {
+                fn type_id(&self) -> TypeId;
+            }
+
+            impl<T: 'static + ?Sized> Any for T {
+                fn type_id(&self) -> TypeId {
+                    TypeId::of::<T>()
+                }
+            }
+
+            impl dyn Any {
+                pub fn is<T: Any>(&self) -> bool {
+                    TypeId::of::<T>() == self.type_id()
+                }
+
+                pub unsafe fn downcast_unchecked_ref<T: Any>(&self) -> &T {
+                    debug_assert!(self.is::<T>());
+                    unsafe { &*(self as *const dyn Any as *const T) }
+                }
+
+                pub unsafe fn downcast_unchecked_mut<T: Any>(&mut self) -> &mut T {
+                    debug_assert!(self.is::<T>());
+                    unsafe { &mut *(self as *mut dyn Any as *mut T) }
+                }
+            }
+
+            impl dyn Any + Send {
+                pub unsafe fn downcast_unchecked_ref<T: Any>(&self) -> &T {
+                    unsafe { <dyn Any>::downcast_unchecked_ref::<T>(self) }
+                }
+            }
+
+            pub struct TypeId {
+                pub(crate) data: [*const (); 4],
+            }
+
+            impl TypeId {
+                pub const fn of<T: ?Sized + 'static>() -> TypeId {
+                    const { type_id::<T>() }
+                }
+
+                pub fn trait_info_of<T: TryAsDynCompatible + ?Sized>(self) -> Option<TraitImpl<T>> {
+                    unsafe { core::mem::transmute(self.trait_info_of_trait_type_id(const { type_id::<T>() })) }
+                }
+
+                pub fn trait_info_of_trait_type_id(self, trait_ty: TypeId) -> Option<TraitImpl<*const ()>> {
+                    if self.size().is_none() {
+                        return None;
+                    }
+                    if matches!(trait_ty.info().kind, TypeKind::DynTrait(_))
+                        && let Some(vtable) = type_id_vtable(self, trait_ty)
+                    {
+                        Some(TraitImpl { vtable })
+                    } else {
+                        None
+                    }
+                }
+
+                pub fn as_u128(self) -> u128 {
+                    let mut bytes = [0; 16];
+                    for (i, chunk) in self.data.iter().copied().enumerate() {
+                        let chunk = (chunk.addr() as u32).to_le_bytes();
+                        let start = i * chunk.len();
+                        bytes[start..(start + chunk.len())].copy_from_slice(&chunk);
+                    }
+                    u128::from_ne_bytes(bytes)
+                }
+            }
+
+            pub trait TryAsDynCompatible {}
+
+            pub const fn try_as_dyn<T: ?Sized, U: TryAsDynCompatible + ?Sized>(t: &T) -> Option<&U> {
+                let vtable = const { type_id::<T>().trait_info_of::<U>().as_ref().map(TraitImpl::get_vtable) };
+                match vtable {
+                    Some(dyn_metadata) => {
+                        let pointer = ptr::from_raw_parts(t as *const T as *const (), dyn_metadata);
+                        Some(unsafe { &*pointer })
+                    }
+                    None => None,
+                }
+            }
+
+            pub const fn try_as_dyn_mut<T: ?Sized, U: TryAsDynCompatible + ?Sized>(t: &mut T) -> Option<&mut U> {
+                let vtable = const { type_id::<T>().trait_info_of::<U>().as_ref().map(TraitImpl::get_vtable) };
+                match vtable {
+                    Some(dyn_metadata) => {
+                        let pointer = ptr::from_raw_parts_mut(t as *mut T as *mut (), dyn_metadata);
+                        Some(unsafe { &mut *pointer })
+                    }
+                    None => None,
+                }
+            }
+
+            pub struct Wtf8Wrap { bytes: [u8] }
+            impl Wtf8Wrap {
+                pub fn as_str(&self) -> Result<&str, str::Utf8Error> {
+                    str::from_utf8(&self.bytes)
+                }
+
+                pub fn make_lower(&mut self) {
+                    self.bytes.make_ascii_lowercase()
+                }
+            }
+
+            impl hash::Hash for Wtf8Wrap {
+                fn hash<H: hash::Hasher>(&self, state: &mut H) {
+                    state.write(&self.bytes);
+                }
+            }
+
+            pub fn check_surrogate_guard(mut iter: impl Iterator<Item = u8>) -> u8 {
+                match (iter.next(), iter.next()) {
+                    (Some(b2), Some(_b3)) if b2 >= 0xA0 => b2,
+                    _ => 0,
+                }
+            }
+
+            pub fn encode_next(cp: u32) -> u16 {
+                let mut buf = [0; 2];
+                let _ = encode_utf16_raw(cp, &mut buf);
+                buf[0]
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.any",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "Utf8Error" to listOf("str.error"),
+                            "TraitImpl" to listOf("mem.typeinfo"),
+                            "TypeKind" to listOf("mem.typeinfo"),
+                            "typeId" to listOf("intrinsics.reflection"),
+                            "typeIdVtable" to listOf("intrinsics.reflection"),
+                            "fromRawParts" to listOf("ptr.metadata"),
+                            "fromRawPartsMut" to listOf("ptr.metadata"),
+                        ),
+                    crateFnReturnTypes =
+                        mapOf(
+                            "ptr.metadata.fromRawParts" to "ConstPtr",
+                            "ptr.metadata.fromRawPartsMut" to "MutPtr",
+                            "fromRawParts" to "ConstPtr",
+                            "fromRawPartsMut" to "MutPtr",
+                        ),
+                    crateInstanceMethodKeys = setOf("TraitImpl.getVtable"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.error.Utf8Error")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.makeAsciiLowercase")
+        assertContains(kt, "public inline fun <reified T> T.typeId(): TypeId")
+        assertContains(kt, "return TypeId.of<T>()")
+        assertContains(kt, "public inline fun <reified T> Any.isMatch(): Boolean")
+        assertContains(kt, "public inline fun <reified T> Any.downcastUncheckedRef(")
+        assertContains(kt, "public inline fun <reified T> Any.downcastUncheckedMut(")
+        assertContains(kt, "public inline fun <reified T : TryAsDynCompatible> traitInfoOf(")
+        assertContains(kt, "public inline fun <reified T> of(): TypeId")
+        assertContains(kt, "return typeId<T>()")
+        assertContains(kt, "MutableList(16) { 0u.toUByte() }")
+        assertContains(kt, "ArrayDeque(this.data).mapIndexed")
+        assertContains(kt, "is TypeKind.DynTrait -> true")
+        assertContains(kt, "TraitImpl(vtable = vtable)")
+        assertContains(kt, "?.let({ it.getVtable() })")
+        assertContains(kt, "rustDerefPtr<U>(pointer)")
+        assertContains(kt, "state = 31 * state + (this.bytes).hashCode()")
+        assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
+        assertContains(kt, "MutableList(2) { 0u.toUShort() }")
+        assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
+    }
 }

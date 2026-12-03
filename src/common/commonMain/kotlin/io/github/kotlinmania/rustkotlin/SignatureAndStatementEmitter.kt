@@ -3422,14 +3422,46 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     (effectiveFnName == "hashCode" && params.isEmpty()) ||
                     (effectiveFnName == "equals" && params.size == 1 && params[0].endsWith(": Any?"))
             )
-    val effectiveOpenPrefix = if (isKotlinAnyOverride) "override " else openPrefix
+    val effectiveOpenPrefixRaw = if (isKotlinAnyOverride) "override " else openPrefix
     val sigGenericParams = sig.generics.params.toList()
     val fnOnlyTypeParamNames =
         sigGenericParams
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.toString()) }
             .filter { it !in excludedParams && it !in ownerTypeParams }
-    val reifiedFnTypeParams =
+    val emittedTypeParamNames =
+        if (typeParamsStr.isEmpty()) {
+            emptySet()
+        } else {
+            KotlinTokenWalker
+                .splitTopLevelCommaList(typeParamsStr.removePrefix("<").removeSuffix(">"))
+                .mapNotNull { tpDecl ->
+                    tpDecl
+                        .substringBefore(':')
+                        .trim()
+                        .removePrefix("reified ")
+                        .removePrefix("const ")
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                }.toSet()
+        }
+    val bodyReifiedTypeParams =
+        if (!isInterfaceMethod &&
+            !effectiveOpenPrefixRaw.contains("override") &&
+            fnBlock != null &&
+            emittedTypeParamNames.isNotEmpty()
+        ) {
+            collectBodyReifiedTypeParams(fnBlock, emittedTypeParamNames)
+        } else {
+            emptySet()
+        }
+    val effectiveOpenPrefix =
+        if (bodyReifiedTypeParams.isNotEmpty()) {
+            effectiveOpenPrefixRaw.replace("open ", "")
+        } else {
+            effectiveOpenPrefixRaw
+        }
+    val returnOnlyReifiedFnTypeParams =
         if (!isInterfaceMethod &&
             effectiveOpenPrefix.isEmpty() &&
             fnBlock != null &&
@@ -3449,6 +3481,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         } else {
             emptySet()
         }
+    val reifiedFnTypeParams = returnOnlyReifiedFnTypeParams + bodyReifiedTypeParams
     val effectiveTypeParamsStr =
         if (reifiedFnTypeParams.isEmpty() || typeParamsStr.isEmpty()) {
             typeParamsStr
@@ -3532,6 +3565,94 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         typeParamNames = typeParamNames,
         renderedReturnType = renderedReturnType,
     )
+}
+
+private fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(
+    fnBlock: Block,
+    candidateTypeParams: Set<String>,
+): Set<String> {
+    val found = linkedSetOf<String>()
+    val isAnyOrTypeIdDecl = "Any" in inspector.declaredTraitsByName || "TypeId" in inspector.declaredTypeNames
+
+    fun collectTypeArgParam(args: PathArguments?) {
+        val ab = args as? PathArguments.AngleBracketed ?: return
+        for (ga in ab.args.toList()) {
+            val synTy = (ga as? GenericArgument.TypeArg)?.type ?: continue
+            val singleIdent =
+                (unwrapSynType(synTy) as? SynType.Path)
+                    ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                    ?.path
+                    ?.segments
+                    ?.first()
+                    ?.cleanIdent()
+                    ?.let(::rustTypeIdentToKotlin)
+            if (singleIdent != null && singleIdent in candidateTypeParams) {
+                found += singleIdent
+            }
+        }
+    }
+
+    fun scanMacroTokens(trees: List<TokenTree>) {
+        for (idx in trees.indices) {
+            val tt = trees[idx]
+            if (tt is TokenTree.Group) {
+                scanMacroTokens(tt.value.stream().toList())
+                continue
+            }
+            if (tt !is TokenTree.Ident) continue
+            val rawCall = tt.value.toString().removePrefix("r#")
+            val isTrackedReifiedCall =
+                rawCall in setOf("type_id", "of", "trait_info_of") || (rawCall == "is" && isAnyOrTypeIdDecl)
+            if (!isTrackedReifiedCall) continue
+            if ((trees.getOrNull(idx + 1) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                (trees.getOrNull(idx + 2) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                (trees.getOrNull(idx + 3) as? TokenTree.Punct)?.value?.asChar() == '<' &&
+                (trees.getOrNull(idx + 5) as? TokenTree.Punct)?.value?.asChar() == '>'
+            ) {
+                val tpIdent = (trees.getOrNull(idx + 4) as? TokenTree.Ident)?.value?.toString()?.removePrefix("r#")
+                val tpKt = tpIdent?.let(::rustTypeIdentToKotlin)
+                if (tpKt != null && tpKt in candidateTypeParams) {
+                    found += tpKt
+                }
+            }
+        }
+    }
+
+    object : Visit() {
+        override fun visitExprCall(e: Expr.Call) {
+            val p = (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+            if (p != null) {
+                val segs = p.segments.toList()
+                val last = segs.lastOrNull()
+                val prev = if (segs.size >= 2) segs[segs.size - 2] else null
+                val lastRaw = last?.cleanIdent()
+                val prevRaw = prev?.cleanIdent()
+                if (last != null && (lastRaw == "type_id" || (lastRaw == "of" && prevRaw in setOf("TypeId", "RustTypeId")))) {
+                    collectTypeArgParam(last.arguments)
+                }
+            }
+            super.visitExprCall(e)
+        }
+
+        override fun visitExprMethodCall(e: Expr.MethodCall) {
+            val rawMethod = e.method.toString().removePrefix("r#")
+            if (rawMethod == "trait_info_of" || (rawMethod == "is" && isAnyOrTypeIdDecl)) {
+                collectTypeArgParam(e.turbofish)
+            }
+            super.visitExprMethodCall(e)
+        }
+
+        override fun visitStmtMacro(s: Stmt.MacroStmt) {
+            scanMacroTokens(s.mac.clonedTokenList())
+            super.visitStmtMacro(s)
+        }
+
+        override fun visitExprMacro(e: Expr.Macro) {
+            scanMacroTokens(e.mac.clonedTokenList())
+            super.visitExprMacro(e)
+        }
+    }.visitBlock(fnBlock)
+    return found
 }
 
 private fun isErasedOpsReferenceForwardingImpl(

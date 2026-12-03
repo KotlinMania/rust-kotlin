@@ -1531,15 +1531,19 @@ private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
     )
 
 private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
+    private val HASHER_WRITE_METHODS =
+        wordSet("write write_u8 write_u16 write_u32 write_u64 write_u128 write_usize write_i8 write_i16 write_i32 write_i64 write_i128 write_isize write_str")
+
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         val hasherState = ctx.emitter.currentHasherStateParam
         if (hasherState != null &&
-            ctx.rawMethod == "hash" &&
+            (ctx.rawMethod == "hash" || (ctx.receiver == hasherState && ctx.rawMethod in HASHER_WRITE_METHODS)) &&
             ctx.renderedValueArgs.size == 1 &&
-            ctx.renderedValueArgs[0] == hasherState &&
+            (ctx.rawMethod != "hash" || ctx.renderedValueArgs[0] == hasherState) &&
             ctx.typeArgs.isEmpty()
         ) {
-            return "$hasherState = 31 * $hasherState + (${ctx.receiver}).hashCode()"
+            val hashedArg = if (ctx.rawMethod == "hash") ctx.receiver else ctx.renderedValueArgs[0]
+            return "$hasherState = 31 * $hasherState + ($hashedArg).hashCode()"
         }
         if (hasherState == null &&
             ctx.rawMethod == "hash" &&

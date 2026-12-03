@@ -944,11 +944,22 @@ internal class TypePathLoweringContext(
     }
 
     private fun bindSameCrateSubpackageSymbolIfNeeded(ktBaseIdent: String) {
+        val twoSegModulePrefix =
+            if (rawSegments.size == 2) {
+                val modRaw = rawSegments[0].identText()
+                if (modRaw.firstOrNull()?.isLowerCase() == true) {
+                    rustModuleIdentToKotlin(modRaw)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
         if (prefixQualifier.isNotEmpty() ||
             externalQualifiedOverride != null ||
             rawSegments.size > 2 ||
             rawName == "Self" ||
-            !isPrimitivePrefix ||
+            (!isPrimitivePrefix && twoSegModulePrefix == null) ||
             ktBaseIdent in emitter.inspector.declaredTypeNames ||
             ktBaseIdent in emitter.activeTypeParamNames ||
             (ktBaseIdent.length == 1 && ktBaseIdent[0] in 'A'..'Z') ||
@@ -961,15 +972,27 @@ internal class TypePathLoweringContext(
         }
         val nsPrefix = emitter.currentNamespacePrefix() ?: return
         val explicitBoundPkg =
-            emitter.scopeBuilder
-                .resolveModuleBinding(rawName)
-                ?.takeIf { !it.isModuleImport }
-                ?.importedPath
-                ?.substringBeforeLast('.', missingDelimiterValue = "")
-                ?.takeIf { it == nsPrefix || it.startsWith("$nsPrefix.") }
+            if (rawSegments.size == 1) {
+                emitter.scopeBuilder
+                    .resolveModuleBinding(rawName)
+                    ?.takeIf { !it.isModuleImport }
+                    ?.importedPath
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it == nsPrefix || it.startsWith("$nsPrefix.") }
+            } else {
+                null
+            }
         val targetPkg =
             explicitBoundPkg ?: run {
-                val bestSubpkg = emitter.resolveBestSubpackageForSymbol(ktBaseIdent) ?: return
+                val bestSubpkg =
+                    if (twoSegModulePrefix != null) {
+                        val cands = emitter.headerContext.crateSymbolSubpackages[ktBaseIdent].orEmpty()
+                        emitter.resolveBestSubpackageAmong(
+                            cands.filter { it == twoSegModulePrefix || it.startsWith("$twoSegModulePrefix.") },
+                        ) ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
+                    } else {
+                        emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
+                    } ?: return
                 if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
             }
         if (targetPkg.isEmpty() || targetPkg == emitter.headerContext.packageName) return

@@ -297,7 +297,7 @@ internal fun KotlinJ2KEmitter.inferArrayElementNumericKind(expr: Expr, selfTypeN
 internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: String, selfTypeName: String?): String? =
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
         PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
-            ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Set", "MutableSet")
+            ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
     }
 
 internal fun KotlinJ2KEmitter.isKnownNonNullableNonOptionReceiver(
@@ -921,6 +921,17 @@ private class ExprTypeInferenceEngine(
             expr.args.len() == 1
         ) {
             return emitter.inferExprRenderedType(expr.args.first()!!, selfTypeName)
+        }
+        if ("TypeId" in inspector.declaredTypeNames &&
+            rawCalleeSegs.lastOrNull() == "type_id" &&
+            expr.args.isEmpty()
+        ) {
+            return "TypeId"
+        }
+        if (expr.args.len() == 2 &&
+            rawCalleeSegs.takeLast(2) in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
+        ) {
+            return registerCorePtrType(isMut = rawCalleeSegs.last().endsWith("_mut"), pointee = null)
         }
         val isFromRawPartsCall =
             expr.args.len() == 2 &&
@@ -2798,6 +2809,12 @@ internal fun KotlinJ2KEmitter.resolveCallArgExpectedCollectionOrArrayType(
                     fnPath?.cleanIdentStrings()?.let { segs -> segs.size == 1 || "CStr" in segs } == true
                 ) {
                     return "List<UByte>"
+                }
+                if (argIdx == 0 && rawCtor in setOf("from_le_bytes", "from_be_bytes", "from_ne_bytes")) {
+                    return "MutableList<UByte>"
+                }
+                if (argIdx == 1 && rawCtor == "encode_utf16_raw") {
+                    return "MutableList<UShort>"
                 }
                 val ctorKt = rawCtor?.let(::rustTypeIdentToKotlin)
                 if (ctorKt != null && rawCtor.firstOrNull()?.isUpperCase() == true) {

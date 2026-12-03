@@ -2401,8 +2401,23 @@ private class ExprPathResolutionEmitter(
         val importedTypeKotlinName = emitter.resolveImportedUppercaseTypeBinding(rawIdent)
         val localKotlinName = scopeBuilder.resolveLocalKotlinName(cleanIdent)
         val rawTypeKt = rustTypeIdentToKotlin(rawIdent)
+        val resolvedBinding = scopeBuilder.resolveModuleBinding(cleanIdent)
+        val ktFnIdent = rustFunctionIdentToKotlin(cleanIdent)
+        val isImportedLowercaseFn =
+            cleanIdent.firstOrNull()?.isLowerCase() == true &&
+                resolvedBinding != null &&
+                (
+                    ktFnIdent in headerContext.crateSymbolSubpackages ||
+                        ktFnIdent in headerContext.crateFnReturnTypes ||
+                        resolvedBinding.importedPath?.endsWith(".$ktFnIdent") == true
+                )
         val isSingleCalleeUnshadowed =
-            isSingleSegment && isLast && asCallee && cleanIdent !in inspector.declaredTopLevelFnRawNames && localKotlinName == null
+            isSingleSegment &&
+                isLast &&
+                asCallee &&
+                !isImportedLowercaseFn &&
+                cleanIdent !in inspector.declaredTopLevelFnRawNames &&
+                localKotlinName == null
         val base =
             when {
                 rawIdent == "self" -> scopeBuilder.resolveLocalKotlinName("self") ?: "this"
@@ -2446,7 +2461,7 @@ private class ExprPathResolutionEmitter(
                 (!isLast || isSingleCalleeUnshadowed) && importedTypeKotlinName != null -> importedTypeKotlinName
                 !isLast && scopeBuilder.isImportedModuleInScope(rawIdent) ->
                     scopeBuilder.resolveModuleBinding(rawIdent)?.kotlinName ?: rustModuleIdentToKotlin(rawIdent)
-                (!isLast || (asCallee && isSingleSegment)) &&
+                (!isLast || (asCallee && isSingleSegment && !isImportedLowercaseFn)) &&
                     rawIdent.first().isLowerCase() &&
                     rawIdent !in PRIMITIVE_TYPE_NAMES &&
                     rawIdent != "self" &&

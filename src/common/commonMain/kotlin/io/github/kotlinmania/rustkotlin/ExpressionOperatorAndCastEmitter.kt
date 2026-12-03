@@ -745,7 +745,14 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                     return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
                 }
                 val expectedOpaqueTarget = targetFromExpected?.takeIf(::isOpaqueDerefTarget)
-                val derefTarget = castTarget ?: sourcePtrElem ?: expectedOpaqueTarget
+                val innerSimplePtr = inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName()
+                val expectedTypeParamTarget =
+                    targetFromExpected?.takeIf {
+                        it in activeTypeParamNames &&
+                            (innerSimplePtr == "ConstPtr" || innerSimplePtr == "MutPtr") &&
+                            rawPointerPointeeType(inferExprRenderedType(inner, selfTypeName)) == null
+                    }
+                val derefTarget = castTarget ?: sourcePtrElem ?: expectedOpaqueTarget ?: expectedTypeParamTarget
                 if (derefTarget != null) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
@@ -865,13 +872,22 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     if (expectedTarget != null &&
                         expectedTarget != "Unit" &&
                         mutableReferencePointeeType(expectedTarget) == null &&
-                        expectedTarget in PRIMITIVE_ARRAY_TYPES
+                        (expectedTarget in PRIMITIVE_ARRAY_TYPES || expectedTarget in activeTypeParamNames)
                     ) {
                         "($pointeeLayout).readNative(($source).rawAddress)"
                     } else {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutPtr")
                         "RustMutableReference(MutPtr(($source).rawAddress), $pointeeLayout)"
+                    }
+                }
+                sourceType?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") -> {
+                    val expectedTarget = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
+                    if (expectedTarget != null && expectedTarget in activeTypeParamNames) {
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                        "rustDerefPtr<$expectedTarget>($source)"
+                    } else {
+                        renderExpr(expr.expr, indent, selfTypeName)
                     }
                 }
                 else -> renderExpr(expr.expr, indent, selfTypeName)

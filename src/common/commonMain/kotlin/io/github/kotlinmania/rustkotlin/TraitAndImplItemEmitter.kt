@@ -2072,6 +2072,9 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     scopeSignatures: MutableMap<String, Int> = topLevelSignatureCounts,
     isLocalItem: Boolean = false,
 ): String {
+    if (!isLocalItem && isRedundantAutoTraitDynForwardingImpl(item)) {
+        return ""
+    }
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
     val closureRecv = extractFnTraitClosureReceiver(item)
     val prevSubst = substitutedTypeParamTypes
@@ -2303,6 +2306,35 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         currentStandaloneImplReceiverlessFnTargets = prevStandaloneReceiverlessTargets
         inTopLevelExtensionImpl = prevInTopLevelExtension
         substitutedTypeParamTypes = prevSubst
+    }
+}
+
+private fun KotlinJ2KEmitter.isRedundantAutoTraitDynForwardingImpl(item: Item.Impl): Boolean {
+    if (item.traitPath != null) return false
+    val dynObj = unwrapSynType(item.selfType) as? SynType.TraitObject ?: return false
+    fun parseAutoDynBounds(obj: SynType.TraitObject): Pair<String, Int>? {
+        val bounds = obj.bounds.toList()
+        val firstTrait = bounds.firstOrNull() as? TypeParamBound.Trait ?: return null
+        val primaryName = firstTrait.path.lastKotlinTypeName() ?: return null
+        val rest = bounds.drop(1)
+        val allRestAutoOrLifetime =
+            rest.all { b ->
+                b is TypeParamBound.LifetimeBound ||
+                    (b is TypeParamBound.Trait && b.path.lastKotlinTypeName() in setOf("Send", "Sync", "Unpin"))
+            }
+        return if (allRestAutoOrLifetime) primaryName to bounds.size else null
+    }
+    val (primaryTrait, boundCount) = parseAutoDynBounds(dynObj) ?: return false
+    if (boundCount <= 1) return false
+    return file.items.any { other ->
+        other !== item &&
+            other is Item.Impl &&
+            other.traitPath == null &&
+            (unwrapSynType(other.selfType) as? SynType.TraitObject)?.let { otherDyn ->
+                parseAutoDynBounds(otherDyn)?.let { (otherPrimary, otherCount) ->
+                    otherPrimary == primaryTrait && otherCount < boundCount
+                }
+            } == true
     }
 }
 
