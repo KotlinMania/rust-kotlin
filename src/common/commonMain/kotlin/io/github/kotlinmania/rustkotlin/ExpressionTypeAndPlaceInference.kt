@@ -1232,6 +1232,18 @@ private class ExprTypeInferenceEngine(
 
     private fun inferMethodCallType(expr: Expr.MethodCall): String? {
         val rawMethod = expr.method.toString().removePrefix("r#")
+        if (expr.turbofish == null &&
+            rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
+            expr.args.len() >= 2
+        ) {
+            val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
+            val segs = (lastArg?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
+            if (segs != null &&
+                segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
+            ) {
+                return "NeverShortCircuit<Any>"
+            }
+        }
         emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { return emitter.renderType(it, selfTypeName) }
         val lazyRecvType by lazy(LazyThreadSafetyMode.NONE) { emitter.inferExprRenderedType(expr.receiver, selfTypeName) }
         if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && expr.args.isEmpty()) {
@@ -1405,14 +1417,6 @@ private class ExprTypeInferenceEngine(
                     expr.args.size == 1 &&
                     (recvRendered == "Char" || (emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Lit)?.lit is Lit.Char) ->
                     return "UInt?"
-                rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
-                    expr.args.len() >= 2 -> {
-                    val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
-                    val segs = (lastArg?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
-                    if (segs != null && segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))) {
-                        return "NeverShortCircuit<Any>"
-                    }
-                }
             }
             val recvSimple = recvRendered?.simpleKotlinTypeName()
             if (recvSimple != null && rawMethod in ATOMIC_VALUE_RETURNING_METHODS) {
