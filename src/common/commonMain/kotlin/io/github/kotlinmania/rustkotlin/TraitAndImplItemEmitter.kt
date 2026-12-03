@@ -1538,7 +1538,7 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
                     val qualifiedBound =
                         if ((rendered == assocKt || rendered.headKotlinTypePath().simpleKotlinTypeName() == assocKt) &&
                             assocKt in inspector.declaredTraitsByName &&
-                            headerContext.packageName.isNotEmpty()
+                            !headerContext.packageName.isNullOrEmpty()
                         ) {
                             "${headerContext.packageName}.$rendered"
                         } else if (rendered == assocKt || rendered.headKotlinTypePath().simpleKotlinTypeName() == assocKt) {

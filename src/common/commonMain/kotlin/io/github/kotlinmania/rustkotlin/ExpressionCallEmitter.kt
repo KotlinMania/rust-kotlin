@@ -908,7 +908,7 @@ internal class CallLoweringContext(
                         if ('.' !in plainCalleeBase &&
                             emitter.inTopLevelExtensionImpl &&
                             plainCalleeBase == emitter.currentEnclosingFunctionName &&
-                            emitter.headerContext.packageName.isNotEmpty() &&
+                            !emitter.headerContext.packageName.isNullOrEmpty() &&
                             plainFuncPath != null
                         ) {
                             val rawCalleeIdent = plainFuncPath.path.lastCleanIdent()

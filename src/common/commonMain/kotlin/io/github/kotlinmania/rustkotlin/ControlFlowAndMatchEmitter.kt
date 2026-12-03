@@ -33,7 +33,7 @@ private inline fun <T> KotlinJ2KEmitter.withNeutralConditionContext(block: () ->
     }
 }
 
-private inline fun <T> KotlinJ2KEmitter.withComprehensionTypedScope(block: () -> T): T {
+internal inline fun <T> KotlinJ2KEmitter.withComprehensionTypedScope(block: () -> T): T {
     val prevTyped = currentTypedLocals
     scopeBuilder.enterCompr()
     return try {
