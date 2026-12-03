@@ -4311,6 +4311,9 @@ class Round2AndWitnessLoweringTest {
                 }
 
                 pub fn count_chars(&self, s: &str) -> usize {
+                    for c in s.chars() {
+                        let _ = c.escape_debug_ext(EscapeDebugExtArgs { escape_single_quote: false, escape_double_quote: true, .. });
+                    }
                     s.chars().count()
                 }
 
@@ -4369,6 +4372,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.rustChars")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.clone.cloneToUninit")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.makeAsciiLowercase")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.escapeDebugExt")
         assertContains(kt, "s.rustChars()")
         assertContains(kt, "public inline fun <reified T> T.typeId(): TypeId")
         assertContains(kt, "return TypeId.of<T>()")
