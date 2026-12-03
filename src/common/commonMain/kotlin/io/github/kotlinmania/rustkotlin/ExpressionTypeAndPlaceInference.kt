@@ -897,11 +897,10 @@ private class ExprTypeInferenceEngine(
         val stepMethod = anyFnPath?.path?.lastCleanIdent()
         if (stepMethod in STEP_INFERRED_METHODS && expr.args.len() >= 1) {
             val qself = anyFnPath?.qself
-            val traitMatch = qself != null && (anyFnPath.path.lastCleanIdent() == stepMethod)
             val cleanSegs = anyFnPath?.path?.cleanIdentStrings().orEmpty()
             val stepOwnerTy =
                 when {
-                    traitMatch && qself != null ->
+                    qself != null && (cleanSegs.size == 1 || cleanSegs[cleanSegs.lastIndex - 1] == "Step") ->
                         emitter
                             .renderType(qself.ty, selfTypeName)
                             .removeSuffix("?")
