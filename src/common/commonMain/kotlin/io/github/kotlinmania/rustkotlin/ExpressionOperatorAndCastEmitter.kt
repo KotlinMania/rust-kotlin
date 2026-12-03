@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.PathArguments

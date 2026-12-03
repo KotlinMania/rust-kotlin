@@ -1619,7 +1619,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         return receiver
                     recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
                         val fnName = "from${recvSimple}T"
-                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.range.$fnName")
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.range.$fnName")
                         return "$fnName(${ctx.recvAtom})"
                     }
                     recvSimple == "CString" && targetSimple == "CStr" ->
