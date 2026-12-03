@@ -672,8 +672,32 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 DerefPlaceKind.REF_CELL_GUARD -> return "(${renderExpr(inner, indent, selfTypeName)}).value"
                 null -> Unit
             }
+            fun extractCastTarget(ptrCallExpr: Expr): String? {
+                val unwrapped = unwrapParenOrGroupExpr(ptrCallExpr) as? Expr.MethodCall ?: return null
+                val method = unwrapped.method.toString().removePrefix("r#")
+                val castCall =
+                    when {
+                        method in setOf("as_ptr", "as_mut_ptr") && unwrapped.args.isEmpty() ->
+                            unwrapParenOrGroupExpr(unwrapped.receiver) as? Expr.MethodCall
+                        else -> unwrapped
+                    } ?: return null
+                if (castCall.method.toString().removePrefix("r#") != "cast") return null
+                val typeArg =
+                    castCall.turbofish
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.singleOrNull()
+                        ?.type
+                        ?: return null
+                return renderType(typeArg, selfTypeName).removeSuffix("?").trim().takeIf { it.isNotEmpty() }
+            }
+            val castTarget = if (!headerContext.rawAbiMode) extractCastTarget(inner) else null
             if (!headerContext.rawAbiMode &&
-                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr")
+                (
+                    inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr") ||
+                        castTarget != null
+                )
             ) {
                 val targetFromExpected = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
                 if (targetFromExpected?.simpleKotlinTypeName() == "NonNull") {
@@ -682,26 +706,6 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
                     val ptrExpr = renderExpr(inner, indent, selfTypeName)
                     return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
-                }
-                fun extractCastTarget(ptrCallExpr: Expr): String? {
-                    val unwrapped = unwrapParenOrGroupExpr(ptrCallExpr) as? Expr.MethodCall ?: return null
-                    val method = unwrapped.method.toString().removePrefix("r#")
-                    val castCall =
-                        when {
-                            method in setOf("as_ptr", "as_mut_ptr") && unwrapped.args.isEmpty() ->
-                                unwrapParenOrGroupExpr(unwrapped.receiver) as? Expr.MethodCall
-                            else -> unwrapped
-                        } ?: return null
-                    if (castCall.method.toString().removePrefix("r#") != "cast") return null
-                    val typeArg =
-                        castCall.turbofish
-                            ?.args
-                            ?.toList()
-                            ?.filterIsInstance<GenericArgument.TypeArg>()
-                            ?.singleOrNull()
-                            ?.type
-                            ?: return null
-                    return renderType(typeArg, selfTypeName).removeSuffix("?").trim().takeIf { it.isNotEmpty() }
                 }
                 val expectedOpaqueTarget =
                     targetFromExpected?.takeIf { ty ->
@@ -732,7 +736,7 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                             mutableReferencePointeeType(ty) == null &&
                             ty !in activeTypeParamNames
                     }
-                val derefTarget = extractCastTarget(inner) ?: expectedOpaqueTarget
+                val derefTarget = castTarget ?: expectedOpaqueTarget
                 if (derefTarget != null) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")

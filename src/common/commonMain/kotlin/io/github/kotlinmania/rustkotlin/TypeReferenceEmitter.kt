@@ -959,18 +959,17 @@ internal class TypePathLoweringContext(
         ) {
             return
         }
+        val nsPrefix = emitter.currentNamespacePrefix() ?: return
         val explicitBoundPkg =
             emitter.scopeBuilder
                 .resolveModuleBinding(rawName)
                 ?.takeIf { !it.isModuleImport }
                 ?.importedPath
                 ?.substringBeforeLast('.', missingDelimiterValue = "")
-                ?.takeIf { it.isNotEmpty() }
-        val nsPrefix = emitter.currentNamespacePrefix()
+                ?.takeIf { it == nsPrefix || it.startsWith("$nsPrefix.") }
         val targetPkg =
             explicitBoundPkg ?: run {
                 val bestSubpkg = emitter.resolveBestSubpackageForSymbol(ktBaseIdent) ?: return
-                if (nsPrefix == null) return
                 if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
             }
         if (targetPkg.isEmpty() || targetPkg == emitter.headerContext.packageName) return

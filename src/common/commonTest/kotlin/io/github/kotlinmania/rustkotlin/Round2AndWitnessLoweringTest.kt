@@ -3816,7 +3816,7 @@ class Round2AndWitnessLoweringTest {
         val crossHasher =
             recognizeRust(
                 """
-                pub trait ExtHasher {
+                pub trait Hasher {
                     fn finish(&self) -> u64;
                     fn write(&mut self, bytes: &[u8]);
                     fn write_u8(&mut self, i: u8) {
@@ -3825,11 +3825,13 @@ class Round2AndWitnessLoweringTest {
                 }
                 """.trimIndent(),
             ).file.items.filterIsInstance<Item.Trait>().single()
-        CrateTraitAstRegistry.register("test-batch2ah-traits", mapOf("ExtHasher" to crossHasher))
+        CrateTraitAstRegistry.register("test-batch2ah-traits", mapOf("Hasher" to crossHasher))
         val rs =
             """
             use crate::intrinsics::reflection::type_id;
+            use crate::io::error::{Error, ErrorKind};
             use crate::ops::Range as OpsRange;
+            use crate::sync::atomic::{AtomicPtr, Ordering};
 
             pub trait Any {
                 fn type_id(&self) -> TypeId;
@@ -3866,7 +3868,7 @@ class Round2AndWitnessLoweringTest {
                 marker: core::marker::PhantomData<S>,
             }
 
-            impl<S: Sip> ExtHasher for Hasher<S> {
+            impl<S: Sip> crate::hash::Hasher for Hasher<S> {
                 fn finish(&self) -> u64 {
                     self.state.v0
                 }
@@ -3874,10 +3876,8 @@ class Round2AndWitnessLoweringTest {
                 fn write(&mut self, _msg: &[u8]) {
                     S::c_rounds(&mut self.state);
                 }
-            }
 
-            impl<S: Sip> Hasher<S> {
-                pub fn write_str(&mut self, s: &str) {
+                fn write_str(&mut self, s: &str) {
                     self.write(s.as_bytes());
                     self.write_u8(0xff);
                 }
@@ -3911,9 +3911,10 @@ class Round2AndWitnessLoweringTest {
                 pub const DEFAULT: Self = OsFunctions;
             }
 
-            pub fn os_ptr_cast_and_deref(slot: *mut OsFunctions) -> OsFunctions {
-                let _p: *mut core::ffi::c_void = &OsFunctions::DEFAULT as *const _ as *mut _;
-                unsafe { &*slot }
+            static OS_FUNCTIONS: AtomicPtr<OsFunctions> = AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
+
+            pub fn os_ptr_cast_and_deref() -> OsFunctions {
+                unsafe { &*OS_FUNCTIONS.load(Ordering::Relaxed) }
             }
 
             pub struct Custom;
@@ -3952,9 +3953,9 @@ class Round2AndWitnessLoweringTest {
                 OpsRange { start: 0, end: 1 }
             }
 
-            pub fn error_from_kind(flag: bool) -> core::result::Result<(), io::error::Error> {
+            pub fn error_from_kind(flag: bool) -> core::result::Result<(), Error> {
                 if !flag {
-                    return Err(io::error::ErrorKind::InvalidInput.into());
+                    return Err(ErrorKind::InvalidInput.into());
                 }
                 Ok(())
             }
@@ -3968,12 +3969,12 @@ class Round2AndWitnessLoweringTest {
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                     crateSymbolSubpackages =
                         mapOf(
-                            "ExtHasher" to listOf("hash"),
+                            "Hasher" to listOf("hash"),
                             "Range" to listOf("ops.range", "range"),
                             "Error" to listOf("io.error"),
                             "ErrorKind" to listOf("io.error"),
                         ),
-                    crateSubpackageRawLeafNames = mapOf("ops" to "ops", "ops.range" to "range", "range" to "range", "io.error" to "error"),
+                    crateSubpackageRawLeafNames = mapOf("hash" to "hash", "ops" to "ops", "ops.range" to "range", "range" to "range", "io.error" to "error"),
                     crateTraitAstRegistryKey = "test-batch2ah-traits",
                     crateFromImplPairs = setOf("Error" to "ErrorKind"),
                 ),

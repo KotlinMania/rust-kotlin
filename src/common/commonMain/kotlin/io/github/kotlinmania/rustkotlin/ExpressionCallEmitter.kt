@@ -461,7 +461,18 @@ internal class CallLoweringContext(
             if (paramsInner.isEmpty()) {
                 emptyMap()
             } else {
-                KotlinTokenWalker.splitTopLevelCommaList(paramsInner).mapIndexed { i, t -> i to t.trim() }.toMap()
+                KotlinTokenWalker
+                    .splitTopLevelCommaList(paramsInner)
+                    .mapIndexed { i, t ->
+                        val trimmed = t.trim()
+                        val erased =
+                            if (rawPointerPointeeType(trimmed) != null) {
+                                trimmed.headKotlinTypePath().substringAfterLast('.')
+                            } else {
+                                trimmed
+                            }
+                        i to erased
+                    }.toMap()
             }
         val expectedCallParsed = callExpectedResultTy?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
         val sigRetSyn = (sig.output as? ReturnType.TypeReturn)?.ty
