@@ -1319,11 +1319,16 @@ internal class CrateSymbolInspector(
             }
         }
 
+        val assocOwnerName =
+            ownerName ?: (unwrapSynType(i.selfType) as? SynType.Path)
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.lastKotlinTypeName()
         for (implItem in i.items) {
             if (implItem is ImplItem.AssocType) {
                 val assocName = rustTypeIdentToKotlin(implItem.ident.toString())
-                if (ownerName != null) {
-                    val assocMap = ownerAssocTypes.getOrPut(ownerName) { linkedMapOf() }
+                if (assocOwnerName != null) {
+                    val assocMap = ownerAssocTypes.getOrPut(assocOwnerName) { linkedMapOf() }
                     assocMap.putIfAbsentKey(implItem.ident.toString(), implItem.ty)
                 }
                 val traitName = i.traitPath?.path?.lastIdentText()

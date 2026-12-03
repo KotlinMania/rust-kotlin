@@ -270,7 +270,7 @@ coreExtensionImportRoutes:
     subpkg: "num"
     symbols:
       - "uncheckedAdd uncheckedSub uncheckedMul checkedAdd checkedSub checkedMul checkedDiv checkedRem"
-      - "checkedAddUnsigned checkedSubUnsigned checkedAddSigned checkedSubSigned"
+      - "checkedAddUnsigned checkedSubUnsigned checkedAddSigned checkedSubSigned checkedSignedDiff"
       - "overflowingAdd overflowingSub overflowingMul overflowingAddUnsigned overflowingSubUnsigned"
       - "overflowingAddSigned overflowingSubSigned wrappingAddUnsigned wrappingSubUnsigned"
       - "wrappingAddSigned wrappingSubSigned saturatingAdd saturatingSub saturatingMul"

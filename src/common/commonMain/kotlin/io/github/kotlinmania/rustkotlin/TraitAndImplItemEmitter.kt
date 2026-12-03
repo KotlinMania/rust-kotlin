@@ -1271,7 +1271,12 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                             )
                         if (sigHeader != null) {
                             val fnDoc = renderKDocFromAttributes(tItem.attrs, "$indent    ")
-                            val defaultBlock = tItem.default
+                            val defaultBlock =
+                                tItem.default ?: findUnconstrainedBlanketTraitImplFnBlock(
+                                    traitName = traitName,
+                                    rawFnName = tItem.sig.cleanFnName(),
+                                    requiresSelfReceiver = tItem.sig.hasSelfReceiver(),
+                                )
                             if (defaultBlock != null) {
                                 val retType = extractReturnSynType(tItem.sig.output)
                                 val shadows = computeReassignedParamShadows(tItem.sig, defaultBlock, "$indent        ", selfTypeName = memberSelfType)
@@ -1405,6 +1410,39 @@ private fun mergeWhereClauses(baseWhereClause: String, extraClauses: List<String
         }
     val merged = (existing + extraClauses).distinct()
     return if (merged.isEmpty()) "" else " where ${merged.joinToString(", ")}"
+}
+
+private fun KotlinJ2KEmitter.findUnconstrainedBlanketTraitImplFnBlock(
+    traitName: String,
+    rawFnName: String,
+    requiresSelfReceiver: Boolean,
+): Block? {
+    if (!requiresSelfReceiver) return null
+    for (candidate in file.items) {
+        if (candidate !is Item.Impl || itemHasDocOnlyCfg(candidate)) continue
+        if (candidate.traitPath?.path?.lastKotlinTypeName() != traitName) continue
+        if (candidate.generics.whereClause != null) continue
+        val singleTp =
+            candidate.generics.params
+                .toList()
+                .singleOrNull() as? GenericParam.TypeParam ?: continue
+        val hasConstraint =
+            singleTp.bounds.toList().any { b ->
+                when (b) {
+                    is TypeParamBound.Trait -> b.maybe == null && b.path.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS
+                    else -> false
+                }
+            }
+        if (hasConstraint) continue
+        val selfPath = (unwrapSynType(candidate.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 } ?: continue
+        if (selfPath.path.lastCleanIdent() != singleTp.ident.cleanIdent()) continue
+        val matchedFn =
+            candidate.items
+                .filterIsInstance<ImplItem.Fn>()
+                .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawFnName }
+        if (matchedFn != null) return matchedFn.block
+    }
+    return null
 }
 
 private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(

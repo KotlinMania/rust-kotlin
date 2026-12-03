@@ -675,6 +675,14 @@ internal class CallLoweringContext(
             if (recvOwnerSimple != null && methodBase.isNotEmpty()) {
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$methodBase")
             }
+            val ownerPkg = emitter.importedSimpleNameToPkg[ownerSimple]
+            if (ownerPkg != null &&
+                ownerPkg != emitter.headerContext.packageName &&
+                methodBase.isNotEmpty() &&
+                (recvOwnerSimple == null || (recvOwnerSimple in emitter.activeTypeParamNames && ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()))
+            ) {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$ownerPkg.$methodBase")
+            }
             val rawMethodName =
                 plainFuncPath
                     ?.path

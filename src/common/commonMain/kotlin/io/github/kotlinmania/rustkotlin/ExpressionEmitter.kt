@@ -233,8 +233,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val exprBase = exprInferredTy.asKotlinRenderedType()?.simpleName
             val enclosingParsed = enclosingRet.asKotlinRenderedType()
             val enclosingBase = enclosingParsed?.simpleName
+            val tryFromResidualWitness =
+                enclosingRet?.removeSuffix("?")?.trim()?.let { currentTypeParamWitnessCalls[it to "from_residual"] }
             if (enclosingRet == "Unit" || isFmtWriteOrUnitExpr(expr.expr, selfTypeName)) {
                 inner
+            } else if (tryFromResidualWitness != null) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.controlflow.ControlFlow")
+                val innerAtom = if (isAtomicPostfixReceiver(expr.expr, inner)) inner else "($inner)"
+                "when (val tryBranch = $innerAtom.branch()) { " +
+                    "is ControlFlow.Continue -> tryBranch.value; " +
+                    "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) }"
             } else if (exprBase == "ControlFlow" || (exprBase == null && enclosingBase == "ControlFlow")) {
                 val cfPair = enclosingParsed?.takeIf { !it.isNullable }?.pairArgsOf("ControlFlow")
                 val cfFirstArg = cfPair?.first
@@ -588,7 +597,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.Macro ->
             CoreIntrinsicLowering.renderConstEvalSelectMacro(expr.mac, this, indent, selfTypeName)
                 ?: renderMacroInvocationAsStmtOrExpr(expr.mac, indent, selfTypeName)
-        is Expr.TryBlock -> renderBlockAsExpression(expr.block, indent, selfTypeName)
+        is Expr.TryBlock -> {
+            val innerBlock = renderBlockAsExpression(expr.block, indent, selfTypeName)
+            val retTp = currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
+            val fromOutputWitness = retTp?.let { currentTypeParamWitnessCalls[it to "from_output"] }
+            if (fromOutputWitness != null) "$fromOutputWitness($innerBlock)" else innerBlock
+        }
         is Expr.Yield -> {
             val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
             if (valExpr != null) "yield($valExpr)" else "yield()"

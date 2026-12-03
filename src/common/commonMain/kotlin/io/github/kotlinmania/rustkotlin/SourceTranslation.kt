@@ -1468,10 +1468,17 @@ private class BlanketImplAndOwnerMatcher(
         if (emitter.collectGenericTypeParamNames(impl.generics).any { it !in ownerTypeParamNames }) {
             return null
         }
+        val implTraitPath = impl.traitPath?.path
+        val implTraitKt = implTraitPath?.lastKotlinTypeName()
+        val isDeclaredTraitInterface =
+            implTraitPath != null &&
+                implTraitKt != null &&
+                !emitter.isImplicitStdlibSupertraitPath(implTraitPath) &&
+                emitter.lookupDeclaredTraitAst(implTraitKt, implTraitPath) != null
         val hasExtraBounds =
             declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics) { path ->
                 emitter.isImplicitStdlibSupertraitPath(path) &&
-                    !(impl.traitPath != null && path.lastKotlinTypeName() == "Hasher")
+                    !(isDeclaredTraitInterface && path.lastKotlinTypeName() in setOf("Default", "Hasher"))
             }
         if (hasExtraBounds) {
             if (impl.traitPath != null) return null

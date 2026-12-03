@@ -3659,4 +3659,142 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public fun <T : Hash<T>, H : Hasher> hashSlice")
         assertContains(kt, "where Hasher : io.github.kotlinmania.rustlang.core.hash.Hasher")
     }
+
+    @Test
+    fun batch2agCheckedSignedDiffBuildHasherDetachOwnerAssocNeverShortCircuitTryBlockAndBlanketSizeHintOptionPredicates() {
+        val rs =
+            """
+            use crate::io::size_hint::SizeHint;
+
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+            }
+
+            pub trait BuildHasher {
+                type Hasher: Hasher;
+                fn build_hasher(&self) -> Self::Hasher;
+            }
+
+            pub struct BuildHasherDefault<H>(core::marker::PhantomData<H>);
+
+            impl<H: Default + Hasher> BuildHasher for BuildHasherDefault<H> {
+                type Hasher = H;
+                fn build_hasher(&self) -> H {
+                    H::default()
+                }
+            }
+
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+            }
+
+            pub trait Step {}
+            pub trait TrustedStep: Step {}
+
+            pub mod ops {
+                pub struct RangeInclusive<A> {
+                    pub start: A,
+                    pub end: A,
+                }
+            }
+
+            trait RangeInclusiveIteratorImpl {
+                type Item;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    R: Try<Output = B>;
+            }
+
+            impl<A: Step> RangeInclusiveIteratorImpl for ops::RangeInclusive<A> {
+                type Item = A;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    accum = f(accum, self.start)?;
+                    try { accum }
+                }
+            }
+
+            impl<T: TrustedStep> RangeInclusiveIteratorImpl for ops::RangeInclusive<T> {
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    accum = f(accum, self.start)?;
+                    try { accum }
+                }
+            }
+
+            impl<A: Step> ops::RangeInclusive<A> {
+                fn try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    self.spec_try_fold(init, f)
+                }
+
+                fn fold<B, F>(mut self, init: B, f: F) -> B {
+                    self.try_fold(init, NeverShortCircuit::wrap_mut_2(f)).0
+                }
+            }
+
+            pub trait LocalSizeHint {
+                fn lower_bound(&self) -> usize;
+                fn upper_bound(&self) -> Option<usize>;
+            }
+
+            impl<T: ?Sized> LocalSizeHint for T {
+                default fn lower_bound(&self) -> usize {
+                    0
+                }
+                default fn upper_bound(&self) -> Option<usize> {
+                    None
+                }
+            }
+
+            pub fn chain_lower<T>(first: &T) -> usize {
+                SizeHint::lower_bound(first)
+            }
+
+            pub fn seek_check(pos: u64, limit: u64, offset: i64) -> Option<i64> {
+                if !pos.checked_add_signed(offset).is_some_and(|p| p <= limit) {
+                    return None;
+                }
+                Some(limit.checked_signed_diff(pos).unwrap())
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.util",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateDeclaredTypeNames = setOf("SizeHint"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedSignedDiff")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.sizehint.lowerBound")
+        assertContains(kt, "public fun <H> BuildHasherDefault<H>.buildHasher(")
+        assertFalse(kt.contains("class BuildHasherDefault<H>") && kt.contains(") : BuildHasher<H>"))
+        assertContains(kt, "fromOutputRFn: (B) -> R")
+        assertContains(kt, "fromResidualRFn: (Residual) -> R")
+        assertContains(kt, "return fromOutputRFn(accum)")
+        assertContains(kt, "is ControlFlow.Continue -> tryBranch.value")
+        assertContains(kt, "is ControlFlow.Break -> return fromResidualRFn(tryBranch.value)")
+        assertContains(kt, "this.specTryFold(init, f, fromOutputRFn, fromResidualRFn)")
+        assertContains(kt, "NeverShortCircuit.fromOutput(")
+        assertContains(kt, "NeverShortCircuit.fromResidual(")
+        assertContains(kt, ").value")
+        assertContains(kt, "public fun lowerBound(): Int = 0")
+        assertContains(kt, "public fun upperBound(): Int? = null")
+        assertContains(kt, "?.let({ p -> p <= limit }) == true")
+        assertContains(kt, "limit.checkedSignedDiff(pos)!!")
+    }
 }

@@ -1415,6 +1415,14 @@ private class TypeParamWitnessAnalyzer(
                         val mappedKt =
                             when {
                                 mappedArg != null -> emitter.renderType(mappedArg, selfTypeName).headKotlinTypePath()
+                                tpIdx >= 0 &&
+                                    ws.actualTp in boundsByTp &&
+                                    "Try" in boundsByTp[ws.actualTp].orEmpty() &&
+                                    calleeSig.output.let { out ->
+                                        out is ReturnType.TypeReturn &&
+                                            (unwrapSynType(out.ty) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path?.lastKotlinTypeName() == ws.actualTp
+                                    } &&
+                                    tryReturnTypeParam != null -> tryReturnTypeParam
                                 tpIdx < 0 && ws.actualTp !in ownerOnlyTypeParams ->
                                     ws.actualTp.takeIf { it in fnTypeParams || it in boundsByTp } ?: continue
                                 explicitTypeArgs.isEmpty() && unifiedBindings.isEmpty() -> ws.actualTp
@@ -1659,6 +1667,31 @@ private class TypeParamWitnessAnalyzer(
                     )
                     super.visitExprMethodCall(e)
                 }
+
+                override fun visitExprTryBlock(e: Expr.TryBlock) {
+                    val retTp = tryReturnTypeParam
+                    if (retTp != null) {
+                        discovered.getOrPut(retTp to "from_output") { retTp }
+                    }
+                    super.visitExprTryBlock(e)
+                }
+
+                override fun visitExprTry(e: Expr.Try) {
+                    val retTp = tryReturnTypeParam
+                    if (retTp != null) {
+                        discovered.getOrPut(retTp to "from_residual") { retTp }
+                    }
+                    super.visitExprTry(e)
+                }
+
+                private val tryReturnTypeParam: String? =
+                    (sig.output as? ReturnType.TypeReturn)?.let { out ->
+                        (unwrapSynType(out.ty) as? SynType.Path)
+                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                            ?.path
+                            ?.lastKotlinTypeName()
+                            ?.takeIf { tp -> tp in orderedTypeParams && "Try" in boundsByTp[tp].orEmpty() }
+                    }
             }
         visitor.visitBlock(block)
 
@@ -1912,6 +1945,19 @@ private class TypeParamWitnessAnalyzer(
                     "($singleArgTy) -> $actualTp"
                 }
                 rawMethod in ZERO_ARG_SELF_PRODUCER_METHODS && sitesForKey.all { it.first.isEmpty() } -> "() -> $actualTp"
+                rawMethod == "from_output" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val outTy =
+                        assocBindingsByTp[actualTp]?.get("Output")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Any?"
+                    "($outTy) -> $actualTp"
+                }
+                rawMethod == "from_residual" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val resTy =
+                        assocBindingsByTp[actualTp]?.get("Residual")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Residual".takeIf { it in orderedTypeParams }
+                            ?: "Any?"
+                    "($resTy) -> $actualTp"
+                }
                 else ->
                     resolveWitnessTraitMethodSignature(actualTp, rawMethod, keyPair)
                         ?: inferCallSiteWitnessFnType(keyPair, actualTp)
@@ -2043,7 +2089,24 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
                 implOwner == ownerSimple || impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
             }
         if (ownerMatches.size == 1) return ownerMatches[0].first to ownerMatches[0].second.generics
-        if (ownerMatches.size > 1) return null
+        if (ownerMatches.size > 1) {
+            val sharedTrait =
+                ownerMatches[0]
+                    .second.traitPath
+                    ?.path
+                    ?.lastKotlinTypeName()
+            val arity = ownerMatches[0].first.inputs.size
+            if (sharedTrait != null &&
+                ownerMatches.all {
+                    it.second.traitPath
+                        ?.path
+                        ?.lastKotlinTypeName() == sharedTrait && it.first.inputs.size == arity
+                }
+            ) {
+                return ownerMatches[0].first to ownerMatches[0].second.generics
+            }
+            return null
+        }
         val single = allMatches.singleOrNull() ?: return null
         val genericNames = collectGenericTypeParamNames(single.second.generics)
         return if (single.third in genericNames) single.first to single.second.generics else null
@@ -2360,8 +2423,16 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                 null
             }
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
+        val hasNeverShortCircuitWrapArg =
+            ws.rawMethodName in setOf("from_output", "from_residual") &&
+                rawCallArgs.any { argExpr ->
+                    val callExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Call ?: return@any false
+                    val segs = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.path?.cleanIdentStrings() ?: return@any false
+                    segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
+                }
         val mappedKt =
             when {
+                hasNeverShortCircuitWrapArg -> "NeverShortCircuit"
                 mappedRaw == "Self" -> selfTypeName?.headKotlinTypePath() ?: "Self"
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
                 ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
@@ -2384,7 +2455,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 "{ ${params.joinToString(", ")} -> this.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
-                    } else if ((targetArgSyn != null || ownerRecvBinding != null) && mappedKt.isNotEmpty() && mappedKt !in activeTypeParamNames) {
+                    } else if ((targetArgSyn != null || ownerRecvBinding != null || hasNeverShortCircuitWrapArg) && mappedKt.isNotEmpty() && mappedKt !in activeTypeParamNames) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
                             registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")

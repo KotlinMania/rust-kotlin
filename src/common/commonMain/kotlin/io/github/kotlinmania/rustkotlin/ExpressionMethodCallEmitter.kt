@@ -497,7 +497,7 @@ private class MethodCallLoweringContext(
                         cleanMethod in setOf("filter", "map", "flat_map", "filter_map", "find", "find_map", "any", "all", "for_each", "inspect", "position", "rposition", "take_while", "skip_while", "partition") ->
                         emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName)?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
                     emitter.isKnownNullableOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
-                        cleanMethod in setOf("filter", "map", "and_then", "map_or", "map_or_else") ->
+                        cleanMethod in setOf("filter", "map", "and_then", "map_or", "map_or_else", "is_some_and", "is_none_or") ->
                         emitter
                             .inferExprRenderedType(effectiveReceiverExpr, selfTypeName)
                             ?.trim()
@@ -1843,6 +1843,10 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                 val renderedClosure = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = false)
                 "($receiver ?: ${emitter.unwrapZeroArgClosureText(renderedClosure)})"
             }
+            rawMethod == "is_some_and" && args.size == 1 ->
+                "($atomicRecv?.let(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}) == true)"
+            rawMethod == "is_none_or" && args.size == 1 ->
+                "($atomicRecv?.let(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}) != false)"
             rawMethod == "expect" && args.size == 1 -> "($receiver ?: error(${args[0]}))"
             rawMethod == "unwrap_or_default" && args.isEmpty() -> {
                 val elemTy =
