@@ -3265,6 +3265,6 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> tryVariant.value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
-        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
     }
 }
