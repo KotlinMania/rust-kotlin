@@ -3193,10 +3193,10 @@ class Round2AndWitnessLoweringTest {
     fun batch2abUseCollisionStepArg0DispatchNonZeroNewRefLetElseVariantAndMutMatchBinding() {
         val rs =
             """
+            use crate::num::nonzero::NonZero;
             use crate::ops::Range;
             use crate::range::Range as NewRange;
             pub struct NonZeroU8Inner;
-            pub struct NonZero<T, Inner>(T, Inner);
             pub enum ErrorData<C> {
                 Custom(C),
                 Empty,
@@ -3254,6 +3254,7 @@ class Round2AndWitnessLoweringTest {
                     projectNamespace = "io.github.kotlinmania.rustlang.core",
                     packageName = "io.github.kotlinmania.rustlang.core.iter.range",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages = mapOf("NonZero" to listOf("num.nonzero")),
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
@@ -3262,7 +3263,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Char.MAX_VALUE")
         assertContains(kt, "Char.MIN_VALUE")
         assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
-        assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
+        assertContains(kt, "stepForwardCheckedNonZeroUByteNonZeroU8Inner(start, count)")
         assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> tryVariant.value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
