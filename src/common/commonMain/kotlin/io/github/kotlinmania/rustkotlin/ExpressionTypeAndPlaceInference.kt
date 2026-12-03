@@ -720,6 +720,14 @@ private class ExprTypeInferenceEngine(
             val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
             val lastRaw = segs.last().cleanIdent()
             val ownerSimple = if (penultRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(penultRaw)
+            if (ownerSimple != null) {
+                val implConstTy =
+                    inspector.implConstTypesByOwner[ownerSimple to lastRaw]
+                        ?: inspector.implConstTypesByOwner[ownerSimple to rustConstIdentToKotlin(lastRaw)]
+                if (implConstTy != null) {
+                    return emitter.renderType(implConstTy, selfTypeName)
+                }
+            }
             val witnessParam = ownerSimple?.let { emitter.currentTypeParamWitnessCalls[it to lastRaw] }
             if (witnessParam != null) {
                 emitter.currentTypedLocals[witnessParam]?.let { return it }
@@ -1203,6 +1211,21 @@ private class ExprTypeInferenceEngine(
                 }
         }
         val methodKt = rustFunctionIdentToKotlin(lastRaw)
+        if (lastRaw == "try_from") {
+            val primTarget =
+                when {
+                    penultRaw == "Self" ->
+                        selfTypeName?.headKotlinTypePath()?.takeIf { emitter.resolveNumericKind(it) != null }
+                    else -> emitter.rustPrimitivePathNameToKind(penultRaw)?.let(emitter::numericKindToPureTypeName)
+                }
+            if (primTarget != null) {
+                return if (emitter.usesTaggedCoreResult()) {
+                    "${emitter.sourceResultName()}<$primTarget, *>"
+                } else {
+                    "Result<$primTarget>"
+                }
+            }
+        }
         val ownerKt =
             when {
                 penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
@@ -1564,6 +1587,21 @@ private class ExprTypeInferenceEngine(
                 ?.let { return it }
         }
         return when {
+            rawMethod == "try_into" && expr.args.isEmpty() && emitter.usesTaggedCoreResult() -> {
+                val explicitDst =
+                    expr.firstTurbofishTypeArg()?.let { emitter.renderType(it, selfTypeName).removeSuffix("?").trim() }
+                val targetHint =
+                    explicitDst
+                        ?: (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
+                            ?.let { rustResultTypeArguments(it)?.first ?: it }
+                            ?.removeSuffix("?")
+                            ?.trim()
+                if (targetHint != null && emitter.resolveNumericKind(targetHint) != null) {
+                    "${emitter.sourceResultName()}<$targetHint, *>"
+                } else {
+                    inferDeclaredOrCrateMethodReturn(expr, rawMethod, lazyRecvType ?: return null)
+                }
+            }
             rawMethod in RAW_POINTER_ARITH_METHODS && expr.args.size == 1 -> lazyRecvType
             (rawMethod == "as_ref" || rawMethod == "as_mut") && expr.args.isEmpty() -> {
                 val pointee = rawPointerPointeeType(lazyRecvType)
@@ -1589,7 +1627,7 @@ private class ExprTypeInferenceEngine(
                         inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it }
                 ) -> "List<UByte>"
             rawMethod == "len" && expr.args.isEmpty() -> "Int"
-            rawMethod == "to_bits" && expr.args.isEmpty() ->
+            rawMethod == "to_bits" && expr.args.isEmpty() && recvNumericKind != null ->
                 when (recvNumericKind) {
                     NumericKind.F16 -> "UShort"
                     NumericKind.F32 -> "UInt"
@@ -1768,7 +1806,7 @@ private class ExprTypeInferenceEngine(
             is Expr.Index -> emitter.inferArrayElementNumericKind(expr.expr, selfTypeName)
             is Expr.Field ->
                 (emitter.resolveFieldRenderedType(expr, selfTypeName) ?: inferFieldType(expr))?.let(emitter::resolveNumericKind)
-            is Expr.Call, is Expr.MethodCall, is Expr.BlockExpr, is Expr.Unsafe, is Expr.If, is Expr.Loop ->
+            is Expr.Call, is Expr.MethodCall, is Expr.Try, is Expr.BlockExpr, is Expr.Unsafe, is Expr.If, is Expr.Loop ->
                 emitter.inferExprRenderedType(expr, selfTypeName)?.let(emitter::resolveNumericKind)
             is Expr.Lit -> inferLitNumericKind(expr.lit)
             is Expr.Path -> inferPathNumericKind(expr)
@@ -1810,7 +1848,26 @@ private class ExprTypeInferenceEngine(
 
     private fun inferPathNumericKind(expr: Expr.Path): NumericKind? {
         emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself, selfTypeName)?.let { return it }
-        if (!hasOnlyIgnoredPathPrefixes(expr)) return null
+        if (!hasOnlyIgnoredPathPrefixes(expr)) {
+            if (expr.qself == null) {
+                val segs = expr.path.segments.toList()
+                if (segs.size >= 2) {
+                    val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
+                    val lastRaw = segs.last().cleanIdent()
+                    val ownerSimple =
+                        if (penultRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(penultRaw)
+                    if (ownerSimple != null) {
+                        val implConstTy =
+                            inspector.implConstTypesByOwner[ownerSimple to lastRaw]
+                                ?: inspector.implConstTypesByOwner[ownerSimple to rustConstIdentToKotlin(lastRaw)]
+                        if (implConstTy != null) {
+                            return emitter.resolveNumericKind(emitter.renderType(implConstTy, selfTypeName))
+                        }
+                    }
+                }
+            }
+            return null
+        }
         val segs = expr.path.segments.toList()
         val raw = segs.last().cleanIdent()
         val ktConst = inspector.declaredConstNames[raw]

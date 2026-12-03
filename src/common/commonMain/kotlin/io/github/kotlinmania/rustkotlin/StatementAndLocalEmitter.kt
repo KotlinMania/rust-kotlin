@@ -1067,7 +1067,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                             rawRendered
                         }
                     when {
-                        rendered.isBlank() || rendered.trim() == "Unit" -> ""
+                        rendered.isBlank() || rendered.trim() == "Unit" || rendered.trim() == "this" -> ""
                         !headerContext.isBatchCrateOutput && isLastExecutableStmt && !hasSemi && rendered.startsWith("error(") -> "${indent}return $rendered"
                         else -> "$indent$rendered"
                     }

@@ -4181,7 +4181,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
         assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
         assertContains(kt, "sliceAsMaybeUninitMut(slice)")
-        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len.toInt(), UnresolvedTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, UnresolvedTypeLayout<MaybeUninit<T>>())")
         assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
@@ -4392,5 +4392,108 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
         assertContains(kt, "MutableList(2) { 0u.toUShort() }")
         assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
+    }
+
+    @Test
+    fun `batch2alWarningFreeLowering eliminates redundant casts conversions and signature mismatches`() {
+        val rustSource =
+            """
+            pub enum Ordering { Less, Equal, Greater }
+            pub struct State { pub v0: u64 }
+            pub struct Ipv4Addr { pub octets: [u8; 4] }
+            impl Ipv4Addr {
+                pub fn to_bits(self) -> u32 { 0 }
+            }
+            impl From<Ipv4Addr> for u32 {
+                fn from(ip: Ipv4Addr) -> u32 { ip.to_bits() }
+            }
+
+            pub enum IpAddr {
+                V4(Ipv4Addr),
+                V6(u128),
+            }
+            impl IpAddr {
+                pub fn is_loopback(&self) -> bool {
+                    match *self {
+                        IpAddr::V4(ip) => ip.to_bits() == 0,
+                        IpAddr::V6(_) => false,
+                    }
+                }
+            }
+
+            pub struct EscapeIter;
+            impl EscapeIter {
+                const LITERAL_ESCAPE_START: u8 = 128;
+                pub fn start_byte() -> u8 { Self::LITERAL_ESCAPE_START }
+            }
+
+            pub fn cmp_quad_elem<T, U, V, W>(a: (T, U, V, W), b: (T, U, V, W)) -> Option<Ordering> {
+                a.0.partial_cmp(&b.0)
+            }
+
+            pub fn check_opt_chain(opt: Option<u8>, idx: usize, len: usize) -> usize {
+                match opt {
+                    Some(c) => c as usize,
+                    None if idx == len => 0,
+                    None => 1,
+                }
+            }
+
+            pub trait Sip {
+                fn c_rounds(_: &mut State);
+            }
+            pub struct Sip13Rounds;
+            impl Sip for Sip13Rounds {
+                fn c_rounds(state: &mut State) { state.v0 = 1; }
+            }
+
+            pub fn checked_step_u8(start: u8, n: usize) -> Option<u8> {
+                match u8::try_from(n) {
+                    Ok(n1) => start.checked_add(n1),
+                    Err(_) => None,
+                }
+            }
+
+            pub fn checked_mul_u32(a: u32, other: u32) -> Option<u32> {
+                a.checked_mul(other.try_into().ok()?)
+            }
+
+            pub fn raw_slice_view(ptr: *const u8, len: usize) -> &'static [u8] {
+                unsafe { slice::from_raw_parts(ptr, len) }
+            }
+
+            pub fn encode_raw_os(code: RawOsError) -> usize {
+                code as usize
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rustSource),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2al",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        crateSymbolSubpackages = mapOf("RawOsError" to listOf("io.error")),
+                        crateNumericTypeKinds = mapOf("io.error.RawOsError" to "I32"),
+                    ),
+            )
+        assertContains(kt, "kmPartialCompareValues(a[0], b[0])")
+        assertTrue("as T)" !in kt)
+        assertTrue("this as IpAddr.V4" !in kt)
+        assertTrue("matchVal == null &&" !in kt)
+        assertContains(kt, "idx == len -> 0")
+        assertContains(kt, "public fun cRounds(arg0: State)")
+        assertContains(kt, "public override fun cRounds(arg0: State)")
+        assertContains(kt, "start.checkedAdd(n1)")
+        assertTrue("start.checkedAdd(n1.toUByte())" !in kt)
+        assertTrue(".ok() ?: return null)).toUInt()" !in kt)
+        assertContains(kt, "linearSliceView(ptr, len, PrimitiveLayouts.U8)")
+        assertContains(kt, "return ip.toBits()")
+        assertTrue("ip.toBits().toUInt()" !in kt)
+        assertContains(kt, "return EscapeIter.LITERAL_ESCAPE_START")
+        assertTrue("LITERAL_ESCAPE_START.toUByte()" !in kt)
+        assertContains(kt, "return code")
+        assertTrue("code.toInt()" !in kt)
     }
 }

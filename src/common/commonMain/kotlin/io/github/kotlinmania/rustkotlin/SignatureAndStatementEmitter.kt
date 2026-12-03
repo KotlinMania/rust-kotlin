@@ -2915,6 +2915,48 @@ internal data class RenderedFunctionSignature(
     val renderedReturnType: String,
 )
 
+private fun KotlinJ2KEmitter.findAttachedTraitMethodParamNames(
+    traitPath: Path,
+    rawFnName: String,
+    typedParamCount: Int,
+): List<String>? {
+    val startKt = traitPath.lastCleanIdent()?.let(::rustTypeIdentToKotlin) ?: return null
+    val startDecl = lookupDeclaredTraitAst(startKt, traitPath) ?: return null
+    val queue = ArrayDeque<Item.Trait>()
+    val visited = hashSetOf<String>()
+    queue.addLast(startDecl)
+    while (queue.isNotEmpty()) {
+        val decl = queue.removeFirst()
+        val declKt = rustTypeIdentToKotlin(decl.ident.toString().removePrefix("r#"))
+        if (!visited.add(declKt)) continue
+        for (item in decl.items) {
+            if (item !is TraitItem.Fn || traitItemHasDocOnlyCfg(item)) continue
+            if (item.sig.cleanFnName() != rawFnName) continue
+            val tTyped =
+                item.sig.inputs
+                    .toList()
+                    .filterIsInstance<FnArg.Typed>()
+            if (tTyped.size != typedParamCount) continue
+            return tTyped.mapIndexed { idx, tArg ->
+                val tRaw = extractRawParamIdent(tArg.patType.pat)
+                if (tRaw != null && tRaw != "_") {
+                    rustValueIdentToKotlin(tRaw).let {
+                        if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
+                    }
+                } else {
+                    extractParamName(tArg.patType.pat, idx)
+                }
+            }
+        }
+        for (bound in decl.supertraits) {
+            val supPath = (bound as? TypeParamBound.Trait)?.path ?: continue
+            val supKt = supPath.lastKotlinTypeName() ?: continue
+            lookupDeclaredTraitAst(supKt, supPath)?.let(queue::addLast)
+        }
+    }
+    return null
+}
+
 internal fun KotlinJ2KEmitter.renderFunctionSignature(
     sig: Signature,
     visPrefix: String,
@@ -3054,6 +3096,29 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     val paramTypeSignatureKeys = mutableListOf<String>()
     val typedValueParams = mutableListOf<Triple<String, String, SynType>>()
     val inputs = sig.inputs.toList()
+    val hasReceiverInput = inputs.any { it is FnArg.Receiver }
+    val attachedTraitBaseForParams = currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)
+    val attachedTraitOverrideParamNames: List<String>? =
+        if (!asTopLevelExtension &&
+            !isCompanionMember &&
+            !isInterfaceMethod &&
+            !selfTypeName.isNullOrBlank() &&
+            attachedTraitBaseForParams != null &&
+            (hasReceiverInput || currentAttachedImplIsObjectOwner || openPrefix.contains("override")) &&
+            (
+                openPrefix.contains("override") ||
+                    fnName in currentStructOverrideMethodNames ||
+                    attachedTraitBaseForParams in currentAttachedStructSuperTraitBaseNames
+            )
+        ) {
+            findAttachedTraitMethodParamNames(
+                traitPath = currentAttachedImplTraitPath!!,
+                rawFnName = rawFnName.removePrefix("r#"),
+                typedParamCount = inputs.count { it is FnArg.Typed },
+            )
+        } else {
+            null
+        }
     var hasReceiver = false
     var paramIdx = 0
     for (arg in inputs) {
@@ -3064,15 +3129,24 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             }
             is FnArg.Typed -> {
                 val rawParam = extractRawParamIdent(arg.patType.pat)
+                val preferredOverrideName =
+                    attachedTraitOverrideParamNames
+                        ?.getOrNull(paramIdx)
+                        ?.takeIf { candidate -> params.none { it.substringBefore(':').trim() == candidate } }
                 val pName =
-                    if (rawParam != null && rawParam != "_") {
-                        val baseParamKt =
-                            rustValueIdentToKotlin(rawParam).let {
-                                if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
-                            }
-                        bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), baseParamKt)
-                    } else {
-                        extractParamName(arg.patType.pat, paramIdx)
+                    when {
+                        preferredOverrideName != null && fnBlock == null -> preferredOverrideName
+                        preferredOverrideName != null && rawParam != null && rawParam != "_" ->
+                            bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), preferredOverrideName)
+                        preferredOverrideName != null -> preferredOverrideName
+                        rawParam != null && rawParam != "_" -> {
+                            val baseParamKt =
+                                rustValueIdentToKotlin(rawParam).let {
+                                    if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
+                                }
+                            bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), baseParamKt)
+                        }
+                        else -> extractParamName(arg.patType.pat, paramIdx)
                     }
                 val prevHint = currentSamNameHint
                 val prevExternAbi = inExternAbiSignature

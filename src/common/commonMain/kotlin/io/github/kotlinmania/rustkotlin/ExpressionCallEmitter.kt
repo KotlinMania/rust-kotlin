@@ -1492,7 +1492,7 @@ private fun tryRenderDeclarativeCalleeRules(
                         val n0 = neutralArg(0)
                         if (emitter.isAtomicPostfixReceiver(ctx.nonUnitArgs[0], n0)) n0 else "($n0)"
                     }
-                    "arg1I32" -> emitter.coerceRenderedNumericExpr(ctx.nonUnitArgs[1], arg(1), NumericKind.I32)
+                    "arg1I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[1], arg(1), NumericKind.I32, ctx.selfTypeName)
                     "arg0PointeeLayout" -> emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
                     "maybeUninitCallLayout" ->
                         emitter.resolveRenderedTypeLayoutExpr(
@@ -2110,6 +2110,22 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
     return "{ $trimmed(it) }"
 }
 
+private fun KotlinJ2KEmitter.isTryIntoUnwrapOrOkExpr(expr: Expr): Boolean {
+    var cur = unwrapParenOrGroupExpr(expr)
+    if (cur is Expr.Try) cur = unwrapParenOrGroupExpr(cur.expr)
+    if (cur is Expr.MethodCall) {
+        val outerMethod = cur.method.toString().removePrefix("r#")
+        if ((outerMethod == "ok" && cur.args.isEmpty()) ||
+            (outerMethod == "unwrap" && cur.args.isEmpty()) ||
+            (outerMethod == "expect" && cur.args.size == 1)
+        ) {
+            cur = unwrapParenOrGroupExpr(cur.receiver)
+        }
+    }
+    val innerCall = cur as? Expr.MethodCall ?: return false
+    return innerCall.method.toString().removePrefix("r#") == "try_into" && innerCall.args.isEmpty()
+}
+
 internal fun KotlinJ2KEmitter.coerceNumericArgIfNeeded(
     argExpr: Expr,
     renderedArg: String,
@@ -2117,6 +2133,17 @@ internal fun KotlinJ2KEmitter.coerceNumericArgIfNeeded(
     selfTypeName: String?,
 ): String {
     if (inferExprNumericKind(argExpr, selfTypeName) == targetKind) return renderedArg
+    if (currentExpectedParseTargetType == null && isTryIntoUnwrapOrOkExpr(argExpr)) {
+        val prevTarget = currentExpectedParseTargetType
+        currentExpectedParseTargetType = numericKindToPureTypeName(targetKind)
+        val inferredWithTarget =
+            try {
+                inferExprNumericKind(argExpr, selfTypeName)
+            } finally {
+                currentExpectedParseTargetType = prevTarget
+            }
+        if (inferredWithTarget == targetKind) return renderedArg
+    }
     return coerceRenderedNumericExpr(argExpr, renderedArg, targetKind)
 }
 

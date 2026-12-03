@@ -2803,6 +2803,56 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
 private val KOTLIN_BUILTIN_CMP_TYPES: Set<String> =
     wordSet("Any Boolean Char String Byte UByte Short UShort Int UInt Long ULong Float Double")
 
+private fun stripUncheckedTypeParamCast(exprText: String, activeTypeParams: Set<String>): String {
+    if (activeTypeParams.isEmpty()) return exprText
+    var cur = exprText.trim()
+    while (cur.startsWith("(") && cur.endsWith(")") && hasBalancedOuterParens(cur)) {
+        cur = cur.substring(1, cur.length - 1).trim()
+    }
+    var parenDepth = 0
+    var bracketDepth = 0
+    var angleDepth = 0
+    var lastTopAsIdx = -1
+    var i = 0
+    while (i + 4 <= cur.length) {
+        when (cur[i]) {
+            '(' -> parenDepth++
+            ')' -> parenDepth = (parenDepth - 1).coerceAtLeast(0)
+            '[' -> bracketDepth++
+            ']' -> bracketDepth = (bracketDepth - 1).coerceAtLeast(0)
+            '<' -> angleDepth++
+            '>' -> angleDepth = (angleDepth - 1).coerceAtLeast(0)
+        }
+        if (parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 && cur.startsWith(" as ", i)) {
+            lastTopAsIdx = i
+        }
+        i++
+    }
+    if (lastTopAsIdx <= 0) return exprText
+    val lhs = cur.substring(0, lastTopAsIdx).trim()
+    val rhs = cur.substring(lastTopAsIdx + 4).trim()
+    return if (rhs in activeTypeParams && rhs !in setOf("Any", "Unit", "Nothing")) {
+        lhs
+    } else {
+        exprText
+    }
+}
+
+private fun hasBalancedOuterParens(text: String): Boolean {
+    if (text.length < 2 || text.first() != '(' || text.last() != ')') return false
+    var depth = 0
+    for (idx in text.indices) {
+        when (text[idx]) {
+            '(' -> depth++
+            ')' -> {
+                depth--
+                if (depth == 0 && idx < text.lastIndex) return false
+            }
+        }
+    }
+    return depth == 0
+}
+
 internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     rawMethod: String,
     cleanRecvTy: String?,
@@ -2822,6 +2872,8 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
             (allowWhenRecvUninferred && cleanRecvTy == null)
     if (!isEligibleRecv) return null
 
+    val strippedRecv = stripUncheckedTypeParamCast(recvRendered, activeTypeParamNames)
+    val strippedArg = stripUncheckedTypeParamCast(argRendered, activeTypeParamNames)
     var cachedOrdRef: String? = null
     var cachedCfRef: String? = null
     return rule.action.render(
@@ -2830,8 +2882,8 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     ) { key ->
         when (key) {
             "coreNs" -> coreNs
-            "recv" -> recvRendered
-            "arg0" -> argRendered
+            "recv" -> strippedRecv
+            "arg0" -> strippedArg
             "ordRef" -> cachedOrdRef ?: bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering").also { cachedOrdRef = it }
             "cfRef" -> cachedCfRef ?: bindOrQualifyResolvedCrossSymbol("$coreNs.ops.controlflow.ControlFlow").also { cachedCfRef = it }
             else -> null

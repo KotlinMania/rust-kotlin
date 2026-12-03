@@ -1241,6 +1241,20 @@ internal class MatchArmBindingExtractor(
             val subNames = emitter.extractPatternBindingNames(sub, selfTypeName, includeCtorInTupleStruct = false, bindToScope = bindToScope)
             val boundName = subNames.singleOrNull()
             if (boundName != null && boundName != "_") {
+                if (bindToScope) {
+                    val resolvedPayloadTy =
+                        emitter
+                            .resolveScrutineeRenderedType(accessTarget, selfTypeName, fallbackToSelf = false)
+                            ?.takeIf { it.isNotEmpty() }
+                    if (resolvedPayloadTy != null) {
+                        emitter.currentTypedLocals = emitter.currentTypedLocals + (boundName to resolvedPayloadTy)
+                        if (resolvedPayloadTy.endsWith("?")) {
+                            emitter.currentNullableLocals = emitter.currentNullableLocals + boundName
+                        } else {
+                            emitter.currentNullableLocals = emitter.currentNullableLocals - boundName
+                        }
+                    }
+                }
                 lines += "${indent}val $boundName = $accessTarget"
             }
         } else if (!isUnusedSub && rawSubIdent != "_" && sub !is Pat.Wild && sub !is Pat.Rest) {
@@ -2448,8 +2462,9 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
 
         val scrutineeNumericKind = inferScrutineeNumericKind(expr.expr, selfTypeName)
         var hasElseArm = false
+        var seenCatchAllNotNull = false
         for ((idx, arm) in arms.withIndex()) {
-            val (renderedArm, isElse) =
+            val armResult =
                 renderBooleanMatchArm(
                     arm = arm,
                     subjectText = subjectVar,
@@ -2457,11 +2472,15 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
                     selfTypeName = selfTypeName,
                     isLastArm = idx == arms.lastIndex,
                     scrutineeNumericKind = scrutineeNumericKind,
+                    seenCatchAllNotNull = seenCatchAllNotNull,
                 )
-            if (isElse) {
+            if (armResult.isElse) {
                 hasElseArm = true
             }
-            sb.append(renderedArm).append('\n')
+            if (armResult.isCatchAllNotNull) {
+                seenCatchAllNotNull = true
+            }
+            sb.append(armResult.text).append('\n')
         }
         if (!hasElseArm) {
             sb.append(armIndent).append("else -> error(\"unreachable\")\n")
@@ -2615,7 +2634,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
             !hasTopLevelCommaOutsideGenerics(patCond) &&
             isStarProjectedOrPlainCheckType(checkType) &&
             preservesConcreteTypeArgsOnSmartCast(checkType, subjectText, selfTypeName) &&
-            scopeBuilder.isSmartCastableLocalKotlinName(subjectText)
+            (subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
     val usedIdents = collectUsedRawIdentsInExpr(arm.body)
     val needsWriteback = mutRefWritebackTarget != null && matchArmMutatesTupleVariantBinding(arm)
     val trailingLines = mutableListOf<String>()
@@ -2646,6 +2665,12 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     }
 }
 
+internal data class RenderedBooleanMatchArm(
+    val text: String,
+    val isElse: Boolean,
+    val isCatchAllNotNull: Boolean,
+)
+
 internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
     arm: Arm,
     subjectText: String,
@@ -2653,7 +2678,8 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
     selfTypeName: String?,
     isLastArm: Boolean,
     scrutineeNumericKind: NumericKind? = null,
-): Pair<String, Boolean> {
+    seenCatchAllNotNull: Boolean = false,
+): RenderedBooleanMatchArm {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
     val basePat = armPattern(arm)
     val usedIdents = collectUsedRawIdentsInExpr(arm.body)
@@ -2684,7 +2710,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 patCond.startsWith("$subjectText is ") &&
                 isStarProjectedOrPlainCheckType(singleCheckType) &&
                 preservesConcreteTypeArgsOnSmartCast(singleCheckType, subjectText, selfTypeName) &&
-                ((guardText == null && !patCond.contains(" && ")) || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
+                ((guardText == null && !patCond.contains(" && ")) || subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
         val bindings =
             extractMatchArmBindings(
                 basePat,
@@ -2703,6 +2729,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 isLastArm && guardText == null -> "else"
                 patCond == "true" && guardText == null -> "true"
                 patCond == "true" && guardText != null -> guardText
+                seenCatchAllNotNull && patCond == "$subjectText == null" && guardText != null -> guardText
                 guardText == null -> patCond
                 else -> {
                     val lhs = if (patCond.contains(" || ")) "($patCond)" else patCond
@@ -2711,7 +2738,11 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 }
             }
 
-        "$triviaPrefix$indent$fullCond -> $renderedBody" to (fullCond == "else")
+        RenderedBooleanMatchArm(
+            text = "$triviaPrefix$indent$fullCond -> $renderedBody",
+            isElse = fullCond == "else",
+            isCatchAllNotNull = guardText == null && patCond == "$subjectText != null",
+        )
     }
 }
 
@@ -2908,6 +2939,13 @@ internal fun KotlinJ2KEmitter.resolveScrutineeRenderedType(
                 }
             val baseType = resolveScrutineeRenderedType(unwrappedBase, selfTypeName, fallbackToSelf = false)
             taggedOptionPayloadType(baseType)?.let { return it }
+        }
+        if (memberName == "okValue()" || memberName == "errValue()") {
+            val baseType = resolveScrutineeRenderedType(baseName, selfTypeName, fallbackToSelf = false)
+            val resArgs = rustResultTypeArguments(baseType)
+            if (resArgs != null) {
+                return if (memberName == "okValue()") resArgs.first else resArgs.second
+            }
         }
         val compIdx =
             when (memberName) {

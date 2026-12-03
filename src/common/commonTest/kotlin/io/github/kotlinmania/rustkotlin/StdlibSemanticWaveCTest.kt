@@ -986,7 +986,7 @@ class StdlibSemanticWaveCTest {
         assertFalse(out.contains("shrInt("), "Forward ref Shr<&i32> should dedup without mangling:\n$out")
         assertFalse(out.contains("shrAssignUByte("), "Forward ref ShrAssign<&u8> should dedup without mangling:\n$out")
         assertFalse(out.contains("this = "), "Must not assign to immutable Kotlin receiver this:\n$out")
-        assertContains(out, "kmCompareValues((a[4] as X), (b[4] as X))")
+        assertContains(out, "kmCompareValues(a[4], b[4])")
         assertContains(out, "defaultUFn: () -> U")
         assertContains(out, "defaultTFn: () -> T")
         assertContains(out, "val x: U = defaultUFn()")
