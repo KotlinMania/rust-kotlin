@@ -1604,7 +1604,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val recvRendered = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
             val recvSimple = recvRendered?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
             val targetSimple = targetTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-            if (targetSimple != null && recvSimple != null && targetTy != null && recvRendered != null) {
+            if (targetSimple != null && recvSimple != null) {
                 fun qualifyTypeHead(ty: String): String {
                     val head = ty.headKotlinTypePath()
                     if ('.' in head) return head
