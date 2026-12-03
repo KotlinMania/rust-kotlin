@@ -501,8 +501,8 @@ internal class CallLoweringContext(
                 adapterCoerced
             }
         val derefTargetTy =
-            expectedParamSimpleType
-                ?: paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
+            paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
+                ?: expectedParamSimpleType
         val finalCoerced =
             if (derefTargetTy != null && effectivePtrKind == null) {
                 emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)
@@ -599,6 +599,28 @@ internal class CallLoweringContext(
             ty !in emitter.activeTypeParamNames
 
     private fun tryRenderSelfOrUfcsTraitCall(plainCalleeBase: String, renderedArgList: List<String>): String? {
+        val qselfPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself != null }
+        if (qselfPath != null && renderedArgList.size == 2) {
+            val segs = qselfPath.path.segments.toList()
+            val pos = qselfPath.qself!!.position
+            val traitIdent = if (pos > 0) segs.getOrNull(pos - 1)?.cleanIdent() else null
+            val methodIdent = segs.lastOrNull()?.cleanIdent()
+            if (traitIdent == "RangeBounds" && methodIdent == "contains") {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.Bound")
+                emitter.registerCoreMemberImport("mem", "kmCompareValues")
+                val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
+                val itemArg = renderedArgList[1]
+                return "(when (val startBound0 = $recvAtom.startBound()) { " +
+                    "is Bound.Included<*> -> kmCompareValues(startBound0.value, $itemArg) <= 0; " +
+                    "is Bound.Excluded<*> -> kmCompareValues(startBound0.value, $itemArg) < 0; " +
+                    "is Bound.Unbounded<*> -> true }) && " +
+                    "(when (val endBound0 = $recvAtom.endBound()) { " +
+                    "is Bound.Included<*> -> kmCompareValues($itemArg, endBound0.value) <= 0; " +
+                    "is Bound.Excluded<*> -> kmCompareValues($itemArg, endBound0.value) < 0; " +
+                    "is Bound.Unbounded<*> -> true })"
+            }
+        }
         if (renderedArgList.size == 1 && renderedArgList[0] == "this" && '.' in callee) {
             val ownerPart = callee.substringBeforeLast('.')
             val methodPart = callee.substringAfterLast('.')
@@ -882,10 +904,28 @@ internal class CallLoweringContext(
                             currentTypeArgsSuffix = calleeShape.typeArgsSuffix,
                             selfTypeName = selfTypeName,
                         )
+                    val pkgShadowQual =
+                        if ('.' !in plainCalleeBase &&
+                            emitter.inTopLevelExtensionImpl &&
+                            plainCalleeBase == emitter.currentEnclosingFunctionName &&
+                            emitter.headerContext.packageName.isNotEmpty() &&
+                            plainFuncPath != null
+                        ) {
+                            val rawCalleeIdent = plainFuncPath.path.lastCleanIdent()
+                            if (rawCalleeIdent != null &&
+                                (rawCalleeIdent in emitter.inspector.declaredTopLevelFnRawNames || emitter.sameFileUniqueTopFn(rawCalleeIdent) != null)
+                            ) {
+                                "${emitter.headerContext.packageName}."
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
                     if (augmentedTypeArgs != calleeShape.typeArgsSuffix) {
-                        "${calleeShape.basePath}$augmentedTypeArgs($fullArgs)"
+                        "$pkgShadowQual${calleeShape.basePath}$augmentedTypeArgs($fullArgs)"
                     } else {
-                        "$callee($fullArgs)"
+                        "$pkgShadowQual$callee($fullArgs)"
                     }
                 }
             }
@@ -978,6 +1018,7 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return
+    if (ownerSimple in inspector.declaredTraitsByName) return
     val extKey = "$ownerSimple.$methodPart"
     val extSubpkgs = headerContext.crateCompanionExtensionSubpackages[extKey]
     if (extSubpkgs != null) {

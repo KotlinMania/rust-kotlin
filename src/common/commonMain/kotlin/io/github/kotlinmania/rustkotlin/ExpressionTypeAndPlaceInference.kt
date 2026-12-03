@@ -761,6 +761,14 @@ private class ExprTypeInferenceEngine(
                     ?: mutablePlaceValueType(innerTy)
                     ?: refCellGuardPointeeType(innerTy)
                     ?: emitter.borrowedPlaceLocalName(expr.expr)?.let { emitter.currentTypedLocals[it] }
+                    ?: run {
+                        val unwrappedInner = emitter.unwrapParenOrGroupExpr(expr.expr)
+                        if (unwrappedInner is Expr.Unary && unwrappedInner.op is UnOp.Deref && innerTy != null) {
+                            emitter.resolveDirectDerefTarget(innerTy.removeSuffix("?").trim())
+                        } else {
+                            null
+                        }
+                    }
                     ?: innerTy
             }
             is UnOp.Neg -> emitter.inferExprRenderedType(expr.expr, selfTypeName)

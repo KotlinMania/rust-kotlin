@@ -3549,4 +3549,114 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "for (j in groups.indices)")
         assertContains(kt, "groups[j] =")
     }
+
+    @Test
+    fun batch2afMutableSliceArgDoubleDerefMapOrRangeBoundsContainsCompanionShadowNarrowSubAsciiAsStrAndHashTraits() {
+        val rs =
+            """
+            pub struct IoSlice;
+            pub struct AsciiChar(u8);
+            pub struct Range<T> {
+                pub start: T,
+                pub end: T,
+            }
+
+            impl<T> Range<T> {
+                pub fn contains<U>(&self, item: &U) -> bool
+                where
+                    T: PartialOrd<U>,
+                    U: PartialOrd<T>,
+                {
+                    <Self as RangeBounds<T>>::contains(self, item)
+                }
+            }
+
+            pub fn backslash(c: u8) -> u8 {
+                c
+            }
+
+            pub struct EscapeIterInner<E> {
+                e: E,
+            }
+
+            impl<E> EscapeIterInner<E> {
+                pub fn backslash(c: u8) -> u8 {
+                    backslash(c)
+                }
+
+                pub fn narrow_len(start: u8, end: u8) -> usize {
+                    usize::from(end - start)
+                }
+            }
+
+            pub fn slice_write(_s: &mut [u8]) {}
+
+            pub fn call_mut_slice(mut arr: [u8; 4]) {
+                slice_write(&mut arr);
+                slice_write(arr.as_mut_slice());
+            }
+
+            pub fn pick_non_empty<'a>(bufs: &'a [IoSlice]) -> &'a [u8] {
+                bufs.iter().find(|b| !b.deref().is_empty()).map_or(&[][..], |b| &**b)
+            }
+
+            pub fn ascii_slice_str(chars: &[AsciiChar]) -> &str {
+                chars.as_str()
+            }
+
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+                fn write(&mut self, bytes: &[u8]);
+            }
+
+            pub trait Hash {
+                fn hash<H: Hasher>(&self, state: &mut H);
+                fn hash_slice<H: Hasher>(data: &[Self], state: &mut H)
+                where
+                    Self: Sized,
+                {
+                    for piece in data {
+                        piece.hash(state);
+                    }
+                }
+            }
+
+            pub trait BuildHasher {
+                type Hasher: Hasher;
+                fn build_hasher(&self) -> Self::Hasher;
+                fn hash_one<T: Hash>(&self, x: T) -> u64 {
+                    let mut hasher = self.build_hasher();
+                    x.hash(&mut hasher);
+                    hasher.finish()
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.hash",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateDerefTargetSpecs =
+                        mapOf("IoSlice" to CrateDerefTargetSpec(targetRenderedType = "List<UByte>")),
+                    crateFnParamSimpleTypes =
+                        mapOf("sliceWrite" to listOf("List<UByte>")),
+                    crateCompanionExtensionSubpackages =
+                        mapOf("Hasher.finish" to listOf("hash.sip")),
+                ),
+            )
+        assertContains(kt, "sliceWrite(arr.toMutableList())")
+        assertContains(kt, "listOf<UByte>()")
+        assertContains(kt, "b.deref()")
+        assertContains(kt, "kmCompareValues(startBound0.value, item)")
+        assertContains(kt, "io.github.kotlinmania.rustlang.core.hash.backslash(c)")
+        assertContains(kt, "(end - start).toUByte()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ascii.asciichar.asStr")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.hash.sip.finish"))
+        assertContains(kt, "public interface Hash<T : Hash<T>>")
+        assertContains(kt, "public companion object")
+        assertContains(kt, "public fun <T : Hash<T>, H : Hasher> hashSlice")
+        assertContains(kt, "where Hasher : io.github.kotlinmania.rustlang.core.hash.Hasher")
+    }
 }

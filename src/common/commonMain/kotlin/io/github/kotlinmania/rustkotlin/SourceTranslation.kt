@@ -1232,6 +1232,7 @@ private class KotlinFileImportSynthesizer(
                                 bodyTokens.hasIdent("asMutPtr") ||
                                 bodyTokens.hasIdent("nullMut")
                         "constPtrIdent" -> bodyTokens.hasIdent("ConstPtr") || bodyTokens.hasIdent("asPtr")
+                        "asciiCharIdent" -> bodyTokens.hasIdent("AsciiChar")
                         else -> false
                     }
                 if (active) {

@@ -1086,7 +1086,8 @@ private object EarlyPrimitiveAndBitsMethodRule : MethodLoweringRule() {
             ctx.typeArgs.isEmpty() &&
             ctx.localOrInferredRecvTy?.let { emitter.primitiveArrayElementNumericKind(it) } != null
         ) {
-            return "${ctx.recvAtom}.asList()"
+            val suffix = if (rawMethod == "as_mut_slice") ".toMutableList()" else ".asList()"
+            return "${ctx.recvAtom}$suffix"
         }
         val recvKind = emitter.inferExprNumericKind(expr.receiver, ctx.selfTypeName) ?: return null
         if (rawMethod == "to_bits") {
@@ -1755,13 +1756,53 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                 val wantsConstPtr = defaultTy == "ConstPtr" || defaultArg == "ConstPtr(0L)"
                 val wantsMutPtr = defaultTy == "MutPtr" || defaultArg == "MutPtr(0L)"
                 val elemSimple = ctx.inferredRecvTy?.removeSuffix("?")?.simpleKotlinTypeName()
-                val closureRetSimple =
-                    (emitter.unwrapParenOrGroupExpr(callbackArgExpr) as? Expr.Closure)?.let { cl ->
+                val elemFull = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+                val unwrappedCb = emitter.unwrapParenOrGroupExpr(callbackArgExpr) as? Expr.Closure
+                val closureRetRenderedTy =
+                    unwrappedCb?.let { cl ->
                         if (emitter.isTransparentWrapperOrIdentityMapArg(cl)) {
-                            elemSimple
+                            elemFull
                         } else {
-                            emitter.inferExprRenderedType(cl.body, ctx.selfTypeName)?.simpleKotlinTypeName()
+                            val clParams = cl.inputs.toList()
+                            val singleParamPat = clParams.singleOrNull()?.let { emitter.unwrapTransparentPat(it) } as? Pat.Ident
+                            if (singleParamPat != null && !elemFull.isNullOrEmpty()) {
+                                val paramRaw = singleParamPat.ident.toString().removePrefix("r#")
+                                val paramKt = rustValueIdentToKotlin(paramRaw)
+                                emitter.withComprehensionTypedScope {
+                                    emitter.currentTypedLocals = emitter.currentTypedLocals + (paramKt to elemFull)
+                                    emitter.inferExprRenderedType(cl.body, ctx.selfTypeName)
+                                }
+                            } else {
+                                emitter.inferExprRenderedType(cl.body, ctx.selfTypeName)
+                            }
                         }
+                    }
+                val closureRetSimple = closureRetRenderedTy?.simpleKotlinTypeName()
+                val effectiveDefaultArg =
+                    if (defaultArg == "listOf()" || defaultArg == "mutableListOf()") {
+                        val targetListTy =
+                            ctx.methodEntryParseTarget?.removeSuffix("?")?.trim()
+                                ?: closureRetRenderedTy?.removeSuffix("?")?.trim()
+                        val elemTy =
+                            if (targetListTy != null &&
+                                (targetListTy.startsWith("List<") || targetListTy.startsWith("MutableList<")) &&
+                                targetListTy.endsWith(">")
+                            ) {
+                                targetListTy
+                                    .substringAfter('<')
+                                    .dropLast(1)
+                                    .trim()
+                                    .takeIf { it.isNotEmpty() }
+                            } else {
+                                null
+                            }
+                        if (elemTy != null) {
+                            if (defaultArg == "mutableListOf()") "mutableListOf<$elemTy>()" else "listOf<$elemTy>()"
+                        } else {
+                            defaultArg
+                        }
+                    } else {
+                        defaultArg
                     }
                 val needsRawPtrFromRef =
                     (wantsConstPtr || wantsMutPtr) &&
@@ -1782,8 +1823,8 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     ctx.renderOptionEagerEvaluation(
                         isEager = !emitter.isSideEffectFreeExpr(defaultExpr),
                         argExpr = defaultExpr,
-                        argText = defaultArg,
-                        lazyExpr = "($atomicRecv?.let { ${wrapSome("it")} } ?: $defaultArg)",
+                        argText = effectiveDefaultArg,
+                        lazyExpr = "($atomicRecv?.let { ${wrapSome("it")} } ?: $effectiveDefaultArg)",
                         someExpr = { recvTmp -> wrapSome(recvTmp) },
                         runtimeIfExpr = { recvTmp, defTmp -> "if ($recvTmp != null) ${wrapSome(recvTmp)} else $defTmp" },
                     )
@@ -1791,8 +1832,8 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     ctx.renderOptionEagerEvaluation(
                         isEager = !emitter.isSideEffectFreeExpr(defaultExpr),
                         argExpr = defaultExpr,
-                        argText = defaultArg,
-                        lazyExpr = "($atomicRecv?.let($callback) ?: $defaultArg)",
+                        argText = effectiveDefaultArg,
+                        lazyExpr = "($atomicRecv?.let($callback) ?: $effectiveDefaultArg)",
                         someExpr = { recvTmp -> "$recvTmp.let($callback)" },
                         runtimeIfExpr = { recvTmp, defTmp -> "if ($recvTmp != null) $recvTmp.let($callback) else $defTmp" },
                     )

@@ -254,6 +254,7 @@ coreEnumVariantImports:
 coreExtensionImportRoutes:
   - { condition: always, subpkg: "clone", symbols: "clone" }
   - { condition: always, subpkg: "cmp", symbols: "cmp" }
+  - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"
     symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getMut getUnchecked getUncheckedMut copyFromSlice asAscii"

@@ -590,11 +590,35 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     } else {
         val op = renderBinOp(expr.op)
-        if (headerContext.isBatchCrateOutput && right.contains('\n')) {
-            "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
-        } else {
-            "$left $op $right"
-        }
+        val rawArith =
+            if (headerContext.isBatchCrateOutput && right.contains('\n')) {
+                "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+            } else {
+                "$left $op $right"
+            }
+        val isPlainNarrowArithOp =
+            expr.op is BinOp.Add ||
+                expr.op is BinOp.Sub ||
+                expr.op is BinOp.Mul ||
+                expr.op is BinOp.Div ||
+                expr.op is BinOp.Rem
+        val narrowCast =
+            if (isPlainNarrowArithOp &&
+                leftInferredKind != null &&
+                leftInferredKind == rightInferredKind &&
+                (currentExpectedNumericKind == null || currentExpectedNumericKind == leftInferredKind)
+            ) {
+                when (leftInferredKind) {
+                    NumericKind.U8 -> "toUByte()"
+                    NumericKind.U16 -> "toUShort()"
+                    NumericKind.I8 -> "toByte()"
+                    NumericKind.I16 -> "toShort()"
+                    else -> null
+                }
+            } else {
+                null
+            }
+        if (narrowCast != null) "($rawArith).$narrowCast" else rawArith
     }
 }
 
@@ -686,6 +710,12 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             }
             val renderedInner = renderExpr(inner, indent, selfTypeName)
             val innerUnwrapped = unwrapParenOrGroupExpr(inner)
+            if (innerUnwrapped is Expr.Unary && innerUnwrapped.op is UnOp.Deref) {
+                val derefInnerTy = inferExprRenderedType(innerUnwrapped, selfTypeName)?.removeSuffix("?")?.trim()
+                if (derefInnerTy != null && resolveDirectDerefTarget(derefInnerTy) != null && !renderedInner.endsWith(".deref()")) {
+                    return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.deref()" else "($renderedInner).deref()"
+                }
+            }
             if (renderedInner in currentNullableLocals ||
                 renderedInner.endsWith("?)") ||
                 renderedInner.endsWith("?))") ||
