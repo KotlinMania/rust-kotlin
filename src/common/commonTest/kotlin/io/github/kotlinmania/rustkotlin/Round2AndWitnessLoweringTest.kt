@@ -3443,8 +3443,9 @@ class Round2AndWitnessLoweringTest {
                 init
             }
 
-            pub fn slice_get_and_ascii(buf: Vec<u8>, len: usize) -> usize {
-                let _s = &buf[0..len];
+            pub fn slice_get_and_ascii(len: usize) -> usize {
+                let b = unknown_buf();
+                let _s = &b[0..len];
                 b"0123".as_ascii().is_some() as usize
             }
             """.trimIndent()
