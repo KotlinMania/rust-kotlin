@@ -3378,4 +3378,94 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "UInt.forwardChecked(start.toBits(), count)?.let({ Ipv4Addr.fromBits(it) })")
         assertContains(collisionKt, "io.github.kotlinmania.rustlang.core.range.Range(start = s, end = e)")
     }
+
+    @Test
+    fun batch2adCoreMemGetAliasMatchCastSliceImplDerefEnumVariantCallbackPrimitiveSelfAliasAndShadowedAssocBound() {
+        val rs =
+            """
+            pub struct CustomOwner;
+            pub enum ErrorData<C> {
+                Os(i32),
+                Custom(C),
+            }
+            pub type Inner = ErrorData<CustomOwner>;
+            pub struct Repr {
+                value: Inner,
+            }
+            impl Repr {
+                pub fn custom_mut(&mut self) -> Option<&mut CustomOwner> {
+                    match &mut self.value {
+                        ErrorData::Custom(m) => Some(m),
+                        _ => None,
+                    }
+                }
+            }
+
+            pub struct IoSlice;
+            impl core::ops::Deref for IoSlice {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+            pub trait Write {
+                fn write(&mut self, data: &[u8]) -> usize;
+                fn write_vectored(&mut self, bufs: &[IoSlice]) -> usize;
+            }
+            impl Write for &mut [u8] {
+                fn write(&mut self, _data: &[u8]) -> usize { 0 }
+                fn write_vectored(&mut self, bufs: &[IoSlice]) -> usize {
+                    self.write(bufs[0])
+                }
+            }
+
+            pub enum IpAddr {
+                V4(u32),
+                V6(u128),
+            }
+            pub fn parse_opt_ip(v4: Option<u32>) -> Option<IpAddr> {
+                v4.map(IpAddr::V4)
+            }
+
+            pub trait ReadNumberHelper: Sized {
+                fn checked_mul(&self, other: u8) -> Option<Self>;
+            }
+            impl ReadNumberHelper for u8 {
+                fn checked_mul(&self, other: u8) -> Option<Self> {
+                    u8::checked_mul(*self, other)
+                }
+            }
+
+            pub trait Residual<O> {}
+            pub trait Try {
+                type Output;
+                type Residual: Residual<Self::Output>;
+            }
+            pub fn spec_try_fold<B, R: Try<Output = B>>(init: B) -> B {
+                init
+            }
+
+            pub fn slice_get_and_ascii(buf: Vec<u8>, len: usize) -> usize {
+                let _s = &buf[0..len];
+                b"0123".as_ascii().is_some() as usize
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateDerefTargetSpecs =
+                        mapOf("IoSlice" to CrateDerefTargetSpec(targetRenderedType = "List<UByte>")),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.get")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asAscii")
+        assertContains(kt, "ErrorData.Custom<CustomOwner>")
+        assertContains(kt, "this.write(bufs[0].deref())")
+        assertContains(kt, "v4?.let({ IpAddr.V4(it) })")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedMul as coreNumCheckedMul")
+        assertContains(kt, "this.coreNumCheckedMul(other)")
+        assertFalse(kt.contains("Residual : Residual<"))
+    }
 }

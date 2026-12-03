@@ -1865,7 +1865,27 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
     val rawLast = segNames.lastOrNull() ?: return renderedArg
     if (rawLast.isEmpty() || !rawLast.first().isUpperCase()) return renderedArg
     if (rawLast in inspector.declaredConstNames || rawLast in inspector.unitStructNames) return renderedArg
-    if (KotlinNamingPolicy.Default.isScreamingSnakeCase(rawLast)) return renderedArg
+    val isQualifiedEnumTupleVariant =
+        segNames.size >= 2 &&
+            segNames[segNames.lastIndex - 1].firstOrNull()?.isUpperCase() == true &&
+            '_' !in rawLast &&
+            rawLast !in inspector.declaredConstNames &&
+            run {
+                val ownerKt = rustTypeIdentToKotlin(segNames[segNames.lastIndex - 1])
+                val variantKt = rustTypeIdentToKotlin(rawLast)
+                val fullKey = "$ownerKt.$variantKt"
+                val isKnownUnit =
+                    variantKt in inspector.genericUnitEnumVariants ||
+                        scopedAbiKeysForRenderedType(fullKey).any { it in headerContext.crateUnitEnumVariants } ||
+                        fullKey in headerContext.crateUnitEnumVariants
+                val isKnownTuple =
+                    (ownerKt to variantKt) in inspector.tupleEnumVariantArity ||
+                        scopedAbiKeysForRenderedType(fullKey).any { it in headerContext.crateEnumVariantTupleFieldTypes } ||
+                        fullKey in headerContext.crateEnumVariantTupleFieldTypes ||
+                        (!isKnownUnit && rawLast.length <= 4 && rawLast.any { it.isDigit() })
+                isKnownTuple && !isKnownUnit
+            }
+    if (!isQualifiedEnumTupleVariant && KotlinNamingPolicy.Default.isScreamingSnakeCase(rawLast)) return renderedArg
     if (!hasDeclaredOptionEnum() && rawLast in setOf("Some", "None")) {
         if (rawLast == "Some") {
             return if (taggedOptionPayloadType(currentExpectedParseTargetType) != null) {

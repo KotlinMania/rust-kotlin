@@ -1313,11 +1313,14 @@ private class KotlinFileImportSynthesizer(
                 impPath != "Result.$rawSimple" &&
                 !impPath.endsWith(".Option.$rawSimple") &&
                 impPath != "Option.$rawSimple"
+        val isCoreMemGetOperator =
+            boundSimple == "get" &&
+                targetPkg == "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem"
         return targetPkg != headerContext.packageName &&
             boundSimple !in inspector.declaredTypeNames &&
             !isSingleUpperTypeParam &&
             !isEnumVariantShadowed &&
-            bodyTokens.hasIdent(boundSimple)
+            (bodyTokens.hasIdent(boundSimple) || isCoreMemGetOperator)
     }
 
     private fun synthesizeSpecialFallbackImports(

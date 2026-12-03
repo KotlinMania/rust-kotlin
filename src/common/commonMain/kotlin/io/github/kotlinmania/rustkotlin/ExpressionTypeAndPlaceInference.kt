@@ -2136,7 +2136,10 @@ internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
     val candidateImplTraits = linkedSetOf<String>()
     for (item in allFilesItems) {
         if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
-            val implOwner = extractDirectOwnerTypeName(item.selfType, item.generics) ?: continue
+            val implOwner =
+                extractDirectOwnerTypeName(item.selfType, item.generics)
+                    ?: renderType(item.selfType, null).simpleKotlinTypeName().takeIf { it.isNotEmpty() }
+                    ?: continue
             if (implOwner != canonicalOwner) continue
             for (implItem in item.items) {
                 if (implItem is ImplItem.Fn &&

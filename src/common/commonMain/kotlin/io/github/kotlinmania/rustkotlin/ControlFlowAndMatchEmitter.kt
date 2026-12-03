@@ -2330,12 +2330,23 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
             lookupEnumVariantTypeArity(variantType)
         }
     if (effectiveArity > 0) {
-        val scrutineeParsed =
+        var resolvedScrutinee =
             subjectText
                 ?.let { resolveScrutineeRenderedType(it, selfTypeName, fallbackToSelf = (it == "this")) }
                 ?.removeSuffix("?")
                 ?.trim()
-                ?.asKotlinRenderedType()
+        if (resolvedScrutinee != null) {
+            val visited = hashSetOf<String>()
+            repeat(6) {
+                val curParsed = resolvedScrutinee?.asKotlinRenderedType() ?: return@repeat
+                if (curParsed.typeArgs.size == effectiveArity && curParsed.typeArgs.none { it == "*" }) return@repeat
+                val key = curParsed.simpleName
+                if (!visited.add(key)) return@repeat
+                val targetSyn = inspector.typeAliasTargets[key] ?: return@repeat
+                resolvedScrutinee = renderType(targetSyn, selfTypeName).removeSuffix("?").trim()
+            }
+        }
+        val scrutineeParsed = resolvedScrutinee?.asKotlinRenderedType()
         if (scrutineeParsed != null &&
             scrutineeParsed.typeArgs.size == effectiveArity &&
             scrutineeParsed.typeArgs.none { it == "*" }

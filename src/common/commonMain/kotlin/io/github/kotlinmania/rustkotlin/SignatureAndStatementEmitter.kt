@@ -2000,8 +2000,10 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                     ) {
                         for (b in item.bounds.toList()) {
                             val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
+                            val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
                             if (rendered != "Any" &&
                                 rendered != assocName &&
+                                boundHeadSimple != assocName &&
                                 !rendered.contains("->") &&
                                 !rendered.startsWith("SimdElement") &&
                                 rendered != inlineBound &&
