@@ -3769,6 +3769,16 @@ class Round2AndWitnessLoweringTest {
                 Some(limit.checked_signed_diff(pos).unwrap())
             }
             """.trimIndent()
+        val sizeHintTrait =
+            recognizeRust(
+                """
+                pub trait SizeHint {
+                    fn lower_bound(&self) -> usize;
+                    fn upper_bound(&self) -> Option<usize>;
+                }
+                """.trimIndent(),
+            ).file.items.filterIsInstance<Item.Trait>().single()
+        CrateTraitAstRegistry.register("test-batch2ag-traits", mapOf("SizeHint" to sizeHintTrait))
         val kt =
             translateRustSourceToKotlin(
                 recognizeRust(rs),
@@ -3777,23 +3787,26 @@ class Round2AndWitnessLoweringTest {
                     packageName = "io.github.kotlinmania.rustlang.core.io.util",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                     crateSymbolSubpackages = mapOf("SizeHint" to listOf("io.sizehint")),
+                    crateTraitAstRegistryKey = "test-batch2ag-traits",
+                    externalCrateTupleStructArity = mapOf("NeverShortCircuit" to 1),
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedSignedDiff")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.sizehint.lowerBound")
-        assertContains(kt, "public fun <H> BuildHasherDefault<H>.buildHasher(")
+        assertContains(kt, "first.lowerBound()")
+        assertContains(kt, "public fun <H : Hasher> BuildHasherDefault<H>.buildHasher(")
         assertFalse(kt.contains("class BuildHasherDefault<H>") && kt.contains(") : BuildHasher<H>"))
         assertContains(kt, "fromOutputRFn: (B) -> R")
         assertContains(kt, "fromResidualRFn: (Residual) -> R")
         assertContains(kt, "return fromOutputRFn(accum)")
         assertContains(kt, "is ControlFlow.Continue -> tryBranch.value")
         assertContains(kt, "is ControlFlow.Break -> return fromResidualRFn(tryBranch.value)")
-        assertContains(kt, "this.specTryFold(init, f, fromOutputRFn, fromResidualRFn)")
+        assertContains(kt, "this.specTryFold(init, f, fromResidualRFn, fromOutputRFn)")
         assertContains(kt, "NeverShortCircuit.fromOutput(")
         assertContains(kt, "NeverShortCircuit.fromResidual(")
         assertContains(kt, ").value")
-        assertContains(kt, "public fun lowerBound(): Int = 0")
-        assertContains(kt, "public fun upperBound(): Int? = null")
+        assertContains(kt, "public fun lowerBound(): Int {\n        return 0\n    }")
+        assertContains(kt, "public fun upperBound(): Int? {\n        return null\n    }")
         assertContains(kt, "?.let({ p -> p <= limit }) == true")
         assertContains(kt, "limit.checkedSignedDiff(pos)!!")
     }
