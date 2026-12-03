@@ -740,7 +740,11 @@ private class ExprTypeInferenceEngine(
                         inspector.enumVariantsByOwner[canonicalOwner]?.contains(variantKt) == true ||
                         emitter.scopedAbiKeysForRenderedType(ownerKt).any {
                             "$it.$variantKt" in headerContext.crateEnumVariantTypeArity
-                        }
+                        } ||
+                        (
+                            lastRaw.any { it.isLowerCase() } &&
+                                (ownerKt in headerContext.crateSymbolSubpackages || canonicalOwner in headerContext.crateSymbolSubpackages)
+                        )
                 if (isKnownVariant) {
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
                 }
@@ -1203,7 +1207,11 @@ private class ExprTypeInferenceEngine(
                         inspector.enumVariantsByOwner[canonicalOwner]?.contains(variantKt) == true ||
                         emitter.scopedAbiKeysForRenderedType(ownerKt).any {
                             "$it.$variantKt" in headerContext.crateEnumVariantTypeArity
-                        }
+                        } ||
+                        (
+                            lastRaw.any { it.isLowerCase() } &&
+                                (ownerKt in headerContext.crateSymbolSubpackages || canonicalOwner in headerContext.crateSymbolSubpackages)
+                        )
                 if (isKnownVariant) {
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
                 }
