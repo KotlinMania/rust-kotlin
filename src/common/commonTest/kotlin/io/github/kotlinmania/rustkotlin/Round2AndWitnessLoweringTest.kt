@@ -3342,7 +3342,7 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val collisionRs =
             """
-            use crate::ops::range::Range;
+            pub struct IterWrap(pub crate::ops::range::Range<usize>);
             pub fn make_collision_range<A>(s: A, e: A) -> crate::range::Range<A> {
                 Range { start: s, end: e }
             }
