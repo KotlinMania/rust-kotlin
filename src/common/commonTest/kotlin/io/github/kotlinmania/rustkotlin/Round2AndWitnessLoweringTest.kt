@@ -3776,7 +3776,7 @@ class Round2AndWitnessLoweringTest {
                     projectNamespace = "io.github.kotlinmania.rustlang.core",
                     packageName = "io.github.kotlinmania.rustlang.core.io.util",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
-                    crateDeclaredTypeNames = setOf("SizeHint"),
+                    crateSymbolSubpackages = mapOf("SizeHint" to listOf("io.sizehint")),
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedSignedDiff")
