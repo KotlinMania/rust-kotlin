@@ -3469,4 +3469,84 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "this.coreNumCheckedMul(other)")
         assertFalse(kt.contains("Residual : Residual<"))
     }
+
+    @Test
+    fun batch2aeAsAsciiUnwrapSliceGuardPrimitiveReturnLocalDefaultEnumerateMutLoopAsRefImplAndMutableListArrayCoercion() {
+        val rs =
+            """
+            pub struct Cursor<T> {
+                inner: T,
+            }
+
+            impl<T: AsRef<[u8]>> Cursor<T> {
+                pub fn split_len(&self) -> usize {
+                    self.inner.len()
+                }
+            }
+
+            pub fn take_mut_slice(_buf: &mut [u8]) {}
+
+            pub fn pass_array_to_mut_slice(mut buf: [u8; 4]) {
+                take_mut_slice(&mut buf);
+            }
+
+            pub fn ascii_check(bytes: &[u8]) -> usize {
+                bytes.as_ascii().unwrap().len()
+            }
+
+            pub fn seg_arr(flag: bool) -> [u16; 8] {
+                if flag {
+                    [0, 0, 0, 0, 0, 0, 0, 1]
+                } else {
+                    [0; 8]
+                }
+            }
+
+            pub fn guard_and_enumerate_and_local_default(flag: bool) -> usize {
+                #[derive(Default)]
+                struct Span {
+                    start: usize,
+                    len: usize,
+                }
+                let mut current = Span::default();
+                let segs = seg_arr(flag);
+                let ok = match segs {
+                    [a, b, ..] if a == 0 && b < 0x200 => true,
+                    _ => false,
+                };
+                for (i, segment) in segs.iter().enumerate() {
+                    if segment == 0 {
+                        current.start = i;
+                        current.len += 1;
+                    }
+                }
+                let mut groups: [u16; 4] = [0; 4];
+                for (j, slot) in groups.iter_mut().enumerate() {
+                    *slot = (j as u16) + 1;
+                }
+                if ok { current.len } else { segs.cmp(&[0; 8]) as usize }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.ipaddr",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.cmp")
+        assertContains(kt, "public fun Cursor<List<UByte>>.splitLen()")
+        assertContains(kt, "takeMutSlice(buf.toMutableList())")
+        assertContains(kt, "bytes.asAscii()!!")
+        assertFalse(kt.contains(".asAscii().unwrap()"))
+        assertContains(kt, "UShortArray(8)")
+        assertContains(kt, "var current = Span(0, 0)")
+        assertFalse(kt.contains("Span.default()"))
+        assertContains(kt, "matchVal[1] < 0x200u.toUShort()")
+        assertContains(kt, "if (segment == 0u.toUShort())")
+        assertContains(kt, "for (j in groups.indices)")
+        assertContains(kt, "groups[j] =")
+    }
 }

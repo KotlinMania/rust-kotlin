@@ -329,6 +329,31 @@ internal data class InferExprCacheKey(
     val sourceParamTypes: Map<String, SynType>,
 )
 
+internal fun KotlinJ2KEmitter.resolveLocalDeriveDefaultStructCall(
+    fnPath: Expr.Path,
+    argCount: Int,
+): Pair<String, Item.Struct>? {
+    if (argCount != 0 || fnPath.qself != null) return null
+    val segs = fnPath.path.segments.toList()
+    if (segs.size != 2 || segs[1].ident.toString().removePrefix("r#") != "default") return null
+    val ownerRaw = segs[0].ident.toString().removePrefix("r#")
+    val ownerKt = rustTypeIdentToKotlin(ownerRaw)
+    val structItem =
+        activeLocalBlockItems
+            .asSequence()
+            .filterIsInstance<Item.Struct>()
+            .firstOrNull { st ->
+                !itemHasDocOnlyCfg(st) &&
+                    (
+                        st.ident.toString().removePrefix("r#") == ownerRaw ||
+                            rustTypeIdentToKotlin(st.ident.toString()) == ownerKt
+                    ) &&
+                    hasDeriveTrait(st.attrs, "Default")
+            }
+            ?: return null
+    return ownerKt to structItem
+}
+
 internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: String?): String? {
     val shouldMemoize =
         expr is Expr.MethodCall ||
@@ -936,6 +961,9 @@ private class ExprTypeInferenceEngine(
             }
         }
         val fnPath = anyFnPath?.takeIf { it.qself == null } ?: return null
+        emitter.resolveLocalDeriveDefaultStructCall(fnPath, expr.args.len())?.let { (ownerKt, _) ->
+            return ownerKt
+        }
         val lastCallIdent = fnPath.path.lastCleanIdent()
         if (lastCallIdent in LAYOUT_QUERY_FN_IDENTS) {
             return when {
@@ -2635,7 +2663,8 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         trimmedExpr.startsWith("List(") ||
             trimmedExpr.startsWith("listOf(") ||
             trimmedExpr.startsWith("mutableListOf(") ||
-            trimmedExpr.endsWith(".asList()")
+            trimmedExpr.endsWith(".asList()") ||
+            trimmedExpr.endsWith(".toMutableList()")
     if (!alreadyRenderedAsList) {
         val parsedExpected = cleanExpected.asKotlinRenderedType()
         val expectedHead = parsedExpected?.simpleName
@@ -2650,7 +2679,8 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 null
             }
         if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(expectedElem) == cleanCurTy) {
-            return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr.asList()" else "($renderedExpr).asList()"
+            val suffix = if (expectedHead == "MutableList") ".toMutableList()" else ".asList()"
+            return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr$suffix" else "($renderedExpr)$suffix"
         }
     }
     for (hop in 1..3) {

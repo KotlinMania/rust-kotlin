@@ -105,6 +105,25 @@ internal class CallLoweringContext(
 
         tryRenderSelfOrUfcsTraitCall(plainCalleeBase, rawArgList)?.let { return it }
 
+        plainFuncPath?.let { fp ->
+            emitter.resolveLocalDeriveDefaultStructCall(fp, rawArgs.size)?.let { (ownerKt, structItem) ->
+                val fieldItems =
+                    when (val fields = structItem.fields) {
+                        is Fields.Named -> fields.named.toList()
+                        is Fields.Unnamed -> fields.unnamed.toList()
+                        is Fields.Unit -> return ownerKt
+                    }
+                val defaultArgs =
+                    fieldItems
+                        .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                        .joinToString(", ") { field ->
+                            val ft = emitter.renderType(field.ty, ownerKt)
+                            emitter.renderStructFieldDefault(field.ty, ft, ownerKt)
+                        }
+                return "$ownerKt($defaultArgs)"
+            }
+        }
+
         val methodKt = calleeShape.memberName
         if (methodKt.isNotEmpty() &&
             (plainCalleeBase == "Step.$methodKt" || plainCalleeBase.endsWith(".Step.$methodKt")) &&

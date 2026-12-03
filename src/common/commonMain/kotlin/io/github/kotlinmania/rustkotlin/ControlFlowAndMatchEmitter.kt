@@ -277,7 +277,7 @@ internal abstract class MatchPatternTraversal(
         }
         emitter.activeGuardBindingSubstitutions = prevSubstitutions + guardAccess
         for ((rawName, access) in guardAccess) {
-            val accessTy = emitter.currentTypedLocals[access] ?: continue
+            val accessTy = emitter.resolveScrutineeRenderedType(access, selfTypeName, fallbackToSelf = false) ?: continue
             emitter.currentTypedLocals =
                 emitter.currentTypedLocals +
                 (rawName to accessTy) +
@@ -1798,6 +1798,69 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 ) -> loopIterExpr
             else -> null
         }
+    val mutEnumTuplePat = loopPat as? Pat.Tuple
+    val mutEnumElems = mutEnumTuplePat?.elems?.toList()
+    val mutEnumCall = loopIterExpr as? Expr.MethodCall
+    val mutEnumIdxPat = mutEnumElems?.getOrNull(0)?.let(::unwrapTransparentPat) as? Pat.Ident
+    val mutEnumValPat = mutEnumElems?.getOrNull(1)?.let(::unwrapTransparentPat) as? Pat.Ident
+    val rawEnumIdxIdent = mutEnumIdxPat?.ident?.toString()?.removePrefix("r#")
+    val rawEnumValIdent = mutEnumValPat?.ident?.toString()?.removePrefix("r#")
+    val mutatesEnumVal = rawEnumValIdent != null && DerefedIdentMutationVisitor(this, rawEnumValIdent).check(expr.body)
+    val mutEnumTargetExpr =
+        if (mutEnumElems?.size == 2 &&
+            rawEnumIdxIdent != null &&
+            mutatesEnumVal &&
+            mutEnumCall != null &&
+            mutEnumCall.method.toString().removePrefix("r#") == "enumerate" &&
+            mutEnumCall.args.isEmpty() &&
+            mutEnumCall.turbofish == null
+        ) {
+            val enumRecv = mutEnumCall.receiver
+            when {
+                enumRecv is Expr.MethodCall &&
+                    enumRecv.method.toString().removePrefix("r#") == "iter_mut" &&
+                    enumRecv.args.isEmpty() -> enumRecv.receiver
+                enumRecv is Expr.Reference && enumRecv.mutability != null -> enumRecv.expr
+                inferArrayElementNumericKind(enumRecv, selfTypeName) != null ||
+                    isIndexableMutableSeqRenderedType(inferExprRenderedType(enumRecv, selfTypeName)) -> enumRecv
+                else -> null
+            }
+        } else {
+            null
+        }
+    if (mutEnumTargetExpr != null && mutEnumIdxPat != null && rawEnumIdxIdent != null && rawEnumValIdent != null) {
+        val iterText = renderExpr(mutEnumTargetExpr, indent, selfTypeName)
+        val elemRenderedTy =
+            inferExprRenderedType(mutEnumTargetExpr, selfTypeName)
+                ?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+                ?: inferArrayElementNumericKind(mutEnumTargetExpr, selfTypeName)?.let(::numericKindToPureTypeName)
+        val safeIter = if (isAtomicPostfixReceiver(mutEnumTargetExpr, iterText)) iterText else "($iterText)"
+        val bodyIter = safeIter.replace("!!.", ".")
+        val prevSubs = activeGuardBindingSubstitutions
+        return withComprehensionTypedScope {
+            try {
+                val idxVar =
+                    scopeBuilder
+                        .bindLocal(
+                            rawEnumIdxIdent,
+                            rustValueIdentToKotlin(rawEnumIdxIdent),
+                            mutEnumIdxPat.ident.span(),
+                        ).kotlinName
+                val slotAccess = "$bodyIter[$idxVar]"
+                activeGuardBindingSubstitutions = prevSubs + (rawEnumValIdent to slotAccess)
+                currentTypedLocals = currentTypedLocals + (idxVar to "Int")
+                currentNullableLocals = currentNullableLocals - idxVar
+                if (elemRenderedTy != null) {
+                    val ktPatLocal = rustValueIdentToKotlin(rawEnumValIdent)
+                    currentTypedLocals = currentTypedLocals + (ktPatLocal to elemRenderedTy) + (slotAccess to elemRenderedTy)
+                }
+                val bodyText = renderBlock(expr.body, indent, selfTypeName)
+                "for ($idxVar in $safeIter.indices) $bodyText"
+            } finally {
+                activeGuardBindingSubstitutions = prevSubs
+            }
+        }
+    }
     if (mutIterTargetExpr != null && loopPat is Pat.Ident && rawPatIdent != null && mutatesDerefedPat) {
         val iterText = renderExpr(mutIterTargetExpr, indent, selfTypeName)
         val elemKind = inferArrayElementNumericKind(mutIterTargetExpr, selfTypeName)
@@ -1859,6 +1922,32 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             ?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+    val enumElemTy =
+        if (mutEnumCall != null &&
+            mutEnumCall.method.toString().removePrefix("r#") == "enumerate" &&
+            mutEnumCall.args.isEmpty() &&
+            mutEnumCall.turbofish == null &&
+            loopPat is Pat.Tuple &&
+            loopPat.elems.size == 2
+        ) {
+            val enumRecv = mutEnumCall.receiver
+            val enumBaseExpr =
+                if (enumRecv is Expr.MethodCall &&
+                    enumRecv.args.isEmpty() &&
+                    enumRecv.turbofish == null &&
+                    enumRecv.method.toString().removePrefix("r#") in setOf("iter", "iter_mut", "into_iter")
+                ) {
+                    enumRecv.receiver
+                } else {
+                    enumRecv
+                }
+            inferExprRenderedType(enumBaseExpr, selfTypeName)
+                ?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
     scopeBuilder.enterCompr()
     return try {
         val bindings =
@@ -1868,7 +1957,18 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 includeCtorInTupleStruct = false,
                 bindToScope = true,
             )
-        if (iterElemTy != null && bindings.size == 1 && unwrapTransparentPat(expr.pat) is Pat.Ident) {
+        if (enumElemTy != null && bindings.size == 2) {
+            val idxVar = bindings[0]
+            val elemVar = bindings[1]
+            currentTypedLocals = currentTypedLocals + (idxVar to "Int") + (elemVar to enumElemTy)
+            currentNullableLocals = currentNullableLocals - idxVar
+            currentNullableLocals =
+                if (enumElemTy.endsWith("?")) {
+                    currentNullableLocals + elemVar
+                } else {
+                    currentNullableLocals - elemVar
+                }
+        } else if (iterElemTy != null && bindings.size == 1 && unwrapTransparentPat(expr.pat) is Pat.Ident) {
             val loopVar = bindings[0]
             currentTypedLocals = currentTypedLocals + (loopVar to iterElemTy)
             currentNullableLocals =
@@ -2660,6 +2760,16 @@ internal fun KotlinJ2KEmitter.resolveScrutineeRenderedType(
     fallbackToSelf: Boolean = true,
 ): String? {
     currentTypedLocals[subjectText]?.let { return it }
+    if (subjectText.endsWith("]") && !subjectText.startsWith("(")) {
+        val bracketIdx = subjectText.lastIndexOf('[')
+        if (bracketIdx > 0) {
+            val baseName = subjectText.substring(0, bracketIdx).trim()
+            val baseType = resolveScrutineeRenderedType(baseName, selfTypeName, fallbackToSelf = false)
+            if (baseType != null) {
+                extractIndexedElementRenderedType(baseType, selfTypeName)?.let { return it }
+            }
+        }
+    }
     val dotIdx = subjectText.lastIndexOf('.')
     if (dotIdx > 0) {
         val baseName = subjectText.substring(0, dotIdx)

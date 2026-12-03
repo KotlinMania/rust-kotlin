@@ -1892,8 +1892,29 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevStandaloneReceiverlessTargets = currentStandaloneImplReceiverlessFnTargets
     val prevAssocTypes = currentImplAssocTypes
     val prevInTopLevelExtension = inTopLevelExtensionImpl
-    if (closureRecv != null) {
-        substitutedTypeParamTypes = prevSubst + (closureRecv.first to closureRecv.second)
+    val implSubst =
+        if (closureRecv != null) {
+            mapOf(closureRecv.first to closureRecv.second)
+        } else {
+            val rawSelfPathName =
+                (unwrapSynType(item.selfType) as? SynType.Path)
+                    ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                    ?.path
+                    ?.lastKotlinTypeName()
+            extractFnTraitSubstitutions(
+                item.generics.params.toList(),
+                item.generics.whereClause,
+                null,
+            ).let { raw ->
+                if (rawSelfPathName != null && rawSelfPathName in raw) {
+                    raw - rawSelfPathName
+                } else {
+                    raw
+                }
+            }
+        }
+    if (implSubst.isNotEmpty()) {
+        substitutedTypeParamTypes = prevSubst + implSubst
     }
     inTopLevelExtensionImpl = true
     currentStandaloneImplTraitPath = item.traitPath?.path
