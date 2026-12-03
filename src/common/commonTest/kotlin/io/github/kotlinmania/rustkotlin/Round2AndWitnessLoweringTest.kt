@@ -4167,7 +4167,7 @@ class Round2AndWitnessLoweringTest {
                     crateSymbolSubpackages =
                         mapOf(
                             "ErrorKind" to listOf("io.error"),
-                            "Error" to listOf("io.error"),
+                            "Error" to listOf("fmt", "io.error"),
                         ),
                     crateFnReturnTypes = mapOf("ErrorKind.fromPrim" to "ErrorKind?"),
                     crateFromImplPairs =
