@@ -907,7 +907,7 @@ private class ExprTypeInferenceEngine(
                             .trim()
                             .takeIf { it.isNotEmpty() }
                     cleanSegs.size >= 2 -> {
-                        when (val ownerRaw = cleanSegs[cleanSegs.lastIndex - 1]) {
+                        when (cleanSegs[cleanSegs.lastIndex - 1]) {
                             "u8" -> "UByte"
                             "u16" -> "UShort"
                             "u32" -> "UInt"
