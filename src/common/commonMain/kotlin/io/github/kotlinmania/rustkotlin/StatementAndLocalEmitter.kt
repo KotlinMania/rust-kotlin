@@ -34,6 +34,63 @@ internal fun KotlinJ2KEmitter.singlePlainPathCleanIdent(expr: Expr?): String? {
     return if (pathExpr.qself == null && pathExpr.path.segments.size == 1) pathExpr.path.firstCleanIdent() else null
 }
 
+private fun KotlinJ2KEmitter.inferUntypedOptionLocalTargetFromMatchAssign(
+    pat: Pat,
+    remainingStmts: List<Stmt>,
+): String? {
+    val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
+    val raw = identPat.ident.toString().removePrefix("r#")
+    if (raw.isEmpty() || raw == "_") return null
+
+    fun unwrapAssignBody(expr: Expr): Expr.Assign? {
+        var cur = unwrapParenOrGroupExpr(expr)
+        while (cur is Expr.BlockExpr && cur.block.stmts.size == 1) {
+            val onlyStmt = cur.block.stmts.first()
+            cur = (onlyStmt as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr) ?: break
+        }
+        return cur as? Expr.Assign
+    }
+
+    var inferred: String? = null
+    val visitor =
+        object : Visit() {
+            override fun visitExprMatch(i: Expr.Match) {
+                if (inferred != null) return
+                if (singlePlainPathCleanIdent(i.expr) == raw) {
+                    for (arm in i.arms.toList()) {
+                        val somePat = unwrapTransparentPat(arm.pat) as? Pat.TupleStruct ?: continue
+                        if (!MatchPatternTraversal.isStdlibOptionVariantPath(somePat.path, "Some")) continue
+                        val boundIdent =
+                            somePat.elems
+                                .toList()
+                                .singleOrNull()
+                                ?.let { elem -> (unwrapTransparentPat(elem) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#") }
+                                ?: continue
+                        val assignExpr = unwrapAssignBody(arm.body) ?: continue
+                        if (singlePlainPathCleanIdent(assignExpr.right) != boundIdent) continue
+                        val lhsPlace =
+                            unwrapParenOrGroupExpr(assignExpr.left).let { lhs ->
+                                if (lhs is Expr.Unary && lhs.op is UnOp.Deref) lhs.expr else lhs
+                            }
+                        val lhsRaw = singlePlainPathCleanIdent(lhsPlace) ?: continue
+                        val lhsKt = scopeBuilder.resolveLocalKotlinName(lhsRaw) ?: rustValueIdentToKotlin(lhsRaw)
+                        val lhsTy = currentTypedLocals[lhsKt]?.trim() ?: continue
+                        if (!lhsTy.endsWith("?") && lhsTy !in setOf("Any", "Any?", "Unit", "Nothing")) {
+                            inferred = "$lhsTy?"
+                            return
+                        }
+                    }
+                }
+                super.visitExprMatch(i)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (inferred != null) break
+        visitor.visitStmt(stmt)
+    }
+    return inferred
+}
+
 private fun KotlinJ2KEmitter.resolveDeclaredOrCrateStructFieldType(
     ownerTypeName: String,
     fieldProp: String?,
@@ -1606,7 +1663,25 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
-    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget ?: inferredAsRefTarget ?: inferredTryIntoTarget
+    val inferredMatchAssignOptionTarget =
+        if (explicitLocalAnnotation == null &&
+            diverge == null &&
+            inferredArrayTarget == null &&
+            inferredTaggedOptionTarget == null &&
+            inferredAsRefTarget == null &&
+            inferredTryIntoTarget == null
+        ) {
+            inferUntypedOptionLocalTargetFromMatchAssign(pat, remainingStmts)
+        } else {
+            null
+        }
+    val expectedTarget =
+        explicitLocalAnnotation
+            ?: inferredArrayTarget
+            ?: inferredTaggedOptionTarget
+            ?: inferredAsRefTarget
+            ?: inferredTryIntoTarget
+            ?: inferredMatchAssignOptionTarget
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1761,7 +1836,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    val preBindInitType = if (diverge == null) inferExprRenderedType(initExpr, selfTypeName) else null
+    val preBindInitType = if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {

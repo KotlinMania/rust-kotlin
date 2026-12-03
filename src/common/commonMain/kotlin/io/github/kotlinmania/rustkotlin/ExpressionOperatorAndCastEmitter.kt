@@ -692,11 +692,48 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                         ?: return null
                 return renderType(typeArg, selfTypeName).removeSuffix("?").trim().takeIf { it.isNotEmpty() }
             }
+            fun isOpaqueDerefTarget(ty: String): Boolean {
+                val head = ty.headKotlinTypePath().substringAfterLast('.')
+                return head.isNotEmpty() &&
+                    head !in
+                    setOf(
+                        "Unit",
+                        "Any",
+                        "Nothing",
+                        "MutPtr",
+                        "ConstPtr",
+                        "NonNull",
+                        "String",
+                        "CharSequence",
+                        "Result",
+                        "RustResult",
+                        "Option",
+                        "RustOption",
+                        "ErrorData",
+                        "Pair",
+                        "Triple",
+                        "List",
+                        "MutableList",
+                    ) &&
+                    ty !in KOTLIN_JVM_VALUE_TYPES &&
+                    resolveNumericKind(ty) == null &&
+                    mutableReferencePointeeType(ty) == null &&
+                    ty !in activeTypeParamNames
+            }
             val castTarget = if (!headerContext.rawAbiMode) extractCastTarget(inner) else null
+            val sourcePtrElem =
+                if (!headerContext.rawAbiMode && castTarget == null) {
+                    (sourceInitializerType(inner) as? SynType.Ptr)?.elem?.let { elemSyn ->
+                        renderType(elemSyn, selfTypeName).removeSuffix("?").trim().takeIf(::isOpaqueDerefTarget)
+                    }
+                } else {
+                    null
+                }
             if (!headerContext.rawAbiMode &&
                 (
                     inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr") ||
-                        castTarget != null
+                        castTarget != null ||
+                        sourcePtrElem != null
                 )
             ) {
                 val targetFromExpected = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
@@ -707,36 +744,8 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                     val ptrExpr = renderExpr(inner, indent, selfTypeName)
                     return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
                 }
-                val expectedOpaqueTarget =
-                    targetFromExpected?.takeIf { ty ->
-                        val head = ty.headKotlinTypePath().substringAfterLast('.')
-                        head.isNotEmpty() &&
-                            head !in
-                            setOf(
-                                "Unit",
-                                "Any",
-                                "Nothing",
-                                "MutPtr",
-                                "ConstPtr",
-                                "NonNull",
-                                "String",
-                                "CharSequence",
-                                "Result",
-                                "RustResult",
-                                "Option",
-                                "RustOption",
-                                "ErrorData",
-                                "Pair",
-                                "Triple",
-                                "List",
-                                "MutableList",
-                            ) &&
-                            ty !in KOTLIN_JVM_VALUE_TYPES &&
-                            resolveNumericKind(ty) == null &&
-                            mutableReferencePointeeType(ty) == null &&
-                            ty !in activeTypeParamNames
-                    }
-                val derefTarget = castTarget ?: expectedOpaqueTarget
+                val expectedOpaqueTarget = targetFromExpected?.takeIf(::isOpaqueDerefTarget)
+                val derefTarget = castTarget ?: sourcePtrElem ?: expectedOpaqueTarget
                 if (derefTarget != null) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
@@ -831,6 +840,21 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
         }
         val deref = place as? Expr.Unary
         if (deref?.op is UnOp.Deref) {
+            val outerCast = unwrapParenOrGroupExpr(deref.expr) as? Expr.Cast
+            val castPtrElem =
+                outerCast?.let { (unwrapSynType(it.ty) as? SynType.Ptr)?.elem?.let(::unwrapSynType) as? SynType.Slice }
+            val castSliceElemPath = (castPtrElem?.elem?.let(::unwrapSynType) as? SynType.Path)?.path?.lastIdentText()
+            if (outerCast != null && castSliceElemPath == "MaybeUninit") {
+                var rootExpr: Expr = outerCast
+                while (rootExpr is Expr.Cast) {
+                    rootExpr = unwrapParenOrGroupExpr(rootExpr.expr)
+                }
+                val rootRenderedTy = inferExprRenderedType(rootExpr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (rootRenderedTy?.startsWith("MutableList<") == true || rootRenderedTy?.startsWith("List<") == true) {
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.sliceAsMaybeUninitMut")
+                    return "sliceAsMaybeUninitMut(${renderExpr(rootExpr, indent, selfTypeName)})"
+                }
+            }
             val sourceType = inferExprRenderedType(deref.expr, selfTypeName)
             val source = renderExpr(deref.expr, indent, selfTypeName)
             when {

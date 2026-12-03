@@ -1760,7 +1760,8 @@ internal class TypeParameterClauseEmitter(
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
-            (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
+            (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty()) ||
+            (boundedTp != null && emitter.isPrimitiveOnlyLocalTrait(ktTrait))
         ) {
             return null
         }
@@ -2443,6 +2444,19 @@ internal fun KotlinJ2KEmitter.isSuppressedStdlibModuleAlias(id: String): Boolean
 
 private fun distinctBaseAndSimpleKeys(base: String, simpleBase: String): List<String> =
     if (simpleBase != base) listOf(base, simpleBase) else listOf(base)
+
+internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolean {
+    if (ktTrait !in inspector.declaredTraitsByName) return false
+    val traitImpls =
+        sameFileNestedItems(file.items).filterIsInstance<Item.Impl>().filter { implItem ->
+            implItem.traitPath?.path?.lastKotlinTypeName() == ktTrait
+        }
+    return traitImpls.isNotEmpty() &&
+        traitImpls.all { implItem ->
+            val selfKt = renderType(implItem.selfType, selfTypeName = null).removeSuffix("?").trim()
+            selfKt in KOTLIN_JVM_VALUE_TYPES || resolveNumericKind(selfKt) != null
+        }
+}
 
 private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {
     val scopedDef = headerContext.crateTypeAliasDefaults[key]

@@ -1470,7 +1470,8 @@ private class SourceAstTypeInferrer(
         val ownerRaw = (baseSyn as? SynType.Path)?.path?.lastIdentText() ?: return null
         val ownerKt =
             if (ownerRaw == "Self") {
-                emitter.currentStandaloneImplSelfSynType?.let { emitter.renderType(it, null).headKotlinTypePath() }
+                (emitter.currentStandaloneImplSelfSynType ?: emitter.currentAttachedImplSelfSynType)
+                    ?.let { emitter.renderType(it, null).headKotlinTypePath() }
             } else {
                 rustTypeIdentToKotlin(ownerRaw)
             } ?: return null
@@ -1625,7 +1626,7 @@ private class SourceAstTypeInferrer(
     private fun inferReceiverExpression(expression: Expr): SynType? {
         val source = unwrapExprParens(expression)
         if (source is Expr.Path && source.qself == null && source.path.isIdent("self")) {
-            return emitter.currentStandaloneImplSelfSynType
+            return emitter.currentStandaloneImplSelfSynType ?: emitter.currentAttachedImplSelfSynType
         }
         val field = source as? Expr.Field ?: return null
         val base = inferReceiverExpression(field.base) ?: return null
@@ -1657,7 +1658,7 @@ private class SourceAstTypeInferrer(
         }
         val path = unwrapExprParens(receiver).unqualifiedPath() ?: return null
         if (!path.isIdent("self")) return null
-        val owner = emitter.currentStandaloneImplSelfSynType as? SynType.Path ?: return null
+        val owner = (emitter.currentStandaloneImplSelfSynType ?: emitter.currentAttachedImplSelfSynType) as? SynType.Path ?: return null
         val ownerSegment = owner.path.segments.last() ?: return null
         val arguments = ownerSegment.arguments.angleTypeArgs()
         val results =

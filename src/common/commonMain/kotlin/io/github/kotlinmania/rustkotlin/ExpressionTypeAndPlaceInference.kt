@@ -157,6 +157,9 @@ internal object PrimitiveArrayTypeCatalog {
     fun isPrimitiveArrayType(type: String): Boolean =
         type in BY_ARRAY_TYPE
 
+    fun allArrayTypes(): Set<String> =
+        BY_ARRAY_TYPE.keys
+
     fun layoutFactoryForKind(kind: NumericKind?): String? =
         kind?.let(FACTORY_BY_KIND::get)
 }
@@ -716,6 +719,11 @@ private class ExprTypeInferenceEngine(
         if (expr.qself == null && segs.size >= 2) {
             val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
             val lastRaw = segs.last().cleanIdent()
+            val ownerSimple = if (penultRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(penultRaw)
+            val witnessParam = ownerSimple?.let { emitter.currentTypeParamWitnessCalls[it to lastRaw] }
+            if (witnessParam != null) {
+                emitter.currentTypedLocals[witnessParam]?.let { return it }
+            }
             if (penultRaw == "char" && lastRaw in setOf("MAX", "MIN", "REPLACEMENT_CHARACTER")) {
                 return if (headerContext.scalarChar) "RustChar" else "Char"
             }
@@ -1261,6 +1269,24 @@ private class ExprTypeInferenceEngine(
         }
         emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { return emitter.renderType(it, selfTypeName) }
         val lazyRecvType by lazy(LazyThreadSafetyMode.NONE) { emitter.inferExprRenderedType(expr.receiver, selfTypeName) }
+        if (expr.turbofish == null && emitter.currentTypeParamWitnessCalls.isNotEmpty()) {
+            val witnessRecvTp = lazyRecvType?.removeSuffix("?")?.trim()
+            if (witnessRecvTp != null && (witnessRecvTp to rawMethod) in emitter.currentTypeParamWitnessCalls) {
+                val traitRetSyn =
+                    emitter.currentTypeParamTraitBounds[witnessRecvTp]
+                        .orEmpty()
+                        .firstNotNullOfOrNull { tr ->
+                            emitter.inspector.declaredTraitsByName[tr]
+                                ?.items
+                                ?.firstOrNull { it is TraitItem.Fn && it.sig.cleanFnName() == rawMethod }
+                                ?.let { (it as TraitItem.Fn).sig.output as? ReturnType.TypeReturn }
+                                ?.ty
+                        }
+                if (traitRetSyn != null) {
+                    return emitter.renderType(traitRetSyn, selfTypeName = witnessRecvTp)
+                }
+            }
+        }
         if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && expr.args.isEmpty()) {
             val arrayLocal = emitter.sourceArrayLocal(expr.receiver)
             if (arrayLocal != null) {
@@ -2811,7 +2837,7 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
                     is Expr.Reference -> unwrapParenOrGroupExpr(cur.expr)
                     is Expr.Index -> {
                         val range = unwrapParenOrGroupExpr(cur.index) as? Expr.Range
-                        if (range != null && range.start == null && range.end == null) unwrapParenOrGroupExpr(cur.expr) else return cur
+                        if (range != null) unwrapParenOrGroupExpr(cur.expr) else return cur
                     }
                     else -> return cur
                 }
@@ -2849,6 +2875,30 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
                     return
                 }
                 super.visitExprCall(e)
+            }
+
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                if (inferredTarget != null) return
+                if (e.method.toString().removePrefix("r#") == "into" && e.args.isEmpty()) {
+                    val basePlace = unwrapBorrowedSlicePlace(e.receiver) as? Expr.Path
+                    if (basePlace != null && basePlace.qself == null && basePlace.path.isIdent(raw)) {
+                        val targetSimple = currentEnclosingReturnRenderedType?.removeSuffix("?")?.simpleKotlinTypeName()
+                        if (!targetSimple.isNullOrEmpty()) {
+                            val elemCandidates =
+                                PrimitiveArrayTypeCatalog
+                                    .allArrayTypes()
+                                    .filter { primArr -> (targetSimple to primArr) in headerContext.crateFromImplPairs }
+                                    .mapNotNull { primArr -> PrimitiveArrayTypeCatalog.elemType(primArr, "Float") }
+                                    .distinct()
+                            val uniqueElem = elemCandidates.singleOrNull()
+                            if (uniqueElem != null) {
+                                inferredTarget = "MutableList<$uniqueElem>"
+                                return
+                            }
+                        }
+                    }
+                }
+                super.visitExprMethodCall(e)
             }
         }
     for (stmt in remainingStmts) {

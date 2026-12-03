@@ -226,7 +226,19 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         }
         is Expr.Group -> renderExpr(expr.expr, indent, selfTypeName)
         is Expr.Try -> {
-            val inner = renderExpr(expr.expr, indent, selfTypeName)
+            val prevParseTarget = currentExpectedParseTargetType
+            val inner =
+                try {
+                    if (prevParseTarget != null &&
+                        !prevParseTarget.endsWith("?") &&
+                        currentEnclosingReturnRenderedType?.endsWith("?") == true
+                    ) {
+                        currentExpectedParseTargetType = "$prevParseTarget?"
+                    }
+                    renderExpr(expr.expr, indent, selfTypeName)
+                } finally {
+                    currentExpectedParseTargetType = prevParseTarget
+                }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             val enclosingRet = currentEnclosingReturnRenderedType
             val exprInferredTy = inferExprRenderedType(expr.expr, selfTypeName)

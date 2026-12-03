@@ -628,9 +628,11 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             val compStart = companionMembers.size
             val prevAssocTypes = currentImplAssocTypes
             val prevAttachedTraitPath = currentAttachedImplTraitPath
+            val prevAttachedSelfSynTy = currentAttachedImplSelfSynType
             val prevAttachedIsRefSelf = currentAttachedImplIsRefSelf
             val prevSubst = substitutedTypeParamTypes
             currentAttachedImplTraitPath = impl.traitPath?.path
+            currentAttachedImplSelfSynType = impl.selfType
             currentAttachedImplIsRefSelf = unwrapSynType(impl.selfType) is SynType.Reference
             val selfPath = (unwrapSynType(impl.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path
             val selfPathParam = selfPath?.firstKotlinTypeName()
@@ -688,6 +690,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             } finally {
                 currentImplAssocTypes = prevAssocTypes
                 currentAttachedImplTraitPath = prevAttachedTraitPath
+                currentAttachedImplSelfSynType = prevAttachedSelfSynTy
                 currentAttachedImplIsRefSelf = prevAttachedIsRefSelf
                 substitutedTypeParamTypes = prevSubst
             }

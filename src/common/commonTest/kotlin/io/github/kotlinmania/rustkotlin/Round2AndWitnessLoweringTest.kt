@@ -3994,4 +3994,199 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
         assertContains(kt, "Error.from(ErrorKind.InvalidInput)")
     }
+
+    @Test
+    fun batch2aiUtilQualifiedFromReprBitpackedPrivateFromPrimBorrowedBufAndParserWitnesses() {
+        val rs =
+            """
+            use crate::fmt::Error;
+            use crate::mem::MaybeUninit;
+            use crate::ptr::NonNull;
+            use crate::slice;
+
+            pub fn invalid_input_err() -> crate::result::Result<(), crate::io::error::Error> {
+                crate::result::Result::Err(crate::io::error::ErrorKind::InvalidInput.into())
+            }
+
+            pub fn decode_kind(kind_bits: u32) -> crate::io::error::ErrorKind {
+                crate::io::error::ErrorKind::from_prim(kind_bits).unwrap_or_else(|| unreachable_unchecked())
+            }
+
+            pub struct BorrowedBuf<'data, T> {
+                buf: &'data mut [MaybeUninit<T>],
+                filled: usize,
+                init: bool,
+            }
+
+            impl<'data, T: Copy> From<&'data mut [T]> for BorrowedBuf<'data, T> {
+                fn from(slice: &'data mut [T]) -> BorrowedBuf<'data, T> {
+                    BorrowedBuf {
+                        buf: unsafe { &mut *(slice as *mut [T] as *mut [MaybeUninit<T>]) },
+                        filled: 0,
+                        init: true,
+                    }
+                }
+            }
+
+            pub struct BorrowedCursor<'a, T> {
+                buf: NonNull<MaybeUninit<T>>,
+                borrowed_buf: NonNull<BorrowedBuf<'a, T>>,
+            }
+
+            impl<'a, T> BorrowedCursor<'a, T> {
+                fn buf_mut(&mut self) -> &mut [MaybeUninit<T>] {
+                    let len = self.buf_len();
+                    unsafe { slice::from_raw_parts_mut(self.buf.as_ptr(), len) }
+                }
+
+                fn buf_len(&self) -> usize {
+                    unsafe {
+                        let borrowed_buf = self.borrowed_buf.as_ptr();
+                        let buf_ptr: *const &'a mut [MaybeUninit<T>] = &raw const (*borrowed_buf).buf;
+                        let buf_ptr: *const *const [MaybeUninit<T>] = buf_ptr.cast();
+                        let buf: *const [MaybeUninit<T>] = *buf_ptr;
+                        buf.len()
+                    }
+                }
+
+                fn unfilled_slice(&mut self) -> &mut [MaybeUninit<T>] {
+                    let filled = self.filled();
+                    unsafe { self.buf_mut().get_unchecked_mut(filled..) }
+                }
+
+                fn filled(&self) -> usize {
+                    unsafe { (*self.borrowed_buf.as_ptr()).filled }
+                }
+
+                unsafe fn set_buf_init(&mut self, init: bool) {
+                    unsafe {
+                        (*self.borrowed_buf.as_ptr()).init = init;
+                    }
+                }
+            }
+
+            impl<'a, T: Default + Copy> BorrowedCursor<'a, T> {
+                pub fn ensure_init(&mut self) -> &mut [T] {
+                    self.unfilled_slice().write_default();
+                    unsafe { self.set_buf_init(true) };
+                    unsafe { self.unfilled_slice().assume_init_mut() }
+                }
+            }
+
+            trait ReadNumberHelper: Sized {
+                const ZERO: Self;
+                fn checked_mul(&self, other: u32) -> Option<Self>;
+                fn checked_add(&self, other: u32) -> Option<Self>;
+            }
+
+            impl ReadNumberHelper for u8 {
+                const ZERO: Self = 0;
+                fn checked_mul(&self, other: u32) -> Option<Self> { None }
+                fn checked_add(&self, other: u32) -> Option<Self> { None }
+            }
+
+            impl ReadNumberHelper for u16 {
+                const ZERO: Self = 0;
+                fn checked_mul(&self, other: u32) -> Option<Self> { None }
+                fn checked_add(&self, other: u32) -> Option<Self> { None }
+            }
+
+            pub struct Ipv4Addr([u8; 4]);
+            pub struct Ipv6Addr([u16; 8]);
+            pub struct Parser;
+
+            impl Parser {
+                fn read_atomically<T, F>(&mut self, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                fn read_separator<T, F>(&mut self, _sep: char, _index: usize, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                fn read_radix_max_digits<T: ReadNumberHelper + TryFrom<u32>>(&mut self, radix: u32) -> Option<T> {
+                    let result = radix;
+                    result.try_into().ok()
+                }
+
+                fn read_decimal<T: ReadNumberHelper>(&mut self, first: u32) -> Option<T> {
+                    let mut result = T::ZERO.checked_add(first)?;
+                    result = result.checked_mul(10)?;
+                    Some(result)
+                }
+
+                fn read_ipv4_addr(&mut self) -> Option<Ipv4Addr> {
+                    let mut groups = [0; 4];
+                    for (i, slot) in groups.iter_mut().enumerate() {
+                        *slot = self.read_separator('.', i, |p| p.read_radix_max_digits(10))?;
+                    }
+                    Some(groups.into())
+                }
+
+                fn read_ipv6_addr(&mut self) -> Option<Ipv6Addr> {
+                    fn read_groups(p: &mut Parser, groups: &mut [u16]) -> usize {
+                        for (i, slot) in groups.iter_mut().enumerate() {
+                            let group = p.read_separator(':', i, |p| p.read_radix_max_digits(16));
+                            match group {
+                                Some(g) => *slot = g,
+                                None => return i,
+                            }
+                        }
+                        groups.len()
+                    }
+                    let mut tail = [0; 7];
+                    let limit = 4;
+                    let _ = read_groups(self, &mut tail[..limit]);
+                    let mut head = [0; 8];
+                    let _ = read_groups(self, &mut head);
+                    Some(head.into())
+                }
+
+                fn read_port(&mut self) -> Option<u16> {
+                    self.read_atomically(|p| p.read_decimal(1))
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateFnReturnTypes = mapOf("ErrorKind.fromPrim" to "ErrorKind?"),
+                    crateFromImplPairs =
+                        setOf(
+                            "Error" to "ErrorKind",
+                            "Ipv4Addr" to "UByteArray",
+                            "Ipv6Addr" to "UShortArray",
+                        ),
+                ),
+            )
+        assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
+        assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: run {")
+        assertContains(kt, "sliceAsMaybeUninitMut(slice)")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len.toInt(), UnresolvedTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
+        assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
+        assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
+        assertContains(kt, "this.unfilledSlice().writeDefault(defaultTFn)")
+        assertContains(kt, "public open fun <T> readRadixMaxDigits(radix: UInt, tryFromUIntFn: (UInt) -> Result<T, *>): T?")
+        assertContains(kt, "tryFromUIntFn(result).ok()")
+        assertContains(kt, "checkedAddTFn(zeroTVal, first)")
+        assertContains(kt, "checkedMulTFn(result, 10u)")
+        assertContains(kt, "MutableList(4) { 0u.toUByte() }")
+        assertContains(kt, "UByte.tryFrom(wArg0)")
+        assertContains(kt, "Ipv4Addr.from(groups.toUByteArray())")
+        assertContains(kt, "MutableList(7) { 0u.toUShort() }")
+        assertContains(kt, "UShort.tryFrom(wArg0)")
+        assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
+        assertContains(kt, "UShort.ZERO")
+    }
 }

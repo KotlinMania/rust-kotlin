@@ -1644,7 +1644,29 @@ private class CrateAbiSessionScanner(
                                     ?.filterIsInstance<GenericArgument.TypeArg>()
                                     ?.firstOrNull()
                                     ?.type
-                            val fromSimple = (fromTy as? SynType.Path)?.path?.lastKotlinTypeName()
+                            val fromSimple =
+                                when (val uFrom = fromTy?.let(::unwrapSynType)) {
+                                    is SynType.Path -> uFrom.path.lastKotlinTypeName()
+                                    is SynType.Array -> {
+                                        val elemRaw = (unwrapSynType(uFrom.elem) as? SynType.Path)?.path?.lastIdentText()
+                                        when (elemRaw) {
+                                            "u8" -> "UByteArray"
+                                            "u16" -> "UShortArray"
+                                            "u32" -> "UIntArray"
+                                            "u64" -> "ULongArray"
+                                            "i8" -> "ByteArray"
+                                            "i16" -> "ShortArray"
+                                            "i32" -> "IntArray"
+                                            "i64" -> "LongArray"
+                                            "f32" -> "FloatArray"
+                                            "f64" -> "DoubleArray"
+                                            "bool" -> "BooleanArray"
+                                            "char" -> "CharArray"
+                                            else -> null
+                                        }
+                                    }
+                                    else -> null
+                                }
                             if (ownerKt != null && fromSimple != null) {
                                 fromImplPairs += ownerKt to fromSimple
                             }

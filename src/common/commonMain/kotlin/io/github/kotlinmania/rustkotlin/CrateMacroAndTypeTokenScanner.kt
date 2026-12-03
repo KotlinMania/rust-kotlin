@@ -2096,14 +2096,12 @@ internal class RustItemHeaderTokenScanner(
             }
             val skipped = ScannerAttrGroupInspector(pendingAttrs).hasSkippedAttrs()
             val startsFnItem =
-                bodyScanner.identAt(i) == "pub" ||
-                    (forIdx != null && bodyScanner.identAt(i) in setOf("fn", "unsafe", "const", "async"))
+                bodyScanner.identAt(i) in setOf("pub", "fn", "unsafe", "const", "async")
             if (startsFnItem) {
                 val kwIdx = bodyScanner.copyOptionalPubVisibility(i)
                 val fnIdent = bodyScanner.findFnIdentAfterQualifiers(kwIdx)
                 val endFnIdx = bodyScanner.skipAfterItemHeader(kwIdx, semicolonOnly = fnIdent == null)
-                val isTraitFn = forIdx != null
-                if (fnIdent != null && !skipped && (bodyScanner.identAt(i) == "pub" || isTraitFn)) {
+                if (fnIdent != null && !skipped) {
                     val ktMethod = rustFunctionIdentToKotlin(fnIdent)
                     val pLists = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = true)
                     val fnKwIdx = bodyScanner.skipFnQualifiersToFnKeyword(kwIdx, endFnIdx)
