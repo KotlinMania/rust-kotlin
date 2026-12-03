@@ -33,6 +33,19 @@ import io.github.kotlinmania.syn.gen.Visit
 internal val RAW_POINTER_ARITH_METHODS: Set<String>
     get() = activeRules().words("rawPointerArithMethods")
 
+private val STEP_INFERRED_METHODS: Set<String> =
+    setOf(
+        "forward_checked",
+        "backward_checked",
+        "forward",
+        "backward",
+        "forward_unchecked",
+        "backward_unchecked",
+        "forward_overflowing",
+        "backward_overflowing",
+        "steps_between",
+    )
+
 internal fun Expr.MethodCall.firstTurbofishTypeArg(): SynType? {
     val argList = turbofish?.args?.toList() ?: return null
     return argList.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
@@ -677,6 +690,9 @@ private class ExprTypeInferenceEngine(
         if (expr.qself == null && segs.size >= 2) {
             val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
             val lastRaw = segs.last().cleanIdent()
+            if (penultRaw == "char" && lastRaw in setOf("MAX", "MIN", "REPLACEMENT_CHARACTER")) {
+                return if (headerContext.scalarChar) "RustChar" else "Char"
+            }
             val penultTypeArgs =
                 (segs[segs.lastIndex - 1].arguments as? PathArguments.AngleBracketed)
                     ?.args
@@ -877,18 +893,50 @@ private class ExprTypeInferenceEngine(
             }
         }
         CoreIntrinsicLowering.inferCoreIntrinsicReturnRenderedType(expr, selfTypeName, emitter)?.let { return it }
-        val fnPath = (expr.func as? Expr.Path)?.takeIf { it.qself == null } ?: return null
-        val fnPathCleanSegs = fnPath.path.cleanIdentStrings()
-        if (fnPathCleanSegs.size >= 2 && fnPathCleanSegs[fnPathCleanSegs.lastIndex - 1] == "Step" && expr.args.len() >= 1) {
-            val stepMethod = fnPathCleanSegs.last()
-            val arg0Ty = emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)?.removeSuffix("?")?.trim()
+        val anyFnPath = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path
+        val stepMethod = anyFnPath?.path?.lastCleanIdent()
+        if (stepMethod in STEP_INFERRED_METHODS && expr.args.len() >= 1) {
+            val qself = anyFnPath?.qself
+            val traitMatch = qself != null && (anyFnPath.path.lastCleanIdent() == stepMethod)
+            val cleanSegs = anyFnPath?.path?.cleanIdentStrings().orEmpty()
+            val stepOwnerTy =
+                when {
+                    traitMatch && qself != null ->
+                        emitter
+                            .renderType(qself.ty, selfTypeName)
+                            .removeSuffix("?")
+                            .trim()
+                            .takeIf { it.isNotEmpty() }
+                    cleanSegs.size >= 2 -> {
+                        when (val ownerRaw = cleanSegs[cleanSegs.lastIndex - 1]) {
+                            "u8" -> "UByte"
+                            "u16" -> "UShort"
+                            "u32" -> "UInt"
+                            "u64" -> "ULong"
+                            "u128" -> "U128"
+                            "usize" -> emitter.numericKindToPureTypeName(emitter.resolvePointerSizedNumericKind(signed = false))
+                            "i8" -> "Byte"
+                            "i16" -> "Short"
+                            "i32" -> "Int"
+                            "i64" -> "Long"
+                            "i128" -> "I128"
+                            "isize" -> emitter.numericKindToPureTypeName(emitter.resolvePointerSizedNumericKind(signed = true))
+                            "char" -> if (headerContext.scalarChar) "RustChar" else "Char"
+                            "Self" -> selfTypeName?.removeSuffix("?")?.trim()
+                            "Step" -> emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)?.removeSuffix("?")?.trim()
+                            else -> null
+                        }
+                    }
+                    else -> null
+                }
             when (stepMethod) {
-                "forward_checked", "backward_checked" -> if (arg0Ty != null) return "$arg0Ty?"
-                "forward", "backward", "forward_unchecked", "backward_unchecked" -> if (arg0Ty != null) return arg0Ty
-                "forward_overflowing", "backward_overflowing" -> if (arg0Ty != null) return "Pair<$arg0Ty, Boolean>"
+                "forward_checked", "backward_checked" -> if (stepOwnerTy != null) return "$stepOwnerTy?"
+                "forward", "backward", "forward_unchecked", "backward_unchecked" -> if (stepOwnerTy != null) return stepOwnerTy
+                "forward_overflowing", "backward_overflowing" -> if (stepOwnerTy != null) return "Pair<$stepOwnerTy, Boolean>"
                 "steps_between" -> return "Pair<Int, Int?>"
             }
         }
+        val fnPath = anyFnPath?.takeIf { it.qself == null } ?: return null
         val lastCallIdent = fnPath.path.lastCleanIdent()
         if (lastCallIdent in LAYOUT_QUERY_FN_IDENTS) {
             return when {

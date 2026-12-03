@@ -1958,7 +1958,31 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         singleTupleVariantLetElseType != null && divergeBody != null -> {
             val tryVar = scopeBuilder.bindLocal("_try", "tryVariant", initExpr.span()).kotlinName
             val checkTy = starProjectedVariantIsType(singleTupleVariantLetElseType)
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $tryVar.value; else -> $divergeBody }"
+            val valueAccess =
+                if ("<*" in checkTy) {
+                    val expectedArity = lookupEnumVariantTypeArity(singleTupleVariantLetElseType)
+                    val initTypeArgs =
+                        initRenderedForLetElse
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.takeIf { it.isNotEmpty() && it.size == expectedArity && it.none { arg -> arg == "*" } }
+                    val castTy =
+                        if (initTypeArgs != null) {
+                            "$singleTupleVariantLetElseType<${initTypeArgs.joinToString(", ")}>"
+                        } else {
+                            parameterizedVariantCastType(singleTupleVariantLetElseType, rhs, selfTypeName)
+                        }
+                    if ('<' in castTy && "<*" !in castTy) {
+                        "($tryVar as $castTy).value"
+                    } else {
+                        "$tryVar.value"
+                    }
+                } else {
+                    "$tryVar.value"
+                }
+            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $valueAccess; else -> $divergeBody }"
         }
         divergeBody != null -> "$indent$keyword $patText$typeSuffix = $rhs ?: $divergeBody"
         headerContext.isBatchCrateOutput && rhs.contains('\n') ->

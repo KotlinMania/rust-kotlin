@@ -3264,8 +3264,118 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Char.MIN_VALUE")
         assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
         assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
-        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> tryVariant.value; else -> return null }")
+        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<C>).value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
+    }
+
+    @Test
+    fun batch2acAmbiguousRangeFieldInherentBoundImplsLetElseCastCharMaxStepAndStructCollision() {
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                sources =
+                    listOf(
+                        "ops/range.rs" to "pub struct Range<Idx> { pub start: Idx, pub end: Idx }\npub struct RangeInclusive<Idx> { pub start: Idx, pub end: Idx }\nimpl<Idx: PartialOrd> RangeInclusive<Idx> { pub fn is_empty(&self) -> bool { false } }",
+                        "range.rs" to "pub struct Range<Idx> { pub start: Idx, pub end: Idx }\npub struct RangeInclusive<Idx> { pub start: Idx, pub last: Idx }",
+                        "unicode/unicode_data.rs" to "struct Range { start: u16, len: u16 }",
+                    ),
+                splitModuleRoots = true,
+                finalStructs = true,
+            )
+        assertFalse("Range.start" in meta.structFieldTypes)
+        assertFalse("RangeInclusive.isEmpty" in meta.companionExtensionSubpackages)
+
+        val rs =
+            """
+            use crate::ops::range::{Range as LegacyRange, RangeInclusive as LegacyRangeInclusive};
+            use crate::range::{Range, RangeInclusive};
+            use crate::net::Ipv4Addr;
+
+            pub trait Step: Clone + PartialOrd {
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+
+            pub struct Ipv4Addr;
+            impl Ipv4Addr {
+                pub fn from_bits(bits: u32) -> Self { Self }
+                pub fn to_bits(&self) -> u32 { 0 }
+            }
+
+            pub struct Range<Idx> {
+                pub start: Idx,
+                pub end: Idx,
+            }
+
+            impl<A: Step> Range<A> {
+                pub fn spec_next(&mut self) -> Option<A> {
+                    if self.start < self.end {
+                        let _n = Step::forward_checked(self.start.clone(), 1)?;
+                    }
+                    None
+                }
+            }
+
+            pub enum ErrorData<C> {
+                Custom(C),
+                Empty,
+            }
+            pub struct Repr;
+            impl Repr {
+                pub fn into_data(&self) -> ErrorData<CustomOwner> { ErrorData::Empty }
+            }
+            pub struct CustomOwner;
+            pub struct Error { repr: Repr }
+            impl Error {
+                pub fn into_custom(&self) -> CustomOwner {
+                    let ErrorData::Custom(c) = self.repr.into_data() else { unreachable!() };
+                    c
+                }
+            }
+
+            pub fn char_max_bits() -> u32 {
+                char::MAX as u32
+            }
+
+            pub fn step_ipv4(start: Ipv4Addr, count: usize) -> Option<Ipv4Addr> {
+                u32::forward_checked(start.to_bits(), count).map(Ipv4Addr::from_bits)
+            }
+            """.trimIndent()
+        val collisionRs =
+            """
+            use crate::ops::range::Range;
+            pub fn make_collision_range<A>(s: A, e: A) -> crate::range::Range<A> {
+                Range { start: s, end: e }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.range.iter",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateStructFieldTypes = meta.structFieldTypes,
+                    crateCompanionExtensionSubpackages = meta.companionExtensionSubpackages,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                ),
+            )
+        val collisionKt =
+            translateRustSourceToKotlin(
+                recognizeRust(collisionRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.range.iter",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateStructFieldTypes = meta.structFieldTypes,
+                    crateCompanionExtensionSubpackages = meta.companionExtensionSubpackages,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                ),
+            )
+        assertContains(kt, "Step.forwardChecked(this.start.clone(), 1)")
+        assertFalse(kt.contains("UShort.forwardChecked"))
+        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<CustomOwner>).value;")
+        assertContains(kt, "Char.MAX_VALUE.code.toUInt()")
+        assertContains(kt, "UInt.forwardChecked(start.toBits(), count)?.let({ Ipv4Addr.fromBits(it) })")
+        assertContains(collisionKt, "io.github.kotlinmania.rustlang.core.range.Range(start = s, end = e)")
     }
 }

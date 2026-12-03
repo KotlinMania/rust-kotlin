@@ -1020,16 +1020,21 @@ private class CrateAbiSessionScanner(
                     pointerAliases.putScopedAndSimpleIfMissing(subpkg, simpleKt, it)
                 }
                 for ((sfKey, sfVal) in initialStructFieldTypes) {
+                    val simpleUnambiguous = symbolSubpackages[simpleKt].orEmpty().size <= 1
                     if (subpkg.isNotEmpty() && sfKey.startsWith("$subpkg.$targetKt.")) {
                         val fieldPart = sfKey.removePrefix("$subpkg.$targetKt.")
                         structFieldTypes.putIfMissing("$subpkg.$simpleKt.$fieldPart", sfVal)
-                        structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        if (simpleUnambiguous) {
+                            structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        }
                     } else if (sfKey.startsWith("$targetKt.") && '.' !in sfKey.removePrefix("$targetKt.")) {
                         val fieldPart = sfKey.removePrefix("$targetKt.")
                         if (subpkg.isNotEmpty()) {
                             structFieldTypes.putIfMissing("$subpkg.$simpleKt.$fieldPart", sfVal)
                         }
-                        structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        if (simpleUnambiguous) {
+                            structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        }
                     }
                 }
             }
@@ -1055,7 +1060,7 @@ private class CrateAbiSessionScanner(
                 if (decl.subpkg.isNotEmpty()) {
                     structFieldTypes["${decl.subpkg}.${decl.ktName}.${field.ktName}"] = recordedTy
                 }
-                if (symbolSubpackages[decl.ktName]?.size == 1 || "${decl.ktName}.${field.ktName}" !in structFieldTypes) {
+                if (symbolSubpackages[decl.ktName].orEmpty().size <= 1) {
                     structFieldTypes["${decl.ktName}.${field.ktName}"] = recordedTy
                 }
             }
@@ -1515,7 +1520,7 @@ private class CrateAbiSessionScanner(
                                     cOwnerKt in fileLocalOwners &&
                                     selfPathSegs.size == 1 &&
                                     selfAngleOnlyTypeParams &&
-                                    (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
+                                    (rawTrait == null || !hasExtraImplBounds || hasAnyReceiverlessInherentFn)
                             if (cOwnerKt != null && !attachesLocally && cOwnerKt !in implGenNames) {
                                 val explicitMethodRawNames = hashSetOf<String>()
                                 for (memberItem in item.items) {

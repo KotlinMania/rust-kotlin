@@ -1822,6 +1822,34 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
             return "{ ${trimmed.replace("::", ".")}<${hintParsed.first}, ${hintParsed.second}>(it) }"
         }
     }
+    if ("::" in trimmed && !trimmed.startsWith("::") && !trimmed.startsWith("{") && "->" !in trimmed) {
+        val ownerPart = trimmed.substringBefore("::").trim()
+        val methodPart = trimmed.substringAfter("::").trim()
+        if (ownerPart.isNotEmpty() &&
+            methodPart.isNotEmpty() &&
+            methodPart.all { it.isLetterOrDigit() || it == '_' } &&
+            methodPart.first().isLowerCase()
+        ) {
+            val ownerSimple = ownerPart.simpleKotlinTypeName()
+            if (ownerSimple.firstOrNull()?.isUpperCase() == true) {
+                val isInstanceMethod =
+                    methodPart in inspector.instanceMethodsByType[ownerSimple].orEmpty() ||
+                        scopedAbiKeysForRenderedType(ownerPart).any { "$it.$methodPart" in headerContext.crateInstanceMethodKeys } ||
+                        "$ownerSimple.$methodPart" in headerContext.crateInstanceMethodKeys
+                val isCompanionFn =
+                    !isInstanceMethod &&
+                        (
+                            scopedAbiKeysForRenderedType(ownerPart).any { "$it.$methodPart" in headerContext.crateFnReturnTypes } ||
+                                "$ownerSimple.$methodPart" in headerContext.crateFnReturnTypes ||
+                                "$ownerSimple.$methodPart" in headerContext.crateCompanionExtensionSubpackages ||
+                                methodPart in setOf("fromBits", "fromU8", "fromU16", "fromU32", "fromU64", "from", "tryFrom", "new", "newUnchecked")
+                        )
+                if (isCompanionFn) {
+                    return "{ $ownerPart.$methodPart(it) }"
+                }
+            }
+        }
+    }
     if (trimmed.startsWith("{") || "::" in trimmed || trimmed.startsWith("it ->") || "->" in trimmed) {
         return renderedArg
     }

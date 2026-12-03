@@ -771,7 +771,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
     val pathSegs = expr.path.segments
     val allSegStrings = pathSegs.toList().map { it.ident.toString() }
     val resolvedCrossTarget = resolveCrossModulePathTarget(allSegStrings, inTypePosition = true)
-    val ctorPath =
+    var ctorPath =
         if (resolvedCrossTarget != null) {
             val (resolvedCrossPkg, trailing) = resolvedCrossTarget
             val boundHead = bindOrQualifyResolvedCrossSymbol(resolvedCrossPkg)
@@ -831,6 +831,8 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                 if (existingPkg == null || existingPkg == targetPkg) {
                     importedSimpleNameToPkg[ctorBase] = targetPkg
                     extraTypePathImports += "import $targetPkg.$ctorBase"
+                } else {
+                    ctorPath = "$targetPkg.$ctorBase"
                 }
             }
         }
