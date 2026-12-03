@@ -3544,7 +3544,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "UShortArray(8)")
         assertContains(kt, "var current = Span(0, 0)")
         assertFalse(kt.contains("Span.default()"))
-        assertContains(kt, "matchVal[1] < 0x200u.toUShort()")
+        assertContains(kt, "segs[1] < 0x200u.toUShort()")
         assertContains(kt, "if (segment == 0u.toUShort())")
         assertContains(kt, "for (j in groups.indices)")
         assertContains(kt, "groups[j] =")
