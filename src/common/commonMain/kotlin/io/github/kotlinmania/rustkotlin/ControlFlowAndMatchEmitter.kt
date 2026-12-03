@@ -2337,12 +2337,13 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
                 ?.trim()
         if (resolvedScrutinee != null) {
             val visited = hashSetOf<String>()
-            repeat(6) {
-                val curParsed = resolvedScrutinee?.asKotlinRenderedType() ?: return@repeat
-                if (curParsed.typeArgs.size == effectiveArity && curParsed.typeArgs.none { it == "*" }) return@repeat
+            var steps = 0
+            while (steps++ < 6) {
+                val curParsed = resolvedScrutinee?.asKotlinRenderedType() ?: break
+                if (curParsed.typeArgs.size == effectiveArity && curParsed.typeArgs.none { arg -> arg == "*" }) break
                 val key = curParsed.simpleName
-                if (!visited.add(key)) return@repeat
-                val targetSyn = inspector.typeAliasTargets[key] ?: return@repeat
+                if (!visited.add(key)) break
+                val targetSyn = inspector.typeAliasTargets[key] ?: break
                 resolvedScrutinee = renderType(targetSyn, selfTypeName).removeSuffix("?").trim()
             }
         }
