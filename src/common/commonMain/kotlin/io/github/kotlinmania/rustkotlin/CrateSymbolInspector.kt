@@ -1352,8 +1352,8 @@ internal class CrateSymbolInspector(
                 if (constOwner != null) {
                     val rawConst = implItem.ident.toString().removePrefix("r#")
                     val ktConst = rustConstIdentToKotlin(rawConst)
-                    implConstTypesByOwner.putIfAbsent(constOwner to rawConst, implItem.ty)
-                    implConstTypesByOwner.putIfAbsent(constOwner to ktConst, implItem.ty)
+                    implConstTypesByOwner.getOrPut(constOwner to rawConst) { implItem.ty }
+                    implConstTypesByOwner.getOrPut(constOwner to ktConst) { implItem.ty }
                 }
             } else if (implItem is ImplItem.Macro && ownerName != null) {
                 val macName =
