@@ -54,10 +54,10 @@ private fun KotlinJ2KEmitter.inferUntypedOptionLocalTargetFromMatchAssign(
     var inferred: String? = null
     val visitor =
         object : Visit() {
-            override fun visitExprMatch(i: Expr.Match) {
+            override fun visitExprMatch(e: Expr.Match) {
                 if (inferred != null) return
-                if (singlePlainPathCleanIdent(i.expr) == raw) {
-                    for (arm in i.arms.toList()) {
+                if (singlePlainPathCleanIdent(e.expr) == raw) {
+                    for (arm in e.arms.toList()) {
                         val somePat = unwrapTransparentPat(arm.pat) as? Pat.TupleStruct ?: continue
                         if (!MatchPatternTraversal.isStdlibOptionVariantPath(somePat.path, "Some")) continue
                         val boundIdent =
@@ -81,7 +81,7 @@ private fun KotlinJ2KEmitter.inferUntypedOptionLocalTargetFromMatchAssign(
                         }
                     }
                 }
-                super.visitExprMatch(i)
+                super.visitExprMatch(e)
             }
         }
     for (stmt in remainingStmts) {
