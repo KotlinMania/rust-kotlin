@@ -3196,7 +3196,6 @@ class Round2AndWitnessLoweringTest {
             use crate::num::nonzero::NonZero;
             use crate::ops::Range;
             use crate::range::Range as NewRange;
-            pub struct NonZeroU8Inner;
             pub enum ErrorData<C> {
                 Custom(C),
                 Empty,
@@ -3220,7 +3219,7 @@ class Round2AndWitnessLoweringTest {
                     None
                 }
             }
-            impl Step for NonZero<u8, NonZeroU8Inner> {
+            impl Step for NonZero<u8> {
                 fn forward_checked(start: Self, count: usize) -> Option<Self> {
                     if start <= Self::MAX {
                         start.get().checked_add(count as u8).and_then(NonZero::new)
@@ -3258,12 +3257,13 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.checkedAdd")
         assertContains(kt, "UInt.forwardChecked(start1, count)")
         assertContains(kt, "res < 0xD800u")
         assertContains(kt, "Char.MAX_VALUE")
         assertContains(kt, "Char.MIN_VALUE")
         assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
-        assertContains(kt, "stepForwardCheckedNonZeroUByteNonZeroU8Inner(start, count)")
+        assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> tryVariant.value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))

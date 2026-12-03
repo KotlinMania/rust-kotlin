@@ -1102,7 +1102,7 @@ private class KotlinFileImportSynthesizer(
             }
         }
         synthesizeExperimentalBitwiseImports(bodyTokens, combinedExtraTypeImports)
-        synthesizeImportedTypeExtensionImports(bodyTokens, combinedExtraTypeImports)
+        synthesizeImportedTypeExtensionImports(bodyTokens, combinedExtraTypeImports, stdlibOverloadExtImports)
 
         extraImports.addAll(
             combinedExtraTypeImports.filter { imp ->
@@ -1265,6 +1265,7 @@ private class KotlinFileImportSynthesizer(
     private fun synthesizeImportedTypeExtensionImports(
         bodyTokens: KotlinCodeTokenIndex,
         combinedExtraTypeImports: MutableSet<String>,
+        stdlibOverloadExtImports: MutableSet<String>,
     ) {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val nsPrefixForExt = emitter.currentNamespacePrefix()
@@ -1272,10 +1273,9 @@ private class KotlinFileImportSynthesizer(
             if (symSimple.firstOrNull()?.isUpperCase() != true || symPkg == headerContext.packageName) continue
             if (symSimple == "NonZero" && symPkg == "$coreNs.num.nonzero") {
                 if (canSynthesizeSymbolImport("checkedAdd", symPkg) && bodyTokens.hasMemberCall("checkedAdd")) {
-                    combinedExtraTypeImports += "import $symPkg.checkedAdd"
-                }
-                if (canSynthesizeSymbolImport("compareTo", symPkg)) {
-                    combinedExtraTypeImports += "import $symPkg.compareTo"
+                    val imp = "import $symPkg.checkedAdd"
+                    stdlibOverloadExtImports += imp
+                    combinedExtraTypeImports += imp
                 }
             }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
@@ -1324,6 +1324,13 @@ private class KotlinFileImportSynthesizer(
         extraImports: MutableList<String>,
         bodyTokens: KotlinCodeTokenIndex,
     ) {
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        if (!headerContext.rawAbiMode &&
+            emitter.importedSimpleNameToPkg["NonZero"] == "$activeCoreNs.num.nonzero" &&
+            canSynthesizeSymbolImport("compareTo", "$activeCoreNs.num.nonzero")
+        ) {
+            extraImports += "import $activeCoreNs.num.nonzero.compareTo"
+        }
         val projNs = headerContext.projectNamespace.nonBlankNormalizedNs()
         val libcNs = FfiInteropCollector.resolveLibcNamespace(headerContext)
         if (libcNs != null &&
