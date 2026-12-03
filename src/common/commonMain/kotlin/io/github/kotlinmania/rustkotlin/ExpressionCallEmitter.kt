@@ -9,6 +9,7 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 
@@ -347,6 +348,7 @@ internal class CallLoweringContext(
             }
         val calleeParamPointerKinds = resolveCalleeParamPointerKinds(plainCalleeBase)
         val calleeParamSimpleTypes = resolveCalleeParamSimpleTypes(plainCalleeBase)
+        val callExpectedResultTy = savedParseTarget ?: emitter.currentEnclosingReturnRenderedType
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
                 val subsliceSpec =
@@ -385,7 +387,7 @@ internal class CallLoweringContext(
                             emitter.currentExpectedParseTargetType = null
                         }
                     }
-                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType)
+                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
                 }
             }
         } finally {
@@ -417,12 +419,80 @@ internal class CallLoweringContext(
         }
     }
 
+    private fun resolveClosureArgExpectationForCall(
+        argIdx: Int,
+        paramSynTy: SynType?,
+        rawCallSegs: List<String>,
+        callExpectedResultTy: String?,
+    ): Pair<Map<Int, String>, String?>? {
+        if (paramSynTy == null || rawCallSegs.isEmpty()) return null
+        val paramTp =
+            (unwrapSynType(paramSynTy) as? SynType.Path)
+                ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                ?.path
+                ?.lastKotlinTypeName()
+                ?: return null
+        val sig =
+            if (rawCallSegs.size == 1) {
+                val rawIdent = rawCallSegs[0]
+                val ktIdent = rustFunctionIdentToKotlin(rawIdent)
+                sameFileNestedItems(emitter.file.items)
+                    .filterIsInstance<Item.Fn>()
+                    .firstOrNull { !itemHasDocOnlyCfg(it) && (it.sig.cleanFnName() == rawIdent || rustFunctionIdentToKotlin(it.sig.cleanFnName()) == ktIdent) }
+                    ?.sig
+            } else {
+                val ownerRaw = rawCallSegs[rawCallSegs.size - 2]
+                val ownerKt = if (ownerRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(ownerRaw)
+                val methodKt = rustFunctionIdentToKotlin(rawCallSegs.last())
+                ownerKt?.let { emitter.resolveMethodSignatureForOwner(it, methodKt)?.second }
+            } ?: return null
+        val fnSubst =
+            emitter.extractFnTraitSubstitutions(
+                sig.generics.params.toList(),
+                sig.generics.whereClause,
+                selfTypeName,
+            )
+        val fnRendered = fnSubst[paramTp]?.trim() ?: return null
+        if (!fnRendered.startsWith("(") || ") ->" !in fnRendered) return null
+        val arrowIdx = fnRendered.lastIndexOf(") ->")
+        val paramsInner = fnRendered.substring(1, arrowIdx).trim()
+        val rawRet = fnRendered.substring(arrowIdx + 4).trim()
+        val paramMap =
+            if (paramsInner.isEmpty()) {
+                emptyMap()
+            } else {
+                KotlinTokenWalker.splitTopLevelCommaList(paramsInner).mapIndexed { i, t -> i to t.trim() }.toMap()
+            }
+        val expectedCallParsed = callExpectedResultTy?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+        val sigRetSyn = (sig.output as? ReturnType.TypeReturn)?.ty
+        val sigRetRendered =
+            sigRetSyn
+                ?.let { emitter.renderType(it, selfTypeName) }
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+        val substitutedRet =
+            if (expectedCallParsed != null &&
+                sigRetRendered != null &&
+                expectedCallParsed.headPath == sigRetRendered.headPath &&
+                sigRetRendered.arity == 1 &&
+                expectedCallParsed.arity == 1 &&
+                sigRetRendered.typeArgs.first().trim() == rawRet
+            ) {
+                expectedCallParsed.typeArgs.first().trim()
+            } else {
+                rawRet.takeIf { it.isNotEmpty() && it != "Unit" }
+            }
+        return paramMap to substitutedRet
+    }
+
     private fun renderGeneralCallArgument(
         argIdx: Int,
         argExpr: Expr,
         rawCallSegs: List<String>,
         expectedPointerKind: String? = null,
         expectedParamSimpleType: String? = null,
+        callExpectedResultTy: String? = null,
     ): String {
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
@@ -464,10 +534,28 @@ internal class CallLoweringContext(
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)
                 ?: primBinaryOpTarget
         emitter.currentExpectedParseTargetType = paramParseTarget
+        val closureExpectation =
+            if (unwrappedArg is Expr.Closure) {
+                resolveClosureArgExpectationForCall(argIdx, paramSynTy, rawCallSegs, callExpectedResultTy)
+            } else {
+                null
+            }
+        val prevClosureInferredParams = emitter.currentClosureInferredParamTypes
+        val prevClosureExpectedRet = emitter.currentClosureExpectedReturnType
         val renderedArg =
             try {
+                if (closureExpectation != null) {
+                    if (closureExpectation.first.isNotEmpty()) {
+                        emitter.currentClosureInferredParamTypes = closureExpectation.first
+                    }
+                    if (closureExpectation.second != null) {
+                        emitter.currentClosureExpectedReturnType = closureExpectation.second
+                    }
+                }
                 emitter.renderExpr(argExpr, indent, selfTypeName)
             } finally {
+                emitter.currentClosureInferredParamTypes = prevClosureInferredParams
+                emitter.currentClosureExpectedReturnType = prevClosureExpectedRet
                 emitter.currentExpectedParseTargetType = null
             }
         val requiredTrait = emitter.resolveCalleeRequiredTraitForArg(expr.func, argIdx, selfTypeName)
@@ -1046,7 +1134,13 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
                         ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
                         else -> null
                     }
-                if (ownerSub != null && ownerSub in extSubpkgs) ownerSub else extSubpkgs.singleOrNull()
+                if (ownerSub != null && ownerSub in extSubpkgs) {
+                    ownerSub
+                } else if (ownerSub != null && "$ownerSub.$ownerSimple.$methodPart" in headerContext.crateInstanceMethodKeys) {
+                    return
+                } else {
+                    extSubpkgs.singleOrNull()
+                }
             } else if (ownerSimple in inspector.declaredTypeNames) {
                 if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
             } else {
@@ -1097,6 +1191,38 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
             return it.toString()
         }
         val rawSegs = ctx.rawFuncPathSegs
+        if (ctx.nonUnitArgs.isEmpty() &&
+            rawSegs.lastOrNull() == "type_id" &&
+            "type_id" !in emitter.inspector.declaredTopLevelFnRawNames
+        ) {
+            val explicitTypes =
+                (
+                    ctx.plainFuncPath
+                        ?.path
+                        ?.segments
+                        ?.last()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { it.type }
+                    .orEmpty()
+            val isIntrinsicsTypeId =
+                "intrinsics" in rawSegs ||
+                    emitter.inspector.allUseItems.any { useItem ->
+                        val leaves = mutableListOf<UseLeaf>()
+                        collectUseLeaves(useItem.tree, emptyList(), leaves)
+                        leaves.any { leaf ->
+                            (leaf.alias ?: leaf.segments.lastOrNull()) == "type_id" && "intrinsics" in leaf.segments
+                        }
+                    }
+            if (explicitTypes.size == 1 && isIntrinsicsTypeId) {
+                val targetArg = emitter.renderType(explicitTypes[0], ctx.selfTypeName)
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.RustTypeId")
+                return "RustTypeId.of<$targetArg>()"
+            }
+        }
         if (ctx.nonUnitArgs.size == 1 && rawSegs.isNotEmpty()) {
             val leafFn = rawSegs.last()
             val isSliceSingleElemFn =

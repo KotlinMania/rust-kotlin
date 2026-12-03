@@ -1601,16 +1601,40 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         }
         if (rawMethod == "into" && args.isEmpty()) {
             val targetTy = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
-            val recvSimple = ctx.localOrInferredRecvTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
+            val recvRendered = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+            val recvSimple = recvRendered?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
             val targetSimple = targetTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-            if (targetSimple != null && recvSimple != null) {
+            if (targetSimple != null && recvSimple != null && targetTy != null && recvRendered != null) {
+                fun qualifyTypeHead(ty: String): String {
+                    val head = ty.headKotlinTypePath()
+                    if ('.' in head) return head
+                    val importedPkg = emitter.importedSimpleNameToPkg[head] ?: return head
+                    return "$importedPkg.$head"
+                }
+                val qualifiedRecvHead = qualifyTypeHead(recvRendered)
+                val qualifiedTargetHead = qualifyTypeHead(targetTy)
+                val rangeConvNames = setOf("Range", "RangeInclusive", "RangeFrom", "RangeToInclusive")
                 when {
-                    recvSimple == targetSimple && targetTy == ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim() ->
+                    recvSimple == targetSimple && qualifiedRecvHead == qualifiedTargetHead ->
                         return receiver
+                    recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
+                        val fnName = "from${recvSimple}T"
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.range.$fnName")
+                        return "$fnName(${ctx.recvAtom})"
+                    }
                     recvSimple == "CString" && targetSimple == "CStr" ->
                         return "${ctx.recvAtom}.asCStr()"
-                    emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ->
-                        return "$targetSimple.from(${ctx.recvAtom})"
+                    emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
+                        (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs -> {
+                        val targetHead = targetTy.headKotlinTypePath()
+                        val fromOwner =
+                            if ('.' in targetHead && targetSimple !in emitter.importedSimpleNameToPkg) {
+                                targetHead
+                            } else {
+                                targetSimple
+                            }
+                        return "$fromOwner.from(${ctx.recvAtom})"
+                    }
                 }
             }
         }

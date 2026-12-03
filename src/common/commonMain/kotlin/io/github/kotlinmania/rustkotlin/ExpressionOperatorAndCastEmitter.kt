@@ -672,14 +672,71 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 null -> Unit
             }
             if (!headerContext.rawAbiMode &&
-                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr") &&
-                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.simpleKotlinTypeName() == "NonNull"
+                inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName() in setOf("MutPtr", "ConstPtr")
             ) {
-                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")
-                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
-                val ptrExpr = renderExpr(inner, indent, selfTypeName)
-                return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
+                val targetFromExpected = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
+                if (targetFromExpected?.simpleKotlinTypeName() == "NonNull") {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.nonnull.NonNull")
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+                    val ptrExpr = renderExpr(inner, indent, selfTypeName)
+                    return "NonNull.newUnchecked(PrimitiveLayouts.mutPtrLayout(${activeCfgProfile.pointerWidth}L).readNative(($ptrExpr).rawAddress))"
+                }
+                fun extractCastTarget(ptrCallExpr: Expr): String? {
+                    val unwrapped = unwrapParenOrGroupExpr(ptrCallExpr) as? Expr.MethodCall ?: return null
+                    val method = unwrapped.method.toString().removePrefix("r#")
+                    val castCall =
+                        when {
+                            method in setOf("as_ptr", "as_mut_ptr") && unwrapped.args.isEmpty() ->
+                                unwrapParenOrGroupExpr(unwrapped.receiver) as? Expr.MethodCall
+                            else -> unwrapped
+                        } ?: return null
+                    if (castCall.method.toString().removePrefix("r#") != "cast") return null
+                    val typeArg =
+                        castCall.turbofish
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.singleOrNull()
+                            ?.type
+                            ?: return null
+                    return renderType(typeArg, selfTypeName).removeSuffix("?").trim().takeIf { it.isNotEmpty() }
+                }
+                val expectedOpaqueTarget =
+                    targetFromExpected?.takeIf { ty ->
+                        val head = ty.headKotlinTypePath().substringAfterLast('.')
+                        head.isNotEmpty() &&
+                            head !in
+                            setOf(
+                                "Unit",
+                                "Any",
+                                "Nothing",
+                                "MutPtr",
+                                "ConstPtr",
+                                "NonNull",
+                                "String",
+                                "CharSequence",
+                                "Result",
+                                "RustResult",
+                                "Option",
+                                "RustOption",
+                                "ErrorData",
+                                "Pair",
+                                "Triple",
+                                "List",
+                                "MutableList",
+                            ) &&
+                            ty !in KOTLIN_JVM_VALUE_TYPES &&
+                            resolveNumericKind(ty) == null &&
+                            mutableReferencePointeeType(ty) == null &&
+                            ty !in activeTypeParamNames
+                    }
+                val derefTarget = extractCastTarget(inner) ?: expectedOpaqueTarget
+                if (derefTarget != null) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                    return "rustDerefPtr<$derefTarget>(${renderExpr(inner, indent, selfTypeName)})"
+                }
             }
             borrowedPlaceLocalName(inner)?.let { return it }
             renderBorrowedPlace(inner, indent, selfTypeName)?.let { return it }
@@ -793,14 +850,23 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
         } else {
             if (local == null) {
                 val temporaryType = sourceInitializerType(place)
-                if (temporaryType != null && shouldUseAddressBackedMutableReference(temporaryType, selfTypeName)) {
-                    val layout = sourcePointerLayout(temporaryType, selfTypeName)
-                    if (layout != null) {
-                        val value = renderExpr(place, indent, selfTypeName)
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
-                        return "RustMutableReference(allocateNativeCell($value, $layout), $layout)"
+                val expectedMutRefPointee = mutableReferencePointeeType(currentExpectedParseTargetType)
+                val layout =
+                    when {
+                        temporaryType != null && shouldUseAddressBackedMutableReference(temporaryType, selfTypeName) ->
+                            sourcePointerLayout(temporaryType, selfTypeName)
+                        expectedMutRefPointee != null ->
+                            temporaryType?.let { sourcePointerLayout(it, selfTypeName) }
+                                ?: resolveNumericKind(expectedMutRefPointee)?.let {
+                                    layoutExprForNumericKind(it, coreNs, "$coreNs.mem", this)
+                                }
+                        else -> null
                     }
+                if (layout != null) {
+                    val value = renderExpr(place, indent, selfTypeName)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+                    return "RustMutableReference(allocateNativeCell($value, $layout), $layout)"
                 }
             }
             renderExpr(expr.expr, indent, selfTypeName)

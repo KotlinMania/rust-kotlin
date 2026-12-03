@@ -959,9 +959,20 @@ internal class TypePathLoweringContext(
         ) {
             return
         }
-        val bestSubpkg = emitter.resolveBestSubpackageForSymbol(ktBaseIdent) ?: return
-        val nsPrefix = emitter.currentNamespacePrefix() ?: return
-        val targetPkg = if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
+        val explicitBoundPkg =
+            emitter.scopeBuilder
+                .resolveModuleBinding(rawName)
+                ?.takeIf { !it.isModuleImport }
+                ?.importedPath
+                ?.substringBeforeLast('.', missingDelimiterValue = "")
+                ?.takeIf { it.isNotEmpty() }
+        val nsPrefix = emitter.currentNamespacePrefix()
+        val targetPkg =
+            explicitBoundPkg ?: run {
+                val bestSubpkg = emitter.resolveBestSubpackageForSymbol(ktBaseIdent) ?: return
+                if (nsPrefix == null) return
+                if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
+            }
         if (targetPkg.isEmpty() || targetPkg == emitter.headerContext.packageName) return
         val collidedPkg = emitter.importedSimpleNameToPkg[ktBaseIdent]
         if (collidedPkg != null && collidedPkg != targetPkg) {

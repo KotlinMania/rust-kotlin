@@ -2084,9 +2084,10 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
     }
     if (allMatches.isEmpty()) return null
     if (ownerSimple != null) {
+        val exactOwnerMatches = allMatches.filter { (_, _, implOwner) -> implOwner == ownerSimple }
         val ownerMatches =
-            allMatches.filter { (_, impl, implOwner) ->
-                implOwner == ownerSimple || impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
+            exactOwnerMatches.ifEmpty {
+                allMatches.filter { (_, impl, _) -> impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple }
             }
         if (ownerMatches.size == 1) return ownerMatches[0].first to ownerMatches[0].second.generics
         if (ownerMatches.size > 1) {
@@ -2146,8 +2147,30 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
             }
             else -> traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
         }
-    return sameFileTraitMatch
-        ?: ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
+    if (sameFileTraitMatch != null) return sameFileTraitMatch
+    if (ownerSimple != null) {
+        for (impl in sameFileNestedItems(file.items).filterIsInstance<Item.Impl>()) {
+            if (itemHasDocOnlyCfg(impl)) continue
+            val tPath = impl.traitPath?.path ?: continue
+            val implOwnerSimple = renderType(impl.selfType, selfTypeName = null).headKotlinTypePath().simpleKotlinTypeName()
+            if (implOwnerSimple != ownerSimple) continue
+            val traitKt = tPath.lastKotlinTypeName() ?: continue
+            val traitDecl = lookupDeclaredTraitAst(traitKt, tPath) ?: continue
+            val defaultFn =
+                traitDecl.items
+                    .filterIsInstance<TraitItem.Fn>()
+                    .firstOrNull {
+                        it.default != null &&
+                            !traitItemHasDocOnlyCfg(it) &&
+                            it.sig.hasSelfReceiver() &&
+                            it.sig.cleanFnName() == rawMethod
+                    }
+            if (defaultFn != null) {
+                return Triple(defaultFn.sig, defaultFn.default!!, impl.generics)
+            }
+        }
+    }
+    return ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
 }
 
 internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(

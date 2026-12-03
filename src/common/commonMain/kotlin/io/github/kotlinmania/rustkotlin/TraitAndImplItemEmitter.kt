@@ -669,6 +669,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                         if (implItem is ImplItem.AssocType) put(implItem.ident.toString(), implItem.ty)
                     }
                 }
+            val synthDefaults = synthesizeCalledNonSuperTraitDefaultFns(impl)
             try {
                 ImplBlockMemberEmitter(
                     emitter = this,
@@ -683,7 +684,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                     instanceSignatures = instanceSignatures,
                     companionMembers = companionMembers,
                     companionSignatures = companionSignatures,
-                ).emitItems(impl.items)
+                ).emitItems(impl.items + synthDefaults)
             } finally {
                 currentImplAssocTypes = prevAssocTypes
                 currentAttachedImplTraitPath = prevAttachedTraitPath
@@ -1412,6 +1413,69 @@ private fun mergeWhereClauses(baseWhereClause: String, extraClauses: List<String
     return if (merged.isEmpty()) "" else " where ${merged.joinToString(", ")}"
 }
 
+private fun KotlinJ2KEmitter.synthesizeCalledNonSuperTraitDefaultFns(impl: Item.Impl): List<ImplItem.Fn> {
+    val tPath = impl.traitPath?.path ?: return emptyList()
+    val traitKt = tPath.lastKotlinTypeName() ?: return emptyList()
+    if (traitKt in currentAttachedStructSuperTraitBaseNames) return emptyList()
+    val traitDecl = lookupDeclaredTraitAst(traitKt, tPath) ?: return emptyList()
+    val implementedRawNames =
+        impl.items
+            .filterIsInstance<ImplItem.Fn>()
+            .filterNot(::implItemHasDocOnlyCfg)
+            .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+    val defaultTraitFns =
+        traitDecl.items
+            .filterIsInstance<TraitItem.Fn>()
+            .filter {
+                it.default != null &&
+                    !traitItemHasDocOnlyCfg(it) &&
+                    it.sig.hasSelfReceiver() &&
+                    it.sig.cleanFnName() !in implementedRawNames
+            }.associateBy { it.sig.cleanFnName() }
+    if (defaultTraitFns.isEmpty()) return emptyList()
+
+    fun collectSelfCalls(block: Block, out: MutableSet<String>) {
+        val visitor =
+            object : Visit() {
+                override fun visitExprMethodCall(e: Expr.MethodCall) {
+                    val recv = unwrapParenOrGroupExpr(e.receiver)
+                    if (recv is Expr.Path && recv.qself == null && recv.path.isIdent("self")) {
+                        out += e.method.toString().removePrefix("r#")
+                    }
+                    super.visitExprMethodCall(e)
+                }
+            }
+        visitor.visitBlock(block)
+    }
+
+    val worklist = ArrayDeque<String>()
+    val initialCalls = linkedSetOf<String>()
+    for (m in impl.items.filterIsInstance<ImplItem.Fn>()) {
+        if (!implItemHasDocOnlyCfg(m)) collectSelfCalls(m.block, initialCalls)
+    }
+    worklist.addAll(initialCalls)
+    val neededRawNames = linkedSetOf<String>()
+    while (worklist.isNotEmpty()) {
+        val name = worklist.removeFirst()
+        val tFn = defaultTraitFns[name] ?: continue
+        if (!neededRawNames.add(name)) continue
+        val nested = linkedSetOf<String>()
+        collectSelfCalls(tFn.default!!, nested)
+        worklist.addAll(nested)
+    }
+    return defaultTraitFns.entries
+        .filter { it.key in neededRawNames }
+        .map { (_, tItem) ->
+            ImplItem.Fn(
+                attrs = tItem.attrs,
+                vis = Visibility.Inherited,
+                modifiers = tItem.modifiers,
+                sig = tItem.sig,
+                block = tItem.default!!,
+            )
+        }
+}
+
 private fun KotlinJ2KEmitter.findUnconstrainedBlanketTraitImplFnBlock(
     traitName: String,
     rawFnName: String,
@@ -1440,7 +1504,15 @@ private fun KotlinJ2KEmitter.findUnconstrainedBlanketTraitImplFnBlock(
             candidate.items
                 .filterIsInstance<ImplItem.Fn>()
                 .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawFnName }
-        if (matchedFn != null) return matchedFn.block
+        if (matchedFn != null) {
+            val tpName = singleTp.ident.cleanIdent()
+            if (synNodeMentionsRawIdent(tpName) { it.visitBlock(matchedFn.block) } ||
+                synNodeMentionsRawIdent("Self") { it.visitBlock(matchedFn.block) }
+            ) {
+                continue
+            }
+            return matchedFn.block
+        }
     }
     return null
 }

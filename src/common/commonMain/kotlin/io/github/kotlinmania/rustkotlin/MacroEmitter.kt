@@ -1221,15 +1221,18 @@ internal fun KotlinJ2KEmitter.isKnownIntegerBitmaskExpr(expr: Expr): Boolean =
             }
         is Expr.Path -> {
             val last = expr.path.lastCleanIdent()
+            val inferredTy = inferExprRenderedType(expr, null)?.removeSuffix("?")?.trim()
             last != null &&
                 last != "true" &&
                 last != "false" &&
+                last != "DEFAULT" &&
                 !last.startsWith("IS_") &&
                 !last.startsWith("HAS_") &&
                 !last.startsWith("NEEDS_") &&
                 !last.startsWith("CAN_") &&
                 !last.startsWith("ALLOW_") &&
-                inferExprRenderedType(expr, null)?.removeSuffix("?")?.trim() != "Boolean" &&
+                inferredTy != "Boolean" &&
+                (inferredTy == null || resolveNumericKind(inferredTy) != null) &&
                 (isScreamingSnakeIdent(last) || last in inspector.declaredConstNames)
         }
         else -> false
@@ -2350,6 +2353,13 @@ private class ExprPathResolutionEmitter(
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
+                if (enumKt == "Option" &&
+                    varKt == "None" &&
+                    !emitter.hasDeclaredOptionEnum() &&
+                    taggedOptionPayloadType(emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType) == null
+                ) {
+                    return "null"
+                }
                 if (enumKt.isNotEmpty() && emitter.isGenericUnitEnumVariant("$enumKt.$varKt")) return "$joined()"
             }
             return joined

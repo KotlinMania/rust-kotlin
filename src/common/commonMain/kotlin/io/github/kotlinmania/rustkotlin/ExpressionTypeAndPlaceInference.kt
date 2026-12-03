@@ -526,6 +526,7 @@ private class ExprTypeInferenceEngine(
             }
         }
         if (core is Expr.Call) {
+            if (inferCallType(core)?.trim()?.endsWith("?") == true) return true
             val fnPathExpr = emitter.unwrapParenOrGroupExpr(core.func) as? Expr.Path
             val fnPath = if (fnPathExpr != null && fnPathExpr.qself == null) fnPathExpr.path else null
             val segs = fnPath?.segments?.toList().orEmpty()
@@ -903,6 +904,12 @@ private class ExprTypeInferenceEngine(
         }
         val calleePath = expr.func as? Expr.Path
         val rawCalleeSegs = if (calleePath != null && calleePath.qself == null) calleePath.path.cleanIdentStrings() else emptyList()
+        if (rawCalleeSegs.takeLast(2) == listOf("ManuallyDrop", "new") &&
+            "ManuallyDrop" !in inspector.declaredTypeNames &&
+            expr.args.len() == 1
+        ) {
+            return emitter.inferExprRenderedType(expr.args.first()!!, selfTypeName)
+        }
         val isFromRawPartsCall =
             expr.args.len() == 2 &&
                 (
@@ -2372,6 +2379,11 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
                     entry.typedParams.getOrNull(argIdx)?.let { return it.patType.ty }
                 }
             }
+        }
+        val structKt = rustTypeIdentToKotlin(rawCalleeIdent)
+        val structFieldName = inspector.structFieldNamesByType[structKt]?.getOrNull(argIdx)
+        if (structFieldName != null) {
+            inspector.structFieldSynTypesByType[structKt]?.get(structFieldName)?.let { return it }
         }
         return null
     }

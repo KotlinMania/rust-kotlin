@@ -415,10 +415,11 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         unwrapped.args.isEmpty()
                 }
             val hasRangeElem = elems.any { unwrapParenOrGroupExpr(it) is Expr.Range }
+            val hasMutRefElem = elems.any { (unwrapParenOrGroupExpr(it) as? Expr.Reference)?.mutability != null }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem || hasMutRefElem) currentEnclosingReturnRenderedType else null
                 ).asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed

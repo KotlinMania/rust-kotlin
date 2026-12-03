@@ -3810,4 +3810,187 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "?.let({ p -> p <= limit }) == true")
         assertContains(kt, "limit.checkedSignedDiff(pos)!!")
     }
+
+    @Test
+    fun batch2ahBlanketTypeIdSipWriteU8OptionNoneCursorMutRefOsFunctionsDerefManuallyDropAndRangeInto() {
+        val crossHasher =
+            recognizeRust(
+                """
+                pub trait ExtHasher {
+                    fn finish(&self) -> u64;
+                    fn write(&mut self, bytes: &[u8]);
+                    fn write_u8(&mut self, i: u8) {
+                        self.write(&[i]);
+                    }
+                }
+                """.trimIndent(),
+            ).file.items.filterIsInstance<Item.Trait>().single()
+        CrateTraitAstRegistry.register("test-batch2ah-traits", mapOf("ExtHasher" to crossHasher))
+        val rs =
+            """
+            use crate::intrinsics::reflection::type_id;
+            use crate::ops::Range as OpsRange;
+
+            pub trait Any {
+                fn type_id(&self) -> TypeId;
+            }
+
+            impl<T: 'static + ?Sized> Any for T {
+                fn type_id(&self) -> TypeId {
+                    TypeId::of::<T>()
+                }
+            }
+
+            pub trait IsUnit {
+                const IS_UNIT: bool;
+            }
+
+            impl<T: ?Sized> IsUnit for T {
+                const IS_UNIT: bool = type_id::<Self>() == type_id::<()>();
+            }
+
+            pub struct State {
+                pub v0: u64,
+            }
+
+            pub trait Sip {
+                fn c_rounds(state: &mut State);
+            }
+
+            pub struct SipHasher13 {
+                hasher: Hasher<Sip13Rounds>,
+            }
+
+            pub struct Hasher<S: Sip> {
+                pub state: State,
+                marker: core::marker::PhantomData<S>,
+            }
+
+            impl<S: Sip> ExtHasher for Hasher<S> {
+                fn finish(&self) -> u64 {
+                    self.state.v0
+                }
+
+                fn write(&mut self, _msg: &[u8]) {
+                    S::c_rounds(&mut self.state);
+                }
+            }
+
+            impl<S: Sip> Hasher<S> {
+                pub fn write_str(&mut self, s: &str) {
+                    self.write(s.as_bytes());
+                    self.write_u8(0xff);
+                }
+            }
+
+            impl SipHasher13 {
+                pub fn write_str(&mut self, s: &str) {
+                    self.hasher.write_str(s);
+                }
+
+                pub fn check_none(&self) -> Option<()> {
+                    assert_failed(AssertKind::Eq, 1usize, 1usize, Option::None);
+                    None
+                }
+            }
+
+            pub struct Cursor<T> {
+                inner: T,
+                pos: u64,
+            }
+
+            impl<T> Cursor<T> {
+                pub const fn into_parts_mut(&mut self) -> (&mut u64, &mut T) {
+                    (&mut self.pos, &mut self.inner)
+                }
+            }
+
+            pub struct OsFunctions;
+
+            impl OsFunctions {
+                pub const DEFAULT: Self = OsFunctions;
+            }
+
+            pub fn os_ptr_cast_and_deref(slot: *mut OsFunctions) -> OsFunctions {
+                let _p: *mut core::ffi::c_void = &OsFunctions::DEFAULT as *const _ as *mut _;
+                unsafe { &*slot }
+            }
+
+            pub struct Custom;
+            pub struct CustomOwner;
+            pub struct SimpleMessage;
+            pub enum ErrorData<C> {
+                Custom(C),
+                SimpleMessage(SimpleMessage),
+            }
+
+            pub struct Repr(*mut u8, ());
+
+            impl Repr {
+                pub fn data(&self) -> ErrorData<&Custom> {
+                    unsafe { decode_repr(self.0, |c| &*c) }
+                }
+
+                pub fn into_data(self) -> ErrorData<CustomOwner> {
+                    let this = core::mem::ManuallyDrop::new(self);
+                    unsafe { decode_repr(this.0, |_| CustomOwner) }
+                }
+            }
+
+            unsafe fn decode_repr<C, F>(ptr: *mut u8, make_custom: F) -> ErrorData<C>
+            where
+                F: FnOnce(*mut Custom) -> C,
+            {
+                ErrorData::Custom(make_custom(ptr.cast()))
+            }
+
+            pub fn simple_msg_deref(ptr: *mut u8) -> ErrorData<SimpleMessage> {
+                unsafe { ErrorData::SimpleMessage(&*ptr.cast::<SimpleMessage>().as_ptr()) }
+            }
+
+            pub fn range_bound_user() -> OpsRange<u8> {
+                OpsRange { start: 0, end: 1 }
+            }
+
+            pub fn error_from_kind(flag: bool) -> core::result::Result<(), io::error::Error> {
+                if !flag {
+                    return Err(io::error::ErrorKind::InvalidInput.into());
+                }
+                Ok(())
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.util",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "ExtHasher" to listOf("hash"),
+                            "Range" to listOf("ops.range", "range"),
+                            "Error" to listOf("io.error"),
+                            "ErrorKind" to listOf("io.error"),
+                        ),
+                    crateSubpackageRawLeafNames = mapOf("ops" to "ops", "ops.range" to "range", "range" to "range", "io.error" to "error"),
+                    crateTraitAstRegistryKey = "test-batch2ah-traits",
+                    crateFromImplPairs = setOf("Error" to "ErrorKind"),
+                ),
+            )
+        assertFalse(kt.contains("public fun typeId(): TypeId = RustTypeId.of<T>()"))
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.RustTypeId")
+        assertContains(kt, "RustTypeId.of<Any>() == RustTypeId.of<Unit>()")
+        assertContains(kt, "this.hasher.writeStr(s, { wArg0 -> Sip13Rounds.cRounds(wArg0) })")
+        assertContains(kt, "public open fun writeU8(i: UByte, cRoundsSFn: (State) -> Unit)")
+        assertContains(kt, "assertFailed(AssertKind.Eq, 1, 1, null)")
+        assertContains(kt, "Pair(RustMutableReference(allocateNativeCell(this.pos, PrimitiveLayouts.U64), PrimitiveLayouts.U64), this.inner)")
+        assertContains(kt, "constPtrFromRustCast(OsFunctions.DEFAULT)")
+        assertContains(kt, "rustDerefPtr<OsFunctions>(")
+        assertContains(kt, "rustDerefPtr<Custom>(c)")
+        assertContains(kt, "thisRef.field0")
+        assertContains(kt, "ErrorData.SimpleMessage(rustDerefPtr<SimpleMessage>(ptr.cast().asPtr()))")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
+        assertContains(kt, "Error.from(ErrorKind.InvalidInput)")
+    }
 }
