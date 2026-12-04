@@ -1596,9 +1596,9 @@ private class StructDeclarationEmitter(
         val mIndent = "$indent    "
         val openMod = if (useFinalAbiLayout) "" else "open "
         if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "append")) {
-            extraMembers += "${mIndent}public override fun append(csq: CharSequence?): Appendable { this.writeStr(csq?.toString() ?: \"null\"); return this }"
-            extraMembers += "${mIndent}public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable { this.writeStr((csq ?: \"null\").subSequence(start, end).toString()); return this }"
-            extraMembers += "${mIndent}public override fun append(c: Char): Appendable { this.writeStr(c.toString()); return this }"
+            extraMembers += "${mIndent}public override fun append(value: CharSequence?): Appendable { this.writeStr(value?.toString() ?: \"null\"); return this }"
+            extraMembers += "${mIndent}public override fun append(value: CharSequence?, startIndex: Int, endIndex: Int): Appendable { this.writeStr((value ?: \"null\").subSequence(startIndex, endIndex).toString()); return this }"
+            extraMembers += "${mIndent}public override fun append(value: Char): Appendable { this.writeStr(value.toString()); return this }"
         }
         if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeFmt")) {
             val isRustLangTagged =
