@@ -1156,12 +1156,14 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         isTraitAssocCovariantWithSupertraits(item, assocKt, rawAssoc)
                 if (isCovariant) "out $assocKt" else assocKt
             }
+        val starProjectableSelfBound =
+            selfParamName != null && requiresSelfTraitBound && isStarProjectableSelfBoundTrait(traitName, item)
         val selfParamDecl =
-            if (selfParamName != null && requiresSelfTraitBound) {
+            if (selfParamName != null && requiresSelfTraitBound && !starProjectableSelfBound) {
                 val bareBoundArgs =
                     buildList {
                         addAll(collectGenericTypeParamNames(item.generics))
-                        add(if (isStarProjectableSelfBoundTrait(traitName, item)) "*" else selfParamName)
+                        add(selfParamName)
                         addAll(assocTypeNames)
                     }
                 "$selfParamName : $traitName<${bareBoundArgs.joinToString(", ")}>"
@@ -1325,10 +1327,27 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                                 allowExpressionBody = true,
                                             )
                                         }
+                                    val companionSelfBoundDecl =
+                                        if (starProjectableSelfBound) {
+                                            val companionStarArgs =
+                                                buildList {
+                                                    addAll(collectGenericTypeParamNames(item.generics))
+                                                    add("*")
+                                                    addAll(assocTypeNames)
+                                                }
+                                            "$selfParamName : $traitName<${companionStarArgs.joinToString(", ")}>"
+                                        } else {
+                                            null
+                                        }
                                     val liftedParams =
                                         combinedTraitParams
-                                            .map { it.removePrefix("out ").trim() }
-                                            .filter { it.isNotEmpty() }
+                                            .map { paramDecl ->
+                                                if (companionSelfBoundDecl != null && paramDecl == selfParamDecl) {
+                                                    companionSelfBoundDecl
+                                                } else {
+                                                    paramDecl.removePrefix("out ").trim()
+                                                }
+                                            }.filter { it.isNotEmpty() }
                                     val companionSigHeader =
                                         when {
                                             liftedParams.isEmpty() -> sigHeader

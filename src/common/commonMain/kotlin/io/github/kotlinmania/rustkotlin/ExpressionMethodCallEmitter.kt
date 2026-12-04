@@ -2419,7 +2419,33 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             when {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
                 derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$typeArgs($args)"
-                else -> "$receiver.$method$typeArgs($args)"
+                else -> {
+                    val enclTrait = emitter.currentEnclosingTraitDecl
+                    val enclName = enclTrait?.ident?.toString()?.let(::rustTypeIdentToKotlin)
+                    val recvTrimmed = receiver.trim()
+                    val recvCleanTy =
+                        (emitter.currentTypedLocals[recvTrimmed] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    if (emitter.inTraitDefaultMethodBody &&
+                        emitter.currentTraitSelfTypeParam != null &&
+                        recvTrimmed != "this" &&
+                        rawMethod in emitter.currentTraitMethodRawNames &&
+                        enclTrait != null &&
+                        enclName != null &&
+                        emitter.isStarProjectableSelfBoundTrait(enclName, enclTrait) &&
+                        recvCleanTy == emitter.currentTraitSelfTypeParam
+                    ) {
+                        val starArity =
+                            1 +
+                                enclTrait.generics.params
+                                    .toList()
+                                    .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
+                        "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$typeArgs($args)"
+                    } else {
+                        "$receiver.$method$typeArgs($args)"
+                    }
+                }
             }
         }
     val finalMethodCall = if (method == "zip") "($callRendered)" else callRendered

@@ -2757,9 +2757,12 @@ internal fun KotlinJ2KEmitter.castTraitDefaultThisToSelfIfNeeded(
     val expSimple = cleanExp.simpleKotlinTypeName()
     val enclosingTraitName = currentEnclosingTraitDecl?.ident?.toString()?.let(::rustTypeIdentToKotlin)
     if (enclosingTraitName != null && expSimple == enclosingTraitName) return renderedExpr
+    val starProjectableEnclosing =
+        enclosingTraitName != null && isStarProjectableSelfBoundTrait(enclosingTraitName, currentEnclosingTraitDecl)
     val matchesSelf = cleanExp == selfTp || cleanExp == "Self"
     val isTypeParamLike =
         allowTypeParamTarget &&
+            !starProjectableEnclosing &&
             expSimple.isNotEmpty() &&
             expSimple[0].isUpperCase() &&
             expSimple !in inspector.declaredTypeNames &&
