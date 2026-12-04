@@ -934,6 +934,7 @@ internal data class SwiftSafeFieldSpec(
     val leadingHeader: String,
     val docPrefix: String,
     val isConcreteGenericForSwift: Boolean,
+    val jvmAccessorAnnotations: String = "",
 ) {
     val ctorParamKey: String
         get() = if (vis == "public " && isConcreteGenericForSwift) "${name}CtorArg" else name
@@ -1083,10 +1084,12 @@ private fun KotlinJ2KEmitter.populateSwiftSafeCtorAndDataMethods(
     for (spec in specs) {
         if (spec.vis == "public " && spec.isConcreteGenericForSwift) {
             ctorParams += "${spec.name}CtorArg: ${spec.renderedType}"
+            val jvmAnnotPrefix = if (spec.jvmAccessorAnnotations.isNotEmpty()) "${spec.jvmAccessorAnnotations.trimEnd()}\n$indent    " else ""
             swiftSafePropsOut +=
-                "${spec.leadingHeader}$indent    public var ${spec.name}: ${spec.renderedType} = ${spec.name}CtorArg\n$indent        internal set"
+                "${spec.leadingHeader}$indent    ${jvmAnnotPrefix}public var ${spec.name}: ${spec.renderedType} = ${spec.name}CtorArg\n$indent        internal set"
         } else {
-            ctorParams += "${spec.docPrefix}${spec.vis}var ${spec.name}: ${spec.renderedType}"
+            val jvmAnnot = spec.jvmAccessorAnnotations
+            ctorParams += "${spec.docPrefix}$jvmAnnot${spec.vis}var ${spec.name}: ${spec.renderedType}"
         }
     }
     if (specs.isNotEmpty() && specs.all { it.defaultExpr != null }) {
@@ -1186,13 +1189,22 @@ private abstract class NominalTypeDeclarationEmitter(
     ) {
         val defaultSuffix = defExpr?.let { " = $it" }.orEmpty()
         val isConcreteGen = isFieldConcreteGeneric(fType)
-        ctorParams += "$docPrefix${fVis}var $fName: $fType$defaultSuffix"
+        val instanceMethods = emitter.inspector.instanceMethodsByType[typeName].orEmpty()
+        val capName = fName.replaceFirstChar { it.uppercaseChar() }
+        val hasGetConflict = "get$capName" in instanceMethods
+        val hasSetConflict = "set$capName" in instanceMethods && !(fVis == "public " && isConcreteGen)
+        val jvmAccessorAnnotations =
+            buildString {
+                if (hasGetConflict) append("@get:kotlin.jvm.JvmName(\"${fName}Field\") ")
+                if (hasSetConflict) append("@set:kotlin.jvm.JvmName(\"assign${capName}Field\") ")
+            }
+        ctorParams += "$docPrefix$jvmAccessorAnnotations${fVis}var $fName: $fType$defaultSuffix"
         if (recordBodyPropertyAndNameType) {
             val setterLine = if (fVis == "public " && isConcreteGen) "\n$indent        internal set" else ""
-            bodyFieldProps += "$combinedHeader$indent    ${fVis}var $fName: $fType$defaultSuffix$setterLine"
+            bodyFieldProps += "$combinedHeader$indent    $jvmAccessorAnnotations${fVis}var $fName: $fType$defaultSuffix$setterLine"
             fieldNameAndTypes += fName to fType
         }
-        fieldSpecs += SwiftSafeFieldSpec(fName, fType, fVis, defExpr, combinedHeader, docPrefix, isConcreteGen)
+        fieldSpecs += SwiftSafeFieldSpec(fName, fType, fVis, defExpr, combinedHeader, docPrefix, isConcreteGen, jvmAccessorAnnotations)
     }
 
     protected fun renderFieldTypeWithCallbackHint(

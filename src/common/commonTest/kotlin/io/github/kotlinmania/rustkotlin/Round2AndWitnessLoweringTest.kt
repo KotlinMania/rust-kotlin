@@ -4499,4 +4499,70 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "return code")
         assertTrue("code.toInt()" !in kt)
     }
+
+    @Test
+    fun `batch2amJvmPlatformDeclarationClashLowering annotates colliding accessors and deduplicates erased fn overloads`() {
+        val rustSource =
+            """
+            pub trait Step {}
+            pub trait TrustedStep: Step {}
+            pub trait Try {}
+            pub struct RangeInclusive<Idx> { pub start: Idx, pub end: Idx }
+
+            pub trait RangeInclusiveIteratorImpl {
+                type Item;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try;
+            }
+
+            impl<A: Step> RangeInclusiveIteratorImpl for RangeInclusive<A> {
+                type Item = A;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, A) -> R,
+                    R: Try,
+                {
+                    loop {}
+                }
+            }
+
+            impl<T: TrustedStep> RangeInclusiveIteratorImpl for RangeInclusive<T> {
+                type Item = T;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, T) -> R,
+                    R: Try,
+                {
+                    loop {}
+                }
+            }
+
+            pub struct SocketAddrV4 {
+                pub ip: u32,
+                pub port: u16,
+                pub vtable: u64,
+            }
+            impl SocketAddrV4 {
+                pub fn set_ip(&mut self, new_ip: u32) { self.ip = new_ip; }
+                pub fn set_port(&mut self, new_port: u16) { self.port = new_port; }
+                pub fn get_vtable(&self) -> u64 { self.vtable }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rustSource),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2am",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertContains(kt, "@set:kotlin.jvm.JvmName(\"assignIpField\")")
+        assertContains(kt, "@set:kotlin.jvm.JvmName(\"assignPortField\")")
+        assertContains(kt, "@get:kotlin.jvm.JvmName(\"vtableField\")")
+        assertTrue(Regex("""\bfun\b[^{]*\bspecTryFold\(""").findAll(kt.substringAfter("public interface RangeInclusiveIteratorImpl")).count() == 1)
+    }
 }

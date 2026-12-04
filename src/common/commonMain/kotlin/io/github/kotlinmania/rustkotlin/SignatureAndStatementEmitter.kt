@@ -4153,7 +4153,77 @@ internal fun KotlinJ2KEmitter.computeReceiverSignatureKey(receiverPrefix: String
             receiverPrefix.removeSuffix(".").headKotlinTypePath() + "."
     }
 
+private fun erasedFunctionTypeSignatureKey(renderedType: String): String? {
+    var cur = renderedType.trim()
+    var nullable = false
+    if (cur.endsWith("?")) {
+        val inner = cur.dropLast(1).trim()
+        if (inner.startsWith("(") && inner.endsWith(")")) {
+            cur = inner.substring(1, inner.length - 1).trim()
+            nullable = true
+        } else {
+            return null
+        }
+    }
+    var parenDepth = 0
+    var bracketDepth = 0
+    var angleDepth = 0
+    var arrowIdx = -1
+    var i = 0
+    while (i + 1 < cur.length) {
+        when (cur[i]) {
+            '(' -> parenDepth++
+            ')' -> parenDepth = (parenDepth - 1).coerceAtLeast(0)
+            '[' -> bracketDepth++
+            ']' -> bracketDepth = (bracketDepth - 1).coerceAtLeast(0)
+            '<' -> angleDepth++
+            '>' -> angleDepth = (angleDepth - 1).coerceAtLeast(0)
+            '-' ->
+                if (parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 && cur[i + 1] == '>') {
+                    arrowIdx = i
+                    break
+                }
+        }
+        i++
+    }
+    if (arrowIdx <= 0) return null
+    val lhs = cur.substring(0, arrowIdx).trim()
+    if (!lhs.endsWith(")")) return null
+    val openParenIdx =
+        run {
+            var depth = 0
+            var found = -1
+            for (idx in lhs.lastIndex downTo 0) {
+                when (lhs[idx]) {
+                    ')' -> depth++
+                    '(' -> {
+                        depth--
+                        if (depth == 0) {
+                            found = idx
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+    if (openParenIdx < 0) return null
+    val hasReceiver =
+        if (openParenIdx == 0) {
+            false
+        } else if (lhs.substring(0, openParenIdx).trim().endsWith(".")) {
+            true
+        } else {
+            return null
+        }
+    val paramsInner = lhs.substring(openParenIdx + 1, lhs.lastIndex).trim()
+    val paramCount = if (paramsInner.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(paramsInner).size
+    val totalArity = paramCount + if (hasReceiver) 1 else 0
+    return if (nullable) "Function$totalArity?" else "Function$totalArity"
+}
+
 internal fun KotlinJ2KEmitter.eraseTypeForSignatureKey(renderedType: String): String {
+    erasedFunctionTypeSignatureKey(renderedType)?.let { return it }
     val parsed = renderedType.asKotlinRenderedType() ?: return renderedType
     val base = parsed.headPath
     if (base in activeTypeParamNames) return "*"
