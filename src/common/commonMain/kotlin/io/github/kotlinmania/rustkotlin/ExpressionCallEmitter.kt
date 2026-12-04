@@ -152,6 +152,70 @@ internal class CallLoweringContext(
                 }
             }
         }
+        if (rawArgs.isNotEmpty() && '.' in plainCalleeBase && methodKt.isNotEmpty()) {
+            val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.').trim()
+            val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            if (arg0Ty == null || arg0Ty !in COMPANION_CAPABLE_VALUE_TYPES) {
+                val traitDecl = emitter.lookupDeclaredTraitAst(ownerSimple)
+                val matchesTraitSelfFirst =
+                    if (traitDecl != null && emitter.isSelfParameterizedTraitName(ownerSimple)) {
+                        traitDecl.items.any { tItem ->
+                            if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || tItem.sig.hasSelfReceiver()) {
+                                false
+                            } else {
+                                val inputs = tItem.sig.inputs.toList()
+                                val firstTyped = inputs.firstOrNull() as? FnArg.Typed
+                                val unwrappedFirst =
+                                    firstTyped?.patType?.ty?.let { ty ->
+                                        var cur: SynType = ty
+                                        while (true) {
+                                            cur =
+                                                when (cur) {
+                                                    is SynType.Group -> cur.elem
+                                                    is SynType.Paren -> cur.elem
+                                                    is SynType.Reference -> cur.elem
+                                                    else -> break
+                                                }
+                                        }
+                                        cur
+                                    }
+                                rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodKt &&
+                                    inputs.size == rawArgList.size &&
+                                    (unwrappedFirst as? SynType.Path)
+                                        ?.takeIf { it.qself == null }
+                                        ?.path
+                                        ?.singleSegment()
+                                        ?.cleanIdent() == "Self"
+                            }
+                        }
+                    } else {
+                        traitDecl == null &&
+                            ownerSimple == "Step" &&
+                            arg0Ty != null &&
+                            arg0Ty in emitter.activeTypeParamNames &&
+                            ownerSimple in emitter.currentTypeParamTraitBounds[arg0Ty].orEmpty()
+                    }
+                if (matchesTraitSelfFirst) {
+                    val arg0Rendered = rawArgList[0].trim()
+                    val restArgs = rawArgList.drop(1)
+                    val methodPart = calleeShape.memberName + calleeShape.typeArgsSuffix
+                    val isSimpleSideEffectFree =
+                        KotlinTokenWalker(arg0Rendered).isSingleSimpleIdentifierOrThis() ||
+                            (
+                                arg0Rendered.startsWith("this.") &&
+                                    KotlinTokenWalker(arg0Rendered.removePrefix("this.")).isSingleSimpleIdentifierOrThis()
+                            )
+                    if (isSimpleSideEffectFree) {
+                        val restSuffix = if (restArgs.isEmpty()) "" else ", ${restArgs.joinToString(", ")}"
+                        return "$arg0Rendered.$methodPart($arg0Rendered$restSuffix)"
+                    }
+                    val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], arg0Rendered)) arg0Rendered else "($arg0Rendered)"
+                    val recvTmp = "traitRecv${emitter.closureLabelCounter++}"
+                    val callArgs = (listOf(recvTmp) + restArgs).joinToString(", ")
+                    return "$recvAtom.let { $recvTmp -> $recvTmp.$methodPart($callArgs) }"
+                }
+            }
+        }
 
         val renderedArgList =
             if (emitter.inTraitDefaultMethodBody && emitter.currentTraitSelfTypeParam != null && rawArgList.any { it.trim() == "this" }) {

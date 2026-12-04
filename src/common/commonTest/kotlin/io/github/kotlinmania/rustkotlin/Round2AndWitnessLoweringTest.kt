@@ -3133,7 +3133,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "PrimitiveLayouts.U8")
         assertContains(kt, "NonNull.newUnchecked(p)")
         assertContains(kt, "AtomicPtr.new(f)")
-        assertContains(kt, "public fun <T : Step<T>> forwardChecked(start: T, count: Int): T? = start.forwardChecked(start, count)")
+        assertFalse(kt.contains("public fun <T : Step<T>>"))
+        assertContains(kt, "public fun forwardChecked(start: T, count: Int): T?")
         assertContains(kt, "val a = stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "return stepForwardCheckedNonZeroUByte(start, count)")
     }
@@ -3371,7 +3372,8 @@ class Round2AndWitnessLoweringTest {
                     crateSymbolSubpackages = meta.symbolSubpackages,
                 ),
             )
-        assertContains(kt, "Step.forwardChecked(this.start.clone(), 1)")
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
+        assertFalse(kt.contains("Step.forwardChecked(this.start.clone(), 1)"))
         assertFalse(kt.contains("UShort.forwardChecked"))
         assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<CustomOwner>).value;")
         assertContains(kt, "Char.MAX_VALUE.code.toUInt()")
@@ -3654,9 +3656,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "(end - start).toUByte()")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ascii.asciichar.asStr")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.hash.sip.finish"))
-        assertContains(kt, "public interface Hash<T : Hash<T>>")
+        assertContains(kt, "public interface Hash<T : Hash<*>>")
         assertContains(kt, "public companion object")
-        assertContains(kt, "public fun <T : Hash<T>, H : Hasher> hashSlice")
+        assertContains(kt, "public fun <T : Hash<*>, H : Hasher> hashSlice")
         assertContains(kt, "where Hasher : io.github.kotlinmania.rustlang.core.hash.Hasher")
     }
 
@@ -4564,5 +4566,93 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "@set:kotlin.jvm.JvmName(\"assignPortField\")")
         assertContains(kt, "@get:kotlin.jvm.JvmName(\"vtableField\")")
         assertTrue(Regex("""\bfun\b[^{]*\bspecTryFold\(""").findAll(kt.substringAfter("public interface RangeInclusiveIteratorImpl")).count() == 1)
+    }
+
+    @Test
+    fun batch2anDetektDestructuringAndSwiftExportNonRecursiveBounds() {
+        val rs =
+            """
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+            }
+            pub trait Hash {
+                fn hash<H: Hasher>(&self, state: &mut H);
+                fn hash_slice<H: Hasher>(data: &[Self], state: &mut H) where Self: Sized {
+                    for piece in data {
+                        piece.hash(state);
+                    }
+                }
+            }
+            pub fn hash_one<T: Hash>(x: &T, s: &mut impl Hasher) {
+                x.hash(s);
+            }
+
+            pub trait Write {
+                fn write(&mut self, buf: &[u8]) -> usize;
+                fn flush(&mut self);
+                fn write_fmt(&mut self, args: u32) {
+                    default_write_fmt(self, args);
+                }
+                fn by_ref(&mut self) -> &mut Self {
+                    self
+                }
+            }
+            pub fn default_write_fmt<W: Write + ?Sized>(this: &mut W, _args: u32) {
+                this.flush();
+            }
+
+            pub trait Step: PartialOrd + Clone {
+                fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>);
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+            pub struct Range<Idx> {
+                pub start: Idx,
+                pub end: Idx,
+            }
+            impl<A: Step> Range<A> {
+                pub fn count_steps(&self) -> usize {
+                    Step::steps_between(&self.start, &self.end).0
+                }
+                pub fn advance_one(&mut self) -> Option<A> {
+                    Step::forward_checked(self.start.clone(), 1)
+                }
+            }
+
+            pub fn tuple_destructure_four(t: (u8, u8, u8, u8)) -> u8 {
+                let (a, b, c, d) = t;
+                a + b + c + d
+            }
+            pub fn generic_tuple_destructure_four<A, B, C, D>(t: (A, B, C, D)) -> A {
+                let (a, _b, _c, _d) = t;
+                a
+            }
+            pub fn slice_destructure_four(s: &[u8]) -> u8 {
+                if let [a, b, c, d] = *s {
+                    a + b + c + d
+                } else {
+                    0
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2an",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertFalse(kt.contains("val (a, b, c, d) ="))
+        assertFalse(kt.contains("val (a, _b, _c, _d) ="))
+        assertContains(kt, "public interface Hash<T : Hash<*>>")
+        assertContains(kt, "public fun <T : Hash<*>, H : Hasher> hashSlice")
+        assertContains(kt, "public fun <T : Hash<*>> hashOne")
+        assertContains(kt, "public interface Write<T : Write<*>>")
+        assertContains(kt, "public fun <W : Write<*>> defaultWriteFmt")
+        assertFalse(kt.contains("public fun <T : Step<T>>"))
+        assertContains(kt, "this.start.stepsBetween(this.start, this.end)")
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
     }
 }

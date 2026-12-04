@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
@@ -15,6 +16,7 @@ import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -888,7 +890,7 @@ internal class TypePathLoweringContext(
 
         return when (val args = lastSeg.arguments) {
             is PathArguments.None ->
-                renderUnparameterizedPathArgs(mappedBase, ktBaseIdent, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
+                renderUnparameterizedPathArgs(mappedBase, ktBaseIdent, traitDecl, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
             is PathArguments.AngleBracketed ->
                 renderAngleBracketedPathArgs(args, mappedBase, ktBaseIdent, coreNs, traitDecl, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
             is PathArguments.Parenthesized -> {
@@ -1008,6 +1010,7 @@ internal class TypePathLoweringContext(
     private fun renderUnparameterizedPathArgs(
         mappedBase: String,
         ktBaseIdent: String,
+        traitDecl: Item.Trait?,
         isExternalCoreOps: Boolean,
         opsDefaultRhs: String,
         bounded: String?,
@@ -1032,7 +1035,10 @@ internal class TypePathLoweringContext(
             buildList {
                 addAll(defaultedParams)
                 if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
-                    add(bounded)
+                    val useStarSelf =
+                        bounded in emitter.activeTypeParamNames &&
+                            emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
+                    add(if (useStarSelf) "*" else bounded)
                 } else if (bounded == null &&
                     !emitter.suppressTraitAssocPlaceholders &&
                     emitter.isSelfParameterizedTraitName(ktBaseIdent) &&
@@ -1110,7 +1116,10 @@ internal class TypePathLoweringContext(
                 buildList {
                     addAll(explicitPositionalArgs)
                     if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
-                        add(bounded)
+                        val useStarSelf =
+                            bounded in emitter.activeTypeParamNames &&
+                                emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
+                        add(if (useStarSelf) "*" else bounded)
                     }
                     addAll(finalAssocs)
                     addAll(emitter.sourceAssociatedArguments(path, selfTypeName))
@@ -2486,6 +2495,46 @@ internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolea
             val selfKt = renderType(implItem.selfType, selfTypeName = null).removeSuffix("?").trim()
             selfKt in KOTLIN_JVM_VALUE_TYPES || resolveNumericKind(selfKt) != null
         }
+}
+
+internal fun KotlinJ2KEmitter.isStarProjectableSelfBoundTrait(
+    ktTrait: String,
+    resolvedDecl: Item.Trait?,
+    visited: MutableSet<String> = linkedSetOf(),
+): Boolean {
+    if (!visited.add(ktTrait)) return false
+    val decl = resolvedDecl ?: lookupDeclaredTraitAst(ktTrait) ?: return false
+    for (member in decl.items) {
+        if (traitItemHasDocOnlyCfg(member)) continue
+        when (member) {
+            is TraitItem.Const -> {
+                if (synTypeReferencesDirectSelf(member.ty)) return false
+            }
+            is TraitItem.Fn -> {
+                if (member.default != null) continue
+                for (arg in member.sig.inputs.toList()) {
+                    if (arg is FnArg.Typed && synTypeReferencesDirectSelf(arg.patType.ty)) {
+                        return false
+                    }
+                }
+                val retTy =
+                    when (val out = member.sig.output) {
+                        is ReturnType.Default -> null
+                        is ReturnType.TypeReturn -> out.ty
+                    }
+                if (retTy != null && synTypeReferencesDirectSelf(retTy)) return false
+            }
+            else -> {}
+        }
+    }
+    for (sup in decl.supertraits.toList()) {
+        val superTrait = (sup as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: continue
+        val superKt = superTrait.path.lastKotlinTypeName() ?: continue
+        if (isSelfParameterizedTraitName(superKt) && !isStarProjectableSelfBoundTrait(superKt, null, visited)) {
+            return false
+        }
+    }
+    return true
 }
 
 private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {

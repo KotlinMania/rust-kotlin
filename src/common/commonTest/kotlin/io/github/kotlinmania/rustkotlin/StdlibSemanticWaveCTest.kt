@@ -1111,7 +1111,8 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(out, "WaveC5Sample.kt")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.mem.component6")
+        assertContains(out, "val f = arr[5]")
+        assertFalse(out.contains("val (a, b, c, d, e, f) ="))
         assertContains(out, "Feature.Zvbb")
         assertFalse(out.contains("Feature::zvbb"), "Must resolve lowercase enum variant to Feature.Zvbb:\n$out")
         assertContains(out, "public fun toUInt(): UInt = kmDiscriminant().toUInt()")

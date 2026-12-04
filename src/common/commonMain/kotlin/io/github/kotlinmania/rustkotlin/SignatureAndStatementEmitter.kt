@@ -3935,7 +3935,7 @@ private fun KotlinJ2KEmitter.appendDestructuredParamLines(
             when {
                 elems.size == 1 ->
                     appendDestructuredParamLines(elems[0], paramKt, innerIndent, selfTypeName, block, out, elemSynTys?.firstOrNull())
-                elems.size > 12 || (elems.size > 3 && elemSynTys != null) ->
+                elems.size > 3 ->
                     appendLargeTupleIndexedBindings(elems, paramKt, elemSynTys, innerIndent, selfTypeName, block, out)
                 else -> appendRenderedPatternFallback(unwrapped)
             }

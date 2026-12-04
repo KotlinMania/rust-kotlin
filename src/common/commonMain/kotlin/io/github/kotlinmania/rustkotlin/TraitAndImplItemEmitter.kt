@@ -1162,7 +1162,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                 val bareBoundArgs =
                     buildList {
                         addAll(collectGenericTypeParamNames(item.generics))
-                        add(selfParamName)
+                        add(if (isStarProjectableSelfBoundTrait(traitName, item)) "*" else selfParamName)
                         addAll(assocTypeNames)
                     }
                 "$selfParamName : $traitName<${bareBoundArgs.joinToString(", ")}>"
@@ -1372,15 +1372,6 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             prevTraitAssoc = prevTraitAssoc,
             prevTraitTypeParams = prevTraitTypeParams,
             prevTraitConstParams = prevTraitConstParams,
-            members = members,
-        )
-        appendSelfParamReceiverlessTraitCompanion(
-            item = item,
-            traitName = traitName,
-            selfParamName = selfParamName,
-            isLocalItem = isLocalItem,
-            assocTypeNames = assocTypeNames,
-            indent = indent,
             members = members,
         )
         if (companionDefaultMethods.isNotEmpty() && members.none { it.trimStart().startsWith("public companion object") }) {
@@ -1862,60 +1853,6 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
             activeTypeParamNames = savedActiveTypeParams
             activeConstParamNames = savedActiveConstParams
         }
-    if (companionMethods.isNotEmpty()) {
-        members += "$indent    public companion object {\n${companionMethods.joinToString("\n")}\n$indent    }"
-    }
-}
-
-private fun KotlinJ2KEmitter.appendSelfParamReceiverlessTraitCompanion(
-    item: Item.Trait,
-    traitName: String,
-    selfParamName: String?,
-    isLocalItem: Boolean,
-    assocTypeNames: List<String>,
-    indent: String,
-    members: MutableList<String>,
-) {
-    if (isLocalItem || selfParamName == null || !item.generics.params.isEmpty() || assocTypeNames.isNotEmpty()) return
-    if (members.any { it.trimStart().startsWith("public companion object") }) return
-    val companionSigs = linkedMapOf<String, Int>()
-    val companionMethods =
-        item.items
-            .filterIsInstance<TraitItem.Fn>()
-            .filter {
-                !traitItemHasDocOnlyCfg(it) && !it.sig.hasSelfReceiver() &&
-                    it.sig.generics.params
-                        .isEmpty()
-            }.mapNotNull { tFn ->
-                val firstTyped =
-                    tFn.sig.inputs
-                        .toList()
-                        .firstOrNull() as? FnArg.Typed ?: return@mapNotNull null
-                if ((firstTyped.patType.pat as? Pat.Ident) == null) return@mapNotNull null
-                val firstParamRendered = renderType(firstTyped.patType.ty, selfTypeName = selfParamName).removeSuffix("?").trim()
-                if (firstParamRendered != selfParamName) return@mapNotNull null
-                val sigHeader =
-                    withSignatureInspectionDefScope {
-                        renderFunctionSignature(
-                            sig = tFn.sig,
-                            visPrefix = "public ",
-                            openPrefix = "",
-                            selfTypeName = selfParamName,
-                            ownerGenerics = null,
-                            scopeSignatures = companionSigs,
-                            isInterfaceMethod = false,
-                            isCompanionMember = true,
-                            fnBlock = tFn.default,
-                        )
-                    } ?: return@mapNotNull null
-                if (!sigHeader.startsWith("public fun ") || sigHeader.startsWith("public fun <")) return@mapNotNull null
-                val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
-                val recvArg = forwardArgs.firstOrNull() ?: return@mapNotNull null
-                val ktFnName = rustFunctionIdentToKotlin(tFn.sig.ident.toString())
-                val boundHeader = sigHeader.replaceFirst("public fun ", "public fun <$selfParamName : $traitName<$selfParamName>> ")
-                val doc = renderKDocFromAttributes(tFn.attrs, "$indent        ")
-                "$doc$indent        $boundHeader = $recvArg.$ktFnName(${forwardArgs.joinToString(", ")})"
-            }
     if (companionMethods.isNotEmpty()) {
         members += "$indent    public companion object {\n${companionMethods.joinToString("\n")}\n$indent    }"
     }

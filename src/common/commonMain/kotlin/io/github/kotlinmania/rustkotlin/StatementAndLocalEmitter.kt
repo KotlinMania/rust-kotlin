@@ -1772,20 +1772,18 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         if (rawId == "self") currentStandaloneImplSelfSynType else currentSourceParameterTypes[rawId]
                     }
             val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
-            if (elems.size > 12 || elemSynTys != null) {
-                val rhsTrimmed = rhs.trim()
-                val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
-                val lines = mutableListOf<String>()
-                val receiverVar =
-                    bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tuple", "tupleVal", local.nonDrainingSpan(), indent, lines)
-                appendLargeTupleIndexedBindings(elems, receiverVar, elemSynTys, indent, selfTypeName, block = null, out = lines)
-                return lines.joinToString("\n")
-            }
+            val rhsTrimmed = rhs.trim()
+            val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
+            val lines = mutableListOf<String>()
+            val receiverVar =
+                bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tuple", "tupleVal", local.nonDrainingSpan(), indent, lines)
+            appendLargeTupleIndexedBindings(elems, receiverVar, elemSynTys, indent, selfTypeName, block = null, out = lines)
+            return lines.joinToString("\n")
         }
     }
     if (unwrappedPat is Pat.Slice && diverge == null) {
         val elems = unwrappedPat.elems.toList()
-        if ((elems.size == 1 || elems.size > 5) &&
+        if ((elems.size == 1 || elems.size > 3) &&
             elems.any { unwrapTransparentPat(it) !is Pat.Rest } &&
             elems.all { elem ->
                 when (val u = unwrapTransparentPat(elem)) {
