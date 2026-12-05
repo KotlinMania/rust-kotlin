@@ -1,12 +1,16 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
+import io.github.kotlinmania.rustkotlin.reused.starlark.FormatParser
+import io.github.kotlinmania.rustkotlin.reused.starlark.FormatToken
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
@@ -1384,6 +1388,43 @@ private class SingleSegmentRawIdentCollector : Visit() {
         val seg = e.unqualifiedPath()?.singleSegment()
         if (seg != null) used += seg.cleanIdent()
         super.visitExprPath(e)
+    }
+
+    override fun visitMacro(m: Macro) {
+        collectMacroTokens(m.tokens)
+        super.visitMacro(m)
+    }
+
+    private fun collectMacroTokens(stream: TokenStream) {
+        for (tt in stream.clone().toList()) {
+            when (tt) {
+                is TokenTree.Ident -> used += tt.value.toString().removePrefix("r#")
+                is TokenTree.Group -> collectMacroTokens(tt.value.stream())
+                is TokenTree.Literal -> collectFormatLiteralCaptures(tt.value.toString())
+                else -> {}
+            }
+        }
+    }
+
+    private fun collectFormatLiteralCaptures(rawToken: String) {
+        if ('"' !in rawToken || '{' !in rawToken) return
+        val content =
+            if (rawToken.startsWith('"') && rawToken.endsWith('"') && rawToken.length >= 2) {
+                rawToken.substring(1, rawToken.length - 1)
+            } else {
+                rawToken
+            }
+        val parser = FormatParser(content)
+        while (true) {
+            val tok = parser.next().getOrNull() ?: break
+            if (tok is FormatToken.Capture) {
+                val selector = tok.capture.substringBefore(':').trim()
+                val headIdent = selector.substringBefore('.').trim().removePrefix("r#")
+                if (headIdent.isNotEmpty() && (headIdent[0] == '_' || headIdent[0].isLetter())) {
+                    used += headIdent
+                }
+            }
+        }
     }
 
     fun collectExpr(expr: Expr): Set<String> {

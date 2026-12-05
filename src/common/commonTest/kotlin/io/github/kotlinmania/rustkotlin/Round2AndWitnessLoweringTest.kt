@@ -4729,6 +4729,13 @@ class Round2AndWitnessLoweringTest {
                 Other,
             }
 
+            pub fn fmt_match(repr: Repr) -> String {
+                match repr {
+                    Repr::Simple(ipv4) => format!("::ffff:{ipv4}"),
+                    Repr::Other => String::new(),
+                }
+            }
+
             impl Repr {
                 pub fn data(&self) -> Repr {
                     Repr::Other
@@ -4779,6 +4786,8 @@ class Round2AndWitnessLoweringTest {
                             ),
                     ),
             )
+        assertContains(kt, "val (ipv4) = repr")
+        assertContains(kt, "\"::ffff:${'$'}ipv4\"")
         assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
         assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
         assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
