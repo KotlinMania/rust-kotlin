@@ -1190,21 +1190,23 @@ private abstract class NominalTypeDeclarationEmitter(
         val defaultSuffix = defExpr?.let { " = $it" }.orEmpty()
         val isConcreteGen = isFieldConcreteGeneric(fType)
         val instanceMethods = emitter.inspector.instanceMethodsByType[typeName].orEmpty()
+        // Swift rejects a stored property (`var x`) alongside a zero-arg method (`func x()`) on the same class.
+        val effectiveFVis = if (fVis == "public " && !isLocalItem && fName in instanceMethods) "internal " else fVis
         val capName = fName.replaceFirstChar { it.uppercaseChar() }
-        val hasGetConflict = "get$capName" in instanceMethods
-        val hasSetConflict = "set$capName" in instanceMethods && !(fVis == "public " && isConcreteGen)
+        val hasGetConflict = effectiveFVis == "public " && "get$capName" in instanceMethods
+        val hasSetConflict = effectiveFVis == "public " && "set$capName" in instanceMethods && !isConcreteGen
         val jvmAccessorAnnotations =
             buildString {
                 if (hasGetConflict) append("@get:kotlin.jvm.JvmName(\"${fName}Field\") ")
                 if (hasSetConflict) append("@set:kotlin.jvm.JvmName(\"assign${capName}Field\") ")
             }
-        ctorParams += "$docPrefix$jvmAccessorAnnotations${fVis}var $fName: $fType$defaultSuffix"
+        ctorParams += "$docPrefix$jvmAccessorAnnotations$effectiveFVis" + "var $fName: $fType$defaultSuffix"
         if (recordBodyPropertyAndNameType) {
-            val setterLine = if (fVis == "public " && isConcreteGen) "\n$indent        internal set" else ""
-            bodyFieldProps += "$combinedHeader$indent    $jvmAccessorAnnotations${fVis}var $fName: $fType$defaultSuffix$setterLine"
+            val setterLine = if (effectiveFVis == "public " && isConcreteGen) "\n$indent        internal set" else ""
+            bodyFieldProps += "$combinedHeader$indent    $jvmAccessorAnnotations$effectiveFVis" + "var $fName: $fType$defaultSuffix$setterLine"
             fieldNameAndTypes += fName to fType
         }
-        fieldSpecs += SwiftSafeFieldSpec(fName, fType, fVis, defExpr, combinedHeader, docPrefix, isConcreteGen, jvmAccessorAnnotations)
+        fieldSpecs += SwiftSafeFieldSpec(fName, fType, effectiveFVis, defExpr, combinedHeader, docPrefix, isConcreteGen, jvmAccessorAnnotations)
     }
 
     protected fun renderFieldTypeWithCallbackHint(

@@ -4658,4 +4658,53 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "this.start.stepsBetween(this.start, this.end)")
         assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
     }
+
+    @Test
+    fun batch2apStructFieldSameNamedMethodCollisionInternalVisibility() {
+        val rs =
+            """
+            pub struct SocketAddrV4 {
+                ip: u32,
+                port: u16,
+                pub raw_port: u16,
+            }
+
+            impl SocketAddrV4 {
+                pub fn ip(&self) -> u32 {
+                    self.ip
+                }
+
+                pub fn port(&self) -> u16 {
+                    self.port
+                }
+
+                pub fn raw_port(&self) -> u16 {
+                    self.raw_port
+                }
+            }
+
+            pub struct PlainPair {
+                pub first: u32,
+                pub second: u32,
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.net.socketaddr",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertContains(kt, "internal var ip: UInt")
+        assertContains(kt, "internal var port: UShort")
+        assertContains(kt, "internal var rawPort: UShort")
+        assertContains(kt, "public open fun ip(): UInt")
+        assertContains(kt, "public open fun port(): UShort")
+        assertContains(kt, "public open fun rawPort(): UShort")
+        assertContains(kt, "public var first: UInt")
+        assertContains(kt, "public var second: UInt")
+    }
 }
