@@ -1787,6 +1787,22 @@ internal class RustItemHeaderTokenScanner(
         }
     }
 
+    private fun unwrapCfgMacroTypeTokens(tokens: List<TokenTree>): List<TokenTree>? {
+        val c = RustTypeSliceInspector(tokens)
+        if (c.size != 3 || c.punctCharAt(1) != '!') return null
+        val macroName = c.identAt(0)
+        val grp = c.groupAt(2) ?: return null
+        if (grp.delimiter() != Delimiter.Brace && grp.delimiter() != Delimiter.Parenthesis) return null
+        val inner = grp.stream().toList()
+        val bodies =
+            when (macroName) {
+                "cfg_select", "cfg_select_nofmt" -> selectActiveCfgSelectBodies(inner)
+                "cfg_if" -> selectActiveCfgIfBodies(inner) ?: selectActiveCfgSelectBodies(inner)
+                else -> null
+            } ?: return null
+        return bodies.firstOrNull()?.takeIf { it.isNotEmpty() }
+    }
+
     fun scanPubTypeDeclaration(
         typeKwIdx: Int,
         subpkg: String,
@@ -1805,8 +1821,9 @@ internal class RustItemHeaderTokenScanner(
         if (punctCharAt(afterIdent) != '=') return endIdx
         val semiIdx = endIdx - 1
         if (semiIdx <= afterIdent) return endIdx
-        val rhsTokens = trees.subList(afterIdent + 1, semiIdx)
-        if (rhsTokens.isEmpty()) return endIdx
+        val rawRhsTokens = trees.subList(afterIdent + 1, semiIdx)
+        if (rawRhsTokens.isEmpty()) return endIdx
+        val rhsTokens = unwrapCfgMacroTypeTokens(rawRhsTokens) ?: rawRhsTokens
         val rhsSlice = RustTypeSliceInspector(rhsTokens)
 
         val optionFnParsed = rhsSlice.extractOptionAngleInnerTokens()?.let { RustTypeSliceInspector(it).tryParseBareFnTokens() }
@@ -2096,14 +2113,12 @@ internal class RustItemHeaderTokenScanner(
             }
             val skipped = ScannerAttrGroupInspector(pendingAttrs).hasSkippedAttrs()
             val startsFnItem =
-                bodyScanner.identAt(i) == "pub" ||
-                    (forIdx != null && bodyScanner.identAt(i) in setOf("fn", "unsafe", "const", "async"))
+                bodyScanner.identAt(i) in setOf("pub", "fn", "unsafe", "const", "async")
             if (startsFnItem) {
                 val kwIdx = bodyScanner.copyOptionalPubVisibility(i)
                 val fnIdent = bodyScanner.findFnIdentAfterQualifiers(kwIdx)
                 val endFnIdx = bodyScanner.skipAfterItemHeader(kwIdx, semicolonOnly = fnIdent == null)
-                val isTraitFn = forIdx != null
-                if (fnIdent != null && !skipped && (bodyScanner.identAt(i) == "pub" || isTraitFn)) {
+                if (fnIdent != null && !skipped) {
                     val ktMethod = rustFunctionIdentToKotlin(fnIdent)
                     val pLists = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = true)
                     val fnKwIdx = bodyScanner.skipFnQualifiersToFnKeyword(kwIdx, endFnIdx)

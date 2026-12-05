@@ -1188,14 +1188,33 @@ internal fun KotlinJ2KEmitter.parseAndRenderTokenStreamAsExpr(
         .joinToString(", ")
 }
 
+internal fun KotlinJ2KEmitter.recordExperimentalBitwiseOpIfNeeded(
+    op: String,
+    vararg kinds: NumericKind?,
+    selfTypeName: String? = null,
+    operandExpr: Expr? = null,
+) {
+    if (kinds.any { it == NumericKind.I8 || it == NumericKind.I16 }) {
+        usedExperimentalBitwiseOps += op
+        return
+    }
+    if (kinds.any { it != null }) return
+    val operandTy = operandExpr?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+    if (operandTy == "Byte" || operandTy == "Short") {
+        usedExperimentalBitwiseOps += op
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderBitwiseComplementOperand(
     operand: Expr,
     indent: String,
     selfTypeName: String?,
 ): String {
     val rendered = renderExpr(operand, indent, selfTypeName)
+    val operandKind = inferExprNumericKind(operand, selfTypeName)
+    recordExperimentalBitwiseOpIfNeeded("inv", operandKind, selfTypeName = selfTypeName, operandExpr = operand)
     val recv = if (isAtomicPostfixReceiver(operand, rendered)) rendered else "($rendered)"
-    return when (inferExprNumericKind(operand, selfTypeName)) {
+    return when (operandKind) {
         NumericKind.I8 -> "($recv.toInt().inv()).toByte()"
         NumericKind.I16 -> "($recv.toInt().inv()).toShort()"
         else -> "$recv.inv()"
@@ -1221,15 +1240,18 @@ internal fun KotlinJ2KEmitter.isKnownIntegerBitmaskExpr(expr: Expr): Boolean =
             }
         is Expr.Path -> {
             val last = expr.path.lastCleanIdent()
+            val inferredTy = inferExprRenderedType(expr, null)?.removeSuffix("?")?.trim()
             last != null &&
                 last != "true" &&
                 last != "false" &&
+                last != "DEFAULT" &&
                 !last.startsWith("IS_") &&
                 !last.startsWith("HAS_") &&
                 !last.startsWith("NEEDS_") &&
                 !last.startsWith("CAN_") &&
                 !last.startsWith("ALLOW_") &&
-                inferExprRenderedType(expr, null)?.removeSuffix("?")?.trim() != "Boolean" &&
+                inferredTy != "Boolean" &&
+                (inferredTy == null || resolveNumericKind(inferredTy) != null) &&
                 (isScreamingSnakeIdent(last) || last in inspector.declaredConstNames)
         }
         else -> false
@@ -1928,16 +1950,10 @@ private class ExprPathResolutionEmitter(
             val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
             return if (asCallee) "this.$ktMethod$methodTypeArgs" else "this::$ktMethod"
         }
-        if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty()) {
-            val traitRaw = emitter.currentStandaloneImplTraitPath?.lastCleanIdent()
-            val hasTypeParamWitness =
-                rawSegNames[0] != "Self" &&
-                    emitter.currentTypeParamWitnessCalls.keys.any { it.second == rawSegNames[1] }
-            if (!hasTypeParamWitness && (rawSegNames[0] == "Self" || (traitRaw != null && rawSegNames[0] == traitRaw))) {
-                emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
-                    val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
-                    return "$target$methodTypeArgs"
-                }
+        if (asCallee && rawSegments.size == 2 && emitter.currentStandaloneImplReceiverlessFnTargets.isNotEmpty() && rawSegNames[0] == "Self") {
+            emitter.currentStandaloneImplReceiverlessFnTargets[rawSegNames[1]]?.let { target ->
+                val methodTypeArgs = renderAngleTypeArgs(rawSegments[1].arguments, requireLowercaseIdent = false)
+                return "$target$methodTypeArgs"
             }
         }
         if (!asCallee && rawSegments.size >= 2) {
@@ -2356,6 +2372,13 @@ private class ExprPathResolutionEmitter(
                 val enumKt = selfBaseOrTypeIdent(prevRaw)
                 val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
+                if (enumKt == "Option" &&
+                    varKt == "None" &&
+                    !emitter.hasDeclaredOptionEnum() &&
+                    taggedOptionPayloadType(emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType) == null
+                ) {
+                    return "null"
+                }
                 if (enumKt.isNotEmpty() && emitter.isGenericUnitEnumVariant("$enumKt.$varKt")) return "$joined()"
             }
             return joined
@@ -2397,8 +2420,23 @@ private class ExprPathResolutionEmitter(
         val importedTypeKotlinName = emitter.resolveImportedUppercaseTypeBinding(rawIdent)
         val localKotlinName = scopeBuilder.resolveLocalKotlinName(cleanIdent)
         val rawTypeKt = rustTypeIdentToKotlin(rawIdent)
+        val resolvedBinding = scopeBuilder.resolveModuleBinding(cleanIdent)
+        val ktFnIdent = rustFunctionIdentToKotlin(cleanIdent)
+        val isImportedLowercaseFn =
+            cleanIdent.firstOrNull()?.isLowerCase() == true &&
+                resolvedBinding != null &&
+                (
+                    ktFnIdent in headerContext.crateSymbolSubpackages ||
+                        ktFnIdent in headerContext.crateFnReturnTypes ||
+                        resolvedBinding.importedPath?.endsWith(".$ktFnIdent") == true
+                )
         val isSingleCalleeUnshadowed =
-            isSingleSegment && isLast && asCallee && cleanIdent !in inspector.declaredTopLevelFnRawNames && localKotlinName == null
+            isSingleSegment &&
+                isLast &&
+                asCallee &&
+                !isImportedLowercaseFn &&
+                cleanIdent !in inspector.declaredTopLevelFnRawNames &&
+                localKotlinName == null
         val base =
             when {
                 rawIdent == "self" -> scopeBuilder.resolveLocalKotlinName("self") ?: "this"
@@ -2442,7 +2480,7 @@ private class ExprPathResolutionEmitter(
                 (!isLast || isSingleCalleeUnshadowed) && importedTypeKotlinName != null -> importedTypeKotlinName
                 !isLast && scopeBuilder.isImportedModuleInScope(rawIdent) ->
                     scopeBuilder.resolveModuleBinding(rawIdent)?.kotlinName ?: rustModuleIdentToKotlin(rawIdent)
-                (!isLast || (asCallee && isSingleSegment)) &&
+                (!isLast || (asCallee && isSingleSegment && !isImportedLowercaseFn)) &&
                     rawIdent.first().isLowerCase() &&
                     rawIdent !in PRIMITIVE_TYPE_NAMES &&
                     rawIdent != "self" &&

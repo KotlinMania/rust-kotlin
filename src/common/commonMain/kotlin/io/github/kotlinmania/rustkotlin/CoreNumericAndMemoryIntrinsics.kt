@@ -63,7 +63,7 @@ private fun reconstruct128Expr(
         "U128($hiField, $loField)"
     }
 
-private fun layoutExprForNumericKind(
+internal fun layoutExprForNumericKind(
     kind: NumericKind,
     coreNs: String,
     memPkg: String,

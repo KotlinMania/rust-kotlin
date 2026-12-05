@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
@@ -15,6 +16,7 @@ import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -888,7 +890,7 @@ internal class TypePathLoweringContext(
 
         return when (val args = lastSeg.arguments) {
             is PathArguments.None ->
-                renderUnparameterizedPathArgs(mappedBase, ktBaseIdent, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
+                renderUnparameterizedPathArgs(mappedBase, ktBaseIdent, traitDecl, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
             is PathArguments.AngleBracketed ->
                 renderAngleBracketedPathArgs(args, mappedBase, ktBaseIdent, coreNs, traitDecl, isExternalCoreOps, opsDefaultRhs, bounded, declaredTypeParams, effectiveLookupAssocs)
             is PathArguments.Parenthesized -> {
@@ -944,11 +946,22 @@ internal class TypePathLoweringContext(
     }
 
     private fun bindSameCrateSubpackageSymbolIfNeeded(ktBaseIdent: String) {
+        val twoSegModulePrefix =
+            if (rawSegments.size == 2) {
+                val modRaw = rawSegments[0].identText()
+                if (modRaw.firstOrNull()?.isLowerCase() == true) {
+                    rustModuleIdentToKotlin(modRaw)
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
         if (prefixQualifier.isNotEmpty() ||
             externalQualifiedOverride != null ||
             rawSegments.size > 2 ||
             rawName == "Self" ||
-            !isPrimitivePrefix ||
+            (!isPrimitivePrefix && twoSegModulePrefix == null) ||
             ktBaseIdent in emitter.inspector.declaredTypeNames ||
             ktBaseIdent in emitter.activeTypeParamNames ||
             (ktBaseIdent.length == 1 && ktBaseIdent[0] in 'A'..'Z') ||
@@ -959,9 +972,31 @@ internal class TypePathLoweringContext(
         ) {
             return
         }
-        val bestSubpkg = emitter.resolveBestSubpackageForSymbol(ktBaseIdent) ?: return
         val nsPrefix = emitter.currentNamespacePrefix() ?: return
-        val targetPkg = if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
+        val explicitBoundPkg =
+            if (rawSegments.size == 1) {
+                emitter.scopeBuilder
+                    .resolveModuleBinding(rawName)
+                    ?.takeIf { !it.isModuleImport }
+                    ?.importedPath
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it == nsPrefix || it.startsWith("$nsPrefix.") }
+            } else {
+                null
+            }
+        val targetPkg =
+            explicitBoundPkg ?: run {
+                val bestSubpkg =
+                    if (twoSegModulePrefix != null) {
+                        val cands = emitter.headerContext.crateSymbolSubpackages[ktBaseIdent].orEmpty()
+                        emitter.resolveBestSubpackageAmong(
+                            cands.filter { it == twoSegModulePrefix || it.startsWith("$twoSegModulePrefix.") },
+                        ) ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
+                    } else {
+                        emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
+                    } ?: return
+                if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
+            }
         if (targetPkg.isEmpty() || targetPkg == emitter.headerContext.packageName) return
         val collidedPkg = emitter.importedSimpleNameToPkg[ktBaseIdent]
         if (collidedPkg != null && collidedPkg != targetPkg) {
@@ -975,6 +1010,7 @@ internal class TypePathLoweringContext(
     private fun renderUnparameterizedPathArgs(
         mappedBase: String,
         ktBaseIdent: String,
+        traitDecl: Item.Trait?,
         isExternalCoreOps: Boolean,
         opsDefaultRhs: String,
         bounded: String?,
@@ -999,7 +1035,10 @@ internal class TypePathLoweringContext(
             buildList {
                 addAll(defaultedParams)
                 if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
-                    add(bounded)
+                    val useStarSelf =
+                        bounded in emitter.activeTypeParamNames &&
+                            emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
+                    add(if (useStarSelf) "*" else bounded)
                 } else if (bounded == null &&
                     !emitter.suppressTraitAssocPlaceholders &&
                     emitter.isSelfParameterizedTraitName(ktBaseIdent) &&
@@ -1077,7 +1116,10 @@ internal class TypePathLoweringContext(
                 buildList {
                     addAll(explicitPositionalArgs)
                     if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
-                        add(bounded)
+                        val useStarSelf =
+                            bounded in emitter.activeTypeParamNames &&
+                                emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
+                        add(if (useStarSelf) "*" else bounded)
                     }
                     addAll(finalAssocs)
                     addAll(emitter.sourceAssociatedArguments(path, selfTypeName))
@@ -2176,7 +2218,7 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
             currentExpectedNumericKind = prev
         }
     if (kind == null) return rendered
-    val core = unwrapTransparentCastExpr(expr)
+    val core = unwrapParenOrGroupExpr(unwrapTransparentCastExpr(expr))
     val isCompound = core is Expr.Binary || (core is Expr.Unary && (core.op is UnOp.NotOp || core.op is UnOp.Neg))
     if (!hasTopLevelOperatorOutsidePostfix(rendered) && isAlreadyRenderedAsNumericKind(rendered, kind)) return rendered
     val recv = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
@@ -2433,6 +2475,67 @@ internal fun KotlinJ2KEmitter.isSuppressedStdlibModuleAlias(id: String): Boolean
 
 private fun distinctBaseAndSimpleKeys(base: String, simpleBase: String): List<String> =
     if (simpleBase != base) listOf(base, simpleBase) else listOf(base)
+
+internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolean {
+    val traitDecl = inspector.declaredTraitsByName[ktTrait] ?: return false
+    if (traitDecl.vis !is Visibility.Inherited) return false
+    val usedAsSupertrait =
+        inspector.declaredTraitsByName.values.any { other ->
+            other.supertraits.toList().any { sup ->
+                (sup as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() == ktTrait
+            }
+        }
+    if (usedAsSupertrait) return false
+    val traitImpls =
+        sameFileNestedItems(file.items).filterIsInstance<Item.Impl>().filter { implItem ->
+            implItem.traitPath?.path?.lastKotlinTypeName() == ktTrait
+        }
+    return traitImpls.isNotEmpty() &&
+        traitImpls.all { implItem ->
+            val selfKt = renderType(implItem.selfType, selfTypeName = null).removeSuffix("?").trim()
+            selfKt in KOTLIN_JVM_VALUE_TYPES || resolveNumericKind(selfKt) != null
+        }
+}
+
+internal fun KotlinJ2KEmitter.isStarProjectableSelfBoundTrait(
+    ktTrait: String,
+    resolvedDecl: Item.Trait?,
+    visited: MutableSet<String> = linkedSetOf(),
+): Boolean {
+    if (!visited.add(ktTrait)) return false
+    val decl = resolvedDecl ?: lookupDeclaredTraitAst(ktTrait) ?: return false
+    for (member in decl.items) {
+        if (traitItemHasDocOnlyCfg(member)) continue
+        when (member) {
+            is TraitItem.Const -> {
+                if (synTypeReferencesDirectSelf(member.ty)) return false
+            }
+            is TraitItem.Fn -> {
+                if (member.default != null) continue
+                for (arg in member.sig.inputs.toList()) {
+                    if (arg is FnArg.Typed && synTypeReferencesDirectSelf(arg.patType.ty)) {
+                        return false
+                    }
+                }
+                val retTy =
+                    when (val out = member.sig.output) {
+                        is ReturnType.Default -> null
+                        is ReturnType.TypeReturn -> out.ty
+                    }
+                if (retTy != null && synTypeReferencesDirectSelf(retTy)) return false
+            }
+            else -> {}
+        }
+    }
+    for (sup in decl.supertraits.toList()) {
+        val superTrait = (sup as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: continue
+        val superKt = superTrait.path.lastKotlinTypeName() ?: continue
+        if (isSelfParameterizedTraitName(superKt) && !isStarProjectableSelfBoundTrait(superKt, null, visited)) {
+            return false
+        }
+    }
+    return true
+}
 
 private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {
     val scopedDef = headerContext.crateTypeAliasDefaults[key]

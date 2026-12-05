@@ -21,6 +21,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Visibility
+import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.io.files.Path as KmPath
 
@@ -1020,16 +1021,21 @@ private class CrateAbiSessionScanner(
                     pointerAliases.putScopedAndSimpleIfMissing(subpkg, simpleKt, it)
                 }
                 for ((sfKey, sfVal) in initialStructFieldTypes) {
+                    val simpleUnambiguous = symbolSubpackages[simpleKt].orEmpty().size <= 1
                     if (subpkg.isNotEmpty() && sfKey.startsWith("$subpkg.$targetKt.")) {
                         val fieldPart = sfKey.removePrefix("$subpkg.$targetKt.")
                         structFieldTypes.putIfMissing("$subpkg.$simpleKt.$fieldPart", sfVal)
-                        structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        if (simpleUnambiguous) {
+                            structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        }
                     } else if (sfKey.startsWith("$targetKt.") && '.' !in sfKey.removePrefix("$targetKt.")) {
                         val fieldPart = sfKey.removePrefix("$targetKt.")
                         if (subpkg.isNotEmpty()) {
                             structFieldTypes.putIfMissing("$subpkg.$simpleKt.$fieldPart", sfVal)
                         }
-                        structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        if (simpleUnambiguous) {
+                            structFieldTypes.putIfMissing("$simpleKt.$fieldPart", sfVal)
+                        }
                     }
                 }
             }
@@ -1055,10 +1061,20 @@ private class CrateAbiSessionScanner(
                 if (decl.subpkg.isNotEmpty()) {
                     structFieldTypes["${decl.subpkg}.${decl.ktName}.${field.ktName}"] = recordedTy
                 }
-                if (symbolSubpackages[decl.ktName]?.size == 1 || "${decl.ktName}.${field.ktName}" !in structFieldTypes) {
+                if (symbolSubpackages[decl.ktName].orEmpty().size <= 1) {
                     structFieldTypes["${decl.ktName}.${field.ktName}"] = recordedTy
                 }
             }
+        }
+        val ambiguousUnqualifiedFieldKeys =
+            structFieldTypes.keys.filter { key ->
+                val dot = key.indexOf('.')
+                dot > 0 &&
+                    key.indexOf('.', dot + 1) < 0 &&
+                    symbolSubpackages[key.substring(0, dot)].orEmpty().size > 1
+            }
+        for (key in ambiguousUnqualifiedFieldKeys) {
+            structFieldTypes.remove(key)
         }
     }
 
@@ -1480,15 +1496,25 @@ private class CrateAbiSessionScanner(
                                     ?.toList()
                                     .orEmpty()
                             val implGenNames = item.generics.kotlinTypeParamNames().toSet()
+                            fun isNonImplicitBound(bound: TypeParamBound): Boolean {
+                                if (bound !is TypeParamBound.Trait || bound.maybe != null) return false
+                                val rawBound = bound.path.lastCleanIdent() ?: return false
+                                if (rawBound == "Sized") return false
+                                val ktBound = rustTypeIdentToKotlin(rawBound)
+                                return ktBound !in RUST_STD_IMPLICIT_SUPERTRAITS || ktBound in fileLocalOwners
+                            }
+                            val hasExtraWhereBounds =
+                                item.generics.whereClause
+                                    ?.predicates
+                                    ?.toList()
+                                    .orEmpty()
+                                    .any { pred ->
+                                        pred is WherePredicate.TypePredicate && pred.bounds.toList().any(::isNonImplicitBound)
+                                    }
                             val hasExtraImplBounds =
-                                item.generics.whereClause != null ||
+                                hasExtraWhereBounds ||
                                     item.generics.params.toList().any { gp ->
-                                        gp is GenericParam.TypeParam &&
-                                            gp.bounds.toList().any { bound ->
-                                                bound is TypeParamBound.Trait &&
-                                                    bound.maybe == null &&
-                                                    bound.path.lastIdentText() != "Sized"
-                                            }
+                                        gp is GenericParam.TypeParam && gp.bounds.toList().any(::isNonImplicitBound)
                                     }
                             val selfAngleOnlyTypeParams =
                                 selfPathSegs.lastOrNull()?.arguments.let { arg ->
@@ -1618,7 +1644,29 @@ private class CrateAbiSessionScanner(
                                     ?.filterIsInstance<GenericArgument.TypeArg>()
                                     ?.firstOrNull()
                                     ?.type
-                            val fromSimple = (fromTy as? SynType.Path)?.path?.lastKotlinTypeName()
+                            val fromSimple =
+                                when (val uFrom = fromTy?.let(::unwrapSynType)) {
+                                    is SynType.Path -> uFrom.path.lastKotlinTypeName()
+                                    is SynType.Array -> {
+                                        val elemRaw = (unwrapSynType(uFrom.elem) as? SynType.Path)?.path?.lastIdentText()
+                                        when (elemRaw) {
+                                            "u8" -> "UByteArray"
+                                            "u16" -> "UShortArray"
+                                            "u32" -> "UIntArray"
+                                            "u64" -> "ULongArray"
+                                            "i8" -> "ByteArray"
+                                            "i16" -> "ShortArray"
+                                            "i32" -> "IntArray"
+                                            "i64" -> "LongArray"
+                                            "f32" -> "FloatArray"
+                                            "f64" -> "DoubleArray"
+                                            "bool" -> "BooleanArray"
+                                            "char" -> "CharArray"
+                                            else -> null
+                                        }
+                                    }
+                                    else -> null
+                                }
                             if (ownerKt != null && fromSimple != null) {
                                 fromImplPairs += ownerKt to fromSimple
                             }

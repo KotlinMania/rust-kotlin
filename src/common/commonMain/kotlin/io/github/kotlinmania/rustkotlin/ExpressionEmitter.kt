@@ -1,12 +1,16 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
+import io.github.kotlinmania.rustkotlin.reused.starlark.FormatParser
+import io.github.kotlinmania.rustkotlin.reused.starlark.FormatToken
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
@@ -127,9 +131,13 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     selfTypeName: String?,
 ): String {
     val targetTy = currentExpectedParseTargetType?.removeSuffix("?")?.trim()
-    val effectiveContainerTy = targetTy ?: currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
+    val effectiveContainerTy =
+        targetTy ?: currentEnclosingReturnRenderedType
+            ?.takeIf { callArgumentNestingDepth == 0 && !inLocalInitializerPosition }
+            ?.removeSuffix("?")
+            ?.trim()
     val resolvedArrayTy =
-        targetTy?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
+        effectiveContainerTy?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
             ?: if (effectiveContainerTy == null ||
                 (!effectiveContainerTy.startsWith("List<") && !effectiveContainerTy.startsWith("MutableList<") && !effectiveContainerTy.startsWith("Slice<"))
             ) {
@@ -222,15 +230,36 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         }
         is Expr.Group -> renderExpr(expr.expr, indent, selfTypeName)
         is Expr.Try -> {
-            val inner = renderExpr(expr.expr, indent, selfTypeName)
+            val prevParseTarget = currentExpectedParseTargetType
+            val inner =
+                try {
+                    if (prevParseTarget != null &&
+                        !prevParseTarget.endsWith("?") &&
+                        currentEnclosingReturnRenderedType?.endsWith("?") == true
+                    ) {
+                        currentExpectedParseTargetType = "$prevParseTarget?"
+                    }
+                    renderExpr(expr.expr, indent, selfTypeName)
+                } finally {
+                    currentExpectedParseTargetType = prevParseTarget
+                }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             val enclosingRet = currentEnclosingReturnRenderedType
             val exprInferredTy = inferExprRenderedType(expr.expr, selfTypeName)
             val exprBase = exprInferredTy.asKotlinRenderedType()?.simpleName
             val enclosingParsed = enclosingRet.asKotlinRenderedType()
             val enclosingBase = enclosingParsed?.simpleName
+            val tryFromResidualWitness =
+                enclosingRet?.removeSuffix("?")?.trim()?.let { currentTypeParamWitnessCalls[it to "from_residual"] }
             if (enclosingRet == "Unit" || isFmtWriteOrUnitExpr(expr.expr, selfTypeName)) {
                 inner
+            } else if (tryFromResidualWitness != null) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.controlflow.ControlFlow")
+                val innerAtom = if (isAtomicPostfixReceiver(expr.expr, inner)) inner else "($inner)"
+                "when (val tryBranch = $innerAtom.branch()) { " +
+                    "is ControlFlow.Continue -> tryBranch.value; " +
+                    "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) }"
             } else if (exprBase == "ControlFlow" || (exprBase == null && enclosingBase == "ControlFlow")) {
                 val cfPair = enclosingParsed?.takeIf { !it.isNullable }?.pairArgsOf("ControlFlow")
                 val cfFirstArg = cfPair?.first
@@ -402,10 +431,11 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         unwrapped.args.isEmpty()
                 }
             val hasRangeElem = elems.any { unwrapParenOrGroupExpr(it) is Expr.Range }
+            val hasMutRefElem = elems.any { (unwrapParenOrGroupExpr(it) as? Expr.Reference)?.mutability != null }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem || hasMutRefElem) currentEnclosingReturnRenderedType else null
                 ).asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed
@@ -584,7 +614,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.Macro ->
             CoreIntrinsicLowering.renderConstEvalSelectMacro(expr.mac, this, indent, selfTypeName)
                 ?: renderMacroInvocationAsStmtOrExpr(expr.mac, indent, selfTypeName)
-        is Expr.TryBlock -> renderBlockAsExpression(expr.block, indent, selfTypeName)
+        is Expr.TryBlock -> {
+            val innerBlock = renderBlockAsExpression(expr.block, indent, selfTypeName)
+            val retTp = currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
+            val fromOutputWitness = retTp?.let { currentTypeParamWitnessCalls[it to "from_output"] }
+            if (fromOutputWitness != null) "$fromOutputWitness($innerBlock)" else innerBlock
+        }
         is Expr.Yield -> {
             val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
             if (valExpr != null) "yield($valExpr)" else "yield()"
@@ -771,7 +806,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
     val pathSegs = expr.path.segments
     val allSegStrings = pathSegs.toList().map { it.ident.toString() }
     val resolvedCrossTarget = resolveCrossModulePathTarget(allSegStrings, inTypePosition = true)
-    val ctorPath =
+    var ctorPath =
         if (resolvedCrossTarget != null) {
             val (resolvedCrossPkg, trailing) = resolvedCrossTarget
             val boundHead = bindOrQualifyResolvedCrossSymbol(resolvedCrossPkg)
@@ -831,6 +866,8 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                 if (existingPkg == null || existingPkg == targetPkg) {
                     importedSimpleNameToPkg[ctorBase] = targetPkg
                     extraTypePathImports += "import $targetPkg.$ctorBase"
+                } else {
+                    ctorPath = "$targetPkg.$ctorBase"
                 }
             }
         }
@@ -1351,6 +1388,43 @@ private class SingleSegmentRawIdentCollector : Visit() {
         val seg = e.unqualifiedPath()?.singleSegment()
         if (seg != null) used += seg.cleanIdent()
         super.visitExprPath(e)
+    }
+
+    override fun visitMacro(m: Macro) {
+        collectMacroTokens(m.tokens)
+        super.visitMacro(m)
+    }
+
+    private fun collectMacroTokens(stream: TokenStream) {
+        for (tt in stream.clone().toList()) {
+            when (tt) {
+                is TokenTree.Ident -> used += tt.value.toString().removePrefix("r#")
+                is TokenTree.Group -> collectMacroTokens(tt.value.stream())
+                is TokenTree.Literal -> collectFormatLiteralCaptures(tt.value.toString())
+                else -> {}
+            }
+        }
+    }
+
+    private fun collectFormatLiteralCaptures(rawToken: String) {
+        if ('"' !in rawToken || '{' !in rawToken) return
+        val content =
+            if (rawToken.startsWith('"') && rawToken.endsWith('"') && rawToken.length >= 2) {
+                rawToken.substring(1, rawToken.length - 1)
+            } else {
+                rawToken
+            }
+        val parser = FormatParser(content)
+        while (true) {
+            val tok = parser.next().getOrNull() ?: break
+            if (tok is FormatToken.Capture) {
+                val selector = tok.capture.substringBefore(':').trim()
+                val headIdent = selector.substringBefore('.').trim().removePrefix("r#")
+                if (headIdent.isNotEmpty() && (headIdent[0] == '_' || headIdent[0].isLetter())) {
+                    used += headIdent
+                }
+            }
+        }
     }
 
     fun collectExpr(expr: Expr): Set<String> {

@@ -700,7 +700,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".encodeToByteArray().asPtr()")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
-        assertContains(kt, "var items = mutableListOf<Int>()")
+        assertContains(kt, "val items = mutableListOf<Int>()")
         assertContains(kt, "UByte.tryFrom(valU64)")
         assertContains(kt, "acceptBytes(part.asList())")
 
@@ -3023,9 +3023,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public interface Step<T> : Comparable<T>")
         assertContains(kt, "public open class DisplayBuffer(public var len: Int) : Appendable")
         assertContains(kt, "public open fun writeStr(s: String): Result<Unit, Error>")
-        assertContains(kt, "public override fun append(csq: CharSequence?): Appendable")
-        assertContains(kt, "public override fun append(csq: CharSequence?, start: Int, end: Int): Appendable")
-        assertContains(kt, "public override fun append(c: Char): Appendable")
+        assertContains(kt, "public override fun append(value: CharSequence?): Appendable")
+        assertContains(kt, "public override fun append(value: CharSequence?, startIndex: Int, endIndex: Int): Appendable")
+        assertContains(kt, "public override fun append(value: Char): Appendable")
         assertContains(kt, "public open fun writeFmt(s: String): Result<Unit, Error> = this.writeStr(s)")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.width")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.precision")
@@ -3082,7 +3082,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.Error")
         assertContains(kt, "public fun fmt(f: Formatter): Result<Unit, Error>")
         assertContains(kt, "@Suppress(\"UNCHECKED_CAST\")\n    public fun byRef(): T {\n        return (this as T)\n    }")
-        assertContains(kt, "@Suppress(\"UNCHECKED_CAST\")\n    public fun helperWrap(): Result<Unit, UInt> {\n        return defaultWrite((this as T))\n    }")
+        assertContains(kt, "public fun helperWrap(): Result<Unit, UInt> {\n        return defaultWrite(this)\n    }")
+        assertContains(kt, "public fun <W : Write<*>> defaultWrite(w: W)")
         assertContains(kt, ".find({ x -> x > 0 })")
         assertContains(kt, "s.indexOfFirst({ c: Char -> c == 'a' }).takeIf { it >= 0 }")
         assertContains(kt, "{ _, b -> b }")
@@ -3133,7 +3134,8 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "PrimitiveLayouts.U8")
         assertContains(kt, "NonNull.newUnchecked(p)")
         assertContains(kt, "AtomicPtr.new(f)")
-        assertContains(kt, "public fun <T : Step<T>> forwardChecked(start: T, count: Int): T? = start.forwardChecked(start, count)")
+        assertFalse(kt.contains("public fun <T : Step<T>>"))
+        assertContains(kt, "public fun forwardChecked(start: T, count: Int): T?")
         assertContains(kt, "val a = stepForwardCheckedNonZeroUByte(start, count)")
         assertContains(kt, "return stepForwardCheckedNonZeroUByte(start, count)")
     }
@@ -3187,5 +3189,1612 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.fmt")
         assertContains(kt, "public fun makeBuf(): MutableList<MaybeUninit<UByte>>")
         assertContains(kt, "MutableList(8) { MaybeUninit.uninit(PrimitiveLayouts.U8) }")
+    }
+
+    @Test
+    fun batch2abUseCollisionStepArg0DispatchNonZeroNewRefLetElseVariantAndMutMatchBinding() {
+        val rs =
+            """
+            use crate::num::nonzero::NonZero;
+            use crate::ops::Range;
+            use crate::range::Range as NewRange;
+            pub enum ErrorData<C> {
+                Custom(C),
+                Empty,
+            }
+            pub trait Step: Clone + PartialOrd {
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+                fn backward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+            impl Step for char {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    let start1 = start as u32;
+                    let mut res = Step::forward_checked(start1, count)?;
+                    if res < 0xD800 {
+                        res = Step::forward_checked(res, 1)?;
+                    }
+                    let _m = Self::MAX;
+                    None
+                }
+                fn backward_checked(_start: Self, _count: usize) -> Option<Self> {
+                    let _m = Self::MIN;
+                    None
+                }
+            }
+            impl Step for NonZero<u8> {
+                fn forward_checked(start: Self, count: usize) -> Option<Self> {
+                    if start <= Self::MAX {
+                        start.get().checked_add(count as u8).and_then(NonZero::new)
+                    } else {
+                        None
+                    }
+                }
+                fn backward_checked(start: Self, count: usize) -> Option<Self> {
+                    Step::forward_checked(start, count)
+                }
+            }
+            pub fn unwrap_custom<C>(d: ErrorData<C>) -> Option<C> {
+                let ErrorData::Custom(c) = d else {
+                    return None;
+                };
+                Some(c)
+            }
+            pub fn assign_in_match(mut p: (u32, u32)) -> u32 {
+                match p {
+                    (self_ref, next_v) => {
+                        self_ref = next_v;
+                        self_ref
+                    }
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.iter.range",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages = mapOf("NonZero" to listOf("num.nonzero")),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.checkedAdd")
+        assertContains(kt, "UInt.forwardChecked(start1, count)")
+        assertContains(kt, "res < 0xD800u")
+        assertContains(kt, "Char.MAX_VALUE")
+        assertContains(kt, "Char.MIN_VALUE")
+        assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
+        assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
+        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<C>).value; else -> return null }")
+        assertContains(kt, "var selfRef = p.first")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
+    }
+
+    @Test
+    fun batch2acAmbiguousRangeFieldInherentBoundImplsLetElseCastCharMaxStepAndStructCollision() {
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                sources =
+                    listOf(
+                        "ops/range.rs" to "pub struct Range<Idx> { pub start: Idx, pub end: Idx }\npub struct RangeInclusive<Idx> { pub start: Idx, pub end: Idx }\nimpl<Idx: PartialOrd> RangeInclusive<Idx> { pub fn is_empty(&self) -> bool { false } }",
+                        "range.rs" to "pub struct Range<Idx> { pub start: Idx, pub end: Idx }\npub struct RangeInclusive<Idx> { pub start: Idx, pub last: Idx }",
+                        "unicode/unicode_data.rs" to "struct Range { start: u16, len: u16 }",
+                    ),
+                splitModuleRoots = true,
+                finalStructs = true,
+            )
+        assertFalse("Range.start" in meta.structFieldTypes)
+        assertFalse("RangeInclusive.isEmpty" in meta.companionExtensionSubpackages)
+
+        val rs =
+            """
+            use crate::ops::range::{Range as LegacyRange, RangeInclusive as LegacyRangeInclusive};
+            use crate::range::{Range, RangeInclusive};
+            use crate::net::Ipv4Addr;
+
+            pub trait Step: Clone + PartialOrd {
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+
+            pub struct Ipv4Addr;
+            impl Ipv4Addr {
+                pub fn from_bits(bits: u32) -> Self { Self }
+                pub fn to_bits(&self) -> u32 { 0 }
+            }
+
+            pub struct Range<Idx> {
+                pub start: Idx,
+                pub end: Idx,
+            }
+
+            impl<A: Step> Range<A> {
+                pub fn spec_next(&mut self) -> Option<A> {
+                    if self.start < self.end {
+                        let _n = Step::forward_checked(self.start.clone(), 1)?;
+                    }
+                    None
+                }
+            }
+
+            pub enum ErrorData<C> {
+                Custom(C),
+                Empty,
+            }
+            pub struct Repr;
+            impl Repr {
+                pub fn into_data(&self) -> ErrorData<CustomOwner> { ErrorData::Empty }
+            }
+            pub struct CustomOwner;
+            pub struct Error { repr: Repr }
+            impl Error {
+                pub fn into_custom(&self) -> CustomOwner {
+                    let ErrorData::Custom(c) = self.repr.into_data() else { unreachable!() };
+                    c
+                }
+            }
+
+            pub fn char_max_bits() -> u32 {
+                char::MAX as u32
+            }
+
+            pub fn step_ipv4(start: Ipv4Addr, count: usize) -> Option<Ipv4Addr> {
+                u32::forward_checked(start.to_bits(), count).map(Ipv4Addr::from_bits)
+            }
+            """.trimIndent()
+        val collisionRs =
+            """
+            pub struct IterWrap(pub crate::ops::range::Range<usize>);
+            pub fn make_collision_range<A>(s: A, e: A) -> crate::range::Range<A> {
+                Range { start: s, end: e }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.range.iter",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateStructFieldTypes = meta.structFieldTypes,
+                    crateCompanionExtensionSubpackages = meta.companionExtensionSubpackages,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                ),
+            )
+        val collisionKt =
+            translateRustSourceToKotlin(
+                recognizeRust(collisionRs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.range.iter",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateStructFieldTypes = meta.structFieldTypes,
+                    crateCompanionExtensionSubpackages = meta.companionExtensionSubpackages,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                ),
+            )
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
+        assertFalse(kt.contains("Step.forwardChecked(this.start.clone(), 1)"))
+        assertFalse(kt.contains("UShort.forwardChecked"))
+        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<CustomOwner>).value;")
+        assertContains(kt, "Char.MAX_VALUE.code.toUInt()")
+        assertContains(kt, "UInt.forwardChecked(start.toBits(), count)?.let({ Ipv4Addr.fromBits(it) })")
+        assertContains(collisionKt, "io.github.kotlinmania.rustlang.core.range.Range(start = s, end = e)")
+    }
+
+    @Test
+    fun batch2adCoreMemGetAliasMatchCastSliceImplDerefEnumVariantCallbackPrimitiveSelfAliasAndShadowedAssocBound() {
+        val rs =
+            """
+            pub struct CustomOwner;
+            pub enum ErrorData<C> {
+                Os(i32),
+                Custom(C),
+            }
+            pub type Inner = ErrorData<CustomOwner>;
+            pub struct Repr {
+                value: Inner,
+            }
+            impl Repr {
+                pub fn custom_mut(&mut self) -> Option<&mut CustomOwner> {
+                    match &mut self.value {
+                        ErrorData::Custom(m) => Some(m),
+                        _ => None,
+                    }
+                }
+            }
+
+            pub struct IoSlice;
+            impl core::ops::Deref for IoSlice {
+                type Target = [u8];
+                fn deref(&self) -> &[u8] { &[] }
+            }
+            pub trait Write {
+                fn write(&mut self, data: &[u8]) -> usize;
+                fn write_vectored(&mut self, bufs: &[IoSlice]) -> usize;
+            }
+            impl Write for &mut [u8] {
+                fn write(&mut self, _data: &[u8]) -> usize { 0 }
+                fn write_vectored(&mut self, bufs: &[IoSlice]) -> usize {
+                    self.write(bufs[0])
+                }
+            }
+
+            pub enum IpAddr {
+                V4(u32),
+                V6(u128),
+            }
+            pub fn parse_opt_ip(v4: Option<u32>) -> Option<IpAddr> {
+                v4.map(IpAddr::V4)
+            }
+
+            pub trait ReadNumberHelper: Sized {
+                fn checked_mul(&self, other: u8) -> Option<Self>;
+            }
+            impl ReadNumberHelper for u8 {
+                fn checked_mul(&self, other: u8) -> Option<Self> {
+                    u8::checked_mul(*self, other)
+                }
+            }
+
+            pub trait Residual<O> {}
+            pub trait Try {
+                type Output;
+                type Residual: Residual<Self::Output>;
+            }
+            pub fn spec_try_fold<B, R: Try<Output = B>>(init: B) -> B {
+                init
+            }
+
+            pub fn slice_get_and_ascii(len: usize) -> usize {
+                let b = unknown_buf();
+                let _s = &b[0..len];
+                b"0123".as_ascii().is_some() as usize
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateDerefTargetSpecs =
+                        mapOf("IoSlice" to CrateDerefTargetSpec(targetRenderedType = "List<UByte>")),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.get")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asAscii")
+        assertContains(kt, "ErrorData.Custom<CustomOwner>")
+        assertContains(kt, "this.write(bufs[0].deref())")
+        assertContains(kt, "v4?.let({ IpAddr.V4(it) })")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedMul as coreNumCheckedMul")
+        assertContains(kt, "this.coreNumCheckedMul(other)")
+        assertFalse(kt.contains("Residual : Residual<"))
+    }
+
+    @Test
+    fun batch2aeAsAsciiUnwrapSliceGuardPrimitiveReturnLocalDefaultEnumerateMutLoopAsRefImplAndMutableListArrayCoercion() {
+        val rs =
+            """
+            pub struct Cursor<T> {
+                inner: T,
+            }
+
+            impl<T: AsRef<[u8]>> Cursor<T> {
+                pub fn split_len(&self) -> usize {
+                    self.inner.len()
+                }
+            }
+
+            pub fn take_mut_slice(_buf: &mut [u8]) {}
+
+            pub fn pass_array_to_mut_slice(mut buf: [u8; 4]) {
+                take_mut_slice(&mut buf);
+            }
+
+            pub fn ascii_check(bytes: &[u8]) -> usize {
+                bytes.as_ascii().unwrap().len()
+            }
+
+            pub fn seg_arr(flag: bool) -> [u16; 8] {
+                if flag {
+                    [0, 0, 0, 0, 0, 0, 0, 1]
+                } else {
+                    [0; 8]
+                }
+            }
+
+            pub fn guard_and_enumerate_and_local_default(flag: bool) -> usize {
+                #[derive(Default)]
+                struct Span {
+                    start: usize,
+                    len: usize,
+                }
+                let mut current = Span::default();
+                let segs = seg_arr(flag);
+                let ok = match segs {
+                    [a, b, ..] if a == 0 && b < 0x200 => true,
+                    _ => false,
+                };
+                for (i, segment) in segs.iter().enumerate() {
+                    if segment == 0 {
+                        current.start = i;
+                        current.len += 1;
+                    }
+                }
+                let mut groups: [u16; 4] = [0; 4];
+                for (j, slot) in groups.iter_mut().enumerate() {
+                    *slot = (j as u16) + 1;
+                }
+                if ok { current.len } else { segs.cmp(&[0; 8]) as usize }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.ipaddr",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.cmp")
+        assertContains(kt, "public fun Cursor<List<UByte>>.splitLen()")
+        assertContains(kt, "takeMutSlice(buf.toMutableList())")
+        assertContains(kt, "bytes.asAscii()!!")
+        assertFalse(kt.contains(".asAscii().unwrap()"))
+        assertContains(kt, "UShortArray(8)")
+        assertContains(kt, "var current = Span(0, 0)")
+        assertFalse(kt.contains("Span.default()"))
+        assertContains(kt, "segs[1] < 0x200u.toUShort()")
+        assertContains(kt, "if (segment == 0u.toUShort())")
+        assertContains(kt, "for (j in groups.indices)")
+        assertContains(kt, "groups[j] =")
+    }
+
+    @Test
+    fun batch2afMutableSliceArgDoubleDerefMapOrRangeBoundsContainsCompanionShadowNarrowSubAsciiAsStrAndHashTraits() {
+        val rs =
+            """
+            pub struct IoSlice;
+            pub struct AsciiChar(u8);
+            pub struct Range<T> {
+                pub start: T,
+                pub end: T,
+            }
+
+            impl<T> Range<T> {
+                pub fn contains<U>(&self, item: &U) -> bool
+                where
+                    T: PartialOrd<U>,
+                    U: PartialOrd<T>,
+                {
+                    <Self as RangeBounds<T>>::contains(self, item)
+                }
+            }
+
+            pub fn backslash(c: u8) -> u8 {
+                c
+            }
+
+            pub struct EscapeIterInner<E> {
+                e: E,
+            }
+
+            impl<E> EscapeIterInner<E> {
+                pub fn backslash(c: u8) -> u8 {
+                    backslash(c)
+                }
+
+                pub fn narrow_len(start: u8, end: u8) -> usize {
+                    usize::from(end - start)
+                }
+            }
+
+            pub fn slice_write(_s: &mut [u8]) {}
+
+            pub fn call_mut_slice(mut arr: [u8; 4]) {
+                slice_write(&mut arr);
+                slice_write(arr.as_mut_slice());
+            }
+
+            pub fn pick_non_empty<'a>(bufs: &'a [IoSlice]) -> &'a [u8] {
+                bufs.iter().find(|b| !b.deref().is_empty()).map_or(&[][..], |b| &**b)
+            }
+
+            pub fn ascii_slice_str(chars: &[AsciiChar]) -> &str {
+                chars.as_str()
+            }
+
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+                fn write(&mut self, bytes: &[u8]);
+            }
+
+            pub trait Hash {
+                fn hash<H: Hasher>(&self, state: &mut H);
+                fn hash_slice<H: Hasher>(data: &[Self], state: &mut H)
+                where
+                    Self: Sized,
+                {
+                    for piece in data {
+                        piece.hash(state);
+                    }
+                }
+            }
+
+            pub trait BuildHasher {
+                type Hasher: Hasher;
+                fn build_hasher(&self) -> Self::Hasher;
+                fn hash_one<T: Hash>(&self, x: T) -> u64 {
+                    let mut hasher = self.build_hasher();
+                    x.hash(&mut hasher);
+                    hasher.finish()
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.hash",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateDerefTargetSpecs =
+                        mapOf("IoSlice" to CrateDerefTargetSpec(targetRenderedType = "List<UByte>")),
+                    crateFnParamSimpleTypes =
+                        mapOf("sliceWrite" to listOf("List<UByte>")),
+                    crateCompanionExtensionSubpackages =
+                        mapOf("Hasher.finish" to listOf("hash.sip")),
+                ),
+            )
+        assertContains(kt, "sliceWrite(arr.toMutableList())")
+        assertContains(kt, "listOf<UByte>()")
+        assertContains(kt, "b.deref()")
+        assertContains(kt, "kmCompareValues(startBound0.value, item)")
+        assertContains(kt, "io.github.kotlinmania.rustlang.core.hash.backslash(c)")
+        assertContains(kt, "(end - start).toUByte()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ascii.asciichar.asStr")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.hash.sip.finish"))
+        assertContains(kt, "public interface Hash<T>")
+        assertContains(kt, "public companion object")
+        assertContains(kt, "public fun <T : Hash<*>, H : Hasher> hashSlice")
+        assertContains(kt, "where Hasher : io.github.kotlinmania.rustlang.core.hash.Hasher")
+    }
+
+    @Test
+    fun batch2agCheckedSignedDiffBuildHasherDetachOwnerAssocNeverShortCircuitTryBlockAndBlanketSizeHintOptionPredicates() {
+        val rs =
+            """
+            use crate::io::size_hint::SizeHint;
+
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+            }
+
+            pub trait BuildHasher {
+                type Hasher: Hasher;
+                fn build_hasher(&self) -> Self::Hasher;
+            }
+
+            pub struct BuildHasherDefault<H>(core::marker::PhantomData<H>);
+
+            impl<H: Default + Hasher> BuildHasher for BuildHasherDefault<H> {
+                type Hasher = H;
+                fn build_hasher(&self) -> H {
+                    H::default()
+                }
+            }
+
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+            }
+
+            pub trait Step {}
+            pub trait TrustedStep: Step {}
+
+            pub mod ops {
+                pub struct RangeInclusive<A> {
+                    pub start: A,
+                    pub end: A,
+                }
+            }
+
+            trait RangeInclusiveIteratorImpl {
+                type Item;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    R: Try<Output = B>;
+            }
+
+            impl<A: Step> RangeInclusiveIteratorImpl for ops::RangeInclusive<A> {
+                type Item = A;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    accum = f(accum, self.start)?;
+                    try { accum }
+                }
+            }
+
+            impl<T: TrustedStep> RangeInclusiveIteratorImpl for ops::RangeInclusive<T> {
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    accum = f(accum, self.start)?;
+                    try { accum }
+                }
+            }
+
+            impl<A: Step> ops::RangeInclusive<A> {
+                fn try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    R: Try<Output = B>,
+                {
+                    self.spec_try_fold(init, f)
+                }
+
+                fn fold<B, F>(mut self, init: B, f: F) -> B {
+                    self.try_fold(init, NeverShortCircuit::wrap_mut_2(f)).0
+                }
+            }
+
+            pub trait LocalSizeHint {
+                fn lower_bound(&self) -> usize;
+                fn upper_bound(&self) -> Option<usize>;
+            }
+
+            impl<T: ?Sized> LocalSizeHint for T {
+                default fn lower_bound(&self) -> usize {
+                    0
+                }
+                default fn upper_bound(&self) -> Option<usize> {
+                    None
+                }
+            }
+
+            pub fn chain_lower<T>(first: &T) -> usize {
+                SizeHint::lower_bound(first)
+            }
+
+            pub fn seek_check(pos: u64, limit: u64, offset: i64) -> Option<i64> {
+                if !pos.checked_add_signed(offset).is_some_and(|p| p <= limit) {
+                    return None;
+                }
+                Some(limit.checked_signed_diff(pos).unwrap())
+            }
+            """.trimIndent()
+        val sizeHintTrait =
+            recognizeRust(
+                """
+                pub trait SizeHint {
+                    fn lower_bound(&self) -> usize;
+                    fn upper_bound(&self) -> Option<usize>;
+                }
+                """.trimIndent(),
+            ).file.items.filterIsInstance<Item.Trait>().single()
+        CrateTraitAstRegistry.register("test-batch2ag-traits", mapOf("SizeHint" to sizeHintTrait))
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.util",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages = mapOf("SizeHint" to listOf("io.sizehint")),
+                    crateTraitAstRegistryKey = "test-batch2ag-traits",
+                    externalCrateTupleStructArity = mapOf("NeverShortCircuit" to 1),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedSignedDiff")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.sizehint.lowerBound")
+        assertContains(kt, "first.lowerBound()")
+        assertContains(kt, "public fun <H : Hasher> BuildHasherDefault<H>.buildHasher(")
+        assertFalse(kt.contains("class BuildHasherDefault<H>") && kt.contains(") : BuildHasher<H>"))
+        assertContains(kt, "fromOutputRFn: (B) -> R")
+        assertContains(kt, "fromResidualRFn: (Residual) -> R")
+        assertContains(kt, "return fromOutputRFn(accum)")
+        assertContains(kt, "is ControlFlow.Continue -> tryBranch.value")
+        assertContains(kt, "is ControlFlow.Break -> return fromResidualRFn(tryBranch.value)")
+        assertContains(kt, "this.specTryFold(init, f, fromResidualRFn, fromOutputRFn)")
+        assertContains(kt, "NeverShortCircuit.fromOutput(")
+        assertContains(kt, "NeverShortCircuit.fromResidual(")
+        assertContains(kt, ").value")
+        assertContains(kt, "public fun lowerBound(): Int {\n        return 0\n    }")
+        assertContains(kt, "public fun upperBound(): Int? {\n        return null\n    }")
+        assertContains(kt, "?.let({ p -> p <= limit }) == true")
+        assertContains(kt, "limit.checkedSignedDiff(pos)!!")
+    }
+
+    @Test
+    fun batch2ahBlanketTypeIdSipWriteU8OptionNoneCursorMutRefOsFunctionsDerefManuallyDropAndRangeInto() {
+        val crossHasher =
+            recognizeRust(
+                """
+                pub trait Hasher {
+                    fn finish(&self) -> u64;
+                    fn write(&mut self, bytes: &[u8]);
+                    fn write_u8(&mut self, i: u8) {
+                        self.write(&[i]);
+                    }
+                }
+                """.trimIndent(),
+            ).file.items.filterIsInstance<Item.Trait>().single()
+        CrateTraitAstRegistry.register("test-batch2ah-traits", mapOf("Hasher" to crossHasher))
+        val rs =
+            """
+            use crate::intrinsics::reflection::type_id;
+            use crate::io::error::{Error, ErrorKind};
+            use crate::ops::Range as OpsRange;
+            use crate::sync::atomic::{AtomicPtr, Ordering};
+
+            pub trait Any {
+                fn type_id(&self) -> TypeId;
+            }
+
+            impl<T: 'static + ?Sized> Any for T {
+                fn type_id(&self) -> TypeId {
+                    TypeId::of::<T>()
+                }
+            }
+
+            pub trait IsUnit {
+                const IS_UNIT: bool;
+            }
+
+            impl<T: ?Sized> IsUnit for T {
+                const IS_UNIT: bool = type_id::<Self>() == type_id::<()>();
+            }
+
+            pub struct State {
+                pub v0: u64,
+            }
+
+            pub trait Sip {
+                fn c_rounds(state: &mut State);
+            }
+
+            pub struct SipHasher13 {
+                hasher: Hasher<Sip13Rounds>,
+            }
+
+            pub struct Hasher<S: Sip> {
+                pub state: State,
+                marker: core::marker::PhantomData<S>,
+            }
+
+            impl<S: Sip> crate::hash::Hasher for Hasher<S> {
+                fn finish(&self) -> u64 {
+                    self.state.v0
+                }
+
+                fn write(&mut self, _msg: &[u8]) {
+                    S::c_rounds(&mut self.state);
+                }
+
+                fn write_str(&mut self, s: &str) {
+                    self.write(s.as_bytes());
+                    self.write_u8(0xff);
+                }
+            }
+
+            impl SipHasher13 {
+                pub fn write_str(&mut self, s: &str) {
+                    self.hasher.write_str(s);
+                }
+
+                pub fn check_none(&self) -> Option<()> {
+                    assert_failed(AssertKind::Eq, 1usize, 1usize, Option::None);
+                    None
+                }
+            }
+
+            pub struct Cursor<T> {
+                inner: T,
+                pos: u64,
+            }
+
+            impl<T> Cursor<T> {
+                pub const fn into_parts_mut(&mut self) -> (&mut u64, &mut T) {
+                    (&mut self.pos, &mut self.inner)
+                }
+            }
+
+            pub struct OsFunctions;
+
+            impl OsFunctions {
+                pub const DEFAULT: Self = OsFunctions;
+            }
+
+            static OS_FUNCTIONS: AtomicPtr<OsFunctions> = AtomicPtr::new(OsFunctions::DEFAULT as *const _ as *mut _);
+
+            pub fn os_ptr_cast_and_deref() -> OsFunctions {
+                unsafe { &*OS_FUNCTIONS.load(Ordering::Relaxed) }
+            }
+
+            pub struct Custom;
+            pub struct CustomOwner;
+            pub struct SimpleMessage;
+            pub enum ErrorData<C> {
+                Custom(C),
+                SimpleMessage(SimpleMessage),
+            }
+
+            pub struct Repr(*mut u8, ());
+
+            impl Repr {
+                pub fn data(&self) -> ErrorData<&Custom> {
+                    unsafe { decode_repr(self.0, |c| &*c) }
+                }
+
+                pub fn into_data(self) -> ErrorData<CustomOwner> {
+                    let this = core::mem::ManuallyDrop::new(self);
+                    unsafe { decode_repr(this.0, |_| CustomOwner) }
+                }
+            }
+
+            unsafe fn decode_repr<C, F>(ptr: *mut u8, make_custom: F) -> ErrorData<C>
+            where
+                F: FnOnce(*mut Custom) -> C,
+            {
+                ErrorData::Custom(make_custom(ptr.cast()))
+            }
+
+            pub fn simple_msg_deref(ptr: *mut u8) -> ErrorData<SimpleMessage> {
+                unsafe { ErrorData::SimpleMessage(&*ptr.cast::<SimpleMessage>().as_ptr()) }
+            }
+
+            pub fn range_bound_user() -> OpsRange<u8> {
+                OpsRange { start: 0, end: 1 }
+            }
+
+            pub fn error_from_kind(flag: bool) -> core::result::Result<(), Error> {
+                if !flag {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                Ok(())
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.io.util",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "Hasher" to listOf("hash"),
+                            "Range" to listOf("ops.range", "range"),
+                            "Error" to listOf("io.error"),
+                            "ErrorKind" to listOf("io.error"),
+                        ),
+                    crateSubpackageRawLeafNames = mapOf("hash" to "hash", "ops" to "ops", "ops.range" to "range", "range" to "range", "io.error" to "error"),
+                    crateTraitAstRegistryKey = "test-batch2ah-traits",
+                    crateFromImplPairs = setOf("Error" to "ErrorKind"),
+                ),
+            )
+        assertFalse(kt.contains("public fun typeId(): TypeId = RustTypeId.of<T>()"))
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.RustTypeId")
+        assertContains(kt, "RustTypeId.of<Any>() == RustTypeId.of<Unit>()")
+        assertContains(kt, "this.hasher.writeStr(s, { wArg0 -> Sip13Rounds.cRounds(wArg0) })")
+        assertContains(kt, "public open fun writeU8(i: UByte, cRoundsSFn: (State) -> Unit)")
+        assertContains(kt, "assertFailed(AssertKind.Eq, 1, 1, null)")
+        assertContains(kt, "Pair(RustMutableReference(allocateNativeCell(this.pos, PrimitiveLayouts.U64), PrimitiveLayouts.U64), this.inner)")
+        assertContains(kt, "constPtrFromRustCast(OsFunctions.DEFAULT)")
+        assertContains(kt, "rustDerefPtr<OsFunctions>(")
+        assertContains(kt, "rustDerefPtr<Custom>(c)")
+        assertContains(kt, "thisRef.field0")
+        assertContains(kt, "ErrorData.SimpleMessage(rustDerefPtr<SimpleMessage>(ptr.cast().asPtr()))")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ops.range.Range")
+        assertContains(kt, "Error.from(ErrorKind.InvalidInput)")
+    }
+
+    @Test
+    fun batch2aiUtilQualifiedFromReprBitpackedPrivateFromPrimBorrowedBufAndParserWitnesses() {
+        val rs =
+            """
+            use crate::fmt::Error;
+            use crate::mem::MaybeUninit;
+            use crate::ptr::NonNull;
+            use crate::slice;
+
+            pub fn fmt_err(e: Error) -> Error {
+                e
+            }
+
+            pub fn invalid_input_err() -> crate::result::Result<(), crate::io::error::Error> {
+                Err(crate::io::error::ErrorKind::InvalidInput.into())
+            }
+
+            pub fn decode_kind(kind_bits: u32) -> crate::io::error::ErrorKind {
+                crate::io::error::ErrorKind::from_prim(kind_bits).unwrap_or_else(|| unreachable_unchecked())
+            }
+
+            pub struct BorrowedBuf<'data, T> {
+                buf: &'data mut [MaybeUninit<T>],
+                filled: usize,
+                init: bool,
+            }
+
+            impl<'data, T: Copy> From<&'data mut [T]> for BorrowedBuf<'data, T> {
+                fn from(slice: &'data mut [T]) -> BorrowedBuf<'data, T> {
+                    BorrowedBuf {
+                        buf: unsafe { &mut *(slice as *mut [T] as *mut [MaybeUninit<T>]) },
+                        filled: 0,
+                        init: true,
+                    }
+                }
+            }
+
+            pub struct BorrowedCursor<'a, T> {
+                buf: NonNull<MaybeUninit<T>>,
+                borrowed_buf: NonNull<BorrowedBuf<'a, T>>,
+            }
+
+            impl<'a, T> BorrowedCursor<'a, T> {
+                fn buf_mut(&mut self) -> &mut [MaybeUninit<T>] {
+                    let len = self.buf_len();
+                    unsafe { slice::from_raw_parts_mut(self.buf.as_ptr(), len) }
+                }
+
+                fn buf_len(&self) -> usize {
+                    unsafe {
+                        let borrowed_buf = self.borrowed_buf.as_ptr();
+                        let buf_ptr: *const &'a mut [MaybeUninit<T>] = &raw const (*borrowed_buf).buf;
+                        let buf_ptr: *const *const [MaybeUninit<T>] = buf_ptr.cast();
+                        let buf: *const [MaybeUninit<T>] = *buf_ptr;
+                        buf.len()
+                    }
+                }
+
+                fn unfilled_slice(&mut self) -> &mut [MaybeUninit<T>] {
+                    let filled = self.filled();
+                    unsafe { self.buf_mut().get_unchecked_mut(filled..) }
+                }
+
+                fn filled(&self) -> usize {
+                    unsafe { (*self.borrowed_buf.as_ptr()).filled }
+                }
+
+                unsafe fn set_buf_init(&mut self, init: bool) {
+                    unsafe {
+                        (*self.borrowed_buf.as_ptr()).init = init;
+                    }
+                }
+            }
+
+            impl<'a, T: Default + Copy> BorrowedCursor<'a, T> {
+                pub fn ensure_init(&mut self) -> &mut [T] {
+                    self.unfilled_slice().write_default();
+                    unsafe { self.set_buf_init(true) };
+                    unsafe { self.unfilled_slice().assume_init_mut() }
+                }
+            }
+
+            trait ReadNumberHelper: Sized {
+                const ZERO: Self;
+                fn checked_mul(&self, other: u32) -> Option<Self>;
+                fn checked_add(&self, other: u32) -> Option<Self>;
+            }
+
+            impl ReadNumberHelper for u8 {
+                const ZERO: Self = 0;
+                fn checked_mul(&self, other: u32) -> Option<Self> { None }
+                fn checked_add(&self, other: u32) -> Option<Self> { None }
+            }
+
+            impl ReadNumberHelper for u16 {
+                const ZERO: Self = 0;
+                fn checked_mul(&self, other: u32) -> Option<Self> { None }
+                fn checked_add(&self, other: u32) -> Option<Self> { None }
+            }
+
+            pub struct Ipv4Addr([u8; 4]);
+            pub struct Ipv6Addr([u16; 8]);
+            pub struct Parser;
+
+            impl Parser {
+                fn read_atomically<T, F>(&mut self, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                fn read_separator<T, F>(&mut self, _sep: char, _index: usize, inner: F) -> Option<T>
+                where
+                    F: FnOnce(&mut Parser) -> Option<T>,
+                {
+                    inner(self)
+                }
+
+                fn read_radix_max_digits<T: ReadNumberHelper + TryFrom<u32>>(&mut self, radix: u32) -> Option<T> {
+                    let result = radix;
+                    result.try_into().ok()
+                }
+
+                fn read_decimal<T: ReadNumberHelper>(&mut self, first: u32) -> Option<T> {
+                    let mut result = T::ZERO.checked_add(first)?;
+                    result = result.checked_mul(10)?;
+                    Some(result)
+                }
+
+                fn read_ipv4_addr(&mut self) -> Option<Ipv4Addr> {
+                    let mut groups = [0; 4];
+                    for (i, slot) in groups.iter_mut().enumerate() {
+                        *slot = self.read_separator('.', i, |p| p.read_radix_max_digits(10))?;
+                    }
+                    Some(groups.into())
+                }
+
+                fn read_ipv6_addr(&mut self) -> Option<Ipv6Addr> {
+                    fn read_groups(p: &mut Parser, groups: &mut [u16]) -> usize {
+                        for (i, slot) in groups.iter_mut().enumerate() {
+                            let group = p.read_separator(':', i, |p| p.read_radix_max_digits(16));
+                            match group {
+                                Some(g) => *slot = g,
+                                None => return i,
+                            }
+                        }
+                        groups.len()
+                    }
+                    let mut tail = [0; 7];
+                    let limit = 4;
+                    let _ = read_groups(self, &mut tail[..limit]);
+                    let mut head = [0; 8];
+                    let _ = read_groups(self, &mut head);
+                    Some(head.into())
+                }
+
+                fn read_port(&mut self) -> Option<u16> {
+                    self.read_atomically(|p| p.read_decimal(1))
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.net.parser",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "ErrorKind" to listOf("io.error"),
+                            "Error" to listOf("fmt", "io.error"),
+                        ),
+                    crateFnReturnTypes = mapOf("ErrorKind.fromPrim" to "ErrorKind?"),
+                    crateFromImplPairs =
+                        setOf(
+                            "Error" to "ErrorKind",
+                            "Ipv4Addr" to "UByteArray",
+                            "Ipv6Addr" to "UShortArray",
+                        ),
+                ),
+            )
+        assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
+        assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
+        assertContains(kt, "sliceAsMaybeUninitMut(slice)")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, UnresolvedTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
+        assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
+        assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")
+        assertContains(kt, "this.unfilledSlice().writeDefault(defaultTFn)")
+        assertContains(kt, "public open fun <T> readRadixMaxDigits(radix: UInt, tryFromTFn: (UInt) -> Result<T, *>): T?")
+        assertContains(kt, "tryFromTFn(result).ok()")
+        assertContains(kt, "checkedAddTFn(zeroTVal, first)")
+        assertContains(kt, "checkedMulTFn(result, 10u)")
+        assertContains(kt, "MutableList(4) { 0u.toUByte() }")
+        assertContains(kt, "UByte.tryFrom(wArg0)")
+        assertContains(kt, "Ipv4Addr.from(groups.toUByteArray())")
+        assertContains(kt, "MutableList(7) { 0u.toUShort() }")
+        assertContains(kt, "UShort.tryFrom(wArg0)")
+        assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
+        assertContains(kt, "UShort.ZERO")
+    }
+
+    @Test
+    fun batch2ajWtf8AndAnyLowering() {
+        val rs =
+            """
+            use crate::intrinsics::reflection::{type_id, type_id_vtable};
+            use crate::mem::type_info::{TraitImpl, TypeKind};
+            use crate::{hash, ptr, str};
+
+            pub trait Any {
+                fn type_id(&self) -> TypeId;
+            }
+
+            impl<T: 'static + ?Sized> Any for T {
+                fn type_id(&self) -> TypeId {
+                    TypeId::of::<T>()
+                }
+            }
+
+            impl dyn Any {
+                pub fn is<T: Any>(&self) -> bool {
+                    TypeId::of::<T>() == self.type_id()
+                }
+
+                pub unsafe fn downcast_unchecked_ref<T: Any>(&self) -> &T {
+                    debug_assert!(self.is::<T>());
+                    unsafe { &*(self as *const dyn Any as *const T) }
+                }
+
+                pub unsafe fn downcast_unchecked_mut<T: Any>(&mut self) -> &mut T {
+                    debug_assert!(self.is::<T>());
+                    unsafe { &mut *(self as *mut dyn Any as *mut T) }
+                }
+            }
+
+            impl dyn Any + Send {
+                pub unsafe fn downcast_unchecked_ref<T: Any>(&self) -> &T {
+                    unsafe { <dyn Any>::downcast_unchecked_ref::<T>(self) }
+                }
+            }
+
+            pub struct TypeId {
+                pub(crate) data: [*const (); 4],
+            }
+
+            impl TypeId {
+                pub const fn of<T: ?Sized + 'static>() -> TypeId {
+                    const { type_id::<T>() }
+                }
+
+                pub fn trait_info_of<T: TryAsDynCompatible + ?Sized>(self) -> Option<TraitImpl<T>> {
+                    unsafe { core::mem::transmute(self.trait_info_of_trait_type_id(const { type_id::<T>() })) }
+                }
+
+                pub fn trait_info_of_trait_type_id(self, trait_ty: TypeId) -> Option<TraitImpl<*const ()>> {
+                    if self.size().is_none() {
+                        return None;
+                    }
+                    if matches!(trait_ty.info().kind, TypeKind::DynTrait(_))
+                        && let Some(vtable) = type_id_vtable(self, trait_ty)
+                    {
+                        Some(TraitImpl { vtable })
+                    } else {
+                        None
+                    }
+                }
+
+                pub fn as_u128(self) -> u128 {
+                    let mut bytes = [0; 16];
+                    for (i, chunk) in self.data.iter().copied().enumerate() {
+                        let chunk = (chunk.addr() as u32).to_le_bytes();
+                        let start = i * chunk.len();
+                        bytes[start..(start + chunk.len())].copy_from_slice(&chunk);
+                    }
+                    u128::from_ne_bytes(bytes)
+                }
+            }
+
+            pub trait TryAsDynCompatible {}
+
+            pub const fn try_as_dyn<T: ?Sized, U: TryAsDynCompatible + ?Sized>(t: &T) -> Option<&U> {
+                let vtable = const { type_id::<T>().trait_info_of::<U>().as_ref().map(TraitImpl::get_vtable) };
+                match vtable {
+                    Some(dyn_metadata) => {
+                        let pointer = ptr::from_raw_parts(t as *const T as *const (), dyn_metadata);
+                        Some(unsafe { &*pointer })
+                    }
+                    None => None,
+                }
+            }
+
+            pub const fn try_as_dyn_mut<T: ?Sized, U: TryAsDynCompatible + ?Sized>(t: &mut T) -> Option<&mut U> {
+                let vtable = const { type_id::<T>().trait_info_of::<U>().as_ref().map(TraitImpl::get_vtable) };
+                match vtable {
+                    Some(dyn_metadata) => {
+                        let pointer = ptr::from_raw_parts_mut(t as *mut T as *mut (), dyn_metadata);
+                        Some(unsafe { &mut *pointer })
+                    }
+                    None => None,
+                }
+            }
+
+            pub struct Wtf8Wrap { bytes: [u8] }
+            impl Wtf8Wrap {
+                pub fn as_str(&self) -> Result<&str, str::Utf8Error> {
+                    str::from_utf8(&self.bytes)
+                }
+
+                pub fn make_lower(&mut self) {
+                    self.bytes.make_ascii_lowercase()
+                }
+
+                pub fn count_chars(&self, s: &str) -> usize {
+                    for c in s.chars() {
+                        let _ = c.escape_debug_ext(EscapeDebugExtArgs { escape_single_quote: false, escape_double_quote: true, .. });
+                    }
+                    s.chars().count()
+                }
+
+                pub unsafe fn clone_bytes(&self, dst: *mut ()) {
+                    unsafe { self.bytes.clone_to_uninit(dst) }
+                }
+            }
+
+            impl hash::Hash for Wtf8Wrap {
+                fn hash<H: hash::Hasher>(&self, state: &mut H) {
+                    state.write(&self.bytes);
+                }
+            }
+
+            pub fn check_surrogate_guard(mut iter: impl Iterator<Item = u8>) -> u8 {
+                match (iter.next(), iter.next()) {
+                    (Some(b2), Some(_b3)) if b2 >= 0xA0 => b2,
+                    _ => 0,
+                }
+            }
+
+            pub fn encode_next(cp: u32) -> u16 {
+                let mut buf = [0; 2];
+                let _ = encode_utf16_raw(cp, &mut buf);
+                buf[0]
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                FileHeaderContext(
+                    projectNamespace = "io.github.kotlinmania.rustlang.core",
+                    packageName = "io.github.kotlinmania.rustlang.core.any",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    crateSymbolSubpackages =
+                        mapOf(
+                            "Utf8Error" to listOf("str.error"),
+                            "TraitImpl" to listOf("mem.typeinfo"),
+                            "TypeKind" to listOf("mem.typeinfo"),
+                            "typeId" to listOf("intrinsics.reflection"),
+                            "typeIdVtable" to listOf("intrinsics.reflection"),
+                            "fromRawParts" to listOf("ptr.metadata"),
+                            "fromRawPartsMut" to listOf("ptr.metadata"),
+                        ),
+                    crateFnReturnTypes =
+                        mapOf(
+                            "ptr.metadata.fromRawParts" to "ConstPtr",
+                            "ptr.metadata.fromRawPartsMut" to "MutPtr",
+                            "fromRawParts" to "ConstPtr",
+                            "fromRawPartsMut" to "MutPtr",
+                        ),
+                    crateInstanceMethodKeys = setOf("TraitImpl.getVtable"),
+                ),
+            )
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.error.Utf8Error")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.rustChars")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.clone.cloneToUninit")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.makeAsciiLowercase")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.escapeDebugExt")
+        assertContains(kt, "s.rustChars()")
+        assertContains(kt, "public inline fun <reified T> T.typeId(): TypeId")
+        assertContains(kt, "return TypeId.of<T>()")
+        assertContains(kt, "public inline fun <reified T> Any.isMatch(): Boolean")
+        assertContains(kt, "public inline fun <reified T> Any.downcastUncheckedRef(")
+        assertContains(kt, "public inline fun <reified T> Any.downcastUncheckedMut(")
+        assertContains(kt, "public inline fun <reified T : TryAsDynCompatible> traitInfoOf(")
+        assertContains(kt, "public inline fun <reified T> of(): TypeId")
+        assertContains(kt, "return typeId<T>()")
+        assertContains(kt, "MutableList(16) { 0u.toUByte() }")
+        assertContains(kt, "ArrayDeque(this.data).mapIndexed")
+        assertContains(kt, "is TypeKind.DynTrait -> true")
+        assertContains(kt, "TraitImpl(vtable = vtable)")
+        assertContains(kt, "?.let({ it.getVtable() })")
+        assertContains(kt, "rustDerefPtr<U>(pointer)")
+        assertContains(kt, "state = 31 * state + (this.bytes).hashCode()")
+        assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
+        assertContains(kt, "MutableList(2) { 0u.toUShort() }")
+        assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
+    }
+
+    @Test
+    fun `batch2alWarningFreeLowering eliminates redundant casts conversions and signature mismatches`() {
+        val rustSource =
+            """
+            pub enum Ordering { Less, Equal, Greater }
+            pub struct State { pub v0: u64 }
+            pub struct Ipv4Addr { pub octets: [u8; 4] }
+            impl Ipv4Addr {
+                pub fn to_bits(self) -> u32 { 0 }
+            }
+            impl From<Ipv4Addr> for u32 {
+                fn from(ip: Ipv4Addr) -> u32 { ip.to_bits() }
+            }
+
+            pub enum IpAddr {
+                V4(Ipv4Addr),
+                V6(u128),
+            }
+            impl IpAddr {
+                pub fn is_loopback(&self) -> bool {
+                    match *self {
+                        IpAddr::V4(ip) => ip.to_bits() == 0,
+                        IpAddr::V6(_) => false,
+                    }
+                }
+            }
+
+            pub struct Range<Idx> { pub start: Idx, pub end: Idx }
+            pub struct EscapeIter { pub alive: Range<u8> }
+            impl EscapeIter {
+                const LITERAL_ESCAPE_START: u8 = 128;
+                pub fn start_byte() -> u8 { Self::LITERAL_ESCAPE_START }
+                pub fn printable() -> Self { Self { alive: Self::LITERAL_ESCAPE_START..(Self::LITERAL_ESCAPE_START + 1) } }
+            }
+
+            pub fn cmp_quad_elem<T, U, V, W>(a: (T, U, V, W), b: (T, U, V, W)) -> Option<Ordering> {
+                a.0.partial_cmp(&b.0)
+            }
+
+            pub fn check_opt_chain(opt: Option<u8>, idx: usize, len: usize) -> usize {
+                match opt {
+                    Some(c) => c as usize,
+                    None if idx == len => 0,
+                    None => 1,
+                }
+            }
+
+            pub trait Sip {
+                fn c_rounds(_: &mut State);
+            }
+            pub struct Sip13Rounds;
+            impl Sip for Sip13Rounds {
+                fn c_rounds(state: &mut State) { state.v0 = 1; }
+            }
+
+            pub fn checked_step_u8(start: u8, n: usize) -> Option<u8> {
+                match u8::try_from(n) {
+                    Ok(n1) => start.checked_add(n1),
+                    Err(_) => None,
+                }
+            }
+
+            pub fn checked_mul_u32(a: u32, other: u32) -> Option<u32> {
+                a.checked_mul(other.try_into().ok()?)
+            }
+
+            pub fn raw_slice_view(ptr: *const u8, len: usize) -> &'static [u8] {
+                unsafe { slice::from_raw_parts(ptr, len) }
+            }
+
+            pub fn encode_raw_os(code: RawOsError) -> usize {
+                code as usize
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rustSource),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2al",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        crateSymbolSubpackages = mapOf("RawOsError" to listOf("io.error")),
+                        crateNumericTypeKinds = mapOf("io.error.RawOsError" to "I32"),
+                    ),
+            )
+        assertContains(kt, "kmPartialCompareValues(a[0], b[0])")
+        assertTrue("as T)" !in kt)
+        assertTrue("this as IpAddr.V4" !in kt)
+        assertTrue("matchVal == null &&" !in kt)
+        assertContains(kt, "idx == len -> 0")
+        assertContains(kt, "public fun cRounds(arg0: State)")
+        assertContains(kt, "public override fun cRounds(arg0: State)")
+        assertContains(kt, "start.checkedAdd(n1)")
+        assertTrue("start.checkedAdd(n1.toUByte())" !in kt)
+        assertTrue(".ok() ?: return null)).toUInt()" !in kt)
+        assertContains(kt, "linearSliceView(ptr, len, PrimitiveLayouts.U8)")
+        assertContains(kt, "return ip.toBits()")
+        assertTrue("ip.toBits().toUInt()" !in kt)
+        assertContains(kt, "return EscapeIter.LITERAL_ESCAPE_START")
+        assertContains(kt, "Range(start = EscapeIter.LITERAL_ESCAPE_START, end = (EscapeIter.LITERAL_ESCAPE_START + 1u.toUByte()).toUByte())")
+        assertTrue("LITERAL_ESCAPE_START.toUByte()" !in kt)
+        assertContains(kt, "return code")
+        assertTrue("code.toInt()" !in kt)
+    }
+
+    @Test
+    fun `batch2amJvmPlatformDeclarationClashLowering annotates colliding accessors and deduplicates erased fn overloads`() {
+        val rustSource =
+            """
+            pub trait Step {}
+            pub trait TrustedStep: Step {}
+            pub trait Try {}
+            pub struct RangeInclusive<Idx> { pub start: Idx, pub end: Idx }
+
+            pub trait RangeInclusiveIteratorImpl {
+                type Item;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try;
+            }
+
+            impl<A: Step> RangeInclusiveIteratorImpl for RangeInclusive<A> {
+                type Item = A;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, A) -> R,
+                    R: Try,
+                {
+                    loop {}
+                }
+            }
+
+            impl<T: TrustedStep> RangeInclusiveIteratorImpl for RangeInclusive<T> {
+                type Item = T;
+                fn spec_try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, T) -> R,
+                    R: Try,
+                {
+                    loop {}
+                }
+            }
+
+            pub struct SocketAddrV4 {
+                pub ip: u32,
+                pub port: u16,
+                pub vtable: u64,
+            }
+            impl SocketAddrV4 {
+                pub fn set_ip(&mut self, new_ip: u32) { self.ip = new_ip; }
+                pub fn set_port(&mut self, new_port: u16) { self.port = new_port; }
+                pub fn get_vtable(&self) -> u64 { self.vtable }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rustSource),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2am",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertContains(kt, "@set:kotlin.jvm.JvmName(\"assignIpField\")")
+        assertContains(kt, "@set:kotlin.jvm.JvmName(\"assignPortField\")")
+        assertContains(kt, "@get:kotlin.jvm.JvmName(\"vtableField\")")
+        assertTrue(Regex("""\bfun\b[^{]*\bspecTryFold\(""").findAll(kt.substringAfter("public interface RangeInclusiveIteratorImpl")).count() == 1)
+    }
+
+    @Test
+    fun batch2anDetektDestructuringAndSwiftExportNonRecursiveBounds() {
+        val rs =
+            """
+            pub trait Hasher {
+                fn finish(&self) -> u64;
+            }
+            pub trait Hash {
+                fn hash<H: Hasher>(&self, state: &mut H);
+                fn hash_slice<H: Hasher>(data: &[Self], state: &mut H) where Self: Sized {
+                    for piece in data {
+                        piece.hash(state);
+                    }
+                }
+            }
+            pub fn hash_one<T: Hash>(x: &T, s: &mut impl Hasher) {
+                x.hash(s);
+            }
+
+            pub trait Write {
+                fn write(&mut self, buf: &[u8]) -> usize;
+                fn flush(&mut self);
+                fn write_fmt(&mut self, args: u32) {
+                    default_write_fmt(self, args);
+                }
+                fn by_ref(&mut self) -> &mut Self {
+                    self
+                }
+            }
+            pub fn default_write_fmt<W: Write + ?Sized>(this: &mut W, _args: u32) {
+                this.flush();
+            }
+
+            pub trait Step: PartialOrd + Clone {
+                fn steps_between(start: &Self, end: &Self) -> (usize, Option<usize>);
+                fn forward_checked(start: Self, count: usize) -> Option<Self>;
+            }
+            pub struct Range<Idx> {
+                pub start: Idx,
+                pub end: Idx,
+            }
+            impl<A: Step> Range<A> {
+                pub fn count_steps(&self) -> usize {
+                    Step::steps_between(&self.start, &self.end).0
+                }
+                pub fn advance_one(&mut self) -> Option<A> {
+                    Step::forward_checked(self.start.clone(), 1)
+                }
+            }
+
+            pub fn tuple_destructure_four(t: (u8, u8, u8, u8)) -> u8 {
+                let (a, b, c, d) = t;
+                a + b + c + d
+            }
+            pub fn generic_tuple_destructure_four<A, B, C, D>(t: (A, B, C, D)) -> A {
+                let (a, _b, _c, _d) = t;
+                a
+            }
+            pub fn slice_destructure_four(s: &[u8]) -> u8 {
+                if let [a, b, c, d] = *s {
+                    a + b + c + d
+                } else {
+                    0
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.batch2an",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertFalse(kt.contains("val (a, b, c, d) ="))
+        assertFalse(kt.contains("val (a, _b, _c, _d) ="))
+        assertContains(kt, "public interface Hash<T>")
+        assertContains(kt, "(piece as Hash<*>).hash(state)")
+        assertContains(kt, "public fun <T : Hash<*>, H : Hasher> hashSlice")
+        assertContains(kt, "public fun <T : Hash<*>> hashOne")
+        assertContains(kt, "public interface Write<T>")
+        assertContains(kt, "defaultWriteFmt(this, args)")
+        assertContains(kt, "public fun <W : Write<*>> defaultWriteFmt")
+        assertFalse(kt.contains("public fun <T : Step<T>>"))
+        assertContains(kt, "this.start.stepsBetween(this.start, this.end)")
+        assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
+    }
+
+    @Test
+    fun batch2apStructFieldSameNamedMethodCollisionInternalVisibility() {
+        val rs =
+            """
+            pub struct SocketAddrV4 {
+                ip: u32,
+                port: u16,
+                pub raw_port: u16,
+            }
+
+            impl SocketAddrV4 {
+                pub fn ip(&self) -> u32 {
+                    self.ip
+                }
+
+                pub fn port(&self) -> u16 {
+                    self.port
+                }
+
+                pub fn raw_port(&self) -> u16 {
+                    self.raw_port
+                }
+            }
+
+            pub struct PlainPair {
+                pub first: u32,
+                pub second: u32,
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.net.socketaddr",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        assertContains(kt, "internal var ip: UInt")
+        assertContains(kt, "internal var port: UShort")
+        assertContains(kt, "internal var rawPort: UShort")
+        assertContains(kt, "public open fun ip(): UInt")
+        assertContains(kt, "public open fun port(): UShort")
+        assertContains(kt, "public open fun rawPort(): UShort")
+        assertContains(kt, "public var first: UInt")
+        assertContains(kt, "public var second: UInt")
+    }
+
+    @Test
+    fun batch2aqDetektCleanUnusedBindingsVarCouldBeValAndImports() {
+        val rs =
+            """
+            #[repr(u32)]
+            #[derive(Copy, Clone)]
+            pub enum Tag {
+                One = 1,
+                Two = 2,
+            }
+
+            pub enum ControlFlow<B, C> {
+                Break(B),
+                Continue(C),
+            }
+
+            pub enum Repr {
+                Simple(u32),
+                Other,
+            }
+
+            pub fn fmt_match(repr: Repr) -> String {
+                match repr {
+                    Repr::Simple(ipv4) => format!("::ffff:{ipv4}"),
+                    Repr::Other => String::new(),
+                }
+            }
+
+            impl Repr {
+                pub fn data(&self) -> Repr {
+                    Repr::Other
+                }
+            }
+
+            pub struct Item {
+                pub x: u32,
+            }
+
+            fn touch(_xs: &mut [u8]) {}
+
+            pub fn check_bindings(
+                cf: ControlFlow<i32, ()>,
+                v: u32,
+                repr: Repr,
+                items: &[Item],
+            ) -> bool {
+                let mut groups = [0u8; 4];
+                touch(&mut groups);
+                groups[0] = 1;
+                let _sum = groups[0] as u32 + (v & 0xff) | 0x1;
+                let _matched = match repr.data() {
+                    Repr::Simple(_) => true,
+                    _ => false,
+                };
+                match cf {
+                    ControlFlow::Break(b) => b == 0,
+                    ControlFlow::Continue(()) => false,
+                } && match v {
+                    k if k == 0 => true,
+                    _ => items.is_empty(),
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.sample",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        crateSymbolSubpackages =
+                            mapOf(
+                                "writeBytes" to listOf("ptr", "ptr.mutptr"),
+                                "Error" to listOf("error"),
+                            ),
+                    ),
+            )
+        assertContains(kt, "val (ipv4) = repr")
+        assertContains(kt, "\"::ffff:${'$'}ipv4\"")
+        assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
+        assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
+        assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
+        assertContains(kt, "val groups = MutableList(4)", message = "MutableList local with only element writes must emit val:\n$kt")
+        assertFalse(kt.contains("import kotlin.experimental.and"), "UInt & with C-enum toByte must not import experimental.and:\n$kt")
+        assertFalse(kt.contains("import kotlin.experimental.or"), "UInt | with C-enum toByte must not import experimental.or:\n$kt")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.error.Error"), "Missing unqualified Error must not import core.error.Error:\n$kt")
     }
 }

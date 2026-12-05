@@ -34,6 +34,63 @@ internal fun KotlinJ2KEmitter.singlePlainPathCleanIdent(expr: Expr?): String? {
     return if (pathExpr.qself == null && pathExpr.path.segments.size == 1) pathExpr.path.firstCleanIdent() else null
 }
 
+private fun KotlinJ2KEmitter.inferUntypedOptionLocalTargetFromMatchAssign(
+    pat: Pat,
+    remainingStmts: List<Stmt>,
+): String? {
+    val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
+    val raw = identPat.ident.toString().removePrefix("r#")
+    if (raw.isEmpty() || raw == "_") return null
+
+    fun unwrapAssignBody(expr: Expr): Expr.Assign? {
+        var cur = unwrapParenOrGroupExpr(expr)
+        while (cur is Expr.BlockExpr && cur.block.stmts.size == 1) {
+            val onlyStmt = cur.block.stmts.first()
+            cur = (onlyStmt as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr) ?: break
+        }
+        return cur as? Expr.Assign
+    }
+
+    var inferred: String? = null
+    val visitor =
+        object : Visit() {
+            override fun visitExprMatch(e: Expr.Match) {
+                if (inferred != null) return
+                if (singlePlainPathCleanIdent(e.expr) == raw) {
+                    for (arm in e.arms.toList()) {
+                        val somePat = unwrapTransparentPat(arm.pat) as? Pat.TupleStruct ?: continue
+                        if (!MatchPatternTraversal.isStdlibOptionVariantPath(somePat.path, "Some")) continue
+                        val boundIdent =
+                            somePat.elems
+                                .toList()
+                                .singleOrNull()
+                                ?.let { elem -> (unwrapTransparentPat(elem) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#") }
+                                ?: continue
+                        val assignExpr = unwrapAssignBody(arm.body) ?: continue
+                        if (singlePlainPathCleanIdent(assignExpr.right) != boundIdent) continue
+                        val lhsPlace =
+                            unwrapParenOrGroupExpr(assignExpr.left).let { lhs ->
+                                if (lhs is Expr.Unary && lhs.op is UnOp.Deref) lhs.expr else lhs
+                            }
+                        val lhsRaw = singlePlainPathCleanIdent(lhsPlace) ?: continue
+                        val lhsKt = scopeBuilder.resolveLocalKotlinName(lhsRaw) ?: rustValueIdentToKotlin(lhsRaw)
+                        val lhsTy = currentTypedLocals[lhsKt]?.trim() ?: continue
+                        if (!lhsTy.endsWith("?") && lhsTy !in setOf("Any", "Any?", "Unit", "Nothing")) {
+                            inferred = "$lhsTy?"
+                            return
+                        }
+                    }
+                }
+                super.visitExprMatch(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (inferred != null) break
+        visitor.visitStmt(stmt)
+    }
+    return inferred
+}
+
 private fun KotlinJ2KEmitter.resolveDeclaredOrCrateStructFieldType(
     ownerTypeName: String,
     fieldProp: String?,
@@ -1010,7 +1067,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                             rawRendered
                         }
                     when {
-                        rendered.isBlank() || rendered.trim() == "Unit" -> ""
+                        rendered.isBlank() || rendered.trim() == "Unit" || rendered.trim() == "this" -> ""
                         !headerContext.isBatchCrateOutput && isLastExecutableStmt && !hasSemi && rendered.startsWith("error(") -> "${indent}return $rendered"
                         else -> "$indent$rendered"
                     }
@@ -1581,7 +1638,14 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val unwrappedInitExpr = unwrapParenOrGroupExpr(initExpr)
     val inferredArrayTarget =
         if (explicitLocalAnnotation == null && (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat)) {
-            inferUntypedArrayLocalTargetTypeFromRemainingStmts(pat, remainingStmts, selfTypeName)
+            val allowPartialRangeSlice =
+                unwrappedInitExpr is Expr.Repeat && inferExplicitArrayElementRenderedType(unwrappedInitExpr.expr, selfTypeName) == null
+            inferUntypedArrayLocalTargetTypeFromRemainingStmts(
+                pat,
+                remainingStmts,
+                selfTypeName,
+                allowPartialRangeSlice = allowPartialRangeSlice,
+            )
         } else {
             null
         }
@@ -1606,7 +1670,25 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
-    val expectedTarget = explicitLocalAnnotation ?: inferredArrayTarget ?: inferredTaggedOptionTarget ?: inferredAsRefTarget ?: inferredTryIntoTarget
+    val inferredMatchAssignOptionTarget =
+        if (explicitLocalAnnotation == null &&
+            diverge == null &&
+            inferredArrayTarget == null &&
+            inferredTaggedOptionTarget == null &&
+            inferredAsRefTarget == null &&
+            inferredTryIntoTarget == null
+        ) {
+            inferUntypedOptionLocalTargetFromMatchAssign(pat, remainingStmts)
+        } else {
+            null
+        }
+    val expectedTarget =
+        explicitLocalAnnotation
+            ?: inferredArrayTarget
+            ?: inferredTaggedOptionTarget
+            ?: inferredAsRefTarget
+            ?: inferredTryIntoTarget
+            ?: inferredMatchAssignOptionTarget
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1690,20 +1772,18 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         if (rawId == "self") currentStandaloneImplSelfSynType else currentSourceParameterTypes[rawId]
                     }
             val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
-            if (elems.size > 12 || elemSynTys != null) {
-                val rhsTrimmed = rhs.trim()
-                val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
-                val lines = mutableListOf<String>()
-                val receiverVar =
-                    bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tuple", "tupleVal", local.nonDrainingSpan(), indent, lines)
-                appendLargeTupleIndexedBindings(elems, receiverVar, elemSynTys, indent, selfTypeName, block = null, out = lines)
-                return lines.joinToString("\n")
-            }
+            val rhsTrimmed = rhs.trim()
+            val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
+            val lines = mutableListOf<String>()
+            val receiverVar =
+                bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tuple", "tupleVal", local.nonDrainingSpan(), indent, lines)
+            appendLargeTupleIndexedBindings(elems, receiverVar, elemSynTys, indent, selfTypeName, block = null, out = lines)
+            return lines.joinToString("\n")
         }
     }
     if (unwrappedPat is Pat.Slice && diverge == null) {
         val elems = unwrappedPat.elems.toList()
-        if ((elems.size == 1 || elems.size > 5) &&
+        if ((elems.size == 1 || elems.size > 3) &&
             elems.any { unwrapTransparentPat(it) !is Pat.Rest } &&
             elems.all { elem ->
                 when (val u = unwrapTransparentPat(elem)) {
@@ -1761,7 +1841,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    val preBindInitType = if (diverge == null) inferExprRenderedType(initExpr, selfTypeName) else null
+    val preBindInitType = if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
@@ -1895,6 +1975,21 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val singleTupleVariantLetElseType =
+        if (divergeBody != null &&
+            unwrappedPat is Pat.TupleStruct &&
+            !patText.startsWith("(") &&
+            taggedOptionLetElseInfo == null &&
+            coreResultLetElseInfo == null &&
+            !MatchPatternTraversal.isStdlibOptionVariantPath(unwrappedPat.path, "Some") &&
+            unwrappedPat.elems.toList().size == 1
+        ) {
+            renderType(SynType.Path(null, unwrappedPat.path), selfTypeName)
+                .substringBefore('<')
+                .takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
     if (divergeBody != null && !patText.startsWith("(")) {
         if (taggedOptionLetElseInfo != null) {
             val payloadTy = taggedOptionPayloadType(initRenderedForLetElse)
@@ -1919,6 +2014,21 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             if (isUsableExplicitResultTypeArg(payloadTy)) currentTypedLocals = currentTypedLocals + (patText to payloadTy!!)
         }
     }
+    val emitKeyword =
+        if (keyword == "var" &&
+            localClosureRawName != null &&
+            !patText.startsWith("(") &&
+            (
+                rhs.startsWith("mutableListOf") ||
+                    rhs.startsWith("MutableList(") ||
+                    (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
+            ) &&
+            !stmtsReassignIdent(remainingStmts, localClosureRawName)
+        ) {
+            "val"
+        } else {
+            keyword
+        }
     val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
     return when {
         taggedOptionLetElseInfo != null && divergeBody != null -> {
@@ -1927,7 +2037,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             val checkSuffix = if (payloadTy != null && payloadTy != "*" && payloadTy != "out Any?") "" else "<*>"
             val tryVar = scopeBuilder.bindLocal("_try", "tryOpt", initExpr.span()).kotlinName
             val valueAccess = if (checkSuffix.isEmpty()) "$tryVar.value" else "$tryVar.unwrap()"
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $optBase.Some$checkSuffix -> $valueAccess; is $optBase.None$checkSuffix -> $divergeBody }"
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $optBase.Some$checkSuffix -> $valueAccess; is $optBase.None$checkSuffix -> $divergeBody }"
         }
         coreResultLetElseInfo != null && divergeBody != null -> {
             val divergeVariant =
@@ -1938,12 +2048,41 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     else -> "${sourceResultName()}.Ok"
                 }
             val tryVar = scopeBuilder.bindLocal("_try", "tryResult", initExpr.span()).kotlinName
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is ${coreResultLetElseInfo.first}<*, *> -> $tryVar.${coreResultLetElseInfo.second}; is $divergeVariant<*, *> -> $divergeBody }"
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is ${coreResultLetElseInfo.first}<*, *> -> $tryVar.${coreResultLetElseInfo.second}; is $divergeVariant<*, *> -> $divergeBody }"
         }
-        divergeBody != null -> "$indent$keyword $patText$typeSuffix = $rhs ?: $divergeBody"
+        singleTupleVariantLetElseType != null && divergeBody != null -> {
+            val tryVar = scopeBuilder.bindLocal("_try", "tryVariant", initExpr.span()).kotlinName
+            val checkTy = starProjectedVariantIsType(singleTupleVariantLetElseType)
+            val valueAccess =
+                if ("<*" in checkTy) {
+                    val expectedArity = lookupEnumVariantTypeArity(singleTupleVariantLetElseType)
+                    val initTypeArgs =
+                        initRenderedForLetElse
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.takeIf { it.isNotEmpty() && it.size == expectedArity && it.none { arg -> arg == "*" } }
+                    val castTy =
+                        if (initTypeArgs != null) {
+                            "$singleTupleVariantLetElseType<${initTypeArgs.joinToString(", ")}>"
+                        } else {
+                            parameterizedVariantCastType(singleTupleVariantLetElseType, rhs, selfTypeName)
+                        }
+                    if ('<' in castTy && "<*" !in castTy) {
+                        "($tryVar as $castTy).value"
+                    } else {
+                        "$tryVar.value"
+                    }
+                } else {
+                    "$tryVar.value"
+                }
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $valueAccess; else -> $divergeBody }"
+        }
+        divergeBody != null -> "$indent$emitKeyword $patText$typeSuffix = $rhs ?: $divergeBody"
         headerContext.isBatchCrateOutput && rhs.contains('\n') ->
-            "$indent$keyword $patText$typeSuffix =\n$indent    ${rhs.replace("\n", "\n    ")}"
-        else -> "$indent$keyword $patText$typeSuffix = $rhs"
+            "$indent$emitKeyword $patText$typeSuffix =\n$indent    ${rhs.replace("\n", "\n    ")}"
+        else -> "$indent$emitKeyword $patText$typeSuffix = $rhs"
     }
 }
 

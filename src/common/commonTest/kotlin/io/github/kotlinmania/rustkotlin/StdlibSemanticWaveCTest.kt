@@ -986,7 +986,7 @@ class StdlibSemanticWaveCTest {
         assertFalse(out.contains("shrInt("), "Forward ref Shr<&i32> should dedup without mangling:\n$out")
         assertFalse(out.contains("shrAssignUByte("), "Forward ref ShrAssign<&u8> should dedup without mangling:\n$out")
         assertFalse(out.contains("this = "), "Must not assign to immutable Kotlin receiver this:\n$out")
-        assertContains(out, "kmCompareValues((a[4] as X), (b[4] as X))")
+        assertContains(out, "kmCompareValues(a[4], b[4])")
         assertContains(out, "defaultUFn: () -> U")
         assertContains(out, "defaultTFn: () -> T")
         assertContains(out, "val x: U = defaultUFn()")
@@ -1111,7 +1111,8 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(out, "WaveC5Sample.kt")
-        assertContains(out, "import io.github.kotlinmania.rustlang.core.mem.component6")
+        assertContains(out, "val f = arr[5]")
+        assertFalse(out.contains("val (a, b, c, d, e, f) ="))
         assertContains(out, "Feature.Zvbb")
         assertFalse(out.contains("Feature::zvbb"), "Must resolve lowercase enum variant to Feature.Zvbb:\n$out")
         assertContains(out, "public fun toUInt(): UInt = kmDiscriminant().toUInt()")

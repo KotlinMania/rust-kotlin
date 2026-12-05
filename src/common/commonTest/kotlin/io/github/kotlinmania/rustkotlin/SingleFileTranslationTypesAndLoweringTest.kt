@@ -957,7 +957,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
-        assertContains(kt, "var result = mutableListOf<Pair<String, String>>()")
+        assertContains(kt, "val result = mutableListOf<Pair<String, String>>()")
         assertContains(kt, ".subList(1, (input).size)))?.let({")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")

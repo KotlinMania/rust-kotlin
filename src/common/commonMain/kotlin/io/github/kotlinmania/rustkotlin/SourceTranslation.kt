@@ -165,6 +165,7 @@ internal class KotlinJ2KEmitter(
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
+    internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
     internal val standaloneTraitImplKeys = linkedSetOf<Pair<String, String>>()
     internal val witnessedSuppressedTraitNames = linkedSetOf<String>()
     internal var callArgumentNestingDepth: Int = 0
@@ -178,6 +179,7 @@ internal class KotlinJ2KEmitter(
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
     internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
     internal var currentAttachedImplTraitPath: Path? = null
+    internal var currentAttachedImplSelfSynType: SynType? = null
     internal var currentAttachedImplIsRefSelf: Boolean = false
     internal var currentStandaloneImplTraitPath: Path? = null
     internal var currentStandaloneImplSelfSynType: SynType? = null
@@ -1067,9 +1069,17 @@ private class KotlinFileImportSynthesizer(
         }
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
-            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) &&
-                bodyTokens.hasIdent(symSimple)
-            ) {
+            val isCharExtensionMethod =
+                symPkg == "$activeCoreNs.char.methods" ||
+                    (symPkg == "$activeCoreNs.char" && (symSimple == "rustChars" || symSimple == "rustCharIndices"))
+            val usedInBody =
+                when {
+                    isMemGet -> bodyTokens.hasIdent(symSimple)
+                    isCharExtensionMethod -> bodyTokens.hasMemberCall(symSimple)
+                    symSimple.firstOrNull()?.isLowerCase() == true -> bodyTokens.hasUnqualifiedCall(symSimple)
+                    else -> bodyTokens.hasUnqualifiedIdent(symSimple)
+                }
+            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) && usedInBody) {
                 val imp = "import $symPkg.$symSimple"
                 if (isMemGet) stdlibOverloadExtImports += imp
                 combinedExtraTypeImports += imp
@@ -1101,8 +1111,8 @@ private class KotlinFileImportSynthesizer(
                 }
             }
         }
-        synthesizeExperimentalBitwiseImports(bodyTokens, combinedExtraTypeImports)
-        synthesizeImportedTypeExtensionImports(bodyTokens, combinedExtraTypeImports)
+        synthesizeExperimentalBitwiseImports(combinedExtraTypeImports)
+        synthesizeImportedTypeExtensionImports(bodyTokens, combinedExtraTypeImports, stdlibOverloadExtImports)
 
         extraImports.addAll(
             combinedExtraTypeImports.filter { imp ->
@@ -1232,6 +1242,7 @@ private class KotlinFileImportSynthesizer(
                                 bodyTokens.hasIdent("asMutPtr") ||
                                 bodyTokens.hasIdent("nullMut")
                         "constPtrIdent" -> bodyTokens.hasIdent("ConstPtr") || bodyTokens.hasIdent("asPtr")
+                        "asciiCharIdent" -> bodyTokens.hasIdent("AsciiChar")
                         else -> false
                     }
                 if (active) {
@@ -1242,20 +1253,9 @@ private class KotlinFileImportSynthesizer(
         }
 
     private fun synthesizeExperimentalBitwiseImports(
-        bodyTokens: KotlinCodeTokenIndex,
         combinedExtraTypeImports: MutableSet<String>,
     ) {
-        if (!bodyTokens.hasIdent("Byte") && !bodyTokens.hasIdent("Short")) {
-            return
-        }
-        val expOps =
-            buildList {
-                if (bodyTokens.hasZeroArgDotInvCall) add("inv")
-                for (op in EXPERIMENTAL_INFIX_BITWISE_OPS) {
-                    if (bodyTokens.hasIdent(op)) add(op)
-                }
-            }
-        for (op in expOps) {
+        for (op in emitter.usedExperimentalBitwiseOps) {
             if (!emitter.isDeclaredTopLevelFnKotlinName(op) && op !in emitter.importedSimpleNameToPkg) {
                 combinedExtraTypeImports += "import kotlin.experimental.$op"
             }
@@ -1265,10 +1265,19 @@ private class KotlinFileImportSynthesizer(
     private fun synthesizeImportedTypeExtensionImports(
         bodyTokens: KotlinCodeTokenIndex,
         combinedExtraTypeImports: MutableSet<String>,
+        stdlibOverloadExtImports: MutableSet<String>,
     ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val nsPrefixForExt = emitter.currentNamespacePrefix()
         for ((symSimple, symPkg) in emitter.importedSimpleNameToPkg.toList()) {
             if (symSimple.firstOrNull()?.isUpperCase() != true || symPkg == headerContext.packageName) continue
+            if (symSimple == "NonZero" && symPkg == "$coreNs.num.nonzero") {
+                if (canSynthesizeSymbolImport("checkedAdd", symPkg) && bodyTokens.hasMemberCall("checkedAdd")) {
+                    val imp = "import $symPkg.checkedAdd"
+                    stdlibOverloadExtImports += imp
+                    combinedExtraTypeImports += imp
+                }
+            }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
             if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasMemberCall(camelFn)) {
                 continue
@@ -1304,17 +1313,27 @@ private class KotlinFileImportSynthesizer(
                 impPath != "Result.$rawSimple" &&
                 !impPath.endsWith(".Option.$rawSimple") &&
                 impPath != "Option.$rawSimple"
+        val isCoreMemGetOperator =
+            boundSimple == "get" &&
+                targetPkg == "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem"
         return targetPkg != headerContext.packageName &&
             boundSimple !in inspector.declaredTypeNames &&
             !isSingleUpperTypeParam &&
             !isEnumVariantShadowed &&
-            bodyTokens.hasIdent(boundSimple)
+            (bodyTokens.hasIdent(boundSimple) || isCoreMemGetOperator)
     }
 
     private fun synthesizeSpecialFallbackImports(
         extraImports: MutableList<String>,
         bodyTokens: KotlinCodeTokenIndex,
     ) {
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        if (!headerContext.rawAbiMode &&
+            emitter.importedSimpleNameToPkg["NonZero"] == "$activeCoreNs.num.nonzero" &&
+            canSynthesizeSymbolImport("compareTo", "$activeCoreNs.num.nonzero")
+        ) {
+            extraImports += "import $activeCoreNs.num.nonzero.compareTo"
+        }
         val projNs = headerContext.projectNamespace.nonBlankNormalizedNs()
         val libcNs = FfiInteropCollector.resolveLibcNamespace(headerContext)
         if (libcNs != null &&
@@ -1356,7 +1375,6 @@ private class KotlinFileImportSynthesizer(
         this?.trim()?.removeSuffix(".")?.takeIf(String::isNotEmpty)
 
     private companion object {
-        val EXPERIMENTAL_INFIX_BITWISE_OPS = listOf("and", "or", "xor")
         val OVERLOADABLE_CORE_SUBPKGS =
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }
@@ -1448,8 +1466,18 @@ private class BlanketImplAndOwnerMatcher(
         if (emitter.collectGenericTypeParamNames(impl.generics).any { it !in ownerTypeParamNames }) {
             return null
         }
+        val implTraitPath = impl.traitPath?.path
+        val implTraitKt = implTraitPath?.lastKotlinTypeName()
+        val isDeclaredTraitInterface =
+            implTraitPath != null &&
+                implTraitKt != null &&
+                !emitter.isImplicitStdlibSupertraitPath(implTraitPath) &&
+                emitter.lookupDeclaredTraitAst(implTraitKt, implTraitPath) != null
         val hasExtraBounds =
-            declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, emitter::isImplicitStdlibSupertraitPath)
+            declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics) { path ->
+                emitter.isImplicitStdlibSupertraitPath(path) &&
+                    !(isDeclaredTraitInterface && path.lastKotlinTypeName() in setOf("Default", "Hasher"))
+            }
         if (hasExtraBounds) {
             if (impl.traitPath != null) return null
             val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)

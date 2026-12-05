@@ -38,6 +38,7 @@ internal data class TypeParamWitnessSpec(
     val paramName: String,
     val kotlinFnType: String,
     val defaultExpr: String? = null,
+    val isInstanceMethod: Boolean = false,
 )
 
 internal val COMPANION_CAPABLE_VALUE_TYPES: Set<String>
@@ -1091,10 +1092,16 @@ private class TypeParamWitnessAnalyzer(
         if (hasDirectTpReceiver) {
             val inDirectBound =
                 bounded.any { traitDecl ->
-                    traitDecl.items.any { tItem ->
-                        tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
+                    val traitKt = rustTypeIdentToKotlin(traitDecl.ident.toString().removePrefix("r#"))
+                    !emitter.isPrimitiveOnlyLocalTrait(traitKt) &&
+                        traitDecl.items.any { tItem ->
+                            tItem is TraitItem.Const && tItem.ident.toString().removePrefix("r#") == constRaw
+                        }
+                } ||
+                    tpBounds.any { tr ->
+                        !emitter.isPrimitiveOnlyLocalTrait(tr) &&
+                            "$tr.$constRaw" in emitter.headerContext.externalTraitConstTypes
                     }
-                } || tpBounds.any { tr -> "$tr.$constRaw" in emitter.headerContext.externalTraitConstTypes }
             if (inDirectBound) return null
         }
         val searchTraits = (bounded + emitter.inspector.declaredTraitsByName.values).distinctBy { it.ident.toString() }
@@ -1211,17 +1218,70 @@ private class TypeParamWitnessAnalyzer(
                                     val wKey = (unwrappedInit as? Expr.Call)?.let { extractWitnessCallKey(it.func) }
                                     val zeroArgWitnessRet =
                                         if (wKey != null && unwrappedInit.args.isEmpty()) discovered[wKey] ?: wKey.first else null
+                                    val tryMethodRetTp =
+                                        run {
+                                            val unwrappedTry =
+                                                if (unwrappedInit is Expr.Try) {
+                                                    emitter.unwrapParenOrGroupExpr(unwrappedInit.expr)
+                                                } else {
+                                                    unwrappedInit
+                                                }
+                                            val mc = unwrappedTry as? Expr.MethodCall
+                                            if (mc != null) {
+                                                val mcRecv = emitter.unwrapParenOrGroupExpr(mc.receiver)
+                                                val recvTp =
+                                                    (mcRecv as? Expr.Path)
+                                                        ?.let { p ->
+                                                            val wRecv = extractWitnessPathKey(p)
+                                                            if (wRecv != null) {
+                                                                findTraitConstRenderedType(wRecv.first, wRecv.second) ?: wRecv.first
+                                                            } else if (p.qself == null && p.path.segments.size == 1) {
+                                                                val rawIdent =
+                                                                    p.path.segments
+                                                                        .first()!!
+                                                                        .ident
+                                                                        .toString()
+                                                                        .removePrefix("r#")
+                                                                localRawTypes[rawIdent] ?: localRenderedTypes[rustValueIdentToKotlin(rawIdent)]
+                                                            } else {
+                                                                null
+                                                            }
+                                                        }?.takeIf { it in fnTypeParams }
+                                                val mRaw = mc.method.toString().removePrefix("r#")
+                                                val returnsSelfOrOptionSelf =
+                                                    recvTp != null &&
+                                                        boundsByTp[recvTp].orEmpty().any { tr ->
+                                                            emitter.inspector.declaredTraitsByName[tr]?.items?.any { item ->
+                                                                if (item !is TraitItem.Fn || item.sig.cleanFnName() != mRaw) return@any false
+                                                                val ret = extractReturnSynType(item.sig.output) ?: return@any false
+                                                                val retStr = emitter.renderType(ret, selfTypeName = recvTp).trim()
+                                                                if (unwrappedInit is Expr.Try) {
+                                                                    retStr == "$recvTp?" || retStr.removeSuffix("?") == recvTp
+                                                                } else {
+                                                                    retStr == recvTp
+                                                                }
+                                                            } == true
+                                                        }
+                                                if (returnsSelfOrOptionSelf) recvTp else null
+                                            } else {
+                                                null
+                                            }
+                                        }
                                     val prevLocals = emitter.currentTypedLocals
                                     val inferred =
                                         try {
                                             emitter.currentTypedLocals = prevLocals + localRenderedTypes
                                             zeroArgWitnessRet
+                                                ?: tryMethodRetTp
                                                 ?: emitter.inferExprRenderedType(initExpr, selfTypeName)
                                                 ?: emitter.inferExprNumericKind(initExpr, selfTypeName)?.let(emitter::numericKindToPureTypeName)
                                         } finally {
                                             emitter.currentTypedLocals = prevLocals
                                         }
-                                    if (inferred != null) localRenderedTypes[ktLocal] = inferred
+                                    if (inferred != null) {
+                                        localRenderedTypes[ktLocal] = inferred
+                                        if (inferred in fnTypeParams) localRawTypes[rawLocal] = inferred
+                                    }
                                 }
                             }
                             return
@@ -1415,6 +1475,14 @@ private class TypeParamWitnessAnalyzer(
                         val mappedKt =
                             when {
                                 mappedArg != null -> emitter.renderType(mappedArg, selfTypeName).headKotlinTypePath()
+                                tpIdx >= 0 &&
+                                    ws.actualTp in boundsByTp &&
+                                    "Try" in boundsByTp[ws.actualTp].orEmpty() &&
+                                    calleeSig.output.let { out ->
+                                        out is ReturnType.TypeReturn &&
+                                            (unwrapSynType(out.ty) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path?.lastKotlinTypeName() == ws.actualTp
+                                    } &&
+                                    tryReturnTypeParam != null -> tryReturnTypeParam
                                 tpIdx < 0 && ws.actualTp !in ownerOnlyTypeParams ->
                                     ws.actualTp.takeIf { it in fnTypeParams || it in boundsByTp } ?: continue
                                 explicitTypeArgs.isEmpty() && unifiedBindings.isEmpty() -> ws.actualTp
@@ -1623,16 +1691,58 @@ private class TypeParamWitnessAnalyzer(
                 }
 
                 override fun visitExprMethodCall(e: Expr.MethodCall) {
-                    val m = e.method.toString()
+                    val m = e.method.toString().removePrefix("r#")
                     val argCount = e.args.toList().count { !(it is Expr.Tuple && it.elems.isEmpty()) }
                     if (m == "parse" && argCount == 0 && e.turbofish == null) {
                         usesZeroArgParse = true
-                    } else if ((m == "push" || m == "insert" || m == "extend") && argCount >= 1) {
+                    } else if (((m == "push" || m == "insert" || m == "extend") && argCount >= 1) ||
+                        (m == "write_default" && argCount == 0 && e.turbofish == null)
+                    ) {
                         usesDefaultForwarder = true
                     } else if (m == "clone" && argCount == 0 && e.turbofish == null) {
                         val recvRaw = emitter.singlePlainPathCleanIdent(emitter.unwrapTransparentCastExpr(e.receiver))
                         val tp = recvRaw?.let { localRawTypes[it] }
                         if (tp != null && "Clone" in boundsByTp[tp].orEmpty()) clonedTypeParams += tp
+                    }
+                    val unwrappedRecv = emitter.unwrapParenOrGroupExpr(e.receiver)
+                    val recvTp =
+                        when {
+                            unwrappedRecv is Expr.Path -> {
+                                extractWitnessPathKey(unwrappedRecv)?.let { (wTp, wConst) ->
+                                    findTraitConstRenderedType(wTp, wConst) ?: wTp
+                                } ?: emitter.singlePlainPathCleanIdent(unwrappedRecv)?.let { raw ->
+                                    localRawTypes[raw] ?: localRenderedTypes[rustValueIdentToKotlin(raw)]
+                                }
+                            }
+                            else ->
+                                emitter.singlePlainPathCleanIdent(emitter.unwrapTransparentCastExpr(e.receiver))?.let { raw ->
+                                    localRawTypes[raw] ?: localRenderedTypes[rustValueIdentToKotlin(raw)]
+                                }
+                        }?.takeIf { it in fnTypeParams }
+                    if (recvTp != null) {
+                        val hasPrimTraitMethod =
+                            boundsByTp[recvTp].orEmpty().any { tr ->
+                                emitter.isPrimitiveOnlyLocalTrait(tr) &&
+                                    emitter.inspector.declaredTraitsByName[tr]?.items?.any { item ->
+                                        item is TraitItem.Fn && item.sig.cleanFnName() == m
+                                    } == true
+                            }
+                        if (hasPrimTraitMethod) {
+                            discovered.getOrPut(recvTp to m) { recvTp }
+                        }
+                    }
+                    if (m == "try_into" && argCount == 0 && e.turbofish == null) {
+                        val retTpCandidate =
+                            (fnResultOkPayload ?: fnRetRendered)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf { tp ->
+                                    tp in fnTypeParams &&
+                                        boundTraitPathsByTp[tp].orEmpty().any { it.lastIdentText() == "TryFrom" }
+                                }
+                        if (retTpCandidate != null) {
+                            discovered.getOrPut(retTpCandidate to "try_from") { retTpCandidate }
+                        }
                     }
                     val explicitTypeArgs =
                         e.turbofish
@@ -1641,7 +1751,6 @@ private class TypeParamWitnessAnalyzer(
                             ?.filterIsInstance<GenericArgument.TypeArg>()
                             ?.map { it.type }
                             .orEmpty()
-                    val unwrappedRecv = emitter.unwrapParenOrGroupExpr(e.receiver)
                     val recvOwnerSimple =
                         if (unwrappedRecv is Expr.Path && unwrappedRecv.qself == null && unwrappedRecv.path.isIdent("self")) {
                             selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
@@ -1659,6 +1768,31 @@ private class TypeParamWitnessAnalyzer(
                     )
                     super.visitExprMethodCall(e)
                 }
+
+                override fun visitExprTryBlock(e: Expr.TryBlock) {
+                    val retTp = tryReturnTypeParam
+                    if (retTp != null) {
+                        discovered.getOrPut(retTp to "from_output") { retTp }
+                    }
+                    super.visitExprTryBlock(e)
+                }
+
+                override fun visitExprTry(e: Expr.Try) {
+                    val retTp = tryReturnTypeParam
+                    if (retTp != null) {
+                        discovered.getOrPut(retTp to "from_residual") { retTp }
+                    }
+                    super.visitExprTry(e)
+                }
+
+                private val tryReturnTypeParam: String? =
+                    (sig.output as? ReturnType.TypeReturn)?.let { out ->
+                        (unwrapSynType(out.ty) as? SynType.Path)
+                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                            ?.path
+                            ?.lastKotlinTypeName()
+                            ?.takeIf { tp -> tp in orderedTypeParams && "Try" in boundsByTp[tp].orEmpty() }
+                    }
             }
         visitor.visitBlock(block)
 
@@ -1696,7 +1830,8 @@ private class TypeParamWitnessAnalyzer(
                             emptyList()
                         }
                 }
-            for (tr in toSuppress) {
+            val primOnlyTraitBounds = tpBounds.filter { tr -> emitter.isPrimitiveOnlyLocalTrait(tr) }
+            for (tr in (toSuppress + primOnlyTraitBounds)) {
                 if (tr in tpBounds) {
                     suppressedBoundsOut.getOrPut(actualTp) { linkedSetOf() }.add(tr)
                     emitter.witnessedSuppressedTraitNames += tr
@@ -1766,7 +1901,7 @@ private class TypeParamWitnessAnalyzer(
         actualTp: String,
         rawMethod: String,
         keyPair: Pair<String, String>,
-    ): String? {
+    ): Pair<String, Boolean>? {
         val tpBounds = boundsByTp[actualTp].orEmpty()
         val searchTraits =
             (expandTraitDeclsWithSupertraits(tpBounds) + emitter.inspector.declaredTraitsByName.values)
@@ -1836,7 +1971,7 @@ private class TypeParamWitnessAnalyzer(
                 } else {
                     "Unit"
                 }
-            return "(${paramTys.joinToString(", ")}) -> $retTy"
+            return "(${paramTys.joinToString(", ")}) -> $retTy" to (matchedInputs.firstOrNull() is FnArg.Receiver)
         }
         return null
     }
@@ -1895,12 +2030,31 @@ private class TypeParamWitnessAnalyzer(
                 defaultExpr = resolvedDefault,
             )
         }
+        val traitSigPair =
+            if (rawMethod !in setOf("parse", "default", "peek", "clone", "try_from", "from_output", "from_residual")) {
+                resolveWitnessTraitMethodSignature(actualTp, rawMethod, keyPair)
+            } else {
+                null
+            }
         val fnType =
             when {
                 rawMethod == "parse" -> "(ParseStream) -> Result<$actualTp>"
                 rawMethod == "default" -> "() -> $actualTp"
                 rawMethod == "peek" -> "(Cursor) -> Boolean"
                 rawMethod == "clone" -> "($actualTp) -> $actualTp"
+                rawMethod == "try_from" -> {
+                    val tryFromPath = boundTraitPathsByTp[actualTp].orEmpty().firstOrNull { it.lastIdentText() == "TryFrom" }
+                    val srcSyn =
+                        tryFromPath
+                            ?.segments
+                            ?.toList()
+                            ?.lastOrNull()
+                            ?.arguments
+                            ?.firstAngleTypeArg()
+                    val srcKt = srcSyn?.let { emitter.renderType(it, selfTypeName = actualTp) } ?: "Any?"
+                    val resName = emitter.sourceResultName()
+                    "($srcKt) -> $resName<$actualTp, *>"
+                }
                 rawMethod == "from" && sitesForKey.none { it.first.size != 1 } -> {
                     val inferredFn = inferCallSiteWitnessFnType(keyPair, actualTp)
                     val singleArgTy =
@@ -1912,11 +2066,25 @@ private class TypeParamWitnessAnalyzer(
                     "($singleArgTy) -> $actualTp"
                 }
                 rawMethod in ZERO_ARG_SELF_PRODUCER_METHODS && sitesForKey.all { it.first.isEmpty() } -> "() -> $actualTp"
+                rawMethod == "from_output" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val outTy =
+                        assocBindingsByTp[actualTp]?.get("Output")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Any?"
+                    "($outTy) -> $actualTp"
+                }
+                rawMethod == "from_residual" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val resTy =
+                        assocBindingsByTp[actualTp]?.get("Residual")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Residual".takeIf { it in orderedTypeParams }
+                            ?: "Any?"
+                    "($resTy) -> $actualTp"
+                }
                 else ->
-                    resolveWitnessTraitMethodSignature(actualTp, rawMethod, keyPair)
+                    traitSigPair?.first
                         ?: inferCallSiteWitnessFnType(keyPair, actualTp)
                         ?: "(Any?) -> Any?"
             }
+        val isInstMethod = rawMethod == "clone" || traitSigPair?.second == true
         return TypeParamWitnessSpec(
             keyTp = keyPair.first,
             actualTp = actualTp,
@@ -1924,6 +2092,7 @@ private class TypeParamWitnessAnalyzer(
             paramName = "${ktMethod}${actualTp}Fn",
             kotlinFnType = fnType,
             defaultExpr = if (rawMethod == "clone") "{ it }" else null,
+            isInstanceMethod = isInstMethod,
         )
     }
 }
@@ -2000,8 +2169,10 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                     ) {
                         for (b in item.bounds.toList()) {
                             val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
+                            val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
                             if (rendered != "Any" &&
                                 rendered != assocName &&
+                                boundHeadSimple != assocName &&
                                 !rendered.contains("->") &&
                                 !rendered.startsWith("SimdElement") &&
                                 rendered != inlineBound &&
@@ -2036,12 +2207,32 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
     }
     if (allMatches.isEmpty()) return null
     if (ownerSimple != null) {
+        val exactOwnerMatches = allMatches.filter { (_, _, implOwner) -> implOwner == ownerSimple }
         val ownerMatches =
-            allMatches.filter { (_, impl, implOwner) ->
-                implOwner == ownerSimple || impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
+            exactOwnerMatches.ifEmpty {
+                allMatches.filter { (_, impl, _) -> impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple }
             }
         if (ownerMatches.size == 1) return ownerMatches[0].first to ownerMatches[0].second.generics
-        if (ownerMatches.size > 1) return null
+        if (ownerMatches.size > 1) {
+            val sharedTrait =
+                ownerMatches[0]
+                    .second.traitPath
+                    ?.path
+                    ?.lastKotlinTypeName()
+            val arity =
+                ownerMatches[0]
+                    .first.sig.inputs.size
+            if (sharedTrait != null &&
+                ownerMatches.all {
+                    it.second.traitPath
+                        ?.path
+                        ?.lastKotlinTypeName() == sharedTrait && it.first.sig.inputs.size == arity
+                }
+            ) {
+                return ownerMatches[0].first to ownerMatches[0].second.generics
+            }
+            return null
+        }
         val single = allMatches.singleOrNull() ?: return null
         val genericNames = collectGenericTypeParamNames(single.second.generics)
         return if (single.third in genericNames) single.first to single.second.generics else null
@@ -2079,8 +2270,30 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
             }
             else -> traitMatches.singleOrNull()?.let { Triple(it.first.sig, it.third, it.second.generics) }
         }
-    return sameFileTraitMatch
-        ?: ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
+    if (sameFileTraitMatch != null) return sameFileTraitMatch
+    if (ownerSimple != null) {
+        for (impl in sameFileNestedItems(file.items).filterIsInstance<Item.Impl>()) {
+            if (itemHasDocOnlyCfg(impl)) continue
+            val tPath = impl.traitPath?.path ?: continue
+            val implOwnerSimple = renderType(impl.selfType, selfTypeName = null).headKotlinTypePath().simpleKotlinTypeName()
+            if (implOwnerSimple != ownerSimple) continue
+            val traitKt = tPath.lastKotlinTypeName() ?: continue
+            val traitDecl = lookupDeclaredTraitAst(traitKt, tPath) ?: continue
+            val defaultFn =
+                traitDecl.items
+                    .filterIsInstance<TraitItem.Fn>()
+                    .firstOrNull {
+                        it.default != null &&
+                            !traitItemHasDocOnlyCfg(it) &&
+                            it.sig.hasSelfReceiver() &&
+                            it.sig.cleanFnName() == rawMethod
+                    }
+            if (defaultFn != null) {
+                return Triple(defaultFn.sig, defaultFn.default!!, impl.generics)
+            }
+        }
+    }
+    return ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
 }
 
 internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
@@ -2284,6 +2497,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     ownerGenerics: Generics? = null,
     calleeSelfTypeName: String? = null,
     receiverRenderedType: String? = null,
+    expectedReturnRenderedType: String? = null,
 ): List<String> {
     val calleeWitnesses = inspectCalleeSignatureWitnesses(calleeSig, calleeBlock, ownerGenerics, calleeSelfTypeName = calleeSelfTypeName)
     if (calleeWitnesses.isEmpty()) return emptyList()
@@ -2334,6 +2548,32 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
         } else {
             emptyMap()
         }
+    val returnInferredBindings =
+        buildMap<String, String> {
+            val expectedRet = expectedReturnRenderedType?.trim()
+            val calleeOutSyn = extractReturnSynType(calleeSig.output)
+            if (expectedRet != null && expectedRet !in setOf("Unit", "Any", "Any?", "*") && calleeOutSyn != null) {
+                val calleeOutRendered = renderType(calleeOutSyn, calleeSelfTypeName).trim()
+                val calleeAllTps = (calleeTypeParams + ownerOnlyTypeParamNames).toSet()
+                fun isConcreteBoundType(ty: String): Boolean =
+                    ty.isNotEmpty() && ty !in calleeAllTps && ty !in activeTypeParamNames && ty !in setOf("Any", "Any?", "Unit", "*", "Nothing")
+                for (tp in calleeAllTps) {
+                    val boundTy =
+                        when {
+                            calleeOutRendered == "$tp?" && expectedRet.endsWith("?") ->
+                                expectedRet.removeSuffix("?").trim()
+                            calleeOutRendered == tp ->
+                                expectedRet.removeSuffix("?").trim()
+                            rustResultOkPayloadType(calleeOutRendered) == tp ->
+                                rustResultOkPayloadType(expectedRet)?.removeSuffix("?")?.trim()
+                            else -> null
+                        }
+                    if (boundTy != null && isConcreteBoundType(boundTy)) {
+                        put(tp, boundTy)
+                    }
+                }
+            }
+        }
     val result = mutableListOf<String>()
     for (ws in calleeWitnesses) {
         val tpIdx = calleeTypeParams.indexOf(ws.actualTp)
@@ -2357,12 +2597,27 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             } else {
                 null
             }
+        val retInferredBinding =
+            if (targetArgSyn == null && ownerRecvBinding == null) {
+                returnInferredBindings[ws.actualTp]
+            } else {
+                null
+            }
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
+        val hasNeverShortCircuitWrapArg =
+            ws.rawMethodName in setOf("from_output", "from_residual") &&
+                rawCallArgs.any { argExpr ->
+                    val callExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Call ?: return@any false
+                    val segs = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.path?.cleanIdentStrings() ?: return@any false
+                    segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
+                }
         val mappedKt =
             when {
+                hasNeverShortCircuitWrapArg -> "NeverShortCircuit"
                 mappedRaw == "Self" -> selfTypeName?.headKotlinTypePath() ?: "Self"
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
                 ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
+                retInferredBinding != null -> retInferredBinding.headKotlinTypePath()
                 else -> ws.actualTp
             }
         val resolvedExpr =
@@ -2382,11 +2637,31 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 "{ ${params.joinToString(", ")} -> this.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
-                    } else if ((targetArgSyn != null || ownerRecvBinding != null) && mappedKt.isNotEmpty() && mappedKt !in activeTypeParamNames) {
+                    } else if ((targetArgSyn != null || ownerRecvBinding != null || retInferredBinding != null || hasNeverShortCircuitWrapArg) &&
+                        mappedKt.isNotEmpty() &&
+                        mappedKt !in activeTypeParamNames
+                    ) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
                             registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")
                             "$mappedKt.$constIdent"
+                        } else if (ws.rawMethodName == "try_from") {
+                            val fnParamsStr =
+                                ws.kotlinFnType
+                                    .substringAfter('(')
+                                    .substringBeforeLast(") ->")
+                                    .trim()
+                            val singleSrcTy = KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).singleOrNull()?.trim()
+                            if (singleSrcTy == mappedKt) {
+                                val resName = sourceResultName()
+                                "{ wArg0 -> $resName.Ok<$mappedKt, kotlin.Nothing>(wArg0) }"
+                            } else {
+                                if (resolveNumericKind(mappedKt) != null || mappedKt in KOTLIN_JVM_VALUE_TYPES) {
+                                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
+                                }
+                                "{ wArg0 -> $mappedKt.tryFrom(wArg0) }"
+                            }
                         } else {
                             val ktMethod = rustMethodIdentToKotlin(ws.rawMethodName)
                             val fnParamsStr =
@@ -2395,12 +2670,18 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     .substringBeforeLast(") ->")
                                     .trim()
                             val arity = if (fnParamsStr.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).size
-                            registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
-                            if (arity == 0) {
-                                "{ $mappedKt.$ktMethod() }"
-                            } else {
+                            if (ws.isInstanceMethod && arity >= 1) {
                                 val params = (0 until arity).map { "wArg$it" }
-                                "{ ${params.joinToString(", ")} -> $mappedKt.$ktMethod(${params.joinToString(", ")}) }"
+                                val fwdArgs = params.drop(1).joinToString(", ")
+                                "{ ${params.joinToString(", ")} -> wArg0.$ktMethod($fwdArgs) }"
+                            } else {
+                                registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
+                                if (arity == 0) {
+                                    "{ $mappedKt.$ktMethod() }"
+                                } else {
+                                    val params = (0 until arity).map { "wArg$it" }
+                                    "{ ${params.joinToString(", ")} -> $mappedKt.$ktMethod(${params.joinToString(", ")}) }"
+                                }
                             }
                         }
                     } else {
@@ -2634,6 +2915,48 @@ internal data class RenderedFunctionSignature(
     val renderedReturnType: String,
 )
 
+private fun KotlinJ2KEmitter.findAttachedTraitMethodParamNames(
+    traitPath: Path,
+    rawFnName: String,
+    typedParamCount: Int,
+): List<String>? {
+    val startKt = traitPath.lastCleanIdent()?.let(::rustTypeIdentToKotlin) ?: return null
+    val startDecl = lookupDeclaredTraitAst(startKt, traitPath) ?: return null
+    val queue = ArrayDeque<Item.Trait>()
+    val visited = hashSetOf<String>()
+    queue.addLast(startDecl)
+    while (queue.isNotEmpty()) {
+        val decl = queue.removeFirst()
+        val declKt = rustTypeIdentToKotlin(decl.ident.toString().removePrefix("r#"))
+        if (!visited.add(declKt)) continue
+        for (item in decl.items) {
+            if (item !is TraitItem.Fn || traitItemHasDocOnlyCfg(item)) continue
+            if (item.sig.cleanFnName() != rawFnName) continue
+            val tTyped =
+                item.sig.inputs
+                    .toList()
+                    .filterIsInstance<FnArg.Typed>()
+            if (tTyped.size != typedParamCount) continue
+            return tTyped.mapIndexed { idx, tArg ->
+                val tRaw = extractRawParamIdent(tArg.patType.pat)
+                if (tRaw != null && tRaw != "_") {
+                    rustValueIdentToKotlin(tRaw).let {
+                        if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
+                    }
+                } else {
+                    extractParamName(tArg.patType.pat, idx)
+                }
+            }
+        }
+        for (bound in decl.supertraits) {
+            val supPath = (bound as? TypeParamBound.Trait)?.path ?: continue
+            val supKt = supPath.lastKotlinTypeName() ?: continue
+            lookupDeclaredTraitAst(supKt, supPath)?.let(queue::addLast)
+        }
+    }
+    return null
+}
+
 internal fun KotlinJ2KEmitter.renderFunctionSignature(
     sig: Signature,
     visPrefix: String,
@@ -2773,6 +3096,29 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     val paramTypeSignatureKeys = mutableListOf<String>()
     val typedValueParams = mutableListOf<Triple<String, String, SynType>>()
     val inputs = sig.inputs.toList()
+    val hasReceiverInput = inputs.any { it is FnArg.Receiver }
+    val attachedTraitBaseForParams = currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)
+    val attachedTraitOverrideParamNames: List<String>? =
+        if (!asTopLevelExtension &&
+            !isCompanionMember &&
+            !isInterfaceMethod &&
+            !selfTypeName.isNullOrBlank() &&
+            attachedTraitBaseForParams != null &&
+            (hasReceiverInput || currentAttachedImplIsObjectOwner || openPrefix.contains("override")) &&
+            (
+                openPrefix.contains("override") ||
+                    fnName in currentStructOverrideMethodNames ||
+                    attachedTraitBaseForParams in currentAttachedStructSuperTraitBaseNames
+            )
+        ) {
+            findAttachedTraitMethodParamNames(
+                traitPath = currentAttachedImplTraitPath!!,
+                rawFnName = rawFnName.removePrefix("r#"),
+                typedParamCount = inputs.count { it is FnArg.Typed },
+            )
+        } else {
+            null
+        }
     var hasReceiver = false
     var paramIdx = 0
     for (arg in inputs) {
@@ -2783,15 +3129,24 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             }
             is FnArg.Typed -> {
                 val rawParam = extractRawParamIdent(arg.patType.pat)
+                val preferredOverrideName =
+                    attachedTraitOverrideParamNames
+                        ?.getOrNull(paramIdx)
+                        ?.takeIf { candidate -> params.none { it.substringBefore(':').trim() == candidate } }
                 val pName =
-                    if (rawParam != null && rawParam != "_") {
-                        val baseParamKt =
-                            rustValueIdentToKotlin(rawParam).let {
-                                if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
-                            }
-                        bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), baseParamKt)
-                    } else {
-                        extractParamName(arg.patType.pat, paramIdx)
+                    when {
+                        preferredOverrideName != null && fnBlock == null -> preferredOverrideName
+                        preferredOverrideName != null && rawParam != null && rawParam != "_" ->
+                            bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), preferredOverrideName)
+                        preferredOverrideName != null -> preferredOverrideName
+                        rawParam != null && rawParam != "_" -> {
+                            val baseParamKt =
+                                rustValueIdentToKotlin(rawParam).let {
+                                    if ((headerContext.rawAbiMode || headerContext.finalClasses) && it == "errno") "errnum" else it
+                                }
+                            bindScopedValueIdent(rawParam, arg.patType.pat.span(), isMutablePattern(arg.patType.pat), baseParamKt)
+                        }
+                        else -> extractParamName(arg.patType.pat, paramIdx)
                     }
                 val prevHint = currentSamNameHint
                 val prevExternAbi = inExternAbiSignature
@@ -2922,6 +3277,9 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             "actual" !in openPrefix &&
             "expect" !in visPrefix
     for (ws in witnessSpecs) {
+        if (!ws.paramName.endsWith("Fn")) {
+            currentTypedLocals = currentTypedLocals + (ws.paramName to ws.kotlinFnType)
+        }
         if (params.none { it.startsWith("${ws.paramName}:") }) {
             val defaultSuffix = if (canEmitWitnessDefaults) ws.defaultExpr?.let { " = $it" }.orEmpty() else ""
             params += "${ws.paramName}: ${ws.kotlinFnType}$defaultSuffix"
@@ -3138,14 +3496,46 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     (effectiveFnName == "hashCode" && params.isEmpty()) ||
                     (effectiveFnName == "equals" && params.size == 1 && params[0].endsWith(": Any?"))
             )
-    val effectiveOpenPrefix = if (isKotlinAnyOverride) "override " else openPrefix
+    val effectiveOpenPrefixRaw = if (isKotlinAnyOverride) "override " else openPrefix
     val sigGenericParams = sig.generics.params.toList()
     val fnOnlyTypeParamNames =
         sigGenericParams
             .filterIsInstance<GenericParam.TypeParam>()
             .map { rustTypeIdentToKotlin(it.ident.toString()) }
             .filter { it !in excludedParams && it !in ownerTypeParams }
-    val reifiedFnTypeParams =
+    val emittedTypeParamNames =
+        if (typeParamsStr.isEmpty()) {
+            emptySet()
+        } else {
+            KotlinTokenWalker
+                .splitTopLevelCommaList(typeParamsStr.removePrefix("<").removeSuffix(">"))
+                .mapNotNull { tpDecl ->
+                    tpDecl
+                        .substringBefore(':')
+                        .trim()
+                        .removePrefix("reified ")
+                        .removePrefix("const ")
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                }.toSet()
+        }
+    val bodyReifiedTypeParams =
+        if (!isInterfaceMethod &&
+            !effectiveOpenPrefixRaw.contains("override") &&
+            fnBlock != null &&
+            emittedTypeParamNames.isNotEmpty()
+        ) {
+            collectBodyReifiedTypeParams(fnBlock, emittedTypeParamNames)
+        } else {
+            emptySet()
+        }
+    val effectiveOpenPrefix =
+        if (bodyReifiedTypeParams.isNotEmpty()) {
+            effectiveOpenPrefixRaw.replace("open ", "")
+        } else {
+            effectiveOpenPrefixRaw
+        }
+    val returnOnlyReifiedFnTypeParams =
         if (!isInterfaceMethod &&
             effectiveOpenPrefix.isEmpty() &&
             fnBlock != null &&
@@ -3165,6 +3555,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         } else {
             emptySet()
         }
+    val reifiedFnTypeParams = returnOnlyReifiedFnTypeParams + bodyReifiedTypeParams
     val effectiveTypeParamsStr =
         if (reifiedFnTypeParams.isEmpty() || typeParamsStr.isEmpty()) {
             typeParamsStr
@@ -3248,6 +3639,94 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         typeParamNames = typeParamNames,
         renderedReturnType = renderedReturnType,
     )
+}
+
+private fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(
+    fnBlock: Block,
+    candidateTypeParams: Set<String>,
+): Set<String> {
+    val found = linkedSetOf<String>()
+    val isAnyOrTypeIdDecl = "Any" in inspector.declaredTraitsByName || "TypeId" in inspector.declaredTypeNames
+
+    fun collectTypeArgParam(args: PathArguments?) {
+        val ab = args as? PathArguments.AngleBracketed ?: return
+        for (ga in ab.args.toList()) {
+            val synTy = (ga as? GenericArgument.TypeArg)?.type ?: continue
+            val singleIdent =
+                (unwrapSynType(synTy) as? SynType.Path)
+                    ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                    ?.path
+                    ?.segments
+                    ?.first()
+                    ?.cleanIdent()
+                    ?.let(::rustTypeIdentToKotlin)
+            if (singleIdent != null && singleIdent in candidateTypeParams) {
+                found += singleIdent
+            }
+        }
+    }
+
+    fun scanMacroTokens(trees: List<TokenTree>) {
+        for (idx in trees.indices) {
+            val tt = trees[idx]
+            if (tt is TokenTree.Group) {
+                scanMacroTokens(tt.value.stream().toList())
+                continue
+            }
+            if (tt !is TokenTree.Ident) continue
+            val rawCall = tt.value.toString().removePrefix("r#")
+            val isTrackedReifiedCall =
+                rawCall in setOf("type_id", "of", "trait_info_of") || (rawCall == "is" && isAnyOrTypeIdDecl)
+            if (!isTrackedReifiedCall) continue
+            if ((trees.getOrNull(idx + 1) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                (trees.getOrNull(idx + 2) as? TokenTree.Punct)?.value?.asChar() == ':' &&
+                (trees.getOrNull(idx + 3) as? TokenTree.Punct)?.value?.asChar() == '<' &&
+                (trees.getOrNull(idx + 5) as? TokenTree.Punct)?.value?.asChar() == '>'
+            ) {
+                val tpIdent = (trees.getOrNull(idx + 4) as? TokenTree.Ident)?.value?.toString()?.removePrefix("r#")
+                val tpKt = tpIdent?.let(::rustTypeIdentToKotlin)
+                if (tpKt != null && tpKt in candidateTypeParams) {
+                    found += tpKt
+                }
+            }
+        }
+    }
+
+    object : Visit() {
+        override fun visitExprCall(e: Expr.Call) {
+            val p = (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+            if (p != null) {
+                val segs = p.segments.toList()
+                val last = segs.lastOrNull()
+                val prev = if (segs.size >= 2) segs[segs.size - 2] else null
+                val lastRaw = last?.cleanIdent()
+                val prevRaw = prev?.cleanIdent()
+                if (last != null && (lastRaw == "type_id" || (lastRaw == "of" && prevRaw in setOf("TypeId", "RustTypeId")))) {
+                    collectTypeArgParam(last.arguments)
+                }
+            }
+            super.visitExprCall(e)
+        }
+
+        override fun visitExprMethodCall(e: Expr.MethodCall) {
+            val rawMethod = e.method.toString().removePrefix("r#")
+            if (rawMethod == "trait_info_of" || (rawMethod == "is" && isAnyOrTypeIdDecl)) {
+                collectTypeArgParam(e.turbofish)
+            }
+            super.visitExprMethodCall(e)
+        }
+
+        override fun visitStmtMacro(s: Stmt.MacroStmt) {
+            scanMacroTokens(s.mac.clonedTokenList())
+            super.visitStmtMacro(s)
+        }
+
+        override fun visitExprMacro(e: Expr.Macro) {
+            scanMacroTokens(e.mac.clonedTokenList())
+            super.visitExprMacro(e)
+        }
+    }.visitBlock(fnBlock)
+    return found
 }
 
 private fun isErasedOpsReferenceForwardingImpl(
@@ -3456,7 +3935,7 @@ private fun KotlinJ2KEmitter.appendDestructuredParamLines(
             when {
                 elems.size == 1 ->
                     appendDestructuredParamLines(elems[0], paramKt, innerIndent, selfTypeName, block, out, elemSynTys?.firstOrNull())
-                elems.size > 12 || (elems.size > 3 && elemSynTys != null) ->
+                elems.size > 3 ->
                     appendLargeTupleIndexedBindings(elems, paramKt, elemSynTys, innerIndent, selfTypeName, block, out)
                 else -> appendRenderedPatternFallback(unwrapped)
             }
@@ -3604,6 +4083,18 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
 internal fun KotlinJ2KEmitter.blockReassignsIdent(block: Block, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitBlock(block) }.mutated
 
+internal fun KotlinJ2KEmitter.exprReassignsIdent(expr: Expr, targetRawIdent: String): Boolean =
+    IdentReassignmentScanner(this, targetRawIdent).also { it.visitExpr(expr) }.mutated
+
+internal fun KotlinJ2KEmitter.stmtsReassignIdent(stmts: List<Stmt>, targetRawIdent: String): Boolean {
+    val scanner = IdentReassignmentScanner(this, targetRawIdent)
+    for (stmt in stmts) {
+        scanner.visitStmt(stmt)
+        if (scanner.mutated) return true
+    }
+    return false
+}
+
 internal fun KotlinJ2KEmitter.matchArmMutatesTupleVariantBinding(arm: Arm): Boolean {
     val pat = unwrapTransparentPat(armPattern(arm)) as? Pat.TupleStruct ?: return false
     if (isOptionSomeTupleStructPat(pat)) return false
@@ -3671,7 +4162,77 @@ internal fun KotlinJ2KEmitter.computeReceiverSignatureKey(receiverPrefix: String
             receiverPrefix.removeSuffix(".").headKotlinTypePath() + "."
     }
 
+private fun erasedFunctionTypeSignatureKey(renderedType: String): String? {
+    var cur = renderedType.trim()
+    var nullable = false
+    if (cur.endsWith("?")) {
+        val inner = cur.dropLast(1).trim()
+        if (inner.startsWith("(") && inner.endsWith(")")) {
+            cur = inner.substring(1, inner.length - 1).trim()
+            nullable = true
+        } else {
+            return null
+        }
+    }
+    var parenDepth = 0
+    var bracketDepth = 0
+    var angleDepth = 0
+    var arrowIdx = -1
+    var i = 0
+    while (i + 1 < cur.length) {
+        when (cur[i]) {
+            '(' -> parenDepth++
+            ')' -> parenDepth = (parenDepth - 1).coerceAtLeast(0)
+            '[' -> bracketDepth++
+            ']' -> bracketDepth = (bracketDepth - 1).coerceAtLeast(0)
+            '<' -> angleDepth++
+            '>' -> angleDepth = (angleDepth - 1).coerceAtLeast(0)
+            '-' ->
+                if (parenDepth == 0 && bracketDepth == 0 && angleDepth == 0 && cur[i + 1] == '>') {
+                    arrowIdx = i
+                    break
+                }
+        }
+        i++
+    }
+    if (arrowIdx <= 0) return null
+    val lhs = cur.substring(0, arrowIdx).trim()
+    if (!lhs.endsWith(")")) return null
+    val openParenIdx =
+        run {
+            var depth = 0
+            var found = -1
+            for (idx in lhs.lastIndex downTo 0) {
+                when (lhs[idx]) {
+                    ')' -> depth++
+                    '(' -> {
+                        depth--
+                        if (depth == 0) {
+                            found = idx
+                            break
+                        }
+                    }
+                }
+            }
+            found
+        }
+    if (openParenIdx < 0) return null
+    val hasReceiver =
+        if (openParenIdx == 0) {
+            false
+        } else if (lhs.substring(0, openParenIdx).trim().endsWith(".")) {
+            true
+        } else {
+            return null
+        }
+    val paramsInner = lhs.substring(openParenIdx + 1, lhs.lastIndex).trim()
+    val paramCount = if (paramsInner.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(paramsInner).size
+    val totalArity = paramCount + if (hasReceiver) 1 else 0
+    return if (nullable) "Function$totalArity?" else "Function$totalArity"
+}
+
 internal fun KotlinJ2KEmitter.eraseTypeForSignatureKey(renderedType: String): String {
+    erasedFunctionTypeSignatureKey(renderedType)?.let { return it }
     val parsed = renderedType.asKotlinRenderedType() ?: return renderedType
     val base = parsed.headPath
     if (base in activeTypeParamNames) return "*"

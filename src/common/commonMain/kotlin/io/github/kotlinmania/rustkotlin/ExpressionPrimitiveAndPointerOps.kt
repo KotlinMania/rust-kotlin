@@ -192,10 +192,16 @@ private class ConcretePrimitiveOpEmitter(
 
     private fun emitCorePackageMemberCall(pkg: String, ktMethod: String, argsList: String): String? {
         val recvTypeSimple = emitter.numericKindToPureTypeName(recvKind)
-        if ((emitter.headerContext.packageName == pkg || selfTypeName == recvTypeSimple) &&
+        if (emitter.headerContext.packageName == pkg && emitter.currentEnclosingFunctionName == ktMethod) {
+            return null
+        }
+        if (emitter.headerContext.packageName != pkg &&
+            selfTypeName == recvTypeSimple &&
             emitter.currentEnclosingFunctionName == ktMethod
         ) {
-            return null
+            val alias = "coreNum${ktMethod.replaceFirstChar { it.uppercaseChar() }}"
+            emitter.aliasedUnderlyingSelfCalls[alias] = "$pkg.$ktMethod"
+            return "$recvAtom.$alias($argsList)"
         }
         if (emitter.headerContext.packageName != pkg) {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$pkg.$ktMethod")

@@ -463,9 +463,9 @@ methodCallPatternRules:
     noTurbofish: true
     unlessDeclaredTopFns: "chars"
     unlessAnyInstanceMethod: "chars"
-    unlessSelfRecursive: "{coreNs}.str#chars"
-    imports: ["{coreNs}.str.chars"]
-    replace: "{recvAtom}.chars()"
+    unlessSelfRecursive: "{coreNs}.str#rustChars"
+    imports: ["{coreNs}.str.rustChars"]
+    replace: "{recvAtom}.rustChars()"
 
   - receiver: charOrCharLit
     match: "to_digit"
@@ -556,6 +556,7 @@ methodCallPatternRules:
   - { receiver: any, match: "filter_map", arity: 1, noTurbofish: true, unlessAnyInstanceMethod: "filterMap", replace: "{recvAtom}.mapNotNull({cb0})" }
   - { receiver: dequeOrIter, match: "as_slice", arity: 0, noTurbofish: true, replace: "{recvAtom}.toList()" }
   - { receiver: dequeOrIter, match: "size_hint", arity: 0, noTurbofish: true, replace: "run {{ val n = {recvAtom}.size; Pair(n, n) }}" }
+  - { receiver: dequeOrIter, match: "copied cloned", arity: 0, noTurbofish: true, replace: "{recv}" }
   - { receiver: rustAny, match: "is", arity: 0, requireTypeArgs: true, replace: "{recvAtom}.isType{typeArgs}()" }
   - { receiver: rustAny, match: "downcast_ref", arity: 0, requireTypeArgs: true, replace: "{recvAtom}.downcastRef{typeArgs}()" }
   - { receiver: rustAny, match: "downcast_mut", arity: 0, requireTypeArgs: true, replace: "{recvAtom}.downcastMut{typeArgs}()" }
@@ -658,7 +659,7 @@ calleePatternRules:
     replace: "{nullPtrCtor}{turbofish}(0L)"
 
   - { match: "drop", matchSuffix: "mem.drop", arity: 1, unlessDeclaredTopFns: "drop", replace: "({arg0}).let {{ }}" }
-  - { matchSuffix: "TypeId.of RustTypeId.of", arity: 0, replace: "RustTypeId.of{turbofish}()" }
+  - { matchSuffix: "TypeId.of RustTypeId.of", arity: 0, unlessDeclaredTypes: "TypeId", replace: "RustTypeId.of{turbofish}()" }
   - { match: "Cow.Borrowed Cow.Owned", matchSuffix: "Cow.Borrowed Cow.Owned", arity: 1, unlessDeclaredTypes: "Cow", replace: "{arg0}" }
   - { match: "Box.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Box", replace: "{arg0}" }
   - { match: "Rc.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Rc", replace: "{arg0}" }
@@ -684,12 +685,14 @@ calleePatternRules:
   - match: "fromRawParts from_raw_parts"
     matchSuffix: "slice.fromRawParts slice.from_raw_parts"
     arity: 2
+    calleeGuard: notPtrFromRawParts
     imports: ["{coreNs}.mem.linearSliceView"]
     replace: "linearSliceView({arg0}, {arg1I32}, {arg0PointeeLayout})"
 
   - match: "fromRawPartsMut from_raw_parts_mut"
     matchSuffix: "slice.fromRawPartsMut slice.from_raw_parts_mut"
     arity: 2
+    calleeGuard: notPtrFromRawParts
     imports: ["{coreNs}.mem.linearMutSliceView"]
     replace: "linearMutSliceView({arg0}, {arg1I32}, {arg0PointeeLayout})"
 

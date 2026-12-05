@@ -53,7 +53,7 @@ knownOptionReturningMethods:
   - "checked_add_unsigned checked_sub_unsigned checked_add_signed checked_sub_signed"
   - "checked_rem checked_neg checked_shl checked_shr checked_pow checked_abs"
   - "checked_ilog checked_ilog2 checked_ilog10 checked_next_multiple_of checked_next_power_of_two"
-  - "strip_prefix strip_suffix split_once rsplit_once get_key_value"
+  - "strip_prefix strip_suffix split_once rsplit_once get_key_value as_ascii checked_signed_diff"
 
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 

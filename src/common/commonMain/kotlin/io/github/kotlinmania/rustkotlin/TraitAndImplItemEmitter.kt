@@ -14,7 +14,6 @@ import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Member
-import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
@@ -628,9 +627,11 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             val compStart = companionMembers.size
             val prevAssocTypes = currentImplAssocTypes
             val prevAttachedTraitPath = currentAttachedImplTraitPath
+            val prevAttachedSelfSynTy = currentAttachedImplSelfSynType
             val prevAttachedIsRefSelf = currentAttachedImplIsRefSelf
             val prevSubst = substitutedTypeParamTypes
             currentAttachedImplTraitPath = impl.traitPath?.path
+            currentAttachedImplSelfSynType = impl.selfType
             currentAttachedImplIsRefSelf = unwrapSynType(impl.selfType) is SynType.Reference
             val selfPath = (unwrapSynType(impl.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }?.path
             val selfPathParam = selfPath?.firstKotlinTypeName()
@@ -669,6 +670,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                         if (implItem is ImplItem.AssocType) put(implItem.ident.toString(), implItem.ty)
                     }
                 }
+            val synthDefaults = synthesizeCalledNonSuperTraitDefaultFns(impl)
             try {
                 ImplBlockMemberEmitter(
                     emitter = this,
@@ -683,10 +685,11 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                     instanceSignatures = instanceSignatures,
                     companionMembers = companionMembers,
                     companionSignatures = companionSignatures,
-                ).emitItems(impl.items)
+                ).emitItems(impl.items + synthDefaults)
             } finally {
                 currentImplAssocTypes = prevAssocTypes
                 currentAttachedImplTraitPath = prevAttachedTraitPath
+                currentAttachedImplSelfSynType = prevAttachedSelfSynTy
                 currentAttachedImplIsRefSelf = prevAttachedIsRefSelf
                 substitutedTypeParamTypes = prevSubst
             }
@@ -1139,6 +1142,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                 item = item,
                 traitName = traitName,
                 assocTypeNames = assocTypeNames,
+                traitInstanceMethodRawNames = traitInstanceMethodRawNames,
                 memberSelfType = memberSelfType,
             )
         val baseTypeParams = renderTypeParameters(item.generics, selfTypeName = memberSelfType).removePrefix("<").removeSuffix(">")
@@ -1152,8 +1156,10 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         isTraitAssocCovariantWithSupertraits(item, assocKt, rawAssoc)
                 if (isCovariant) "out $assocKt" else assocKt
             }
+        val starProjectableSelfBound =
+            selfParamName != null && requiresSelfTraitBound && isStarProjectableSelfBoundTrait(traitName, item)
         val selfParamDecl =
-            if (selfParamName != null && requiresSelfTraitBound) {
+            if (selfParamName != null && requiresSelfTraitBound && !starProjectableSelfBound) {
                 val bareBoundArgs =
                     buildList {
                         addAll(collectGenericTypeParamNames(item.generics))
@@ -1233,6 +1239,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
 
         val traitSignatures = linkedMapOf<String, Int>()
         val members = mutableListOf<String>()
+        val companionDefaultMethods = mutableListOf<String>()
         val traitMethodOwnerGenerics = augmentTraitOwnerGenericsWithAssocBounds(item)
         for (tItem in item.items) {
             if (traitItemHasDocOnlyCfg(tItem)) continue
@@ -1269,7 +1276,12 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                             )
                         if (sigHeader != null) {
                             val fnDoc = renderKDocFromAttributes(tItem.attrs, "$indent    ")
-                            val defaultBlock = tItem.default
+                            val defaultBlock =
+                                tItem.default ?: findUnconstrainedBlanketTraitImplFnBlock(
+                                    traitName = traitName,
+                                    rawFnName = tItem.sig.cleanFnName(),
+                                    requiresSelfReceiver = tItem.sig.hasSelfReceiver(),
+                                )
                             if (defaultBlock != null) {
                                 val retType = extractReturnSynType(tItem.sig.output)
                                 val shadows = computeReassignedParamShadows(tItem.sig, defaultBlock, "$indent        ", selfTypeName = memberSelfType)
@@ -1290,12 +1302,64 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                         currentTraitDefaultMethodNeedsUncheckedCastSuppress = prevNeedsCastSuppress
                                     }
                                 val suppressPrefix = if (needsCastSuppress) "@Suppress(\"UNCHECKED_CAST\")\n$indent    " else ""
+                                val isInvalidBody =
+                                    hasInvalidDefaultBodyOnErasedInterface(defaultBlock, tItem.sig, body, selfParamName, traitName, traitInstanceMethodRawNames)
                                 members +=
-                                    if (hasInvalidDefaultBodyOnErasedInterface(defaultBlock, tItem.sig, body, selfParamName, traitName, traitInstanceMethodRawNames)) {
+                                    if (isInvalidBody) {
                                         "${fnDoc}$indent    $sigHeader"
                                     } else {
                                         "${fnDoc}$indent    $suppressPrefix$sigHeader $body"
                                     }
+                                if (!isLocalItem &&
+                                    !isInvalidBody &&
+                                    !tItem.sig.hasSelfReceiver() &&
+                                    sigHeader.startsWith("public fun ") &&
+                                    "this" !in KotlinTokenWalker(body).collectFilteredIdentifiers()
+                                ) {
+                                    val companionBody =
+                                        withFunctionRenderScope(sig = tItem.sig, selfTypeName = memberSelfType, updateEnclosingFunctionName = false) {
+                                            renderBlock(
+                                                defaultBlock,
+                                                "$indent        ",
+                                                selfTypeName = memberSelfType,
+                                                returnType = retType,
+                                                leadingInjectedLines = computeReassignedParamShadows(tItem.sig, defaultBlock, "$indent            ", selfTypeName = memberSelfType),
+                                                allowExpressionBody = true,
+                                            )
+                                        }
+                                    val companionSelfBoundDecl =
+                                        if (starProjectableSelfBound) {
+                                            val companionStarArgs =
+                                                buildList {
+                                                    addAll(collectGenericTypeParamNames(item.generics))
+                                                    add("*")
+                                                    addAll(assocTypeNames)
+                                                }
+                                            "$selfParamName : $traitName<${companionStarArgs.joinToString(", ")}>"
+                                        } else {
+                                            null
+                                        }
+                                    val liftedParams =
+                                        combinedTraitParams
+                                            .map { paramDecl ->
+                                                if (companionSelfBoundDecl != null && paramDecl == selfParamDecl) {
+                                                    companionSelfBoundDecl
+                                                } else {
+                                                    paramDecl.removePrefix("out ").trim()
+                                                }
+                                            }.filter { it.isNotEmpty() }
+                                    val companionSigHeader =
+                                        when {
+                                            liftedParams.isEmpty() -> sigHeader
+                                            sigHeader.startsWith("public fun <") ->
+                                                "public fun <${liftedParams.joinToString(", ")}, " + sigHeader.removePrefix("public fun <")
+                                            else ->
+                                                "public fun <${liftedParams.joinToString(", ")}> " + sigHeader.removePrefix("public fun ")
+                                        }
+                                    val companionDoc = renderKDocFromAttributes(tItem.attrs, "$indent        ")
+                                    val companionSuppress = if (needsCastSuppress) "@Suppress(\"UNCHECKED_CAST\")\n$indent        " else ""
+                                    companionDefaultMethods += "$companionDoc$indent        $companionSuppress$companionSigHeader $companionBody"
+                                }
                             } else {
                                 members += "${fnDoc}$indent    $sigHeader"
                             }
@@ -1328,15 +1392,9 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             prevTraitConstParams = prevTraitConstParams,
             members = members,
         )
-        appendSelfParamReceiverlessTraitCompanion(
-            item = item,
-            traitName = traitName,
-            selfParamName = selfParamName,
-            isLocalItem = isLocalItem,
-            assocTypeNames = assocTypeNames,
-            indent = indent,
-            members = members,
-        )
+        if (companionDefaultMethods.isNotEmpty() && members.none { it.trimStart().startsWith("public companion object") }) {
+            members += "$indent    public companion object {\n${companionDefaultMethods.joinToString("\n\n")}\n$indent    }"
+        }
 
         if (members.isNotEmpty()) {
             sb.append(" {\n${members.joinToString("\n\n")}\n$indent}")
@@ -1367,10 +1425,115 @@ private fun mergeWhereClauses(baseWhereClause: String, extraClauses: List<String
     return if (merged.isEmpty()) "" else " where ${merged.joinToString(", ")}"
 }
 
+private fun KotlinJ2KEmitter.synthesizeCalledNonSuperTraitDefaultFns(impl: Item.Impl): List<ImplItem.Fn> {
+    val tPath = impl.traitPath?.path ?: return emptyList()
+    val traitKt = tPath.lastKotlinTypeName() ?: return emptyList()
+    if (traitKt in currentAttachedStructSuperTraitBaseNames) return emptyList()
+    val traitDecl = lookupDeclaredTraitAst(traitKt, tPath) ?: return emptyList()
+    val implementedRawNames =
+        impl.items
+            .filterIsInstance<ImplItem.Fn>()
+            .filterNot(::implItemHasDocOnlyCfg)
+            .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+    val defaultTraitFns =
+        traitDecl.items
+            .filterIsInstance<TraitItem.Fn>()
+            .filter {
+                it.default != null &&
+                    !traitItemHasDocOnlyCfg(it) &&
+                    it.sig.hasSelfReceiver() &&
+                    it.sig.cleanFnName() !in implementedRawNames
+            }.associateBy { it.sig.cleanFnName() }
+    if (defaultTraitFns.isEmpty()) return emptyList()
+
+    fun collectSelfCalls(block: Block, out: MutableSet<String>) {
+        val visitor =
+            object : Visit() {
+                override fun visitExprMethodCall(e: Expr.MethodCall) {
+                    val recv = unwrapParenOrGroupExpr(e.receiver)
+                    if (recv is Expr.Path && recv.qself == null && recv.path.isIdent("self")) {
+                        out += e.method.toString().removePrefix("r#")
+                    }
+                    super.visitExprMethodCall(e)
+                }
+            }
+        visitor.visitBlock(block)
+    }
+
+    val worklist = ArrayDeque<String>()
+    val initialCalls = linkedSetOf<String>()
+    for (m in impl.items.filterIsInstance<ImplItem.Fn>()) {
+        if (!implItemHasDocOnlyCfg(m)) collectSelfCalls(m.block, initialCalls)
+    }
+    worklist.addAll(initialCalls)
+    val neededRawNames = linkedSetOf<String>()
+    while (worklist.isNotEmpty()) {
+        val name = worklist.removeFirst()
+        val tFn = defaultTraitFns[name] ?: continue
+        if (!neededRawNames.add(name)) continue
+        val nested = linkedSetOf<String>()
+        collectSelfCalls(tFn.default!!, nested)
+        worklist.addAll(nested)
+    }
+    return defaultTraitFns.entries
+        .filter { it.key in neededRawNames }
+        .map { (_, tItem) ->
+            ImplItem.Fn(
+                attrs = tItem.attrs,
+                vis = Visibility.Inherited,
+                modifiers = tItem.modifiers,
+                sig = tItem.sig,
+                block = tItem.default!!,
+            )
+        }
+}
+
+private fun KotlinJ2KEmitter.findUnconstrainedBlanketTraitImplFnBlock(
+    traitName: String,
+    rawFnName: String,
+    requiresSelfReceiver: Boolean,
+): Block? {
+    if (!requiresSelfReceiver) return null
+    for (candidate in file.items) {
+        if (candidate !is Item.Impl || itemHasDocOnlyCfg(candidate)) continue
+        if (candidate.traitPath?.path?.lastKotlinTypeName() != traitName) continue
+        if (candidate.generics.whereClause != null) continue
+        val singleTp =
+            candidate.generics.params
+                .toList()
+                .singleOrNull() as? GenericParam.TypeParam ?: continue
+        val hasConstraint =
+            singleTp.bounds.toList().any { b ->
+                when (b) {
+                    is TypeParamBound.Trait -> b.maybe == null && b.path.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS
+                    else -> false
+                }
+            }
+        if (hasConstraint) continue
+        val selfPath = (unwrapSynType(candidate.selfType) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 } ?: continue
+        if (selfPath.path.lastCleanIdent() != singleTp.ident.cleanIdent()) continue
+        val matchedFn =
+            candidate.items
+                .filterIsInstance<ImplItem.Fn>()
+                .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawFnName }
+        if (matchedFn != null) {
+            val tpName = singleTp.ident.cleanIdent()
+            if (synNodeMentionsRawIdent(tpName) { it.visitBlock(matchedFn.block) } ||
+                synNodeMentionsRawIdent("Self") { it.visitBlock(matchedFn.block) }
+            ) {
+                continue
+            }
+            return matchedFn.block
+        }
+    }
+    return null
+}
+
 private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
     item: Item.Trait,
     traitName: String,
     assocTypeNames: List<String>,
+    traitInstanceMethodRawNames: Set<String>,
     memberSelfType: String,
 ): Triple<List<String>, Set<String>, Boolean> {
     val defaultBlocks =
@@ -1379,19 +1542,43 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
             .mapNotNull { it.default }
     if (defaultBlocks.isEmpty()) return Triple(emptyList(), emptySet(), false)
     val calledFns = linkedSetOf<String>()
+    var callsTraitMethodOnNonSelf = false
+    var hasAnyMethodCall = false
     val visitor =
         object : ScopedBlockAstVisitor() {
             override fun visitExprCall(e: Expr.Call) {
                 (unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.path?.lastCleanIdent()?.let { calledFns += it }
                 super.visitExprCall(e)
             }
+
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                hasAnyMethodCall = true
+                val rawMethod = e.method.toString().removePrefix("r#")
+                val isSelfReceiver = (unwrapParenOrGroupExpr(e.receiver) as? Expr.Path)?.takeIf { it.qself == null }?.path?.isIdent("self") == true
+                if (!isSelfReceiver && rawMethod in traitInstanceMethodRawNames) {
+                    callsTraitMethodOnNonSelf = true
+                }
+                super.visitExprMethodCall(e)
+            }
         }
     for (blk in defaultBlocks) visitor.visitBlock(blk)
-    if (calledFns.isEmpty()) return Triple(emptyList(), emptySet(), false)
+    if (calledFns.isEmpty() && !callsTraitMethodOnNonSelf && !(hasAnyMethodCall && assocTypeNames.isNotEmpty())) {
+        return Triple(emptyList(), emptySet(), false)
+    }
 
-    var requiresSelfBound = false
+    var requiresSelfBound = callsTraitMethodOnNonSelf
     val assocSet = assocTypeNames.toSet()
     val requiredAssocs = linkedSetOf<String>()
+    if (hasAnyMethodCall && assocSet.isNotEmpty()) {
+        for (tItem in item.items) {
+            if (tItem is TraitItem.AssocType) {
+                val assocKt = rustTypeIdentToKotlin(tItem.ident.toString().removePrefix("r#"))
+                if (assocKt in assocSet && tItem.bounds.toList().any { it is TypeParamBound.Trait && it.maybe == null }) {
+                    requiredAssocs += assocKt
+                }
+            }
+        }
+    }
     for (fnRaw in calledFns) {
         val calleeFn = sameFileUniqueTopFn(fnRaw) ?: continue
         val fnParams =
@@ -1470,13 +1657,23 @@ private fun KotlinJ2KEmitter.inspectTraitDefaultMethodRequirements(
             withBoundedTypeScope(boundedType = assocKt) {
                 for (b in tItem.bounds.toList()) {
                     val rendered = renderTypeParamBound(b, selfTypeName = memberSelfType) ?: continue
-                    if (rendered != "Any" &&
-                        rendered != assocKt &&
-                        !rendered.contains("->") &&
-                        !rendered.startsWith("SimdElement")
+                    val qualifiedBound =
+                        if ((rendered == assocKt || rendered.headKotlinTypePath().simpleKotlinTypeName() == assocKt) &&
+                            assocKt in inspector.declaredTraitsByName &&
+                            !headerContext.packageName.isNullOrEmpty()
+                        ) {
+                            "${headerContext.packageName}.$rendered"
+                        } else if (rendered == assocKt || rendered.headKotlinTypePath().simpleKotlinTypeName() == assocKt) {
+                            null
+                        } else {
+                            rendered
+                        } ?: continue
+                    if (qualifiedBound != "Any" &&
+                        !qualifiedBound.contains("->") &&
+                        !qualifiedBound.startsWith("SimdElement")
                     ) {
-                        clauses += "$assocKt : $rendered"
-                        if ('<' in rendered && assocKt in KotlinTokenWalker(rendered.substringAfter('<')).collectFilteredIdentifiers()) {
+                        clauses += "$assocKt : $qualifiedBound"
+                        if ('<' in qualifiedBound && assocKt in KotlinTokenWalker(qualifiedBound.substringAfter('<')).collectFilteredIdentifiers()) {
                             nonCovariant += assocKt
                         }
                     }
@@ -1679,60 +1876,6 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
     }
 }
 
-private fun KotlinJ2KEmitter.appendSelfParamReceiverlessTraitCompanion(
-    item: Item.Trait,
-    traitName: String,
-    selfParamName: String?,
-    isLocalItem: Boolean,
-    assocTypeNames: List<String>,
-    indent: String,
-    members: MutableList<String>,
-) {
-    if (isLocalItem || selfParamName == null || !item.generics.params.isEmpty() || assocTypeNames.isNotEmpty()) return
-    if (members.any { it.trimStart().startsWith("public companion object") }) return
-    val companionSigs = linkedMapOf<String, Int>()
-    val companionMethods =
-        item.items
-            .filterIsInstance<TraitItem.Fn>()
-            .filter {
-                !traitItemHasDocOnlyCfg(it) && !it.sig.hasSelfReceiver() &&
-                    it.sig.generics.params
-                        .isEmpty()
-            }.mapNotNull { tFn ->
-                val firstTyped =
-                    tFn.sig.inputs
-                        .toList()
-                        .firstOrNull() as? FnArg.Typed ?: return@mapNotNull null
-                if ((firstTyped.patType.pat as? Pat.Ident) == null) return@mapNotNull null
-                val firstParamRendered = renderType(firstTyped.patType.ty, selfTypeName = selfParamName).removeSuffix("?").trim()
-                if (firstParamRendered != selfParamName) return@mapNotNull null
-                val sigHeader =
-                    withSignatureInspectionDefScope {
-                        renderFunctionSignature(
-                            sig = tFn.sig,
-                            visPrefix = "public ",
-                            openPrefix = "",
-                            selfTypeName = selfParamName,
-                            ownerGenerics = null,
-                            scopeSignatures = companionSigs,
-                            isInterfaceMethod = false,
-                            isCompanionMember = true,
-                            fnBlock = tFn.default,
-                        )
-                    } ?: return@mapNotNull null
-                if (!sigHeader.startsWith("public fun ") || sigHeader.startsWith("public fun <")) return@mapNotNull null
-                val forwardArgs = extractSigHeaderForwardArgs(sigHeader)
-                val recvArg = forwardArgs.firstOrNull() ?: return@mapNotNull null
-                val ktFnName = rustFunctionIdentToKotlin(tFn.sig.ident.toString())
-                val boundHeader = sigHeader.replaceFirst("public fun ", "public fun <$selfParamName : $traitName<$selfParamName>> ")
-                val doc = renderKDocFromAttributes(tFn.attrs, "$indent        ")
-                "$doc$indent        $boundHeader = $recvArg.$ktFnName(${forwardArgs.joinToString(", ")})"
-            }
-    if (companionMethods.isNotEmpty()) {
-        members += "$indent    public companion object {\n${companionMethods.joinToString("\n")}\n$indent    }"
-    }
-}
-
 internal fun extractSigHeaderForwardArgs(sigHeader: String): List<String> =
     SignatureForwardArgWalker(sigHeader).extractArgs()
 
@@ -1884,6 +2027,9 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     scopeSignatures: MutableMap<String, Int> = topLevelSignatureCounts,
     isLocalItem: Boolean = false,
 ): String {
+    if (!isLocalItem && isRedundantAutoTraitDynForwardingImpl(item)) {
+        return ""
+    }
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
     val closureRecv = extractFnTraitClosureReceiver(item)
     val prevSubst = substitutedTypeParamTypes
@@ -1892,8 +2038,29 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevStandaloneReceiverlessTargets = currentStandaloneImplReceiverlessFnTargets
     val prevAssocTypes = currentImplAssocTypes
     val prevInTopLevelExtension = inTopLevelExtensionImpl
-    if (closureRecv != null) {
-        substitutedTypeParamTypes = prevSubst + (closureRecv.first to closureRecv.second)
+    val implSubst =
+        if (closureRecv != null) {
+            mapOf(closureRecv.first to closureRecv.second)
+        } else {
+            val rawSelfPathName =
+                (unwrapSynType(item.selfType) as? SynType.Path)
+                    ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                    ?.path
+                    ?.lastKotlinTypeName()
+            extractFnTraitSubstitutions(
+                item.generics.params.toList(),
+                item.generics.whereClause,
+                null,
+            ).let { raw ->
+                if (rawSelfPathName != null && rawSelfPathName in raw) {
+                    raw - rawSelfPathName
+                } else {
+                    raw
+                }
+            }
+        }
+    if (implSubst.isNotEmpty()) {
+        substitutedTypeParamTypes = prevSubst + implSubst
     }
     inTopLevelExtensionImpl = true
     currentStandaloneImplTraitPath = item.traitPath?.path
@@ -2094,6 +2261,35 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         currentStandaloneImplReceiverlessFnTargets = prevStandaloneReceiverlessTargets
         inTopLevelExtensionImpl = prevInTopLevelExtension
         substitutedTypeParamTypes = prevSubst
+    }
+}
+
+private fun KotlinJ2KEmitter.isRedundantAutoTraitDynForwardingImpl(item: Item.Impl): Boolean {
+    if (item.traitPath != null) return false
+    val dynObj = unwrapSynType(item.selfType) as? SynType.TraitObject ?: return false
+    fun parseAutoDynBounds(obj: SynType.TraitObject): Pair<String, Int>? {
+        val bounds = obj.bounds.toList()
+        val firstTrait = bounds.firstOrNull() as? TypeParamBound.Trait ?: return null
+        val primaryName = firstTrait.path.lastKotlinTypeName() ?: return null
+        val rest = bounds.drop(1)
+        val allRestAutoOrLifetime =
+            rest.all { b ->
+                b is TypeParamBound.LifetimeBound ||
+                    (b is TypeParamBound.Trait && b.path.lastKotlinTypeName() in setOf("Send", "Sync", "Unpin"))
+            }
+        return if (allRestAutoOrLifetime) primaryName to bounds.size else null
+    }
+    val (primaryTrait, boundCount) = parseAutoDynBounds(dynObj) ?: return false
+    if (boundCount <= 1) return false
+    return file.items.any { other ->
+        other !== item &&
+            other is Item.Impl &&
+            other.traitPath == null &&
+            (unwrapSynType(other.selfType) as? SynType.TraitObject)?.let { otherDyn ->
+                parseAutoDynBounds(otherDyn)?.let { (otherPrimary, otherCount) ->
+                    otherPrimary == primaryTrait && otherCount < boundCount
+                }
+            } == true
     }
 }
 

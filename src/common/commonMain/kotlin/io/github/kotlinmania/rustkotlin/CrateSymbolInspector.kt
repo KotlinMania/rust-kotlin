@@ -529,6 +529,7 @@ internal class CrateSymbolInspector(
     val typeAliasTargets: MutableMap<String, SynType> = linkedMapOf()
     val declaredConstNames: MutableMap<String, String> = linkedMapOf()
     val declaredConstTypes: MutableMap<String, SynType> = linkedMapOf()
+    val implConstTypesByOwner: MutableMap<Pair<String, String>, SynType> = linkedMapOf()
     val tupleStructArityByType: MutableMap<String, Int> = linkedMapOf()
     val tupleEnumVariantArity: MutableMap<Pair<String, String>, Int> = linkedMapOf()
     val genericUnitEnumVariants: MutableSet<String> = linkedSetOf()
@@ -596,6 +597,7 @@ internal class CrateSymbolInspector(
         typeAliasTargets.putAll(other.typeAliasTargets)
         declaredConstNames.putAll(other.declaredConstNames)
         declaredConstTypes.putAll(other.declaredConstTypes)
+        implConstTypesByOwner.putAll(other.implConstTypesByOwner)
         structFieldNamesByType.putAll(other.structFieldNamesByType)
         structFieldSynTypesByType.putAll(other.structFieldSynTypesByType)
         declaredTopLevelFnRawNames.addAll(other.declaredTopLevelFnRawNames)
@@ -1319,11 +1321,16 @@ internal class CrateSymbolInspector(
             }
         }
 
+        val assocOwnerName =
+            ownerName ?: (unwrapSynType(i.selfType) as? SynType.Path)
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.lastKotlinTypeName()
         for (implItem in i.items) {
             if (implItem is ImplItem.AssocType) {
                 val assocName = rustTypeIdentToKotlin(implItem.ident.toString())
-                if (ownerName != null) {
-                    val assocMap = ownerAssocTypes.getOrPut(ownerName) { linkedMapOf() }
+                if (assocOwnerName != null) {
+                    val assocMap = ownerAssocTypes.getOrPut(assocOwnerName) { linkedMapOf() }
                     assocMap.putIfAbsentKey(implItem.ident.toString(), implItem.ty)
                 }
                 val traitName = i.traitPath?.path?.lastIdentText()
@@ -1340,6 +1347,14 @@ internal class CrateSymbolInspector(
                 associatedTypeDecls.putIfAbsentKey(assocName, AssocTypeDecl(implItem.ty, i.generics))
             } else if (implItem is ImplItem.Fn && ownerName != null) {
                 recordImplFn(implItem)
+            } else if (implItem is ImplItem.Const && !isDocOnlyCfgAttribute(implItem.attrs)) {
+                val constOwner = ownerName ?: assocOwnerName
+                if (constOwner != null) {
+                    val rawConst = implItem.ident.toString().removePrefix("r#")
+                    val ktConst = rustConstIdentToKotlin(rawConst)
+                    implConstTypesByOwner.getOrPut(constOwner to rawConst) { implItem.ty }
+                    implConstTypesByOwner.getOrPut(constOwner to ktConst) { implItem.ty }
+                }
             } else if (implItem is ImplItem.Macro && ownerName != null) {
                 val macName =
                     implItem.mac.path
