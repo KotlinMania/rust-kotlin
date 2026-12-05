@@ -2483,10 +2483,7 @@ private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(
                     ) == ktMethod
             }
         if (!hasMatchingFn) continue
-        val renderedSelf =
-            withGenericParamScope(impl.generics) {
-                renderType(impl.selfType, null).trim()
-            }
+        val renderedSelf = renderImplSelfTypeForInspection(impl).trim()
         if (renderedSelf.removeSuffix("?").trim().headKotlinTypePath() != recvNonNullHead) continue
         if (!renderedSelf.endsWith("?")) {
             seenNonNull = true
@@ -2890,7 +2887,12 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
 ): String? {
     val rule = activeRules().unconstrainedCmpRulesByName[rawMethod] ?: return null
     val recvBase = cleanRecvTy?.simpleKotlinTypeName()
-    if ("PartialOrd" in inspector.declaredTypeNames || "Ord" in inspector.declaredTypeNames) {
+    val isEqMethod = rawMethod == "eq" || rawMethod == "ne"
+    if (isEqMethod) {
+        if ("PartialEq" in inspector.declaredTypeNames || "Eq" in inspector.declaredTypeNames) {
+            return null
+        }
+    } else if ("PartialOrd" in inspector.declaredTypeNames || "Ord" in inspector.declaredTypeNames) {
         return null
     }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

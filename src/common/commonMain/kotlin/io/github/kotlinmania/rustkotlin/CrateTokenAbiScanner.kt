@@ -7,6 +7,7 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
@@ -2312,6 +2313,16 @@ private class CrateAbiSessionScanner(
                             is Item.Fn -> rustFunctionIdentToKotlin(i.sig.ident.toString())
                             is Item.Const -> KotlinNamingPolicy.Default.toConstIdentifier(i.ident.toString())
                             is Item.Static -> rustValueIdentToKotlin(i.ident.toString())
+                            is Item.ForeignMod -> {
+                                for (fi in i.items) {
+                                    when (fi) {
+                                        is ForeignItem.Fn -> registerSymbol(rustFunctionIdentToKotlin(fi.sig.ident.toString()), currentSubpkg)
+                                        is ForeignItem.Static -> registerSymbol(rustValueIdentToKotlin(fi.ident.toString()), currentSubpkg)
+                                        else -> Unit
+                                    }
+                                }
+                                null
+                            }
                             else -> null
                         }
                     if (symKt != null) registerSymbol(symKt, currentSubpkg)

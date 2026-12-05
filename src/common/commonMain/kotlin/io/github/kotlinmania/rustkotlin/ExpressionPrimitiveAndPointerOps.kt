@@ -124,6 +124,7 @@ internal object PrimitiveNumericOpCatalog {
         selfTypeName: String?,
     ): String? {
         val primTy = emitter.numericKindToPureTypeName(recvKind)
+        if (rawMethod == "max" || rawMethod == "min") return primTy
         if (isFloatKind(recvKind)) {
             return when {
                 rawMethod in floatBoolReturnMethods -> "Boolean"
@@ -223,6 +224,10 @@ private class ConcretePrimitiveOpEmitter(
             PrimitiveNumericOpCatalog.integerShiftOrPowMethods[rawMethod]?.let { shiftOrPowMethod ->
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], NumericKind.U32, selfTypeName)
                 return emitCorePackageMemberCall(numPkg, shiftOrPowMethod, rhs)
+            }
+            if (rawMethod == "max" || rawMethod == "min") {
+                val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
+                return "${if (rawMethod == "max") "maxOf" else "minOf"}($renderedRecv, $rhs)"
             }
             PrimitiveNumericOpCatalog.integerBinaryOpMethods[rawMethod]?.let { binMethod ->
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
@@ -382,6 +387,10 @@ private class ConcretePrimitiveOpEmitter(
                     registerIntrinsic(kmLog)
                     val arg0Scalar = scalarizeArg(extraExprs[0], renderedExtras[0])
                     wrapResult("($kmLog($scalarExpr) / $kmLog($arg0Scalar))")
+                }
+                "max", "min" -> {
+                    val arg0Scalar = scalarizeArg(extraExprs[0], renderedExtras[0])
+                    wrapResult("${if (rawMethod == "max") "maxOf" else "minOf"}($scalarExpr, $arg0Scalar)")
                 }
                 else -> null
             }

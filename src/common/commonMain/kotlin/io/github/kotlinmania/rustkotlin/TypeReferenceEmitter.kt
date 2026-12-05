@@ -1036,7 +1036,8 @@ internal class TypePathLoweringContext(
                 addAll(defaultedParams)
                 if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
                     val useStarSelf =
-                        bounded in emitter.activeTypeParamNames &&
+                        emitter.allowStarSelfProjection &&
+                            bounded in emitter.activeTypeParamNames &&
                             emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
                     add(if (useStarSelf) "*" else bounded)
                 } else if (bounded == null &&
@@ -1117,7 +1118,8 @@ internal class TypePathLoweringContext(
                     addAll(explicitPositionalArgs)
                     if (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent)) {
                         val useStarSelf =
-                            bounded in emitter.activeTypeParamNames &&
+                            emitter.allowStarSelfProjection &&
+                                bounded in emitter.activeTypeParamNames &&
                                 emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
                         add(if (useStarSelf) "*" else bounded)
                     }
@@ -1546,7 +1548,7 @@ internal fun KotlinJ2KEmitter.isDeclaredInCurrentFileOrCrate(rawName: String): B
         rustTypeIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
 
 private val STDLIB_AUTO_IMPORT_EXT_SYMBOLS: Set<String> =
-    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned")
+    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned", "Hasher", "Write", "Seek")
 
 internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String) {
     if (headerContext.rawAbiMode || ktName in inspector.declaredTypeNames || ktName in importedSimpleNameToPkg) return
@@ -1784,11 +1786,17 @@ internal class TypeParameterClauseEmitter(
         val ktTrait = rustTypeIdentToKotlin(last)
         val boundedTp = emitter.currentBoundedTypeName
         val isPrivateSealedBound = segs.size >= 2 && segs[segs.size - 2].ident.toString() in setOf("private", "sealed") && last == "Sealed"
+        val isHasherMappedToCore =
+            last == "Hasher" &&
+                "core" in emitter.headerContext.crateNamespaces &&
+                !emitter.headerContext.rawAbiMode
         if (isPrivateSealedBound ||
             (
-                last in IGNORED_TRAIT_BOUNDS && emitter.inspector.declaredTraitsByName[ktTrait]
-                    ?.items
-                    ?.isNotEmpty() != true
+                last in IGNORED_TRAIT_BOUNDS &&
+                    !isHasherMappedToCore &&
+                    emitter.inspector.declaredTraitsByName[ktTrait]
+                        ?.items
+                        ?.isNotEmpty() != true
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
@@ -2021,7 +2029,9 @@ internal fun KotlinJ2KEmitter.isTransparentWrapperOrIdentityMapArg(argExpr: Expr
     }
 
 internal fun KotlinJ2KEmitter.isSimpleTypeParamWhereTarget(ty: SynType): Boolean {
-    val pathTy = unwrapSynType(ty) as? SynType.Path ?: return false
+    val core = unwrapSynType(ty)
+    val targetTy = if (core is SynType.Reference) unwrapSynType(core.elem) else core
+    val pathTy = targetTy as? SynType.Path ?: return false
     if (pathTy.qself != null || pathTy.path.leadingColon != null) return false
     val pathSegs = pathTy.path.segments
     val singleSeg = pathSegs.toList().singleOrNull() ?: return false
@@ -2318,7 +2328,7 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
             }
         }
     val referencesGeneric = activeTypeParamNames.any { it in referencedIds }
-    if (referencesGeneric) {
+    if (referencesGeneric || inSignatureInspectionDefScope) {
         return "(${inputTypes.joinToString(", ")}) -> $outType"
     }
     val shapeKey = "(${inputTypes.joinToString(", ")})->$outType"
@@ -2492,10 +2502,35 @@ internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolea
         }
     return traitImpls.isNotEmpty() &&
         traitImpls.all { implItem ->
-            val selfKt = renderType(implItem.selfType, selfTypeName = null).removeSuffix("?").trim()
+            val selfKt = renderImplSelfTypeForInspection(implItem).removeSuffix("?").trim()
             selfKt in KOTLIN_JVM_VALUE_TYPES || resolveNumericKind(selfKt) != null
         }
 }
+
+private fun synTypeHasSelfInsideInvariantTypeArg(ty: SynType): Boolean =
+    when (val u = unwrapSynType(ty)) {
+        is SynType.Reference -> synTypeHasSelfInsideInvariantTypeArg(u.elem)
+        is SynType.Ptr -> synTypeHasSelfInsideInvariantTypeArg(u.elem)
+        is SynType.Slice -> synTypeHasSelfInsideInvariantTypeArg(u.elem)
+        is SynType.Array -> synTypeHasSelfInsideInvariantTypeArg(u.elem)
+        is SynType.Tuple -> u.elems.toList().any(::synTypeHasSelfInsideInvariantTypeArg)
+        is SynType.Path -> {
+            val lastSeg = u.path.segments.last()
+            val lastName = lastSeg?.ident?.toString()?.removePrefix("r#")
+            val angle = lastSeg?.arguments as? PathArguments.AngleBracketed
+            if (angle != null) {
+                val typeArgs = angle.args.toList().filterIsInstance<GenericArgument.TypeArg>()
+                if (lastName == "Option") {
+                    typeArgs.any { synTypeHasSelfInsideInvariantTypeArg(it.type) }
+                } else {
+                    typeArgs.any { synTypeReferencesDirectSelf(it.type) }
+                }
+            } else {
+                false
+            }
+        }
+        else -> false
+    }
 
 internal fun KotlinJ2KEmitter.isStarProjectableSelfBoundTrait(
     ktTrait: String,
@@ -2511,17 +2546,20 @@ internal fun KotlinJ2KEmitter.isStarProjectableSelfBoundTrait(
                 if (synTypeReferencesDirectSelf(member.ty)) return false
             }
             is TraitItem.Fn -> {
-                if (member.default != null) continue
-                for (arg in member.sig.inputs.toList()) {
-                    if (arg is FnArg.Typed && synTypeReferencesDirectSelf(arg.patType.ty)) {
-                        return false
-                    }
-                }
                 val retTy =
                     when (val out = member.sig.output) {
                         is ReturnType.Default -> null
                         is ReturnType.TypeReturn -> out.ty
                     }
+                if (member.default != null) {
+                    if (retTy != null && synTypeHasSelfInsideInvariantTypeArg(retTy)) return false
+                    continue
+                }
+                for (arg in member.sig.inputs.toList()) {
+                    if (arg is FnArg.Typed && synTypeReferencesDirectSelf(arg.patType.ty)) {
+                        return false
+                    }
+                }
                 if (retTy != null && synTypeReferencesDirectSelf(retTy)) return false
             }
             else -> {}

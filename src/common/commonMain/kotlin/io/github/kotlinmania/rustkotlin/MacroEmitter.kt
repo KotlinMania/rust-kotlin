@@ -2273,12 +2273,26 @@ private class ExprPathResolutionEmitter(
                 if (headIdent.first().isUpperCase() && !emitter.isScreamingSnakeIdent(headIdent)) {
                     tryRenderUnitStructOrVariantValue(boundHead, rawSegNames)?.let { return it }
                 }
+                val ktFnIdent = rustFunctionIdentToKotlin(cleanLast)
+                val isCrossModuleFn =
+                    cleanLast in inspector.declaredTopLevelFnRawNames ||
+                        ktFnIdent in headerContext.crateFnReturnTypes ||
+                        emitter.scopedAbiKeysForRenderedType(ktFnIdent).any { it in headerContext.crateFnReturnTypes } ||
+                        CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, cleanLast) != null ||
+                        headerContext.crateSymbolSubpackages[ktFnIdent]?.isNotEmpty() == true
                 if (headIdent.first().isLowerCase() &&
-                    '.' !in boundHead &&
-                    cleanLast in inspector.declaredTopLevelFnRawNames &&
-                    cleanLast !in inspector.declaredConstNames
+                    !emitter.isScreamingSnakeIdent(headIdent) &&
+                    cleanLast !in inspector.declaredConstNames &&
+                    ktFnIdent !in inspector.declaredTypeNames &&
+                    isCrossModuleFn
                 ) {
-                    return "::$boundHead"
+                    return if ('.' in boundHead) {
+                        val pkgPart = boundHead.substringBeforeLast('.')
+                        val fnPart = boundHead.substringAfterLast('.')
+                        "$pkgPart::$fnPart"
+                    } else {
+                        "::$boundHead"
+                    }
                 }
             }
             val headTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)

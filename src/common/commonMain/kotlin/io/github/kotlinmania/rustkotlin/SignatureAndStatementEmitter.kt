@@ -2012,7 +2012,7 @@ private class TypeParamWitnessAnalyzer(
                                 emitter.scopedAbiKeysForRenderedType(constBase).any { "$it.default" in emitter.headerContext.crateFnReturnTypes } ||
                                 emitter.file.items.filterIsInstance<Item.Impl>().any { impl ->
                                     impl.traitPath?.path?.lastIdentText() == "Default" &&
-                                        emitter.renderType(impl.selfType, selfTypeName = null).headKotlinTypePath() == constBase
+                                        emitter.renderImplSelfTypeForInspection(impl).headKotlinTypePath() == constBase
                                 }
                         )
                 }
@@ -2202,7 +2202,7 @@ internal fun KotlinJ2KEmitter.sameFileUniqueImplMethod(
             impl.items.firstOrNull { m ->
                 m is ImplItem.Fn && m.sig.cleanFnName() == rawMethod && !implItemHasDocOnlyCfg(m)
             } as? ImplItem.Fn ?: continue
-        val implOwnerSimple = renderType(impl.selfType, selfTypeName = null).headKotlinTypePath().simpleKotlinTypeName()
+        val implOwnerSimple = renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName()
         allMatches += Triple(fnItem, impl, implOwnerSimple)
     }
     if (allMatches.isEmpty()) return null
@@ -2275,7 +2275,7 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
         for (impl in sameFileNestedItems(file.items).filterIsInstance<Item.Impl>()) {
             if (itemHasDocOnlyCfg(impl)) continue
             val tPath = impl.traitPath?.path ?: continue
-            val implOwnerSimple = renderType(impl.selfType, selfTypeName = null).headKotlinTypePath().simpleKotlinTypeName()
+            val implOwnerSimple = renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName()
             if (implOwnerSimple != ownerSimple) continue
             val traitKt = tPath.lastKotlinTypeName() ?: continue
             val traitDecl = lookupDeclaredTraitAst(traitKt, tPath) ?: continue
@@ -2293,7 +2293,24 @@ internal fun KotlinJ2KEmitter.sameFileUniqueMethodWitnessTarget(
             }
         }
     }
-    return ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }
+    ownerSimple?.let { CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, it, rawMethod) }?.let { return it }
+    if (ownerSimple != null) {
+        val crossTraitDecl = lookupDeclaredTraitAst(ownerSimple)
+        val crossDefaultFn =
+            crossTraitDecl
+                ?.items
+                ?.filterIsInstance<TraitItem.Fn>()
+                ?.firstOrNull {
+                    it.default != null &&
+                        !traitItemHasDocOnlyCfg(it) &&
+                        it.sig.hasSelfReceiver() &&
+                        it.sig.cleanFnName() == rawMethod
+                }
+        if (crossDefaultFn != null) {
+            return Triple(crossDefaultFn.sig, crossDefaultFn.default!!, crossTraitDecl.generics)
+        }
+    }
+    return null
 }
 
 internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
@@ -2674,6 +2691,45 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 val params = (0 until arity).map { "wArg$it" }
                                 val fwdArgs = params.drop(1).joinToString(", ")
                                 "{ ${params.joinToString(", ")} -> wArg0.$ktMethod($fwdArgs) }"
+                            } else if (mappedKt == "Unit" && targetArgSyn != null) {
+                                val tpBounds =
+                                    (
+                                        collectBoundsForNamedGenericParam(calleeSig.generics, ws.actualTp, selfTypeName) +
+                                            ownerGenerics?.let { collectBoundsForNamedGenericParam(it, ws.actualTp, selfTypeName) }.orEmpty()
+                                    ).filterIsInstance<TypeParamBound.Trait>().filter { it.maybe == null }
+                                val matchingBoundPath =
+                                    tpBounds
+                                        .firstOrNull { tb ->
+                                            val trKt = tb.path.lastKotlinTypeName() ?: return@firstOrNull false
+                                            lookupDeclaredTraitAst(trKt, tb.path)?.items?.any { tItem ->
+                                                tItem is TraitItem.Fn && tItem.sig.cleanFnName() == ws.rawMethodName
+                                            } == true
+                                        }?.path ?: tpBounds.singleOrNull()?.path
+                                if (matchingBoundPath != null) {
+                                    val standaloneFnName = disambiguateReceiverlessTraitImplFnName(matchingBoundPath, ktMethod, targetArgSyn)
+                                    val targetPkg = resolveCrateSubpackageTargetPkg(standaloneFnName)
+                                    val callTarget =
+                                        if (targetPkg != null) {
+                                            registerCrateSubpackageSymbolImport(standaloneFnName, targetPkg, qualifyOnCollision = true)
+                                        } else {
+                                            registerCompanionExtensionImportIfNeeded(standaloneFnName)
+                                            standaloneFnName
+                                        }
+                                    if (arity == 0) {
+                                        "{ $callTarget() }"
+                                    } else {
+                                        val params = (0 until arity).map { "wArg$it" }
+                                        "{ ${params.joinToString(", ")} -> $callTarget(${params.joinToString(", ")}) }"
+                                    }
+                                } else {
+                                    registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
+                                    if (arity == 0) {
+                                        "{ $mappedKt.$ktMethod() }"
+                                    } else {
+                                        val params = (0 until arity).map { "wArg$it" }
+                                        "{ ${params.joinToString(", ")} -> $mappedKt.$ktMethod(${params.joinToString(", ")}) }"
+                                    }
+                                }
                             } else {
                                 registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
                                 if (arity == 0) {

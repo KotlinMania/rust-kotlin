@@ -248,6 +248,8 @@ internal class KotlinJ2KEmitter(
     internal var currentTailExpectsUnitResultOk: Boolean = false
     internal var inLocalInitializerPosition: Boolean = false
     internal var suppressTraitAssocPlaceholders: Boolean = false
+    internal var allowStarSelfProjection: Boolean = true
+    internal var inSignatureInspectionDefScope: Boolean = false
     internal var activeConstParamNames: Set<String> = emptySet()
 
     internal fun effectiveStructKotlinName(baseKtName: String): String =
