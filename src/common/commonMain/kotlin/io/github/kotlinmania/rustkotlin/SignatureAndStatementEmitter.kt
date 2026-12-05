@@ -4086,6 +4086,15 @@ internal fun KotlinJ2KEmitter.blockReassignsIdent(block: Block, targetRawIdent: 
 internal fun KotlinJ2KEmitter.exprReassignsIdent(expr: Expr, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitExpr(expr) }.mutated
 
+internal fun KotlinJ2KEmitter.stmtsReassignIdent(stmts: List<Stmt>, targetRawIdent: String): Boolean {
+    val scanner = IdentReassignmentScanner(this, targetRawIdent)
+    for (stmt in stmts) {
+        scanner.visitStmt(stmt)
+        if (scanner.mutated) return true
+    }
+    return false
+}
+
 internal fun KotlinJ2KEmitter.matchArmMutatesTupleVariantBinding(arm: Arm): Boolean {
     val pat = unwrapTransparentPat(armPattern(arm)) as? Pat.TupleStruct ?: return false
     if (isOptionSomeTupleStructPat(pat)) return false

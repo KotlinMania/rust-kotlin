@@ -1188,14 +1188,33 @@ internal fun KotlinJ2KEmitter.parseAndRenderTokenStreamAsExpr(
         .joinToString(", ")
 }
 
+internal fun KotlinJ2KEmitter.recordExperimentalBitwiseOpIfNeeded(
+    op: String,
+    vararg kinds: NumericKind?,
+    selfTypeName: String? = null,
+    operandExpr: Expr? = null,
+) {
+    if (kinds.any { it == NumericKind.I8 || it == NumericKind.I16 }) {
+        usedExperimentalBitwiseOps += op
+        return
+    }
+    if (kinds.any { it != null }) return
+    val operandTy = operandExpr?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+    if (operandTy == "Byte" || operandTy == "Short") {
+        usedExperimentalBitwiseOps += op
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderBitwiseComplementOperand(
     operand: Expr,
     indent: String,
     selfTypeName: String?,
 ): String {
     val rendered = renderExpr(operand, indent, selfTypeName)
+    val operandKind = inferExprNumericKind(operand, selfTypeName)
+    recordExperimentalBitwiseOpIfNeeded("inv", operandKind, selfTypeName = selfTypeName, operandExpr = operand)
     val recv = if (isAtomicPostfixReceiver(operand, rendered)) rendered else "($rendered)"
-    return when (inferExprNumericKind(operand, selfTypeName)) {
+    return when (operandKind) {
         NumericKind.I8 -> "($recv.toInt().inv()).toByte()"
         NumericKind.I16 -> "($recv.toInt().inv()).toShort()"
         else -> "$recv.inv()"

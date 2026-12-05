@@ -2014,6 +2014,21 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             if (isUsableExplicitResultTypeArg(payloadTy)) currentTypedLocals = currentTypedLocals + (patText to payloadTy!!)
         }
     }
+    val emitKeyword =
+        if (keyword == "var" &&
+            localClosureRawName != null &&
+            !patText.startsWith("(") &&
+            (
+                rhs.startsWith("mutableListOf") ||
+                    rhs.startsWith("MutableList(") ||
+                    (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
+            ) &&
+            !stmtsReassignIdent(remainingStmts, localClosureRawName)
+        ) {
+            "val"
+        } else {
+            keyword
+        }
     val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
     return when {
         taggedOptionLetElseInfo != null && divergeBody != null -> {
@@ -2022,7 +2037,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             val checkSuffix = if (payloadTy != null && payloadTy != "*" && payloadTy != "out Any?") "" else "<*>"
             val tryVar = scopeBuilder.bindLocal("_try", "tryOpt", initExpr.span()).kotlinName
             val valueAccess = if (checkSuffix.isEmpty()) "$tryVar.value" else "$tryVar.unwrap()"
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $optBase.Some$checkSuffix -> $valueAccess; is $optBase.None$checkSuffix -> $divergeBody }"
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $optBase.Some$checkSuffix -> $valueAccess; is $optBase.None$checkSuffix -> $divergeBody }"
         }
         coreResultLetElseInfo != null && divergeBody != null -> {
             val divergeVariant =
@@ -2033,7 +2048,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     else -> "${sourceResultName()}.Ok"
                 }
             val tryVar = scopeBuilder.bindLocal("_try", "tryResult", initExpr.span()).kotlinName
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is ${coreResultLetElseInfo.first}<*, *> -> $tryVar.${coreResultLetElseInfo.second}; is $divergeVariant<*, *> -> $divergeBody }"
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is ${coreResultLetElseInfo.first}<*, *> -> $tryVar.${coreResultLetElseInfo.second}; is $divergeVariant<*, *> -> $divergeBody }"
         }
         singleTupleVariantLetElseType != null && divergeBody != null -> {
             val tryVar = scopeBuilder.bindLocal("_try", "tryVariant", initExpr.span()).kotlinName
@@ -2062,12 +2077,12 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 } else {
                     "$tryVar.value"
                 }
-            "$indent$keyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $valueAccess; else -> $divergeBody }"
+            "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $valueAccess; else -> $divergeBody }"
         }
-        divergeBody != null -> "$indent$keyword $patText$typeSuffix = $rhs ?: $divergeBody"
+        divergeBody != null -> "$indent$emitKeyword $patText$typeSuffix = $rhs ?: $divergeBody"
         headerContext.isBatchCrateOutput && rhs.contains('\n') ->
-            "$indent$keyword $patText$typeSuffix =\n$indent    ${rhs.replace("\n", "\n    ")}"
-        else -> "$indent$keyword $patText$typeSuffix = $rhs"
+            "$indent$emitKeyword $patText$typeSuffix =\n$indent    ${rhs.replace("\n", "\n    ")}"
+        else -> "$indent$emitKeyword $patText$typeSuffix = $rhs"
     }
 }
 

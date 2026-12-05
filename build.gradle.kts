@@ -280,7 +280,7 @@ val swiftExportEnabled =
 val swiftExportEmbeddableVersion =
     providers
         .gradleProperty("versions.swiftExportEmbeddable")
-        .getOrElse("2.4.20-km.5-protocol-spi-defaults")
+        .getOrElse("2.4.20-km.6")
         .trim()
 val appleFrameworkEnabled = boolProperty("project.apple.framework.enabled", true)
 val appleFrameworkStatic = boolProperty("project.apple.framework.static", false)
@@ -1285,8 +1285,8 @@ val activeNodeExtensionNames =
 activeNodeExtensionNames.forEach { extensionName ->
     rootProject.extensions.configure<BaseNodeJsRootExtension>(extensionName) {
         versions.webpack.version = webpackVersion
-        versions.webpackCli.version = providers.gradleProperty("node.webpackCli.version").getOrElse("7.2.3")
-        versions.karma.version = providers.gradleProperty("node.karma.version").getOrElse("npm:karma-maintained@6.4.8")
+        versions.webpackCli.version = providers.gradleProperty("node.webpackCli.version").getOrElse("7.3.1")
+        versions.karma.version = providers.gradleProperty("node.karma.version").getOrElse("npm:karma-maintained@6.4.9")
         versions.karmaWebpack.version = "file:$patchedKarmaWebpackPackage"
         versions.mocha.version = providers.gradleProperty("node.mocha.version").getOrElse("12.0.0-beta-10")
         versions.kotlinWebHelpers.version = providers.gradleProperty("node.kotlinWebHelpers.version").getOrElse("3.1.0")
@@ -1393,20 +1393,20 @@ if (jvmFfiEnabled && jvmTargetEnabled) {
             filter.includeTestsMatching("*.HostIoTest")
         }
     tasks.named("check") { dependsOn(packagedJniTest) }
+}
 
-    if (androidTargetEnabled) {
-        val compileAndroidJni =
-            FfiBuildSupport.registerAndroidJniTask(
-                project,
-                ffiName,
-                ffiNameLower,
-                nativeFfiEnabled,
-                nativeFfiCompileWrapper,
-                projectKonanDataDirectory.get(),
-            )
-        extensions.getByType<KotlinMultiplatformAndroidComponentsExtension>().onVariants { variant ->
-            requireNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(compileAndroidJni) { it.nativeDirectory }
-        }
+if (jvmFfiEnabled && androidTargetEnabled) {
+    val compileAndroidJni =
+        FfiBuildSupport.registerAndroidJniTask(
+            project,
+            ffiName,
+            ffiNameLower,
+            nativeFfiEnabled,
+            nativeFfiCompileWrapper,
+            projectKonanDataDirectory.get(),
+        )
+    extensions.getByType<KotlinMultiplatformAndroidComponentsExtension>().onVariants { variant ->
+        requireNotNull(variant.sources.jniLibs).addGeneratedSourceDirectory(compileAndroidJni) { it.nativeDirectory }
     }
 }
 
@@ -1713,15 +1713,14 @@ val hostIsArm64ForAndroidNative =
         .let { it == "aarch64" || it == "arm64" }
 
 val macHasHypervisorSupport =
-    if (!System.getProperty("os.name", "").lowercase().contains("mac")) {
-        true
-    } else {
-        val proc = ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.hv_support").start()
-        val reader = proc.inputStream.bufferedReader()
-        val text = reader.readText()
-        val out = text.trim()
-        proc.waitFor() == 0 && out == "1"
-    }
+    !System.getProperty("os.name", "").lowercase().contains("mac") ||
+        ProcessBuilder("/usr/sbin/sysctl", "-n", "kern.hv_support")
+            .start()
+            .let { proc ->
+                val reader = proc.inputStream.bufferedReader()
+                val out = reader.readText().trim()
+                proc.waitFor() == 0 && out == "1"
+            }
 
 val androidNativeAdbExecutable =
     rootProject.file(
@@ -1752,10 +1751,10 @@ val androidNativeRuntimeTasks =
                     .get()
                     .asFile.absolutePath,
             )
-            val hostAbiSupported =
+            val abiMatchesHost =
                 (target == "androidNativeArm64" && hostIsArm64ForAndroidNative) ||
                     (target == "androidNativeX64" && !hostIsArm64ForAndroidNative)
-            val isHostMatchingAbi = hostAbiSupported && macHasHypervisorSupport
+            val isHostMatchingAbi = abiMatchesHost && macHasHypervisorSupport
             if (!isHostMatchingAbi) {
                 arguments.add("--allow-unavailable")
             }

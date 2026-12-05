@@ -1483,6 +1483,8 @@ internal class KotlinCodeTokenIndex(
     source: String,
 ) : KotlinTokenWalker(source) {
     val identifiers: Set<String>
+    val unqualifiedIdentifiers: Set<String>
+    val unqualifiedCallNames: Set<String>
     val dotCallMemberNames: Set<String>
     val maxTupleDestructuringArity: Int
     val hasZeroArgDotInvCall: Boolean
@@ -1490,15 +1492,34 @@ internal class KotlinCodeTokenIndex(
 
     init {
         val idents = HashSet<String>(maxOf(16, tokens.size / 4))
+        val unqualifiedIdents = HashSet<String>(maxOf(16, tokens.size / 8))
+        val unqualifiedCalls = HashSet<String>()
         val dotCalls = HashSet<String>()
         var maxTuple = 0
         var sawDotInv = false
+        var lastNonTriviaIdx = -1
         for (idx in tokens.indices) {
-            when (val tok = tokens[idx]) {
-                is KotlinLexToken.Ident -> idents += tok.rawText
-                is KotlinLexToken.BacktickIdent -> idents += tok.ident
-                is KotlinLexToken.StringIdentTemplate -> idents += tok.ident
-                else -> {}
+            val tok = tokens[idx]
+            val identName =
+                when (tok) {
+                    is KotlinLexToken.Ident -> tok.rawText
+                    is KotlinLexToken.BacktickIdent -> tok.ident
+                    is KotlinLexToken.StringIdentTemplate -> tok.ident
+                    else -> null
+                }
+            if (identName != null) {
+                idents += identName
+                val isQualified = tok !is KotlinLexToken.StringIdentTemplate && lastNonTriviaIdx >= 0 && anyPunctAt(lastNonTriviaIdx) == '.'
+                if (!isQualified) {
+                    unqualifiedIdents += identName
+                    if (tok !is KotlinLexToken.StringIdentTemplate && anyIdentAt(lastNonTriviaIdx) != "fun") {
+                        val afterIdent = nextNonTriviaIndex(idx + 1)
+                        val openCh = anyPunctAt(afterIdent)
+                        if (openCh == '(' || openCh == '{' || openCh == '<') {
+                            unqualifiedCalls += identName
+                        }
+                    }
+                }
             }
             if (anyPunctAt(idx) == '.') {
                 val memberIdx = nextNonTriviaIndex(idx + 1)
@@ -1528,8 +1549,13 @@ internal class KotlinCodeTokenIndex(
                     }
                 }
             }
+            if (!isTriviaToken(tok)) {
+                lastNonTriviaIdx = idx
+            }
         }
         identifiers = idents
+        unqualifiedIdentifiers = unqualifiedIdents
+        unqualifiedCallNames = unqualifiedCalls
         dotCallMemberNames = dotCalls
         maxTupleDestructuringArity = maxTuple
         hasZeroArgDotInvCall = sawDotInv
@@ -1537,6 +1563,10 @@ internal class KotlinCodeTokenIndex(
     }
 
     fun hasIdent(ident: String): Boolean = ident in identifiers
+
+    fun hasUnqualifiedIdent(ident: String): Boolean = ident in unqualifiedIdentifiers
+
+    fun hasUnqualifiedCall(callName: String): Boolean = callName in unqualifiedCallNames
 
     fun hasMemberCall(memberName: String): Boolean = memberName in dotCallMemberNames
 

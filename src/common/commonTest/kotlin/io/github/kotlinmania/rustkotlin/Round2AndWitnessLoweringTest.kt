@@ -700,7 +700,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".encodeToByteArray().asPtr()")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
-        assertContains(kt, "var items = mutableListOf<Int>()")
+        assertContains(kt, "val items = mutableListOf<Int>()")
         assertContains(kt, "UByte.tryFrom(valU64)")
         assertContains(kt, "acceptBytes(part.asList())")
 
@@ -4706,5 +4706,86 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public open fun rawPort(): UShort")
         assertContains(kt, "public var first: UInt")
         assertContains(kt, "public var second: UInt")
+    }
+
+    @Test
+    fun batch2aqDetektCleanUnusedBindingsVarCouldBeValAndImports() {
+        val rs =
+            """
+            #[repr(u32)]
+            #[derive(Copy, Clone)]
+            pub enum Tag {
+                One = 1,
+                Two = 2,
+            }
+
+            pub enum ControlFlow<B, C> {
+                Break(B),
+                Continue(C),
+            }
+
+            pub enum Repr {
+                Simple(u32),
+                Other,
+            }
+
+            impl Repr {
+                pub fn data(&self) -> Repr {
+                    Repr::Other
+                }
+            }
+
+            pub struct Item {
+                pub x: u32,
+            }
+
+            fn touch(_xs: &mut [u8]) {}
+
+            pub fn check_bindings(
+                cf: ControlFlow<i32, ()>,
+                v: u32,
+                repr: Repr,
+                items: &[Item],
+            ) -> bool {
+                let mut groups = [0u8; 4];
+                touch(&mut groups);
+                groups[0] = 1;
+                let _sum = groups[0] as u32 + (v & 0xff) | 0x1;
+                let _matched = match repr.data() {
+                    Repr::Simple(_) => true,
+                    _ => false,
+                };
+                match cf {
+                    ControlFlow::Break(b) => b == 0,
+                    ControlFlow::Continue(()) => false,
+                } && match v {
+                    k if k == 0 => true,
+                    _ => items.is_empty(),
+                }
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(rs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.rustlang.core.sample",
+                        projectNamespace = "io.github.kotlinmania.rustlang.core",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        crateSymbolSubpackages =
+                            mapOf(
+                                "writeBytes" to listOf("ptr", "ptr.mutptr"),
+                                "Error" to listOf("error"),
+                            ),
+                    ),
+            )
+        assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
+        assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
+        assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
+        assertContains(kt, "val groups = MutableList(4)", message = "MutableList local with only element writes must emit val:\n$kt")
+        assertFalse(kt.contains("import kotlin.experimental.and"), "UInt & with C-enum toByte must not import experimental.and:\n$kt")
+        assertFalse(kt.contains("import kotlin.experimental.or"), "UInt | with C-enum toByte must not import experimental.or:\n$kt")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.error.Error"), "Missing unqualified Error must not import core.error.Error:\n$kt")
     }
 }

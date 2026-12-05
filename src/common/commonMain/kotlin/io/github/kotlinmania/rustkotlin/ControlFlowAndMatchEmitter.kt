@@ -87,7 +87,7 @@ internal abstract class MatchPatternTraversal(
 
     protected fun isBindingPatIdent(pat: Pat.Ident, usedBodyIdents: Set<String>? = null): Boolean {
         val raw = pat.ident.toString().removePrefix("r#")
-        if (raw.startsWith("_") && usedBodyIdents != null && raw !in usedBodyIdents) return false
+        if (usedBodyIdents != null && raw !in usedBodyIdents) return false
         return raw != "_" &&
             raw != "None" &&
             !emitter.isScreamingSnakeIdent(raw) &&
@@ -1161,7 +1161,6 @@ internal class MatchArmBindingExtractor(
                 val isUnusedSub =
                     (
                         rawSubIdent != null &&
-                            rawSubIdent.startsWith("_") &&
                             usedBodyIdents != null &&
                             rawSubIdent !in usedBodyIdents
                     ) || (rawSubIdent == "None" && !isScrutineeEnumNoneVariant(subjectText))
@@ -1232,7 +1231,6 @@ internal class MatchArmBindingExtractor(
         val rawSubIdent = emitter.extractRawParamIdent(sub)
         val isUnusedSub =
             rawSubIdent != null &&
-                rawSubIdent.startsWith("_") &&
                 usedBodyIdents != null &&
                 rawSubIdent !in usedBodyIdents
         val lines = mutableListOf<String>()
@@ -1271,8 +1269,11 @@ internal class MatchArmBindingExtractor(
                 } else {
                     "${cleanProp}Val"
                 }
-            lines += "${indent}val $innerHolder = $accessTarget"
-            lines += extract(sub, innerHolder, indent, subjectAlreadySmartCast = false)
+            val nestedLines = extract(sub, innerHolder, indent, subjectAlreadySmartCast = false)
+            if (nestedLines.isNotEmpty()) {
+                lines += "${indent}val $innerHolder = $accessTarget"
+                lines += nestedLines
+            }
         }
         return lines
     }
@@ -2211,7 +2212,6 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
         mutRefWritebackTarget != null ||
             (!isSimpleSubject && effectiveArms.any { armReferencesSubject(armPattern(it)) })
     return withMatchScrutineeScope(expr.expr, subject, bindFreshSubject = needsSubjectVar, selfTypeName = selfTypeName) { subjectVar ->
-        val whenHeader = if (needsSubjectVar) "val $subjectVar = $subject" else subject
         val armIndent = "$indent    "
         val condEmitter = SubjectMatchConditionEmitter(this, selfTypeName)
         val patConditions =
@@ -2229,12 +2229,10 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
                 currentExpectedNumericKind = savedKind
             }
 
-        val sb = StringBuilder()
-        sb.append("when (").append(whenHeader).append(") {\n")
-        for ((idx, arm) in effectiveArms.withIndex()) {
-            val nextCond = patConditions.getOrNull(idx + 1)
-            val nextStartsWithIn = nextCond != null && (nextCond.startsWith("in ") || nextCond.startsWith("!in "))
-            sb.append(
+        val renderedArms =
+            effectiveArms.mapIndexed { idx, arm ->
+                val nextCond = patConditions.getOrNull(idx + 1)
+                val nextStartsWithIn = nextCond != null && (nextCond.startsWith("in ") || nextCond.startsWith("!in "))
                 renderSubjectMatchArm(
                     arm = arm,
                     patCond = patConditions[idx],
@@ -2243,9 +2241,19 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
                     selfTypeName = selfTypeName,
                     wrapBodyBeforeInArm = nextStartsWithIn,
                     mutRefWritebackTarget = mutRefWritebackTarget,
-                ),
-            )
-            sb.append('\n')
+                )
+            }
+        val subjectVarUsed =
+            needsSubjectVar &&
+                (
+                    patConditions.any { KotlinCodeTokenIndex(it).hasIdent(subjectVar) } ||
+                        renderedArms.any { KotlinCodeTokenIndex(it).hasIdent(subjectVar) }
+                )
+        val whenHeader = if (subjectVarUsed) "val $subjectVar = $subject" else subject
+        val sb = StringBuilder()
+        sb.append("when (").append(whenHeader).append(") {\n")
+        for (renderedArm in renderedArms) {
+            sb.append(renderedArm).append('\n')
         }
         sb.append(indent).append("}")
         sb.toString()

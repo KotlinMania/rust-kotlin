@@ -165,6 +165,7 @@ internal class KotlinJ2KEmitter(
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
+    internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
     internal val standaloneTraitImplKeys = linkedSetOf<Pair<String, String>>()
     internal val witnessedSuppressedTraitNames = linkedSetOf<String>()
     internal var callArgumentNestingDepth: Int = 0
@@ -1068,9 +1069,17 @@ private class KotlinFileImportSynthesizer(
         }
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
-            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) &&
-                bodyTokens.hasIdent(symSimple)
-            ) {
+            val isCharExtensionMethod =
+                symPkg == "$activeCoreNs.char.methods" ||
+                    (symPkg == "$activeCoreNs.char" && (symSimple == "rustChars" || symSimple == "rustCharIndices"))
+            val usedInBody =
+                when {
+                    isMemGet -> bodyTokens.hasIdent(symSimple)
+                    isCharExtensionMethod -> bodyTokens.hasMemberCall(symSimple)
+                    symSimple.firstOrNull()?.isLowerCase() == true -> bodyTokens.hasUnqualifiedCall(symSimple)
+                    else -> bodyTokens.hasUnqualifiedIdent(symSimple)
+                }
+            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) && usedInBody) {
                 val imp = "import $symPkg.$symSimple"
                 if (isMemGet) stdlibOverloadExtImports += imp
                 combinedExtraTypeImports += imp
@@ -1102,7 +1111,7 @@ private class KotlinFileImportSynthesizer(
                 }
             }
         }
-        synthesizeExperimentalBitwiseImports(bodyTokens, combinedExtraTypeImports)
+        synthesizeExperimentalBitwiseImports(combinedExtraTypeImports)
         synthesizeImportedTypeExtensionImports(bodyTokens, combinedExtraTypeImports, stdlibOverloadExtImports)
 
         extraImports.addAll(
@@ -1244,20 +1253,9 @@ private class KotlinFileImportSynthesizer(
         }
 
     private fun synthesizeExperimentalBitwiseImports(
-        bodyTokens: KotlinCodeTokenIndex,
         combinedExtraTypeImports: MutableSet<String>,
     ) {
-        if (!bodyTokens.hasIdent("Byte") && !bodyTokens.hasIdent("Short")) {
-            return
-        }
-        val expOps =
-            buildList {
-                if (bodyTokens.hasZeroArgDotInvCall) add("inv")
-                for (op in EXPERIMENTAL_INFIX_BITWISE_OPS) {
-                    if (bodyTokens.hasIdent(op)) add(op)
-                }
-            }
-        for (op in expOps) {
+        for (op in emitter.usedExperimentalBitwiseOps) {
             if (!emitter.isDeclaredTopLevelFnKotlinName(op) && op !in emitter.importedSimpleNameToPkg) {
                 combinedExtraTypeImports += "import kotlin.experimental.$op"
             }
@@ -1377,7 +1375,6 @@ private class KotlinFileImportSynthesizer(
         this?.trim()?.removeSuffix(".")?.takeIf(String::isNotEmpty)
 
     private companion object {
-        val EXPERIMENTAL_INFIX_BITWISE_OPS = listOf("and", "or", "xor")
         val OVERLOADABLE_CORE_SUBPKGS =
             setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
     }

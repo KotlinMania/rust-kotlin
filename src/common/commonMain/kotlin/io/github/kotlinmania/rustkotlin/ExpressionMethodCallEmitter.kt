@@ -2674,6 +2674,8 @@ private class ZippedForEachLoopEmitter(
                                             is BinOp.BitOrAssign -> "or"
                                             else -> "xor"
                                         }
+                                    val rhsKind = emitter.inferExprNumericKind(bodyExpr.right, selfTypeName)
+                                    emitter.recordExperimentalBitwiseOpIfNeeded(bitOp, rhsKind, selfTypeName = selfTypeName, operandExpr = bodyExpr.right)
                                     stmts += "$bodyIndent$targetSliceRef[$idxVar] = $targetSliceRef[$idxVar] $bitOp ($rhs)"
                                 }
                                 else -> stmts += "$bodyIndent$targetSliceRef[$idxVar] ${emitter.renderBinOp(op)} $rhs"

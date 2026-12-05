@@ -546,8 +546,10 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (left == "this" && selfAssignMethod != null) {
             "this.$selfAssignMethod($right)"
         } else if (left == "this") {
+            recordExperimentalBitwiseOpIfNeeded(compoundBitOp, effLeftKind, rightInferredKind, selfTypeName = selfTypeName, operandExpr = leftOperand)
             "($rhsBitExpr).let {}"
         } else {
+            recordExperimentalBitwiseOpIfNeeded(compoundBitOp, effLeftKind, rightInferredKind, selfTypeName = selfTypeName, operandExpr = leftOperand)
             "$left = $rhsBitExpr"
         }
     } else if (narrowShiftOrBitwise != null) {
@@ -591,6 +593,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     } else {
         val op = renderBinOp(expr.op)
+        if (isBitwiseOp && !isShiftOp) {
+            recordExperimentalBitwiseOpIfNeeded(op, leftInferredKind, rightInferredKind, selfTypeName = selfTypeName, operandExpr = leftOperand)
+        }
         val rawArith =
             if (headerContext.isBatchCrateOutput && right.contains('\n')) {
                 "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
