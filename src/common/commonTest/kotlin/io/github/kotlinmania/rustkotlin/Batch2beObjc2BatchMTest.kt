@@ -255,6 +255,20 @@ class Batch2beObjc2BatchMTest {
                             fn deref(&self) -> &T { loop {} }
                         }
 
+                        pub trait ConvertArgument {
+                            type Inner;
+                            type WritebackOnDrop;
+                            fn into_argument(self) -> (Self::Inner, Self::WritebackOnDrop);
+                        }
+
+                        impl<T> ConvertArgument for T {
+                            type Inner = T;
+                            type WritebackOnDrop = ();
+                            fn into_argument(self) -> (Self::Inner, Self::WritebackOnDrop) {
+                                (self, ())
+                            }
+                        }
+
                         pub trait DefinedClass {
                             type Ivars;
                             fn ivars(&self) -> &Self::Ivars;
@@ -275,6 +289,7 @@ class Batch2beObjc2BatchMTest {
         val testKt = out.entries.firstOrNull { it.key.endsWith("TestFile.kt") }?.value
         assertNotNull(testKt, out.keys.toString())
         assertContains(testKt, ".ivars().asPtr()).get()")
+        assertContains(testKt, "fun intoArgument(): Pair<Inner, WritebackOnDrop>")
     }
 
     @Test

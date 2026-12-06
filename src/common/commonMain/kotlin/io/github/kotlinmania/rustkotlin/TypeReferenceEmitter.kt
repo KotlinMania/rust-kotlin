@@ -1278,7 +1278,12 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
             }
             val assocKt = rustTypeIdentToKotlin(assocIdent)
             val selfBase = ctx.selfTypeName?.headKotlinTypePath()
-            if (selfBase != null) {
+            if (selfBase != null &&
+                selfBase !in emitter.inspector.declaredTraitsByName &&
+                selfBase !in emitter.activeTypeParamNames &&
+                assocKt !in emitter.activeTypeParamNames &&
+                assocKt !in emitter.currentTraitAssocParamNames
+            ) {
                 emitter.inspector.ownerAssocTypes[selfBase]?.let { map ->
                     (map[assocKt] ?: map[assocIdent])?.let { ownerAssocSyn ->
                         val cycleKey = selfBase to assocKt
