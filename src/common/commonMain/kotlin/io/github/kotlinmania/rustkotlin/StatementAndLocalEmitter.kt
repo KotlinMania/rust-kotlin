@@ -1406,7 +1406,8 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 rhs.startsWith("mutableListOf(") ||
                 (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
         val adjustedTy = if (isMutListInit && inferredRenderedTy.startsWith("List<")) "Mutable$inferredRenderedTy" else inferredRenderedTy
-        currentTypedLocals = currentTypedLocals + (patText to adjustedTy)
+        val refinedTy = refineStarProjectedCallReturnTypeFromRhs(adjustedTy, rhs)
+        currentTypedLocals = currentTypedLocals + (patText to refinedTy)
         return
     }
     val inferredKind = inferExprNumericKind(initExpr, selfTypeName)
@@ -1415,6 +1416,82 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     } else if (rhs.endsWith(".encodeToByteArray()")) {
         currentTypedLocals = currentTypedLocals + (patText to "ByteArray")
     }
+}
+
+private fun KotlinJ2KEmitter.refineStarProjectedCallReturnTypeFromRhs(
+    inferredRenderedTy: String,
+    rhs: String,
+): String {
+    val trimmedTy = inferredRenderedTy.trim()
+    val isNullable = trimmedTy.endsWith("?")
+    val cleanTy = if (isNullable) trimmedTy.dropLast(1).trim() else trimmedTy
+    val ltPos = cleanTy.indexOf('<')
+    val tyHead: String
+    val existingArgs: List<String>
+    if (ltPos >= 0) {
+        if (!cleanTy.endsWith(">")) return inferredRenderedTy
+        tyHead = cleanTy.substring(0, ltPos).trim()
+        existingArgs = KotlinTokenWalker.splitTopLevelCommaList(cleanTy.substring(ltPos + 1, cleanTy.length - 1)).map { it.trim() }
+        if (existingArgs.none { it == "*" }) return inferredRenderedTy
+    } else {
+        tyHead = cleanTy
+        existingArgs = emptyList()
+    }
+    val tySimpleHead = tyHead.substringAfterLast('.')
+    if (tySimpleHead.isEmpty()) return inferredRenderedTy
+    val trimmedRhs = rhs.trim()
+    val parenPos = trimmedRhs.indexOf('(')
+    if (parenPos <= 0) return inferredRenderedTy
+    val calleeWithArgs = trimmedRhs.substring(0, parenPos).trim()
+    if (!calleeWithArgs.endsWith(">")) return inferredRenderedTy
+    var depth = 0
+    var matchingAngleOpen = -1
+    for (idx in calleeWithArgs.length - 1 downTo 0) {
+        when (calleeWithArgs[idx]) {
+            '>' -> depth++
+            '<' -> {
+                depth--
+                if (depth == 0) {
+                    matchingAngleOpen = idx
+                    break
+                }
+            }
+        }
+    }
+    if (matchingAngleOpen <= 0) return inferredRenderedTy
+    val calleeBase = calleeWithArgs.substring(0, matchingAngleOpen).trim()
+    val lastDot = calleeBase.lastIndexOf('.')
+    if (lastDot <= 0) return inferredRenderedTy
+    val ownerPart = calleeBase.substring(0, lastDot).trim()
+    if (ownerPart.substringAfterLast('.') != tySimpleHead) return inferredRenderedTy
+    val renderedCallArgs =
+        KotlinTokenWalker
+            .splitTopLevelCommaList(calleeWithArgs.substring(matchingAngleOpen + 1, calleeWithArgs.length - 1))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+    if (renderedCallArgs.isEmpty()) return inferredRenderedTy
+    val spec = resolveFnGenericLiftingSpec(calleeBase, selfTypeName = null)
+    if (existingArgs.isEmpty() && (spec == null || spec.prependedOwnerTypeParams.isEmpty())) {
+        return inferredRenderedTy
+    }
+    val offset = spec?.liftedAssocs?.size ?: 0
+    val ownerArgCount =
+        when {
+            spec != null && spec.prependedOwnerTypeParams.isNotEmpty() -> spec.prependedOwnerTypeParams.size
+            existingArgs.isNotEmpty() -> existingArgs.size
+            else -> renderedCallArgs.size
+        }
+    if (offset + ownerArgCount > renderedCallArgs.size) return inferredRenderedTy
+    val ownerArgs = renderedCallArgs.subList(offset, offset + ownerArgCount)
+    val refinedArgs =
+        if (existingArgs.isEmpty()) {
+            ownerArgs
+        } else {
+            if (existingArgs.size != ownerArgs.size) return inferredRenderedTy
+            existingArgs.zip(ownerArgs).map { (prevArg, callArg) -> if (prevArg == "*") callArg else prevArg }
+        }
+    val rebuilt = "$tyHead<${refinedArgs.joinToString(", ")}>"
+    return if (isNullable) "$rebuilt?" else rebuilt
 }
 
 private fun patBindsRawIdent(pat: Pat, rawIdent: String): Boolean =
