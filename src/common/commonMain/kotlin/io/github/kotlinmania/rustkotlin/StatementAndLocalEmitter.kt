@@ -396,11 +396,11 @@ private class BlockEmissionScope(
                     val rawConst = stmtItem.ident.toString().removePrefix("r#")
                     if (rawConst != "_") {
                         val ktConst = rustConstIdentToKotlin(rawConst)
-                        emitter.scopeBuilder.bindLocal(rawConst, ktConst, stmtItem.ident.span())
+                        val boundKt = emitter.scopeBuilder.bindLocal(rawConst, ktConst, stmtItem.ident.span()).kotlinName
                         val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
                         if (renderedTy.isNotEmpty()) {
-                            emitter.currentTypedLocals = emitter.currentTypedLocals + (ktConst to renderedTy)
-                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (ktConst to renderedTy)
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (boundKt to renderedTy)
+                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
                         }
                     }
                 }
@@ -408,11 +408,11 @@ private class BlockEmissionScope(
                     val rawStatic = stmtItem.ident.toString().removePrefix("r#")
                     if (rawStatic != "_") {
                         val ktStatic = rustConstIdentToKotlin(rawStatic)
-                        emitter.scopeBuilder.bindLocal(rawStatic, ktStatic, stmtItem.ident.span())
+                        val boundKt = emitter.scopeBuilder.bindLocal(rawStatic, ktStatic, stmtItem.ident.span()).kotlinName
                         val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
                         if (renderedTy.isNotEmpty()) {
-                            emitter.currentTypedLocals = emitter.currentTypedLocals + (ktStatic to renderedTy)
-                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (ktStatic to renderedTy)
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (boundKt to renderedTy)
+                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (boundKt to renderedTy)
                         }
                     }
                 }

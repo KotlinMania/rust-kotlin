@@ -722,6 +722,11 @@ internal object SynAstFragmentParser {
 
     fun u8SynType(): SynType =
         parse2(SynType.Companion::parse, TokenStream.fromTokenTrees(listOf(RustTokenCursor.identTree("u8")))).getOrThrow()
+
+    fun parseSynTypeFromString(src: String): SynType? =
+        lexTokenStreamOrNull(src)?.let { stream ->
+            parse2(SynType.Companion::parse, stream).getOrNull()
+        }
 }
 
 /**

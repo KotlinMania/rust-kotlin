@@ -12,6 +12,7 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.GenericParamList
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
@@ -30,6 +31,7 @@ import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.WherePredicateList
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 import io.github.kotlinmania.syn.token.Comma
@@ -2843,6 +2845,18 @@ internal fun resolveLiftedAssocTypeBinding(
     return null
 }
 
+private fun renderedKotlinTypeToSynType(renderedRaw: String): SynType? {
+    val trimmed = renderedRaw.trim()
+    if (trimmed.isEmpty() || '(' in trimmed || "->" in trimmed || '*' in trimmed) return null
+    val rustSrc =
+        if (trimmed.endsWith("?")) {
+            "Option<${trimmed.dropLast(1).trim().replace(".", "::")}>"
+        } else {
+            trimmed.replace(".", "::")
+        }
+    return SynAstFragmentParser.parseSynTypeFromString(rustSrc)
+}
+
 internal fun unifyCalleeParamTypeBindings(
     calleeSig: Signature,
     callerArgSynTypes: List<SynType?>,
@@ -2971,6 +2985,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     val localKt = pathIdent?.let { scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
                     (localKt?.let { currentSourceParameterTypes[it] })
                         ?: sourceInitializerType(argExpr)
+                        ?: inferExprRenderedType(argExpr, selfTypeName)?.let(::renderedKotlinTypeToSynType)
                 }
             val unified = unifyCalleeParamTypeBindings(calleeSig, argSyns).toMutableMap()
             for ((paramIdx, formalTp) in extractStrippedPointerParamTypeParams(calleeSig)) {
@@ -3588,23 +3603,36 @@ private fun KotlinJ2KEmitter.collectNominalBoundLiftedAssocNames(
     ownerWhere: WhereClause?,
     implWhere: WhereClause?,
     fnWhere: WhereClause?,
+    excludedTpNames: Set<String> = emptySet(),
+    suppressedBoundsByTp: Map<String, Set<String>> = emptyMap(),
 ): Set<String> =
     buildSet {
-        fun addFromBounds(bounds: List<TypeParamBound>) {
+        fun addFromBounds(
+            ownerTpKt: String?,
+            bounds: List<TypeParamBound>,
+        ) {
+            if (ownerTpKt != null && ownerTpKt in excludedTpNames) return
+            val suppressedForOwner = ownerTpKt?.let(suppressedBoundsByTp::get).orEmpty()
             for (b in bounds) {
                 if (b is TypeParamBound.Trait && b.maybe == null) {
                     val trKt = b.path.lastKotlinTypeName() ?: continue
-                    if (trKt !in headerContext.crateNonNominalOnlyTraits) {
+                    if (trKt !in headerContext.crateNonNominalOnlyTraits && trKt !in suppressedForOwner) {
                         addAll(lookupTraitDefaultlessAssocTypes(trKt, b.path))
                     }
                 }
             }
         }
         for (gp in combinedParams) {
-            if (gp is GenericParam.TypeParam) addFromBounds(gp.bounds.toList())
+            if (gp is GenericParam.TypeParam) {
+                val tpKt = rustTypeIdentToKotlin(gp.ident.cleanIdent())
+                addFromBounds(tpKt, gp.bounds.toList())
+            }
         }
         for (pred in collectCombinedWherePredicates(ownerWhere, implWhere, fnWhere)) {
-            if (pred is WherePredicate.TypePredicate) addFromBounds(pred.bounds.toList())
+            if (pred is WherePredicate.TypePredicate) {
+                val tpKt = renderType(pred.boundedTy, null).headKotlinTypePath().takeIf { it.isNotEmpty() }
+                addFromBounds(tpKt, pred.bounds.toList())
+            }
         }
     }
 
@@ -4116,9 +4144,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 super.visitType(t)
             }
         }.visitBlock(fnBlock)
+        val directUsedIdents = signatureUsedIdents + bodyExplicitIdents
+        if (hasSuppressedNonNominalBoundOnFn) {
+            for (tp in sigCombinedTypeParamNames) {
+                if (tp !in directUsedIdents) {
+                    deadPrunedTypeParams += tp
+                }
+            }
+        }
         val isNonNominalTraitImplMethod =
             asTopLevelExtension &&
                 standaloneTraitPath?.lastKotlinTypeName() in headerContext.crateNonNominalOnlyTraits
+        val excludedAssocOwners = excludedParams + deadPrunedTypeParams
         val nominalBoundLiftedAssocs =
             if (isNonNominalTraitImplMethod) {
                 collectNominalBoundLiftedAssocNames(
@@ -4126,21 +4163,22 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     ownerWhere = null,
                     implWhere = null,
                     fnWhere = sig.generics.whereClause,
+                    excludedTpNames = excludedAssocOwners,
+                    suppressedBoundsByTp = suppressedWitnessBounds,
                 )
             } else {
-                collectNominalBoundLiftedAssocNames(combinedParams, effectiveOwnerWhere, effectiveImplWhere, sig.generics.whereClause)
+                collectNominalBoundLiftedAssocNames(
+                    combinedParams = combinedParams,
+                    ownerWhere = effectiveOwnerWhere,
+                    implWhere = effectiveImplWhere,
+                    fnWhere = sig.generics.whereClause,
+                    excludedTpNames = excludedAssocOwners,
+                    suppressedBoundsByTp = suppressedWitnessBounds,
+                )
             }
-        val directUsedIdents = signatureUsedIdents + bodyExplicitIdents
         for (assoc in initialLiftedAssocNames) {
             if (assoc !in directUsedIdents && assoc !in nominalBoundLiftedAssocs) {
                 deadPrunedTypeParams += assoc
-            }
-        }
-        if (hasSuppressedNonNominalBoundOnFn) {
-            for (tp in sigCombinedTypeParamNames) {
-                if (tp !in directUsedIdents) {
-                    deadPrunedTypeParams += tp
-                }
             }
         }
     }
@@ -4985,6 +5023,36 @@ internal fun KotlinJ2KEmitter.mergeGenericParams(
     if (!includeOwnerParams || owner == null) return fnList
     val ownerList = owner.params.toList()
     return if (ownerList.isEmpty()) fnList else ownerList + fnList
+}
+
+internal fun KotlinJ2KEmitter.mergeGenerics(
+    owner: Generics?,
+    fnGenerics: Generics,
+): Generics {
+    val combinedParams = GenericParamList()
+    for (gp in mergeGenericParams(owner, fnGenerics, includeOwnerParams = true)) {
+        combinedParams.push(gp) { Comma.default() }
+    }
+    val templateWhere = owner?.whereClause ?: fnGenerics.whereClause
+    val combinedWhere =
+        if (templateWhere == null) {
+            null
+        } else {
+            val preds = WherePredicateList()
+            owner
+                ?.whereClause
+                ?.predicates
+                ?.toList()
+                .orEmpty()
+                .forEach { preds.push(it) { Comma.default() } }
+            fnGenerics.whereClause
+                ?.predicates
+                ?.toList()
+                .orEmpty()
+                .forEach { preds.push(it) { Comma.default() } }
+            if (preds.isEmpty()) null else templateWhere.copy(predicates = preds)
+        }
+    return fnGenerics.copy(params = combinedParams, whereClause = combinedWhere)
 }
 
 internal fun KotlinJ2KEmitter.disambiguateName(baseName: String, scopeSignatures: MutableMap<String, Int>): String {

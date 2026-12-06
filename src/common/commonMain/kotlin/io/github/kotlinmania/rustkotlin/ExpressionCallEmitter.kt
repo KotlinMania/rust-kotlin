@@ -281,7 +281,7 @@ internal class CallLoweringContext(
             }
         val args = renderedArgList.joinToString(", ")
 
-        val forwardedWitnesses = resolveForwardedSynWitnesses(renderedArgList)
+        val forwardedWitnesses = resolveForwardedSynWitnesses(renderedArgList, plainCalleeBase)
         val funcLastSeg = plainFuncPath?.path?.segments?.last()
         val explicitGenericArgs = (funcLastSeg?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
         val constValueArgs = resolveConstGenericValueArgs(plainCalleeBase, explicitGenericArgs)
@@ -292,7 +292,8 @@ internal class CallLoweringContext(
                 layoutArgs
         val namedTrailingLayoutArgs =
             CoreIntrinsicLowering.coreIntrinsicCallArguments(expr, selfTypeName, emitter) +
-                emitter.genericFactoryCallArguments(expr, selfTypeName)
+                emitter.genericFactoryCallArguments(expr, selfTypeName) +
+                resolveWrapperDefaultFnArgs(plainCalleeBase, explicitGenericArgs, savedParseTarget)
         tryRenderBlanketTraitDefaultStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
@@ -447,26 +448,28 @@ internal class CallLoweringContext(
         ) {
             return null
         }
-        val hasDirectOrCompanionFn =
-            ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty() ||
-                emitter.scopedAbiKeysForRenderedType(ownerSimple).any { "$it.$ktMethod" in emitter.headerContext.crateFnReturnTypes } ||
-                "$ownerSimple.$ktMethod" in emitter.headerContext.crateFnReturnTypes ||
-                "$ownerSimple.$ktMethod" in emitter.headerContext.crateCompanionExtensionSubpackages
-        if (hasDirectOrCompanionFn) return null
-        val specs =
-            CrateFnAstRegistry.lookupBlanketTraitDefaultFns(
-                emitter.headerContext.crateFnAstRegistryKey,
-                ktMethod,
-                renderedArgList.size,
-            )
-        if (specs.isEmpty()) return null
-        val matchedSpec =
-            if (specs.size == 1) {
-                specs.single()
+        val arity = renderedArgList.size
+        val hasDirectSameFileCompanion =
+            if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
+                (ktMethod to arity) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
             } else {
-                val threadKindHint = emitter.resolveOwnerAssocTypeForLifting(ownerSimple, "ThreadKind", selfTypeName)?.headKotlinTypePath()
-                specs.firstOrNull { it.traitKt == threadKindHint } ?: specs.first()
+                ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
             }
+        val ownerKeys = emitter.scopedAbiKeysForRenderedType(ownerSimple).map { "$it.$ktMethod" } + "$ownerSimple.$ktMethod"
+        val hasCrossFileCompanion =
+            ownerKeys.any { key ->
+                val knownArities = emitter.headerContext.crateCompanionFnArities[key]
+                if (knownArities != null) {
+                    arity in knownArities
+                } else {
+                    key in emitter.headerContext.crateFnReturnTypes ||
+                        key in emitter.headerContext.crateCompanionExtensionSubpackages
+                }
+            }
+        if (hasDirectSameFileCompanion || hasCrossFileCompanion) return null
+        val matchedSpec =
+            emitter.selectBlanketTraitDefaultSpec(ownerSimple, ktMethod, arity, selfTypeName)
+                ?: return null
         val ownerIdentSeg = Path.from(Ident.new(ownerPart.headKotlinTypePath(), Span.callSite()))
         val ownerSyn = SynType.Path(null, ownerIdentSeg)
         val extraTypeArgs =
@@ -814,7 +817,7 @@ internal class CallLoweringContext(
                 ?: stdlibCollectionParamFallback
         val finalCoerced =
             if (derefTargetTy != null && effectivePtrKind == null) {
-                emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)
+                emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName, requiredTrait = requiredTrait)
             } else {
                 coerced
             }
@@ -990,6 +993,23 @@ internal class CallLoweringContext(
                 "ne" -> return "(${renderedArgList[0]} != ${renderedArgList[1]})"
             }
         }
+        if (ownerSimple == "Hash" &&
+            "Hash" !in emitter.inspector.declaredTypeNames &&
+            methodBase == "hash" &&
+            renderedArgList.size == 2
+        ) {
+            val recvAtom =
+                if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) {
+                    renderedArgList[0]
+                } else {
+                    "(${renderedArgList[0]})"
+                }
+            val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
+            if (recvOwnerSimple != null) {
+                emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hash")
+            }
+            return "$recvAtom.hash(${renderedArgList[1]})"
+        }
         if (ownerSimple in setOf("PartialOrd", "Ord") && renderedArgList.size == 2) {
             val loweredCmp =
                 emitter.tryRenderUnconstrainedCmpLowering(
@@ -1092,7 +1112,10 @@ internal class CallLoweringContext(
         return pointeeOrSelf.removeSuffix("?").trim()
     }
 
-    private fun resolveForwardedSynWitnesses(renderedArgList: List<String>): List<String> {
+    private fun resolveForwardedSynWitnesses(
+        renderedArgList: List<String>,
+        plainCalleeBase: String,
+    ): List<String> {
         for (rule in activeRules().synForwardedWitnessRules) {
             if (callee.endsWith(rule.calleeSuffix) && renderedArgList.size == rule.arity) {
                 if (rule.forwardAllWitnesses) {
@@ -1139,7 +1162,80 @@ internal class CallLoweringContext(
                 expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
             )
         }
+        val simpleKtCallee = plainCalleeBase.substringAfterLast('.')
+        val standaloneSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, simpleKtCallee)
+        if (standaloneSpec != null) {
+            val combinedSig =
+                standaloneSpec.sig.copy(
+                    generics = emitter.mergeGenerics(standaloneSpec.implGenerics, standaloneSpec.sig.generics),
+                )
+            val explicitTypeArgs =
+                (targetSeg?.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { it.type }
+                    .orEmpty()
+            return emitter.resolveForwardedWitnessArgsForSignature(
+                calleeSig = combinedSig,
+                calleeBlock = standaloneSpec.block,
+                explicitTypeArgs = explicitTypeArgs,
+                renderedExistingArgs = renderedArgList,
+                selfTypeName = selfTypeName,
+                rawCallArgs = nonUnitArgs,
+                calleeSelfTypeName = emitter.renderType(standaloneSpec.implSelfType, selfTypeName),
+                expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
+            )
+        }
         return emptyList()
+    }
+
+    private fun resolveWrapperDefaultFnArgs(
+        plainCalleeBase: String,
+        explicitGenericArgs: List<GenericArgument>,
+        savedParseTarget: String?,
+    ): List<String> {
+        if (nonUnitArgs.isNotEmpty() || '.' !in plainCalleeBase) return emptyList()
+        val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.').trim()
+        val memberKt = plainCalleeBase.substringAfterLast('.').trim()
+        if (memberKt != "default" ||
+            ownerSimple !in DEFAULT_TFN_WRAPPER_TYPES ||
+            ownerSimple in emitter.inspector.declaredTypeNames
+        ) {
+            return emptyList()
+        }
+        val pathSegs =
+            (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                ?.path
+                ?.segments
+                ?.toList()
+                .orEmpty()
+        val penultTypeArg =
+            pathSegs
+                .getOrNull(pathSegs.lastIndex - 1)
+                ?.let {
+                    (it.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.firstOrNull()
+                        ?.type
+                }
+        val innerTy =
+            penultTypeArg?.let { emitter.renderType(it, selfTypeName) }
+                ?: explicitGenericArgs
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .firstOrNull()
+                    ?.type
+                    ?.let { emitter.renderType(it, selfTypeName) }
+                ?: savedParseTarget
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.singleArgOf(ownerSimple)
+                ?: return emptyList()
+        val defExpr = emitter.resolveDefaultTraitExpr(innerTy) ?: return emptyList()
+        return listOf("defaultTFn = { $defExpr }")
     }
 
     private fun collectForwardedWitnesses(methodKey: String, renderedArgList: List<String>): List<String> =
@@ -1566,6 +1662,22 @@ internal abstract class CalleeDispatchRule {
     abstract fun tryRender(ctx: CallLoweringContext): String?
 }
 
+private val DEFAULT_TFN_WRAPPER_TYPES: Set<String> =
+    setOf("Cell", "RefCell", "UnsafeCell", "SyncUnsafeCell", "Mutex", "RwLock", "ReentrantLock", "AssertUnwindSafe")
+
+internal fun KotlinJ2KEmitter.selectBlanketTraitDefaultSpec(
+    ownerSimple: String,
+    ktMethod: String,
+    arity: Int,
+    selfTypeName: String?,
+): BlanketTraitDefaultFnSpec? {
+    val specs = CrateFnAstRegistry.lookupBlanketTraitDefaultFns(headerContext.crateFnAstRegistryKey, ktMethod, arity)
+    if (specs.isEmpty()) return null
+    if (specs.size == 1) return specs.single()
+    val threadKindHint = resolveOwnerAssocTypeForLifting(ownerSimple, "ThreadKind", selfTypeName)?.headKotlinTypePath()
+    return specs.firstOrNull { it.traitKt == threadKindHint } ?: specs.first()
+}
+
 internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     targetTyRaw: String?,
     rawCalleeFallback: String? = null,
@@ -1573,8 +1685,16 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     val targetTy = targetTyRaw?.removeSuffix("?")?.trim()
     if (targetTy.isNullOrEmpty()) return rawCalleeFallback?.let { "$it()" }
     currentTypeParamWitnessCalls[targetTy to "default"]?.let { return "$it()" }
-    val init = defaultInitializerForType(targetTy)
+    val parsedTarget = targetTy.asKotlinRenderedType()
     val targetBase = targetTy.simpleKotlinTypeName()
+    if (targetBase in DEFAULT_TFN_WRAPPER_TYPES && targetBase !in inspector.declaredTypeNames) {
+        val innerTy = parsedTarget?.singleArgOf(targetBase)
+        if (!innerTy.isNullOrBlank()) {
+            val innerDef = resolveDefaultTraitExpr(innerTy)
+            if (!innerDef.isNullOrBlank()) return "$targetBase.default(defaultTFn = { $innerDef })"
+        }
+    }
+    val init = defaultInitializerForType(targetTy)
     return when {
         init != "null as $targetTy" &&
             init != "$targetTy()" &&

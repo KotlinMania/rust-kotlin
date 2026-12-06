@@ -453,7 +453,6 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
         } else {
             rustConstIdentToKotlin(rawIdent)
         }
-    val name = disambiguateName(baseName, scopeSignatures)
     val renderedTy = renderType(ty, selfTypeName = null)
     val numKind = resolveNumericKind(renderedTy)
     val prevParseTarget = currentExpectedParseTargetType
@@ -465,6 +464,16 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
         } finally {
             scopeBuilder.exitDef()
             currentExpectedParseTargetType = prevParseTarget
+        }
+    val name =
+        if (isLocalItem) {
+            val resolved =
+                scopeBuilder.resolveLocalKotlinName(cleanRaw)
+                    ?: disambiguateName(baseName, scopeSignatures)
+            currentTypedLocals = currentTypedLocals + (resolved to renderedTy)
+            resolved
+        } else {
+            disambiguateName(baseName, scopeSignatures)
         }
     return KotlinDeclarationEmitter(baseIndent = indent)
         .emitPropertyOrConst(

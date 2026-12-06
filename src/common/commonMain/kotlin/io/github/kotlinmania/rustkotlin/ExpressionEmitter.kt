@@ -976,7 +976,32 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
     val restExpr = expr.rest
     return if (restExpr != null) {
         val baseText = renderExpr(restExpr, indent, selfTypeName)
-        "$baseText.copy(${fieldArgs.joinToString(", ")})"
+        val orderedFields =
+            inspector.structFieldSynTypesByType[ctorBase]
+                ?.keys
+                ?.toList()
+                ?.takeIf { it.isNotEmpty() }
+                ?: scopedAbiKeysForRenderedType(ctorPath).firstNotNullOfOrNull { headerContext.crateStructFieldNames[it] }
+                ?: headerContext.crateStructFieldNames[ctorBase]
+        val overriddenFields =
+            fieldArgs
+                .mapNotNull { arg ->
+                    val eqIdx = arg.indexOf(" = ")
+                    if (eqIdx > 0) arg.substring(0, eqIdx).trim() to arg else null
+                }.toMap()
+        if (orderedFields != null &&
+            overriddenFields.size == fieldArgs.size &&
+            orderedFields.containsAll(overriddenFields.keys)
+        ) {
+            val restTmp = "structBase${closureLabelCounter++}"
+            val recvAtom = if (isAtomicPostfixReceiver(restExpr, baseText)) baseText else "($baseText)"
+            val reconstructArgs = (orderedFields.map { f -> overriddenFields[f] ?: "$f = $restTmp.$f" } + layoutArgs).joinToString(", ")
+            "$recvAtom.let { $restTmp -> $ctorPath($reconstructArgs) }"
+        } else if (fieldArgs.isEmpty()) {
+            baseText
+        } else {
+            "$baseText.copy(${fieldArgs.joinToString(", ")})"
+        }
     } else {
         val typeArgsSuffix =
             if ('<' !in ctorPath) {

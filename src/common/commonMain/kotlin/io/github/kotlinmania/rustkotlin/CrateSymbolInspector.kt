@@ -549,6 +549,7 @@ internal class CrateSymbolInspector(
     }
     val instanceMethodsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val companionMethodsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
+    val companionMethodAritiesByType: MutableMap<String, MutableSet<Pair<String, Int>>> = linkedMapOf()
     val nullableFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val dequeIterFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val vecFieldsByType: MutableMap<String, MutableSet<String>> = linkedMapOf()
@@ -643,6 +644,9 @@ internal class CrateSymbolInspector(
         traitResultMethods.putAll(other.traitResultMethods)
         instanceMethodsByType.putAll(other.instanceMethodsByType)
         companionMethodsByType.putAll(other.companionMethodsByType)
+        other.companionMethodAritiesByType.forEach { (k, v) ->
+            companionMethodAritiesByType.getOrPut(k) { linkedSetOf() }.addAll(v)
+        }
         if (other.hasImportedEnumGlob) hasImportedEnumGlob = true
     }
 
@@ -1307,6 +1311,7 @@ internal class CrateSymbolInspector(
                 }
             } else {
                 companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                companionMethodAritiesByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt to valueArity)
                 val combinedConsts = (implConsts + fnConsts).distinct()
                 if (combinedConsts.isNotEmpty()) {
                     val assocKey = "$ownerName.$fnKt"

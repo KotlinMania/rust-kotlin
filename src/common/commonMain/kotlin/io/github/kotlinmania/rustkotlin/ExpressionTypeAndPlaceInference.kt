@@ -30,6 +30,7 @@ import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.token.Underscore
 
 internal val RAW_POINTER_ARITH_METHODS: Set<String>
     get() = activeRules().words("rawPointerArithMethods")
@@ -1029,7 +1030,39 @@ private class ExprTypeInferenceEngine(
                 "steps_between" -> return "Pair<Int, Int?>"
             }
         }
-        val fnPath = anyFnPath?.takeIf { it.qself == null } ?: return null
+        if (anyFnPath?.qself != null) {
+            val qself = anyFnPath.qself!!
+            val qSegs = anyFnPath.path.segments.toList()
+            if (qself.position > 0 && qself.position < qSegs.size) {
+                val traitKt = rustTypeIdentToKotlin(qSegs[qself.position - 1].ident.toString())
+                val fnKt = rustFunctionIdentToKotlin(qSegs.last().ident.toString())
+                val selfDesc = emitter.describeSynTypeForDisambiguation(qself.ty)
+                val standaloneKtName =
+                    "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}$selfDesc"
+                val standaloneSpec =
+                    CrateFnAstRegistry.lookupStandaloneTraitFn(headerContext.crateFnAstRegistryKey, standaloneKtName)
+                if (standaloneSpec != null) {
+                    val explicitTypeArgs =
+                        (qSegs.last().arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.map { it.type }
+                            .orEmpty()
+                    emitter
+                        .substituteCallReturnType(
+                            sig = standaloneSpec.sig,
+                            implGenerics = standaloneSpec.implGenerics,
+                            implSelfType = standaloneSpec.implSelfType,
+                            explicitTypeArgs = explicitTypeArgs,
+                            callArgs = expr.args.toList(),
+                            selfTypeName = selfTypeName,
+                        )?.let { return it }
+                }
+            }
+            return null
+        }
+        val fnPath = anyFnPath ?: return null
         emitter.resolveLocalDeriveDefaultStructCall(fnPath, expr.args.len())?.let { (ownerKt, _) ->
             return ownerKt
         }
@@ -1054,6 +1087,18 @@ private class ExprTypeInferenceEngine(
             return "Int?"
         }
 
+        val callArgsList = expr.args.toList()
+        val callExplicitTypeArgs =
+            (
+                fnPath.path.segments
+                    .last()
+                    ?.arguments as? PathArguments.AngleBracketed
+            )?.args
+                ?.toList()
+                ?.filterIsInstance<GenericArgument.TypeArg>()
+                ?.map { it.type }
+                .orEmpty()
+
         fun resolveDeclaredOrCrateFnRet(ktFn: String, rawFn: String): String? {
             for (item in emitter.activeLocalBlockItems) {
                 when {
@@ -1063,10 +1108,15 @@ private class ExprTypeInferenceEngine(
                                 .toString()
                                 .removePrefix("r#")
                         if (cleanDecl == rawFn || rustFunctionIdentToKotlin(cleanDecl) == ktFn) {
-                            val out = item.sig.output
-                            if (out is ReturnType.TypeReturn) {
-                                return emitter.renderType(out.ty, selfTypeName)
-                            }
+                            emitter
+                                .substituteCallReturnType(
+                                    sig = item.sig,
+                                    implGenerics = null,
+                                    implSelfType = null,
+                                    explicitTypeArgs = callExplicitTypeArgs,
+                                    callArgs = callArgsList,
+                                    selfTypeName = selfTypeName,
+                                )?.let { return it }
                         }
                     }
                     item is Item.ForeignMod && !itemHasDocOnlyCfg(item) -> {
@@ -1094,6 +1144,40 @@ private class ExprTypeInferenceEngine(
                         }
                     }
                 }
+            }
+            val sameFileTopFn = emitter.sameFileUniqueTopFn(rawFn) ?: emitter.sameFileUniqueTopFn(ktFn)
+            if (sameFileTopFn != null) {
+                emitter
+                    .substituteCallReturnType(
+                        sig = sameFileTopFn.sig,
+                        implGenerics = null,
+                        implSelfType = null,
+                        explicitTypeArgs = callExplicitTypeArgs,
+                        callArgs = callArgsList,
+                        selfTypeName = selfTypeName,
+                    )?.let { return it }
+            }
+            CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, rawFn)?.let { crateTopFn ->
+                emitter
+                    .substituteCallReturnType(
+                        sig = crateTopFn.sig,
+                        implGenerics = null,
+                        implSelfType = null,
+                        explicitTypeArgs = callExplicitTypeArgs,
+                        callArgs = callArgsList,
+                        selfTypeName = selfTypeName,
+                    )?.let { return it }
+            }
+            CrateFnAstRegistry.lookupStandaloneTraitFn(headerContext.crateFnAstRegistryKey, ktFn)?.let { standaloneSpec ->
+                emitter
+                    .substituteCallReturnType(
+                        sig = standaloneSpec.sig,
+                        implGenerics = standaloneSpec.implGenerics,
+                        implSelfType = standaloneSpec.implSelfType,
+                        explicitTypeArgs = callExplicitTypeArgs,
+                        callArgs = callArgsList,
+                        selfTypeName = selfTypeName,
+                    )?.let { return it }
             }
             val synRet = inspector.topLevelFnReturnSynTypes[rawFn] ?: inspector.topLevelFnReturnSynTypes[ktFn]
             if (synRet != null) {
@@ -1127,7 +1211,12 @@ private class ExprTypeInferenceEngine(
         }
 
         val rawSegList = fnPath.path.segments.toList()
-        val segs = rawSegList.filter { it.identText() !in IGNORED_PATH_PREFIXES }
+        val segs =
+            if (rawSegList.size <= 1) {
+                rawSegList
+            } else {
+                rawSegList.dropLast(1).filter { it.identText() !in IGNORED_PATH_PREFIXES } + rawSegList.last()
+            }
         return when {
             segs.size == 1 -> {
                 val raw = segs[0].cleanIdent()
@@ -1161,7 +1250,7 @@ private class ExprTypeInferenceEngine(
                     }
                 }
             }
-            segs.size >= 2 -> inferMultiSegmentCallType(segs)
+            segs.size >= 2 -> inferMultiSegmentCallType(segs, callArgsList)
             else -> null
         }
     }
@@ -1176,7 +1265,10 @@ private class ExprTypeInferenceEngine(
             ?.takeUnless { it is SynType.Infer }
             ?.let { emitter.renderType(it, selfTypeName) }
 
-    private fun inferMultiSegmentCallType(segs: List<PathSegment>): String? {
+    private fun inferMultiSegmentCallType(
+        segs: List<PathSegment>,
+        callArgs: List<Expr>,
+    ): String? {
         val penultSeg = segs[segs.size - 2]
         val lastSeg = segs[segs.size - 1]
         val penultRaw = penultSeg.cleanIdent()
@@ -1252,10 +1344,50 @@ private class ExprTypeInferenceEngine(
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
             resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
             resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
-            emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.let { (resolvedOwner, sig) ->
+            val matchedDirectSig =
+                emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.takeIf { (_, sig) ->
+                    val typedArity = sig.inputs.toList().count { it is FnArg.Typed }
+                    typedArity == callArgs.size || emitter.selectBlanketTraitDefaultSpec(ownerKt, methodKt, callArgs.size, selfTypeName) == null
+                }
+            matchedDirectSig?.let { (resolvedOwner, sig) ->
                 return when (val out = sig.output) {
                     is ReturnType.TypeReturn -> emitter.renderType(out.ty, resolvedOwner)
                     is ReturnType.Default -> "Unit"
+                }
+            }
+            emitter.selectBlanketTraitDefaultSpec(ownerKt, methodKt, callArgs.size, selfTypeName)?.let { matchedSpec ->
+                val out = matchedSpec.sig.output
+                if (out is ReturnType.TypeReturn) {
+                    val explicitCallTypeArgs =
+                        (lastSeg.arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.map { it.type }
+                            .orEmpty()
+                    val alignedExplicitTypeArgs =
+                        if (explicitCallTypeArgs.isNotEmpty()) {
+                            listOf(SynType.Infer(Underscore.default())) + explicitCallTypeArgs
+                        } else {
+                            emptyList()
+                        }
+                    val renderedOut =
+                        emitter.substituteCallReturnType(
+                            sig = matchedSpec.sig,
+                            implGenerics = null,
+                            implSelfType = null,
+                            explicitTypeArgs = alignedExplicitTypeArgs,
+                            callArgs = callArgs,
+                            selfTypeName = ownerKt,
+                        )
+                    if (renderedOut != null) {
+                        val tpName = matchedSpec.selfTypeParamKt
+                        return if (tpName != ownerKt) {
+                            substituteKotlinTypeIdent(renderedOut, mapOf(tpName to ownerKt))
+                        } else {
+                            renderedOut
+                        }
+                    }
                 }
             }
             if (lastRaw.firstOrNull()?.isUpperCase() == true) {
@@ -2693,16 +2825,35 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
             }
         if (ownerKt != null) {
             val pair = resolveMethodSignatureForOwner(ownerKt, methodKt)
+            val crateMethodSig =
+                if (pair == null) {
+                    CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, segs.last().cleanIdent())
+                        ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, methodKt)
+                } else {
+                    null
+                }
             if (pair != null) {
                 matchedSig = pair.second
                 val typedIdx = if (pair.second.hasSelfReceiver()) argIdx - 1 else argIdx
                 if (typedIdx >= 0) paramSynTy = pair.second.typedParamSynTypeAt(typedIdx)
+            } else if (crateMethodSig != null) {
+                val (mSig, _, implGen) = crateMethodSig
+                matchedSig = mSig.copy(generics = mergeGenerics(implGen, mSig.generics))
+                val typedIdx = if (mSig.hasSelfReceiver()) argIdx - 1 else argIdx
+                if (typedIdx >= 0) paramSynTy = mSig.typedParamSynTypeAt(typedIdx)
             }
         }
     }
     val rawParam = paramSynTy ?: return null
     var unwrapped = unwrapSynType(rawParam)
     while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
+    fun isKnownTraitName(trKt: String): Boolean =
+        trKt in inspector.declaredTraitsByName ||
+            trKt in headerContext.crateTraitSupertraits ||
+            trKt in headerContext.crateTraitDefaultlessAssocTypes ||
+            trKt in headerContext.crateSelfParameterizedTraits ||
+            headerContext.crateOwnerImplementedTraits.values.any { trKt in it } ||
+            headerContext.crateCrossFileTraitImpls.values.any { specs -> specs.any { it.traitSimpleName == trKt } }
     when (unwrapped) {
         is SynType.TraitObject -> {
             val traitBounds =
@@ -2714,7 +2865,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
                 .singleOrNull()
                 ?.path
                 ?.lastKotlinTypeName()
-                ?.takeIf { it in inspector.declaredTraitsByName }
+                ?.takeIf(::isKnownTraitName)
         }
         is SynType.ImplTrait -> {
             val traitBounds =
@@ -2726,13 +2877,13 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
                 .singleOrNull()
                 ?.path
                 ?.lastKotlinTypeName()
-                ?.takeIf { it in inspector.declaredTraitsByName }
+                ?.takeIf(::isKnownTraitName)
         }
         is SynType.Path -> {
             val singleSeg = unwrapped.unqualifiedPath()?.singleSegment() ?: return null
             if (singleSeg.arguments !is PathArguments.None) return null
             val identKt = rustTypeIdentToKotlin(singleSeg.ident.toString())
-            if (identKt in inspector.declaredTraitsByName) return identKt
+            if (isKnownTraitName(identKt)) return identKt
             val sigGenerics = matchedSig?.generics ?: return null
             val tpNames = collectGenericTypeParamNames(sigGenerics)
             if (identKt !in tpNames) return null
@@ -2755,7 +2906,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
                     }
                 }
             }
-            return nonImplicit.singleOrNull()?.takeIf { it in inspector.declaredTraitsByName }
+            return nonImplicit.singleOrNull()?.takeIf(::isKnownTraitName)
         }
         else -> return null
     }
@@ -2921,11 +3072,38 @@ internal fun KotlinJ2KEmitter.castTraitDefaultThisToSelfIfNeeded(
     return "(this as $selfTp)"
 }
 
+internal fun KotlinJ2KEmitter.typeImplementsTraitTransitive(
+    typeNameRaw: String,
+    requiredTraitSimple: String,
+): Boolean {
+    val startSimple = typeNameRaw.headKotlinTypePath().trim()
+    if (startSimple.isEmpty() || requiredTraitSimple.isEmpty()) return false
+    val directTraits = linkedSetOf<String>()
+    getMethodLookupIndex().implTraitsByOwner[startSimple]?.let(directTraits::addAll)
+    headerContext.crateOwnerImplementedTraits[startSimple]?.let(directTraits::addAll)
+    for (k in scopedAbiKeysForRenderedType(typeNameRaw)) {
+        headerContext.crateOwnerImplementedTraits[k]?.let(directTraits::addAll)
+        headerContext.crateCrossFileTraitImpls[k]?.mapTo(directTraits) { it.traitSimpleName }
+    }
+    headerContext.crateCrossFileTraitImpls[startSimple]?.mapTo(directTraits) { it.traitSimpleName }
+    val queue = ArrayDeque(directTraits)
+    val visited = hashSetOf<String>()
+    while (queue.isNotEmpty()) {
+        val tr = queue.removeFirst()
+        if (!visited.add(tr)) continue
+        if (tr == requiredTraitSimple) return true
+        inspector.traitSupertraits[tr]?.forEach(queue::addLast)
+        headerContext.crateTraitSupertraits[tr]?.forEach(queue::addLast)
+    }
+    return false
+}
+
 internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     sourceExpr: Expr,
     renderedExpr: String,
     expectedType: String?,
     selfTypeName: String?,
+    requiredTrait: String? = null,
 ): String {
     val cleanExpected = expectedType?.trim()?.removeSuffix("?")?.takeIf { it.isNotEmpty() } ?: return renderedExpr
     if (cleanExpected in setOf("Unit", "Any", "Nothing", "CVoid", "*") || '(' in cleanExpected || "->" in cleanExpected) {
@@ -2935,8 +3113,19 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     val trimmedExpr = renderedExpr.trim()
     if (trimmedExpr == "null" || trimmedExpr.startsWith("error(") || trimmedExpr.startsWith("\"")) return renderedExpr
 
+    val isTraitBoundedTypeParamTarget =
+        requiredTrait != null &&
+            '.' !in cleanExpected &&
+            '<' !in cleanExpected &&
+            cleanExpected !in inspector.declaredTypeNames &&
+            cleanExpected !in headerContext.crateSymbolSubpackages &&
+            cleanExpected.firstOrNull()?.isUpperCase() == true
+
     fun matchesExpectedDerefTarget(candTy: String): Boolean {
         val cand = candTy.removeSuffix("?").trim().asKotlinRenderedType() ?: return false
+        if (isTraitBoundedTypeParamTarget && typeImplementsTraitTransitive(candTy, requiredTrait)) {
+            return true
+        }
         val exp = cleanExpected.asKotlinRenderedType() ?: return false
         if (cand.simpleName != exp.simpleName) return false
         if (cand.typeArgs.isEmpty() && exp.typeArgs.isEmpty()) return true
@@ -3002,6 +3191,134 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         curTy = nextTy
     }
     return renderedExpr
+}
+
+private fun substituteKotlinTypeIdent(
+    renderedType: String,
+    subst: Map<String, String>,
+): String {
+    if (subst.isEmpty()) return renderedType
+    if (renderedType in subst) return subst.getValue(renderedType)
+    val sb = StringBuilder()
+    var i = 0
+    while (i < renderedType.length) {
+        val ch = renderedType[i]
+        if (ch.isLetter() || ch == '_') {
+            var j = i + 1
+            while (j < renderedType.length && (renderedType[j].isLetterOrDigit() || renderedType[j] == '_')) j++
+            val tok = renderedType.substring(i, j)
+            sb.append(subst[tok] ?: tok)
+            i = j
+        } else {
+            sb.append(ch)
+            i++
+        }
+    }
+    return sb.toString()
+}
+
+private fun replaceSelfSynTypeInSig(
+    ty: SynType,
+    replacement: SynType?,
+): SynType {
+    if (replacement == null) return ty
+    return when (ty) {
+        is SynType.Paren -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Group -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Reference -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Ptr -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Slice -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Path ->
+            if (ty.qself == null && ty.path.segments.size == 1 && ty.path.firstCleanIdent() == "Self") {
+                replacement
+            } else {
+                ty
+            }
+        else -> ty
+    }
+}
+
+internal fun KotlinJ2KEmitter.substituteCallReturnType(
+    sig: Signature,
+    implGenerics: Generics?,
+    implSelfType: SynType?,
+    explicitTypeArgs: List<SynType>,
+    callArgs: List<Expr>,
+    selfTypeName: String?,
+): String? {
+    val out = sig.output as? ReturnType.TypeReturn ?: return null
+    val allParams =
+        (implGenerics?.params?.toList().orEmpty() + sig.generics.params.toList())
+            .filterIsInstance<GenericParam.TypeParam>()
+            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+            .distinct()
+    val effectiveOutTy = replaceSelfSynTypeInSig(out.ty, implSelfType)
+    val implSelfRendered = implSelfType?.let { renderType(it, selfTypeName) } ?: selfTypeName
+    val prevActiveTps = activeTypeParamNames
+    if (allParams.isNotEmpty()) {
+        activeTypeParamNames = prevActiveTps + allParams
+    }
+    val baseRendered =
+        try {
+            renderType(effectiveOutTy, implSelfRendered)
+        } finally {
+            activeTypeParamNames = prevActiveTps
+        }
+    if (allParams.isEmpty()) return baseRendered
+    val tpSet = allParams.toSet()
+    val subst = linkedMapOf<String, String>()
+    explicitTypeArgs.forEachIndexed { idx, tArg ->
+        if (idx < allParams.size && tArg !is SynType.Infer) {
+            subst[allParams[idx]] = renderType(tArg, selfTypeName)
+        }
+    }
+    fun matchParamAndArg(paramTy: SynType, argRenderedRaw: String) {
+        val effectiveParam = replaceSelfSynTypeInSig(unwrapSynType(paramTy), implSelfType)
+        when (val u = unwrapSynType(effectiveParam)) {
+            is SynType.Reference -> {
+                val unwrappedArg = mutableReferencePointeeType(argRenderedRaw) ?: argRenderedRaw
+                matchParamAndArg(u.elem, unwrappedArg)
+            }
+            is SynType.Path -> {
+                if (u.qself != null) return
+                val seg = u.path.segments.last() ?: return
+                val pIdent = seg.cleanIdent()
+                val pArgs =
+                    (seg.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        .orEmpty()
+                if (u.path.segments.size == 1 && pArgs.isEmpty()) {
+                    val tpKt = rustTypeIdentToKotlin(pIdent)
+                    if (tpKt in tpSet) {
+                        if (tpKt !in subst) subst[tpKt] = argRenderedRaw.trim()
+                        return
+                    }
+                }
+                val pHeadKt = rustTypeIdentToKotlin(pIdent)
+                val cleanArg = argRenderedRaw.trim()
+                if (pHeadKt == "Option" && pArgs.size == 1 && cleanArg.endsWith("?")) {
+                    matchParamAndArg(pArgs[0].type, cleanArg.removeSuffix("?").trim())
+                    return
+                }
+                val parsedArg = cleanArg.asKotlinRenderedType() ?: return
+                if (parsedArg.simpleName == pHeadKt && parsedArg.typeArgs.size == pArgs.size) {
+                    pArgs.zip(parsedArg.typeArgs).forEach { (pArg, aArg) ->
+                        matchParamAndArg(pArg.type, aArg)
+                    }
+                }
+            }
+            else -> Unit
+        }
+    }
+    val typedInputs = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
+    typedInputs.forEachIndexed { idx, fnArg ->
+        val callArg = callArgs.getOrNull(idx) ?: return@forEachIndexed
+        val argTy = inferExprRenderedType(callArg, selfTypeName) ?: return@forEachIndexed
+        matchParamAndArg(fnArg.patType.ty, argTy)
+    }
+    return substituteKotlinTypeIdent(baseRendered, subst)
 }
 
 internal fun KotlinJ2KEmitter.resolveCallArgExpectedCollectionOrArrayType(

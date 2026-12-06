@@ -1327,6 +1327,8 @@ private fun executeTranslate(
                 crateBlanketSelfAssocTraits = crateMetadata.blanketSelfAssocTraits,
                 crateStandaloneTraitImplSubpackages = crateMetadata.standaloneTraitImplSubpackages,
                 crateStandaloneTraitImplReceiverMethods = crateMetadata.standaloneTraitImplReceiverMethods,
+                crateStructFieldNames = crateMetadata.structFieldNames,
+                crateCompanionFnArities = crateMetadata.companionFnArities,
                 crateFnAstRegistryKey = crateMetadata.fnAstRegistryKey,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,
