@@ -2181,12 +2181,19 @@ private class UseItemImportEmitter(
             ) {
                 continue
             }
+            val coreMappedFmtOrHashLeaf =
+                "core" in headerContext.crateNamespaces &&
+                    !headerContext.rawAbiMode &&
+                    finalSimpleName in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
             if (leaf.alias == null &&
                 (
                     finalSimpleName == "String" ||
                         (
                             root in STDLIB_CRATE_ROOTS &&
-                                (finalSimpleName in KOTLIN_STDLIB_SHADOWED_IMPORTS || finalSimpleName in STDLIB_ERASED_OR_BUILTIN_IMPORTS)
+                                (
+                                    finalSimpleName in KOTLIN_STDLIB_SHADOWED_IMPORTS ||
+                                        (finalSimpleName in STDLIB_ERASED_OR_BUILTIN_IMPORTS && !coreMappedFmtOrHashLeaf)
+                                )
                         )
                 )
             ) {
@@ -2211,7 +2218,11 @@ private class UseItemImportEmitter(
                     }
                 }
             val localBoundIdent = aliasIdent ?: finalSimpleName
-            if (localBoundIdent in STDLIB_ERASED_OR_BUILTIN_IMPORTS && root in STDLIB_CRATE_ROOTS) continue
+            val coreMappedBoundLeaf =
+                "core" in headerContext.crateNamespaces &&
+                    !headerContext.rawAbiMode &&
+                    localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
+            if (localBoundIdent in STDLIB_ERASED_OR_BUILTIN_IMPORTS && !coreMappedBoundLeaf && root in STDLIB_CRATE_ROOTS) continue
             if (leaf.alias == null && isLocallyDeclaredSymbol(localBoundIdent)) continue
             val isPubGlob = item.vis is Visibility.Public && localBoundIdent == "*"
             if (isPubGlob && !shouldKeepPubWildcard(root, importPkg, bodyTokensForPubUseFilter)) {
@@ -2265,7 +2276,8 @@ private class UseItemImportEmitter(
             TranslationSession.sharedModuleFile != null ||
             headerContext.isModuleRootSource ||
             headerContext.isBatchCrateOutput ||
-            localBoundIdent in emitter.witnessedSuppressedTraitNames
+            localBoundIdent in emitter.witnessedSuppressedTraitNames ||
+            localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
 
     companion object {
         private val FILE_OR_DIR_NAMES = wordSet("FILE DIR")

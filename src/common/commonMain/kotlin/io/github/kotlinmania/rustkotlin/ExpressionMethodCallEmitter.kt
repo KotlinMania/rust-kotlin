@@ -189,6 +189,42 @@ internal fun KotlinJ2KEmitter.isFmtStringBuilderReceiver(
     return renderedRecv == "f" || renderedRecv == "fmt" || renderedRecv == "formatter"
 }
 
+internal fun KotlinJ2KEmitter.isAppendableTypeParamReceiver(
+    recvExpr: Expr,
+    renderedRecv: String,
+    selfTypeName: String?,
+): Boolean {
+    val explicitLocalTy = if (renderedRecv.isNotEmpty()) currentTypedLocals[renderedRecv]?.removeSuffix("?")?.trim() else null
+    val inferred = inferExprRenderedType(recvExpr, selfTypeName)?.removeSuffix("?")?.trim()
+    var clean = (explicitLocalTy ?: inferred)?.headKotlinTypePath()
+    if (clean == null ||
+        (
+            clean != "Appendable" &&
+                clean !in activeTypeParamNames &&
+                clean !in currentTypeParamTraitBounds &&
+                clean !in currentTypeParamBoundTraitPaths
+        )
+    ) {
+        val derefTargetArg =
+            if (renderedRecv.trim().removeSurrounding("(", ")").endsWith(".deref()")) {
+                selfTypeName
+                    ?.asKotlinRenderedType()
+                    ?.typeArgs
+                    ?.singleOrNull()
+                    ?.trim()
+                    ?.headKotlinTypePath()
+            } else {
+                null
+            }
+        if (derefTargetArg != null) clean = derefTargetArg
+    }
+    clean ?: return false
+    if (clean == "Appendable" || "Appendable" in currentTypeParamTraitBounds[clean].orEmpty()) return true
+    return currentTypeParamBoundTraitPaths[clean].orEmpty().any { bp ->
+        renderType(SynType.Path(null, bp), selfTypeName = clean).headKotlinTypePath() == "Appendable"
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderExprMethodCall(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String {
     val rawMethod = expr.method.toString()
     val cleanMethod = rawMethod.removePrefix("r#")
@@ -763,6 +799,7 @@ private class MethodCallLoweringContext(
                     !(headerCtx.packageName == "$coreNs.str.iter" && selfTypeName == "Chars")
             }
             "fmtBuilder" -> emitter.isFmtStringBuilderReceiver(expr.receiver, receiver, selfTypeName)
+            "appendable" -> emitter.isAppendableTypeParamReceiver(expr.receiver, receiver, selfTypeName)
             "stringOrUninferred" -> inferredRecvTy == null || inferredRecvTy == "String"
             "stringOrStrLit" ->
                 inferredRecvTy == "String" ||
@@ -2483,10 +2520,7 @@ private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(
                     ) == ktMethod
             }
         if (!hasMatchingFn) continue
-        val renderedSelf =
-            withGenericParamScope(impl.generics) {
-                renderType(impl.selfType, null).trim()
-            }
+        val renderedSelf = renderImplSelfTypeForInspection(impl).trim()
         if (renderedSelf.removeSuffix("?").trim().headKotlinTypePath() != recvNonNullHead) continue
         if (!renderedSelf.endsWith("?")) {
             seenNonNull = true
@@ -2890,7 +2924,12 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
 ): String? {
     val rule = activeRules().unconstrainedCmpRulesByName[rawMethod] ?: return null
     val recvBase = cleanRecvTy?.simpleKotlinTypeName()
-    if ("PartialOrd" in inspector.declaredTypeNames || "Ord" in inspector.declaredTypeNames) {
+    val isEqMethod = rawMethod == "eq" || rawMethod == "ne"
+    if (isEqMethod) {
+        if ("PartialEq" in inspector.declaredTypeNames || "Eq" in inspector.declaredTypeNames) {
+            return null
+        }
+    } else if ("PartialOrd" in inspector.declaredTypeNames || "Ord" in inspector.declaredTypeNames) {
         return null
     }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

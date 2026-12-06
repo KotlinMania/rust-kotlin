@@ -179,6 +179,9 @@ integerUnaryCoreMethods:
   overflowing_abs: overflowingAbs
   unchecked_neg: uncheckedNeg
   reverse_bits: reverseBits
+  next_power_of_two: nextPowerOfTwo
+  checked_next_power_of_two: checkedNextPowerOfTwo
+  wrapping_next_power_of_two: wrappingNextPowerOfTwo
 
 integerShiftOrPowMethods:
   checked_shl: checkedShl
@@ -485,6 +488,7 @@ methodCallPatternRules:
   - { receiver: charsIter, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.enumerate()" }
 
   - { receiver: fmtBuilder, match: "write_str write_char pad write_fmt", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
+  - { receiver: appendable, match: "write_str write_char", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
 
   - { receiver: any, match: "append_all", arity: 1, noTurbofish: true, replace: "for (item in {arg0}) item.toTokens({recv})" }
   - { receiver: stringOrStrLit, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
@@ -620,6 +624,16 @@ methodCallPatternRules:
     arity: 1
     imports: ["{coreNs}.mem.kmPartialCompareValues"]
     replace: "kmPartialCompareValues({recv}, {arg0}).let {{ cmpSign -> if (cmpSign == 0) {cfRef}.Continue<Boolean, Unit>(Unit) else {cfRef}.Break<Boolean, Unit>(cmpSign != null && cmpSign > 0) }}"
+
+  - receiver: unconstrainedCmp
+    match: "eq"
+    arity: 1
+    replace: "({recv} == {arg0})"
+
+  - receiver: unconstrainedCmp
+    match: "ne"
+    arity: 1
+    replace: "({recv} != {arg0})"
 
 # ==============================================================================
 # Declarative Free & Associated Function Call Pattern/Replacement Rules

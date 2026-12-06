@@ -958,7 +958,7 @@ private class ExprTypeInferenceEngine(
         }
         emitter.parseStaticPrimitiveCallSpec(expr, selfTypeName)?.let { spec ->
             when (spec.methodName) {
-                "from_bits" -> return emitter.numericKindToPureTypeName(spec.primKind)
+                "from", "from_bits" -> return emitter.numericKindToPureTypeName(spec.primKind)
                 "from_str_radix" -> {
                     val elem = emitter.numericKindToPureTypeName(spec.primKind)
                     return if (emitter.usesTaggedCoreResult()) {
@@ -1233,6 +1233,9 @@ private class ExprTypeInferenceEngine(
                 else -> null
             }
         if (ownerKt != null) {
+            emitter.currentTypeParamWitnessCalls[ownerKt to lastRaw]?.let { witnessFn ->
+                resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[witnessFn])?.let { return it }
+            }
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
             resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
             resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
@@ -2060,7 +2063,7 @@ internal fun KotlinJ2KEmitter.borrowedPlaceProjection(
 private fun KotlinJ2KEmitter.findSingleReceiverInherentImplMethod(owner: String, method: String): ImplItem.Fn? =
     file.items
         .filterIsInstance<Item.Impl>()
-        .filter { it.traitPath == null && renderType(it.selfType, owner).simpleKotlinTypeName() == owner }
+        .filter { it.traitPath == null && renderImplSelfTypeForInspection(it, owner).simpleKotlinTypeName() == owner }
         .flatMap { it.items.filterIsInstance<ImplItem.Fn>() }
         .singleOrNull {
             it.sig.ident.toString() == method && it.sig.inputs.size == 1 && it.sig.hasSelfReceiver()
@@ -2309,7 +2312,7 @@ internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
         if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
             val implOwner =
                 extractDirectOwnerTypeName(item.selfType, item.generics)
-                    ?: renderType(item.selfType, null).simpleKotlinTypeName().takeIf { it.isNotEmpty() }
+                    ?: renderImplSelfTypeForInspection(item).simpleKotlinTypeName().takeIf { it.isNotEmpty() }
                     ?: continue
             if (implOwner != canonicalOwner) continue
             for (implItem in item.items) {
@@ -3024,7 +3027,7 @@ internal fun KotlinJ2KEmitter.methodExpectsMutableListSliceParam(
     for (item in file.items) {
         when (item) {
             is Item.Impl -> {
-                val implOwner = renderType(item.selfType, null).simpleKotlinTypeName()
+                val implOwner = renderImplSelfTypeForInspection(item).simpleKotlinTypeName()
                 if (ownerSimple != null && implOwner != ownerSimple) continue
                 if (item.items.any { it is ImplItem.Fn && matchesSig(it.sig) }) return true
             }

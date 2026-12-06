@@ -1019,7 +1019,7 @@ internal class CallLoweringContext(
         val isCtorOrFactory =
             plainCalleeBase == callOwner ||
                 emitter.file.items.filterIsInstance<Item.Impl>().any { implementation ->
-                    emitter.renderType(implementation.selfType, selfTypeName).headKotlinTypePath() == callOwner &&
+                    emitter.renderImplSelfTypeForInspection(implementation, selfTypeName).headKotlinTypePath() == callOwner &&
                         implementation.items.filterIsInstance<ImplItem.Fn>().any { function ->
                             rustFunctionIdentToKotlin(function.sig.ident.toString()) == plainCalleeBase.substringAfterLast('.') &&
                                 function.sig.inputs.firstOrNull() !is FnArg.Receiver &&
@@ -2399,7 +2399,7 @@ internal fun KotlinJ2KEmitter.hasCollidingParameterizedTraitImpls(rawMethod: Str
                     implItem.sig.inputs.first() is FnArg.Receiver
             }
         if (!hasMethod) continue
-        val owner = renderType(impl.selfType, null).headKotlinTypePath()
+        val owner = renderImplSelfTypeForInspection(impl).headKotlinTypePath()
         val count = (owners[owner] ?: 0) + 1
         if (count >= 2) return true
         owners[owner] = count
@@ -2417,7 +2417,7 @@ internal fun KotlinJ2KEmitter.resolveDisambiguatedTraitArgMethodName(
     for (item in file.items) {
         val impl = item as? Item.Impl ?: continue
         val traitPath = impl.traitPath?.path ?: continue
-        if (renderType(impl.selfType, null).headKotlinTypePath() != recvSimple) continue
+        if (renderImplSelfTypeForInspection(impl).headKotlinTypePath() != recvSimple) continue
         val fnItem =
             impl.items.firstOrNull { implItem ->
                 implItem is ImplItem.Fn &&

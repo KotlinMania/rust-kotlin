@@ -4797,4 +4797,317 @@ class Round2AndWitnessLoweringTest {
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.error.Error"), "Missing unqualified Error must not import core.error.Error:\n$kt")
     }
+
+    @Test
+    fun batch2arObjc2RegressionsAndRustLangCoreImports() {
+        val coreHasher =
+            recognizeRust(
+                """
+                pub trait Hasher {
+                    fn finish(&self) -> u64;
+                }
+                """.trimIndent(),
+            ).file.items.filterIsInstance<io.github.kotlinmania.syn.Item.Trait>().single()
+        CrateTraitAstRegistry.register("test-batch2ar-hasher", mapOf("Hasher" to coreHasher))
+        val singleRs =
+            """
+            use core::hash::Hasher;
+            use core::sync::atomic::AtomicPtr;
+
+            pub trait Encode {
+                const ENCODING: i32;
+            }
+
+            pub trait RefEncode {
+                const ENCODING_REF: i32;
+            }
+
+            impl<T: Encode> RefEncode for AtomicPtr<T> {
+                const ENCODING_REF: i32 = T::ENCODING;
+            }
+
+            impl<Ret, A> Encode for extern "C" fn(A) -> Ret {
+                const ENCODING: i32 = 1;
+            }
+
+            /// - [`DowncastTarget`][${'$'}crate::DowncastTarget]
+            pub trait Message {
+                fn retain(&self) -> Retained<Self> {
+                    Retained(0)
+                }
+            }
+
+            pub trait ClassType: Message {
+                type Super: Message;
+            }
+
+            pub trait DowncastTarget: ClassType {}
+
+            pub struct Retained<T>(pub usize);
+
+            impl<T> Retained<T> {
+                fn deref(&self) -> &T {
+                    loop {}
+                }
+            }
+
+            impl<T: Message> Retained<T> {
+                pub fn clone(&self) -> Retained<T> {
+                    self.deref().retain()
+                }
+            }
+
+            impl<T: PartialEq<U>, U> PartialEq<Retained<U>> for Retained<T> {
+                fn eq(&self, other: &Retained<U>) -> bool {
+                    (**self).eq(&**other)
+                }
+                fn ne(&self, other: &Retained<U>) -> bool {
+                    (**self).ne(&**other)
+                }
+            }
+
+            impl<T> Hasher for Retained<T>
+            where
+                for<'a> &'a T: Hasher,
+            {
+                fn finish(&self) -> u64 {
+                    (&**self).finish()
+                }
+            }
+
+            pub fn bit_bytes(size_bits: u8, other: usize) -> usize {
+                (usize::from(size_bits).next_power_of_two().max(8) / 8).max(other)
+            }
+
+            pub fn write_appendable<T: core::fmt::Write>(out: &mut T, args: core::fmt::Arguments<'_>) {
+                let _ = out.write_str("hi");
+                let _ = out.write_char('!');
+                let _ = out.write_fmt(args);
+            }
+
+            pub fn finish_hasher<H: Hasher>(h: &H) -> u64 {
+                h.finish()
+            }
+            """.trimIndent()
+        val kt =
+            translateRustSourceToKotlin(
+                recognizeRust(singleRs),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.objc2.sample",
+                        projectNamespace = "io.github.kotlinmania.objc2",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        crateTraitAstRegistryKey = "test-batch2ar-hasher",
+                        externalCrateSymbolPackages =
+                            mapOf(
+                                "core" to
+                                    mapOf(
+                                        "Hasher" to listOf("io.github.kotlinmania.rustlang.core.hash"),
+                                        "AtomicPtr" to listOf("io.github.kotlinmania.rustlang.core.sync.atomic"),
+                                    ),
+                            ),
+                    ),
+            )
+        assertFalse(kt.contains("fun interface FnCallback"), "Generic fn ptr impl must not synthesize FnCallback:\n$kt")
+        assertFalse(kt.contains(": ClassType<*,"), "Supertype clause must not emit star projection:\n$kt")
+        assertFalse(kt.contains(": Message<*>"), "Message with default Self return method and supertype must not emit Message<*>:\n$kt")
+        assertContains(kt, "[DowncastTarget]")
+        assertFalse(kt.contains("[\$DowncastTarget]"), "KDoc \$crate:: must normalize without leading \$:\n$kt")
+        assertFalse(kt.contains("AtomicPtr.ENCODING"), "Generic AtomicPtr<T> const must not emit broken top-level val:\n$kt")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.hash.Hasher")
+        assertContains(kt, "public open class Retained<T>(public var value: Int)")
+        assertContains(kt, "public fun <T : Message<T>> Retained<T>.clone(): Retained<T>")
+        assertContains(kt, "maxOf(")
+        assertContains(kt, "out.append(\"hi\")")
+        assertContains(kt, "out.append('!')")
+        assertContains(kt, "out.writeFmt(args)")
+
+        val splitSources =
+            mapOf(
+                "/crate/src/lib.rs" to
+                    """
+                    mod ffi;
+                    mod runtime;
+                    mod encode;
+                    mod rc;
+                    mod forwarding;
+                    mod helper;
+                    mod msg_send;
+                    """.trimIndent(),
+                "/crate/src/ffi.rs" to
+                    """
+                    extern "C" {
+                        pub fn objc_msg_send();
+                        pub fn objc_msg_send_stret();
+                    }
+                    """.trimIndent(),
+                "/crate/src/runtime.rs" to
+                    """
+                    use crate::ffi;
+                    pub type Imp = unsafe extern "C" fn();
+                    pub fn get_imp() -> Imp {
+                        ffi::objc_msg_send
+                    }
+                    pub fn get_imp_cond(flag: bool) -> Imp {
+                        if flag {
+                            ffi::objc_msg_send
+                        } else {
+                            ffi::objc_msg_send_stret
+                        }
+                    }
+                    pub trait MsgReceiver {
+                        fn send_msg<A: crate::encode::EncodeArgs, R: crate::encode::EncodeReturn>(self, a: A) -> R {
+                            A::invoke(get_imp(), a)
+                        }
+                    }
+                    impl MsgReceiver for *mut () {}
+                    """.trimIndent(),
+                "/crate/src/encode.rs" to
+                    """
+                    pub trait EncodeReturn {}
+                    pub trait EncodeArgs {
+                        fn invoke<R: EncodeReturn>(imp: crate::runtime::Imp, a: Self) -> R;
+                    }
+                    macro_rules! unit_encode_args {
+                        () => {
+                            impl EncodeArgs for () {
+                                fn invoke<R: EncodeReturn>(_imp: crate::runtime::Imp, _a: Self) -> R {
+                                    loop {}
+                                }
+                            }
+                        };
+                    }
+                    unit_encode_args!();
+                    """.trimIndent(),
+                "/crate/src/rc.rs" to
+                    """
+                    use core::ops::Deref;
+                    pub struct RcBox<T>(pub usize);
+                    impl<T> Deref for RcBox<T> {
+                        type Target = T;
+                        fn deref(&self) -> &T {
+                            loop {}
+                        }
+                    }
+                    """.trimIndent(),
+                "/crate/src/forwarding.rs" to
+                    """
+                    use core::hash::Hasher;
+                    use crate::rc::RcBox;
+                    impl<T: PartialEq<U>, U> PartialEq<RcBox<U>> for RcBox<T> {
+                        fn eq(&self, other: &RcBox<U>) -> bool {
+                            (**self).eq(&**other)
+                        }
+                        fn ne(&self, other: &RcBox<U>) -> bool {
+                            (**self).ne(&**other)
+                        }
+                    }
+                    impl<T> Hasher for RcBox<T>
+                    where
+                        for<'a> &'a T: Hasher,
+                    {
+                        fn finish(&self) -> u64 {
+                            (&**self).finish()
+                        }
+                    }
+                    """.trimIndent(),
+                "/crate/src/helper.rs" to
+                    """
+                    use crate::encode::{EncodeArgs, EncodeReturn};
+                    use crate::runtime::MsgReceiver;
+                    pub trait MsgSendForward {
+                        fn forward<A: EncodeArgs, R: EncodeReturn>(ptr: *mut (), a: A) -> R;
+                    }
+                    impl MsgSendForward for () {
+                        fn forward<A: EncodeArgs, R: EncodeReturn>(ptr: *mut (), a: A) -> R {
+                            MsgReceiver::send_msg(ptr, a)
+                        }
+                    }
+                    pub fn call_unit<R: EncodeReturn>(ptr: *mut ()) -> R {
+                        MsgReceiver::send_msg(ptr, ())
+                    }
+                    """.trimIndent(),
+                "/crate/src/msg_send.rs" to
+                    """
+                    use crate::encode::{EncodeArgs, EncodeReturn};
+                    use crate::runtime::MsgReceiver;
+                    pub trait ConvertArguments<Inner: EncodeArgs> {
+                        type WritebackOnDrop;
+                        fn __into_arguments(self) -> (Inner, Self::WritebackOnDrop);
+                    }
+                    pub trait RetainSemantics<Receiver, Return> {
+                        type ReturnInner: EncodeReturn;
+                        fn prepare_message_send(receiver: Receiver) -> *mut ();
+                        fn convert_message_return(ret: Self::ReturnInner, ptr: *mut ()) -> Return;
+                    }
+                    pub trait MsgSend<Receiver, Return> {
+                        fn send_message<A: ConvertArguments<Inner>, Inner: EncodeArgs>(receiver: Receiver, args: A) -> Return;
+                    }
+                    impl<Receiver, Return, MethodFamily> MsgSend<Receiver, Return> for MethodFamily
+                    where
+                        MethodFamily: RetainSemantics<Receiver, Return>,
+                    {
+                        fn send_message<A: ConvertArguments<Inner>, Inner: EncodeArgs>(receiver: Receiver, args: A) -> Return {
+                            let ptr = Self::prepare_message_send(receiver);
+                            let (args, _helper) = A::__into_arguments(args);
+                            let ret = MsgReceiver::send_msg(ptr, args);
+                            Self::convert_message_return(ret, ptr)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val out =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.objc2sample", "-o", "/crate/out", "/crate/src"),
+                sources = splitSources,
+                dirRoot = "/crate/src",
+                metadataStripPrefix = "/crate/src/",
+                rustKotlinProperties =
+                    RustKotlinProperties(
+                        projectNamespace = "io.github.kotlinmania.objc2sample",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    ),
+            )
+        val runtimeKt = out.entries.first { it.key.endsWith("Runtime.kt") }.value
+        val forwardingKt = out.entries.first { it.key.endsWith("Forwarding.kt") }.value
+        val helperKt = out.entries.first { it.key.endsWith("Helper.kt") }.value
+        val msgSendKt = out.entries.first { it.key.endsWith("MsgSend.kt") }.value
+        assertContains(runtimeKt, "Imp(::objcMsgSend)")
+        assertContains(runtimeKt, "Imp(::objcMsgSendStret)")
+        assertContains(forwardingKt, "public fun <T> RcBox<T>.finish(): ULong where T : Hasher = (this.deref()).finish()")
+        assertContains(forwardingKt, "this.deref() == other.deref()")
+        assertContains(forwardingKt, "this.deref() != other.deref()")
+        assertContains(helperKt, "invokeAFn: (Imp, A) -> R")
+        assertContains(helperKt, "import io.github.kotlinmania.objc2sample.encode.encodeArgsInvoke")
+        assertContains(helperKt, "encodeArgsInvoke")
+        assertFalse(helperKt.contains("Unit.invoke("), "Unit trait witness must use encodeArgsInvoke, not Unit.invoke:\n$helperKt")
+        assertContains(msgSendKt, "import io.github.kotlinmania.objc2sample.runtime.Imp")
+        assertContains(msgSendKt, "invokeInnerFn: (Imp, Inner) -> ReturnInner")
+        assertContains(msgSendKt, "ptr.sendMsg(args1, invokeInnerFn)")
+        assertFalse(msgSendKt.contains("(Any?) -> Any?"), "RetainSemantics send_message witness must infer ReturnInner, not Any?:\n$msgSendKt")
+
+        val onlyHashKt =
+            translateRustSourceToKotlin(
+                recognizeRust(
+                    """
+                    use core::hash::{Hash, Hasher};
+                    pub struct OnlyHash(pub i32);
+                    impl Hash for OnlyHash {
+                        fn hash<H: Hasher>(&self, state: &mut H) {
+                            self.0.hash(state);
+                        }
+                    }
+                    """.trimIndent(),
+                ),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.syn",
+                        projectNamespace = "io.github.kotlinmania.syn",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        externalCrateSymbolPackages =
+                            mapOf("core" to mapOf("Hasher" to listOf("io.github.kotlinmania.rustlang.core.hash"))),
+                    ),
+            )
+        assertFalse(onlyHashKt.contains("core.hash"), "Unused Hasher import when Hash lowers to hashCode() must be pruned:\n$onlyHashKt")
+    }
 }

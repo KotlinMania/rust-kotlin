@@ -154,20 +154,34 @@ internal inline fun <R> KotlinJ2KEmitter.withSamHintScope(
     }
 }
 
+internal fun KotlinJ2KEmitter.renderImplSelfTypeForInspection(
+    impl: Item.Impl,
+    selfTypeName: String? = null,
+): String =
+    withSignatureInspectionDefScope {
+        withGenericParamScope(impl.generics) {
+            renderType(impl.selfType, selfTypeName)
+        }
+    }
+
 internal inline fun <R> KotlinJ2KEmitter.withBoundedTypeScope(
     boundedType: String?,
     suppressAssocs: Boolean = suppressTraitAssocPlaceholders,
+    allowStarSelfProjection: Boolean = this.allowStarSelfProjection,
     block: () -> R,
 ): R {
     val prevBounded = currentBoundedTypeName
     val prevSuppress = suppressTraitAssocPlaceholders
+    val prevAllowStarSelf = this.allowStarSelfProjection
     currentBoundedTypeName = boundedType
     suppressTraitAssocPlaceholders = suppressAssocs
+    this.allowStarSelfProjection = allowStarSelfProjection
     return try {
         block()
     } finally {
         currentBoundedTypeName = prevBounded
         suppressTraitAssocPlaceholders = prevSuppress
+        this.allowStarSelfProjection = prevAllowStarSelf
     }
 }
 

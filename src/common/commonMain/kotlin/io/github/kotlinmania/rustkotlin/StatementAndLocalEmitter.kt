@@ -1362,7 +1362,22 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                     val pIdent = extractRawParamIdent(patElems[idx]) ?: continue
                     val ktName = scopeBuilder.resolveLocalKotlinName(pIdent) ?: rustValueIdentToKotlin(pIdent)
                     val elemTy = elemTypes[idx].trim()
-                    if (isConcreteTupleElemType(elemTy)) currentTypedLocals = currentTypedLocals + (ktName to elemTy)
+                    if (isConcreteTupleElemType(elemTy)) {
+                        currentTypedLocals = currentTypedLocals + (ktName to elemTy)
+                        if (elemTy.all { it.isLetterOrDigit() || it == '_' }) {
+                            currentSourceParameterTypes =
+                                currentSourceParameterTypes + (
+                                    ktName to
+                                        SynType.Path(
+                                            null,
+                                            Path.from(
+                                                io.github.kotlinmania.procmacro2.Ident
+                                                    .new(elemTy, Span.callSite()),
+                                            ),
+                                        )
+                                )
+                        }
+                    }
                 }
             }
         }

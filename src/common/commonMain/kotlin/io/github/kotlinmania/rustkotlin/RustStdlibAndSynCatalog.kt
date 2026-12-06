@@ -267,6 +267,8 @@ private class KDocSpacingRewriter(
     }
 }
 
+internal val CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS: Set<String> =
+    setOf("Hasher", "DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap")
 internal val STDLIB_ERASED_OR_BUILTIN_IMPORTS: Set<String>
     get() = activeRules().unionWords("fmtTraitNames", "rustStdImplicitSupertraitsExtra", "stdlibErasedOrBuiltinImportsExtra")
 internal val KNOWN_SELF_PARAMETERIZED_TRAITS: Set<String>

@@ -302,7 +302,7 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
         val rawTrait = path.lastIdentText() ?: continue
         if (rawTrait in IGNORED_TRAIT_BOUNDS || isImplicitStdlibSupertraitPath(path)) continue
         val rendered =
-            withBoundedTypeScope(boundedType = selfTypeWithGenerics, suppressAssocs = true) {
+            withBoundedTypeScope(boundedType = selfTypeWithGenerics, suppressAssocs = true, allowStarSelfProjection = false) {
                 renderPathAsType(path, selfTypeName = selfTypeWithGenerics)
             }
         val baseIface = rendered.headKotlinTypePath()
@@ -442,10 +442,18 @@ private class ImplBlockMemberEmitter(
                                         else -> null
                                     }
                                 }.toSet()
+                        val mentionsSelf =
+                            synNodeMentionsRawIdent("Self") { v ->
+                                v.visitType(implItem.ty)
+                                v.visitExpr(implItem.expr)
+                            }
                         val referencesImplGeneric =
                             implGenericRawNames.isNotEmpty() &&
                                 implGenericRawNames.any { rawName ->
                                     synNodeMentionsRawIdent(rawName) { v ->
+                                        if (mentionsSelf) {
+                                            emitter.currentStandaloneImplSelfSynType?.let { v.visitType(it) }
+                                        }
                                         v.visitType(implItem.ty)
                                         v.visitExpr(implItem.expr)
                                     }
@@ -1182,9 +1190,11 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             withBoundedTypeScope(boundedType = memberSelfType) {
                 val superList = item.supertraits.toList()
                 val baseSuperBounds =
-                    superList
-                        .mapNotNull { renderTypeParamBound(it, selfTypeName = memberSelfType) }
-                        .distinctBy { it.simpleKotlinTypeName() }
+                    withBoundedTypeScope(boundedType = memberSelfType, allowStarSelfProjection = false) {
+                        superList
+                            .mapNotNull { renderTypeParamBound(it, selfTypeName = memberSelfType) }
+                            .distinctBy { it.simpleKotlinTypeName() }
+                    }
                 val hasOrderingSuperBound =
                     selfParamName != null &&
                         traitName !in setOf("PartialOrd", "Ord", "PartialEq", "Eq") &&
@@ -1757,6 +1767,7 @@ private fun KotlinJ2KEmitter.appendSyntheticCoreTraitBridges(
 }
 
 internal inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: () -> R): R {
+    val prevInSigInspection = inSignatureInspectionDefScope
     val prevCompTyped = currentTypedLocals
     val prevCompSourceParams = currentSourceParameterTypes
     val prevCompIntoParams = currentIntoSubstitutedParams
@@ -1764,11 +1775,13 @@ internal inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: 
     val prevCompNullable = currentNullableLocals
     val prevCompMutList = currentMutableListLocals
     val prevCompNumKinds = currentFunctionParamNumericKinds
+    inSignatureInspectionDefScope = true
     scopeBuilder.enterDef()
     return try {
         block()
     } finally {
         scopeBuilder.exitDef()
+        inSignatureInspectionDefScope = prevInSigInspection
         currentTypedLocals = prevCompTyped
         currentSourceParameterTypes = prevCompSourceParams
         currentIntoSubstitutedParams = prevCompIntoParams

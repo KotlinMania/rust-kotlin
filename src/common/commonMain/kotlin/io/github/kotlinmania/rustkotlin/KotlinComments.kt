@@ -972,6 +972,17 @@ internal class ProseVocabularySanitizer(
         var i = 0
         while (i < len) {
             val ch = source[i]
+            if (ch == '$' &&
+                i + 1 < len &&
+                (
+                    source.regionMatches(i + 1, "crate::", 0, 7) ||
+                        source.regionMatches(i + 1, "self::", 0, 6) ||
+                        source.regionMatches(i + 1, "super::", 0, 7)
+                )
+            ) {
+                i++
+                continue
+            }
             if (ch == '(' && source.regionMatches(i, "(from impl", 0, 10, ignoreCase = true)) {
                 val afterWord = i + 10
                 val isBoundary = afterWord >= len || !source[afterWord].isLetterOrDigit()
@@ -1231,11 +1242,21 @@ private class CommentRustTokenEmitter(
                     }
                     parts += if (raw.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(raw) else rustValueIdentToKotlin(raw)
                 }
-                is TokenTree.Punct ->
+                is TokenTree.Punct -> {
                     if (isDoubleColonAt(i)) {
                         i += 2
                         continue
                     }
+                    if (trees[i].toString() == "$" &&
+                        parts.isEmpty() &&
+                        i + 3 < size &&
+                        cleanIdentAt(i + 1) in setOf("crate", "self", "super") &&
+                        isDoubleColonAt(i + 2)
+                    ) {
+                        i += 4
+                        continue
+                    }
+                }
                 is TokenTree.Group, is TokenTree.Literal -> {}
             }
             i++
