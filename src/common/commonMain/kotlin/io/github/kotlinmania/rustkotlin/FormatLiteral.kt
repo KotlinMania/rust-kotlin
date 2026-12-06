@@ -195,11 +195,11 @@ private fun formatPlusConcatPiece(
     isFirst: Boolean,
 ): String {
     val trimmed = expr.trim()
-    if (isPlainKotlinStringLiteral(trimmed) || isSimpleKotlinIdentifier(trimmed)) {
+    if (isPlainKotlinStringLiteral(trimmed)) {
         return trimmed
     }
     if (!isFirst || isObviouslyStringTypedKotlinExpr(trimmed)) {
-        return "($trimmed)"
+        return if (isSimpleKotlinIdentifier(trimmed)) trimmed else "($trimmed)"
     }
     return "($trimmed).toString()"
 }

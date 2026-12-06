@@ -404,6 +404,7 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(warningsKt, "val (size, _) = h")
         assertFalse(warningsKt.contains("val (size, _) = h as Helper.BitField<E>"), warningsKt)
         // 3. No redundant conversions
+        assertContains(warningsKt, "val msg = \"a \" + x + \" b \" + \"CFRelease\" + \" c \" + ((opt ?: \"\"))")
         assertFalse(warningsKt.contains("(\"CFRelease\").toString()"), warningsKt)
         assertFalse(warningsKt.contains("(opt ?: \"\").toString()"), warningsKt)
         assertFalse(warningsKt.contains("val s = name.toString()"), warningsKt)
