@@ -1548,7 +1548,7 @@ internal fun KotlinJ2KEmitter.isDeclaredInCurrentFileOrCrate(rawName: String): B
         rustTypeIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
 
 private val STDLIB_AUTO_IMPORT_EXT_SYMBOLS: Set<String> =
-    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned", "Hasher", "Write", "Seek")
+    KotlinCodeTokenIndex.ATOMIC_TYPE_IDENT_NAMES + setOf("AsRef", "AsMut", "Borrow", "BorrowMut", "ToOwned", "Hasher", "Write", "Seek", "Read", "Extend")
 
 internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String) {
     if (headerContext.rawAbiMode || ktName in inspector.declaredTypeNames || ktName in importedSimpleNameToPkg) return

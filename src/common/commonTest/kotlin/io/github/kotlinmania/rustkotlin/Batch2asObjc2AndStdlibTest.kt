@@ -40,6 +40,18 @@ class Batch2asObjc2AndStdlibTest {
                 }
             }
             """.trimIndent()
+        val forwardingNoUseRs =
+            """
+            pub struct RetainedNoUse<T>(*mut T);
+            impl<T> RetainedNoUse<T> {
+                pub fn deref(&self) -> &T { loop {} }
+            }
+            impl<A, T: Extend<A>> Extend<A> for RetainedNoUse<T> {
+                fn extend<I: IntoIterator<Item = A>>(&mut self, iter: I) {
+                    self.deref().extend(iter);
+                }
+            }
+            """.trimIndent()
         val appleRs =
             """
             use std::env;
@@ -82,9 +94,12 @@ class Batch2asObjc2AndStdlibTest {
                 externalCrateFnReturnTypes = mapOf("io.github.kotlinmania.rustlang.std.env.varOs" to "OsString?"),
             )
         val fwdKt = translateRustSourceToKotlin(recognizeRust(forwardingRs), header)
+        val fwdNoUseKt = translateRustSourceToKotlin(recognizeRust(forwardingNoUseRs), header)
         val appleKt = translateRustSourceToKotlin(recognizeRust(appleRs), header)
         assertContains(fwdKt, "import io.github.kotlinmania.rustlang.core.iter.traits.collect.Extend")
         assertContains(fwdKt, "T : Extend<A>")
+        assertContains(fwdNoUseKt, "import io.github.kotlinmania.rustlang.core.iter.traits.collect.Extend")
+        assertContains(fwdNoUseKt, "T : Extend<A>")
         assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.env.varOs")
         assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.fs.read")
         assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.path.PathBuf")
@@ -212,5 +227,61 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(ivarsKt, "import io.github.kotlinmania.sample.mi.imp")
         assertContains(ivarsKt, ".imp()")
         assertContains(ivarsKt, "<Unit>(")
+    }
+
+    @Test
+    fun nominalTraitLiftedAssocsKeptAndWitnessImportsPreferTraitSubpackage() {
+        val nominalRs =
+            """
+            pub trait DefinedClass {
+                type Ivars;
+                type Super;
+            }
+            pub fn drop_flag_offset<T: DefinedClass>() -> usize {
+                0
+            }
+            pub fn register<T: DefinedClass>() -> usize {
+                drop_flag_offset::<T>()
+            }
+            """.trimIndent()
+        val ffiRs = "pub struct Imp;"
+        val miRs =
+            """
+            pub struct Imp;
+            pub trait MethodImplementation {
+                type Callee;
+                fn __imp(self) -> Imp;
+            }
+            impl<T> MethodImplementation for unsafe extern "C" fn(T) {
+                type Callee = T;
+                fn __imp(self) -> Imp {
+                    let _ = self;
+                    Imp
+                }
+            }
+            """.trimIndent()
+        val builderRs =
+            """
+            use crate::runtime::mi::MethodImplementation;
+            pub fn add_method<T, F: MethodImplementation<Callee = T>>(func: F) {
+                let _ = func.__imp();
+            }
+            """.trimIndent()
+        val out =
+            runSplitObjc2Like(
+                mapOf(
+                    "/crate/src/nominal.rs" to nominalRs,
+                    "/crate/src/ffi.rs" to ffiRs,
+                    "/crate/src/runtime/mi.rs" to miRs,
+                    "/crate/src/builder.rs" to builderRs,
+                ),
+            )
+        val nominalKt = out.entries.first { it.key.endsWith("Nominal.kt") }.value
+        val builderKt = out.entries.first { it.key.endsWith("Builder.kt") }.value
+
+        assertContains(nominalKt, "fun <Ivars, Super, T : DefinedClass<Ivars, Super>> dropFlagOffset")
+        assertContains(nominalKt, "dropFlagOffset<Ivars, Super, T>()")
+        assertContains(builderKt, "import io.github.kotlinmania.sample.runtime.mi.Imp")
+        assertContains(builderKt, "impFFn: (F) -> Imp")
     }
 }
