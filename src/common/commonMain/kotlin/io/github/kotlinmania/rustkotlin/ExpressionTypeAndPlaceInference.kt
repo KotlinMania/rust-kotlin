@@ -717,6 +717,18 @@ private class ExprTypeInferenceEngine(
             }
             return null
         }
+        if (segs.isNotEmpty()) {
+            val lastConstRaw = segs.last().cleanIdent()
+            if (lastConstRaw !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(lastConstRaw)) {
+                val traitHint =
+                    expr.qself?.let { qs ->
+                        if (qs.position > 0) segs.getOrNull(qs.position - 1)?.cleanIdent() else null
+                    }
+                emitter.findBlanketTraitConstSpec(traitHint, lastConstRaw)?.let { spec ->
+                    return emitter.renderType(spec.implConst.ty, selfTypeName)
+                }
+            }
+        }
         if (expr.qself == null && segs.size >= 2) {
             val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
             val lastRaw = segs.last().cleanIdent()
@@ -1897,8 +1909,20 @@ private class ExprTypeInferenceEngine(
     private fun inferPathNumericKind(expr: Expr.Path): NumericKind? {
         emitter.resolvePrimitiveAssociatedConstKind(expr.path, expr.qself, selfTypeName)?.let { return it }
         if (!hasOnlyIgnoredPathPrefixes(expr)) {
+            val segs = expr.path.segments.toList()
+            if (segs.isNotEmpty()) {
+                val lastConstRaw = segs.last().cleanIdent()
+                if (lastConstRaw !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(lastConstRaw)) {
+                    val traitHint =
+                        expr.qself?.let { qs ->
+                            if (qs.position > 0) segs.getOrNull(qs.position - 1)?.cleanIdent() else null
+                        }
+                    emitter.findBlanketTraitConstSpec(traitHint, lastConstRaw)?.let { spec ->
+                        return emitter.resolveNumericKind(emitter.renderType(spec.implConst.ty, selfTypeName))
+                    }
+                }
+            }
             if (expr.qself == null) {
-                val segs = expr.path.segments.toList()
                 if (segs.size >= 2) {
                     val penultRaw = segs[segs.lastIndex - 1].cleanIdent()
                     val lastRaw = segs.last().cleanIdent()
@@ -2607,10 +2631,16 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
             penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
             penultRaw.isNotEmpty() && penultRaw.first().isUpperCase() -> rustTypeIdentToKotlin(penultRaw)
             else -> null
-        } ?: return null
-    val (_, sig) = resolveMethodSignatureForOwner(ownerKt, methodKt) ?: return null
-    val typedIdx = if (sig.hasSelfReceiver()) argIdx - 1 else argIdx
-    return if (typedIdx >= 0) sig.typedParamSynTypeAt(typedIdx) else null
+        }
+    if (ownerKt != null) {
+        val (_, sig) = resolveMethodSignatureForOwner(ownerKt, methodKt) ?: return null
+        val typedIdx = if (sig.hasSelfReceiver()) argIdx - 1 else argIdx
+        return if (typedIdx >= 0) sig.typedParamSynTypeAt(typedIdx) else null
+    }
+    return CrateFnAstRegistry
+        .lookupTopFn(headerContext.crateFnAstRegistryKey, segs.last().cleanIdent())
+        ?.sig
+        ?.typedParamSynTypeAt(argIdx)
 }
 
 internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(

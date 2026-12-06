@@ -166,7 +166,9 @@ private fun KotlinJ2KEmitter.renderRuleDrivenMessageSend(
             val labelText = flattenSelectorTokens(labelTokens).trim()
             selectorBuilder.append(labelText).append(':')
             val valTokens = argTrees.subList(colonIdx + 1, argTrees.size)
-            if (valTokens.isNotEmpty()) {
+            val isUnderscorePlaceholder =
+                valTokens.singleOrNull()?.let { it is TokenTree.Ident && it.value.toString() == "_" } == true
+            if (valTokens.isNotEmpty() && !isUnderscorePlaceholder) {
                 val savedExpected = currentExpectedParseTargetType
                 currentExpectedParseTargetType = null
                 renderedArgs +=

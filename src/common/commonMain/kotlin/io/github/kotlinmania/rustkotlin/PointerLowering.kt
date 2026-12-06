@@ -14,10 +14,13 @@ import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.LitInt
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.NamedArg
+import io.github.kotlinmania.syn.NamedArgList
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.Safety
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.SynTypeList
@@ -1409,8 +1412,35 @@ private class SourceAstTypeInferrer(
         val source = unwrapExprParens(expression)
         if (source is Expr.Path && source.qself == null && source.path.segments.size == 1) {
             val raw = source.path.lastIdentText().orEmpty()
-            val local = emitter.scopeBuilder.resolveLocalKotlinName(raw.removePrefix("r#")) ?: rustValueIdentToKotlin(raw)
+            val cleanRaw = raw.removePrefix("r#")
+            val local = emitter.scopeBuilder.resolveLocalKotlinName(cleanRaw) ?: rustValueIdentToKotlin(raw)
             emitter.currentSourceParameterTypes[local]?.let { return it }
+            val matchingFn =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Fn>()
+                    .firstOrNull { !itemHasDocOnlyCfg(it) && it.sig.cleanFnName() == cleanRaw }
+                    ?: emitter.sameFileUniqueTopFn(cleanRaw)
+            if (matchingFn != null && !matchingFn.sig.hasSelfReceiver()) {
+                val fnArgs =
+                    NamedArgList().apply {
+                        matchingFn.sig.inputs
+                            .toList()
+                            .filterIsInstance<FnArg.Typed>()
+                            .forEach { arg ->
+                                push(NamedArg(emptyList(), null, arg.patType.ty)) { Comma.default() }
+                            }
+                    }
+                return SynType.FnPtr(
+                    lifetimes = null,
+                    unsafety = (matchingFn.sig.safety as? Safety.Unsafe)?.token,
+                    abi = matchingFn.sig.abi,
+                    fnToken = matchingFn.sig.fnToken,
+                    parenToken = matchingFn.sig.parenToken,
+                    inputs = fnArgs,
+                    variadic = null,
+                    output = matchingFn.sig.output,
+                )
+            }
         }
         val block =
             when (source) {

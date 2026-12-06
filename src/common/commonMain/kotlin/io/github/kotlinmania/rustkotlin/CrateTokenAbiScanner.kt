@@ -41,6 +41,7 @@ internal data class CrateFnAstSnapshot(
     val topFnsByRawName: Map<String, Item.Fn> = emptyMap(),
     val implMethodsByOwnerAndRawName: Map<Pair<String, String>, Triple<Signature, Block, Generics>> = emptyMap(),
     val blanketTraitConsts: List<Pair<String, BlanketTraitConstSpec>> = emptyList(),
+    val blanketTraitDefaultFns: List<BlanketTraitDefaultFnSpec> = emptyList(),
 )
 
 internal object CrateFnAstRegistry {
@@ -52,7 +53,8 @@ internal object CrateFnAstRegistry {
     ) {
         if (snapshot.topFnsByRawName.isNotEmpty() ||
             snapshot.implMethodsByOwnerAndRawName.isNotEmpty() ||
-            snapshot.blanketTraitConsts.isNotEmpty()
+            snapshot.blanketTraitConsts.isNotEmpty() ||
+            snapshot.blanketTraitDefaultFns.isNotEmpty()
         ) {
             registry.put(key, snapshot)
         }
@@ -80,6 +82,15 @@ internal object CrateFnAstRegistry {
         return list.firstOrNull { (_, spec) ->
             spec.constRaw == constRaw && (traitKtOrNull == null || spec.traitKt == traitKtOrNull)
         }
+    }
+
+    fun lookupBlanketTraitDefaultFns(
+        key: String?,
+        ktFn: String,
+        valueArity: Int,
+    ): List<BlanketTraitDefaultFnSpec> {
+        val list = if (key == null) return emptyList() else registry[key]?.blanketTraitDefaultFns.orEmpty()
+        return list.filter { it.ktFn == ktFn && it.valueArity == valueArity }
     }
 }
 
@@ -537,6 +548,7 @@ private class CrateAbiSessionScanner(
     private val crateTopFnAstCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
+    private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
     private val nonBlanketTraitImplNames = linkedSetOf<String>()
 
     private val cfgProfile = TranslationSession.cfgTargetProfile
@@ -605,18 +617,28 @@ private class CrateAbiSessionScanner(
         val uniqueImplMethods = crateImplMethodAstCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val pureBlanketTraitConsts = crateBlanketTraitConsts.filter { (_, spec) -> spec.traitKt !in nonBlanketTraitImplNames }
         val fnAstRegistryKey =
-            if (uniqueTopFns.isNotEmpty() || uniqueImplMethods.isNotEmpty() || pureBlanketTraitConsts.isNotEmpty()) {
+            if (uniqueTopFns.isNotEmpty() ||
+                uniqueImplMethods.isNotEmpty() ||
+                pureBlanketTraitConsts.isNotEmpty() ||
+                crateBlanketTraitDefaultFns.isNotEmpty()
+            ) {
                 val fnKeyNames =
                     (
                         uniqueTopFns.keys +
                             uniqueImplMethods.keys.map { "${it.first}.${it.second}" } +
-                            pureBlanketTraitConsts.map { "${it.first}:${it.second.helperFnName}" }
+                            pureBlanketTraitConsts.map { "${it.first}:${it.second.helperFnName}" } +
+                            crateBlanketTraitDefaultFns.map { "${it.sourceSubpkg.orEmpty()}:${it.helperFnName}#${it.valueArity}" }
                     ).sorted()
                         .joinToString(",")
                 val key = "crate-fns:${normalizedSources.size}:$fnKeyNames:$cfgProfile:${traitRegistryKey.orEmpty()}"
                 CrateFnAstRegistry.register(
                     key,
-                    CrateFnAstSnapshot(uniqueTopFns, uniqueImplMethods, pureBlanketTraitConsts),
+                    CrateFnAstSnapshot(
+                        uniqueTopFns,
+                        uniqueImplMethods,
+                        pureBlanketTraitConsts,
+                        crateBlanketTraitDefaultFns.toList(),
+                    ),
                 )
                 key
             } else {
@@ -1224,11 +1246,17 @@ private class CrateAbiSessionScanner(
             mapped
                 ?.trim()
                 ?.takeIf { ty ->
+                    val cleanNoOpt = ty.removeSuffix("?").trim()
                     val isPrimitiveSliceList =
                         (ty.startsWith("List<") || ty.startsWith("MutableList<")) &&
                             ty.endsWith(">") &&
                             ty.substringAfter('<').substringBeforeLast('>').trim() in PRIMITIVE_SLICE_LIST_ELEMS
+                    val isSimpleTuple =
+                        ((cleanNoOpt.startsWith("Pair<") || cleanNoOpt.startsWith("Triple<")) && cleanNoOpt.endsWith(">")) &&
+                            '*' !in cleanNoOpt &&
+                            '(' !in cleanNoOpt
                     isPrimitiveSliceList ||
+                        isSimpleTuple ||
                         (
                             ty.isNotEmpty() &&
                                 '<' !in ty &&
@@ -1353,7 +1381,9 @@ private class CrateAbiSessionScanner(
                 ) {
                     "Self" to null
                 } else {
-                    resolveAssocTargetSpec(assoc.ty, curSubpkg) ?: continue
+                    val candidate = resolveAssocTargetSpec(assoc.ty, curSubpkg) ?: continue
+                    if (candidate.first in implTpNames) continue
+                    candidate
                 }
             for (selfKey in selfKeys) {
                 traitImplAssocTypeTargets.getOrPut("$traitKt::$selfKey::$assocKt") { resolvedTarget }
@@ -2259,6 +2289,31 @@ private class CrateAbiSessionScanner(
                             if (blanketSelfTpKt == null && blanketTraitKt.isNotEmpty()) {
                                 nonBlanketTraitImplNames += blanketTraitKt
                             } else if (blanketSelfTpKt != null && blanketTraitKt.isNotEmpty()) {
+                                if (item.items.isEmpty()) {
+                                    val traitDecl =
+                                        declaredTraitAsts["$curSubpkg.$blanketTraitKt"]
+                                            ?: declaredTraitAsts[blanketTraitKt]
+                                    if (traitDecl != null) {
+                                        for (tItem in traitDecl.items) {
+                                            if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
+                                            if (tItem.sig.hasSelfReceiver()) continue
+                                            val defaultBlk = tItem.default ?: continue
+                                            val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                                            crateBlanketTraitDefaultFns +=
+                                                BlanketTraitDefaultFnSpec(
+                                                    traitKt = blanketTraitKt,
+                                                    rawFn = tItem.sig.cleanFnName(),
+                                                    ktFn = ktFn,
+                                                    helperFnName = blanketTraitDefaultFnHelperName(blanketTraitKt, ktFn),
+                                                    selfTypeParamKt = blanketSelfTpKt,
+                                                    valueArity = tItem.sig.inputs.count { it is FnArg.Typed },
+                                                    sig = rewriteBlanketDefaultTraitFnSig(tItem.sig, blanketSelfTpKt),
+                                                    block = defaultBlk,
+                                                    sourceSubpkg = curSubpkg,
+                                                )
+                                        }
+                                    }
+                                }
                                 for (member in item.items) {
                                     if (member is ImplItem.Const && !implItemHasDocOnlyCfg(member)) {
                                         val memberRaw = member.ident.cleanIdent()

@@ -22,6 +22,7 @@ import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.parse2
@@ -1914,7 +1915,8 @@ private class ExprPathResolutionEmitter(
             val remSegs = allSegs.drop(qself.position)
             if (traitSegs.isNotEmpty() && remSegs.size == 1 && !emitter.isScreamingSnakeIdent(remSegs[0].cleanIdent())) {
                 val traitKt = rustTypeIdentToKotlin(traitSegs.last().ident.toString())
-                val selfDesc = emitter.describeSynTypeForDisambiguation(qself.ty)
+                val resolvedMethodFamily = resolveMethodFamilyQSelfDisambigName(qself.ty)
+                val selfDesc = resolvedMethodFamily ?: emitter.describeSynTypeForDisambiguation(qself.ty)
                 val fnKt = rustFunctionIdentToKotlin(remSegs[0].ident.toString())
                 val isSameFileStandalone = (traitKt to selfDesc) in emitter.standaloneTraitImplKeys
                 val crossSubpkg = emitter.headerContext.crateStandaloneTraitImplSubpackages[traitKt to selfDesc]
@@ -1941,7 +1943,7 @@ private class ExprPathResolutionEmitter(
                             }
                         val synthTraitPath = Path(leadingColon = path.leadingColon, segments = synthSegments)
                         val fnName =
-                            if (matchedSelfDesc == selfDesc) {
+                            if (resolvedMethodFamily == null && matchedSelfDesc == selfDesc) {
                                 emitter.disambiguateReceiverlessTraitImplFnName(synthTraitPath, fnKt, qself.ty)
                             } else {
                                 "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}$matchedSelfDesc"
@@ -2899,12 +2901,19 @@ private class ExprPathResolutionEmitter(
             ownerKt.isNotEmpty() &&
                 (ownerKt in inspector.declaredTraitsByName || ownerKt in headerContext.crateTraitSupertraits || ownerKt.endsWith("Ext"))
         if (isTraitOwner) return "{ $ownerPath.$methodKt(it) }"
+        val matchedMethodSig =
+            emitter.sameFileUniqueMethodWitnessTarget(ownerKt, methodKt)?.first
+                ?: emitter.resolveMethodSignatureForOwner(ownerKt, baseMethodKt)?.second
+        val takesExtraTypedParams = matchedMethodSig?.inputs?.any { it is FnArg.Typed } == true
         val isInstanceMethodRef =
-            (
-                baseMethodKt in inspector.instanceMethodsByType[ownerKt].orEmpty() &&
-                    baseMethodKt !in inspector.companionMethodsByType[ownerKt].orEmpty()
-            ) ||
-                (baseMethodKt in VALUE_POS_INSTANCE_CONV_METHODS && ownerKt !in inspector.declaredTypeNames)
+            !takesExtraTypedParams &&
+                (
+                    (
+                        baseMethodKt in inspector.instanceMethodsByType[ownerKt].orEmpty() &&
+                            baseMethodKt !in inspector.companionMethodsByType[ownerKt].orEmpty()
+                    ) ||
+                        (baseMethodKt in VALUE_POS_INSTANCE_CONV_METHODS && ownerKt !in inspector.declaredTypeNames)
+                )
         if (isInstanceMethodRef) return "{ it.$methodKt() }"
         if ('<' in methodKt) return "{ $ownerPath.$methodKt(it) }"
         return "$ownerPath::$methodKt"
@@ -2972,6 +2981,88 @@ private class ExprPathResolutionEmitter(
             if (arity == 1) return "{ $ctorRef(it) }"
             val pNames = (0 until arity).joinToString(", ") { "p$it" }
             return "{ $pNames -> $ctorRef($pNames) }"
+        }
+    }
+
+    private fun resolveMethodFamilyQSelfDisambigName(ty: SynType): String? {
+        val pathTy = unwrapSynType(ty) as? SynType.Path ?: return null
+        if (pathTy.qself != null) return null
+        val lastSeg =
+            pathTy.path.segments
+                .toList()
+                .lastOrNull() ?: return null
+        if (lastSeg.cleanIdent() != "MethodFamily") return null
+        val angle = lastSeg.arguments as? PathArguments.AngleBracketed ?: return null
+        val constArg = angle.args.toList().singleOrNull() as? GenericArgument.ConstArg ?: return null
+        var curExpr: Expr? = emitter.unwrapParenOrGroupExpr(constArg.expr)
+        var curMac: Macro? = null
+        while (curExpr is Expr.BlockExpr) {
+            val onlyStmt = curExpr.block.stmts.singleOrNull() ?: break
+            when (onlyStmt) {
+                is Stmt.ExprStmt -> curExpr = emitter.unwrapParenOrGroupExpr(onlyStmt.expr)
+                is Stmt.MacroStmt -> {
+                    curMac = onlyStmt.mac
+                    curExpr = null
+                }
+                else -> break
+            }
+        }
+        val activeMac = curMac ?: (curExpr as? Expr.Macro)?.mac
+        val argExprOrTrees: Pair<Expr?, List<TokenTree>?> =
+            when {
+                curExpr is Expr.Call -> {
+                    val callExpr = curExpr
+                    val calleeIdent = (callExpr.func as? Expr.Path)?.path?.lastCleanIdent()
+                    if (calleeIdent != "method_family") return null
+                    callExpr.args.toList().singleOrNull() to null
+                }
+                activeMac != null -> {
+                    if (activeMac.path.lastCleanIdent() != "method_family") return null
+                    null to activeMac.tokens.clone().toList()
+                }
+                else -> return null
+            }
+        fun flattenTokens(trees: List<TokenTree>): String =
+            buildString {
+                for (tt in trees) {
+                    when (tt) {
+                        is TokenTree.Ident -> append(tt.value.toString().removePrefix("r#"))
+                        is TokenTree.Punct -> append(tt.value.asChar())
+                        is TokenTree.Literal -> append(tt.value.toString())
+                        is TokenTree.Group -> append(flattenTokens(tt.value.stream().toList()))
+                    }
+                }
+            }
+        val selectorText: String =
+            (
+                if (argExprOrTrees.first != null) {
+                    val inner = emitter.unwrapParenOrGroupExpr(argExprOrTrees.first!!)
+                    when {
+                        inner is Expr.Lit -> (inner.lit as? Lit.Str)?.value?.value()
+                        inner is Expr.Macro && inner.mac.path.lastCleanIdent() == "stringify" ->
+                            flattenTokens(
+                                inner.mac.tokens
+                                    .clone()
+                                    .toList(),
+                            )
+                        else -> null
+                    }
+                } else if (argExprOrTrees.second != null) {
+                    flattenTokens(argExprOrTrees.second!!).trim('"')
+                } else {
+                    null
+                }
+            ) ?: return null
+        val stripped = selectorText.trimStart('_')
+        fun inFamily(fam: String): Boolean =
+            stripped.startsWith(fam) && (stripped.length == fam.length || stripped[fam.length] !in 'a'..'z')
+        return when {
+            inFamily("alloc") -> "AllocFamily"
+            inFamily("new") -> "NewFamily"
+            inFamily("init") -> "InitFamily"
+            inFamily("copy") -> "CopyFamily"
+            inFamily("mutableCopy") -> "MutableCopyFamily"
+            else -> "NoneFamily"
         }
     }
 }

@@ -2687,6 +2687,8 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     witnessInspectionMinBackEdgeDepth = Int.MAX_VALUE
     activeWitnessInspectionKeys.add(key)
     activeWitnessInspectionDepth[key] = myDepth
+    val prevActiveTps = activeTypeParamNames
+    val prevTraitAssocNames = currentTraitAssocParamNames
     return try {
         val ownerParams = ownerGenerics?.params?.toList().orEmpty()
         val calleeParams = calleeSig.generics.params.toList()
@@ -2698,6 +2700,9 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
                 ownerWhere = ownerWhere,
                 fnWhere = calleeSig.generics.whereClause,
             )
+        val combinedTpNames = combinedParams.mapNotNull { it.asKotlinTypeParamName() }
+        activeTypeParamNames = prevActiveTps + combinedTpNames + lifted
+        currentTraitAssocParamNames = prevTraitAssocNames + lifted
         val result =
             collectTypeParamWitnessSpecs(
                 sig = calleeSig,
@@ -2717,6 +2722,8 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
         }
         result
     } finally {
+        activeTypeParamNames = prevActiveTps
+        currentTraitAssocParamNames = prevTraitAssocNames
         val childMinBackEdge = witnessInspectionMinBackEdgeDepth
         witnessInspectionMinBackEdgeDepth = minOf(prevMinBackEdge, childMinBackEdge)
         currentTypeParamTraitBounds = prevTypeParamTraitBounds
@@ -3036,6 +3043,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             } else {
                 null
             }
+        val liftedOwnerAssocBinding =
+            if (targetArgSyn == null &&
+                ownerRecvBinding == null &&
+                retInferredBinding == null &&
+                ws.actualTp !in calleeTypeParams &&
+                ws.actualTp !in ownerOnlyTypeParamNames
+            ) {
+                (explicitTypeArgs.map { renderType(it, selfTypeName) } + inferredBindings.values.map { renderType(it, selfTypeName) })
+                    .map { ty ->
+                        val head = ty.headKotlinTypePath()
+                        if (head == "Self") selfTypeName?.headKotlinTypePath().orEmpty() else head
+                    }.filter { it.isNotEmpty() && it !in activeTypeParamNames && it !in calleeTypeParams }
+                    .firstNotNullOfOrNull { ownerCand ->
+                        resolveOwnerAssocTypeForLifting(ownerCand, ws.actualTp, selfTypeName)?.headKotlinTypePath()
+                    }
+            } else {
+                null
+            }
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
         val hasNeverShortCircuitWrapArg =
             ws.rawMethodName in setOf("from_output", "from_residual") &&
@@ -3051,6 +3076,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
                 ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
                 retInferredBinding != null -> retInferredBinding.headKotlinTypePath()
+                liftedOwnerAssocBinding != null -> liftedOwnerAssocBinding
                 else -> ws.actualTp
             }
         val resolvedExpr =
@@ -3058,19 +3084,20 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                 ?: (if (mappedRaw == "Self") currentTypeParamWitnessCalls["Self" to ws.rawMethodName] else null)
                 ?: run {
                     if (mappedRaw == "Self" && (inTraitDefaultMethodBody || selfTypeName != null)) {
+                        val selfPrefix = if (inTraitDefaultMethodBody) "this" else selfTypeName!!.headKotlinTypePath()
                         if (!ws.paramName.endsWith("Fn")) {
-                            "this.${rustConstIdentToKotlin(ws.rawMethodName)}"
+                            "$selfPrefix.${rustConstIdentToKotlin(ws.rawMethodName)}"
                         } else {
                             val ktMethod = rustMethodIdentToKotlin(ws.rawMethodName)
                             val arity = ws.kotlinFnType.substringBefore("->").count { it == ':' }
                             if (arity == 0) {
-                                "{ this.$ktMethod() }"
+                                "{ $selfPrefix.$ktMethod() }"
                             } else {
                                 val params = (0 until arity).map { "wArg$it" }
-                                "{ ${params.joinToString(", ")} -> this.$ktMethod(${params.joinToString(", ")}) }"
+                                "{ ${params.joinToString(", ")} -> $selfPrefix.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
-                    } else if ((targetArgSyn != null || ownerRecvBinding != null || retInferredBinding != null || hasNeverShortCircuitWrapArg) &&
+                    } else if ((targetArgSyn != null || ownerRecvBinding != null || retInferredBinding != null || liftedOwnerAssocBinding != null || hasNeverShortCircuitWrapArg) &&
                         mappedKt.isNotEmpty() &&
                         mappedKt !in activeTypeParamNames
                     ) {
@@ -3571,6 +3598,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     asTopLevelExtension: Boolean = false,
     isCompanionMember: Boolean = false,
     fnBlock: Block? = null,
+    precomputedWitnessSpecs: List<TypeParamWitnessSpec>? = null,
 ): RenderedFunctionSignature? {
     val rawFnName = sig.ident.toString()
     val fnName = rustFunctionIdentToKotlin(rawFnName)
@@ -3607,17 +3635,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     }
     val suppressedWitnessBounds = linkedMapOf<String, MutableSet<String>>()
     val witnessSpecs =
-        collectTypeParamWitnessSpecs(
-            sig = sig,
-            combinedParams = allParamsForWitness,
-            ownerWhere = ownerGenerics?.whereClause,
-            implWhere = if (implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
-            fnWhere = sig.generics.whereClause,
-            block = fnBlock,
-            selfTypeName = selfTypeName,
-            suppressedBoundsOut = suppressedWitnessBounds,
-            extraOrderedTypeParams = (liftedAssocs + currentTraitAssocParamNames).distinct(),
-        )
+        precomputedWitnessSpecs
+            ?: collectTypeParamWitnessSpecs(
+                sig = sig,
+                combinedParams = allParamsForWitness,
+                ownerWhere = ownerGenerics?.whereClause,
+                implWhere = if (implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
+                fnWhere = sig.generics.whereClause,
+                block = fnBlock,
+                selfTypeName = selfTypeName,
+                suppressedBoundsOut = suppressedWitnessBounds,
+                extraOrderedTypeParams = (liftedAssocs + currentTraitAssocParamNames).distinct(),
+            )
     if (suppressedWitnessBounds.isNotEmpty()) currentWitnessedTraitBounds = suppressedWitnessBounds
     if (witnessSpecs.isNotEmpty()) {
         currentTypeParamWitnessCalls =
@@ -3625,6 +3654,9 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 for (ws in witnessSpecs) {
                     put(ws.keyTp to ws.rawMethodName, ws.paramName)
                     put(ws.actualTp to ws.rawMethodName, ws.paramName)
+                    if (selfTypeName != null && ws.actualTp == selfTypeName) {
+                        put("Self" to ws.rawMethodName, ws.paramName)
+                    }
                 }
             }
     }

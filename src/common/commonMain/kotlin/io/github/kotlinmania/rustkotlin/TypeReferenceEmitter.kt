@@ -1681,6 +1681,9 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
                 if (crossMatch != null) break
             }
         }
+        if (crossMatch == null && traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
+            return qselfRendered
+        }
         if (crossMatch == null) {
             for (selfKey in rawSelfKeys) {
                 for (scoped in scopedAbiKeysForRenderedType(selfKey)) {
@@ -1709,9 +1712,6 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
                     targetSimple
                 }
             return appendTraitWildcardsIfGenericTrait(resolved, targetSimple, targetSubpkg)
-        }
-        if (traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
-            return qselfRendered
         }
         assocKt
     } finally {

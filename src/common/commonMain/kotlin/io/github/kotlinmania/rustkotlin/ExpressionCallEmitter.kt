@@ -1,5 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.procmacro2.Ident
+import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
@@ -8,6 +10,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
@@ -290,6 +293,7 @@ internal class CallLoweringContext(
                     CoreIntrinsicLowering.coreIntrinsicCallArguments(expr, selfTypeName, emitter) +
                     emitter.genericFactoryCallArguments(expr, selfTypeName)
             ).joinToString(", ")
+        tryRenderBlanketTraitDefaultStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             when {
                 forwardedWitnesses.isEmpty() -> explicitArgs
@@ -414,6 +418,88 @@ internal class CallLoweringContext(
 
     private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? =
         resolveCalleeParamList(plainCalleeBase, emitter.currentFunctionParamPointerKinds)
+
+    private fun resolveCalleeEnumVariantTupleFieldType(
+        plainCalleeBase: String,
+        argIdx: Int,
+    ): String? {
+        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+        if (isExternalCalleePkg) return null
+        return calleeLookupKeys.firstNotNullOfOrNull { k ->
+            emitter.headerContext.crateEnumVariantTupleFieldTypes[k]
+                ?.getOrNull(argIdx)
+                ?.takeIf { it.isNotEmpty() }
+        }
+    }
+
+    private fun tryRenderBlanketTraitDefaultStaticCall(
+        plainCalleeBase: String,
+        explicitGenericArgs: List<GenericArgument>,
+        renderedArgList: List<String>,
+    ): String? {
+        val fp = plainFuncPath ?: return null
+        if (fp.qself != null || '.' !in plainCalleeBase) return null
+        val dotIdx = plainCalleeBase.lastIndexOf('.')
+        val ownerPart = plainCalleeBase.substring(0, dotIdx).trim()
+        val ktMethod = plainCalleeBase.substring(dotIdx + 1).trim()
+        val ownerSimple = ownerPart.headKotlinTypePath().simpleKotlinTypeName()
+        if (ownerSimple.isEmpty() || ownerSimple.first().isLowerCase()) return null
+        if (ownerSimple in emitter.inspector.declaredTraitsByName ||
+            ownerSimple in emitter.headerContext.crateTraitSupertraits ||
+            ownerSimple in emitter.activeTypeParamNames ||
+            ownerSimple in COMPANION_CAPABLE_VALUE_TYPES
+        ) {
+            return null
+        }
+        val hasDirectOrCompanionFn =
+            ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty() ||
+                emitter.scopedAbiKeysForRenderedType(ownerSimple).any { "$it.$ktMethod" in emitter.headerContext.crateFnReturnTypes } ||
+                "$ownerSimple.$ktMethod" in emitter.headerContext.crateFnReturnTypes ||
+                "$ownerSimple.$ktMethod" in emitter.headerContext.crateCompanionExtensionSubpackages
+        if (hasDirectOrCompanionFn) return null
+        val specs =
+            CrateFnAstRegistry.lookupBlanketTraitDefaultFns(
+                emitter.headerContext.crateFnAstRegistryKey,
+                ktMethod,
+                renderedArgList.size,
+            )
+        if (specs.isEmpty()) return null
+        val matchedSpec =
+            if (specs.size == 1) {
+                specs.single()
+            } else {
+                val threadKindHint = emitter.resolveOwnerAssocTypeForLifting(ownerSimple, "ThreadKind", selfTypeName)?.headKotlinTypePath()
+                specs.firstOrNull { it.traitKt == threadKindHint } ?: specs.first()
+            }
+        val ownerIdentSeg = Path.from(Ident.new(ownerPart.headKotlinTypePath(), Span.callSite()))
+        val ownerSyn = SynType.Path(null, ownerIdentSeg)
+        val extraTypeArgs =
+            explicitGenericArgs
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .map { emitter.renderType(it.type, selfTypeName) }
+        val explicitSyns = listOf(ownerSyn) + explicitGenericArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
+        val forwardedWitnesses =
+            emitter.resolveForwardedWitnessArgsForSignature(
+                calleeSig = matchedSpec.sig,
+                calleeBlock = matchedSpec.block,
+                explicitTypeArgs = explicitSyns,
+                renderedExistingArgs = renderedArgList,
+                selfTypeName = selfTypeName,
+                rawCallArgs = nonUnitArgs,
+                calleeSelfTypeName = matchedSpec.selfTypeParamKt,
+                expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
+            )
+        val helperSym =
+            matchedSpec.sourceSubpkg?.let { sub ->
+                emitter.currentNamespacePrefix()?.let { ns ->
+                    val pkg = if (sub.isEmpty()) ns else "$ns.$sub"
+                    emitter.bindOrQualifyResolvedCrossSymbol("$pkg.${matchedSpec.helperFnName}")
+                }
+            } ?: matchedSpec.helperFnName
+        val allTypeArgs = (listOf(ownerPart) + extraTypeArgs).joinToString(", ")
+        val allCallArgs = (renderedArgList + forwardedWitnesses).joinToString(", ")
+        return "$helperSym<$allTypeArgs>($allCallArgs)"
+    }
 
     private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
@@ -645,6 +731,11 @@ internal class CallLoweringContext(
                     totalArgs = rawArgs.size,
                     selfTypeName = selfTypeName,
                 )
+                ?: resolveCalleeEnumVariantTupleFieldType(calleeShape.basePath, argIdx)
+                ?: expectedParamSimpleType?.takeIf {
+                    val clean = it.removeSuffix("?").trim()
+                    clean.startsWith("Pair<") || clean.startsWith("Triple<")
+                }
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)
                 ?: primBinaryOpTarget
                 ?: containerNewInnerTarget
@@ -987,11 +1078,16 @@ internal class CallLoweringContext(
         val targetSeg =
             when {
                 segs.size == 1 -> segs[0]
-                segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent().firstOrNull()?.isLowerCase() == true -> segs.last()
+                segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent().firstOrNull()?.isUpperCase() != true -> segs.last()
                 else -> null
             }
-        val sameFileFn = targetSeg?.cleanIdent()?.let { emitter.sameFileUniqueTopFn(it) }
-        if (sameFileFn != null) {
+        val rawTargetFn = targetSeg?.cleanIdent()
+        val resolvedFn =
+            rawTargetFn?.let { fnName ->
+                emitter.sameFileUniqueTopFn(fnName)
+                    ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, fnName)
+            }
+        if (resolvedFn != null) {
             val explicitTypeArgs =
                 (targetSeg.arguments as? PathArguments.AngleBracketed)
                     ?.args
@@ -1000,8 +1096,8 @@ internal class CallLoweringContext(
                     ?.map { it.type }
                     .orEmpty()
             return emitter.resolveForwardedWitnessArgsForSignature(
-                calleeSig = sameFileFn.sig,
-                calleeBlock = sameFileFn.block,
+                calleeSig = resolvedFn.sig,
+                calleeBlock = resolvedFn.block,
                 explicitTypeArgs = explicitTypeArgs,
                 renderedExistingArgs = renderedArgList,
                 selfTypeName = selfTypeName,
@@ -2187,8 +2283,12 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
                                 "$ownerSimple.$methodPart" in headerContext.crateCompanionExtensionSubpackages ||
                                 methodPart in setOf("fromBits", "fromU8", "fromU16", "fromU32", "fromU64", "from", "tryFrom", "new", "newUnchecked")
                         )
-                if (isCompanionFn) {
-                    return "{ $ownerPart.$methodPart(it) }"
+                val matchedMethodSig =
+                    sameFileUniqueMethodWitnessTarget(ownerSimple, methodPart)?.first
+                        ?: resolveMethodSignatureForOwner(ownerSimple, methodPart)?.second
+                val takesExtraTypedParams = matchedMethodSig?.inputs?.any { it is FnArg.Typed } == true
+                if (isCompanionFn || takesExtraTypedParams) {
+                    return if (isCompanionFn) "{ $ownerPart.$methodPart(it) }" else renderedArg
                 }
                 if (isInstanceMethod) {
                     return "{ it.$methodPart() }"

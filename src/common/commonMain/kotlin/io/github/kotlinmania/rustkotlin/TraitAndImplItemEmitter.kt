@@ -2286,6 +2286,31 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                     }
                 }
             }
+            if (item.items.isEmpty()) {
+                val blanketSelfParam = blanketTypeParamImplSelfParam(traitPath, item.selfType, item.generics)
+                val traitDecl = if (blanketSelfParam != null) lookupDeclaredTraitAst(standaloneTraitKt, traitPath) else null
+                if (blanketSelfParam != null && traitDecl != null) {
+                    for (tItem in traitDecl.items) {
+                        if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
+                        if (tItem.sig.hasSelfReceiver()) continue
+                        val defaultBlk = tItem.default ?: continue
+                        val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                        val spec =
+                            BlanketTraitDefaultFnSpec(
+                                traitKt = standaloneTraitKt,
+                                rawFn = tItem.sig.cleanFnName(),
+                                ktFn = ktFn,
+                                helperFnName = blanketTraitDefaultFnHelperName(standaloneTraitKt, ktFn),
+                                selfTypeParamKt = blanketSelfParam,
+                                valueArity = tItem.sig.inputs.count { it is FnArg.Typed },
+                                sig = rewriteBlanketDefaultTraitFnSig(tItem.sig, blanketSelfParam),
+                                block = defaultBlk,
+                            )
+                        val renderedHelper = renderBlanketTraitDefaultFnHelper(spec, indent, scopeSignatures, isLocalItem)
+                        if (renderedHelper.isNotBlank()) renderedMembers += renderedHelper
+                    }
+                }
+            }
         }
         if (!isLocalItem && traitPath != null && closureRecv == null) {
             withGenericParamScope(item.generics) {
@@ -2621,6 +2646,42 @@ internal data class BlanketTraitConstSpec(
     val sourceSubpkg: String? = null,
 )
 
+internal data class BlanketTraitDefaultFnSpec(
+    val traitKt: String,
+    val rawFn: String,
+    val ktFn: String,
+    val helperFnName: String,
+    val selfTypeParamKt: String,
+    val valueArity: Int,
+    val sig: Signature,
+    val block: Block,
+    val sourceSubpkg: String? = null,
+)
+
+internal fun blanketTraitDefaultFnHelperName(traitKt: String, ktFn: String): String =
+    "${traitKt.replaceFirstChar { it.lowercaseChar() }}${ktFn.replaceFirstChar { it.uppercaseChar() }}"
+
+internal fun rewriteBlanketDefaultTraitFnSig(
+    sig: Signature,
+    blanketSelfParamKt: String,
+): Signature {
+    val existingNames =
+        sig.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    val newParams =
+        GenericParamList().apply {
+            if (blanketSelfParamKt !in existingNames) {
+                push(GenericParam.TypeParam.from(Ident.new(blanketSelfParamKt, sig.ident.span()))) { Comma.default() }
+            }
+            for (gp in sig.generics.params.toList()) {
+                push(gp) { Comma.default() }
+            }
+        }
+    return sig.copy(generics = sig.generics.copy(params = newParams))
+}
+
 internal fun extractBlanketTypeParamImplSelfParam(
     traitPath: Path?,
     selfType: SynType?,
@@ -2744,6 +2805,50 @@ internal fun KotlinJ2KEmitter.renderBlanketImplConstHelperFn(
                 allowExpressionBody = allowExprBody,
             )
         sb.append("$indent${sigHeader.header} $body").toString()
+    }
+}
+
+private fun KotlinJ2KEmitter.renderBlanketTraitDefaultFnHelper(
+    spec: BlanketTraitDefaultFnSpec,
+    indent: String,
+    scopeSignatures: MutableMap<String, Int>,
+    isLocalItem: Boolean = false,
+): String {
+    val witnessSpecs =
+        inspectCalleeSignatureWitnesses(
+            calleeSig = spec.sig,
+            calleeBlock = spec.block,
+            ownerGenerics = null,
+            calleeSelfTypeName = spec.selfTypeParamKt,
+        )
+    val emittedSig =
+        spec.sig.copy(
+            ident = Ident.new(spec.helperFnName, spec.sig.ident.span()),
+            generics = spec.sig.generics.copy(whereClause = null),
+        )
+    val effectiveVis = if (isLocalItem) "" else "public "
+    return withFunctionRenderScope(sig = emittedSig, selfTypeName = spec.selfTypeParamKt, updateEnclosingFunctionName = false) {
+        val sigHeader =
+            renderFunctionSignatureParts(
+                sig = emittedSig,
+                visPrefix = effectiveVis,
+                openPrefix = "",
+                selfTypeName = spec.selfTypeParamKt,
+                ownerGenerics = null,
+                scopeSignatures = scopeSignatures,
+                isInterfaceMethod = false,
+                fnBlock = spec.block,
+                precomputedWitnessSpecs = witnessSpecs,
+            ) ?: return@withFunctionRenderScope ""
+        val body =
+            renderBlock(
+                spec.block,
+                indent,
+                selfTypeName = spec.selfTypeParamKt,
+                returnType = extractReturnSynType(emittedSig.output),
+                allowExpressionBody = true,
+            )
+        "$indent${sigHeader.header} $body"
     }
 }
 

@@ -1418,6 +1418,27 @@ internal open class RustTypeSliceInspector(
                     )
                 return elemKt?.let { "List<$it>" }
             }
+            groupAt(0, Delimiter.Parenthesis)?.let { parenGrp ->
+                val innerToks = parenGrp.stream().toList()
+                val rawElems = RustTokenCursor(innerToks).splitByTopLevelPunct(',')
+                if (rawElems.size in 2..3) {
+                    val mappedElems =
+                        rawElems.map { elemToks ->
+                            RustTypeSliceInspector(elemToks).mapFieldTypeQuick(
+                                rawAbiMode = rawAbiMode,
+                                selfOwnerKt = selfOwnerKt,
+                                insideExternBlock = insideExternBlock,
+                                numericKinds = numericKinds,
+                                subpkg = subpkg,
+                            ) ?: return@let null
+                        }
+                    return when (mappedElems.size) {
+                        2 -> "Pair<${mappedElems[0]}, ${mappedElems[1]}>"
+                        3 -> "Triple<${mappedElems[0]}, ${mappedElems[1]}, ${mappedElems[2]}>"
+                        else -> null
+                    }
+                }
+            }
         }
         val tailIdx = findPathTailIdentIndex() ?: return null
         if (tailIdx + 1 < size && punctCharAt(tailIdx + 1) != '<') return null

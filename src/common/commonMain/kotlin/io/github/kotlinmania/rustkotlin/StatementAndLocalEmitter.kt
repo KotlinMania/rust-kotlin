@@ -613,6 +613,12 @@ private class BlockEmissionScope(
                 isLastExec &&
                     !returnsValue &&
                     ((stmt is Stmt.ExprStmt && stmt.semiToken == null) || (stmt is Stmt.MacroStmt && stmt.semiToken == null))
+            val backwardLocalTarget =
+                if (!isValueTailExpr && idx + 1 < endIdx && stmt is Stmt.Local) {
+                    inferLocalTargetFromNextTraitReturnStmt(stmt, stmts[idx + 1])
+                } else {
+                    null
+                }
             val rendered =
                 try {
                     if (isValueTailExpr) {
@@ -622,7 +628,7 @@ private class BlockEmissionScope(
                     } else {
                         emitter.currentExpectedNumericKind = null
                         emitter.currentTailExpectsUnitResultOk = false
-                        emitter.currentExpectedParseTargetType = null
+                        emitter.currentExpectedParseTargetType = backwardLocalTarget
                     }
                     emitter.renderStmt(
                         stmt = stmt,
@@ -641,6 +647,50 @@ private class BlockEmissionScope(
                 }
             if (rendered.isNotBlank()) lines += rendered
             idx++
+        }
+    }
+
+    private fun inferLocalTargetFromNextTraitReturnStmt(
+        localStmt: Stmt.Local,
+        nextStmt: Stmt,
+    ): String? {
+        if (localStmt.init == null || localStmt.pat is Pat.TypeAscription) return null
+        val identPat = (emitter.unwrapTransparentPat(localStmt.pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
+        val localRaw = identPat.ident.cleanIdent()
+        val nextExpr =
+            when (nextStmt) {
+                is Stmt.ExprStmt -> nextStmt.expr
+                else -> return null
+            }
+        val call = emitter.unwrapParenOrGroupExpr(nextExpr) as? Expr.Call ?: return null
+        val singleArg =
+            call.args
+                .toList()
+                .singleOrNull()
+                ?.let { emitter.unwrapParenOrGroupExpr(it) } as? Expr.Path ?: return null
+        if (singleArg.qself != null || singleArg.path.singleSegment()?.cleanIdent() != localRaw) return null
+        val funcPath = emitter.unwrapParenOrGroupExpr(call.func) as? Expr.Path ?: return null
+        val qs = funcPath.qself ?: return null
+        val segs = funcPath.path.segments.toList()
+        if (qs.position <= 0 || qs.position >= segs.size) return null
+        val traitSeg = segs[qs.position - 1]
+        val traitRaw = traitSeg.cleanIdent()
+        val fnRaw = segs.last().cleanIdent()
+        val retSyn =
+            when {
+                traitRaw == "MessageReceiveRetained" && fnRaw == "into_return" ->
+                    (traitSeg.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.getOrNull(1)
+                        ?.type
+                traitRaw == "ConvertReturn" && fnRaw == "convert_defined_return" -> qs.ty
+                else -> null
+            } ?: return null
+        if (synTypeContainsInfer(retSyn)) return null
+        return emitter.renderType(retSyn, selfTypeName).trim().takeIf {
+            it.isNotEmpty() && it !in setOf("Unit", "Any", "Any?", "*") && !it.contains("uninferred")
         }
     }
 
@@ -1063,7 +1113,24 @@ internal fun KotlinJ2KEmitter.renderStmt(
                 if (isTailReturn && !hasSemi && !isExplicitControlFlowJump(expr)) {
                     renderTailReturnExpr(expr, indent, selfTypeName)
                 } else {
-                    val rawRendered = renderExpr(expr, indent, selfTypeName)
+                    val savedExpectedTarget = currentExpectedParseTargetType
+                    val externMac =
+                        if (savedExpectedTarget == null &&
+                            (hasSemi || (isLastExecutableStmt && currentEnclosingReturnRenderedType == "Unit"))
+                        ) {
+                            unwrapExternDispatchMacroExpr(expr)
+                        } else {
+                            null
+                        }
+                    if (externMac != null) {
+                        currentExpectedParseTargetType = "Unit"
+                    }
+                    val rawRendered =
+                        try {
+                            renderExpr(expr, indent, selfTypeName)
+                        } finally {
+                            currentExpectedParseTargetType = savedExpectedTarget
+                        }
                     val rendered =
                         if (currentTailExpectsUnitResultOk && !hasSemi && isLastExecutableStmt) {
                             coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName)
@@ -1080,12 +1147,16 @@ internal fun KotlinJ2KEmitter.renderStmt(
             is Stmt.MacroStmt -> {
                 val macName = stmt.mac.path.lastCleanIdent()
                 val savedMacTarget = currentExpectedParseTargetType
-                if (stmt.semiToken == null &&
-                    isTailReturn &&
-                    (macName == "vec" || macName in activeRules().exprExternDispatchMacroRulesByName) &&
-                    currentExpectedParseTargetType == null
-                ) {
-                    currentExpectedParseTargetType = currentEnclosingReturnRenderedType
+                val isDispatchMac = macName in activeRules().exprExternDispatchMacroRulesByName
+                if (currentExpectedParseTargetType == null) {
+                    if (stmt.semiToken == null &&
+                        isTailReturn &&
+                        (macName == "vec" || isDispatchMac)
+                    ) {
+                        currentExpectedParseTargetType = currentEnclosingReturnRenderedType
+                    } else if (stmt.semiToken != null && isDispatchMac) {
+                        currentExpectedParseTargetType = "Unit"
+                    }
                 }
                 val rawRendered =
                     try {
@@ -1388,10 +1459,13 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         return
     }
     val unwrappedLocalPat = pat?.let(this::unwrapTransparentPat)
-    val explicitSynType =
-        (pat as? Pat.TypeAscription)?.ty?.takeUnless { it is SynType.Infer }
-            ?: (unwrappedLocalPat as? Pat.TypeAscription)?.ty?.takeUnless { it is SynType.Infer }
-    val inferredInitSynType = explicitSynType ?: sourceInitializerType(initExpr)
+    val rawExplicitSynType = (pat as? Pat.TypeAscription)?.ty ?: (unwrappedLocalPat as? Pat.TypeAscription)?.ty
+    val inferredInitSynType =
+        if (rawExplicitSynType != null && !synTypeContainsInfer(rawExplicitSynType)) {
+            rawExplicitSynType
+        } else {
+            sourceInitializerType(initExpr) ?: rawExplicitSynType?.takeUnless { it is SynType.Infer }
+        }
     if (inferredInitSynType != null) {
         currentSourceParameterTypes = currentSourceParameterTypes + (patText to inferredInitSynType)
     }
@@ -1785,6 +1859,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             ?: inferredAsRefTarget
             ?: inferredTryIntoTarget
             ?: inferredMatchAssignOptionTarget
+            ?: currentExpectedParseTargetType
 
     if (diverge == null && initExpr is Expr.BlockExpr) {
         val blockStmts = initExpr.block.stmts
@@ -1809,7 +1884,18 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         if (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
             return if ((singleExpr != null && isSideEffectFreeExpr(singleExpr)) || KotlinTokenWalker(renderedBlockRhs.trim()).isSingleSimpleIdentifierOrThis()) "" else "$indent$renderedBlockRhs"
         }
-        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
+        val (patText, rawBlockTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
+        val typeAnnotation =
+            rawBlockTypeAnnotation
+                ?: if (renderedBlockRhs.trim() == "null" &&
+                    !patText.startsWith("(") &&
+                    expectedTarget != null &&
+                    expectedTarget !in setOf("Unit", "Nothing?", "Nothing", "Any?", "Any")
+                ) {
+                    if (expectedTarget.endsWith("?")) expectedTarget else "$expectedTarget?"
+                } else {
+                    null
+                }
         recordLocalInferredType(patText, typeAnnotation, recordedExpr, rawRhsForRecord, selfTypeName, pat = pat)
         recordLocalClosureParamSynTypes(patText, recordedExpr)
         val typeSuffix = if (typeAnnotation != null && !patText.startsWith("(")) ": $typeAnnotation" else ""
@@ -1967,7 +2053,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         rhs = coerceRenderedExprToExpectedPointerType(initExpr, rhs, typeAnnotation, selfTypeName, preInferredArgType = preBindInitType)
     }
     if (rhs == "null" && typeAnnotation == null && !patText.startsWith("(")) {
-        val inferredNullTy = inferExprRenderedType(initExpr, selfTypeName)?.trim()
+        val inferredNullTy =
+            currentExpectedParseTargetType
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it !in setOf("Unit", "Nothing?", "Nothing", "Any?", "Any") }
+                ?: inferExprRenderedType(initExpr, selfTypeName)?.trim()
         if (!inferredNullTy.isNullOrEmpty() && inferredNullTy !in setOf("Nothing?", "Nothing", "Any?", "Any")) {
             typeAnnotation = if (inferredNullTy.endsWith("?")) inferredNullTy else "$inferredNullTy?"
         } else if ((unwrappedInitExpr as? Expr.Macro)?.mac?.path?.lastCleanIdent() == "option_env") {
@@ -3614,3 +3704,53 @@ private fun KotlinJ2KEmitter.inferTryIntoScalarTargetFromRemainingStmts(
     }
     return matchedScalar?.let { "Result<$it, *>" }
 }
+
+private fun KotlinJ2KEmitter.unwrapExternDispatchMacroExpr(expr: Expr): io.github.kotlinmania.syn.Macro? {
+    var cur = unwrapParenOrGroupExpr(expr)
+    while (cur is Expr.Unsafe || (cur is Expr.BlockExpr && cur.label == null && cur.block.stmts.size == 1)) {
+        val block =
+            when (cur) {
+                is Expr.Unsafe -> cur.block
+                else -> (cur as Expr.BlockExpr).block
+            }
+        val onlyStmt = block.stmts.singleOrNull() ?: return null
+        cur =
+            when (onlyStmt) {
+                is Stmt.ExprStmt -> {
+                    if (onlyStmt.semiToken != null) return null
+                    unwrapParenOrGroupExpr(onlyStmt.expr)
+                }
+                is Stmt.MacroStmt -> {
+                    if (onlyStmt.semiToken != null) return null
+                    return onlyStmt.mac.takeIf { it.path.lastCleanIdent() in activeRules().exprExternDispatchMacroRulesByName }
+                }
+                else -> return null
+            }
+    }
+    return (cur as? Expr.Macro)?.mac?.takeIf {
+        it.path.lastCleanIdent() in activeRules().exprExternDispatchMacroRulesByName
+    }
+}
+
+private fun synTypeContainsInfer(ty: SynType): Boolean =
+    when (ty) {
+        is SynType.Infer -> true
+        is SynType.Paren -> synTypeContainsInfer(ty.elem)
+        is SynType.Group -> synTypeContainsInfer(ty.elem)
+        is SynType.Reference -> synTypeContainsInfer(ty.elem)
+        is SynType.Ptr -> synTypeContainsInfer(ty.elem)
+        is SynType.Slice -> synTypeContainsInfer(ty.elem)
+        is SynType.Array -> synTypeContainsInfer(ty.elem)
+        is SynType.Tuple -> ty.elems.toList().any(::synTypeContainsInfer)
+        is SynType.FnPtr ->
+            ty.inputs.toList().any { synTypeContainsInfer(it.ty) } ||
+                (ty.output as? ReturnType.TypeReturn)?.ty?.let(::synTypeContainsInfer) == true
+        is SynType.Path ->
+            ty.path.segments.toList().any { seg ->
+                (seg.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.any { arg -> arg is GenericArgument.TypeArg && synTypeContainsInfer(arg.type) } == true
+            }
+        else -> false
+    }
