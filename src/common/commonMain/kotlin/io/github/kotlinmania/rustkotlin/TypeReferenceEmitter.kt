@@ -1632,55 +1632,86 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
             ?.cleanIdent()
             ?.let(::rustTypeIdentToKotlin)
 
-    if (qselfHead == "Self" || (selfTypeName != null && qselfHead == selfTypeName.headKotlinTypePath())) {
-        currentImplAssocTypes[lastRaw]?.let { return renderType(it, selfTypeName) }
+    val cycleOwner = if (qselfHead == "Self") selfTypeName?.headKotlinTypePath() ?: "Self" else qselfHead
+    val cycleKey = cycleOwner to assocKt
+    if (!activeQSelfAssocResolutions.add(cycleKey)) return assocKt
+    return try {
         val selfSimple = selfTypeName?.headKotlinTypePath()
-        if (selfSimple != null) {
-            inspector.ownerAssocTypes[selfSimple]?.let { map ->
-                (map[assocKt] ?: map[lastRaw])?.let { return renderType(it, qselfRendered) }
+        if (qselfHead == "Self" || (selfSimple != null && qselfHead == selfSimple)) {
+            currentImplAssocTypes[lastRaw]?.let { assocSyn ->
+                val prevAssoc = currentImplAssocTypes
+                currentImplAssocTypes = prevAssoc - lastRaw
+                return try {
+                    renderType(assocSyn, selfTypeName)
+                } finally {
+                    currentImplAssocTypes = prevAssoc
+                }
+            }
+            if (selfSimple != null) {
+                inspector.ownerAssocTypes[selfSimple]?.let { map ->
+                    (map[assocKt] ?: map[lastRaw])?.let { assocSyn ->
+                        val prevAssoc = currentImplAssocTypes
+                        currentImplAssocTypes = emptyMap()
+                        return try {
+                            renderType(assocSyn, if (qselfHead == "Self") selfSimple else qselfRendered)
+                        } finally {
+                            currentImplAssocTypes = prevAssoc
+                        }
+                    }
+                }
             }
         }
-    }
-    inspector.ownerAssocTypes[qselfHead]?.let { map ->
-        (map[assocKt] ?: map[lastRaw])?.let { return renderType(it, qselfRendered) }
-    }
-
-    val rawSelfKeys = buildQSelfLookupKeys(qself.ty, qselfHead)
-    var crossMatch: Pair<String, String?>? = null
-    if (traitKt != null) {
-        for (selfKey in rawSelfKeys) {
-            crossMatch = headerContext.crateTraitImplAssocTypeTargets["$traitKt::$selfKey::$assocKt"]
-            if (crossMatch != null) break
+        inspector.ownerAssocTypes[qselfHead]?.let { map ->
+            (map[assocKt] ?: map[lastRaw])?.let { assocSyn ->
+                val prevAssoc = currentImplAssocTypes
+                currentImplAssocTypes = emptyMap()
+                return try {
+                    renderType(assocSyn, qselfRendered)
+                } finally {
+                    currentImplAssocTypes = prevAssoc
+                }
+            }
         }
-    }
-    if (crossMatch == null) {
-        for (selfKey in rawSelfKeys) {
-            for (scoped in scopedAbiKeysForRenderedType(selfKey)) {
-                crossMatch = headerContext.crateOwnerAssocTypeTargets[scoped]?.get(assocKt)
+
+        val rawSelfKeys = buildQSelfLookupKeys(qself.ty, qselfHead)
+        var crossMatch: Pair<String, String?>? = null
+        if (traitKt != null) {
+            for (selfKey in rawSelfKeys) {
+                crossMatch = headerContext.crateTraitImplAssocTypeTargets["$traitKt::$selfKey::$assocKt"]
                 if (crossMatch != null) break
             }
-            if (crossMatch == null) {
-                crossMatch = headerContext.crateOwnerAssocTypeTargets[selfKey]?.get(assocKt)
-            }
-            if (crossMatch != null) break
         }
-    }
-    if (crossMatch != null) {
-        val (targetSimple, targetSubpkg) = crossMatch
-        if (targetSimple == "Self") return qselfRendered
-        if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
-            val nsPrefix = currentNamespacePrefix()
-            if (nsPrefix != null) {
-                val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
-                return bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+        if (crossMatch == null) {
+            for (selfKey in rawSelfKeys) {
+                for (scoped in scopedAbiKeysForRenderedType(selfKey)) {
+                    crossMatch = headerContext.crateOwnerAssocTypeTargets[scoped]?.get(assocKt)
+                    if (crossMatch != null) break
+                }
+                if (crossMatch == null) {
+                    crossMatch = headerContext.crateOwnerAssocTypeTargets[selfKey]?.get(assocKt)
+                }
+                if (crossMatch != null) break
             }
         }
-        return targetSimple
+        if (crossMatch != null) {
+            val (targetSimple, targetSubpkg) = crossMatch
+            if (targetSimple == "Self") return qselfRendered
+            if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
+                val nsPrefix = currentNamespacePrefix()
+                if (nsPrefix != null) {
+                    val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                    return bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+                }
+            }
+            return targetSimple
+        }
+        if (traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
+            return qselfRendered
+        }
+        assocKt
+    } finally {
+        activeQSelfAssocResolutions.remove(cycleKey)
     }
-    if (traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
-        return qselfRendered
-    }
-    return assocKt
 }
 
 private fun buildQSelfLookupKeys(

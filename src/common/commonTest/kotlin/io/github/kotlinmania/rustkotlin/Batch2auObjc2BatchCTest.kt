@@ -219,4 +219,63 @@ class Batch2auObjc2BatchCTest {
         assertContains(kt, "3u.toUByte()")
         assertContains(kt, "::localCb")
     }
+
+    @Test
+    fun multiLevelSubclassQSelfAssocChainResolvesWithoutStackOverflow() {
+        val rustSrc =
+            """
+            pub struct MainThreadOnly;
+            pub struct AnyThread;
+
+            pub trait ClassType {
+                type Super: ClassType;
+                type ThreadKind;
+                fn check_kind() -> bool;
+            }
+
+            pub trait ValidThreadKind<Kind> {
+                fn check() -> bool;
+            }
+            impl ValidThreadKind<MainThreadOnly> for ThirdClass {
+                fn check() -> bool { true }
+            }
+            impl ValidThreadKind<AnyThread> for ThirdClass {
+                fn check() -> bool { true }
+            }
+
+            pub struct RootClass;
+            impl ClassType for RootClass {
+                type Super = RootClass;
+                type ThreadKind = MainThreadOnly;
+                fn check_kind() -> bool { true }
+            }
+
+            pub struct FirstClass;
+            impl ClassType for FirstClass {
+                type Super = RootClass;
+                type ThreadKind = <<Self as ClassType>::Super as ClassType>::ThreadKind;
+                fn check_kind() -> bool { true }
+            }
+
+            pub struct SecondClass;
+            impl ClassType for SecondClass {
+                type Super = FirstClass;
+                type ThreadKind = <<Self as ClassType>::Super as ClassType>::ThreadKind;
+                fn check_kind() -> bool { true }
+            }
+
+            pub struct ThirdClass;
+            impl ClassType for ThirdClass {
+                type Super = SecondClass;
+                type ThreadKind = <<Self as ClassType>::Super as ClassType>::ThreadKind;
+                fn check_kind() -> bool {
+                    <Self as ValidThreadKind<Self::ThreadKind>>::check()
+                }
+            }
+            """.trimIndent()
+
+        val kt = translateRustSourceToKotlin(recognizeRust(rustSrc))
+        assertContains(kt, "public open class ThirdClass")
+        assertContains(kt, "MainThreadOnly")
+    }
 }

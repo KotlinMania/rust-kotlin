@@ -181,6 +181,7 @@ internal class KotlinJ2KEmitter(
     internal var activeLocalForeignFnRenames: Map<String, String> = emptyMap()
     internal var renamedTypeParamIdentifiers: Map<String, String> = emptyMap()
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
+    internal val activeQSelfAssocResolutions: MutableSet<Pair<String, String>> = hashSetOf()
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
     internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
