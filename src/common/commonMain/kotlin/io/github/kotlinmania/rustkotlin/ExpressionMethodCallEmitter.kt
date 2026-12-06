@@ -2184,7 +2184,7 @@ private object TypeParamWitnessMethodDispatchRule : MethodLoweringRule() {
             emitter.currentTypeParamTraitBounds[recvTy]
                 .orEmpty()
                 .firstNotNullOfOrNull { tr ->
-                    emitter.inspector.declaredTraitsByName[tr]
+                    (emitter.lookupDeclaredTraitAst(tr) ?: emitter.inspector.declaredTraitsByName[tr])
                         ?.items
                         ?.firstOrNull { item -> item is TraitItem.Fn && item.sig.cleanFnName() == ctx.rawMethod }
                         ?.let { item ->

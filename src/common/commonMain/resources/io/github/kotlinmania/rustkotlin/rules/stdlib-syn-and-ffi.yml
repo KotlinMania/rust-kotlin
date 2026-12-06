@@ -31,7 +31,7 @@ fmtTraitNames: "Debug Display Octal LowerHex UpperHex Binary LowerExp UpperExp P
 rustStdImplicitSupertraitsExtra:
   - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop"
   - "Send Sync Unpin UnwindSafe RefUnwindSafe"
-  - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator Extend"
+  - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator"
   - "Index IndexMut Deref DerefMut From TryFrom Into TryInto FromStr"
 
 stdlibTraitSubmodules: "error fmt cmp hash ops convert iter borrow marker panic any clone default"

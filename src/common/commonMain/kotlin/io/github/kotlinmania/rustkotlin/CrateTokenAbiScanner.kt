@@ -112,6 +112,7 @@ internal data class CrateRawAbiMetadata(
     val pointerTraitConstDelegations: Map<String, String> = emptyMap(),
     val instanceMethodKeys: Set<String> = emptySet(),
     val ownerImplementedTraits: Map<String, List<String>> = emptyMap(),
+    val nonNominalOnlyTraits: Set<String> = emptySet(),
     val fnAstRegistryKey: String? = null,
 )
 
@@ -507,6 +508,7 @@ private class CrateAbiSessionScanner(
     private val pointerTraitConstDelegations = linkedMapOf<String, String>()
     private val instanceMethodKeys = linkedSetOf<String>()
     private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
+    private val nonNominalOnlyTraits = linkedSetOf<String>()
     private val crateTopFnAstCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
 
@@ -668,6 +670,7 @@ private class CrateAbiSessionScanner(
             pointerTraitConstDelegations = pointerTraitConstDelegations,
             instanceMethodKeys = instanceMethodKeys,
             ownerImplementedTraits = ownerImplementedTraits.mapValues { (_, traits) -> traits.toList() },
+            nonNominalOnlyTraits = nonNominalOnlyTraits,
             fnAstRegistryKey = fnAstRegistryKey,
         )
     }
@@ -1273,6 +1276,38 @@ private class CrateAbiSessionScanner(
         val ownersByScopedKey = linkedMapOf<String, NominalOwnerMeta>()
         val ownersBySimple = linkedMapOf<String, MutableList<NominalOwnerMeta>>()
         val fileNominalNames = linkedMapOf<Int, MutableSet<String>>()
+        val traitImplSelfTypes = linkedMapOf<String, MutableList<Pair<SynType, Set<String>>>>()
+        val declaredTraitSimpleNamesForImpls = declaredTraitAsts.keys.mapTo(linkedSetOf()) { it.substringAfterLast('.') }
+
+        fun isNonNominalImplSelfType(
+            selfTy: SynType,
+            implTpNames: Set<String>,
+        ): Boolean {
+            var cur = unwrapSynType(selfTy)
+            while (cur is SynType.Reference) {
+                cur = unwrapSynType(cur.elem)
+            }
+            return when (cur) {
+                is SynType.Tuple,
+                is SynType.FnPtr,
+                is SynType.Ptr,
+                is SynType.Slice,
+                is SynType.Array,
+                is SynType.Never,
+                -> true
+                is SynType.Path -> {
+                    if (cur.qself != null) return false
+                    val segs = cur.path.segments.toList()
+                    if (segs.size != 1) return false
+                    val raw = segs[0].cleanIdent()
+                    val kt = rustTypeIdentToKotlin(raw)
+                    if (kt in implTpNames) return true
+                    val isPrimRaw = raw in SCANNER_RUST_TO_SCALAR_KIND || raw in setOf("bool", "char", "str")
+                    isPrimRaw && kt !in ownersBySimple
+                }
+                else -> false
+            }
+        }
 
         fun collectOwners(
             fileIdx: Int,
@@ -1635,6 +1670,15 @@ private class CrateAbiSessionScanner(
 
                         val traitPath = item.traitPath?.path ?: continue
                         val traitRawName = traitPath.lastIdentText() ?: continue
+                        val traitKtForNonNom = traitPath.lastKotlinTypeName()
+                        if (traitKtForNonNom != null) {
+                            val implTpNames =
+                                item.generics.params
+                                    .toList()
+                                    .filterIsInstance<GenericParam.TypeParam>()
+                                    .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                            traitImplSelfTypes.getOrPut(traitKtForNonNom) { mutableListOf() }.add(item.selfType to implTpNames)
+                        }
                         if (traitRawName == "From") {
                             val ownerKt = (item.selfType as? SynType.Path)?.path?.lastKotlinTypeName()
                             val traitLastSeg = traitPath.segments.toList().lastOrNull()
@@ -1809,6 +1853,14 @@ private class CrateAbiSessionScanner(
 
         entries.forEachIndexed { fileIdx, (rootSubpkg, file, splitMods) ->
             collectImpls(fileIdx, file.items, rootSubpkg, splitMods)
+        }
+        for ((traitKt, impls) in traitImplSelfTypes) {
+            if (traitKt in declaredTraitSimpleNamesForImpls &&
+                impls.isNotEmpty() &&
+                impls.all { (selfTy, tpNames) -> isNonNominalImplSelfType(selfTy, tpNames) }
+            ) {
+                nonNominalOnlyTraits += traitKt
+            }
         }
         if (!rawAbiMode && crossFileTraitImpls.isNotEmpty()) {
             for (spec in crossFileTraitImpls.values.flatten().distinct()) {

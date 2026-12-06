@@ -825,7 +825,9 @@ private class CrossModulePathTargetResolver(
             if (coreDecision is BranchDecision.Done) return coreDecision.target
         }
         val nsPrefix = emitter.currentNamespacePrefix()
-        if (scopeBuilder.isImportedModuleInScope(firstRaw)) {
+        if (scopeBuilder.isImportedModuleInScope(firstRaw) ||
+            emitter.isSuppressedStdlibModuleAlias(firstRaw)
+        ) {
             return resolveScopedImportedModuleTarget(firstRaw, rawSegStrings.drop(1), nsPrefix, inTypePosition)
         }
         val navDecision = evaluateSelfOrRelativeNavBranch(rawSegStrings, firstRaw, nsPrefix, inTypePosition)
@@ -870,6 +872,11 @@ private class CrossModulePathTargetResolver(
         if (rawSegStrings.size in 3..4) {
             tryResolveStdlibRcOrArc(firstRaw, secondClean, rawSegStrings[2].removePrefix("r#"))?.let {
                 return it to rawSegStrings.drop(3)
+            }
+        }
+        if (firstRaw == "std" && headerContext.externalCrateSymbolPackages["std"] != null && rawSegStrings.size >= 3) {
+            resolvePeeledImportTarget(listOf("std"), rawSegStrings.drop(1), inTypePosition = false)?.let {
+                return it
             }
         }
         return null
@@ -1488,30 +1495,33 @@ private class KotlinImportPathResolver(
         return null
     }
 
-    private fun isVerifiedCrateSubmoduleSymbol(targetModPkg: String, cleanLast: String): Boolean {
-        val symSubpkgMap = headerContext.crateSymbolSubpackages
-        if (symSubpkgMap.isEmpty()) return false
-        if (cleanLast == "*") {
-            return symSubpkgMap.values.any { pkgs -> pkgs.any { it == targetModPkg || it.startsWith("$targetModPkg.") } }
-        }
-        val candidateLeafNames =
-            listOf(
-                rustTypeIdentToKotlin(cleanLast),
-                rustFunctionIdentToKotlin(cleanLast),
-                rustConstIdentToKotlin(cleanLast),
-                rustValueIdentToKotlin(cleanLast),
-            ).distinct()
-        return candidateLeafNames.any { sym ->
-            val pkgs = symSubpkgMap[sym].orEmpty()
-            pkgs.any { it == targetModPkg || it.startsWith("$targetModPkg.") } ||
-                headerContext.crateStructFieldTypes.keys.any { k ->
-                    k == "$targetModPkg.$sym" || k.startsWith("$targetModPkg.$sym.")
-                } ||
-                headerContext.crateFnReturnTypes.keys.any { k ->
-                    k == "$targetModPkg.$sym" || k.startsWith("$targetModPkg.$sym.")
+    private fun isVerifiedCrateSubmoduleSymbol(targetModPkg: String, cleanLast: String): Boolean =
+        emitter.verifiedCrateSubmoduleSymbolCache.getOrPut(targetModPkg to cleanLast) {
+            val symSubpkgMap = headerContext.crateSymbolSubpackages
+            if (symSubpkgMap.isEmpty()) {
+                false
+            } else if (cleanLast == "*") {
+                symSubpkgMap.values.any { pkgs -> pkgs.any { it == targetModPkg || it.startsWith("$targetModPkg.") } }
+            } else {
+                val candidateLeafNames =
+                    listOf(
+                        rustTypeIdentToKotlin(cleanLast),
+                        rustFunctionIdentToKotlin(cleanLast),
+                        rustConstIdentToKotlin(cleanLast),
+                        rustValueIdentToKotlin(cleanLast),
+                    ).distinct()
+                candidateLeafNames.any { sym ->
+                    val pkgs = symSubpkgMap[sym].orEmpty()
+                    pkgs.any { it == targetModPkg || it.startsWith("$targetModPkg.") } ||
+                        headerContext.crateStructFieldTypes.keys.any { k ->
+                            k == "$targetModPkg.$sym" || k.startsWith("$targetModPkg.$sym.")
+                        } ||
+                        headerContext.crateFnReturnTypes.keys.any { k ->
+                            k == "$targetModPkg.$sym" || k.startsWith("$targetModPkg.$sym.")
+                        }
                 }
+            }
         }
-    }
 
     private fun tryResolveEarlyStdlibOrFfiUsePath(
         segs: List<String>,

@@ -1301,6 +1301,7 @@ private fun executeTranslate(
                 cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,
                 crateInstanceMethodKeys = crateMetadata.instanceMethodKeys,
                 crateOwnerImplementedTraits = crateMetadata.ownerImplementedTraits,
+                crateNonNominalOnlyTraits = crateMetadata.nonNominalOnlyTraits,
                 crateFnAstRegistryKey = crateMetadata.fnAstRegistryKey,
                 crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
                 crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,

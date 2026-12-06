@@ -880,6 +880,7 @@ internal class CallLoweringContext(
                         ownerGenerics = methodWitnessTarget.third,
                         calleeSelfTypeName = recvOwnerSimple,
                         receiverRenderedType = rawArgs.firstOrNull()?.let { emitter.inferExprRenderedType(it, selfTypeName) },
+                        expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
                     )
                 } else {
                     emptyList()
@@ -943,6 +944,7 @@ internal class CallLoweringContext(
                 renderedExistingArgs = renderedArgList,
                 selfTypeName = selfTypeName,
                 rawCallArgs = nonUnitArgs,
+                expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
             )
         }
         return emptyList()

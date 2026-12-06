@@ -654,6 +654,7 @@ public data class FileHeaderContext(
     public val cratePointerTraitConstDelegations: Map<String, String> = emptyMap(),
     public val crateInstanceMethodKeys: Set<String> = emptySet(),
     public val crateOwnerImplementedTraits: Map<String, List<String>> = emptyMap(),
+    public val crateNonNominalOnlyTraits: Set<String> = emptySet(),
     public val crateFnAstRegistryKey: String? = null,
 ) {
     public constructor(

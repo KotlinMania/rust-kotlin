@@ -5,6 +5,7 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
+import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericArgument
@@ -1390,8 +1391,8 @@ private class ExprTypeInferenceEngine(
             }
             val recvIsNullable = optRecvTy != null && optRecvTy.endsWith("?")
             if (recvIsNullable) {
-                if ((rawMethod == "unwrap" && expr.args.isEmpty()) ||
-                    (rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS && expr.args.size == 1)
+                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty()) ||
+                    ((rawMethod == "expect" || rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS) && expr.args.size == 1)
                 ) {
                     return optRecvTy.removeSuffix("?")
                 }
@@ -2289,60 +2290,104 @@ internal fun KotlinJ2KEmitter.resolveTypeAliasOwnerName(ownerKt: String): String
     return cur
 }
 
+internal class EmitterMethodLookupIndex(
+    val sharedModFile: File?,
+    val traitByName: Map<String, Item.Trait>,
+    val implMethodByOwnerAndMethod: Map<Pair<String, String>, Signature>,
+    val implTraitsByOwner: Map<String, Set<String>>,
+    val traitMethodByTraitAndMethod: Map<Pair<String, String>, Signature>,
+)
+
+internal fun KotlinJ2KEmitter.getMethodLookupIndex(): EmitterMethodLookupIndex {
+    val sharedMod = TranslationSession.sharedModuleFile
+    val existing = cachedMethodLookupIndex
+    if (existing != null && existing.sharedModFile === sharedMod) return existing
+    if (buildingMethodLookupIndex) {
+        return EmitterMethodLookupIndex(sharedMod, emptyMap(), emptyMap(), emptyMap(), emptyMap())
+    }
+    buildingMethodLookupIndex = true
+    return try {
+        val allFilesItems =
+            buildList {
+                sharedMod?.items?.let(::addAll)
+                if (sharedMod !== file) addAll(file.items)
+            }
+        val traitByName = linkedMapOf<String, Item.Trait>()
+        traitByName.putAll(inspector.declaredTraitsByName)
+        for (item in allFilesItems) {
+            if (item is Item.Trait && !itemHasDocOnlyCfg(item)) {
+                val tName = rustTypeIdentToKotlin(item.ident.toString())
+                if (tName !in traitByName) traitByName[tName] = item
+            }
+        }
+        val traitMethodByTraitAndMethod = hashMapOf<Pair<String, String>, Signature>()
+        for ((tName, traitItem) in traitByName) {
+            for (tItem in traitItem.items) {
+                if (tItem is TraitItem.Fn && !traitItemHasDocOnlyCfg(tItem)) {
+                    val key = tName to rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                    if (key !in traitMethodByTraitAndMethod) traitMethodByTraitAndMethod[key] = tItem.sig
+                }
+            }
+        }
+        val implMethodByOwnerAndMethod = hashMapOf<Pair<String, String>, Signature>()
+        val implTraitsByOwner = hashMapOf<String, MutableSet<String>>()
+        for (item in allFilesItems) {
+            if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
+                val implOwner =
+                    extractDirectOwnerTypeName(item.selfType, item.generics)
+                        ?: renderImplSelfTypeForInspection(item).simpleKotlinTypeName().takeIf { it.isNotEmpty() }
+                        ?: continue
+                for (implItem in item.items) {
+                    if (implItem is ImplItem.Fn && !implItemHasDocOnlyCfg(implItem)) {
+                        val key = implOwner to rustFunctionIdentToKotlin(implItem.sig.ident.toString())
+                        if (key !in implMethodByOwnerAndMethod) implMethodByOwnerAndMethod[key] = implItem.sig
+                    }
+                }
+                item.traitPath?.path?.lastKotlinTypeName()?.let { traitKt ->
+                    implTraitsByOwner.getOrPut(implOwner) { linkedSetOf() }.add(traitKt)
+                }
+            }
+        }
+        EmitterMethodLookupIndex(
+            sharedModFile = sharedMod,
+            traitByName = traitByName,
+            implMethodByOwnerAndMethod = implMethodByOwnerAndMethod,
+            implTraitsByOwner = implTraitsByOwner,
+            traitMethodByTraitAndMethod = traitMethodByTraitAndMethod,
+        ).also {
+            cachedMethodLookupIndex = it
+        }
+    } finally {
+        buildingMethodLookupIndex = false
+    }
+}
+
 internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
     ownerKt: String,
     methodKt: String,
 ): Pair<String, Signature>? {
     val canonicalOwner = resolveTypeAliasOwnerName(ownerKt)
-    val allFilesItems =
-        buildList {
-            TranslationSession.sharedModuleFile?.items?.let(::addAll)
-            if (TranslationSession.sharedModuleFile !== file) addAll(file.items)
-        }
-    val traitByName = linkedMapOf<String, Item.Trait>()
-    traitByName.putAll(inspector.declaredTraitsByName)
-    for (item in allFilesItems) {
-        if (item is Item.Trait && !itemHasDocOnlyCfg(item)) {
-            val tName = rustTypeIdentToKotlin(item.ident.toString())
-            if (tName !in traitByName) traitByName[tName] = item
-        }
-    }
-    val candidateImplTraits = linkedSetOf<String>()
-    for (item in allFilesItems) {
-        if (item is Item.Impl && !itemHasDocOnlyCfg(item)) {
-            val implOwner =
-                extractDirectOwnerTypeName(item.selfType, item.generics)
-                    ?: renderImplSelfTypeForInspection(item).simpleKotlinTypeName().takeIf { it.isNotEmpty() }
-                    ?: continue
-            if (implOwner != canonicalOwner) continue
-            for (implItem in item.items) {
-                if (implItem is ImplItem.Fn &&
-                    !implItemHasDocOnlyCfg(implItem) &&
-                    rustFunctionIdentToKotlin(implItem.sig.ident.toString()) == methodKt
-                ) {
-                    return canonicalOwner to implItem.sig
-                }
-            }
-            val traitPath = item.traitPath?.path
-            traitPath?.lastKotlinTypeName()?.let { candidateImplTraits += it }
-        }
-    }
+    val index = getMethodLookupIndex()
+    index.implMethodByOwnerAndMethod[canonicalOwner to methodKt]?.let { return canonicalOwner to it }
     val candidateTraits = linkedSetOf<String>()
-    candidateTraits.addAll(candidateImplTraits)
+    candidateTraits.addAll(index.implTraitsByOwner[canonicalOwner].orEmpty())
     candidateTraits.addAll(headerContext.crateOwnerImplementedTraits[canonicalOwner].orEmpty())
     for (scopedKey in scopedAbiKeysForRenderedType(canonicalOwner)) {
         candidateTraits.addAll(headerContext.crateOwnerImplementedTraits[scopedKey].orEmpty())
     }
     candidateTraits.addAll(currentTypeParamTraitBounds[ownerKt].orEmpty())
-    if (canonicalOwner in traitByName) candidateTraits += canonicalOwner
+    if (canonicalOwner in index.traitByName) candidateTraits += canonicalOwner
     for (traitKt in candidateTraits) {
-        val traitItem = traitByName[traitKt] ?: lookupDeclaredTraitAst(traitKt) ?: continue
-        for (tItem in traitItem.items) {
-            if (tItem is TraitItem.Fn &&
-                !traitItemHasDocOnlyCfg(tItem) &&
-                rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodKt
-            ) {
-                return canonicalOwner to tItem.sig
+        index.traitMethodByTraitAndMethod[traitKt to methodKt]?.let { return canonicalOwner to it }
+        if (traitKt !in index.traitByName) {
+            val traitItem = lookupDeclaredTraitAst(traitKt) ?: continue
+            for (tItem in traitItem.items) {
+                if (tItem is TraitItem.Fn &&
+                    !traitItemHasDocOnlyCfg(tItem) &&
+                    rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodKt
+                ) {
+                    return canonicalOwner to tItem.sig
+                }
             }
         }
     }

@@ -178,6 +178,10 @@ internal class KotlinJ2KEmitter(
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
     internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
+    internal val calleeWitnessCache: MutableMap<String, List<TypeParamWitnessSpec>> = mutableMapOf()
+    internal val inFlightWitnessMemo: MutableMap<String, List<TypeParamWitnessSpec>> = mutableMapOf()
+    internal val activeWitnessInspectionDepth: MutableMap<String, Int> = mutableMapOf()
+    internal var witnessInspectionMinBackEdgeDepth: Int = Int.MAX_VALUE
     internal var currentAttachedImplTraitPath: Path? = null
     internal var currentAttachedImplSelfSynType: SynType? = null
     internal var currentAttachedImplIsRefSelf: Boolean = false
@@ -263,6 +267,9 @@ internal class KotlinJ2KEmitter(
     internal val inferExprRenderedTypeCache: MutableMap<InferExprCacheKey, String?> = hashMapOf()
     internal val activeSourceAssocLookupKeys: MutableSet<String> = hashSetOf()
     internal var cachedFnLookupIndex: EmitterFnLookupIndex? = null
+    internal var cachedMethodLookupIndex: EmitterMethodLookupIndex? = null
+    internal var buildingMethodLookupIndex: Boolean = false
+    internal val verifiedCrateSubmoduleSymbolCache: MutableMap<Pair<String, String>, Boolean> = hashMapOf()
     internal val activeCfgProfile: CfgTargetProfile
         get() = headerContext.cfgTargetProfile ?: TranslationSession.cfgTargetProfile
 

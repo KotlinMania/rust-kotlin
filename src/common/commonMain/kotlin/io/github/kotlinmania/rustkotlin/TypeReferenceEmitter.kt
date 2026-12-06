@@ -1660,8 +1660,9 @@ internal class TypeParameterClauseEmitter(
         params: List<GenericParam>,
         excludeNames: Set<String> = emptySet(),
         whereClauses: List<WhereClause> = emptyList(),
+        prunedBoundArgNames: Set<String> = emptySet(),
     ): String {
-        val whereBoundedParams = collectWhereBoundedParamNames(whereClauses, params, excludeNames)
+        val whereBoundedParams = collectWhereBoundedParamNames(whereClauses, params, excludeNames, prunedBoundArgNames)
         val rendered = mutableListOf<String>()
         val seenNames = hashSetOf<String>()
         for (param in params) {
@@ -1669,17 +1670,25 @@ internal class TypeParameterClauseEmitter(
                 val rawTpName = rustTypeIdentToKotlin(param.ident.toString())
                 val name = emitter.renamedTypeParamIdentifiers[rawTpName] ?: rawTpName
                 if (rawTpName in excludeNames || name in excludeNames || !seenNames.add(name)) continue
-                val bounds = collectRenderedBoundsForTypeParam(param, name, excludeSimdElement = true)
+                val bounds = collectRenderedBoundsForTypeParam(param, name, excludeSimdElement = true, prunedBoundArgNames = prunedBoundArgNames)
                 rendered += if (bounds.size == 1 && name !in whereBoundedParams) "$name : ${bounds[0]}" else name
             }
         }
         return if (rendered.isEmpty()) "" else "<${rendered.joinToString(", ")}>"
     }
 
+    private fun boundMentionsPrunedName(
+        renderedBound: String,
+        prunedBoundArgNames: Set<String>,
+    ): Boolean =
+        prunedBoundArgNames.isNotEmpty() &&
+            KotlinTokenWalker(renderedBound).collectFilteredIdentifiers().any { it in prunedBoundArgNames }
+
     private fun collectWhereBoundedParamNames(
         whereClauses: List<WhereClause>,
         params: List<GenericParam>,
         excludeNames: Set<String>,
+        prunedBoundArgNames: Set<String> = emptySet(),
     ): Set<String> {
         if (whereClauses.isEmpty()) return emptySet()
         val declared =
@@ -1699,7 +1708,10 @@ internal class TypeParameterClauseEmitter(
                         val hasValid =
                             pred.bounds.toList().any { bound ->
                                 val b = renderTypeParamBound(bound)
-                                b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")
+                                b != null && b != "Any" && b != boundedTy &&
+                                    !boundMentionsPrunedName(b, prunedBoundArgNames) &&
+                                    (allowFnTypeBounds || !b.contains("->")) &&
+                                    !b.startsWith("SimdElement")
                             }
                         if (hasValid) result += boundedTy
                     } finally {
@@ -1718,6 +1730,7 @@ internal class TypeParameterClauseEmitter(
         excludeNames: Set<String> = emptySet(),
         extraDeclaredNames: Set<String> = emptySet(),
         implWhere: WhereClause? = null,
+        prunedBoundArgNames: Set<String> = emptySet(),
     ): String {
         val declaredFromParams =
             params
@@ -1728,7 +1741,7 @@ internal class TypeParameterClauseEmitter(
         val declaredTypeParamNames = (declaredFromParams + extraDeclaredNames.filter { it !in excludeNames }).toSet()
         if (declaredTypeParamNames.isEmpty()) return ""
         val whereClauses = listOfNotNull(ownerWhere, implWhere, fnWhere)
-        val whereBoundedParams = collectWhereBoundedParamNames(whereClauses, params, excludeNames)
+        val whereBoundedParams = collectWhereBoundedParamNames(whereClauses, params, excludeNames, prunedBoundArgNames)
         val clauses = mutableListOf<String>()
         val seenParamNames = hashSetOf<String>()
         for (param in params) {
@@ -1736,7 +1749,7 @@ internal class TypeParameterClauseEmitter(
                 val rawTpName = rustTypeIdentToKotlin(param.ident.toString())
                 val name = emitter.renamedTypeParamIdentifiers[rawTpName] ?: rawTpName
                 if (rawTpName in excludeNames || name in excludeNames || !seenParamNames.add(name)) continue
-                val bounds = collectRenderedBoundsForTypeParam(param, name, excludeSimdElement = false)
+                val bounds = collectRenderedBoundsForTypeParam(param, name, excludeSimdElement = false, prunedBoundArgNames = prunedBoundArgNames)
                 if (bounds.size > 1 || (bounds.size == 1 && name in whereBoundedParams)) {
                     bounds.forEach { clauses += "$name : $it" }
                 }
@@ -1765,7 +1778,11 @@ internal class TypeParameterClauseEmitter(
                 try {
                     for (bound in pred.bounds.toList()) {
                         val b = renderTypeParamBound(bound)
-                        if (b != null && b != "Any" && b != boundedTy && (allowFnTypeBounds || !b.contains("->")) && !b.startsWith("SimdElement")) {
+                        if (b != null && b != "Any" && b != boundedTy &&
+                            !boundMentionsPrunedName(b, prunedBoundArgNames) &&
+                            (allowFnTypeBounds || !b.contains("->")) &&
+                            !b.startsWith("SimdElement")
+                        ) {
                             clauses += "$boundedTy : $b"
                         }
                     }
@@ -1800,6 +1817,7 @@ internal class TypeParameterClauseEmitter(
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
+            (!forImplOrTraitType && ktTrait in emitter.headerContext.crateNonNominalOnlyTraits) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null
@@ -1861,6 +1879,7 @@ internal class TypeParameterClauseEmitter(
         param: GenericParam.TypeParam,
         boundedName: String,
         excludeSimdElement: Boolean,
+        prunedBoundArgNames: Set<String> = emptySet(),
     ): List<String> {
         val prevBounded = emitter.currentBoundedTypeName
         emitter.currentBoundedTypeName = boundedName
@@ -1871,6 +1890,7 @@ internal class TypeParameterClauseEmitter(
                 .filter {
                     it != "Any" &&
                         it != boundedName &&
+                        !boundMentionsPrunedName(it, prunedBoundArgNames) &&
                         (allowFnTypeBounds || !it.contains("->")) &&
                         (!excludeSimdElement || !it.startsWith("SimdElement"))
                 }
@@ -1893,8 +1913,14 @@ internal fun KotlinJ2KEmitter.renderTypeParametersFromParams(
     selfTypeName: String?,
     excludeNames: Set<String> = emptySet(),
     whereClauses: List<WhereClause> = emptyList(),
+    prunedBoundArgNames: Set<String> = emptySet(),
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParametersFromParams(params, excludeNames, whereClauses)
+    TypeParameterClauseEmitter(this, selfTypeName).renderTypeParametersFromParams(
+        params,
+        excludeNames,
+        whereClauses,
+        prunedBoundArgNames,
+    )
 
 internal fun KotlinJ2KEmitter.renderTypeArgumentsFromGenerics(
     generics: Generics,
@@ -1938,8 +1964,17 @@ internal fun KotlinJ2KEmitter.renderCombinedWhereClause(
     extraDeclaredNames: Set<String> = emptySet(),
     implWhere: WhereClause? = null,
     allowFnTypeBounds: Boolean = false,
+    prunedBoundArgNames: Set<String> = emptySet(),
 ): String =
-    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderCombinedWhereClause(ownerWhere, fnWhere, params, excludeNames, extraDeclaredNames, implWhere)
+    TypeParameterClauseEmitter(this, selfTypeName, allowFnTypeBounds).renderCombinedWhereClause(
+        ownerWhere,
+        fnWhere,
+        params,
+        excludeNames,
+        extraDeclaredNames,
+        implWhere,
+        prunedBoundArgNames,
+    )
 
 internal fun KotlinJ2KEmitter.renderTypeParamBound(bound: TypeParamBound, selfTypeName: String?, forImplOrTraitType: Boolean = false): String? =
     TypeParameterClauseEmitter(this, selfTypeName).renderTypeParamBound(bound, forImplOrTraitType)
@@ -2485,6 +2520,9 @@ internal fun KotlinJ2KEmitter.isSuppressedStdlibModuleAlias(id: String): Boolean
 
 private fun distinctBaseAndSimpleKeys(base: String, simpleBase: String): List<String> =
     if (simpleBase != base) listOf(base, simpleBase) else listOf(base)
+
+internal fun KotlinJ2KEmitter.isNonNominalOnlyTrait(ktTrait: String): Boolean =
+    isPrimitiveOnlyLocalTrait(ktTrait) || ktTrait in headerContext.crateNonNominalOnlyTraits
 
 internal fun KotlinJ2KEmitter.isPrimitiveOnlyLocalTrait(ktTrait: String): Boolean {
     val traitDecl = inspector.declaredTraitsByName[ktTrait] ?: return false

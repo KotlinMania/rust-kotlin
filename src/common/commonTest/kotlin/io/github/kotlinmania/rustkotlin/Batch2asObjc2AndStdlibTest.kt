@@ -1,0 +1,216 @@
+package io.github.kotlinmania.rustkotlin
+
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertFalse
+
+class Batch2asObjc2AndStdlibTest {
+    private fun runSplitObjc2Like(
+        sources: Map<String, String>,
+    ): Map<String, String> =
+        runSplitCrateCommand(
+            args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", "/crate/src"),
+            sources = sources,
+            dirRoot = "/crate/src",
+            metadataStripPrefix = "/crate/src/",
+            rustKotlinProperties =
+                RustKotlinProperties(
+                    projectNamespace = "io.github.kotlinmania.sample",
+                    crateNamespaces =
+                        mapOf(
+                            "core" to "io.github.kotlinmania.rustlang.core",
+                            "alloc" to "io.github.kotlinmania.rustlang.alloc",
+                            "std" to "io.github.kotlinmania.rustlang.std",
+                        ),
+                ),
+        )
+
+    @Test
+    fun extendBoundAndStdEnvFsPathAndExpectLowerCleanly() {
+        val forwardingRs =
+            """
+            use core::iter::Extend;
+            pub struct Retained<T>(*mut T);
+            impl<T> Retained<T> {
+                pub fn deref(&self) -> &T { loop {} }
+            }
+            impl<A, T: Extend<A>> Extend<A> for Retained<T> {
+                fn extend<I: IntoIterator<Item = A>>(&mut self, iter: I) {
+                    self.deref().extend(iter);
+                }
+            }
+            """.trimIndent()
+        val appleRs =
+            """
+            use std::env;
+            use std::fs;
+            use std::path::{Path, PathBuf};
+
+            pub fn read_plist() -> usize {
+                let root = PathBuf::from(env::var_os("IPHONE_SIMULATOR_ROOT").expect("missing root"));
+                let path = root.join("SystemVersion.plist");
+                let bytes = fs::read(&path).unwrap_or_else(|_| Vec::new());
+                bytes.len()
+            }
+            """.trimIndent()
+        val header =
+            FileHeaderContext(
+                projectNamespace = "io.github.kotlinmania.sample",
+                packageName = "io.github.kotlinmania.sample",
+                crateNamespaces =
+                    mapOf(
+                        "core" to "io.github.kotlinmania.rustlang.core",
+                        "alloc" to "io.github.kotlinmania.rustlang.alloc",
+                        "std" to "io.github.kotlinmania.rustlang.std",
+                    ),
+                externalCrateSymbolPackages =
+                    mapOf(
+                        "core" to
+                            mapOf(
+                                "Extend" to listOf("io.github.kotlinmania.rustlang.core.iter.traits.collect"),
+                            ),
+                        "std" to
+                            mapOf(
+                                "varOs" to listOf("io.github.kotlinmania.rustlang.std.env"),
+                                "read" to listOf("io.github.kotlinmania.rustlang.std.fs"),
+                                "Path" to listOf("io.github.kotlinmania.rustlang.std.path"),
+                                "PathBuf" to listOf("io.github.kotlinmania.rustlang.std.path"),
+                                "OsString" to listOf("io.github.kotlinmania.rustlang.std.ffi"),
+                            ),
+                    ),
+                externalCrateNullableReturnFns = setOf("io.github.kotlinmania.rustlang.std.env.varOs"),
+                externalCrateFnReturnTypes = mapOf("io.github.kotlinmania.rustlang.std.env.varOs" to "OsString?"),
+            )
+        val fwdKt = translateRustSourceToKotlin(recognizeRust(forwardingRs), header)
+        val appleKt = translateRustSourceToKotlin(recognizeRust(appleRs), header)
+        assertContains(fwdKt, "import io.github.kotlinmania.rustlang.core.iter.traits.collect.Extend")
+        assertContains(fwdKt, "T : Extend<A>")
+        assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.env.varOs")
+        assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.fs.read")
+        assertContains(appleKt, "import io.github.kotlinmania.rustlang.std.path.PathBuf")
+        assertContains(appleKt, "?: error(\"missing root\")")
+    }
+
+    @Test
+    fun crateNonNominalTraitsAndBareFnMethodWitnessLowerCleanly() {
+        val encodeRs =
+            """
+            pub struct Encoding;
+            pub trait RefEncode {}
+            pub trait EncodeReturn {
+                const ENCODING_RETURN: Encoding;
+            }
+            impl EncodeReturn for () {
+                const ENCODING_RETURN: Encoding = Encoding;
+            }
+            impl<T> EncodeReturn for T {}
+
+            pub trait EncodeArguments {
+                const ENCODINGS: &'static [Encoding];
+                unsafe fn __invoke<R: EncodeReturn>(msg_send_fn: usize, args: Self) -> R;
+            }
+            impl EncodeArguments for () {
+                const ENCODINGS: &'static [Encoding] = &[];
+                unsafe fn __invoke<R: EncodeReturn>(_msg_send_fn: usize, _args: Self) -> R {
+                    loop {}
+                }
+            }
+            """.trimIndent()
+        val msgRs =
+            """
+            use crate::encode::{EncodeArguments, EncodeReturn};
+            pub trait Message {}
+            pub trait MessageReceiver {
+                type __Inner: RefEncode;
+                unsafe fn send_super_message<A: EncodeArguments, R: EncodeReturn>(self, sel: usize, args: A) -> R {
+                    let _ = (self, sel);
+                    unsafe { A::__invoke(0, args) }
+                }
+            }
+            pub struct AnyObject;
+            impl Message for AnyObject {}
+            impl MessageReceiver for &mut AnyObject {
+                type __Inner = AnyObject;
+            }
+            """.trimIndent()
+        val miRs =
+            """
+            use crate::encode::{EncodeArguments, EncodeReturn, RefEncode};
+            use crate::msg::MessageReceiver;
+            pub trait MethodImplementation {
+                type Callee: RefEncode;
+                type Arguments: EncodeArguments;
+                type Return: EncodeReturn;
+                fn __imp(self) -> usize;
+            }
+            impl<T, R> MethodImplementation for unsafe extern "C" fn(T, usize) -> R
+            where
+                T: MessageReceiver,
+                R: EncodeReturn,
+            {
+                type Callee = T::__Inner;
+                type Arguments = ();
+                type Return = R;
+                fn __imp(self) -> usize {
+                    let _ = self;
+                    0
+                }
+            }
+            """.trimIndent()
+        val defineRs =
+            """
+            use crate::encode::{EncodeReturn, Encoding, EncodeArguments};
+            use crate::msg::Message;
+            use crate::mi::MethodImplementation;
+            pub struct ClassBuilder;
+            impl ClassBuilder {
+                pub unsafe fn add_method<T: Message, F: MethodImplementation<Callee = T>>(&mut self, sel: usize, func: F) {
+                    let _ = (self, sel, F::Arguments::ENCODINGS, F::Return::ENCODING_RETURN, func.__imp());
+                }
+            }
+            """.trimIndent()
+        val ivarsRs =
+            """
+            use crate::define::ClassBuilder;
+            use crate::msg::{AnyObject, MessageReceiver};
+            unsafe extern "C" fn dealloc(this_ref: &mut AnyObject, _cmd: usize) {
+                unsafe {
+                    MessageReceiver::send_super_message(this_ref, 0, ())
+                }
+            }
+            pub fn setup(builder: &mut ClassBuilder) {
+                let func: unsafe extern "C" fn(_, _) = dealloc;
+                unsafe { builder.add_method(0, func) };
+            }
+            """.trimIndent()
+
+        val out =
+            runSplitObjc2Like(
+                mapOf(
+                    "/crate/src/encode.rs" to encodeRs,
+                    "/crate/src/msg.rs" to msgRs,
+                    "/crate/src/mi.rs" to miRs,
+                    "/crate/src/define.rs" to defineRs,
+                    "/crate/src/ivars.rs" to ivarsRs,
+                ),
+            )
+        val miKt = out.entries.first { it.key.endsWith("Mi.kt") }.value
+        val defineKt = out.entries.first { it.key.endsWith("Define.kt") }.value
+        val ivarsKt = out.entries.first { it.key.endsWith("Ivars.kt") }.value
+
+        assertFalse("<Inner," in miKt, "Phantom lifted assoc Inner must be pruned from imp():\n$miKt")
+        assertFalse("MessageReceiver<Inner>" in miKt, "Dead MessageReceiver<Inner> bound must be pruned:\n$miKt")
+        assertFalse("EncodeReturn" in miKt && "where R : EncodeReturn" in miKt, "Non-nominal EncodeReturn must be suppressed:\n$miKt")
+
+        assertFalse("<Arguments" in defineKt || "<Return" in defineKt || ", T," in defineKt, "Dead pruned type params must be removed from addMethod:\n$defineKt")
+        assertContains(defineKt, "encodingsArgumentsVal: List<Encoding> = emptyList()")
+        assertContains(defineKt, "encodingReturnReturnVal: Encoding")
+        assertContains(defineKt, "impFFn: (F) -> Int")
+
+        assertContains(ivarsKt, "Unit.ENCODINGS")
+        assertContains(ivarsKt, "Unit.ENCODING_RETURN")
+        assertContains(ivarsKt, "import io.github.kotlinmania.sample.mi.imp")
+        assertContains(ivarsKt, ".imp()")
+        assertContains(ivarsKt, "<Unit>(")
+    }
+}
