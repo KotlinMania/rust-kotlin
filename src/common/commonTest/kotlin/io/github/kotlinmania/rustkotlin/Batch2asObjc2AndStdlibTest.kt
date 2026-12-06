@@ -315,6 +315,14 @@ class Batch2asObjc2AndStdlibTest {
             pub fn call_error<A: TupleExtender, E: ClassType>() -> usize {
                 encountered_error::<E>()
             }
+            pub trait MsgSendError<R> {
+                fn send_err<A: TupleExtender, E: ClassType>() -> usize;
+            }
+            impl<R, MethodFamily: MsgSendFn> MsgSendError<R> for MethodFamily {
+                fn send_err<A: TupleExtender, E: ClassType>() -> usize {
+                    encountered_error::<E>()
+                }
+            }
             """.trimIndent()
         val out =
             runSplitObjc2Like(
@@ -325,5 +333,6 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(defsKt, "fun <T> blanketMsgSendFnMsgSend(): Int")
         assertContains(defsKt, "blanketMsgSendFnMsgSend<R>()")
         assertContains(defsKt, "fun <Super, E : ClassType<Super>> callError(): Int = encounteredError<Super, E>()")
+        assertContains(defsKt, "msgSendErrorSendErrMethodFamily(): Int = encounteredError<Super, E>()")
     }
 }

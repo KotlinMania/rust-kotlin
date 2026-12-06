@@ -3829,7 +3829,12 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 standaloneTraitPath?.lastKotlinTypeName() in headerContext.crateNonNominalOnlyTraits
         val nominalBoundLiftedAssocs =
             if (isNonNominalTraitImplMethod) {
-                emptySet()
+                collectNominalBoundLiftedAssocNames(
+                    combinedParams = sig.generics.params.toList(),
+                    ownerWhere = null,
+                    implWhere = null,
+                    fnWhere = sig.generics.whereClause,
+                )
             } else {
                 collectNominalBoundLiftedAssocNames(combinedParams, effectiveOwnerWhere, effectiveImplWhere, sig.generics.whereClause)
             }
