@@ -69,7 +69,7 @@ private val CORE_OPS_FORWARD_REF_TRAITS: Set<String>
 private val KOTLIN_BUILTIN_ARITH_TYPES: Set<String>
     get() = activeRules().words("kotlinBuiltinArithTypes")
 
-private fun collectCombinedWherePredicates(
+internal fun collectCombinedWherePredicates(
     ownerWhere: WhereClause?,
     implWhere: WhereClause?,
     fnWhere: WhereClause?,
@@ -387,7 +387,10 @@ internal fun extractDeadPrunedNonNominalTypeParams(
                         tpTraitBounds[firstKt].orEmpty().any { tr -> tr in nonNominalOnlyTraits && lastRaw in witnessTraitMethodsByTrait[tr].orEmpty() }
                 if (!isWitnessConst && !isWitnessTraitFn) {
                     for (seg in segs) {
-                        directUsedIdents += rustTypeIdentToKotlin(seg.cleanIdent())
+                        val rawSeg = seg.cleanIdent()
+                        if (rawSeg.firstOrNull()?.isUpperCase() == true) {
+                            directUsedIdents += rustTypeIdentToKotlin(rawSeg)
+                        }
                     }
                 }
                 super.visitPath(p)
@@ -1781,6 +1784,14 @@ private class TypeParamWitnessAnalyzer(
                                         emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
                                     }
                                 }
+                            ?: ownerSimple?.let { owner ->
+                                CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, owner, rawMethod)
+                                    ?: CrateFnAstRegistry.lookupMethod(
+                                        emitter.headerContext.crateFnAstRegistryKey,
+                                        owner,
+                                        rustFunctionIdentToKotlin(rawMethod),
+                                    )
+                            }
                             ?: return
                     val (targetSig, targetBlock, targetOwnerGen) = target
                     if (explicitTypeArgs.isNotEmpty()) {
@@ -2218,7 +2229,48 @@ private class TypeParamWitnessAnalyzer(
                         explicitTypeArgs = explicitTypeArgs,
                         callArgs = e.args.toList(),
                     )
-                    super.visitExprMethodCall(e)
+                    val mappedClosureParamBinding: Pair<String, String>? =
+                        if (m in setOf("map", "and_then", "filter", "inspect") && argCount == 1) {
+                            val closureArg = emitter.unwrapParenOrGroupExpr(e.args.toList().first()) as? Expr.Closure
+                            val closureParamRaw =
+                                closureArg
+                                    ?.inputs
+                                    ?.toList()
+                                    ?.filterIsInstance<Pat>()
+                                    ?.firstOrNull()
+                                    ?.let { pat -> emitter.extractRawParamIdent(pat) }
+                            val recvRenderedForClosure =
+                                emitter.inferExprRenderedType(e.receiver, selfTypeName)?.trim()
+                            val payloadTy =
+                                recvRenderedForClosure?.let { rTy ->
+                                    taggedOptionPayloadType(rTy)
+                                        ?: rustResultOkPayloadType(rTy)
+                                        ?: if (rTy.endsWith("?")) rTy.removeSuffix("?").trim() else null
+                                }
+                            if (closureParamRaw != null && !payloadTy.isNullOrEmpty() && payloadTy != "Any?") {
+                                rustValueIdentToKotlin(closureParamRaw) to payloadTy
+                            } else {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    if (mappedClosureParamBinding != null) {
+                        val (paramKt, paramTy) = mappedClosureParamBinding
+                        val prevTy = localRenderedTypes[paramKt]
+                        localRenderedTypes[paramKt] = paramTy
+                        try {
+                            super.visitExprMethodCall(e)
+                        } finally {
+                            if (prevTy == null) {
+                                localRenderedTypes.remove(paramKt)
+                            } else {
+                                localRenderedTypes[paramKt] = prevTy
+                            }
+                        }
+                    } else {
+                        super.visitExprMethodCall(e)
+                    }
                 }
 
                 override fun visitExprTryBlock(e: Expr.TryBlock) {
@@ -3370,6 +3422,51 @@ internal fun KotlinJ2KEmitter.renderEncodeAssociatedConstExpr(
     }
 }
 
+internal fun KotlinJ2KEmitter.extractExpectedTypeParamBindings(
+    templateTy: String,
+    expectedTy: String,
+    calleeTypeParams: Set<String>,
+    out: MutableMap<String, String>,
+) {
+    val cleanTemplate = templateTy.trim()
+    val cleanExpected = expectedTy.trim()
+    if (cleanTemplate.isEmpty() || cleanExpected.isEmpty() || cleanExpected in setOf("Unit", "Any", "Any?", "*", "Nothing")) return
+    if (cleanTemplate.endsWith("?") && cleanExpected.endsWith("?")) {
+        extractExpectedTypeParamBindings(
+            templateTy = cleanTemplate.removeSuffix("?").trim(),
+            expectedTy = cleanExpected.removeSuffix("?").trim(),
+            calleeTypeParams = calleeTypeParams,
+            out = out,
+        )
+        return
+    }
+    val nonNullTemplate = cleanTemplate.removeSuffix("?").trim()
+    val nonNullExpected = cleanExpected.removeSuffix("?").trim()
+    if (nonNullTemplate in calleeTypeParams) {
+        if (nonNullExpected !in calleeTypeParams &&
+            nonNullExpected !in activeTypeParamNames &&
+            nonNullExpected !in setOf("Any", "Any?", "Unit", "*", "Nothing") &&
+            nonNullTemplate !in out
+        ) {
+            out[nonNullTemplate] = nonNullExpected
+        }
+        return
+    }
+    val tplOk = rustResultOkPayloadType(nonNullTemplate)
+    if (tplOk != null) {
+        val expOk = rustResultOkPayloadType(nonNullExpected) ?: nonNullExpected
+        extractExpectedTypeParamBindings(tplOk, expOk, calleeTypeParams, out)
+        return
+    }
+    val parsedTpl = nonNullTemplate.asKotlinRenderedType() ?: return
+    val parsedExp = nonNullExpected.asKotlinRenderedType() ?: return
+    if (parsedTpl.simpleName == parsedExp.simpleName && parsedTpl.typeArgs.size == parsedExp.typeArgs.size) {
+        for (i in parsedTpl.typeArgs.indices) {
+            extractExpectedTypeParamBindings(parsedTpl.typeArgs[i], parsedExp.typeArgs[i], calleeTypeParams, out)
+        }
+    }
+}
+
 internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     calleeSig: Signature,
     calleeBlock: Block?,
@@ -3452,23 +3549,12 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             if (expectedRet != null && expectedRet !in setOf("Unit", "Any", "Any?", "*") && calleeOutSyn != null) {
                 val calleeOutRendered = renderType(calleeOutSyn, calleeSelfTypeName).trim()
                 val calleeAllTps = (calleeTypeParams + ownerOnlyTypeParamNames).toSet()
-                fun isConcreteBoundType(ty: String): Boolean =
-                    ty.isNotEmpty() && ty !in calleeAllTps && ty !in activeTypeParamNames && ty !in setOf("Any", "Any?", "Unit", "*", "Nothing")
-                for (tp in calleeAllTps) {
-                    val boundTy =
-                        when {
-                            calleeOutRendered == "$tp?" && expectedRet.endsWith("?") ->
-                                expectedRet.removeSuffix("?").trim()
-                            calleeOutRendered == tp ->
-                                expectedRet.removeSuffix("?").trim()
-                            rustResultOkPayloadType(calleeOutRendered) == tp ->
-                                rustResultOkPayloadType(expectedRet)?.removeSuffix("?")?.trim()
-                            else -> null
-                        }
-                    if (boundTy != null && isConcreteBoundType(boundTy)) {
-                        put(tp, boundTy)
-                    }
-                }
+                extractExpectedTypeParamBindings(
+                    templateTy = calleeOutRendered,
+                    expectedTy = expectedRet,
+                    calleeTypeParams = calleeAllTps,
+                    out = this,
+                )
             }
         }
     val result = mutableListOf<String>()
@@ -4581,7 +4667,10 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                         (firstKt to lastRaw) in witnessCalledTpPairs
                 if (!isWitnessConst && !isWitnessMethod) {
                     for (seg in segs) {
-                        bodyExplicitIdents += rustTypeIdentToKotlin(seg.cleanIdent())
+                        val rawSeg = seg.cleanIdent()
+                        if (rawSeg.firstOrNull()?.isUpperCase() == true) {
+                            bodyExplicitIdents += rustTypeIdentToKotlin(rawSeg)
+                        }
                     }
                 }
                 super.visitPath(p)

@@ -319,7 +319,11 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         ?.removeSuffix("?")
                         ?.trim()
                         ?.headKotlinTypePath()
-                        ?.let { it in STDLIB_SINGLE_ARG_DEREF_GUARDS && it !in inspector.declaredTypeNames } == true ->
+                        ?.let {
+                            it in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                                it !in inspector.declaredTypeNames &&
+                                !(it == "AssertUnwindSafe" && expr.member is Member.Unnamed)
+                        } == true ->
                         "($base).deref()"
                     baseRenderedTy?.endsWith("?") == true && !base.endsWith("!!") ->
                         markNonNullChecked(expr.base, base, wrapNonAtomic = true)

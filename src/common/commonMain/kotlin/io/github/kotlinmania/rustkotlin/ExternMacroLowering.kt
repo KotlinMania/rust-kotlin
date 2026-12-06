@@ -4,10 +4,12 @@ import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.parse2
 
@@ -51,10 +53,25 @@ internal fun KotlinJ2KEmitter.renderRuleDrivenExternMethodBody(
     item: ImplItem.Fn,
     selfTypeName: String?,
     bodyIndent: String,
+): String? =
+    renderRuleDrivenExternMethodBody(
+        attrs = item.attrs,
+        sig = item.sig,
+        block = item.block,
+        selfTypeName = selfTypeName,
+        bodyIndent = bodyIndent,
+    )
+
+internal fun KotlinJ2KEmitter.renderRuleDrivenExternMethodBody(
+    attrs: List<Attribute>,
+    sig: Signature,
+    block: Block,
+    selfTypeName: String?,
+    bodyIndent: String,
 ): String? {
-    if (item.block.stmts.isNotEmpty()) return null
+    if (block.stmts.isNotEmpty()) return null
     for (rule in activeRules().implExternMethodRules) {
-        val methodTokens = extractAttrParenTokens(item.attrs, rule.methodAttr) ?: continue
+        val methodTokens = extractAttrParenTokens(attrs, rule.methodAttr) ?: continue
         val rawSelector = flattenSelectorTokens(methodTokens.clone().toList())
         if (rawSelector.isEmpty()) continue
 
@@ -62,13 +79,18 @@ internal fun KotlinJ2KEmitter.renderRuleDrivenExternMethodBody(
             rule.errorSelectorSuffix.isNotEmpty() && rawSelector.endsWith(rule.errorSelectorSuffix)
         val selector = if (isErrorOut) rawSelector.removeSuffix("_") else rawSelector
 
-        val hasReceiver =
-            item.sig.inputs
+        val explicitSelfReceiver =
+            sig.inputs
                 .toList()
                 .any { it is FnArg.Receiver }
         val typedParams = currentSourceParameterTypes.entries.toList()
+        val useFirstParamAsInstanceReceiver =
+            !explicitSelfReceiver && selfTypeName == null && typedParams.isNotEmpty()
+        val hasReceiver = explicitSelfReceiver || useFirstParamAsInstanceReceiver
+        val receiverExpr = if (useFirstParamAsInstanceReceiver) typedParams.first().key else "this"
+        val effectiveParams = if (useFirstParamAsInstanceReceiver) typedParams.drop(1) else typedParams
         val firstTypedHead =
-            typedParams
+            effectiveParams
                 .firstOrNull()
                 ?.value
                 ?.let { unwrapSynType(it) as? SynType.Path }
@@ -81,11 +103,12 @@ internal fun KotlinJ2KEmitter.renderRuleDrivenExternMethodBody(
                 rule = rule,
                 selector = selector,
                 hasReceiver = hasReceiver,
+                receiverExpr = receiverExpr,
                 isInit = isInit,
                 isErrorOut = isErrorOut,
                 owner = selfTypeName?.headKotlinTypePath().orEmpty(),
                 ret = currentEnclosingReturnRenderedType ?: "Unit",
-                paramNames = typedParams.map { it.key },
+                paramNames = effectiveParams.map { it.key },
             )
         registerExternMethodRuntimeImports(rule.runtimeCrate, rule.runtimeSubpkg, rule.runtimeFunctions, renderedCall)
         return "{\n$bodyIndent    $renderedCall\n$bodyIndent}"
@@ -232,6 +255,7 @@ private fun renderExternMethodDispatchCall(
     rule: DeclarativeImplExternMethodMacroRule,
     selector: String,
     hasReceiver: Boolean,
+    receiverExpr: String = "this",
     isInit: Boolean,
     isErrorOut: Boolean,
     owner: String,
@@ -253,18 +277,24 @@ private fun renderExternMethodDispatchCall(
     val argsPrefix = if (paramNames.isEmpty()) "" else ", ${paramNames.joinToString(", ")}"
     val firstArg = paramNames.firstOrNull().orEmpty()
     val restArgsPrefix = if (paramNames.size <= 1) "" else ", ${paramNames.drop(1).joinToString(", ")}"
-    return template.render { key ->
-        when (key) {
-            "owner" -> owner
-            "selector" -> selector
-            "ret" -> ret
-            "okRet" -> okRet
-            "errRet" -> errRet
-            "argsPrefix" -> argsPrefix
-            "firstArg" -> firstArg
-            "restArgsPrefix" -> restArgsPrefix
-            else -> null
+    val rendered =
+        template.render { key ->
+            when (key) {
+                "owner" -> owner
+                "selector" -> selector
+                "ret" -> ret
+                "okRet" -> okRet
+                "errRet" -> errRet
+                "argsPrefix" -> argsPrefix
+                "firstArg" -> firstArg
+                "restArgsPrefix" -> restArgsPrefix
+                else -> null
+            }
         }
+    return if (hasReceiver && receiverExpr != "this") {
+        rendered.replace("(this, ", "($receiverExpr, ")
+    } else {
+        rendered
     }
 }
 

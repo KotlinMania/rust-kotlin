@@ -776,15 +776,25 @@ internal fun KotlinJ2KEmitter.renderItemFn(
                     "{\n$bodyIndent    if ($memHookParam is KmForgettableResource) $memHookParam.disarmCleaner()\n$bodyIndent}"
                 }
             } else {
-                val shadows = computeReassignedParamShadows(item.sig, fnBlock, "$bodyIndent    ", selfTypeName = null)
-                renderBlock(
-                    fnBlock,
-                    bodyIndent,
-                    selfTypeName = null,
-                    returnType = retType,
-                    leadingInjectedLines = shadows,
-                    allowExpressionBody = panicExpectation == null,
-                )
+                val externBody =
+                    if (fnBlock.stmts.isEmpty()) {
+                        renderRuleDrivenExternMethodBody(item.attrs, item.sig, fnBlock, selfTypeName = null, bodyIndent = bodyIndent)
+                    } else {
+                        null
+                    }
+                if (externBody != null) {
+                    externBody
+                } else {
+                    val shadows = computeReassignedParamShadows(item.sig, fnBlock, "$bodyIndent    ", selfTypeName = null)
+                    renderBlock(
+                        fnBlock,
+                        bodyIndent,
+                        selfTypeName = null,
+                        returnType = retType,
+                        leadingInjectedLines = shadows,
+                        allowExpressionBody = panicExpectation == null,
+                    )
+                }
             }
         sb.append(" ")
         sb.append(if (panicExpectation == null) body else wrapRustPanicTestBody(body, indent, panicExpectation))

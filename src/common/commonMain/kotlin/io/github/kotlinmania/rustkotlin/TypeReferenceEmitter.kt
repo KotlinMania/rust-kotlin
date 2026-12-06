@@ -186,7 +186,7 @@ internal class CastExpressionLowering(
         val paramTypes = listOf(ownerKt) + typedParams.map { emitter.renderType(it.patType.ty, ownerKt) }
         val retType = extractReturnSynType(sig.output)?.let { emitter.renderType(it, ownerKt) } ?: "Unit"
         if (paramTypes.any { '*' in it } || '*' in retType) return null
-        return "($inner as (${paramTypes.joinToString(", ")}) -> $retType)"
+        return "run<(${paramTypes.joinToString(", ")}) -> $retType> { $inner }"
     }
 
     private fun renderRawPointerTargetCast(resolvedPtrTarget: String?, pointerPointee: String): String {

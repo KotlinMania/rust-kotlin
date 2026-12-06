@@ -470,10 +470,12 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
             else -> withExpectedTargetIfUnconstrained(expr, otherType) { renderExpr(expr, indent, selfType) }
         }
 
-    val lhs = renderEqualitySide(left, leftKind, leftSomeArg, rightType, rightKind, rightOptElemKind)
-    val rhs = renderEqualitySide(right, rightKind, rightSomeArg, leftType, leftKind, leftOptElemKind)
+    val rawLhs = renderEqualitySide(left, leftKind, leftSomeArg, rightType, rightKind, rightOptElemKind)
+    val rawRhs = renderEqualitySide(right, rightKind, rightSomeArg, leftType, leftKind, leftOptElemKind)
     val cleanLeftType = leftType?.removeSuffix("?")?.trim()
     val cleanRightType = rightType?.removeSuffix("?")?.trim()
+    val lhs = rewriteEmptyListEqualitySide(rawLhs, cleanRightType)
+    val rhs = rewriteEmptyListEqualitySide(rawRhs, cleanLeftType)
     if (cleanLeftType != null && cleanLeftType == cleanRightType && cleanLeftType in PRIMITIVE_ARRAY_TYPES) {
         val eq = "($lhs).contentEquals($rhs)"
         return if (negate) "!$eq" else eq
@@ -486,6 +488,22 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
     val l = if (needsEqParens(left)) "($lhs)" else lhs
     val r = if (needsEqParens(right)) "($rhs)" else rhs
     return "$l ${if (negate) "!=" else "=="} $r"
+}
+
+internal fun rewriteEmptyListEqualitySide(
+    renderedSide: String,
+    peerRenderedType: String?,
+): String {
+    if (renderedSide != "listOf()") return renderedSide
+    val elemTy =
+        peerRenderedType
+            ?.removeSuffix("?")
+            ?.trim()
+            .asKotlinRenderedType()
+            ?.singleArgOf("List", "MutableList")
+            ?.takeIf { it != "*" }
+            ?: return renderedSide
+    return "emptyList<$elemTy>()"
 }
 
 internal fun renderNullLiteralEqualityFold(

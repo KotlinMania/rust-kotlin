@@ -892,7 +892,11 @@ private class MethodCallLoweringContext(
                     recvTy?.startsWith("List<") == true ||
                     recvTy?.startsWith("MutableList<") == true
             }
-            "intoSubstParam" -> receiver in emitter.currentIntoSubstitutedParams
+            "intoSubstParam" -> {
+                val targetTy = emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+                receiver in emitter.currentIntoSubstitutedParams ||
+                    (localOrInferredRecvTy == "String" && targetTy !in setOf("List<UByte>", "MutableList<UByte>", "UByteArray"))
+            }
             "threadCurrent" ->
                 receiver == "thread.current()" || receiver.endsWith(".thread.current()") || isThreadCurrentCall()
             "sharedBorrowRecv" -> {
@@ -2455,12 +2459,50 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
                     }
                 }
+    val methodLiftingSpec =
+        inferredRecvOwnerSimple?.let { emitter.resolveFnGenericLiftingSpec("$it.$method", selfTypeName) }
+    val inferredNoTurbofishMethodTypeArgs: List<Pair<String, SynType>> =
+        if (explicitMethodSynTypeArgs.isEmpty() &&
+            typeArgs.isEmpty() &&
+            inferredRecvOwnerSimple != null &&
+            methodLiftingSpec != null &&
+            methodLiftingSpec.liftedAssocs.isNotEmpty() &&
+            methodLiftingSpec.formalTypeParams.isNotEmpty()
+        ) {
+            val expectedRet = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
+            val outSyn =
+                methodWitnessTarget?.first?.let { extractReturnSynType(it.output) }
+                    ?: emitter.resolveMethodSignatureForOwner(inferredRecvOwnerSimple, method)?.second?.let { extractReturnSynType(it.output) }
+            val calleeOutRendered = outSyn?.let { emitter.renderType(it, inferredRecvOwnerSimple) }
+            if (expectedRet != null && calleeOutRendered != null) {
+                val bindings = linkedMapOf<String, String>()
+                emitter.extractExpectedTypeParamBindings(
+                    templateTy = calleeOutRendered,
+                    expectedTy = expectedRet,
+                    calleeTypeParams = methodLiftingSpec.formalTypeParams.toSet(),
+                    out = bindings,
+                )
+                val resolved =
+                    methodLiftingSpec.formalTypeParams.mapNotNull { tp ->
+                        val bound = bindings[tp] ?: return@mapNotNull null
+                        val syn = renderedKotlinTypeToSynType(bound) ?: return@mapNotNull null
+                        bound to syn
+                    }
+                if (resolved.size == methodLiftingSpec.formalTypeParams.size) resolved else emptyList()
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+    val effectiveMethodSynTypeArgs =
+        explicitMethodSynTypeArgs.ifEmpty { inferredNoTurbofishMethodTypeArgs.map { it.second } }
     val forwardedMethodWitnessArgs =
         if (methodWitnessTarget != null) {
             emitter.resolveForwardedWitnessArgsForSignature(
                 calleeSig = methodWitnessTarget.first,
                 calleeBlock = methodWitnessTarget.second,
-                explicitTypeArgs = explicitMethodSynTypeArgs,
+                explicitTypeArgs = effectiveMethodSynTypeArgs,
                 renderedExistingArgs = adjustedRenderedValueArgs,
                 selfTypeName = selfTypeName,
                 rawCallArgs = allMethodArgs,
@@ -2697,25 +2739,40 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     null
                 }
             val effectiveTypeArgs =
-                if (typeArgs.isNotEmpty() && inferredRecvOwnerSimple != null) {
-                    val spec = emitter.resolveFnGenericLiftingSpec("$inferredRecvOwnerSimple.$method", selfTypeName)
-                    if (spec != null && (spec.strippedOrphanTypeParams.isNotEmpty() || spec.liftedAssocs.isNotEmpty())) {
+                when {
+                    typeArgs.isNotEmpty() && inferredRecvOwnerSimple != null -> {
+                        if (methodLiftingSpec != null &&
+                            (methodLiftingSpec.strippedOrphanTypeParams.isNotEmpty() || methodLiftingSpec.liftedAssocs.isNotEmpty())
+                        ) {
+                            emitter.augmentCalleeGenericTypeArgs(
+                                plainCalleeBase = "$inferredRecvOwnerSimple.$method",
+                                explicitGenericArgs =
+                                    expr.turbofish
+                                        ?.args
+                                        ?.toList()
+                                        .orEmpty(),
+                                rawArgs = allMethodArgs,
+                                currentTypeArgsSuffix = typeArgs,
+                                selfTypeName = selfTypeName,
+                            )
+                        } else {
+                            typeArgs
+                        }
+                    }
+                    inferredNoTurbofishMethodTypeArgs.isNotEmpty() && inferredRecvOwnerSimple != null -> {
+                        val syntheticSuffix = "<${inferredNoTurbofishMethodTypeArgs.joinToString(", ") { it.first }}>"
                         emitter.augmentCalleeGenericTypeArgs(
                             plainCalleeBase = "$inferredRecvOwnerSimple.$method",
                             explicitGenericArgs =
-                                expr.turbofish
-                                    ?.args
-                                    ?.toList()
-                                    .orEmpty(),
+                                inferredNoTurbofishMethodTypeArgs.map { (_, synTy) ->
+                                    GenericArgument.TypeArg(type = synTy)
+                                },
                             rawArgs = allMethodArgs,
-                            currentTypeArgsSuffix = typeArgs,
+                            currentTypeArgsSuffix = syntheticSuffix,
                             selfTypeName = selfTypeName,
                         )
-                    } else {
-                        typeArgs
                     }
-                } else {
-                    typeArgs
+                    else -> typeArgs
                 }
             val derefSuffix = if (derefConcreteHops > 0) ".deref()".repeat(derefConcreteHops) else ".deref()"
             when {

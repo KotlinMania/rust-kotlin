@@ -598,11 +598,13 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
         val rawArith =
             if (isEqOp) {
-                renderNullLiteralEqualityFold(left, right, negate = expr.op is BinOp.Ne)
-                    ?: if (headerContext.isBatchCrateOutput && right.contains('\n')) {
-                        "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+                val eqLeft = rewriteEmptyListEqualitySide(left, inferExprRenderedType(rightOperand, selfTypeName))
+                val eqRight = rewriteEmptyListEqualitySide(right, inferExprRenderedType(leftOperand, selfTypeName))
+                renderNullLiteralEqualityFold(eqLeft, eqRight, negate = expr.op is BinOp.Ne)
+                    ?: if (headerContext.isBatchCrateOutput && eqRight.contains('\n')) {
+                        "$eqLeft $op\n$indent    ${eqRight.replace("\n", "\n    ")}"
                     } else {
-                        "$left $op $right"
+                        "$eqLeft $op $eqRight"
                     }
             } else if (headerContext.isBatchCrateOutput && right.contains('\n')) {
                 "$left $op\n$indent    ${right.replace("\n", "\n    ")}"

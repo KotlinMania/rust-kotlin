@@ -428,9 +428,9 @@ internal class KotlinJ2KEmitter(
                     ),
                 sharedFfiCollector = ffiCollector,
                 sharedDeclaredTypeNames = null,
-                sharedSamNamesByShape = synthesizedSamNamesByShape,
-                sharedSamDefaultsByName = synthesizedSamDefaultsByName,
-                sharedSamFnPtrByName = synthesizedSamFnPtrByName,
+                sharedSamNamesByShape = null,
+                sharedSamDefaultsByName = null,
+                sharedSamFnPtrByName = null,
                 itemEmitterRegistry = itemEmitterRegistry,
                 outerScopeInspector = inspector,
                 allowScopeObjectHoisting = false,
@@ -446,14 +446,14 @@ internal class KotlinJ2KEmitter(
             if (k !in samePackageUseRenames) samePackageUseRenames[k] = v
         }
         usedExperimentalBitwiseOps.addAll(child.usedExperimentalBitwiseOps)
-        synthesizedSamDeclarations.putAll(child.synthesizedSamDeclarations)
         usesRustChar = usesRustChar || child.usesRustChar
         usesSourceOption = usesSourceOption || child.usesSourceOption
         usesSourceResult = usesSourceResult || child.usesSourceResult
         usesSourceResultResidual = usesSourceResultResidual || child.usesSourceResultResidual
-        if (memberDecls.isNotEmpty()) {
+        val scopedMemberDecls = child.synthesizedSamDeclarations.values.toList() + memberDecls
+        if (scopedMemberDecls.isNotEmpty()) {
             val indentedBody =
-                memberDecls
+                scopedMemberDecls
                     .joinToString("\n\n")
                     .lines()
                     .joinToString("\n") { line -> if (line.isBlank()) "" else "    $line" }

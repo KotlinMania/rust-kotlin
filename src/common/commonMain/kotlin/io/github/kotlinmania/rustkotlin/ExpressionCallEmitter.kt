@@ -13,6 +13,7 @@ import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
@@ -373,19 +374,21 @@ internal class CallLoweringContext(
 
     private fun resolveCalleeParamNumericKinds(plainCalleeBase: String): List<NumericKind?>? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
-        if (isExternalCalleePkg) return null
+        if (!isExternalCalleePkg) {
+            calleeLookupKeys
+                .firstNotNullOfOrNull { k ->
+                    emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
+                        ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
+                }?.let { return it }
+        }
         calleeLookupKeys
             .firstNotNullOfOrNull { k ->
-                emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
-                    ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
-            }?.let { return it }
-        calleeLookupKeys
-            .firstNotNullOfOrNull { k ->
-                emitter.headerContext.crateEnumVariantTupleFieldTypes[k]
+                (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
                     ?.takeIf { it.size == rawArgs.size }
                     ?.map { fieldTy -> emitter.resolveNumericKind(fieldTy.removeSuffix("?").trim()) }
                     ?.takeIf { kinds -> kinds.any { it != null } }
             }?.let { return it }
+        if (isExternalCalleePkg) return null
         val rawIdent =
             (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
                 ?.takeIf { it.qself == null }
@@ -428,10 +431,9 @@ internal class CallLoweringContext(
         plainCalleeBase: String,
         argIdx: Int,
     ): String? {
-        val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
-        if (isExternalCalleePkg) return null
+        val (_, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            emitter.headerContext.crateEnumVariantTupleFieldTypes[k]
+            (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
                 ?.getOrNull(argIdx)
                 ?.takeIf { it.isNotEmpty() }
         }
@@ -624,6 +626,28 @@ internal class CallLoweringContext(
             savedParseTarget
                 ?: savedKind?.let(emitter::numericKindToPureTypeName)
                 ?: emitter.currentEnclosingReturnRenderedType
+        val qselfFuncPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself != null }
+        val qselfNumericKind =
+            qselfFuncPath?.qself?.ty?.let { qTy ->
+                emitter.resolveNumericKind(emitter.renderType(qTy, selfTypeName).removeSuffix("?").trim())
+            }
+        val qselfTraitMethodSig =
+            qselfFuncPath?.let { qPath ->
+                val qs = qPath.qself!!
+                val segs = qPath.path.segments.toList()
+                val rawFnIdent = segs.lastOrNull()?.cleanIdent()
+                val qTraitKt = if (qs.position > 0 && qs.position < segs.size) rustTypeIdentToKotlin(segs[qs.position - 1].cleanIdent()) else null
+                if (qTraitKt != null && rawFnIdent != null) {
+                    emitter
+                        .lookupDeclaredTraitAst(qTraitKt)
+                        ?.items
+                        ?.filterIsInstance<TraitItem.Fn>()
+                        ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == rawFnIdent }
+                        ?.sig
+                } else {
+                    null
+                }
+            }
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
                 val subsliceSpec =
@@ -639,16 +663,65 @@ internal class CallLoweringContext(
                     subslicePostStmts += subsliceSpec.third
                     return@mapIndexed subsliceSpec.second
                 }
+                val expectedPointerKind = calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                val expectedParamSimpleType = calleeParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                val qselfParamNumericKind =
+                    if (qselfNumericKind != null) {
+                        val isGenericOrSelfSimple =
+                            expectedParamSimpleType?.removeSuffix("?")?.trim() in setOf("T", "Self")
+                        val calleeLeaf = plainCalleeBase.substringAfterLast('.')
+                        val topSig =
+                            CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, calleeLeaf)?.sig
+                                ?: emitter
+                                    .getFnLookupIndex()
+                                    .entriesByKey[calleeLeaf]
+                                    ?.firstOrNull()
+                                    ?.sig
+                        val isTopFnTypeParamArg =
+                            topSig?.let { sig ->
+                                val paramTy = sig.typedParamSynTypeAt(argIdx)?.let(::unwrapSynType) as? SynType.Path
+                                val tpNames =
+                                    sig.generics.params
+                                        .toList()
+                                        .filterIsInstance<GenericParam.TypeParam>()
+                                        .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                        .toSet()
+                                val firstIdent = paramTy?.path?.firstCleanIdent()
+                                paramTy != null &&
+                                    paramTy.qself == null &&
+                                    paramTy.path.segments.len() == 1 &&
+                                    firstIdent != null &&
+                                    rustTypeIdentToKotlin(firstIdent) in tpNames
+                            } == true
+                        val isTraitSelfParamArg =
+                            qselfTraitMethodSig?.let { sig ->
+                                val typedIdx = if (sig.hasSelfReceiver()) argIdx - 1 else argIdx
+                                if (typedIdx < 0) {
+                                    true
+                                } else {
+                                    val pTy = sig.typedParamSynTypeAt(typedIdx)?.let(::unwrapSynType) as? SynType.Path
+                                    val firstSeg =
+                                        pTy
+                                            ?.path
+                                            ?.segments
+                                            ?.toList()
+                                            ?.firstOrNull()
+                                            ?.cleanIdent()
+                                    firstSeg == "Self"
+                                }
+                            } == true
+                        if (isGenericOrSelfSimple || isTopFnTypeParamArg || isTraitSelfParamArg) qselfNumericKind else null
+                    } else {
+                        null
+                    }
                 val paramKind =
                     calleeParamNumericKinds?.get(argIdx)
                         ?: if (argIdx == 0 && rawArgs.size == 1 && plainCalleeBase.substringAfterLast('.') == "new") {
                             val atomicOwner = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.').trim()
                             atomicOwnerValueNumericKind(atomicOwner)
                         } else {
-                            null
+                            qselfParamNumericKind
                         }
-                val expectedPointerKind = calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
-                val expectedParamSimpleType = calleeParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                 when {
                     (callee == "ioctl" || callee.endsWith(".ioctl")) && argIdx >= 2 ->
                         renderVariadicI64OrPtrArg(argExpr, allowAddressablePtr = true, preferI64Init = false)
@@ -1834,7 +1907,7 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
                 return "object : Hasher { " +
                     "private var state: ULong = 0xcbf29ce484222325uL; " +
                     "override fun finish(): ULong = state; " +
-                    "override fun write(bytes: UByteArray) { " +
+                    "override fun write(bytes: List<UByte>) { " +
                     "for (b in bytes) { state = (state xor b.toULong()) * 0x100000001b3uL } " +
                     "} }"
             }
@@ -1861,8 +1934,29 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
                 } else {
                     "(${ctx.renderArg(0)})()"
                 }
+            val rawOkTy =
+                if (unwrapped is Expr.Closure && unwrapped.inputs.isEmpty()) {
+                    val bodyExpr = emitter.unwrapParenOrGroupExpr(unwrapped.body)
+                    if (bodyExpr is Expr.BlockExpr) {
+                        val lastStmt = bodyExpr.block.stmts.lastOrNull()
+                        if (lastStmt == null || (lastStmt is Stmt.ExprStmt && lastStmt.semiToken != null) || lastStmt !is Stmt.ExprStmt) {
+                            "Unit"
+                        } else {
+                            emitter.inferExprRenderedType(lastStmt.expr, ctx.selfTypeName)
+                                ?: emitter.inferExprNumericKind(lastStmt.expr, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                        }
+                    } else {
+                        emitter.inferExprRenderedType(unwrapped.body, ctx.selfTypeName)
+                            ?: emitter.inferExprNumericKind(unwrapped.body, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                    }
+                } else {
+                    null
+                }
+            val okTy =
+                rawOkTy?.takeIf { it.isNotEmpty() && '*' !in it }
+                    ?: if (okBody.isEmpty()) "Unit" else "Any?"
             return if (emitter.usesTaggedCoreResult()) {
-                "try { $resName.Ok($okBody) } catch (e: Throwable) { $resName.Err(e) }"
+                "try { $resName.Ok<$okTy, Throwable>($okBody) } catch (e: Throwable) { $resName.Err<$okTy, Throwable>(e) }"
             } else {
                 "try { Result.success($okBody) } catch (e: Throwable) { Result.failure(e) }"
             }

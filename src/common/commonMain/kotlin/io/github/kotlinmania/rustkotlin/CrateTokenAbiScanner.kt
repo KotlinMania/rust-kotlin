@@ -3592,7 +3592,7 @@ internal fun discoverExternalCrateAbiFromDisk(
  * packages, tuple-struct arity, generic enum variant arity, non-default const parameter shapes,
  * two-field result data classes, and nullable return types from sibling crate `.kt` files.
  */
-private class ExternalKotlinSymbolWalker(
+internal class ExternalKotlinSymbolWalker(
     sourceText: String,
     private val expectedCrateNs: String,
     private val pkgMapBySym: MutableMap<String, LinkedHashSet<String>>,
@@ -3772,6 +3772,7 @@ private class ExternalKotlinSymbolWalker(
                 variantName = clsName,
                 declKw = declKw,
                 modifiers = modifiers,
+                packageName = packageName,
                 typeParamSlice = typeParamSlice,
                 hasExplicitCtorKw = hasExplicitCtorKw,
                 openParenIdx = openParenIdx,
@@ -3795,6 +3796,7 @@ private class ExternalKotlinSymbolWalker(
         variantName: String,
         declKw: String,
         modifiers: Set<String>,
+        packageName: String,
         typeParamSlice: String?,
         hasExplicitCtorKw: Boolean,
         openParenIdx: Int,
@@ -3808,11 +3810,13 @@ private class ExternalKotlinSymbolWalker(
             }
             return
         }
-        if (declKw == "class" && typeParamSlice != null && openParenIdx >= 0 && punctAt(afterHeaderIdx) == ':') {
+        if (declKw == "class" && openParenIdx >= 0 && punctAt(afterHeaderIdx) == ':') {
+            val baseIdx = nextNonTriviaIndex(afterHeaderIdx + 1, endExclusive)
+            if (identTextAt(baseIdx) != ownerCls) return
+            inspectFnParamSimpleTypes("$ownerCls.$variantName", packageName, openParenIdx, closeParenIdx)
+            if (typeParamSlice == null || punctAt(nextNonTriviaIndex(baseIdx + 1, endExclusive)) != '<') return
             val typeArity = splitTopLevelCommaList(typeParamSlice).size
             if (typeArity <= 0) return
-            val baseIdx = nextNonTriviaIndex(afterHeaderIdx + 1, endExclusive)
-            if (identTextAt(baseIdx) != ownerCls || punctAt(nextNonTriviaIndex(baseIdx + 1, endExclusive)) != '<') return
             val isEmptyUnitParens =
                 !hasExplicitCtorKw &&
                     "data" !in modifiers &&

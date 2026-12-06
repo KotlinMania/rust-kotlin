@@ -1389,6 +1389,14 @@ internal class MacroRulesFileExpander(
                     result.add(stmt)
                     continue
                 }
+                val stmtItem = stmt.item
+                if (stmtItem is Item.Macro && stmtItem.ident == null) {
+                    val expandedMacItems = withExpansionDepth(depth + 1) { expandAndFoldItemList(listOf(stmtItem), depth + 1) }
+                    if (expandedMacItems.size != 1 || expandedMacItems[0] !== stmtItem) {
+                        result.addAll(expandedMacItems.map { Stmt.ItemStmt(item = it) })
+                        continue
+                    }
+                }
             }
             if (stmt is Stmt.MacroStmt) {
                 val stmtMacName = stmt.mac.path.lastIdentText()
@@ -1413,6 +1421,28 @@ internal class MacroRulesFileExpander(
                             result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(parsedStmts, depth + 1) })
                             continue
                         }
+                    }
+                }
+                val cleanMacName = stmtMacName?.removePrefix("r#")
+                val wrapperRule = cleanMacName?.let { activeRules().itemWrapperMacroRulesByName[it] }
+                if (wrapperRule != null && wrapperRule.mode == "unwrap_items") {
+                    val normalized = SynAstFragmentParser.parseNormalizedFile(stmt.mac.tokens.clone())
+                    if (normalized != null) {
+                        val expandedItems = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
+                        result.addAll(expandedItems.map { Stmt.ItemStmt(item = it) })
+                        continue
+                    }
+                }
+                val externRule = cleanMacName?.let { activeRules().implExternMethodMacroRulesByName[it] }
+                if (externRule != null) {
+                    val normalized =
+                        SynAstFragmentParser.parseNormalizedFile(
+                            rewriteBodylessExternFnSemisToEmptyBlocks(stmt.mac.tokens.clone()),
+                        )
+                    if (normalized != null) {
+                        val expandedItems = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
+                        result.addAll(expandedItems.map { Stmt.ItemStmt(item = it) })
+                        continue
                     }
                 }
                 if (def != null) {
@@ -1467,7 +1497,10 @@ internal class MacroRulesFileExpander(
     private fun tryExpandMacroStmts(def: MacroRulesDef, invocation: Macro, depth: Int): List<Stmt>? {
         val substitutedStream = expandMacroToTokenStream(def, invocation) ?: return null
         if (substitutedStream.isEmpty()) return emptyList()
-        val fnStmts = SynAstFragmentParser.parseNormalizedBlockStmts(substitutedStream) ?: return null
+        val fnStmts =
+            SynAstFragmentParser.parseNormalizedBlockStmts(substitutedStream.clone())
+                ?: SynAstFragmentParser.parseNormalizedFile(substitutedStream.clone())?.items?.map { Stmt.ItemStmt(item = it) }
+                ?: return null
         return withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(fnStmts, depth + 1) }
     }
 

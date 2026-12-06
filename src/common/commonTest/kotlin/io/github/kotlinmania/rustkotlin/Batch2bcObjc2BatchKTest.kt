@@ -203,7 +203,7 @@ class Batch2bcObjc2BatchKTest {
         assertContains(structsKt, "fun addProtocolMethods(")
         assertFalse("fun <P" in structsKt, structsKt)
         assertContains(functionsKt, "objc2Result.ping()")
-        assertContains(functionsKt, "(RcTestObject::retain as (RcTestObject, Sel) -> MutPtr)")
+        assertContains(functionsKt, "run<(RcTestObject, Sel) -> MutPtr> { RcTestObject::retain }")
         assertContains(callerKt, "b.addProtocolMethods(")
         assertFalse("addProtocolMethods<MyProto>" in callerKt, callerKt)
     }
