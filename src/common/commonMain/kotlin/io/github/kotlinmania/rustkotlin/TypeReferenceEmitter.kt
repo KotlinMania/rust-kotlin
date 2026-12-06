@@ -413,6 +413,8 @@ internal fun KotlinJ2KEmitter.isAlreadyRenderedAsNumericKind(rendered: String, k
             (kind == NumericKind.I64 && s.endsWith("L") && !s.endsWith("uL") && !s.contains(".to"))
     }
     val expectedSuffix = NUMERIC_SUFFIX_BY_KIND[kind] ?: return false
+    val pureName = numericKindToPureTypeName(kind)
+    if (s == "$pureName.MAX_VALUE" || s == "$pureName.MIN_VALUE") return true
     if (s.endsWith(expectedSuffix)) return true
     if (kind == NumericKind.F16 && (s.startsWith("F16.") || s == "F16()")) return true
     if (kind == NumericKind.F128 && (s.startsWith("F128.") || s == "F128()")) return true

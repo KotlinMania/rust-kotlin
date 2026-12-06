@@ -2711,13 +2711,18 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 currentTailExpectsUnitResultOk = savedTailOk
             }
         val singleCheckType = patCond.removePrefix("$subjectText is ").substringBefore(" && ").trim()
+        val bareVariantForCast = singleCheckType.substringBefore('<').trim()
+        val concreteCastType = parameterizedVariantCastType(bareVariantForCast, subjectText, selfTypeName)
+        val conditionAlreadyCastsToConcrete =
+            patCond.contains("($subjectText as $concreteCastType)") &&
+                (subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
         val isSingleSmartCast =
             !(isLastArm && guardText == null) &&
                 guardText?.contains(" || ") != true &&
                 !patCond.contains(" || ") &&
                 patCond.startsWith("$subjectText is ") &&
                 isStarProjectedOrPlainCheckType(singleCheckType) &&
-                preservesConcreteTypeArgsOnSmartCast(singleCheckType, subjectText, selfTypeName) &&
+                (preservesConcreteTypeArgsOnSmartCast(singleCheckType, subjectText, selfTypeName) || conditionAlreadyCastsToConcrete) &&
                 ((guardText == null && !patCond.contains(" && ")) || subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
         val bindings =
             extractMatchArmBindings(

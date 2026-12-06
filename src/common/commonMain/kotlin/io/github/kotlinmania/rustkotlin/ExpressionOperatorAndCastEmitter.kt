@@ -597,7 +597,14 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             recordExperimentalBitwiseOpIfNeeded(op, leftInferredKind, rightInferredKind, selfTypeName = selfTypeName, operandExpr = leftOperand)
         }
         val rawArith =
-            if (headerContext.isBatchCrateOutput && right.contains('\n')) {
+            if (isEqOp) {
+                renderNullLiteralEqualityFold(left, right, negate = expr.op is BinOp.Ne)
+                    ?: if (headerContext.isBatchCrateOutput && right.contains('\n')) {
+                        "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+                    } else {
+                        "$left $op $right"
+                    }
+            } else if (headerContext.isBatchCrateOutput && right.contains('\n')) {
                 "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
             } else {
                 "$left $op $right"

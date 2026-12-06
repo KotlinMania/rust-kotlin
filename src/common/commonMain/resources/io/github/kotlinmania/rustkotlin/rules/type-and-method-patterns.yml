@@ -740,6 +740,7 @@ calleePatternRules:
     replace: "{quotedSelfType}"
 
   # Formatting trait UFCS (`Display::fmt`, `Debug::fmt`, etc.) and integer companion `min`/`max`
+  - { arity: 2, calleeGuard: fmtTraitMethodStrArg0, replace: "{arg1}.append({arg0})" }
   - { arity: 2, calleeGuard: fmtTraitMethod, replace: "{arg1}.append(({arg0}).toString())" }
 
   - match: "Byte.min UByte.min Short.min UShort.min Int.min UInt.min Long.min ULong.min"

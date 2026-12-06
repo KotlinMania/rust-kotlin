@@ -1512,12 +1512,20 @@ private fun tryRenderDeclarativeCalleeRules(
             "fmtStringBuilderArg0" ->
                 argCount > 0 && emitter.isFmtStringBuilderReceiver(ctx.nonUnitArgs[0], neutralArg(0), ctx.selfTypeName)
             "noCalleeTypeArgs" -> '<' !in callee
-            "strArg0" ->
-                argCount > 0 &&
-                    (
-                        (emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0]) as? Expr.Lit)?.lit is Lit.Str ||
-                            emitter.inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)?.removeSuffix("?")?.trim() == "String"
-                    )
+            "strArg0" -> {
+                if (argCount <= 0) {
+                    false
+                } else {
+                    val unwrappedArg = emitter.unwrapTransparentCastExpr(ctx.nonUnitArgs[0])
+                    (unwrappedArg as? Expr.Lit)?.lit is Lit.Str ||
+                        emitter.inferExprRenderedType(unwrappedArg, ctx.selfTypeName)?.removeSuffix("?")?.trim() == "String" ||
+                        (
+                            (unwrappedArg as? Expr.MethodCall)?.method?.toString()?.removePrefix("r#") in setOf("to_string_lossy", "to_string") &&
+                                (unwrappedArg as Expr.MethodCall).args.isEmpty()
+                        )
+                }
+            }
+            "fmtTraitMethodStrArg0" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("strArg0")
             "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase)
             "notPtrFromRawParts" -> ctx.rawFuncPathSegs.takeLast(2) !in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
             else -> throw IllegalArgumentException("Unknown calleeGuard '$guard'")

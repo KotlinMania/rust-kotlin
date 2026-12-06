@@ -1353,7 +1353,7 @@ private class ExprTypeInferenceEngine(
                 when {
                     (rawMethod == "is_some" || rawMethod == "is_none" || rawMethod == "is_some_and" || rawMethod == "is_none_or") ->
                         return "Boolean"
-                    (rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty() ->
+                    (rawMethod == "unwrap" || rawMethod == "unwrap_unchecked" || rawMethod == "unwrap_or_default") && expr.args.isEmpty() ->
                         return taggedPayload
                     (rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS || rawMethod == "expect") && expr.args.size == 1 ->
                         return taggedPayload
@@ -1391,7 +1391,7 @@ private class ExprTypeInferenceEngine(
             }
             val recvIsNullable = optRecvTy != null && optRecvTy.endsWith("?")
             if (recvIsNullable) {
-                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty()) ||
+                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked" || rawMethod == "unwrap_or_default") && expr.args.isEmpty()) ||
                     ((rawMethod == "expect" || rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS) && expr.args.size == 1)
                 ) {
                     return optRecvTy.removeSuffix("?")
@@ -1469,7 +1469,7 @@ private class ExprTypeInferenceEngine(
                     rustResultTypeArguments(rt)?.first ?: rt.asKotlinRenderedType()?.singleArgOf("Result", "RustResult")
                 }
             if (resultOkTy != null) {
-                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty()) ||
+                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked" || rawMethod == "unwrap_or_default") && expr.args.isEmpty()) ||
                     ((rawMethod == "expect" || rawMethod in OPTION_UNWRAP_SINGLE_ARG_METHODS) && expr.args.size == 1)
                 ) {
                     return resultOkTy
@@ -1647,6 +1647,12 @@ private class ExprTypeInferenceEngine(
                 inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it } -> "String"
             (rawMethod == "split_once" || rawMethod == "rsplit_once") && expr.args.size == 1 -> "Pair<String, String>?"
             rawMethod == "as_str" && expr.args.isEmpty() && inspector.instanceMethodsByType.values.none { "asStr" in it } -> "String"
+            (rawMethod == "to_string" || rawMethod == "to_string_lossy") &&
+                expr.args.isEmpty() &&
+                inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it } -> "String"
+            rawMethod == "to_owned" &&
+                expr.args.isEmpty() &&
+                lazyRecvType?.removeSuffix("?")?.trim() == "String" -> "String"
             (rawMethod == "ok_or" || rawMethod == "ok_or_else") && expr.args.size == 1 ->
                 if (emitter.usesTaggedCoreResult()) {
                     val okInner = lazyRecvType?.removeSuffix("?")?.trim() ?: "*"

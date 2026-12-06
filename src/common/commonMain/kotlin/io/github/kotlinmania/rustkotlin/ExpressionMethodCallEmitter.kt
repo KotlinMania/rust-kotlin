@@ -1517,6 +1517,17 @@ private object TaggedOptionMethodRule : MethodLoweringRule() {
 
 private object StringAsPtrMethodRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if ((ctx.cleanMethod == "to_string" || ctx.cleanMethod == "to_owned") &&
+            ctx.nonUnitArgs.isEmpty() &&
+            ctx.expr.turbofish == null
+        ) {
+            val rawRecvTy =
+                (ctx.emitter.currentTypedLocals[ctx.receiver] ?: ctx.emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName))
+                    ?.trim()
+            if (rawRecvTy == "String" || rawRecvTy == "kotlin.String") {
+                return ctx.receiver
+            }
+        }
         if (ctx.cleanMethod != "as_ptr" || ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val recvTy = ctx.inferredRecvTy?.removePrefix("kotlin.")?.trim() ?: return null
         return when (recvTy) {

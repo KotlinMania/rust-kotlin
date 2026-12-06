@@ -2315,6 +2315,8 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
         val kt = p.lastKotlinTypeName() ?: continue
         queue.addLast(kt to p)
     }
+    val liftedAssocNameSet =
+        liftedAssocs.mapNotNullTo(hashSetOf()) { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
     val traitDecls = mutableListOf<Item.Trait>()
     while (queue.isNotEmpty()) {
         val (trName, path) = queue.removeFirst()
@@ -2324,6 +2326,17 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
         for (sup in decl.supertraits.toList()) {
             if (sup is TypeParamBound.Trait && sup.maybe == null) {
                 sup.path.lastKotlinTypeName()?.let { queue.addLast(it to sup.path) }
+            }
+        }
+        for (item in decl.items) {
+            if (item is TraitItem.AssocType &&
+                rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) in liftedAssocNameSet
+            ) {
+                for (b in item.bounds.toList()) {
+                    if (b is TypeParamBound.Trait && b.maybe == null) {
+                        b.path.lastKotlinTypeName()?.let { queue.addLast(it to b.path) }
+                    }
+                }
             }
         }
     }

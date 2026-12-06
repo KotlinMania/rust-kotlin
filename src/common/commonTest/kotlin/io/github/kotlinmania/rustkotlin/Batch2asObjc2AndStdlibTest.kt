@@ -335,4 +335,86 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(defsKt, "fun <Super, E : ClassType<Super>> callError(): Int = encounteredError<Super, E>()")
         assertContains(defsKt, "msgSendErrorSendErrMethodFamily(): Int = encounteredError<Super, E>()")
     }
+
+    @Test
+    fun warningCleanupsTransitiveBoundsSmartCastToStringUnusedAndOptionEnv() {
+        val modRs =
+            """
+            use core::mem::ManuallyDrop;
+            use core::fmt;
+
+            pub unsafe trait RefEncode {
+                const ENCODING_REF: usize;
+            }
+            pub struct Obj;
+            unsafe impl RefEncode for Obj {
+                const ENCODING_REF: usize = 0;
+            }
+            pub trait MessageReceiver {
+                type __Inner: ?Sized + RefEncode;
+                fn as_raw_receiver(self) -> usize;
+            }
+            pub trait ConvertArgs {
+                type __Inner;
+            }
+            pub trait RetainSemantics<R> {
+                type ReceiverInner: MessageReceiver;
+                fn prepare_message_send(receiver: R) -> Self::ReceiverInner;
+            }
+            pub fn send_msg<R, A: ConvertArgs, MF: RetainSemantics<R>>(receiver: R, _args: A) -> usize {
+                MF::prepare_message_send(receiver).as_raw_receiver()
+            }
+
+            pub enum Helper<E> {
+                BitField(u8, Option<(u64, E)>),
+                Other(E),
+            }
+            pub fn render_bitfield<E>(h: &Helper<E>) -> u8 {
+                match h {
+                    Helper::BitField(size, Some((off, _))) if *off > 0 => *size,
+                    _ => 0,
+                }
+            }
+            pub fn max_size(off_typ: Option<(u64, usize)>) -> usize {
+                8usize.max(off_typ.and_then(|(_, sz)| Some(sz)).unwrap_or_default())
+            }
+            pub fn fmt_and_strings(f: &mut fmt::Formatter<'_>, name: &str, opt: Option<&str>, x: u32) -> Result<String, fmt::Error> {
+                let s = name.to_string();
+                let msg = format!("a {} b {} c {}", x, "CFRelease", opt.unwrap_or(""));
+                fmt::Display::fmt(s, f)?;
+                let _unused = ManuallyDrop::new(x);
+                let _ = ManuallyDrop::new(s);
+                Ok(msg)
+            }
+            pub fn limits() -> isize {
+                isize::MAX as isize
+            }
+            pub fn check_env() -> (bool, Option<&'static str>) {
+                let overridden = option_env!("UNSET_CLASS_OVERRIDE") == Some("1");
+                let var = option_env!("MACOSX_DEPLOYMENT_TARGET");
+                (overridden, var)
+            }
+            """.trimIndent()
+        val out = runSplitObjc2Like(mapOf("/crate/src/warnings.rs" to modRs))
+        val warningsKt = out.entries.first { it.key.endsWith("Warnings.kt") }.value
+
+        // 1. Transitive associated type bound from MessageReceiver -> RefEncode
+        assertContains(warningsKt, "Inner : RefEncode")
+        // 2. Smart cast in guarded when arm: no redundant `as Helper.BitField<E>` inside body
+        assertContains(warningsKt, "val (size, _) = h")
+        assertFalse(warningsKt.contains("val (size, _) = h as Helper.BitField<E>"), warningsKt)
+        // 3. No redundant conversions
+        assertFalse(warningsKt.contains("(\"CFRelease\").toString()"), warningsKt)
+        assertFalse(warningsKt.contains("(opt ?: \"\").toString()"), warningsKt)
+        assertFalse(warningsKt.contains("val s = name.toString()"), warningsKt)
+        assertContains(warningsKt, "f.append(s)")
+        assertFalse(warningsKt.contains("Long.MAX_VALUE.toLong()"), warningsKt)
+        assertFalse(warningsKt.contains("?: 0).toInt()"), warningsKt)
+        // 4. Side-effect-free ManuallyDrop::new discarded locals omitted
+        assertFalse(warningsKt.contains("\n    x\n"), warningsKt)
+        assertFalse(warningsKt.contains("\n    s\n"), warningsKt)
+        // 5. option_env! equality folds to false and local gets explicit String? type
+        assertContains(warningsKt, "val overridden = false")
+        assertContains(warningsKt, "val variable: String? = null")
+    }
 }

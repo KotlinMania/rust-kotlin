@@ -1726,7 +1726,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 }
             }
         if (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts)) {
-            return if (singleExpr != null && isSideEffectFreeExpr(singleExpr)) "" else "$indent$renderedBlockRhs"
+            return if ((singleExpr != null && isSideEffectFreeExpr(singleExpr)) || KotlinTokenWalker(renderedBlockRhs.trim()).isSingleSimpleIdentifierOrThis()) "" else "$indent$renderedBlockRhs"
         }
         val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
         recordLocalInferredType(patText, typeAnnotation, recordedExpr, rawRhsForRecord, selfTypeName, pat = pat)
@@ -1889,6 +1889,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         val inferredNullTy = inferExprRenderedType(initExpr, selfTypeName)?.trim()
         if (!inferredNullTy.isNullOrEmpty() && inferredNullTy !in setOf("Nothing?", "Nothing", "Any?", "Any")) {
             typeAnnotation = if (inferredNullTy.endsWith("?")) inferredNullTy else "$inferredNullTy?"
+        } else if ((unwrappedInitExpr as? Expr.Macro)?.mac?.path?.lastCleanIdent() == "option_env") {
+            typeAnnotation = "String?"
         }
     }
     if (rhs == "null" && typeAnnotation != null && !typeAnnotation.endsWith("?")) {
@@ -2304,7 +2306,7 @@ private fun KotlinJ2KEmitter.renderDiscardedLocalInitStmt(
     renderedRhs: String,
     indent: String,
 ): String {
-    if (isSideEffectFreeExpr(initExpr)) return ""
+    if (isSideEffectFreeExpr(initExpr) || KotlinTokenWalker(renderedRhs.trim()).isSingleSimpleIdentifierOrThis()) return ""
     val core = unwrapParenOrGroupExpr(initExpr)
     if (core is Expr.Binary && isComparisonOrLogicalBinOp(core.op)) {
         return "${indent}if ($renderedRhs) Unit"

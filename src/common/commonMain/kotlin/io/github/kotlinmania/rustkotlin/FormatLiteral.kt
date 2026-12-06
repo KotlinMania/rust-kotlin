@@ -70,12 +70,13 @@ internal fun renderRustFormatStringToKotlin(
         }
     if (hasNestedQuotes) {
         if (pieces.isEmpty()) return "\"\""
-        return pieces.joinToString(" + ") { piece ->
-            when (piece) {
-                is FormatTemplatePiece.LiteralText -> renderKotlinDoubleQuotedString(piece.text)
-                is FormatTemplatePiece.Interpolation -> "(${piece.expr}).toString()"
-            }
-        }
+        return pieces
+            .mapIndexed { index, piece ->
+                when (piece) {
+                    is FormatTemplatePiece.LiteralText -> renderKotlinDoubleQuotedString(piece.text)
+                    is FormatTemplatePiece.Interpolation -> formatPlusConcatPiece(piece.expr, isFirst = index == 0)
+                }
+            }.joinToString(" + ")
     }
 
     val sb = StringBuilder("\"")
@@ -142,6 +143,65 @@ private fun isSimpleKotlinIdentifier(expr: String): Boolean {
     val first = expr.first()
     if (!(first.isLetter() || first == '_')) return false
     return expr.all { it.isLetterOrDigit() || it == '_' }
+}
+
+private fun isPlainKotlinStringLiteral(expr: String): Boolean {
+    if (expr.length < 2 || !expr.startsWith("\"") || !expr.endsWith("\"")) return false
+    var i = 1
+    while (i < expr.length - 1) {
+        val ch = expr[i]
+        if (ch == '\\') {
+            if (i + 1 >= expr.length - 1) return false
+            i += 2
+            continue
+        }
+        if (ch == '"' || ch == '$') return false
+        i++
+    }
+    return true
+}
+
+private fun isObviouslyStringTypedKotlinExpr(expr: String): Boolean {
+    var s = expr.trim()
+    while (s.length >= 2 && s.startsWith("(") && s.endsWith(")") && KotlinTokenWalker.hasOuterBalancedParens(s)) {
+        s = s.substring(1, s.length - 1).trim()
+    }
+    if (isPlainKotlinStringLiteral(s)) return true
+    val elvisIdx = s.lastIndexOf("?:")
+    if (elvisIdx > 0 && isPlainKotlinStringLiteral(s.substring(elvisIdx + 2).trim())) return true
+    if (s.startsWith("if ") || s.startsWith("if(")) {
+        val elseIdx = s.lastIndexOf(" else ")
+        if (elseIdx > 0) {
+            val thenPart =
+                s
+                    .substring(s.indexOf(')') + 1, elseIdx)
+                    .trim()
+                    .removeSurrounding("{", "}")
+                    .trim()
+            val elsePart =
+                s
+                    .substring(elseIdx + 6)
+                    .trim()
+                    .removeSurrounding("{", "}")
+                    .trim()
+            if (isPlainKotlinStringLiteral(thenPart) && isPlainKotlinStringLiteral(elsePart)) return true
+        }
+    }
+    return false
+}
+
+private fun formatPlusConcatPiece(
+    expr: String,
+    isFirst: Boolean,
+): String {
+    val trimmed = expr.trim()
+    if (isPlainKotlinStringLiteral(trimmed) || isSimpleKotlinIdentifier(trimmed)) {
+        return trimmed
+    }
+    if (!isFirst || isObviouslyStringTypedKotlinExpr(trimmed)) {
+        return "($trimmed)"
+    }
+    return "($trimmed).toString()"
 }
 
 internal fun renderRustFormatAsKotlinTemplate(

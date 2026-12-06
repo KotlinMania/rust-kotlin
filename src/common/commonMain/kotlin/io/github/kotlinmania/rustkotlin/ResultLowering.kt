@@ -475,7 +475,59 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
         val eq = "($lhs).contentEquals($rhs)"
         return if (negate) "!$eq" else eq
     }
+    renderNullLiteralEqualityFold(lhs, rhs, negate)?.let { return it }
     return "$lhs ${if (negate) "!=" else "=="} $rhs"
+}
+
+internal fun renderNullLiteralEqualityFold(
+    lhs: String,
+    rhs: String,
+    negate: Boolean,
+): String? {
+    val l = lhs.trim()
+    val r = rhs.trim()
+    val compared =
+        when {
+            l == "null" -> r
+            r == "null" -> l
+            else -> return null
+        }
+    if (!isObviouslyNonNullKotlinLiteral(compared)) return null
+    return if (negate) "true" else "false"
+}
+
+private fun isObviouslyNonNullKotlinLiteral(expr: String): Boolean {
+    var s = expr.trim()
+    while (s.length >= 2 && s.startsWith("(") && s.endsWith(")") && KotlinTokenWalker.hasOuterBalancedParens(s)) {
+        s = s.substring(1, s.length - 1).trim()
+    }
+    if (s == "true" || s == "false") return true
+    if (s.length >= 2 && s.startsWith("\"") && s.endsWith("\"")) {
+        var i = 1
+        var valid = true
+        while (i < s.length - 1) {
+            val ch = s[i]
+            if (ch == '\\') {
+                if (i + 1 >= s.length - 1) {
+                    valid = false
+                    break
+                }
+                i += 2
+                continue
+            }
+            if (ch == '"') {
+                valid = false
+                break
+            }
+            i++
+        }
+        if (valid) return true
+    }
+    if (s.length >= 3 && s.startsWith("'") && s.endsWith("'")) return true
+    val unsignedOrLong = s.removePrefix("-").trim()
+    return unsignedOrLong.isNotEmpty() &&
+        unsignedOrLong.first().isDigit() &&
+        unsignedOrLong.all { it.isLetterOrDigit() || it == '_' || it == '.' }
 }
 
 private fun KotlinJ2KEmitter.isNumericLiteralOperand(expression: Expr): Boolean {
