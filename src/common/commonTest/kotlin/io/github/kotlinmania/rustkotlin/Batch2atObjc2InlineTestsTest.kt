@@ -158,7 +158,7 @@ class Batch2atObjc2InlineTestsTest {
         assertContains(inlineKt, "CELL.get().write(MaybeUninit.new(MyClass(7), UnresolvedTypeLayout<MyClass>()), UnresolvedTypeLayout<MaybeUninit<MyClass>>())")
         assertContains(inlineKt, "CELL.get().read(UnresolvedTypeLayout<MaybeUninit<MyClass>>()).assumeInit()")
         assertContains(inlineKt, "val m: Mutex<MutableList<Int>> = Mutex.new(mutableListOf())")
-        assertContains(inlineKt, "m.lock().push(1)")
+        assertContains(inlineKt, "m.lock().deref().add(1)")
         assertFalse(inlineKt.contains("m.lock().unwrap()"), inlineKt)
     }
 
@@ -258,10 +258,11 @@ class Batch2atObjc2InlineTestsTest {
 
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODINGS")
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODING_RETURN")
-        assertContains(inlineKt, "val OPERATIONS: Mutex<MutableList<Int>> = Mutex.new(mutableListOf())")
-        assertContains(inlineKt, "public override val ENCODING_REF: Encoding = Encoding")
+        assertContains(inlineKt, "var OPERATIONS: Mutex<MutableList<Int>> = Mutex.new(mutableListOf())")
+        assertContains(inlineKt, "public override val ENCODING_REF: Encoding")
+        assertContains(inlineKt, "get() = Companion.ENCODING_REF")
         assertContains(inlineKt, "OBJC2_CLASS.get().write(MaybeUninit.new(c, UnresolvedTypeLayout<AnyClass>()), UnresolvedTypeLayout<MaybeUninit<AnyClass>>())")
-        assertContains(inlineKt, "OPERATIONS.lock().push(1)")
+        assertContains(inlineKt, "OPERATIONS.lock().deref().add(1)")
         assertContains(inlineKt, "val name = \"io::github::kotlinmania::sample::verify\"")
         assertContains(inlineKt, "cls.verifySel(1u, Unit.ENCODINGS, UInt.ENCODING)")
         assertContains(inlineKt, "cls.verifySel(2u, listOf(UInt.ENCODING), Unit.ENCODING_RETURN)")

@@ -10,6 +10,7 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
@@ -314,6 +315,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 when {
                     mutableReferencePointeeType(baseRenderedTy) != null -> "($base).read()"
                     refCellGuardPointeeType(baseRenderedTy) != null -> "($base).value"
+                    baseRenderedTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.headKotlinTypePath()
+                        ?.let { it in STDLIB_SINGLE_ARG_DEREF_GUARDS && it !in inspector.declaredTypeNames } == true ->
+                        "($base).deref()"
                     baseRenderedTy?.endsWith("?") == true && !base.endsWith("!!") ->
                         markNonNullChecked(expr.base, base, wrapNonAtomic = true)
                     else -> base
@@ -450,15 +457,23 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             fun renderTupleElem(idx: Int): String {
                 val elemTarget = expectedElemTypes?.get(idx)?.trim()?.takeIf { it.isNotEmpty() }
                 if (elemTarget == null) return renderExpr(elems[idx], indent, selfTypeName)
+                val elemNumKind = resolveNumericKind(elemTarget.removeSuffix("?"))
                 val savedParseTarget = currentExpectedParseTargetType
                 val savedReturnTarget = currentEnclosingReturnRenderedType
+                val savedNumKind = currentExpectedNumericKind
                 currentExpectedParseTargetType = elemTarget
                 currentEnclosingReturnRenderedType = elemTarget
+                currentExpectedNumericKind = elemNumKind
                 return try {
-                    renderExpr(elems[idx], indent, selfTypeName)
+                    if (elemNumKind != null) {
+                        renderTypedNumericInitializer(elems[idx], elemNumKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(elems[idx], indent, selfTypeName)
+                    }
                 } finally {
                     currentExpectedParseTargetType = savedParseTarget
                     currentEnclosingReturnRenderedType = savedReturnTarget
+                    currentExpectedNumericKind = savedNumKind
                 }
             }
             when (elems.size) {
@@ -1223,34 +1238,77 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         val bodyText =
             if (body is Expr.BlockExpr) {
                 val stmts = body.block.stmts
-                if (stmts.isEmpty() && hoistedDestructurings.isEmpty()) {
-                    ""
-                } else {
-                    val renderedStmts =
-                        stmts.mapIndexed { stmtIdx, stmt ->
-                            val isLastValueExpr =
-                                stmtIdx == stmts.lastIndex &&
-                                    stmt is Stmt.ExprStmt &&
-                                    stmt.semiToken == null &&
-                                    !isExplicitControlFlowJump(stmt.expr)
-                            currentExpectedNumericKind = if (isLastValueExpr) closureRetKind else null
-                            currentExpectedParseTargetType = if (isLastValueExpr) prevExpectedParseTarget else null
-                            try {
-                                renderStmt(
-                                    stmt = stmt,
-                                    indent = innerIndent,
-                                    selfTypeName = selfTypeName,
-                                    isTailReturn = false,
-                                    isLastExecutableStmt = (stmtIdx == stmts.lastIndex),
-                                    remainingStmts = stmts.drop(stmtIdx + 1),
-                                )
-                            } finally {
-                                currentExpectedNumericKind = null
-                                currentExpectedParseTargetType = null
+                val prevBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals
+                val savedClosureLocalFnRaws = mutableListOf<String>()
+                for (stmt in stmts) {
+                    val stmtItem = (stmt as? Stmt.ItemStmt)?.item ?: continue
+                    if (itemHasDocOnlyCfg(stmtItem)) continue
+                    when (stmtItem) {
+                        is Item.Fn -> {
+                            val cleanRaw = stmtItem.sig.cleanFnName()
+                            if (cleanRaw !in inspector.declaredTopLevelFnRawNames) {
+                                savedClosureLocalFnRaws += cleanRaw
+                                inspector.declaredTopLevelFnRawNames += cleanRaw
                             }
                         }
-                    val allLines = hoistedDestructurings.map { "$innerIndent$it" } + renderedStmts
-                    "\n" + allLines.joinToString("\n") + "\n$indent"
+                        is Item.Static -> {
+                            val rawStatic = stmtItem.ident.toString().removePrefix("r#")
+                            if (rawStatic != "_") {
+                                val ktStatic = rustConstIdentToKotlin(rawStatic)
+                                val renderedTy = renderType(stmtItem.ty, selfTypeName)
+                                if (renderedTy.isNotEmpty()) {
+                                    currentTypedLocals = currentTypedLocals + (ktStatic to renderedTy)
+                                    currentBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals + (ktStatic to renderedTy)
+                                }
+                            }
+                        }
+                        is Item.Const -> {
+                            val rawConst = stmtItem.ident.toString().removePrefix("r#")
+                            if (rawConst != "_") {
+                                val ktConst = rustConstIdentToKotlin(rawConst)
+                                val renderedTy = renderType(stmtItem.ty, selfTypeName)
+                                if (renderedTy.isNotEmpty()) {
+                                    currentTypedLocals = currentTypedLocals + (ktConst to renderedTy)
+                                    currentBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals + (ktConst to renderedTy)
+                                }
+                            }
+                        }
+                        else -> {}
+                    }
+                }
+                try {
+                    if (stmts.isEmpty() && hoistedDestructurings.isEmpty()) {
+                        ""
+                    } else {
+                        val renderedStmts =
+                            stmts.mapIndexed { stmtIdx, stmt ->
+                                val isLastValueExpr =
+                                    stmtIdx == stmts.lastIndex &&
+                                        stmt is Stmt.ExprStmt &&
+                                        stmt.semiToken == null &&
+                                        !isExplicitControlFlowJump(stmt.expr)
+                                currentExpectedNumericKind = if (isLastValueExpr) closureRetKind else null
+                                currentExpectedParseTargetType = if (isLastValueExpr) prevExpectedParseTarget else null
+                                try {
+                                    renderStmt(
+                                        stmt = stmt,
+                                        indent = innerIndent,
+                                        selfTypeName = selfTypeName,
+                                        isTailReturn = false,
+                                        isLastExecutableStmt = (stmtIdx == stmts.lastIndex),
+                                        remainingStmts = stmts.drop(stmtIdx + 1),
+                                    )
+                                } finally {
+                                    currentExpectedNumericKind = null
+                                    currentExpectedParseTargetType = null
+                                }
+                            }
+                        val allLines = hoistedDestructurings.map { "$innerIndent$it" } + renderedStmts
+                        "\n" + allLines.joinToString("\n") + "\n$indent"
+                    }
+                } finally {
+                    inspector.declaredTopLevelFnRawNames.removeAll(savedClosureLocalFnRaws.toSet())
+                    currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
                 }
             } else {
                 val bodyIndent = if (hoistedDestructurings.isEmpty()) indent else innerIndent

@@ -21,10 +21,12 @@ import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UseTree
+import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.parse2
@@ -1138,6 +1140,14 @@ internal class MacroRulesFileExpander(
                     }
                 }
                 if (def == null && builtinCfgName == null) {
+                    val expandedTl = tryExpandThreadLocalMacro(item.mac)
+                    if (expandedTl != null) {
+                        val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(expandedTl, depth + 1) }
+                        val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
+                        attachWrapperSpansToFirstExpandedItem(collectTransitiveWrapperSpansForItem(item), propagated)
+                        result.addAll(propagated)
+                        continue
+                    }
                     val wrapperMacroName =
                         item.mac.path
                             .lastIdentText()
@@ -1307,6 +1317,24 @@ internal class MacroRulesFileExpander(
                     val expanded = tryExpandMacroStmts(def, stmt.mac, depth)
                     if (expanded != null) {
                         result.addAll(expanded)
+                        continue
+                    }
+                } else if (builtinCfgName == null) {
+                    val expandedTl = tryExpandThreadLocalMacro(stmt.mac)
+                    if (expandedTl != null) {
+                        val tlStmts = expandedTl.map { Stmt.ItemStmt(item = it) }
+                        result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(tlStmts, depth + 1) })
+                        continue
+                    }
+                }
+            } else if (stmt is Stmt.ItemStmt && stmt.item is Item.Macro) {
+                val itemMac = stmt.item as Item.Macro
+                if (itemMac.ident == null) {
+                    val expandedTl = tryExpandThreadLocalMacro(itemMac.mac)
+                    if (expandedTl != null) {
+                        val propagated = propagateOuterAttrsToItems(itemMac.attrs, expandedTl)
+                        val tlStmts = propagated.map { Stmt.ItemStmt(item = it) }
+                        result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(tlStmts, depth + 1) })
                         continue
                     }
                 }
@@ -2407,10 +2435,298 @@ internal fun expandFileMacroRules(
         qualifiedExports.putAll(collectExternalMacroDefs(source, exportedOnly = true))
     }
     val expander = MacroRulesFileExpander(mergedDefs, qualifiedExports)
-    val expandedFile = expander.foldFile(file)
+    val expandedFile = flattenAnonymousConstBlocks(expander.foldFile(file))
     return ExpandedFileMacroRules(
         file = expandedFile,
         definitions = mergedDefs,
         macroWrapperSpansByTargetOffset = expander.macroWrapperSpansByTargetOffset,
     )
+}
+
+private val THREAD_LOCAL_MARKER_ATTR: Attribute by lazy {
+    val parsed =
+        SynAstFragmentParser.parseRawFile(
+            TokenStream.fromTokenTrees(
+                listOf(
+                    RustTokenCursor.punctTree('#', Spacing.Alone),
+                    RustTokenCursor.groupStreamTree(
+                        Delimiter.Bracket,
+                        TokenStream.fromTokenTrees(listOf(RustTokenCursor.identTree("__km_thread_local"))),
+                    ),
+                    RustTokenCursor.identTree("struct"),
+                    RustTokenCursor.identTree("_KmDummy"),
+                    RustTokenCursor.punctTree(';', Spacing.Alone),
+                ),
+            ),
+        )!!
+    (parsed.items.first() as Item.Struct).attrs.single()
+}
+
+private fun tryExpandThreadLocalMacro(mac: Macro): List<Item>? {
+    val segs = mac.path.segments.toList()
+    val lastIdent = segs.lastOrNull()?.cleanIdent() ?: return null
+    if (lastIdent != "thread_local") return null
+    if (segs.size > 1) {
+        val rootIdent = segs.first().cleanIdent()
+        if (rootIdent !in setOf("std", "crate", "self", "super")) return null
+    }
+    val rawToks = mac.clonedTokenList()
+    if (rawToks.isEmpty()) return emptyList()
+    val lastTok = rawToks.last()
+    val needsTrailingSemi = !(lastTok is TokenTree.Punct && lastTok.value.asChar() == ';')
+    val stream =
+        if (needsTrailingSemi) {
+            TokenStream.fromTokenTrees(rawToks + RustTokenCursor.punctTree(';', Spacing.Alone))
+        } else {
+            TokenStream.fromTokenTrees(rawToks)
+        }
+    val parsed = SynAstFragmentParser.parseNormalizedFile(stream) ?: return null
+    if (parsed.items.isEmpty() || parsed.items.any { it !is Item.Static }) return null
+    return parsed.items.map { item ->
+        val staticItem = item as Item.Static
+        staticItem.copy(attrs = listOf(THREAD_LOCAL_MARKER_ATTR) + staticItem.attrs)
+    }
+}
+
+private fun flattenAnonymousConstBlocks(file: File): File = AnonymousConstBlockFlattener().foldFile(file)
+
+private fun isFlattenableAnonymousConst(item: Item): Boolean {
+    if (item !is Item.Const || item.ident.toString().removePrefix("r#") != "_") return false
+    val blockExpr = item.expr as? Expr.BlockExpr ?: return false
+    val stmts = blockExpr.block.stmts
+    return stmts.isNotEmpty() && stmts.all { it is Stmt.ItemStmt }
+}
+
+private fun declaredRawItemName(item: Item): String? =
+    when (item) {
+        is Item.Static -> item.ident.toString().removePrefix("r#")
+        is Item.Const ->
+            item.ident
+                .toString()
+                .removePrefix("r#")
+                .takeIf { it != "_" }
+        is Item.Fn ->
+            item.sig.ident
+                .toString()
+                .removePrefix("r#")
+        is Item.Struct -> item.ident.toString().removePrefix("r#")
+        is Item.Enum -> item.ident.toString().removePrefix("r#")
+        is Item.Union -> item.ident.toString().removePrefix("r#")
+        is Item.ItemType -> item.ident.toString().removePrefix("r#")
+        else -> null
+    }
+
+private fun collectPatBoundIdents(pat: Pat, out: MutableSet<String>) {
+    object : Visit() {
+        override fun visitPatIdent(p: Pat.Ident) {
+            out += p.ident.toString().removePrefix("r#")
+            super.visitPatIdent(p)
+        }
+    }.visitPat(pat)
+}
+
+private class BlockLocalPrivateItemRenamer(
+    private val renames: Map<String, String>,
+) : Fold() {
+    private val shadowed = hashSetOf<String>()
+
+    private inline fun <T> withShadowed(extra: Collection<String>, block: () -> T): T {
+        val newlyAdded = extra.filter { shadowed.add(it) }
+        return try {
+            block()
+        } finally {
+            shadowed.removeAll(newlyAdded.toSet())
+        }
+    }
+
+    override fun foldBlock(block: Block): Block {
+        val localShadowed = mutableListOf<String>()
+        val foldedStmts =
+            block.stmts.map { stmt ->
+                val foldedStmt = foldStmt(stmt)
+                if (foldedStmt is Stmt.Local) {
+                    val newlyBound = linkedSetOf<String>()
+                    collectPatBoundIdents(foldedStmt.pat, newlyBound)
+                    for (b in newlyBound) {
+                        if (shadowed.add(b)) localShadowed += b
+                    }
+                }
+                foldedStmt
+            }
+        return try {
+            block.copy(stmts = foldedStmts)
+        } finally {
+            shadowed.removeAll(localShadowed.toSet())
+        }
+    }
+
+    override fun foldItemFn(item: Item.Fn): Item.Fn {
+        val paramNames = linkedSetOf<String>()
+        item.sig.inputs
+            .toList()
+            .filterIsInstance<FnArg.Typed>()
+            .forEach { collectPatBoundIdents(it.patType.pat, paramNames) }
+        return withShadowed(paramNames) { super.foldItemFn(item) }
+    }
+
+    override fun foldImplItemFn(item: ImplItem.Fn): ImplItem.Fn {
+        val paramNames = linkedSetOf<String>()
+        item.sig.inputs
+            .toList()
+            .filterIsInstance<FnArg.Typed>()
+            .forEach { collectPatBoundIdents(it.patType.pat, paramNames) }
+        return withShadowed(paramNames) { super.foldImplItemFn(item) }
+    }
+
+    override fun foldExprClosure(expr: Expr.Closure): Expr.Closure {
+        val paramNames = linkedSetOf<String>()
+        expr.inputs.toList().forEach { collectPatBoundIdents(it, paramNames) }
+        return withShadowed(paramNames) { super.foldExprClosure(expr) }
+    }
+
+    override fun foldExprPath(exprPath: Expr.Path): Expr.Path {
+        if (exprPath.qself == null && exprPath.path.leadingColon == null && exprPath.path.segments.size == 1) {
+            val seg = exprPath.path.segments.first()!!
+            val raw = seg.ident.toString().removePrefix("r#")
+            val targetRaw = renames[raw]
+            if (targetRaw != null && raw !in shadowed) {
+                val renamedSeg = seg.copy(ident = PmIdent.new(targetRaw, seg.ident.span()))
+                val foldedSeg = foldPathSegment(renamedSeg)
+                return exprPath.copy(path = Path.from(foldedSeg))
+            }
+        }
+        return super.foldExprPath(exprPath)
+    }
+}
+
+private class AnonymousConstBlockFlattener : Fold() {
+    override fun foldFile(file: File): File {
+        val folded = super.foldFile(file)
+        val flattened = flattenItems(folded.items)
+        return if (flattened === folded.items) folded else folded.copy(items = flattened)
+    }
+
+    override fun foldItemMod(item: Item.Mod): Item.Mod {
+        val folded = super.foldItemMod(item)
+        val content = folded.content as? ModContent.Inline ?: return folded
+        val flattened = flattenItems(content.items)
+        return if (flattened === content.items) folded else folded.copy(content = content.copy(items = flattened))
+    }
+
+    override fun foldBlock(block: Block): Block {
+        val folded = super.foldBlock(block)
+        if (folded.stmts.none { it is Stmt.ItemStmt && isFlattenableAnonymousConst(it.item) }) return folded
+        val seenNames = linkedSetOf<String>()
+        for (stmt in folded.stmts) {
+            if (stmt is Stmt.ItemStmt && !isFlattenableAnonymousConst(stmt.item)) {
+                declaredRawItemName(stmt.item)?.let(seenNames::add)
+            }
+        }
+        val out = ArrayList<Stmt>(folded.stmts.size)
+        for (stmt in folded.stmts) {
+            if (stmt is Stmt.ItemStmt && isFlattenableAnonymousConst(stmt.item)) {
+                val expanded = disambiguateFlattenedBlockItems(stmt.item as Item.Const, seenNames)
+                for (inner in expanded) {
+                    out += Stmt.ItemStmt(item = inner)
+                }
+            } else {
+                out += stmt
+            }
+        }
+        return folded.copy(stmts = out)
+    }
+
+    private fun flattenItems(items: List<Item>): List<Item> {
+        if (items.none(::isFlattenableAnonymousConst)) return items
+        val seenNames = linkedSetOf<String>()
+        for (item in items) {
+            if (!isFlattenableAnonymousConst(item)) {
+                declaredRawItemName(item)?.let(seenNames::add)
+            }
+        }
+        val out = ArrayList<Item>(items.size)
+        for (item in items) {
+            if (isFlattenableAnonymousConst(item)) {
+                out += disambiguateFlattenedBlockItems(item as Item.Const, seenNames)
+            } else {
+                out += item
+            }
+        }
+        return out
+    }
+
+    private fun disambiguateFlattenedBlockItems(
+        anonConst: Item.Const,
+        seenNames: MutableSet<String>,
+    ): List<Item> {
+        val rawInnerItems =
+            (anonConst.expr as Expr.BlockExpr)
+                .block
+                .stmts
+                .map { (it as Stmt.ItemStmt).item }
+        val renames = linkedMapOf<String, String>()
+        val renamedItems =
+            rawInnerItems.map { inner ->
+                when (inner) {
+                    is Item.Static -> {
+                        val raw = inner.ident.toString().removePrefix("r#")
+                        if (inner.vis is Visibility.Inherited && !seenNames.add(raw)) {
+                            val next = allocateDisambiguatedRawName(raw, isConstOrStatic = true, seenNames)
+                            renames[raw] = next
+                            inner.copy(ident = PmIdent.new(next, inner.ident.span()))
+                        } else {
+                            seenNames += raw
+                            inner
+                        }
+                    }
+                    is Item.Const -> {
+                        val raw = inner.ident.toString().removePrefix("r#")
+                        if (raw != "_" && inner.vis is Visibility.Inherited && !seenNames.add(raw)) {
+                            val next = allocateDisambiguatedRawName(raw, isConstOrStatic = true, seenNames)
+                            renames[raw] = next
+                            inner.copy(ident = PmIdent.new(next, inner.ident.span()))
+                        } else {
+                            if (raw != "_") seenNames += raw
+                            inner
+                        }
+                    }
+                    is Item.Fn -> {
+                        val raw =
+                            inner.sig.ident
+                                .toString()
+                                .removePrefix("r#")
+                        if (inner.vis is Visibility.Inherited && !seenNames.add(raw)) {
+                            val next = allocateDisambiguatedRawName(raw, isConstOrStatic = false, seenNames)
+                            renames[raw] = next
+                            inner.copy(sig = inner.sig.copy(ident = PmIdent.new(next, inner.sig.ident.span())))
+                        } else {
+                            seenNames += raw
+                            inner
+                        }
+                    }
+                    else -> {
+                        declaredRawItemName(inner)?.let(seenNames::add)
+                        inner
+                    }
+                }
+            }
+        if (renames.isEmpty()) return renamedItems
+        val renamer = BlockLocalPrivateItemRenamer(renames)
+        return renamedItems.map(renamer::foldItem)
+    }
+
+    private fun allocateDisambiguatedRawName(
+        base: String,
+        isConstOrStatic: Boolean,
+        seenNames: MutableSet<String>,
+    ): String {
+        val useUnderscore = isConstOrStatic && isScreamingSnakeName(base)
+        var suffix = 1
+        var candidate = if (useUnderscore) "${base}_$suffix" else "$base$suffix"
+        while (!seenNames.add(candidate)) {
+            suffix++
+            candidate = if (useUnderscore) "${base}_$suffix" else "$base$suffix"
+        }
+        return candidate
+    }
 }

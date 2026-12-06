@@ -698,11 +698,10 @@ internal class CallLoweringContext(
             derefTargetTy in setOf("String", "CharSequence", "List<UByte>") ||
                 rawCallSegs.takeLast(2) == listOf("CString", "new") ||
                 rawCallSegs.takeLast(2) == listOf("CString", "from_vec_unchecked")
-        return if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
-            "$finalCoerced.toString()"
-        } else {
-            finalCoerced
+        if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
+            return "$finalCoerced.toString()"
         }
+        return coerceUByteArrayArgToCollection(finalCoerced, argInferredTy, derefTargetTy)
     }
 
     private fun renderAddressableRawPointerArgument(
@@ -753,6 +752,10 @@ internal class CallLoweringContext(
         val eligible =
             renderedParamTy.startsWith("List<") ||
                 renderedParamTy.startsWith("MutableList<") ||
+                renderedParamTy.startsWith("Pair<") ||
+                renderedParamTy.startsWith("kotlin.Pair<") ||
+                renderedParamTy.startsWith("Triple<") ||
+                renderedParamTy.startsWith("kotlin.Triple<") ||
                 renderedParamTy in PRIMITIVE_ARRAY_TYPES ||
                 renderedParamTy.startsWith("Range<") ||
                 renderedParamTy.startsWith("RangeInclusive<") ||
@@ -2545,4 +2548,28 @@ internal fun KotlinJ2KEmitter.inferFixedArrayLengthArgForConstParam(
             ?: return null
     val lenExpr = extractDirectArrayLengthExprFromSynType(synTy, inspector.typeAliasTargets) ?: return null
     return renderTypedNumericInitializer(lenExpr, targetNumKind, indent, selfTypeName)
+}
+
+internal fun coerceUByteArrayArgToCollection(
+    renderedArg: String,
+    argInferredTy: String?,
+    targetCollectionTy: String?,
+): String {
+    val trimmed = renderedArg.trim()
+    if (argInferredTy == "UByteArray" &&
+        !trimmed.endsWith(".asList()") &&
+        !trimmed.endsWith(".toList()") &&
+        !trimmed.endsWith(".toMutableList()") &&
+        !trimmed.startsWith("List(") &&
+        !trimmed.startsWith("listOf(") &&
+        !trimmed.startsWith("MutableList(") &&
+        !trimmed.startsWith("mutableListOf(")
+    ) {
+        return when (targetCollectionTy) {
+            "List<UByte>", "Iterable<UByte>", "Collection<UByte>" -> "$renderedArg.toList()"
+            "MutableList<UByte>" -> "$renderedArg.toMutableList()"
+            else -> renderedArg
+        }
+    }
+    return renderedArg
 }

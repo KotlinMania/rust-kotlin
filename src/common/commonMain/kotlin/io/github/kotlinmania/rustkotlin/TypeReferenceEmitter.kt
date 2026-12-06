@@ -16,6 +16,7 @@ import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.QSelf
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -584,9 +585,7 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
         is SynType.Path -> {
             val qself = ty.qself
             if (qself != null) {
-                val pathSegs = ty.path.segments
-                val lastSeg = pathSegs.last()?.ident?.toString()
-                if (lastSeg != null && lastSeg != "Self") rustTypeIdentToKotlin(lastSeg) else renderType(qself.ty, selfTypeName)
+                resolveQSelfAssocType(qself = qself, path = ty.path, selfTypeName = selfTypeName)
             } else {
                 renderPathAsType(ty.path, selfTypeName)
             }
@@ -1608,6 +1607,116 @@ internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String)
         }
     val targetPkg = coreExtPkg ?: allocExtPkg ?: return
     CoreIntrinsicLowering.registerCoreImport(this, "$targetPkg.$ktName")
+}
+
+private fun KotlinJ2KEmitter.resolveQSelfAssocType(
+    qself: QSelf,
+    path: Path,
+    selfTypeName: String?,
+): String {
+    val pathSegs = path.segments.toList()
+    val lastRaw =
+        pathSegs
+            .lastOrNull()
+            ?.ident
+            ?.toString()
+            ?.removePrefix("r#")
+    val qselfRendered = renderType(qself.ty, selfTypeName).removeSuffix("?").trim()
+    if (lastRaw == null || lastRaw == "Self") return qselfRendered
+    val assocKt = rustTypeIdentToKotlin(lastRaw)
+    val qselfHead = qselfRendered.headKotlinTypePath()
+    val traitKt =
+        pathSegs
+            .dropLast(1)
+            .lastOrNull()
+            ?.cleanIdent()
+            ?.let(::rustTypeIdentToKotlin)
+
+    if (qselfHead == "Self" || (selfTypeName != null && qselfHead == selfTypeName.headKotlinTypePath())) {
+        currentImplAssocTypes[lastRaw]?.let { return renderType(it, selfTypeName) }
+        val selfSimple = selfTypeName?.headKotlinTypePath()
+        if (selfSimple != null) {
+            inspector.ownerAssocTypes[selfSimple]?.let { map ->
+                (map[assocKt] ?: map[lastRaw])?.let { return renderType(it, qselfRendered) }
+            }
+        }
+    }
+    inspector.ownerAssocTypes[qselfHead]?.let { map ->
+        (map[assocKt] ?: map[lastRaw])?.let { return renderType(it, qselfRendered) }
+    }
+
+    val rawSelfKeys = buildQSelfLookupKeys(qself.ty, qselfHead)
+    var crossMatch: Pair<String, String?>? = null
+    if (traitKt != null) {
+        for (selfKey in rawSelfKeys) {
+            crossMatch = headerContext.crateTraitImplAssocTypeTargets["$traitKt::$selfKey::$assocKt"]
+            if (crossMatch != null) break
+        }
+    }
+    if (crossMatch == null) {
+        for (selfKey in rawSelfKeys) {
+            for (scoped in scopedAbiKeysForRenderedType(selfKey)) {
+                crossMatch = headerContext.crateOwnerAssocTypeTargets[scoped]?.get(assocKt)
+                if (crossMatch != null) break
+            }
+            if (crossMatch == null) {
+                crossMatch = headerContext.crateOwnerAssocTypeTargets[selfKey]?.get(assocKt)
+            }
+            if (crossMatch != null) break
+        }
+    }
+    if (crossMatch != null) {
+        val (targetSimple, targetSubpkg) = crossMatch
+        if (targetSimple == "Self") return qselfRendered
+        if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
+            val nsPrefix = currentNamespacePrefix()
+            if (nsPrefix != null) {
+                val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                return bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+            }
+        }
+        return targetSimple
+    }
+    if (traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
+        return qselfRendered
+    }
+    return assocKt
+}
+
+private fun buildQSelfLookupKeys(
+    qselfSyn: SynType,
+    qselfHead: String,
+): List<String> {
+    val keys = linkedSetOf<String>()
+    val u = unwrapSynType(qselfSyn)
+    if (u is SynType.Path && u.qself == null) {
+        val last =
+            u.path.segments
+                .toList()
+                .lastOrNull()
+        val lastRaw = last?.cleanIdent()
+        if (lastRaw == "Option") {
+            val inner =
+                (last.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
+                    ?.let(::unwrapSynType) as? SynType.Path
+            val innerLast =
+                inner
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.lastOrNull()
+                    ?.cleanIdent()
+            if (innerLast != null) {
+                keys += "Option<${rustTypeIdentToKotlin(innerLast)}>"
+            }
+            keys += "Option"
+        }
+    }
+    if (qselfHead.isNotEmpty()) keys += qselfHead
+    return keys.toList()
 }
 
 internal fun KotlinJ2KEmitter.renderPathAsType(path: Path, selfTypeName: String?): String {

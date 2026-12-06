@@ -113,6 +113,9 @@ internal data class CrateRawAbiMetadata(
     val instanceMethodKeys: Set<String> = emptySet(),
     val ownerImplementedTraits: Map<String, List<String>> = emptyMap(),
     val nonNominalOnlyTraits: Set<String> = emptySet(),
+    val ownerAssocTypeTargets: Map<String, Map<String, Pair<String, String?>>> = emptyMap(),
+    val traitImplAssocTypeTargets: Map<String, Pair<String, String?>> = emptyMap(),
+    val blanketSelfAssocTraits: Set<Pair<String, String>> = emptySet(),
     val fnAstRegistryKey: String? = null,
 )
 
@@ -509,6 +512,9 @@ private class CrateAbiSessionScanner(
     private val instanceMethodKeys = linkedSetOf<String>()
     private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
     private val nonNominalOnlyTraits = linkedSetOf<String>()
+    private val ownerAssocTypeTargets = linkedMapOf<String, LinkedHashMap<String, Pair<String, String?>>>()
+    private val traitImplAssocTypeTargets = linkedMapOf<String, Pair<String, String?>>()
+    private val blanketSelfAssocTraits = linkedSetOf<Pair<String, String>>()
     private val crateTopFnAstCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
 
@@ -672,6 +678,9 @@ private class CrateAbiSessionScanner(
             instanceMethodKeys = instanceMethodKeys,
             ownerImplementedTraits = ownerImplementedTraits.mapValues { (_, traits) -> traits.toList() },
             nonNominalOnlyTraits = nonNominalOnlyTraits,
+            ownerAssocTypeTargets = ownerAssocTypeTargets.mapValues { (_, m) -> m.toMap() },
+            traitImplAssocTypeTargets = traitImplAssocTypeTargets.toMap(),
+            blanketSelfAssocTraits = blanketSelfAssocTraits.toSet(),
             fnAstRegistryKey = fnAstRegistryKey,
         )
     }
@@ -1265,6 +1274,173 @@ private class CrateAbiSessionScanner(
         return KotlinNamingPolicy.Default.toTypeIdentifier(last.ident.toString(), allowRawAbi = rawAbiMode)
     }
 
+    private fun recordImplAssocTypeMetadata(
+        item: Item.Impl,
+        traitKt: String,
+        implTpNames: Set<String>,
+        curSubpkg: String,
+    ) {
+        val assocItems = item.items.filterIsInstance<ImplItem.AssocType>()
+        if (assocItems.isEmpty()) return
+        val unwrappedSelf = unwrapSynType(item.selfType)
+        val blanketTpName =
+            (unwrappedSelf as? SynType.Path)
+                ?.takeIf {
+                    it.qself == null && it.path.segments.size == 1 &&
+                        it.path.segments
+                            .first()
+                            ?.arguments is PathArguments.None
+                }?.path
+                ?.lastIdentText()
+                ?.let(::rustTypeIdentToKotlin)
+                ?.takeIf { it in implTpNames }
+        if (blanketTpName != null) {
+            for (assoc in assocItems) {
+                val assocKt = rustTypeIdentToKotlin(assoc.ident.cleanIdent())
+                val uTarget = unwrapSynType(assoc.ty)
+                val isSelfOrTp =
+                    uTarget is SynType.Path &&
+                        uTarget.qself == null &&
+                        uTarget.path.segments.size == 1 &&
+                        uTarget.path.lastIdentText()?.let { it == "Self" || rustTypeIdentToKotlin(it) == blanketTpName } == true
+                if (isSelfOrTp) {
+                    blanketSelfAssocTraits += traitKt to assocKt
+                }
+            }
+            return
+        }
+        val selfKeys = extractAssocSelfKeys(unwrappedSelf)
+        if (selfKeys.isEmpty()) return
+        for (assoc in assocItems) {
+            val assocKt = rustTypeIdentToKotlin(assoc.ident.cleanIdent())
+            val uAssocTy = unwrapSynType(assoc.ty)
+            val resolvedTarget =
+                if (unwrappedSelf is SynType.Ptr &&
+                    uAssocTy is SynType.Ptr &&
+                    unwrappedSelf.mutability::class == uAssocTy.mutability::class &&
+                    (unwrapSynType(unwrappedSelf.elem) as? SynType.Path)?.path?.lastIdentText() ==
+                    (unwrapSynType(uAssocTy.elem) as? SynType.Path)?.path?.lastIdentText()
+                ) {
+                    "Self" to null
+                } else {
+                    resolveAssocTargetSpec(assoc.ty, curSubpkg) ?: continue
+                }
+            for (selfKey in selfKeys) {
+                traitImplAssocTypeTargets.getOrPut("$traitKt::$selfKey::$assocKt") { resolvedTarget }
+                ownerAssocTypeTargets.getOrPut(selfKey) { linkedMapOf() }.getOrPut(assocKt) { resolvedTarget }
+            }
+            val scopedKey =
+                (unwrappedSelf as? SynType.Path)
+                    ?.takeIf { it.qself == null }
+                    ?.let { sp ->
+                        val head = extractUnwrappedNominalOwnerName(sp) ?: return@let null
+                        val segs = sp.path.segments.toList()
+                        val sub =
+                            if (segs.size >= 2) {
+                                resolveRelativeTokenSubpkg(curSubpkg, segs.dropLast(1).map { it.cleanIdent() })
+                            } else {
+                                curSubpkg
+                            }
+                        if (sub.isEmpty()) null else "$sub.$head"
+                    }
+            if (scopedKey != null) {
+                ownerAssocTypeTargets.getOrPut(scopedKey) { linkedMapOf() }.getOrPut(assocKt) { resolvedTarget }
+            }
+        }
+    }
+
+    private fun extractAssocSelfKeys(unwrappedSelf: SynType): List<String> =
+        when (unwrappedSelf) {
+            is SynType.Tuple ->
+                if (unwrappedSelf.elems.isEmpty()) listOf("Unit") else emptyList()
+            is SynType.Ptr ->
+                listOf(if (unwrappedSelf.mutability is PointerMutability.Const) "ConstPtr" else "MutPtr")
+            is SynType.Path ->
+                if (unwrappedSelf.qself != null) {
+                    emptyList()
+                } else {
+                    val last =
+                        unwrappedSelf.path.segments
+                            .toList()
+                            .lastOrNull()
+                    val lastRaw = last?.cleanIdent()
+                    when (lastRaw) {
+                        null -> emptyList()
+                        "bool" -> listOf("Boolean")
+                        "i8" -> listOf("Byte")
+                        "u8" -> listOf("UByte")
+                        "i16" -> listOf("Short")
+                        "u16" -> listOf("UShort")
+                        "i32" -> listOf("Int")
+                        "u32" -> listOf("UInt")
+                        "i64" -> listOf("Long")
+                        "u64" -> listOf("ULong")
+                        "isize" -> listOf(if (ptrWidth == 64) "Long" else "Int")
+                        "usize" -> listOf(if (ptrWidth == 64) "ULong" else "UInt")
+                        "f32" -> listOf("Float")
+                        "f64" -> listOf("Double")
+                        "char" -> listOf("Char")
+                        "Option" -> {
+                            val innerTy =
+                                (last.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    ?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
+                                    ?.let(::unwrapSynType)
+                            val innerKey = innerTy?.let(::extractAssocSelfKeys)?.firstOrNull()
+                            if (innerKey != null) listOf("Option<$innerKey>", "Option") else listOf("Option")
+                        }
+                        else -> listOf(KotlinNamingPolicy.Default.toTypeIdentifier(lastRaw, allowRawAbi = rawAbiMode))
+                    }
+                }
+            else -> emptyList()
+        }
+
+    private fun resolveAssocTargetSpec(
+        ty: SynType,
+        curSubpkg: String,
+    ): Pair<String, String?>? {
+        val u = unwrapSynType(ty)
+        return when (u) {
+            is SynType.Tuple -> if (u.elems.isEmpty()) "Unit" to null else null
+            is SynType.Ptr -> (if (u.mutability is PointerMutability.Const) "ConstPtr" else "MutPtr") to null
+            is SynType.Path -> {
+                if (u.qself != null) return null
+                val segs = u.path.segments.toList()
+                val lastSeg = segs.lastOrNull() ?: return null
+                if (lastSeg.arguments !is PathArguments.None) return null
+                val lastRaw = lastSeg.cleanIdent()
+                when (lastRaw) {
+                    "Self" -> "Self" to null
+                    "bool" -> "Boolean" to null
+                    "i8" -> "Byte" to null
+                    "u8" -> "UByte" to null
+                    "i16" -> "Short" to null
+                    "u16" -> "UShort" to null
+                    "i32" -> "Int" to null
+                    "u32" -> "UInt" to null
+                    "i64" -> "Long" to null
+                    "u64" -> "ULong" to null
+                    "isize" -> (if (ptrWidth == 64) "Long" else "Int") to null
+                    "usize" -> (if (ptrWidth == 64) "ULong" else "UInt") to null
+                    "f32" -> "Float" to null
+                    "f64" -> "Double" to null
+                    "char" -> "Char" to null
+                    else -> {
+                        val ktTarget = KotlinNamingPolicy.Default.toTypeIdentifier(lastRaw, allowRawAbi = rawAbiMode)
+                        val cands = symbolSubpackages[ktTarget].orEmpty()
+                        val subpkg =
+                            cands.singleOrNull()
+                                ?: cands.firstOrNull { it == curSubpkg || it.startsWith("$curSubpkg.") }
+                                ?: curSubpkg.takeIf { it.isNotEmpty() || ktTarget in symbolSubpackages }
+                        ktTarget to subpkg
+                    }
+                }
+            }
+            else -> null
+        }
+    }
+
     private fun recordCrossFileTraitImpls(entries: List<Triple<String, File, Set<Item.Mod>>>) {
         data class NominalOwnerMeta(
             val fileIdx: Int,
@@ -1679,6 +1855,12 @@ private class CrateAbiSessionScanner(
                                     .filterIsInstance<GenericParam.TypeParam>()
                                     .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
                             traitImplSelfTypes.getOrPut(traitKtForNonNom) { mutableListOf() }.add(item.selfType to implTpNames)
+                            recordImplAssocTypeMetadata(
+                                item = item,
+                                traitKt = traitKtForNonNom,
+                                implTpNames = implTpNames,
+                                curSubpkg = curSubpkg,
+                            )
                         }
                         if (traitRawName == "From") {
                             val ownerKt = (item.selfType as? SynType.Path)?.path?.lastKotlinTypeName()

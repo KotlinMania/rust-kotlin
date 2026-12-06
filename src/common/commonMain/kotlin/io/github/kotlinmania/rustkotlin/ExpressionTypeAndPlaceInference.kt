@@ -1700,6 +1700,14 @@ private class ExprTypeInferenceEngine(
                 }
             }
             else -> {
+                if (((rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && expr.args.isEmpty()) ||
+                    (rawMethod == "expect" && expr.args.size == 1)
+                ) {
+                    val recvHead = lazyRecvType?.removeSuffix("?")?.trim()?.headKotlinTypePath()
+                    if (recvHead in STDLIB_SINGLE_ARG_DEREF_GUARDS && recvHead !in inspector.declaredTypeNames) {
+                        return lazyRecvType
+                    }
+                }
                 if (expr.turbofish == null && expr.args.isEmpty()) {
                     val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
                     val recvHead = parsedRecv?.headPath?.simpleKotlinTypeName()
@@ -1720,6 +1728,10 @@ private class ExprTypeInferenceEngine(
                             return "RwLockReadGuard<$singleArg>"
                         rawMethod in setOf("write", "try_write") && recvHead == "RwLock" && singleArg != null ->
                             return "RwLockWriteGuard<$singleArg>"
+                        rawMethod == "borrow" && recvHead == "RefCell" && singleArg != null ->
+                            return "Ref<$singleArg>"
+                        rawMethod == "borrow_mut" && recvHead == "RefCell" && singleArg != null ->
+                            return "RefMut<$singleArg>"
                         rawMethod in setOf("assume_init", "assume_init_read") && recvHead == "MaybeUninit" && singleArg != null ->
                             return singleArg
                     }
@@ -2166,6 +2178,9 @@ internal fun KotlinJ2KEmitter.mutablePlaceReturnType(
 
 internal val STR_PRIMITIVE_PARSE_METHODS: Map<String, String>
     get() = activeRules().map("strPrimitiveParseMethods")
+
+internal val STDLIB_SINGLE_ARG_DEREF_GUARDS =
+    setOf("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Ref", "RefMut")
 
 internal fun refCellGuardPointeeType(type: String?): String? =
     type.asKotlinRenderedType()?.singleArgOf("Ref", "RefMut")
@@ -2798,6 +2813,12 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     if (crateSpec == null) {
         if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
             return "CStr"
+        }
+        if (ownerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+            ownerSimple !in inspector.declaredTypeNames &&
+            parsed.typeArgs.size == 1
+        ) {
+            return parsed.typeArgs[0].trim().takeIf { it.isNotEmpty() && it != "*" }
         }
         return null
     }

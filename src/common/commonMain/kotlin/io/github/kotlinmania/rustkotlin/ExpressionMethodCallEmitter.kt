@@ -709,15 +709,22 @@ private class MethodCallLoweringContext(
                                     emitter.currentExpectedParseTargetType = prevParseTarget
                                 }
                             }
-                        when {
-                            sigPtrKind != null ->
-                                emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
-                            recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
-                                coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
-                            sigSimpleTy != null ->
-                                emitter.coerceExprViaDerefIfNeeded(argExpr, renderedArg, sigSimpleTy, selfTypeName)
-                            else -> renderedArg
-                        }
+                        val coercedArg =
+                            when {
+                                sigPtrKind != null ->
+                                    emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
+                                recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
+                                    coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                                sigSimpleTy != null ->
+                                    emitter.coerceExprViaDerefIfNeeded(argExpr, renderedArg, sigSimpleTy, selfTypeName)
+                                else -> renderedArg
+                            }
+                        val targetCollectionTy = sigSimpleTy ?: concreteParseTarget
+                        coerceUByteArrayArgToCollection(
+                            renderedArg = coercedArg,
+                            argInferredTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim(),
+                            targetCollectionTy = targetCollectionTy,
+                        )
                     }
                 }
             } finally {
@@ -1303,9 +1310,17 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                 }
             }
         }
-        if (ctx.rawMethod == "clone") {
+        if (ctx.rawMethod == "clone" && ctx.nonUnitArgs.isEmpty()) {
             emitter.currentTypedLocals[receiver]?.let { recvTy ->
                 emitter.currentTypeParamWitnessCalls[recvTy to "clone"]?.let { return "$it($receiver)" }
+            }
+            val recvOwner =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+            if (recvOwner in STDLIB_SINGLE_ARG_DEREF_GUARDS && recvOwner !in emitter.inspector.declaredTypeNames) {
+                return "$receiver.deref().clone()"
             }
         }
         return null
@@ -2239,6 +2254,38 @@ private object MutexGuardUnwrapMethodRule : MethodLoweringRule() {
     }
 }
 
+private object ThreadLocalKeyMethodRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.typeArgs.isNotEmpty() || ctx.renderedValueArgs.size != 1) return null
+        if (ctx.rawMethod != "with" && ctx.rawMethod != "try_with") return null
+        val recvIdent = (ctx.emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.Path)?.takeIf { it.qself == null && it.path.segments.size == 1 }?.path?.firstCleanIdent() ?: return null
+        if (recvIdent !in ctx.emitter.inspector.threadLocalStaticNames && ctx.receiver !in ctx.emitter.inspector.threadLocalStaticNames) {
+            return null
+        }
+        val renderedClosureArg =
+            ctx.allMethodArgs.singleOrNull()?.let { argExpr ->
+                val cleanRecvTy = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+                if (cleanRecvTy != null && ctx.emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure) {
+                    val prevClosureExpected = ctx.emitter.currentClosureExpectedParamTypes
+                    ctx.emitter.currentClosureExpectedParamTypes = mapOf(0 to cleanRecvTy)
+                    try {
+                        ctx.emitter.renderExpr(argExpr, ctx.indent, ctx.selfTypeName)
+                    } finally {
+                        ctx.emitter.currentClosureExpectedParamTypes = prevClosureExpected
+                    }
+                } else {
+                    ctx.renderedValueArgs[0]
+                }
+            } ?: ctx.renderedValueArgs[0]
+        val bodyExpr = "${ctx.receiver}.let($renderedClosureArg)"
+        return if (ctx.rawMethod == "try_with") {
+            if (ctx.emitter.usesTaggedCoreResult()) "${ctx.emitter.sourceResultName()}.Ok($bodyExpr)" else "Result.success($bodyExpr)"
+        } else {
+            bodyExpr
+        }
+    }
+}
+
 private object TypeParamWitnessMethodDispatchRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.typeArgs.isNotEmpty() || ctx.emitter.currentTypeParamWitnessCalls.isEmpty()) return null
@@ -2292,6 +2339,7 @@ private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         WriteMacroUnwrapMethodRule,
         MutexGuardUnwrapMethodRule,
+        ThreadLocalKeyMethodRule,
         TypeParamWitnessMethodDispatchRule,
         AddressableLocalGetMethodRule,
         UnsafeCellGetPointerRule,
@@ -2523,6 +2571,26 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     derefTarget != null &&
                     derefTarget.headKotlinTypePath() in setOf("List", "MutableList") &&
                     rawMethod in DEREF_FORWARDED_SLICE_METHODS
+            val derefMutableListMethod =
+                if (!derefTraitHasMethod &&
+                    !derefConcreteHasMethod &&
+                    derefSliceOrStringProp == null &&
+                    derefTarget != null &&
+                    inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                    derefTarget.headKotlinTypePath() == "MutableList" &&
+                    typeArgs.isEmpty()
+                ) {
+                    when {
+                        rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().add($args)"
+                        rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
+                        rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().removeLastOrNull()"
+                        rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().addAll($args)"
+                        rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retainAll($args)"
+                        else -> null
+                    }
+                } else {
+                    null
+                }
             val effectiveTypeArgs =
                 if (typeArgs.isNotEmpty() && inferredRecvOwnerSimple != null) {
                     val spec = emitter.resolveFnGenericLiftingSpec("$inferredRecvOwnerSimple.$method", selfTypeName)
@@ -2546,6 +2614,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 }
             when {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
+                derefMutableListMethod != null -> derefMutableListMethod
                 derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$effectiveTypeArgs($args)"
                 else -> {
                     val enclTrait = emitter.currentEnclosingTraitDecl

@@ -99,6 +99,8 @@ internal class KotlinJ2KEmitter(
     internal val sharedSamDefaultsByName: MutableMap<String, String>? = null,
     internal val sharedSamFnPtrByName: MutableMap<String, SynType.FnPtr>? = null,
     internal val itemEmitterRegistry: RustItemEmitterRegistry = RustItemEmitterRegistry.Default,
+    internal val outerScopeInspector: CrateSymbolInspector? = null,
+    internal val allowScopeObjectHoisting: Boolean = true,
 ) {
     internal val inspector =
         CrateSymbolInspector(headerContext.selfCrateAliases).also { sym ->
@@ -110,6 +112,9 @@ internal class KotlinJ2KEmitter(
             if (sharedModFile != null) {
                 val sharedInsp = CrateSymbolInspector(headerContext.selfCrateAliases).also { it.visitFile(sharedModFile) }
                 sym.mergeSharedModuleSymbols(sharedInsp)
+            }
+            if (outerScopeInspector != null) {
+                sym.mergeSharedModuleSymbols(outerScopeInspector)
             }
             sym.visitFile(file)
             sym.selfParameterizedTraits.addAll(headerContext.crateSelfParameterizedTraits)
@@ -158,6 +163,7 @@ internal class KotlinJ2KEmitter(
     internal val scopeBuilder = ModuleScopeBuilder()
     internal val topLevelSignatureCounts = linkedMapOf<String, Int>()
     internal val emittedTriviaStartBytes = hashSetOf<Int>()
+    internal val pendingHoistedScopeObjects = mutableListOf<String>()
     internal val synthesizedSamDeclarations = linkedMapOf<String, String>()
     internal val synthesizedSamNamesByShape = sharedSamNamesByShape ?: linkedMapOf<String, String>()
     internal val synthesizedSamDefaultsByName = sharedSamDefaultsByName ?: linkedMapOf<String, String>()
@@ -287,6 +293,167 @@ internal class KotlinJ2KEmitter(
     internal val literalEmitter = RustLiteralKotlinEmitter(this)
 
     internal fun emitFile(): String {
+        val (renderedItems, indexedTopLevelFnKeys, standaloneItems) = emitTopLevelBodyDeclarations(emitTestSuite = true)
+
+        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val srcPathNorm = headerContext.portLintSourcePath?.replace('\\', '/')
+        if (headerContext.packageName?.startsWith("$activeCoreNs.ptr.") == true) {
+            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "const_ptr.rs", isMut = false) &&
+                "ConstPtr" !in inspector.declaredTypeNames
+            ) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.ConstPtr")
+            }
+            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "mut_ptr.rs", isMut = true) &&
+                "MutPtr" !in inspector.declaredTypeNames
+            ) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.MutPtr")
+            }
+        }
+
+        renderedItems.addAll(ffiCollector.renderInlineExpectDeclarations())
+
+        val preMacroBodyEmpty =
+            synthesizedSamDeclarations.isEmpty() &&
+                renderedItems.isEmpty() &&
+                ffiCollector.emitCompanionFiles().isEmpty()
+        val standaloneMacros =
+            if (headerContext.isDocExample) {
+                StandaloneMacroEmission(emptyList(), emptySet())
+            } else {
+                val existingNames =
+                    buildSet {
+                        addAll(inspector.declaredTypeNames)
+                        addAll(inspector.declaredConstNames.values)
+                        addAll(indexedTopLevelFnKeys)
+                    }
+                emitStandaloneMacroApproximations(
+                    originalFile = originalFile,
+                    existingBodyItemsEmpty = preMacroBodyEmpty && !headerContext.isModuleRootSource,
+                    includeDocExampleAnnotations = headerContext.isDocExample,
+                    declaredNames = existingNames,
+                    rawAbiMode = headerContext.rawAbiMode,
+                )
+            }
+        renderedItems.addAll(standaloneMacros.declarations)
+        sharedDeclaredTypeNames?.addAll(inspector.declaredTypeNames)
+
+        val allBodyItems =
+            buildList {
+                for (samDecl in synthesizedSamDeclarations.values) {
+                    add(PhantomRawPointerTypeStripper.strip(samDecl))
+                }
+                for (itemDecl in renderedItems) {
+                    add(PhantomRawPointerTypeStripper.strip(itemDecl))
+                }
+                for (scopeDecl in pendingHoistedScopeObjects) {
+                    add(PhantomRawPointerTypeStripper.strip(scopeDecl))
+                }
+            }
+        if (allBodyItems.isEmpty() &&
+            ffiCollector.emitCompanionFiles().isEmpty() &&
+            !headerContext.isDocExample &&
+            !headerContext.isModuleRootSource &&
+            !headerContext.isBatchCrateOutput
+        ) {
+            val unemittedItems = describeUnemittedSubstantiveItems(originalFile = originalFile, expandedFile = file)
+            if (unemittedItems.isNotEmpty()) {
+                throw IllegalArgumentException(
+                    "Unsupported macro-only Rust source: macro invocations (${unemittedItems.joinToString(", ")}) " +
+                        "have no standalone Kotlin item translation",
+                )
+            }
+        }
+
+        val bodyTokens = KotlinCodeTokenIndex(allBodyItems.joinToString("\n\n"))
+        val needsUnsignedArrayOptIn = UNSIGNED_ARRAY_IDENTS.any(bodyTokens::hasIdent)
+        val importLines =
+            KotlinFileImportSynthesizer(this).synthesizeImports(
+                activeCoreNs = activeCoreNs,
+                bodyTokens = bodyTokens,
+                standaloneMacrosExtraImports = standaloneMacros.extraImports,
+            )
+        val fileDocLines =
+            collectFileHeaderDocLines(
+                emittedMacroNames = standaloneMacros.emittedMacroNames,
+                hasBodyItems = allBodyItems.isNotEmpty(),
+            )
+        val renderedTrailing =
+            if (!headerContext.isModuleRootSource && sharedDeclaredTypeNames == null && trivia.trailingComments.isNotEmpty()) {
+                renderInlineComments(trivia.trailingComments, indent = "")
+            } else {
+                ""
+            }
+        return KotlinFileDocumentEmitter(headerContext)
+            .emitPortLintHeaderIfPresent()
+            .emitUnsignedOptInIfNeeded(needsUnsignedArrayOptIn)
+            .emitPackageHeaderIfPresent()
+            .emitImportBlock(importLines)
+            .emitFileDocComments(fileDocLines)
+            .emitBodyItemsAndTrailingComments(allBodyItems, renderedTrailing)
+    }
+
+    internal fun emitHoistedFunctionScopeObject(
+        scopeName: String,
+        hoistedItems: List<Item>,
+        runFn: Item.Fn,
+    ) {
+        val outerUses = file.items.filterIsInstance<Item.Use>().filterNot(::itemHasDocOnlyCfg)
+        val scopeFile =
+            File(
+                shebang = null,
+                attrs = emptyList(),
+                items = outerUses + hoistedItems + runFn,
+            )
+        val child =
+            KotlinJ2KEmitter(
+                source = source,
+                originalFile = scopeFile,
+                file = scopeFile,
+                trivia = trivia,
+                macroDefs = macroDefs,
+                macroWrapperSpansByTargetOffset = emptyMap(),
+                headerContext =
+                    headerContext.copy(
+                        isDocExample = false,
+                        isModuleRootSource = false,
+                        testClassName = null,
+                    ),
+                sharedFfiCollector = ffiCollector,
+                sharedDeclaredTypeNames = null,
+                sharedSamNamesByShape = synthesizedSamNamesByShape,
+                sharedSamDefaultsByName = synthesizedSamDefaultsByName,
+                sharedSamFnPtrByName = synthesizedSamFnPtrByName,
+                itemEmitterRegistry = itemEmitterRegistry,
+                outerScopeInspector = inspector,
+                allowScopeObjectHoisting = false,
+            )
+        child.importedSimpleNameToPkg.putAll(importedSimpleNameToPkg)
+        child.samePackageUseRenames.putAll(samePackageUseRenames)
+        val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
+        extraTypePathImports.addAll(child.extraTypePathImports)
+        for ((k, v) in child.importedSimpleNameToPkg) {
+            if (k !in importedSimpleNameToPkg) importedSimpleNameToPkg[k] = v
+        }
+        for ((k, v) in child.samePackageUseRenames) {
+            if (k !in samePackageUseRenames) samePackageUseRenames[k] = v
+        }
+        usedExperimentalBitwiseOps.addAll(child.usedExperimentalBitwiseOps)
+        synthesizedSamDeclarations.putAll(child.synthesizedSamDeclarations)
+        usesRustChar = usesRustChar || child.usesRustChar
+        usesSourceOption = usesSourceOption || child.usesSourceOption
+        usesSourceResult = usesSourceResult || child.usesSourceResult
+        usesSourceResultResidual = usesSourceResultResidual || child.usesSourceResultResidual
+        if (memberDecls.isNotEmpty()) {
+            val indentedBody =
+                memberDecls
+                    .joinToString("\n\n")
+                    .lines()
+                    .joinToString("\n") { line -> if (line.isBlank()) "" else "    $line" }
+            pendingHoistedScopeObjects += "private object $scopeName {\n$indentedBody\n}"
+        }
+    }
+
+    private fun emitTopLevelBodyDeclarations(emitTestSuite: Boolean): Triple<MutableList<String>, Set<String>, List<Item>> {
         closeEnumVariantTypeParamArities()
 
         // Partition impl blocks into those belonging to a local type declared in this file
@@ -397,7 +564,7 @@ internal class KotlinJ2KEmitter(
                 }
                 continue
             }
-            val isTopLevelTestFn = item is Item.Fn && hasTestAttribute(item.attrs)
+            val isTopLevelTestFn = emitTestSuite && item is Item.Fn && hasTestAttribute(item.attrs)
             val targetSignatures = if (isTopLevelTestFn) topLevelTestSignatures else topLevelSignatureCounts
             val rendered = renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures)
             if (rendered.isNotBlank()) {
@@ -420,99 +587,7 @@ internal class KotlinJ2KEmitter(
                         memberDeclarations = pendingTopLevelTestFns,
                     ).render()
         }
-
-        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        val srcPathNorm = headerContext.portLintSourcePath?.replace('\\', '/')
-        if (headerContext.packageName?.startsWith("$activeCoreNs.ptr.") == true) {
-            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "const_ptr.rs", isMut = false) &&
-                "ConstPtr" !in inspector.declaredTypeNames
-            ) {
-                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.ConstPtr")
-            }
-            if (isRawPtrImplSource(srcPathNorm, standaloneItems, "mut_ptr.rs", isMut = true) &&
-                "MutPtr" !in inspector.declaredTypeNames
-            ) {
-                CoreIntrinsicLowering.registerCoreImport(this, "$activeCoreNs.ptr.MutPtr")
-            }
-        }
-
-        renderedItems.addAll(ffiCollector.renderInlineExpectDeclarations())
-
-        val preMacroBodyEmpty =
-            synthesizedSamDeclarations.isEmpty() &&
-                renderedItems.isEmpty() &&
-                ffiCollector.emitCompanionFiles().isEmpty()
-        val standaloneMacros =
-            if (headerContext.isDocExample) {
-                StandaloneMacroEmission(emptyList(), emptySet())
-            } else {
-                val existingNames =
-                    buildSet {
-                        addAll(inspector.declaredTypeNames)
-                        addAll(inspector.declaredConstNames.values)
-                        addAll(indexedTopLevelFnKeys)
-                    }
-                emitStandaloneMacroApproximations(
-                    originalFile = originalFile,
-                    existingBodyItemsEmpty = preMacroBodyEmpty && !headerContext.isModuleRootSource,
-                    includeDocExampleAnnotations = headerContext.isDocExample,
-                    declaredNames = existingNames,
-                    rawAbiMode = headerContext.rawAbiMode,
-                )
-            }
-        renderedItems.addAll(standaloneMacros.declarations)
-        sharedDeclaredTypeNames?.addAll(inspector.declaredTypeNames)
-
-        val allBodyItems =
-            buildList {
-                for (samDecl in synthesizedSamDeclarations.values) {
-                    add(PhantomRawPointerTypeStripper.strip(samDecl))
-                }
-                for (itemDecl in renderedItems) {
-                    add(PhantomRawPointerTypeStripper.strip(itemDecl))
-                }
-            }
-        if (allBodyItems.isEmpty() &&
-            ffiCollector.emitCompanionFiles().isEmpty() &&
-            !headerContext.isDocExample &&
-            !headerContext.isModuleRootSource &&
-            !headerContext.isBatchCrateOutput
-        ) {
-            val unemittedItems = describeUnemittedSubstantiveItems(originalFile = originalFile, expandedFile = file)
-            if (unemittedItems.isNotEmpty()) {
-                throw IllegalArgumentException(
-                    "Unsupported macro-only Rust source: macro invocations (${unemittedItems.joinToString(", ")}) " +
-                        "have no standalone Kotlin item translation",
-                )
-            }
-        }
-
-        val bodyTokens = KotlinCodeTokenIndex(allBodyItems.joinToString("\n\n"))
-        val needsUnsignedArrayOptIn = UNSIGNED_ARRAY_IDENTS.any(bodyTokens::hasIdent)
-        val importLines =
-            KotlinFileImportSynthesizer(this).synthesizeImports(
-                activeCoreNs = activeCoreNs,
-                bodyTokens = bodyTokens,
-                standaloneMacrosExtraImports = standaloneMacros.extraImports,
-            )
-        val fileDocLines =
-            collectFileHeaderDocLines(
-                emittedMacroNames = standaloneMacros.emittedMacroNames,
-                hasBodyItems = allBodyItems.isNotEmpty(),
-            )
-        val renderedTrailing =
-            if (!headerContext.isModuleRootSource && sharedDeclaredTypeNames == null && trivia.trailingComments.isNotEmpty()) {
-                renderInlineComments(trivia.trailingComments, indent = "")
-            } else {
-                ""
-            }
-        return KotlinFileDocumentEmitter(headerContext)
-            .emitPortLintHeaderIfPresent()
-            .emitUnsignedOptInIfNeeded(needsUnsignedArrayOptIn)
-            .emitPackageHeaderIfPresent()
-            .emitImportBlock(importLines)
-            .emitFileDocComments(fileDocLines)
-            .emitBodyItemsAndTrailingComments(allBodyItems, renderedTrailing)
+        return Triple(renderedItems, indexedTopLevelFnKeys, standaloneItems)
     }
 
     private fun closeEnumVariantTypeParamArities() {

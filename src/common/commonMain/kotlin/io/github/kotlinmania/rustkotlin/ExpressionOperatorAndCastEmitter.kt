@@ -383,6 +383,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     }
     val directLeftKind = inferAliasedExprNumericKind(leftOperand)
     val directRightKind = inferAliasedExprNumericKind(rightOperand)
+    val isEqOp = expr.op is BinOp.Eq || expr.op is BinOp.Ne
     val isOrderingOp = expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge
     val allowNullableScalarFieldUnwrap = !isCompoundAssignOp(expr.op) && (!isBoolOrCmpOp || isOrderingOp)
     val rightIsNumericOrLit =
@@ -421,7 +422,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         try {
             currentExpectedNumericKind =
                 when {
-                    isCmpOp -> rightInferredKind
+                    isCmpOp || (isEqOp && rightInferredKind != null) -> rightInferredKind
                     isBoolOrCmpOp -> null
                     isShiftOp -> leftInferredKind ?: savedKind
                     else -> binarySharedKind
@@ -454,7 +455,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         try {
             currentExpectedNumericKind =
                 when {
-                    isCmpOp -> leftInferredKind
+                    isCmpOp || (isEqOp && leftInferredKind != null) -> leftInferredKind
                     isShiftOp -> NumericKind.I32
                     isBoolOrCmpOp -> null
                     else -> binarySharedKind
@@ -476,7 +477,6 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } else {
             rawRightRendered
         }
-    val isEqOp = expr.op is BinOp.Eq || expr.op is BinOp.Ne
     val isMismatchedExplicitKinds =
         !isShiftOp &&
             leftInferredKind != null &&
@@ -490,7 +490,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             null
         }
     val left =
-        if ((isCmpOp || isBitwiseOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
+        if ((isCmpOp || isEqOp || isBitwiseOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
             coerceRenderedNarrowLiteral(leftOperand, rawLeft, rightInferredKind)
         } else if (targetPairKind != null && leftInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(leftOperand, rawLeft, targetPairKind)
@@ -505,7 +505,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (isShiftOp && !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
             val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
             "$recv.toInt()"
-        } else if ((isCmpOp || isBitwiseOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
+        } else if ((isCmpOp || isEqOp || isBitwiseOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
             coerceRenderedNarrowLiteral(rightOperand, rawRight, leftInferredKind)
         } else if (targetPairKind != null && rightInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(rightOperand, rawRight, targetPairKind)
@@ -799,6 +799,19 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 }
             }
             val renderedInner = renderExpr(inner, indent, selfTypeName)
+            val guardInnerTy = inferExprRenderedType(inner, selfTypeName)?.removeSuffix("?")?.trim()
+            if (guardInnerTy != null &&
+                guardInnerTy.headKotlinTypePath() in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                guardInnerTy.headKotlinTypePath() !in inspector.declaredTypeNames
+            ) {
+                return if (renderedInner.endsWith(".deref()")) {
+                    renderedInner
+                } else if (isAtomicPostfixReceiver(inner, renderedInner)) {
+                    "$renderedInner.deref()"
+                } else {
+                    "($renderedInner).deref()"
+                }
+            }
             val innerUnwrapped = unwrapParenOrGroupExpr(inner)
             if (innerUnwrapped is Expr.Unary && innerUnwrapped.op is UnOp.Deref) {
                 val derefInnerTy = inferExprRenderedType(innerUnwrapped, selfTypeName)?.removeSuffix("?")?.trim()

@@ -529,6 +529,7 @@ internal class CrateSymbolInspector(
     val typeAliasTargets: MutableMap<String, SynType> = linkedMapOf()
     val declaredConstNames: MutableMap<String, String> = linkedMapOf()
     val declaredConstTypes: MutableMap<String, SynType> = linkedMapOf()
+    val threadLocalStaticNames: MutableSet<String> = linkedSetOf()
     val implConstTypesByOwner: MutableMap<Pair<String, String>, SynType> = linkedMapOf()
     val tupleStructArityByType: MutableMap<String, Int> = linkedMapOf()
     val tupleEnumVariantArity: MutableMap<Pair<String, String>, Int> = linkedMapOf()
@@ -597,6 +598,7 @@ internal class CrateSymbolInspector(
         typeAliasTargets.putAll(other.typeAliasTargets)
         declaredConstNames.putAll(other.declaredConstNames)
         declaredConstTypes.putAll(other.declaredConstTypes)
+        threadLocalStaticNames.addAll(other.threadLocalStaticNames)
         implConstTypesByOwner.putAll(other.implConstTypesByOwner)
         structFieldNamesByType.putAll(other.structFieldNamesByType)
         structFieldSynTypesByType.putAll(other.structFieldSynTypesByType)
@@ -1040,6 +1042,10 @@ internal class CrateSymbolInspector(
 
     override fun visitItemStatic(i: Item.Static) {
         val raw = i.ident.toString().removePrefix("r#")
+        if (i.attrs.any { it.path().isIdent("__km_thread_local") }) {
+            threadLocalStaticNames += raw
+            threadLocalStaticNames += rustConstIdentToKotlin(raw)
+        }
         registerTopLevelConstOrStatic(raw, i.ty)
         super.visitItemStatic(i)
     }

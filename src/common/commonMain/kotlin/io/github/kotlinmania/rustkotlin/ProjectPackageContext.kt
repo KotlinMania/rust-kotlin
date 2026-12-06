@@ -655,6 +655,9 @@ public data class FileHeaderContext(
     public val crateInstanceMethodKeys: Set<String> = emptySet(),
     public val crateOwnerImplementedTraits: Map<String, List<String>> = emptyMap(),
     public val crateNonNominalOnlyTraits: Set<String> = emptySet(),
+    public val crateOwnerAssocTypeTargets: Map<String, Map<String, Pair<String, String?>>> = emptyMap(),
+    public val crateTraitImplAssocTypeTargets: Map<String, Pair<String, String?>> = emptyMap(),
+    public val crateBlanketSelfAssocTraits: Set<Pair<String, String>> = emptySet(),
     public val crateFnAstRegistryKey: String? = null,
 ) {
     public constructor(
@@ -703,6 +706,9 @@ public data class FileHeaderContext(
             crateInstanceMethodKeys = crateMetadata.instanceMethodKeys,
             crateOwnerImplementedTraits = crateMetadata.ownerImplementedTraits,
             crateNonNominalOnlyTraits = crateMetadata.nonNominalOnlyTraits,
+            crateOwnerAssocTypeTargets = crateMetadata.ownerAssocTypeTargets,
+            crateTraitImplAssocTypeTargets = crateMetadata.traitImplAssocTypeTargets,
+            crateBlanketSelfAssocTraits = crateMetadata.blanketSelfAssocTraits,
             crateFnAstRegistryKey = crateMetadata.fnAstRegistryKey,
             crateEnumVariantTypeArity = crateMetadata.enumVariantTypeArity,
             crateEnumVariantTupleFieldTypes = crateMetadata.enumVariantTupleFieldTypes,

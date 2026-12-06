@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
@@ -14,6 +15,7 @@ import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.MetaParse
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReceiverKind
@@ -25,7 +27,9 @@ import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.Variant
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.parse2
+import io.github.kotlinmania.procmacro2.Ident as PmIdent
 
 internal data class RustPanicExpectation(
     val message: String?,
@@ -674,6 +678,22 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         val bodyIndent = if (panicExpectation == null) indent else "$indent    "
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val rawFnIdent = item.sig.cleanFnName()
+        val canHoistScopeObject =
+            allowScopeObjectHoisting &&
+                !headerContext.isDocExample &&
+                !isLocalItem &&
+                indent.isEmpty() &&
+                item.sig.generics.params
+                    .none { it is GenericParam.TypeParam } &&
+                item.sig.inputs.none { it is FnArg.Receiver } &&
+                blockHasHoistableTypeOrImplDecls(fnBlock) &&
+                (
+                    isTest ||
+                        headerContext.portLintDirective == "tests" ||
+                        fnBlock.stmts.any { s ->
+                            s is Stmt.ItemStmt && !itemHasDocOnlyCfg(s.item) && (s.item is Item.Enum || s.item is Item.Trait)
+                        }
+                )
         val memHookParam =
             if (!isLocalItem &&
                 !headerContext.rawAbiMode &&
@@ -689,7 +709,53 @@ internal fun KotlinJ2KEmitter.renderItemFn(
                 null
             }
         val body =
-            if (memHookParam != null) {
+            if (canHoistScopeObject) {
+                val outerParamRaws = collectSignatureRawParamNames(item.sig)
+                val hoistedItems = mutableListOf<Item>()
+                val bodyStmts = mutableListOf<Stmt>()
+                for (stmt in fnBlock.stmts) {
+                    if (stmt is Stmt.ItemStmt && !itemHasDocOnlyCfg(stmt.item)) {
+                        val innerItem = stmt.item
+                        if (innerItem is Item.Fn && blockReferencesAnyRawIdent(innerItem.block, outerParamRaws)) {
+                            bodyStmts += stmt
+                        } else {
+                            hoistedItems += innerItem
+                        }
+                    } else {
+                        bodyStmts += stmt
+                    }
+                }
+                val usedHoistedRawNames =
+                    hoistedItems.mapNotNullTo(hashSetOf()) { inner ->
+                        when (inner) {
+                            is Item.Fn -> inner.sig.cleanFnName()
+                            is Item.Const -> inner.ident.toString().removePrefix("r#")
+                            is Item.Static -> inner.ident.toString().removePrefix("r#")
+                            else -> null
+                        }
+                    }
+                val runFnName = if ("run" in usedHoistedRawNames) "kmScopeRun" else "run"
+                val baseScope = "${KotlinNamingPolicy.Default.toTypeIdentifier(rawFnIdent, allowRawAbi = false)}Scope"
+                var scopeName = baseScope
+                var suffix = 2
+                while (scopeName in inspector.declaredTypeNames || !reserveUniqueSignature(topLevelSignatureCounts, "scopeobject:$scopeName")) {
+                    scopeName = "$baseScope$suffix"
+                    suffix++
+                }
+                inspector.declaredTypeNames += scopeName
+                val runFn =
+                    item.copy(
+                        attrs = emptyList(),
+                        vis = Visibility.Inherited,
+                        sig = item.sig.copy(ident = PmIdent.new(runFnName, item.sig.ident.span())),
+                        block = fnBlock.copy(stmts = bodyStmts),
+                    )
+                emitHoistedFunctionScopeObject(scopeName, hoistedItems, runFn)
+                val paramNames = extractParamNamesFromKotlinSignatureHeader(sigHeader)
+                val callExpr = "$scopeName.$runFnName(${paramNames.joinToString(", ")})"
+                val callLine = if (retType != null && currentEnclosingReturnRenderedType != "Unit") "return $callExpr" else callExpr
+                "{\n$bodyIndent    $callLine\n$bodyIndent}"
+            } else if (memHookParam != null) {
                 if (rawFnIdent == "drop") {
                     "{\n$bodyIndent    if ($memHookParam is AutoCloseable) $memHookParam.close()\n$bodyIndent}"
                 } else {
@@ -711,6 +777,86 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         sb.append(if (panicExpectation == null) body else wrapRustPanicTestBody(body, indent, panicExpectation))
         sb.toString()
     }
+}
+
+private fun KotlinJ2KEmitter.blockHasHoistableTypeOrImplDecls(block: Block): Boolean =
+    block.stmts.any { stmt ->
+        stmt is Stmt.ItemStmt &&
+            !itemHasDocOnlyCfg(stmt.item) &&
+            (
+                stmt.item is Item.Struct ||
+                    stmt.item is Item.Enum ||
+                    stmt.item is Item.Union ||
+                    stmt.item is Item.Trait ||
+                    stmt.item is Item.Impl
+            )
+    }
+
+private fun collectSignatureRawParamNames(sig: Signature): Set<String> {
+    val out = linkedSetOf<String>()
+    val walker =
+        object : Visit() {
+            override fun visitPatIdent(p: io.github.kotlinmania.syn.Pat.Ident) {
+                out += p.ident.toString().removePrefix("r#")
+                super.visitPatIdent(p)
+            }
+        }
+    sig.inputs
+        .toList()
+        .filterIsInstance<FnArg.Typed>()
+        .forEach { walker.visitPat(it.patType.pat) }
+    return out
+}
+
+private fun blockReferencesAnyRawIdent(block: Block, targets: Set<String>): Boolean {
+    if (targets.isEmpty()) return false
+    var found = false
+    object : Visit() {
+        override fun visitPath(p: Path) {
+            if (found) return
+            val first =
+                p.segments
+                    .toList()
+                    .firstOrNull()
+                    ?.ident
+                    ?.toString()
+                    ?.removePrefix("r#")
+            if (first != null && first in targets) found = true
+            super.visitPath(p)
+        }
+    }.visitBlock(block)
+    return found
+}
+
+private fun extractParamNamesFromKotlinSignatureHeader(sigHeader: String): List<String> {
+    val openIdx = sigHeader.indexOf('(')
+    if (openIdx < 0) return emptyList()
+    var depth = 0
+    var closeIdx = -1
+    for (i in openIdx until sigHeader.length) {
+        when (sigHeader[i]) {
+            '(' -> depth++
+            ')' -> {
+                depth--
+                if (depth == 0) {
+                    closeIdx = i
+                    break
+                }
+            }
+        }
+    }
+    if (closeIdx <= openIdx + 1) return emptyList()
+    val inner = sigHeader.substring(openIdx + 1, closeIdx)
+    return KotlinTokenWalker
+        .splitTopLevelCommaList(inner)
+        .mapNotNull { param ->
+            param
+                .substringBefore(':')
+                .trim()
+                .removePrefix("vararg ")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }
 }
 
 internal fun KotlinJ2KEmitter.unwrapPaddingSynType(ty: SynType): SynType {
