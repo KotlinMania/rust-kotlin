@@ -1360,6 +1360,29 @@ internal open class RustTypeSliceInspector(
                 }
             return "$ptrWrapper<$pointeeKt>"
         }
+        if (identAt(0) == "impl" || identAt(0) == "dyn") {
+            if (size <= 1) return null
+            val rawBounds =
+                RustTokenCursor(trees.subList(1, size)).splitByTopLevelPunct('+').filter { bound ->
+                    val bc = RustTokenCursor(bound)
+                    bc.size > 0 &&
+                        bc.punctCharAt(0) != '\'' &&
+                        bc.identAt(0) !in setOf("Send", "Sync", "Unpin", "Sized", "use")
+                }
+            if (rawBounds.isEmpty()) return null
+            val chosenBound =
+                rawBounds.firstOrNull { bound ->
+                    val bc = RustTokenCursor(bound)
+                    bc.findPathTailIdentIndex()?.let { bc.cleanIdentAt(it) } == "AsRef"
+                } ?: rawBounds.first()
+            return RustTypeSliceInspector(chosenBound).mapFieldTypeQuick(
+                rawAbiMode = rawAbiMode,
+                selfOwnerKt = selfOwnerKt,
+                insideExternBlock = insideExternBlock,
+                numericKinds = numericKinds,
+                subpkg = subpkg,
+            )
+        }
         val arraySpec = if (size == 1) extractBracketArrayTypeAndLen(0) else null
         if (arraySpec != null) {
             val elemLeaf = RustTokenCursor(arraySpec.first).simplePathLeafIdent()
@@ -1383,7 +1406,21 @@ internal open class RustTypeSliceInspector(
                 }
             }
         }
+        if (size == 1) {
+            groupAt(0, Delimiter.Bracket)?.let { bracketGrp ->
+                val elemKt =
+                    RustTypeSliceInspector(bracketGrp.stream().toList()).mapFieldTypeQuick(
+                        rawAbiMode = rawAbiMode,
+                        selfOwnerKt = selfOwnerKt,
+                        insideExternBlock = insideExternBlock,
+                        numericKinds = numericKinds,
+                        subpkg = subpkg,
+                    )
+                return elemKt?.let { "List<$it>" }
+            }
+        }
         val tailIdx = findPathTailIdentIndex() ?: return null
+        if (tailIdx + 1 < size && punctCharAt(tailIdx + 1) != '<') return null
         val leaf = cleanIdentAt(tailIdx) ?: return null
         if (leaf == "Self") return selfOwnerKt
         val baseKt =

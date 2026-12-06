@@ -353,7 +353,21 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val savedKind = currentExpectedNumericKind
             currentExpectedNumericKind = null
             try {
-                val base = renderExpr(expr.expr, indent, selfTypeName)
+                val rawBase = renderExpr(expr.expr, indent, selfTypeName)
+                val rawBaseTy = (currentTypedLocals[rawBase] ?: inferExprRenderedType(expr.expr, selfTypeName))?.removeSuffix("?")?.trim()
+                val rawBaseParsed = rawBaseTy?.asKotlinRenderedType()
+                val asRefInnerBaseTy =
+                    if (rawBaseParsed != null && rawBaseParsed.simpleName == "AsRef" && rawBaseParsed.typeArgs.size == 1) {
+                        rawBaseParsed.typeArgs[0].trim()
+                    } else {
+                        null
+                    }
+                val base =
+                    if (asRefInnerBaseTy != null) {
+                        "${atomicRecvExpr(expr.expr, rawBase)}.asRef()"
+                    } else {
+                        rawBase
+                    }
                 val indexExpr = expr.index
                 if (indexExpr is Expr.Range) {
                     val start = indexExpr.start?.let { renderExpr(it, indent, selfTypeName) }
@@ -363,7 +377,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             is RangeLimits.HalfOpen -> " until "
                             is RangeLimits.Closed -> ".."
                         }
-                    val baseTy = inferExprRenderedType(expr.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                    val baseTy = asRefInnerBaseTy ?: rawBaseTy
                     when {
                         baseTy == "String" ->
                             when {
@@ -1239,10 +1253,13 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
             if (body is Expr.BlockExpr) {
                 val stmts = body.block.stmts
                 val prevBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals
+                val prevActiveLocalBlockItems = activeLocalBlockItems
                 val savedClosureLocalFnRaws = mutableListOf<String>()
+                val closureLocalBlockItems = mutableListOf<Item>()
                 for (stmt in stmts) {
                     val stmtItem = (stmt as? Stmt.ItemStmt)?.item ?: continue
                     if (itemHasDocOnlyCfg(stmtItem)) continue
+                    closureLocalBlockItems += stmtItem
                     when (stmtItem) {
                         is Item.Fn -> {
                             val cleanRaw = stmtItem.sig.cleanFnName()
@@ -1275,6 +1292,9 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                         }
                         else -> {}
                     }
+                }
+                if (closureLocalBlockItems.isNotEmpty()) {
+                    activeLocalBlockItems = prevActiveLocalBlockItems + closureLocalBlockItems
                 }
                 try {
                     if (stmts.isEmpty() && hoistedDestructurings.isEmpty()) {
@@ -1309,6 +1329,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 } finally {
                     inspector.declaredTopLevelFnRawNames.removeAll(savedClosureLocalFnRaws.toSet())
                     currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
+                    activeLocalBlockItems = prevActiveLocalBlockItems
                 }
             } else {
                 val bodyIndent = if (hoistedDestructurings.isEmpty()) indent else innerIndent

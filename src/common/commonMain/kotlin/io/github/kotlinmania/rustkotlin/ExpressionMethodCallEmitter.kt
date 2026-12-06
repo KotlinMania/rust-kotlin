@@ -280,7 +280,7 @@ internal fun KotlinJ2KEmitter.renderExprMethodCall(expr: Expr.MethodCall, indent
             selfTypeName = selfTypeName,
             methodEntryParseTarget = methodEntryParseTarget,
             effectiveReceiverExpr = effectiveReceiverExpr,
-            receiver = receiver,
+            initialReceiver = receiver,
             allMethodArgs = allMethodArgs,
             nonUnitArgs = nonUnitArgs,
         )
@@ -364,10 +364,36 @@ private class MethodCallLoweringContext(
     val selfTypeName: String?,
     val methodEntryParseTarget: String?,
     val effectiveReceiverExpr: Expr,
-    val receiver: String,
+    initialReceiver: String,
     val allMethodArgs: List<Expr>,
     val nonUnitArgs: List<Expr>,
 ) {
+    private val initialRecvTyForAsRef: String? =
+        (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.trim()
+    private val asRefForwardingTargetTy: String? =
+        if (rawMethod !in setOf("as_ref", "borrow", "clone", "fmt", "into")) {
+            val parsed =
+                initialRecvTyForAsRef
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+            if (parsed != null && parsed.simpleName == "AsRef" && parsed.typeArgs.size == 1) {
+                parsed.typeArgs[0].trim()
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+    var receiver: String =
+        if (asRefForwardingTargetTy != null) {
+            val atom = emitter.atomicRecvExpr(expr.receiver, initialReceiver)
+            if (initialRecvTyForAsRef?.endsWith("?") == true) "$atom?.asRef()" else "$atom.asRef()"
+        } else {
+            initialReceiver
+        }
+
     val coreNs: String
         get() = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
 
@@ -375,10 +401,12 @@ private class MethodCallLoweringContext(
         get() = emitter.atomicRecvExpr(expr.receiver, receiver)
 
     val localOrInferredRecvTy: String?
-        get() = (emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.removeSuffix("?")?.trim()
+        get() =
+            asRefForwardingTargetTy
+                ?: (emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.removeSuffix("?")?.trim()
 
     val inferredRecvTy: String?
-        get() = emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+        get() = asRefForwardingTargetTy ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
 
     val isDequeIterReceiver: Boolean =
         emitter.isDequeIterFieldExpr(expr.receiver, selfTypeName) ||
@@ -3152,11 +3180,12 @@ private fun findFnTraitParenthesizedArgs(bounds: List<TypeParamBound>): PathArgu
     return null
 }
 
-private fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
+internal fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
     sig: Signature,
     paramIndex: Int,
     selfTypeName: String?,
     callExpectedResultTy: String? = null,
+    explicitTypeSubstitutions: Map<String, String> = emptyMap(),
 ): Pair<Map<Int, String>, String?>? {
     val typedInputs = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
     val paramTy =
@@ -3187,25 +3216,53 @@ private fun KotlinJ2KEmitter.extractClosureExpectedParamAndReturnTypes(
             }
             else -> null
         } ?: return null
+    fun substTypeParamMap(ty: String): String =
+        if (explicitTypeSubstitutions.isEmpty()) {
+            ty
+        } else {
+            substituteTypeParamsLexical(ty, explicitTypeSubstitutions)
+        }
+
     val paramTypes =
         parenArgs.inputs
             .toList()
-            .mapIndexed { i, input -> i to renderType(input.ty, selfTypeName).trim() }
-            .toMap()
+            .mapIndexed { i, input ->
+                val raw = renderType(input.ty, selfTypeName).trim()
+                val substituted = substTypeParamMap(raw)
+                val erased =
+                    if (rawPointerPointeeType(substituted) != null) {
+                        substituted.headKotlinTypePath().substringAfterLast('.')
+                    } else {
+                        substituted
+                    }
+                i to erased
+            }.toMap()
     val sigTypeParams =
         sig.generics.params
             .toList()
             .filterIsInstance<GenericParam.TypeParam>()
             .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
-    val sigRetRendered = extractReturnSynType(sig.output)?.let { renderType(it, selfTypeName).trim() }
-    var retType = extractReturnSynType(parenArgs.output)?.let { renderType(it, selfTypeName).trim() }
+    val sigRetRendered = extractReturnSynType(sig.output)?.let { substTypeParamMap(renderType(it, selfTypeName).trim()) }
+    var retType = extractReturnSynType(parenArgs.output)?.let { substTypeParamMap(renderType(it, selfTypeName).trim()) }
     if (retType != null && sigRetRendered != null && callExpectedResultTy != null) {
         val expectedTrimmed = callExpectedResultTy.trim()
+        val expectedParsed = expectedTrimmed.removeSuffix("?").trim().asKotlinRenderedType()
+        val sigRetParsed = sigRetRendered.removeSuffix("?").trim().asKotlinRenderedType()
+        val retBase = retType.removeSuffix("?").trim()
         if (retType == sigRetRendered) {
             retType = expectedTrimmed
+        } else if (expectedParsed != null &&
+            sigRetParsed != null &&
+            expectedParsed.headPath == sigRetParsed.headPath &&
+            sigRetParsed.arity == 1 &&
+            expectedParsed.arity == 1 &&
+            sigRetParsed.typeArgs.first().trim() == retBase
+        ) {
+            val concreteInner = expectedParsed.typeArgs.first().trim()
+            retType = if (retType.endsWith("?")) "$concreteInner?" else concreteInner
         } else {
             val sigRetBase = sigRetRendered.removeSuffix("?").trim()
-            if (sigRetBase in sigTypeParams && retType.removeSuffix("?").trim() == sigRetBase) {
+            if (sigRetBase in sigTypeParams && retBase == sigRetBase) {
                 val concreteInner = expectedTrimmed.removeSuffix("?").trim()
                 retType = if (retType.endsWith("?")) "$concreteInner?" else concreteInner
             }

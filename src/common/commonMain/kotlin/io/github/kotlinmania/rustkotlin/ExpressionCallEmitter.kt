@@ -4,12 +4,12 @@ import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
-import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 
@@ -96,6 +96,49 @@ internal class CallLoweringContext(
 
     fun renderStandardCall(): String {
         emitter.renderStaticPrimitiveCall(expr, nonUnitArgs, indent, selfTypeName)?.let { return it }
+        (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+            ?.takeIf { it.qself != null }
+            ?.let { qCallPath ->
+                val qs = qCallPath.qself!!
+                val allSegs = qCallPath.path.segments.toList()
+                if (qs.position > 0 && qs.position < allSegs.size && nonUnitArgs.isNotEmpty()) {
+                    val traitKt = rustTypeIdentToKotlin(allSegs[qs.position - 1].ident.toString())
+                    val fnKt = rustFunctionIdentToKotlin(allSegs.last().ident.toString())
+                    val selfDesc = emitter.describeSynTypeForDisambiguation(qs.ty)
+                    val directSubpkg = emitter.headerContext.crateStandaloneTraitImplSubpackages[traitKt to selfDesc]
+                    val blanketSubpkg =
+                        if (directSubpkg == null) {
+                            emitter.headerContext.crateStandaloneTraitImplSubpackages[traitKt to "T"]
+                        } else {
+                            null
+                        }
+                    val matchedSelfDesc =
+                        when {
+                            directSubpkg != null -> selfDesc
+                            blanketSubpkg != null -> "T"
+                            else -> selfDesc
+                        }
+                    val targetSubpkg = directSubpkg ?: blanketSubpkg
+                    if (targetSubpkg != null &&
+                        Triple(traitKt, matchedSelfDesc, fnKt) in emitter.headerContext.crateStandaloneTraitImplReceiverMethods
+                    ) {
+                        val renderedReceiverArgs = renderCallArguments(calleeShape.basePath, null, mutableListOf(), mutableListOf())
+                        if (renderedReceiverArgs.isNotEmpty()) {
+                            val nsPrefix = emitter.currentNamespacePrefix()
+                            if (nsPrefix != null) {
+                                val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                                if (emitter.headerContext.packageName != targetPkg) {
+                                    CoreIntrinsicLowering.registerCoreImport(emitter, "$targetPkg.$fnKt")
+                                }
+                            }
+                            val recvRendered = renderedReceiverArgs[0].trim()
+                            val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], recvRendered)) recvRendered else "($recvRendered)"
+                            val rest = renderedReceiverArgs.drop(1).joinToString(", ")
+                            return "$recvAtom.$fnKt($rest)"
+                        }
+                    }
+                }
+            }
         val plainCalleeBase = calleeShape.basePath
         registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
         emitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase)
@@ -490,12 +533,6 @@ internal class CallLoweringContext(
         callExpectedResultTy: String?,
     ): Pair<Map<Int, String>, String?>? {
         if (paramSynTy == null || rawCallSegs.isEmpty()) return null
-        val paramTp =
-            (unwrapSynType(paramSynTy) as? SynType.Path)
-                ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
-                ?.path
-                ?.lastKotlinTypeName()
-                ?: return null
         val sig =
             if (rawCallSegs.size == 1) {
                 val rawIdent = rawCallSegs[0]
@@ -504,61 +541,43 @@ internal class CallLoweringContext(
                     .filterIsInstance<Item.Fn>()
                     .firstOrNull { !itemHasDocOnlyCfg(it) && (it.sig.cleanFnName() == rawIdent || rustFunctionIdentToKotlin(it.sig.cleanFnName()) == ktIdent) }
                     ?.sig
+                    ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, rawIdent)?.sig
             } else {
                 val ownerRaw = rawCallSegs[rawCallSegs.size - 2]
                 val ownerKt = if (ownerRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(ownerRaw)
                 val methodKt = rustFunctionIdentToKotlin(rawCallSegs.last())
                 ownerKt?.let { emitter.resolveMethodSignatureForOwner(it, methodKt)?.second }
+                    ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, rawCallSegs.last())?.sig
             } ?: return null
-        val fnSubst =
-            emitter.extractFnTraitSubstitutions(
-                sig.generics.params.toList(),
-                sig.generics.whereClause,
-                selfTypeName,
-            )
-        val fnRendered = fnSubst[paramTp]?.trim() ?: return null
-        if (!fnRendered.startsWith("(") || ") ->" !in fnRendered) return null
-        val arrowIdx = fnRendered.lastIndexOf(") ->")
-        val paramsInner = fnRendered.substring(1, arrowIdx).trim()
-        val rawRet = fnRendered.substring(arrowIdx + 4).trim()
-        val paramMap =
-            if (paramsInner.isEmpty()) {
-                emptyMap()
-            } else {
-                KotlinTokenWalker
-                    .splitTopLevelCommaList(paramsInner)
-                    .mapIndexed { i, t ->
-                        val trimmed = t.trim()
-                        val erased =
-                            if (rawPointerPointeeType(trimmed) != null) {
-                                trimmed.headKotlinTypePath().substringAfterLast('.')
-                            } else {
-                                trimmed
-                            }
-                        i to erased
-                    }.toMap()
-            }
-        val expectedCallParsed = callExpectedResultTy?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
-        val sigRetSyn = (sig.output as? ReturnType.TypeReturn)?.ty
-        val sigRetRendered =
-            sigRetSyn
-                ?.let { emitter.renderType(it, selfTypeName) }
-                ?.removeSuffix("?")
-                ?.trim()
-                ?.asKotlinRenderedType()
-        val substitutedRet =
-            if (expectedCallParsed != null &&
-                sigRetRendered != null &&
-                expectedCallParsed.headPath == sigRetRendered.headPath &&
-                sigRetRendered.arity == 1 &&
-                expectedCallParsed.arity == 1 &&
-                sigRetRendered.typeArgs.first().trim() == rawRet
-            ) {
-                expectedCallParsed.typeArgs.first().trim()
-            } else {
-                rawRet.takeIf { it.isNotEmpty() && it != "Unit" }
-            }
-        return paramMap to substitutedRet
+        val explicitTypeArgsRendered =
+            (
+                (
+                    plainFuncPath
+                        ?.path
+                        ?.segments
+                        ?.last()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    .orEmpty()
+            ).filterIsInstance<GenericArgument.TypeArg>()
+                .map { emitter.renderType(it.type, selfTypeName).trim() }
+        val formalTypeParamNames =
+            sig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+        val explicitSubstitutions =
+            formalTypeParamNames
+                .zip(explicitTypeArgsRendered)
+                .toMap()
+        return emitter.extractClosureExpectedParamAndReturnTypes(
+            sig = sig,
+            paramIndex = argIdx,
+            selfTypeName = selfTypeName,
+            callExpectedResultTy = callExpectedResultTy,
+            explicitTypeSubstitutions = explicitSubstitutions,
+        )
     }
 
     private fun renderGeneralCallArgument(
@@ -636,13 +655,20 @@ internal class CallLoweringContext(
             } else {
                 null
             }
+        val isImplOrTraitClosureParam =
+            paramSynTy?.let(::unwrapSynType).let { it is SynType.ImplTrait || it is SynType.TraitObject }
         val prevClosureInferredParams = emitter.currentClosureInferredParamTypes
+        val prevClosureExpectedParams = emitter.currentClosureExpectedParamTypes
         val prevClosureExpectedRet = emitter.currentClosureExpectedReturnType
         val renderedArg =
             try {
                 if (closureExpectation != null) {
                     if (closureExpectation.first.isNotEmpty()) {
-                        emitter.currentClosureInferredParamTypes = closureExpectation.first
+                        if (isImplOrTraitClosureParam) {
+                            emitter.currentClosureExpectedParamTypes = closureExpectation.first
+                        } else {
+                            emitter.currentClosureInferredParamTypes = closureExpectation.first
+                        }
                     }
                     if (closureExpectation.second != null) {
                         emitter.currentClosureExpectedReturnType = closureExpectation.second
@@ -651,6 +677,7 @@ internal class CallLoweringContext(
                 emitter.renderExpr(argExpr, indent, selfTypeName)
             } finally {
                 emitter.currentClosureInferredParamTypes = prevClosureInferredParams
+                emitter.currentClosureExpectedParamTypes = prevClosureExpectedParams
                 emitter.currentClosureExpectedReturnType = prevClosureExpectedRet
                 emitter.currentExpectedParseTargetType = null
             }
@@ -684,9 +711,20 @@ internal class CallLoweringContext(
             } else {
                 adapterCoerced
             }
+        val stdlibCollectionParamFallback =
+            if (argIdx == 0) {
+                when (rawCallSegs.lastOrNull()) {
+                    "from_utf8", "from_utf8_unchecked" -> "List<UByte>"
+                    "from_utf8_mut", "from_utf8_unchecked_mut" -> "MutableList<UByte>"
+                    else -> null
+                }
+            } else {
+                null
+            }
         val derefTargetTy =
             paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
                 ?: expectedParamSimpleType
+                ?: stdlibCollectionParamFallback
         val finalCoerced =
             if (derefTargetTy != null && effectivePtrKind == null) {
                 emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName)

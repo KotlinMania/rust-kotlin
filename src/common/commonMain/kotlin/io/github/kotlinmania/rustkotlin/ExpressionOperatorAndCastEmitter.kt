@@ -814,10 +814,18 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             }
             val innerUnwrapped = unwrapParenOrGroupExpr(inner)
             if (innerUnwrapped is Expr.Unary && innerUnwrapped.op is UnOp.Deref) {
+                val derefOperandTy = inferExprRenderedType(innerUnwrapped.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (derefOperandTy != null && resolveDirectDerefTarget(derefOperandTy) != null) {
+                    registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
+                }
                 val derefInnerTy = inferExprRenderedType(innerUnwrapped, selfTypeName)?.removeSuffix("?")?.trim()
                 if (derefInnerTy != null && resolveDirectDerefTarget(derefInnerTy) != null && !renderedInner.endsWith(".deref()")) {
+                    registerCompanionExtensionImportIfNeeded("${derefInnerTy.headKotlinTypePath()}.deref")
                     return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.deref()" else "($renderedInner).deref()"
                 }
+            }
+            if (guardInnerTy != null && resolveDirectDerefTarget(guardInnerTy) != null && !renderedInner.endsWith(".deref()")) {
+                registerCompanionExtensionImportIfNeeded("${guardInnerTy.headKotlinTypePath()}.deref")
             }
             if (renderedInner in currentNullableLocals ||
                 renderedInner.endsWith("?)") ||

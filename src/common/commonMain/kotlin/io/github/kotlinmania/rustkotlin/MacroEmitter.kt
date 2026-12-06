@@ -1809,13 +1809,12 @@ private class ExprPathResolutionEmitter(
             } else if (liftedAssocs.all { it in emitter.activeTypeParamNames }) {
                 liftedAssocs
             } else {
-                val ownerAssocs = emitter.inspector.ownerAssocTypes[baseTypeKt.headKotlinTypePath()]
                 liftedAssocs
                     .mapNotNull { assoc ->
                         if (assoc in emitter.activeTypeParamNames) {
                             assoc
                         } else {
-                            ownerAssocs?.get(assoc)?.let { emitter.renderType(it, baseTypeKt) }
+                            emitter.resolveOwnerAssocTypeForLifting(baseTypeKt, assoc, selfTypeName)
                         }
                     }.takeIf { it.size == liftedAssocs.size }
                     .orEmpty()
@@ -1844,7 +1843,17 @@ private class ExprPathResolutionEmitter(
                 selfTypeName = selfTypeName,
             )
         val allArgs = (layoutArgs + witnessArgs).joinToString(", ")
-        return "${spec.helperFnName}$typeArgsSuffix($allArgs)"
+        val crossSubpkg = spec.sourceSubpkg
+        val calleeSym =
+            if (crossSubpkg != null) {
+                emitter.currentNamespacePrefix()?.let { ns ->
+                    val pkg = if (crossSubpkg.isEmpty()) ns else "$ns.$crossSubpkg"
+                    emitter.bindOrQualifyResolvedCrossSymbol("$pkg.${spec.helperFnName}")
+                } ?: spec.helperFnName
+            } else {
+                spec.helperFnName
+            }
+        return "$calleeSym$typeArgsSuffix($allArgs)"
     }
 
     private fun tryRenderTypeParamWitnessAssocConst(ownerKt: String, tailSeg: PathSegment): String? {
@@ -1903,17 +1912,49 @@ private class ExprPathResolutionEmitter(
         if (qself.position > 0 && qself.position < allSegs.size) {
             val traitSegs = allSegs.take(qself.position)
             val remSegs = allSegs.drop(qself.position)
-            if (traitSegs.isNotEmpty() && remSegs.size == 1) {
+            if (traitSegs.isNotEmpty() && remSegs.size == 1 && !emitter.isScreamingSnakeIdent(remSegs[0].cleanIdent())) {
                 val traitKt = rustTypeIdentToKotlin(traitSegs.last().ident.toString())
                 val selfDesc = emitter.describeSynTypeForDisambiguation(qself.ty)
                 val fnKt = rustFunctionIdentToKotlin(remSegs[0].ident.toString())
-                if ((traitKt to selfDesc) in emitter.standaloneTraitImplKeys) {
-                    val synthSegments =
-                        PathSegmentList().apply {
-                            traitSegs.forEach { push(it) { PathSep.default() } }
+                val isSameFileStandalone = (traitKt to selfDesc) in emitter.standaloneTraitImplKeys
+                val crossSubpkg = emitter.headerContext.crateStandaloneTraitImplSubpackages[traitKt to selfDesc]
+                val blanketCrossSubpkg =
+                    if (crossSubpkg == null) {
+                        emitter.headerContext.crateStandaloneTraitImplSubpackages[traitKt to "T"]
+                    } else {
+                        null
+                    }
+                val matchedSelfDesc =
+                    when {
+                        crossSubpkg != null -> selfDesc
+                        blanketCrossSubpkg != null -> "T"
+                        else -> selfDesc
+                    }
+                val effectiveCrossSubpkg = crossSubpkg ?: blanketCrossSubpkg
+                if (isSameFileStandalone || effectiveCrossSubpkg != null) {
+                    val isReceiverMethod =
+                        Triple(traitKt, matchedSelfDesc, fnKt) in emitter.headerContext.crateStandaloneTraitImplReceiverMethods
+                    if (!isReceiverMethod) {
+                        val synthSegments =
+                            PathSegmentList().apply {
+                                traitSegs.forEach { push(it) { PathSep.default() } }
+                            }
+                        val synthTraitPath = Path(leadingColon = path.leadingColon, segments = synthSegments)
+                        val fnName =
+                            if (matchedSelfDesc == selfDesc) {
+                                emitter.disambiguateReceiverlessTraitImplFnName(synthTraitPath, fnKt, qself.ty)
+                            } else {
+                                "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}$matchedSelfDesc"
+                            }
+                        if (!isSameFileStandalone && effectiveCrossSubpkg != null) {
+                            val nsPrefix = emitter.currentNamespacePrefix()
+                            if (nsPrefix != null) {
+                                val targetPkg = if (effectiveCrossSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$effectiveCrossSubpkg"
+                                return emitter.bindOrQualifyResolvedCrossSymbol("$targetPkg.$fnName")
+                            }
                         }
-                    val synthTraitPath = Path(leadingColon = path.leadingColon, segments = synthSegments)
-                    return emitter.disambiguateReceiverlessTraitImplFnName(synthTraitPath, fnKt, qself.ty)
+                        return fnName
+                    }
                 }
             }
         }

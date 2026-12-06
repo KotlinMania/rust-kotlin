@@ -1696,14 +1696,19 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
         if (crossMatch != null) {
             val (targetSimple, targetSubpkg) = crossMatch
             if (targetSimple == "Self") return qselfRendered
-            if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
-                val nsPrefix = currentNamespacePrefix()
-                if (nsPrefix != null) {
-                    val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
-                    return bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+            val resolved =
+                if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
+                    val nsPrefix = currentNamespacePrefix()
+                    if (nsPrefix != null) {
+                        val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                        bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+                    } else {
+                        targetSimple
+                    }
+                } else {
+                    targetSimple
                 }
-            }
-            return targetSimple
+            return appendTraitWildcardsIfGenericTrait(resolved, targetSimple, targetSubpkg)
         }
         if (traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
             return qselfRendered
@@ -1711,6 +1716,28 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
         assocKt
     } finally {
         activeQSelfAssocResolutions.remove(cycleKey)
+    }
+}
+
+internal fun KotlinJ2KEmitter.appendTraitWildcardsIfGenericTrait(
+    resolved: String,
+    targetSimple: String,
+    targetSubpkg: String?,
+): String {
+    if ('<' in resolved) return resolved
+    val isSelfParamTrait =
+        targetSimple in inspector.selfParameterizedTraits ||
+            targetSimple in headerContext.crateSelfParameterizedTraits ||
+            (targetSubpkg != null && "$targetSubpkg.$targetSimple" in headerContext.crateSelfParameterizedTraits)
+    val defaultlessAssocs =
+        inspector.traitDefaultlessAssocTypes[targetSimple]
+            ?: (targetSubpkg?.let { headerContext.crateTraitDefaultlessAssocTypes["$it.$targetSimple"] })
+            ?: headerContext.crateTraitDefaultlessAssocTypes[targetSimple]
+    val starCount = (if (isSelfParamTrait) 1 else 0) + defaultlessAssocs.orEmpty().size
+    return if (starCount > 0) {
+        "$resolved<${List(starCount) { "*" }.joinToString(", ")}>"
+    } else {
+        resolved
     }
 }
 
@@ -2803,4 +2830,53 @@ private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {
                 scopedDef !in setOf("I128()", "U128()", "F16()", "F128()") &&
                 (scopedDef.endsWith("()") || scopedDef.endsWith("(0)") || scopedDef == "emptyList()" || (!headerContext.rawAbiMode && scopedDef == "null"))
         )
+}
+
+internal fun KotlinJ2KEmitter.resolveOwnerAssocTypeForLifting(
+    ownerRendered: String,
+    assocKt: String,
+    currentSelfTypeName: String?,
+): String? {
+    val ownerSimple = ownerRendered.headKotlinTypePath()
+    inspector.ownerAssocTypes[ownerSimple]?.let { ownerAssocs ->
+        val assocSyn =
+            ownerAssocs[assocKt]
+                ?: ownerAssocs.entries.firstOrNull { rustTypeIdentToKotlin(it.key) == assocKt }?.value
+        if (assocSyn != null) {
+            return if (ownerSimple != currentSelfTypeName?.headKotlinTypePath()) {
+                val prevAssoc = currentImplAssocTypes
+                currentImplAssocTypes = emptyMap()
+                try {
+                    renderType(assocSyn, ownerRendered)
+                } finally {
+                    currentImplAssocTypes = prevAssoc
+                }
+            } else {
+                renderType(assocSyn, ownerRendered)
+            }
+        }
+    }
+    var crossMatch: Pair<String, String?>? = null
+    for (scoped in scopedAbiKeysForRenderedType(ownerSimple)) {
+        crossMatch = headerContext.crateOwnerAssocTypeTargets[scoped]?.get(assocKt)
+        if (crossMatch != null) break
+    }
+    if (crossMatch == null) {
+        crossMatch = headerContext.crateOwnerAssocTypeTargets[ownerSimple]?.get(assocKt)
+    }
+    val (targetSimple, targetSubpkg) = crossMatch ?: return null
+    if (targetSimple == "Self") return ownerRendered
+    val resolved =
+        if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
+            val nsPrefix = currentNamespacePrefix()
+            if (nsPrefix != null) {
+                val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+            } else {
+                targetSimple
+            }
+        } else {
+            targetSimple
+        }
+    return appendTraitWildcardsIfGenericTrait(resolved, targetSimple, targetSubpkg)
 }

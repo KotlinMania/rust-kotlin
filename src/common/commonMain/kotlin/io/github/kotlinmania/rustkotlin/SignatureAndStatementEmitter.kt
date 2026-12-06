@@ -908,31 +908,15 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
             return spec.liftedAssocs
         }
         if (singleExplicitTypeKt != null) {
-            val ownerSimple = singleExplicitTypeKt.headKotlinTypePath()
-            val ownerAssocs = inspector.ownerAssocTypes[ownerSimple]
-            if (ownerAssocs != null) {
-                val resolved =
-                    spec.liftedAssocs.map { assoc ->
-                        if (assoc in activeTypeParamNames) {
-                            assoc
-                        } else {
-                            ownerAssocs[assoc]?.let { assocSyn ->
-                                if (ownerSimple != selfTypeName?.headKotlinTypePath()) {
-                                    val prevAssoc = currentImplAssocTypes
-                                    currentImplAssocTypes = emptyMap()
-                                    try {
-                                        renderType(assocSyn, singleExplicitTypeKt)
-                                    } finally {
-                                        currentImplAssocTypes = prevAssoc
-                                    }
-                                } else {
-                                    renderType(assocSyn, singleExplicitTypeKt)
-                                }
-                            } ?: return null
-                        }
+            val resolved =
+                spec.liftedAssocs.map { assoc ->
+                    if (assoc in activeTypeParamNames) {
+                        assoc
+                    } else {
+                        resolveOwnerAssocTypeForLifting(singleExplicitTypeKt, assoc, selfTypeName) ?: return null
                     }
-                return resolved
-            }
+                }
+            return resolved
         }
         return null
     }

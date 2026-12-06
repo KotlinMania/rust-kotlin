@@ -2425,6 +2425,9 @@ internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(
     val canonicalOwner = resolveTypeAliasOwnerName(ownerKt)
     val index = getMethodLookupIndex()
     index.implMethodByOwnerAndMethod[canonicalOwner to methodKt]?.let { return canonicalOwner to it }
+    CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, canonicalOwner, methodKt)?.let {
+        return canonicalOwner to it.first
+    }
     val candidateTraits = linkedSetOf<String>()
     candidateTraits.addAll(index.implTraitsByOwner[canonicalOwner].orEmpty())
     candidateTraits.addAll(headerContext.crateOwnerImplementedTraits[canonicalOwner].orEmpty())
@@ -2591,6 +2594,11 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         if (structFieldName != null) {
             inspector.structFieldSynTypesByType[structKt]?.get(structFieldName)?.let { return it }
         }
+        CrateFnAstRegistry
+            .lookupTopFn(headerContext.crateFnAstRegistryKey, rawCalleeIdent)
+            ?.sig
+            ?.typedParamSynTypeAt(argIdx)
+            ?.let { return it }
         return null
     }
     val penultRaw = segs[segs.size - 2].cleanIdent()
@@ -2831,7 +2839,7 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
 }
 
-private fun substituteTypeParamsLexical(
+internal fun substituteTypeParamsLexical(
     rendered: String,
     substMap: Map<String, String>,
 ): String {
@@ -2944,10 +2952,15 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
             return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr$suffix" else "($renderedExpr)$suffix"
         }
     }
+    val hopOwners = mutableListOf<String>()
     for (hop in 1..3) {
         val nextTy = resolveDirectDerefTarget(curTy)?.removeSuffix("?")?.trim() ?: return renderedExpr
         if (nextTy == curTy) return renderedExpr
+        hopOwners += curTy.headKotlinTypePath()
         if (matchesExpectedDerefTarget(nextTy)) {
+            for (owner in hopOwners) {
+                if (owner.isNotEmpty()) registerCompanionExtensionImportIfNeeded("$owner.deref")
+            }
             val base =
                 if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) {
                     renderedExpr

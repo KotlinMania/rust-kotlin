@@ -2127,12 +2127,23 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
             }
             val unstrippedSelfTokens = KotlinTokenWalker(selfTypeRendered).collectFilteredIdentifiers().toSet()
             val strippedSelfTokens = KotlinTokenWalker(PhantomRawPointerTypeStripper.strip(selfTypeRendered)).collectFilteredIdentifiers().toSet()
+            val unusedUnboundImplTypeParams =
+                if (item.generics.whereClause == null && traitPath != null && closureRecv == null) {
+                    item.generics.params
+                        .toList()
+                        .filterIsInstance<GenericParam.TypeParam>()
+                        .filter { gp -> gp.bounds.isEmpty() }
+                        .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                        .filterTo(linkedSetOf()) { it !in strippedSelfTokens }
+                } else {
+                    emptySet()
+                }
             erasedImplTypeParams =
                 item.generics.params
                     .toList()
                     .filterIsInstance<GenericParam.TypeParam>()
                     .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
-                    .filterTo(linkedSetOf()) { it in unstrippedSelfTokens && it !in strippedSelfTokens }
+                    .filterTo(linkedSetOf()) { (it in unstrippedSelfTokens && it !in strippedSelfTokens) || it in unusedUnboundImplTypeParams }
             filteredImplGenerics = filterErasedImplGenerics(item.generics, erasedImplTypeParams)
             useFilteredForItem =
                 if (!earlyExit && erasedImplTypeParams.isNotEmpty() && traitPath != null && closureRecv == null) {
@@ -2157,9 +2168,20 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                                 ).emitItems(listOf(implItem))
                             }
                             val strippedPreview = PhantomRawPointerTypeStripper.strip(previewOut.joinToString("\n"))
-                            val sigParamStart = strippedPreview.indexOf('(')
-                            val tail = if (sigParamStart >= 0) strippedPreview.substring(sigParamStart) else strippedPreview
-                            val usedTokens = KotlinTokenWalker(tail).collectFilteredIdentifiers().toSet()
+                            val funIdx = strippedPreview.indexOf("fun ")
+                            val tailStart =
+                                if (funIdx >= 0) {
+                                    val afterFun = strippedPreview.substring(funIdx + 4).trimStart()
+                                    if (afterFun.startsWith("<")) {
+                                        val gt = afterFun.indexOf('>')
+                                        if (gt >= 0) afterFun.substring(gt + 1) else afterFun
+                                    } else {
+                                        afterFun
+                                    }
+                                } else {
+                                    strippedPreview
+                                }
+                            val usedTokens = KotlinTokenWalker(tailStart).collectFilteredIdentifiers().toSet()
                             erasedImplTypeParams.none { it in usedTokens }
                         }
                     }
@@ -2596,9 +2618,10 @@ internal data class BlanketTraitConstSpec(
     val implConst: ImplItem.Const,
     val constRaw: String,
     val helperFnName: String,
+    val sourceSubpkg: String? = null,
 )
 
-internal fun KotlinJ2KEmitter.blanketTypeParamImplSelfParam(
+internal fun extractBlanketTypeParamImplSelfParam(
     traitPath: Path?,
     selfType: SynType?,
     implGenerics: Generics,
@@ -2606,8 +2629,19 @@ internal fun KotlinJ2KEmitter.blanketTypeParamImplSelfParam(
     if (traitPath == null || selfType == null) return null
     val seg = unwrapSynType(selfType).unqualifiedPath()?.singleSegment() ?: return null
     val selfKt = rustTypeIdentToKotlin(seg.cleanIdent())
-    return selfKt.takeIf { it in collectGenericTypeParamNames(implGenerics) }
+    val implTpNames =
+        implGenerics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+    return selfKt.takeIf { it in implTpNames }
 }
+
+internal fun KotlinJ2KEmitter.blanketTypeParamImplSelfParam(
+    traitPath: Path?,
+    selfType: SynType?,
+    implGenerics: Generics,
+): String? = extractBlanketTypeParamImplSelfParam(traitPath, selfType, implGenerics)
 
 internal fun blanketTraitConstHelperFnName(traitKt: String, constRaw: String): String {
     val pascalConst = rustFunctionIdentToKotlin(constRaw).replaceFirstChar { it.uppercaseChar() }
@@ -2667,7 +2701,9 @@ internal fun KotlinJ2KEmitter.findBlanketTraitConstSpec(
             }
         }
     }
-    return null
+    return CrateFnAstRegistry
+        .lookupBlanketTraitConst(headerContext.crateFnAstRegistryKey, targetTraitKt, constRaw)
+        ?.let { (subpkg, spec) -> spec.copy(sourceSubpkg = subpkg) }
 }
 
 internal fun KotlinJ2KEmitter.renderBlanketImplConstHelperFn(
