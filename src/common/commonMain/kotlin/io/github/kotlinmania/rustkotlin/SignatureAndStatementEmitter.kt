@@ -2030,10 +2030,9 @@ private class TypeParamWitnessAnalyzer(
                                 .toSet()
                         val uniqueBoundedCallerTp =
                             if (methodRetBounds.isNotEmpty()) {
-                                fnTypeParams
-                                    .filter { tp ->
-                                        methodRetBounds.all { req -> req in boundsByTp[tp].orEmpty() }
-                                    }.singleOrNull()
+                                fnTypeParams.singleOrNull { tp ->
+                                    methodRetBounds.all { req -> req in boundsByTp[tp].orEmpty() }
+                                }
                             } else {
                                 null
                             }
