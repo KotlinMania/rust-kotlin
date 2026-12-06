@@ -63,13 +63,12 @@ class Batch2avObjc2BatchDTest {
             }
 
             mod private {
-                use super::NSObject;
+                pub struct ForDefinedSubclasses(pub(super) super::NSObject);
+            }
 
-                pub struct ForDefinedSubclasses(pub NSObject);
-                impl core::ops::Deref for ForDefinedSubclasses {
-                    type Target = NSObject;
-                    fn deref(&self) -> &NSObject { &self.0 }
-                }
+            impl core::ops::Deref for private::ForDefinedSubclasses {
+                type Target = NSObject;
+                fn deref(&self) -> &NSObject { &self.0 }
             }
 
             pub struct NSObject;
@@ -84,6 +83,9 @@ class Batch2avObjc2BatchDTest {
             impl Ivar {
                 pub fn type_encoding(&self) -> impl AsRef<CStr> {
                     CStr::from_bytes_until_nul(b"i\0").unwrap()
+                }
+                pub fn opt_encoding(&self) -> Option<impl AsRef<CStr>> {
+                    Some(CStr::from_bytes_until_nul(b"i\0").unwrap())
                 }
             }
             pub struct ClassMeta;
@@ -195,6 +197,7 @@ class Batch2avObjc2BatchDTest {
                 };
                 let b = <bool as ConvertArgument>::__from_defined_param(param);
                 let _s = ivar.type_encoding().to_str();
+                let _opt_s = ivar.opt_encoding().unwrap().to_str();
                 let _n = cls.instance_variables().len();
                 let _first = &cls.instance_variables()[0];
                 let raw: [u8; 2] = [65, 66];
@@ -227,6 +230,7 @@ class Batch2avObjc2BatchDTest {
         assertContains(callerKt, "ClassType<NSObject, AnyThread<*>, MyObj>")
         assertContains(callerKt, "blanketDefinedIvarsHelperHasIvars<Unit, NSObject, AnyThread<*>, MyObj, MyObj>")
         assertContains(callerKt, "ivar.typeEncoding().asRef().toStr()")
+        assertContains(callerKt, "ivar.optEncoding()!!.asRef().toStr()")
         assertContains(callerKt, "cls.instanceVariables().asRef().size")
         assertContains(callerKt, "cls.instanceVariables().asRef()[0]")
         assertContains(callerKt, "fromUtf8Unchecked(raw.asList())")

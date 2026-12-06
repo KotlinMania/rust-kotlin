@@ -371,12 +371,10 @@ private class MethodCallLoweringContext(
     private val initialRecvTyForAsRef: String? =
         (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.trim()
     private val asRefForwardingTargetTy: String? =
-        if (rawMethod !in setOf("as_ref", "borrow", "clone", "fmt", "into")) {
-            val parsed =
-                initialRecvTyForAsRef
-                    ?.removeSuffix("?")
-                    ?.trim()
-                    ?.asKotlinRenderedType()
+        if (rawMethod !in setOf("as_ref", "borrow", "clone", "fmt", "into") &&
+            initialRecvTyForAsRef?.endsWith("?") != true
+        ) {
+            val parsed = initialRecvTyForAsRef?.asKotlinRenderedType()
             if (parsed != null && parsed.simpleName == "AsRef" && parsed.typeArgs.size == 1) {
                 parsed.typeArgs[0].trim()
             } else {
@@ -389,7 +387,7 @@ private class MethodCallLoweringContext(
     var receiver: String =
         if (asRefForwardingTargetTy != null) {
             val atom = emitter.atomicRecvExpr(expr.receiver, initialReceiver)
-            if (initialRecvTyForAsRef?.endsWith("?") == true) "$atom?.asRef()" else "$atom.asRef()"
+            "$atom.asRef()"
         } else {
             initialReceiver
         }
