@@ -709,6 +709,7 @@ private class CliArtifactWriter(
     private val writtenBatchNapiDistPaths = hashSetOf<String>()
     private val napiBindingSourcesByModule = linkedMapOf<String, LinkedHashSet<String>>()
     private val managedNapiBindingGyps = linkedMapOf<String, ManagedNapiBindingGyp>()
+    private val writtenKotlinPaths = linkedSetOf<String>()
 
     private data class ManagedNapiBindingGyp(
         val ffiModuleName: String,
@@ -730,6 +731,9 @@ private class CliArtifactWriter(
             return false
         }
         if (parsed.forceOverwrite) writeForce(path, content) else write(path, content)
+        if (path.endsWith(".kt")) {
+            writtenKotlinPaths += path
+        }
         return true
     }
 
@@ -837,6 +841,17 @@ private class CliArtifactWriter(
                 if (wrote && !parsed.quiet) {
                     report(writeSummary)
                 }
+            }
+        }
+    }
+
+    fun stripCrossFileErasedCallSiteTypeArgs(targetFnNames: Set<String>) {
+        if (targetFnNames.isEmpty() || parsed.dryRun || parsed.toStdout) return
+        for (ktPath in writtenKotlinPaths) {
+            val content = readExistingOrNull(ktPath) ?: continue
+            val updated = PhantomRawPointerTypeStripper.stripErasedCallSiteTypeArgs(content, targetFnNames)
+            if (updated != content) {
+                writeForce(ktPath, updated)
             }
         }
     }
@@ -1476,17 +1491,37 @@ private fun executeTranslate(
         }
     }
 
-    for (entry in filteredDiscovered) {
-        if (isBatchOutput && filteredDiscovered.size > 1) {
-            try {
+    val trackBatchPhantomFns = isBatchOutput && !parsed.dryRun && !parsed.toStdout
+    val prevCollectBatchPhantom = TranslationSession.collectBatchPhantomFnStats
+    if (trackBatchPhantomFns) {
+        TranslationSession.batchEmptiedPhantomFnNames.clear()
+        TranslationSession.batchStillGenericPhantomFnNames.clear()
+        TranslationSession.collectBatchPhantomFnStats = true
+    }
+    try {
+        for (entry in filteredDiscovered) {
+            if (isBatchOutput && filteredDiscovered.size > 1) {
+                try {
+                    translateDiscoveredEntry(entry)
+                } catch (e: Exception) {
+                    val msg = e.message ?: e::class.simpleName ?: "translation error"
+                    batchFailures += "${entry.inputPath}: $msg"
+                    report("FAIL ${entry.inputPath}: $msg")
+                }
+            } else {
                 translateDiscoveredEntry(entry)
-            } catch (e: Exception) {
-                val msg = e.message ?: e::class.simpleName ?: "translation error"
-                batchFailures += "${entry.inputPath}: $msg"
-                report("FAIL ${entry.inputPath}: $msg")
             }
-        } else {
-            translateDiscoveredEntry(entry)
+        }
+        if (trackBatchPhantomFns) {
+            val crossFileTargets =
+                TranslationSession.batchEmptiedPhantomFnNames - TranslationSession.batchStillGenericPhantomFnNames
+            artifactWriter.stripCrossFileErasedCallSiteTypeArgs(crossFileTargets)
+        }
+    } finally {
+        TranslationSession.collectBatchPhantomFnStats = prevCollectBatchPhantom
+        if (trackBatchPhantomFns) {
+            TranslationSession.batchEmptiedPhantomFnNames.clear()
+            TranslationSession.batchStillGenericPhantomFnNames.clear()
         }
     }
 

@@ -524,7 +524,7 @@ internal open class CrateTokenScanSink(
         }
     }
 
-    private fun recordAgreedReturnType(targetKey: String, returnType: String) {
+    internal fun recordAgreedReturnType(targetKey: String, returnType: String) {
         val prev = rawFnReturnTypes[targetKey]
         rawFnReturnTypes[targetKey] = if (prev == null || prev == returnType) returnType else ""
     }
@@ -2153,6 +2153,54 @@ private class CrateAbiSessionScanner(
                                         rustConstIdentToKotlin(memberItem.ident.cleanIdent()),
                                         rustConstIdentToKotlin(targetConst),
                                     )
+                                }
+                            }
+                        }
+
+                        val dynObjSelf = unwrapSynType(item.selfType) as? SynType.TraitObject
+                        if (dynObjSelf != null && item.traitPath != null) {
+                            val dynPrincipalKt =
+                                dynObjSelf.bounds
+                                    .toList()
+                                    .filterIsInstance<TypeParamBound.Trait>()
+                                    .firstNotNullOfOrNull { it.path.lastKotlinTypeName() }
+                            val traitKtForDyn = item.traitPath?.path?.lastKotlinTypeName()
+                            if (dynPrincipalKt != null && traitKtForDyn != null) {
+                                val explicitDynRawFns = hashSetOf<String>()
+                                for (memberItem in item.items) {
+                                    if (memberItem !is ImplItem.Fn || implItemHasDocOnlyCfg(memberItem)) continue
+                                    val rawFn = memberItem.sig.cleanFnName()
+                                    explicitDynRawFns += rawFn
+                                    val ktFn = rustFunctionIdentToKotlin(memberItem.sig.ident.toString())
+                                    val retTy =
+                                        rawFnReturnTypes["$traitKtForDyn.$ktFn"]
+                                            ?: rawFnReturnTypes["$curSubpkg.$traitKtForDyn.$ktFn"]
+                                    if (!retTy.isNullOrEmpty()) {
+                                        recordAgreedReturnType("$dynPrincipalKt.$ktFn", retTy)
+                                        if (curSubpkg.isNotEmpty()) {
+                                            recordAgreedReturnType("$curSubpkg.$dynPrincipalKt.$ktFn", retTy)
+                                        }
+                                    }
+                                }
+                                val dynTraitDecl =
+                                    declaredTraitAsts["$curSubpkg.$traitKtForDyn"] ?: declaredTraitAsts[traitKtForDyn]
+                                if (dynTraitDecl != null) {
+                                    for (tItem in dynTraitDecl.items) {
+                                        if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
+                                        if (tItem.default == null || tItem.sig.hasSelfReceiver()) continue
+                                        val rawFn = tItem.sig.cleanFnName()
+                                        if (rawFn in explicitDynRawFns) continue
+                                        val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                                        val retTy =
+                                            rawFnReturnTypes["$traitKtForDyn.$ktFn"]
+                                                ?: rawFnReturnTypes["$curSubpkg.$traitKtForDyn.$ktFn"]
+                                        if (!retTy.isNullOrEmpty()) {
+                                            recordAgreedReturnType("$dynPrincipalKt.$ktFn", retTy)
+                                            if (curSubpkg.isNotEmpty()) {
+                                                recordAgreedReturnType("$curSubpkg.$dynPrincipalKt.$ktFn", retTy)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

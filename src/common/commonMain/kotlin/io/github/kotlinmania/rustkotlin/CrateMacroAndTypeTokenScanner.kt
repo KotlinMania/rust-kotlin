@@ -1442,6 +1442,7 @@ internal open class RustTypeSliceInspector(
         }
         val tailIdx = findPathTailIdentIndex() ?: return null
         if (tailIdx + 1 < size && punctCharAt(tailIdx + 1) != '<') return null
+        val pathIdents = extractLeadingPathIdents(0).first
         val leaf = cleanIdentAt(tailIdx) ?: return null
         if (leaf == "Self") return selfOwnerKt
         val baseKt =
@@ -1454,6 +1455,17 @@ internal open class RustTypeSliceInspector(
                         ?: KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode).takeIf { it.isNotEmpty() }
                 }
             } ?: return null
+        if (pathIdents.size >= 2 &&
+            punctCharAt(tailIdx + 1) != '<' &&
+            SCANNER_RUST_TO_SCALAR_KIND[leaf] == null &&
+            baseKt == selfOwnerKt &&
+            pathIdents.first().firstOrNull()?.isLowerCase() == true &&
+            pathIdents.first() !in setOf("crate", "super", "self", "core", "std", "alloc")
+        ) {
+            val relMod = pathIdents.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.replace('-', '_')) }
+            val fullMod = if (subpkg.isEmpty()) relMod else "$subpkg.$relMod"
+            return "$fullMod.$baseKt"
+        }
         if (leaf !in setOf("usize", "isize") &&
             SCANNER_RUST_TO_SCALAR_KIND[leaf] == null &&
             punctCharAt(tailIdx + 1) == '<' &&
@@ -1553,6 +1565,7 @@ internal class RustItemHeaderTokenScanner(
         selfOwnerKt: String? = null,
         insideExternBlock: Boolean = false,
         implAssocTypes: Map<String, List<TokenTree>> = emptyMap(),
+        subpkg: String = "",
     ): String? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx, endIdx) ?: return null
         var afterIdent = fnIdx + 2
@@ -1580,6 +1593,7 @@ internal class RustItemHeaderTokenScanner(
                         rawAbiMode = rawAbiMode,
                         selfOwnerKt = selfOwnerKt,
                         insideExternBlock = insideExternBlock,
+                        subpkg = subpkg,
                     )
                 }
             }
@@ -1815,6 +1829,7 @@ internal class RustItemHeaderTokenScanner(
                     val fnRaw = bodyScanner.identAt(j + 1)
                     var k = j + 2
                     var arrowIdx = -1
+                    var whereIdx = -1
                     var endIdx = bodyScanner.size
                     while (k < bodyScanner.size) {
                         if (bodyScanner.isRArrowStartAt(k)) {
@@ -1822,15 +1837,41 @@ internal class RustItemHeaderTokenScanner(
                             k += 2
                             continue
                         }
+                        if (arrowIdx >= 0 && whereIdx < 0 && bodyScanner.identAt(k) == "where") {
+                            whereIdx = k
+                        }
                         if (bodyScanner.punctCharAt(k) == ';' || bodyScanner.groupAt(k, Delimiter.Brace) != null) {
                             endIdx = k
                             break
                         }
                         k++
                     }
-                    if (!skipped && fnRaw != null && arrowIdx in 0 until endIdx) {
-                        if (RustTypeSliceInspector(bodyScanner.trees.subList(arrowIdx, endIdx)).isResultReturnSlice()) {
-                            resultMethods += rustFunctionIdentToKotlin(fnRaw)
+                    if (!skipped && fnRaw != null) {
+                        val ktFn = rustFunctionIdentToKotlin(fnRaw)
+                        val retEndIdx = if (whereIdx in (arrowIdx + 1)..<endIdx) whereIdx else endIdx
+                        val retTy =
+                            if (arrowIdx in 0 until retEndIdx) {
+                                val retSlice = bodyScanner.trees.subList(arrowIdx, retEndIdx)
+                                if (RustTypeSliceInspector(retSlice).isResultReturnSlice()) {
+                                    resultMethods += ktFn
+                                }
+                                val unwrappedRet = RustTypeSliceInspector(retSlice).unwrapPaddingOrMaybeUninit()
+                                RustTypeSliceInspector(unwrappedRet).mapFieldTypeQuick(
+                                    rawAbiMode = sink.rawAbiMode,
+                                    selfOwnerKt = ktTrait,
+                                    subpkg = subpkg,
+                                )
+                            } else {
+                                "Unit"
+                            }
+                        if (!retTy.isNullOrEmpty()) {
+                            sink.registerFnSig(
+                                subpkg = subpkg,
+                                key = "$ktTrait.$ktFn",
+                                paramTokensList = null,
+                                returnType = retTy,
+                                insideExternBlock = false,
+                            )
                         }
                     }
                     j = endIdx + 1
@@ -2202,6 +2243,7 @@ internal class RustItemHeaderTokenScanner(
                             rawAbiMode,
                             effectiveSelfOwnerKt,
                             implAssocTypes = implAssocTypes,
+                            subpkg = subpkg,
                         )
                     val retTy = sanitizeUnboundTypeParamsForCrateReturn(rawRetTy, unboundTypeParams)
                     if (pLists != null || retTy != null) {

@@ -1086,7 +1086,17 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
         when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = false)) {
             DerefPlaceKind.RAW_POINTER -> {
-                val pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
+                var pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
+                if (pointeeLayout.startsWith("UnresolvedTypeLayout<*>")) {
+                    val rhsTy =
+                        inferExprRenderedType(expr.right, selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?", "Nothing", "Unit") }
+                    if (rhsTy != null) {
+                        pointeeLayout = resolveRenderedTypeLayoutExpr(rhsTy)
+                    }
+                }
                 return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, ${renderExpr(expr.right, indent, selfTypeName)})"
             }
             DerefPlaceKind.MUTABLE_REFERENCE ->

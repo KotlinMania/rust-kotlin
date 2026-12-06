@@ -68,6 +68,9 @@ internal object TranslationSession {
     var crateFnParamPointerKinds: Map<String, List<String>> = emptyMap()
     var crateOpaqueFfiHandleStructs: Set<String> = emptySet()
     var sharedModuleFile: io.github.kotlinmania.syn.File? = null
+    var collectBatchPhantomFnStats: Boolean = false
+    val batchEmptiedPhantomFnNames: MutableSet<String> = linkedSetOf()
+    val batchStillGenericPhantomFnNames: MutableSet<String> = linkedSetOf()
 
     fun clear() {
         sourceLayoutFile = null
@@ -88,6 +91,9 @@ internal object TranslationSession {
         crateFnParamPointerKinds = emptyMap()
         crateOpaqueFfiHandleStructs = emptySet()
         sharedModuleFile = null
+        collectBatchPhantomFnStats = false
+        batchEmptiedPhantomFnNames.clear()
+        batchStillGenericPhantomFnNames.clear()
     }
 
     fun <T> measure(stage: String, action: () -> T): T {

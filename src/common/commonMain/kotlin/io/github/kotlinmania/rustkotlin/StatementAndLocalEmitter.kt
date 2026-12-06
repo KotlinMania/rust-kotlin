@@ -1499,8 +1499,8 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     }
 }
 
-private fun extractExplicitObjcMsgSendReturnType(rhs: String): String? {
-    val trimmed = rhs.trim()
+private fun extractDirectObjcMsgSendReturnType(exprText: String): String? {
+    val trimmed = exprText.trim()
     val matchedPrefix =
         listOf("objcMsgSend<", "objcMsgSendSuper<", "objcClassMsgSend<", "objcInitMsgSend<")
             .firstOrNull { trimmed.startsWith(it) }
@@ -1520,6 +1520,68 @@ private fun extractExplicitObjcMsgSendReturnType(rhs: String): String? {
     if (depth != 0 || idx >= trimmed.length) return null
     val retTy = trimmed.substring(matchedPrefix.length, idx).trim()
     return retTy.takeIf { it.isNotEmpty() && it !in setOf("*", "Any?", "Unit", "Nothing") }
+}
+
+private fun extractRunBlockTailExprText(blockText: String): String? {
+    val trimmed = blockText.trim()
+    if (!trimmed.startsWith("run {") || !trimmed.endsWith("}")) return null
+    val inner = trimmed.removePrefix("run {").dropLast(1).trim()
+    if (inner.isEmpty()) return null
+    var parenDepth = 0
+    var braceDepth = 0
+    var angleDepth = 0
+    var lastSepIdx = -1
+    var i = 0
+    while (i < inner.length) {
+        when (inner[i]) {
+            '(' -> parenDepth++
+            ')' -> if (parenDepth > 0) parenDepth--
+            '{' -> braceDepth++
+            '}' -> if (braceDepth > 0) braceDepth--
+            '<' -> angleDepth++
+            '>' -> if (angleDepth > 0) angleDepth--
+            ';', '\n' -> if (parenDepth == 0 && braceDepth == 0 && angleDepth == 0) lastSepIdx = i
+        }
+        i++
+    }
+    return inner.substring(lastSepIdx + 1).trim().takeIf { it.isNotEmpty() }
+}
+
+private fun extractExplicitObjcMsgSendReturnType(rhs: String): String? {
+    val trimmed = rhs.trim()
+    extractDirectObjcMsgSendReturnType(trimmed)?.let { return it }
+    extractRunBlockTailExprText(trimmed)?.let { tail ->
+        extractExplicitObjcMsgSendReturnType(tail)?.let { return it }
+    }
+    if (trimmed.startsWith("if ") && trimmed.endsWith("}")) {
+        val elseIdx = trimmed.lastIndexOf(" else {")
+        if (elseIdx > 0) {
+            val elseBody = trimmed.substring(elseIdx + " else {".length, trimmed.length - 1).trim()
+            val thenOpenBrace = trimmed.indexOf('{')
+            val thenBody =
+                if (thenOpenBrace in 0 until elseIdx) {
+                    trimmed
+                        .substring(thenOpenBrace + 1, elseIdx)
+                        .trim()
+                        .removeSuffix("}")
+                        .trim()
+                } else {
+                    ""
+                }
+            val thenTail = extractRunBlockTailExprText("run { $thenBody }") ?: thenBody
+            val elseTail = extractRunBlockTailExprText("run { $elseBody }") ?: elseBody
+            val thenRet = extractExplicitObjcMsgSendReturnType(thenTail)
+            val elseRet = extractExplicitObjcMsgSendReturnType(elseTail)
+            if (thenRet != null && elseTail == "null") {
+                return if (thenRet.endsWith("?")) thenRet else "$thenRet?"
+            }
+            if (elseRet != null && thenTail == "null") {
+                return if (elseRet.endsWith("?")) elseRet else "$elseRet?"
+            }
+            return thenRet ?: elseRet
+        }
+    }
+    return null
 }
 
 private fun KotlinJ2KEmitter.refineStarProjectedCallReturnTypeFromRhs(
@@ -1961,13 +2023,18 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     }
     val unwrappedPat = unwrapTransparentPat(pat)
-    if (unwrappedPat is Pat.Wild && diverge == null && explicitLocalAnnotation != null &&
+    val isWildOrUnusedUnderscore =
+        unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
+    if (isWildOrUnusedUnderscore && diverge == null && explicitLocalAnnotation != null &&
         explicitLocalAnnotation !in setOf("Unit", "Any", "Any?", "*") &&
         '*' !in explicitLocalAnnotation
     ) {
         return "${indent}run<$explicitLocalAnnotation> { $rhs }"
     }
-    if (unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && diverge == null && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))) {
+    if (isWildOrUnusedUnderscore && diverge == null) {
+        return renderDiscardedLocalInitStmt(initExpr, rhs, indent)
+    }
+    if (unwrappedPat is Pat.Wild) {
         return renderDiscardedLocalInitStmt(initExpr, rhs, indent)
     }
     if (unwrappedPat is Pat.Struct && diverge == null) {

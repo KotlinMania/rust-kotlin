@@ -1033,9 +1033,9 @@ private class ExprTypeInferenceEngine(
         if (anyFnPath?.qself != null) {
             val qself = anyFnPath.qself!!
             val qSegs = anyFnPath.path.segments.toList()
-            if (qself.position > 0 && qself.position < qSegs.size) {
+            val fnKt = qSegs.lastOrNull()?.let { rustFunctionIdentToKotlin(it.ident.toString()) }
+            if (qself.position > 0 && qself.position < qSegs.size && fnKt != null) {
                 val traitKt = rustTypeIdentToKotlin(qSegs[qself.position - 1].ident.toString())
-                val fnKt = rustFunctionIdentToKotlin(qSegs.last().ident.toString())
                 val selfDesc = emitter.describeSynTypeForDisambiguation(qself.ty)
                 val standaloneKtName =
                     "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}$selfDesc"
@@ -1067,6 +1067,36 @@ private class ExprTypeInferenceEngine(
                             callArgs = expr.args.toList(),
                             selfTypeName = selfTypeName,
                         )?.let { return it }
+                }
+            }
+            if (fnKt != null) {
+                val qselfOwnerKt =
+                    when (val uq = unwrapSynType(qself.ty)) {
+                        is SynType.TraitObject ->
+                            uq.bounds
+                                .toList()
+                                .filterIsInstance<TypeParamBound.Trait>()
+                                .firstNotNullOfOrNull { it.path.lastKotlinTypeName() }
+                        is SynType.Path -> if (uq.qself == null) uq.path.lastKotlinTypeName() else null
+                        else -> null
+                    }
+                if (qselfOwnerKt != null) {
+                    resolveImplMethodReturnType(qselfOwnerKt, fnKt)?.let { return it }
+                    emitter
+                        .scopedAbiKeysForRenderedType(qselfOwnerKt)
+                        .firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$fnKt"] }
+                        ?.let { return it }
+                    headerContext.crateFnReturnTypes["$qselfOwnerKt.$fnKt"]?.let { return it }
+                    headerContext.externalCrateFnReturnTypes["$qselfOwnerKt.$fnKt"]?.let { return it }
+                }
+                if (qself.position > 0 && qself.position < qSegs.size) {
+                    val traitKt = rustTypeIdentToKotlin(qSegs[qself.position - 1].ident.toString())
+                    emitter
+                        .scopedAbiKeysForRenderedType(traitKt)
+                        .firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$fnKt"] }
+                        ?.let { return it }
+                    headerContext.crateFnReturnTypes["$traitKt.$fnKt"]?.let { return it }
+                    headerContext.externalCrateFnReturnTypes["$traitKt.$fnKt"]?.let { return it }
                 }
             }
             return null

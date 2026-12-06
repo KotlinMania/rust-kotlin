@@ -436,15 +436,28 @@ internal fun KotlinJ2KEmitter.resolveRawPointerPointeeLayout(ptrExpr: Expr, self
     (sourceInitializerType(ptrExpr) as? SynType.Ptr)?.elem?.let { pointeeSyn ->
         return CoreIntrinsicLowering.resolveTypeLayoutExpression(pointeeSyn, selfTypeName, this)
     }
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val memPkg = "$coreNs.mem"
     val pointeeKt =
-        rawPointerPointeeType(inferExprRenderedType(ptrExpr, selfTypeName))?.trim()
-            ?: run {
-                CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
-                return "PrimitiveLayouts.U8"
-            }
-    return resolveRenderedTypeLayoutExpr(pointeeKt)
+        rawPointerPointeeType(inferExprRenderedType(ptrExpr, selfTypeName))
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && it != "*" }
+    if (pointeeKt != null) {
+        return resolveRenderedTypeLayoutExpr(pointeeKt)
+    }
+    val methodTurbofishType =
+        (unwrapParenOrGroupExpr(ptrExpr) as? Expr.MethodCall)
+            ?.turbofish
+            ?.args
+            ?.toList()
+            ?.filterIsInstance<GenericArgument.TypeArg>()
+            ?.singleOrNull()
+            ?.type
+            ?.takeUnless { it is SynType.Infer }
+    if (methodTurbofishType != null) {
+        return CoreIntrinsicLowering.resolveTypeLayoutExpression(methodTurbofishType, selfTypeName, this)
+    }
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+    return "PrimitiveLayouts.U8"
 }
 
 internal fun KotlinJ2KEmitter.lookupInScopeTypeLayoutLocal(

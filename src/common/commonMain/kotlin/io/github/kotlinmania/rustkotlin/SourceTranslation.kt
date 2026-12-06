@@ -339,16 +339,22 @@ internal class KotlinJ2KEmitter(
         renderedItems.addAll(standaloneMacros.declarations)
         sharedDeclaredTypeNames?.addAll(inspector.declaredTypeNames)
 
+        val emptiedPhantomFns =
+            if (TranslationSession.collectBatchPhantomFnStats) TranslationSession.batchEmptiedPhantomFnNames else null
+        val stillGenericPhantomFns =
+            if (TranslationSession.collectBatchPhantomFnStats) TranslationSession.batchStillGenericPhantomFnNames else null
+        fun stripItem(decl: String): String =
+            PhantomRawPointerTypeStripper.stripWithStats(decl, emptiedPhantomFns, stillGenericPhantomFns)
         val allBodyItems =
             buildList {
                 for (samDecl in synthesizedSamDeclarations.values) {
-                    add(PhantomRawPointerTypeStripper.strip(samDecl))
+                    add(stripItem(samDecl))
                 }
                 for (itemDecl in renderedItems) {
-                    add(PhantomRawPointerTypeStripper.strip(itemDecl))
+                    add(stripItem(itemDecl))
                 }
                 for (scopeDecl in pendingHoistedScopeObjects) {
-                    add(PhantomRawPointerTypeStripper.strip(scopeDecl))
+                    add(stripItem(scopeDecl))
                 }
             }
         if (allBodyItems.isEmpty() &&

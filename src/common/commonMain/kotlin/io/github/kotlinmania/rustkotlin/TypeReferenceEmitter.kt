@@ -83,6 +83,29 @@ internal class CastExpressionLowering(
     private val localTy: String? = emitter.currentTypedLocals[inner]
     private val isZeroOrNullLit: Boolean = inner in ZERO_OR_NULL_POINTER_LITERALS
 
+    private fun isBooleanOrBooleanAliasType(ty: String?): Boolean {
+        val clean = ty?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (clean == "Boolean") return true
+        val localTarget = emitter.inspector.typeAliasTargets[clean.simpleKotlinTypeName()]
+        if (localTarget != null && emitter.renderType(localTarget, selfTypeName).trim() == "Boolean") {
+            return true
+        }
+        val basePrefix =
+            emitter.headerContext.projectNamespace
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { "$it." }
+        val relClean = if (basePrefix != null) clean.removePrefix(basePrefix) else clean
+        if (emitter.headerContext.crateTypeAliasDefaults[relClean] == "false" ||
+            emitter.headerContext.crateNumericTypeKinds[relClean] == "BOOL"
+        ) {
+            return true
+        }
+        return emitter.scopedAbiKeysForRenderedType(relClean).any {
+            emitter.headerContext.crateTypeAliasDefaults[it] == "false" ||
+                emitter.headerContext.crateNumericTypeKinds[it] == "BOOL"
+        }
+    }
+
     private fun isIntegerOrNumericSource(includeBitwiseNot: Boolean): Boolean =
         emitter.isKnownIntegerBitmaskExpr(sourceExpr) ||
             (sourceExpr is Expr.Unary && (sourceExpr.op is UnOp.Neg || (includeBitwiseNot && sourceExpr.op is UnOp.NotOp))) ||
@@ -232,7 +255,7 @@ internal class CastExpressionLowering(
         if (mutableReferencePointeeType(sourceInferredForNum) != null) {
             return emitter.convertNumericReceiver("$atomicRecv.pointer.rawAddress", canonicalNumericTarget, NumericKind.I64)
         }
-        if (emitter.isKnownBooleanCastSource(sourceExpr) || sourceInferredForNum?.removeSuffix("?")?.trim() == "Boolean") {
+        if (emitter.isKnownBooleanCastSource(sourceExpr) || isBooleanOrBooleanAliasType(sourceInferredForNum)) {
             return renderBooleanToNumericCast(canonicalNumericTarget)
         }
         if (!emitter.headerContext.rawAbiMode) {

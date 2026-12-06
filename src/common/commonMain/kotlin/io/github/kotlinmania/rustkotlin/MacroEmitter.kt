@@ -1893,10 +1893,10 @@ private class ExprPathResolutionEmitter(
         if (lastConst != null) {
             emitter.currentTypeParamWitnessCalls[baseTy to lastConst]?.let { return it }
             val ktConst = rustConstIdentToKotlin(lastConst)
-            val hasEncodeCrate =
-                emitter.resolveCrateSubpackageTargetPkg("Encoding") != null || "Encoding" in inspector.declaredTypeNames
-            if (hasEncodeCrate && ktConst in setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")) {
+            if (emitter.hasEncodeCrateInScope() && ktConst in setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")) {
                 val uq = unwrapSynType(qself.ty)
+                val innerAssocSeg = if (allSegs.size >= qself.position + 2) allSegs[allSegs.size - 2].cleanIdent() else null
+                val hasInnerAssocSeg = innerAssocSeg in setOf("__Inner", "Inner")
                 val shouldDelegateEncode =
                     uq is SynType.Ptr ||
                         uq is SynType.Reference ||
@@ -1904,7 +1904,8 @@ private class ExprPathResolutionEmitter(
                         uq is SynType.Array ||
                         emitter.isFnPtrSamEncodeType(uq) ||
                         ktConst in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS") ||
-                        (uq is SynType.Path && uq.qself != null && uq.path.lastCleanIdent() == "__Inner") ||
+                        hasInnerAssocSeg ||
+                        (uq is SynType.Path && uq.qself != null && uq.path.lastCleanIdent() in setOf("__Inner", "Inner")) ||
                         (
                             uq is SynType.Path &&
                                 uq.qself == null &&
@@ -1912,6 +1913,10 @@ private class ExprPathResolutionEmitter(
                                 setOf("AtomicPtr", "Option", "ManuallyDrop", "UnsafeCell", "Cell", "MaybeUninit", "Wrapping")
                         )
                 if (shouldDelegateEncode) {
+                    if (hasInnerAssocSeg && uq is SynType.Path && uq.qself == null && uq.path.lastCleanIdent() == "bool") {
+                        emitter.registerEncodeConstImport("Bool", "ENCODING")
+                        return "Bool.ENCODING"
+                    }
                     return emitter.renderEncodeAssociatedConstExpr(qself.ty, baseTy.headKotlinTypePath(), ktConst, selfTypeName)
                 }
             }
@@ -2161,7 +2166,7 @@ private class ExprPathResolutionEmitter(
         if (!asCallee &&
             filtered.size == 2 &&
             filtered[1].arguments is PathArguments.None &&
-            (emitter.resolveCrateSubpackageTargetPkg("Encoding") != null || "Encoding" in inspector.declaredTypeNames)
+            emitter.hasEncodeCrateInScope()
         ) {
             val constKt = rustConstIdentToKotlin(filtered[1].cleanIdent())
             if (constKt in setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")) {

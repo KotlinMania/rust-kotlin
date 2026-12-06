@@ -457,7 +457,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 (
                     currentExpectedParseTargetType
                         ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem || hasMutRefElem) currentEnclosingReturnRenderedType else null
-                ).asKotlinRenderedType()
+                )?.removeSuffix("?")
+                    ?.trim()
+                    .asKotlinRenderedType()
             val expectedElemTypes =
                 expectedTupleParsed
                     ?.takeIf {

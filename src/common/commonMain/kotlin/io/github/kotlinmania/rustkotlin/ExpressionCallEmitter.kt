@@ -379,6 +379,13 @@ internal class CallLoweringContext(
                 emitter.currentFunctionParamNumericKinds["$k#${rawArgs.size}"]
                     ?: emitter.currentFunctionParamNumericKinds[k]?.takeIf { it.size == rawArgs.size }
             }?.let { return it }
+        calleeLookupKeys
+            .firstNotNullOfOrNull { k ->
+                emitter.headerContext.crateEnumVariantTupleFieldTypes[k]
+                    ?.takeIf { it.size == rawArgs.size }
+                    ?.map { fieldTy -> emitter.resolveNumericKind(fieldTy.removeSuffix("?").trim()) }
+                    ?.takeIf { kinds -> kinds.any { it != null } }
+            }?.let { return it }
         val rawIdent =
             (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
                 ?.takeIf { it.qself == null }
@@ -781,7 +788,13 @@ internal class CallLoweringContext(
                 val parsedTarget = cleanTarget.asKotlinRenderedType()
                 val targetOwner = parsedTarget?.headPath?.simpleKotlinTypeName()
                 val calleeOwner = if (rawCallSegs.size >= 2) rawCallSegs[rawCallSegs.size - 2] else null
-                if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
+                if (calleeOwner == "Box" &&
+                    rawCallSegs.lastOrNull() == "new" &&
+                    "Box" !in emitter.inspector.declaredTypeNames &&
+                    targetOwner != "Box"
+                ) {
+                    cleanTarget
+                } else if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
                     (calleeOwner == null || calleeOwner == targetOwner)
                 ) {
                     parsedTarget
@@ -1773,9 +1786,40 @@ private object BytesAndTransmutePreCallRule : PreCalleeCallRule() {
     }
 }
 
+private object IntoUfcsPreCallRule : PreCalleeCallRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.size != 1 || "Into" in ctx.emitter.inspector.declaredTypeNames) return null
+        val path = ctx.plainFuncPath?.path ?: return null
+        val segs = path.segments.toList()
+        if (segs.size < 2 || segs.size > 4) return null
+        val tail = segs.takeLast(2).map { it.cleanIdent() }
+        if (tail != listOf("Into", "into")) return null
+        val prefix = segs.dropLast(2).map { it.cleanIdent() }
+        if (prefix.any { it !in setOf("core", "std", "convert") }) return null
+        val syntheticCall =
+            Expr.MethodCall(
+                attrs = emptyList(),
+                receiver = ctx.nonUnitArgs[0],
+                dotToken =
+                    io.github.kotlinmania.syn.token.Dot
+                        .default(),
+                method = Ident.new("into", Span.callSite()),
+                turbofish = null,
+                parenToken =
+                    io.github.kotlinmania.syn.token.Paren
+                        .default(),
+                args =
+                    io.github.kotlinmania.syn
+                        .ExprList(),
+            )
+        return ctx.emitter.renderExprMethodCall(syntheticCall, ctx.indent, ctx.selfTypeName)
+    }
+}
+
 private val PRE_CALLEE_CALL_RULES: List<PreCalleeCallRule> =
     listOf(
         CoreAndPlacePreCallRule,
+        IntoUfcsPreCallRule,
         DeclarativePreCalleeDispatchRule,
         BytesAndTransmutePreCallRule,
     )
@@ -2257,10 +2301,46 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
     }
 }
 
+private object TransparentBoxNewCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.size != 1) return null
+        val segs = ctx.rawFuncPathSegs
+        val isBoxNew =
+            segs.size >= 2 &&
+                segs[segs.lastIndex - 1] == "Box" &&
+                segs.last() == "new" &&
+                segs.dropLast(2).all { it in setOf("std", "alloc", "boxed") }
+        if (!isBoxNew || "Box" in ctx.emitter.inspector.declaredTypeNames) return null
+        val emitter = ctx.emitter
+        val savedParseTarget = emitter.currentExpectedParseTargetType
+        val savedReturnTarget = emitter.currentEnclosingReturnRenderedType
+        val unwrappedParseTarget = savedParseTarget?.let(::unwrapBoxRenderedType)
+        val unwrappedReturnTarget = savedReturnTarget?.let(::unwrapBoxRenderedType)
+        emitter.currentExpectedParseTargetType = unwrappedParseTarget
+        emitter.currentEnclosingReturnRenderedType = unwrappedReturnTarget
+        return try {
+            ctx.renderArg(0)
+        } finally {
+            emitter.currentExpectedParseTargetType = savedParseTarget
+            emitter.currentEnclosingReturnRenderedType = savedReturnTarget
+        }
+    }
+
+    private fun unwrapBoxRenderedType(ty: String): String {
+        val trimmed = ty.trim()
+        val isNullable = trimmed.endsWith("?")
+        val clean = if (isNullable) trimmed.dropLast(1).trim() else trimmed
+        val parsed = clean.asKotlinRenderedType() ?: return ty
+        val inner = parsed.singleArgOf("Box") ?: return ty
+        return if (isNullable && !inner.endsWith("?")) "$inner?" else inner
+    }
+}
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
         MemTakeCallRule,
+        TransparentBoxNewCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
         OptionAndResultCtorCallRule,

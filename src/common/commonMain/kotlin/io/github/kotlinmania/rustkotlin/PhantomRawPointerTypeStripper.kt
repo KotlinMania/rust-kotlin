@@ -17,23 +17,46 @@ internal object PhantomRawPointerTypeStripper {
             "constPtrFromRustCast mutPtrFromRustCast nullPtr nullMut",
         )
 
-    fun strip(code: String): String {
+    fun strip(code: String): String =
+        stripWithStats(
+            code = code,
+            emptiedFnNamesOut = null,
+            stillGenericFnNamesOut = null,
+        )
+
+    fun stripWithStats(
+        code: String,
+        emptiedFnNamesOut: MutableSet<String>?,
+        stillGenericFnNamesOut: MutableSet<String>?,
+    ): String {
         if ('<' !in code) return code
         val strippedIdents = linkedSetOf<String>()
         val pass1 = TypeArgumentSiteRewriter(code, strippedIdents).rewrite()
-        if (strippedIdents.isEmpty() || "fun <" !in pass1) {
+        val hasFunAngle = "fun <" in pass1
+        if (!hasFunAngle) {
+            return pass1
+        }
+        if (strippedIdents.isEmpty()) {
+            if (emptiedFnNamesOut != null && stillGenericFnNamesOut != null) {
+                OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNamesOut, stillGenericFnNamesOut).rewrite()
+            }
             return pass1
         }
         val emptiedFnNames = linkedSetOf<String>()
         val stillGenericFnNames = linkedSetOf<String>()
         val pass2 = OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNames, stillGenericFnNames).rewrite()
+        emptiedFnNamesOut?.addAll(emptiedFnNames)
+        stillGenericFnNamesOut?.addAll(stillGenericFnNames)
         val callStripTargets = emptiedFnNames - stillGenericFnNames
-        return if (callStripTargets.isEmpty()) {
-            pass2
-        } else {
-            CallSiteErasedTypeArgRewriter(pass2, callStripTargets).rewrite()
-        }
+        return stripErasedCallSiteTypeArgs(pass2, callStripTargets)
     }
+
+    fun stripErasedCallSiteTypeArgs(code: String, callStripTargets: Set<String>): String =
+        if (callStripTargets.isEmpty() || '<' !in code) {
+            code
+        } else {
+            CallSiteErasedTypeArgRewriter(code, callStripTargets).rewrite()
+        }
 
     internal fun splitTopLevelCommaList(segment: String): List<String> =
         KotlinTokenWalker.splitTopLevelCommaList(segment)
