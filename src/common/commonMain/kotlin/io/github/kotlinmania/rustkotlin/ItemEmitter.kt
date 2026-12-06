@@ -305,7 +305,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentDequeLocals = emptySet()
         emitter.currentIterableLocals = emptySet()
         emitter.currentSourceParameterTypes = emptyMap()
-        emitter.currentTypedLocals = emptyMap()
+        emitter.currentTypedLocals = emitter.currentBlockStaticConstTypedLocals
         emitter.currentWitnessedTraitBounds = emptyMap()
         emitter.currentTypeParamTraitBounds = emptyMap()
         emitter.currentTypeParamAssocBindings = emptyMap()

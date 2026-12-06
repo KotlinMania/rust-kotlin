@@ -400,6 +400,7 @@ private class BlockEmissionScope(
                         val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
                         if (renderedTy.isNotEmpty()) {
                             emitter.currentTypedLocals = emitter.currentTypedLocals + (ktConst to renderedTy)
+                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (ktConst to renderedTy)
                         }
                     }
                 }
@@ -411,6 +412,7 @@ private class BlockEmissionScope(
                         val renderedTy = emitter.renderType(stmtItem.ty, selfTypeName)
                         if (renderedTy.isNotEmpty()) {
                             emitter.currentTypedLocals = emitter.currentTypedLocals + (ktStatic to renderedTy)
+                            emitter.currentBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals + (ktStatic to renderedTy)
                         }
                     }
                 }
@@ -501,6 +503,7 @@ private class BlockEmissionScope(
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
         val prevTypedLocals = emitter.currentTypedLocals
+        val prevBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
         val prevLocalClosureParamTypes = emitter.currentLocalClosureParamSynTypes
         val prevSourceParameterTypes = emitter.currentSourceParameterTypes
@@ -553,6 +556,7 @@ private class BlockEmissionScope(
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentTypedLocals = prevTypedLocals
+            emitter.currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
             emitter.currentLocalClosureParamSynTypes = prevLocalClosureParamTypes

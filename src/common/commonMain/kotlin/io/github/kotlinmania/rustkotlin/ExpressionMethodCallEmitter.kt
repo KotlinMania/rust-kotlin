@@ -2523,9 +2523,30 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     derefTarget != null &&
                     derefTarget.headKotlinTypePath() in setOf("List", "MutableList") &&
                     rawMethod in DEREF_FORWARDED_SLICE_METHODS
+            val effectiveTypeArgs =
+                if (typeArgs.isNotEmpty() && inferredRecvOwnerSimple != null) {
+                    val spec = emitter.resolveFnGenericLiftingSpec("$inferredRecvOwnerSimple.$method", selfTypeName)
+                    if (spec != null && spec.strippedOrphanTypeParams.isNotEmpty()) {
+                        emitter.augmentCalleeGenericTypeArgs(
+                            plainCalleeBase = "$inferredRecvOwnerSimple.$method",
+                            explicitGenericArgs =
+                                expr.turbofish
+                                    ?.args
+                                    ?.toList()
+                                    .orEmpty(),
+                            rawArgs = allMethodArgs,
+                            currentTypeArgsSuffix = typeArgs,
+                            selfTypeName = selfTypeName,
+                        )
+                    } else {
+                        typeArgs
+                    }
+                } else {
+                    typeArgs
+                }
             when {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
-                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$typeArgs($args)"
+                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$effectiveTypeArgs($args)"
                 else -> {
                     val enclTrait = emitter.currentEnclosingTraitDecl
                     val enclName = enclTrait?.ident?.toString()?.let(::rustTypeIdentToKotlin)
@@ -2548,9 +2569,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 enclTrait.generics.params
                                     .toList()
                                     .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
-                        "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$typeArgs($args)"
+                        "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                     } else {
-                        "$receiver.$method$typeArgs($args)"
+                        "$receiver.$method$effectiveTypeArgs($args)"
                     }
                 }
             }

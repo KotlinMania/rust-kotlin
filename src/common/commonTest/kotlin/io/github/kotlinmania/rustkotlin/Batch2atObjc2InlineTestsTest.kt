@@ -157,7 +157,115 @@ class Batch2atObjc2InlineTestsTest {
         assertContains(inlineKt, "MaybeUninit.uninit(UnresolvedTypeLayout<MyClass>())")
         assertContains(inlineKt, "CELL.get().write(MaybeUninit.new(MyClass(7), UnresolvedTypeLayout<MyClass>()), UnresolvedTypeLayout<MaybeUninit<MyClass>>())")
         assertContains(inlineKt, "CELL.get().read(UnresolvedTypeLayout<MaybeUninit<MyClass>>()).assumeInit()")
+        assertContains(inlineKt, "val m: Mutex<MutableList<Int>> = Mutex.new(mutableListOf())")
         assertContains(inlineKt, "m.lock().push(1)")
         assertFalse(inlineKt.contains("m.lock().unwrap()"), inlineKt)
+    }
+
+    @Test
+    fun batchBNestedBlockStaticsOrphanMethodTypeArgsEncodingsModulePathAndLocalConstOverride() {
+        val encodeRs =
+            """
+            pub struct Encoding;
+            pub trait Encode {
+                const ENCODING: Encoding;
+            }
+            pub trait RefEncode {
+                const ENCODING_REF: Encoding;
+            }
+            pub trait EncodeArgument {
+                const ENCODING_ARGUMENT: Encoding;
+            }
+            pub trait EncodeArguments {
+                const ENCODINGS: &'static [Encoding];
+            }
+            pub trait EncodeReturn {
+                const ENCODING_RETURN: Encoding;
+            }
+            impl Encode for u32 {
+                const ENCODING: Encoding = Encoding;
+            }
+            impl Encode for i32 {
+                const ENCODING: Encoding = Encoding;
+            }
+            impl EncodeArguments for () {
+                const ENCODINGS: &'static [Encoding] = &[];
+            }
+            impl EncodeReturn for () {
+                const ENCODING_RETURN: Encoding = Encoding;
+            }
+            """.trimIndent()
+        val verifyRs =
+            """
+            use crate::encode::{Encode, EncodeArguments, EncodeReturn, RefEncode, Encoding};
+            use core::cell::SyncUnsafeCell;
+            use core::mem::MaybeUninit;
+            use std::sync::Mutex;
+
+            pub struct AnyClass;
+            impl AnyClass {
+                pub fn verify_sel<A: EncodeArguments, R: EncodeReturn>(&self, _sel: u32) -> bool {
+                    let _ = A::ENCODINGS;
+                    let _ = R::ENCODING_RETURN;
+                    true
+                }
+            }
+
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+
+                #[test]
+                fn verify_nested_statics_encodings_module_path_and_local_override() {
+                    static OPERATIONS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+                    static OBJC2_CLASS: SyncUnsafeCell<MaybeUninit<AnyClass>> = SyncUnsafeCell::new(MaybeUninit::uninit());
+
+                    struct LocalObj;
+                    impl RefEncode for LocalObj {
+                        const ENCODING_REF: Encoding = Encoding;
+                    }
+                    impl LocalObj {
+                        fn register_into_cell(c: AnyClass) {
+                            unsafe {
+                                OBJC2_CLASS.get().write(MaybeUninit::new(c));
+                            }
+                            OPERATIONS.lock().unwrap().push(1);
+                        }
+                    }
+
+                    let name = module_path!();
+                    assert_eq!(name, "io::github::kotlinmania::sample::verify");
+                    let cls = AnyClass;
+                    let _ = cls.verify_sel::<(), u32>(1);
+                    let _ = cls.verify_sel::<(u32,), ()>(2);
+                    let _ = cls.verify_sel::<(i32, i32), i32>(3);
+                    let got = unsafe { OBJC2_CLASS.get().read().assume_init() };
+                    let _ = got;
+                    LocalObj::register_into_cell(AnyClass);
+                }
+            }
+            """.trimIndent()
+
+        val out =
+            runObjc2KmpProject(
+                mapOf(
+                    "/crate/src/encode.rs" to encodeRs,
+                    "/crate/src/verify.rs" to verifyRs,
+                ),
+            )
+        val inlineKt = out["/crate/out/src/common/commonTest/kotlin/io/github/kotlinmania/sample/verify/VerifyInlineTests.kt"]
+        assertNotNull(inlineKt, out.keys.toString())
+
+        assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODINGS")
+        assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODING_RETURN")
+        assertContains(inlineKt, "val OPERATIONS: Mutex<MutableList<Int>> = Mutex.new(mutableListOf())")
+        assertContains(inlineKt, "public override val ENCODING_REF: Encoding = Encoding")
+        assertContains(inlineKt, "OBJC2_CLASS.get().write(MaybeUninit.new(c, UnresolvedTypeLayout<AnyClass>()), UnresolvedTypeLayout<MaybeUninit<AnyClass>>())")
+        assertContains(inlineKt, "OPERATIONS.lock().push(1)")
+        assertContains(inlineKt, "val name = \"io::github::kotlinmania::sample::verify\"")
+        assertContains(inlineKt, "cls.verifySel(1u, Unit.ENCODINGS, UInt.ENCODING)")
+        assertContains(inlineKt, "cls.verifySel(2u, listOf(UInt.ENCODING), Unit.ENCODING_RETURN)")
+        assertContains(inlineKt, "cls.verifySel(3u, listOf(Int.ENCODING, Int.ENCODING), Int.ENCODING)")
+        assertContains(inlineKt, "OBJC2_CLASS.get().read(UnresolvedTypeLayout<MaybeUninit<AnyClass>>()).assumeInit()")
     }
 }

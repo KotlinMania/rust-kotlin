@@ -507,16 +507,30 @@ private class ImplBlockMemberEmitter(
                             continue
                         }
                     }
-                    val renderedConst = emitter.renderImplItemConst(implItem, companionIndent, selfTypeName, targetSigs, isLocalItem = isLocalItem)
-                    targetList += renderedConst
                     val attachedTraitBase = emitter.currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)
+                    val constKtName = rustConstIdentToKotlin(implItem.ident.toString())
+                    val isDirectInstanceOverride =
+                        !routeStaticsAndConstsToCompanion &&
+                            !asTopLevelExtension &&
+                            attachedTraitBase != null &&
+                            attachedTraitBase in emitter.currentAttachedStructSuperTraitBaseNames &&
+                            constKtName in emitter.currentStructAbstractConstSpecs
+                    val renderedConst =
+                        emitter.renderImplItemConst(
+                            item = implItem,
+                            indent = companionIndent,
+                            selfTypeName = selfTypeName,
+                            scopeSignatures = targetSigs,
+                            isLocalItem = isLocalItem,
+                            isOverride = isDirectInstanceOverride,
+                        )
+                    targetList += renderedConst
                     if (routeStaticsAndConstsToCompanion &&
                         !asTopLevelExtension &&
                         renderedConst.isNotBlank() &&
                         attachedTraitBase != null &&
                         attachedTraitBase in emitter.currentAttachedStructSuperTraitBaseNames
                     ) {
-                        val constKtName = rustConstIdentToKotlin(implItem.ident.toString())
                         val emittedConstName =
                             renderedConst
                                 .lineSequence()
@@ -2703,12 +2717,14 @@ internal fun KotlinJ2KEmitter.renderImplItemConst(
     selfTypeName: String?,
     scopeSignatures: MutableMap<String, Int>,
     isLocalItem: Boolean = false,
+    isOverride: Boolean = false,
 ): String {
     val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
     val name = disambiguateName(rustConstIdentToKotlin(item.ident.toString()), scopeSignatures)
     val ty = renderType(item.ty, selfTypeName)
     val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
-    return sb.append("${indent}${vis}val $name: $ty = $expr").toString()
+    val effectiveVis = if (isOverride) "${vis}override " else vis
+    return sb.append("${indent}${effectiveVis}val $name: $ty = $expr").toString()
 }
 
 internal fun KotlinJ2KEmitter.renderImplItemFn(

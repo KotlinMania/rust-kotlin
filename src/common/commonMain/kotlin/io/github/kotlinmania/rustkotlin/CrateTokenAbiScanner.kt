@@ -1251,8 +1251,8 @@ private class CrateAbiSessionScanner(
             traitSupertraitBindings = traitSupertraitBindings,
             traitDefaultlessAssocTypes = traitDefaultlessAssocTypes,
         )
-        recordFnGenericLiftingSpecs(expandedFilesForFns)
         recordCrossFileTraitImpls(expandedFilesForFns)
+        recordFnGenericLiftingSpecs(expandedFilesForFns)
     }
 
     private fun extractUnwrappedNominalOwnerName(selfType: SynType): String? {
@@ -1925,7 +1925,13 @@ private class CrateAbiSessionScanner(
                                 },
                             )
                         val strippedPtrs = extractStrippedPointerParamTypeParams(item.sig)
-                        val strippedOrphans = extractStrippedOrphanTypeParams(item.sig, item.block)
+                        val strippedOrphans =
+                            extractStrippedOrphanTypeParams(item.sig, item.block) +
+                                extractDeadPrunedNonNominalTypeParams(
+                                    sig = item.sig,
+                                    block = item.block,
+                                    nonNominalOnlyTraits = nonNominalOnlyTraits,
+                                )
                         val valueArity = item.sig.inputs.count { it is FnArg.Typed }
                         if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
                             val spec =
@@ -2005,7 +2011,14 @@ private class CrateAbiSessionScanner(
                                         },
                                     )
                                 val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, prependedOwner)
-                                val strippedOrphans = extractStrippedOrphanTypeParams(implItem.sig, implItem.block)
+                                val strippedOrphans =
+                                    extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
+                                        extractDeadPrunedNonNominalTypeParams(
+                                            sig = implItem.sig,
+                                            block = implItem.block,
+                                            nonNominalOnlyTraits = nonNominalOnlyTraits,
+                                            ownerGenerics = item.generics,
+                                        )
                                 val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
                                 if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
                                     val spec =

@@ -411,11 +411,17 @@ private object EqualityAssertMacroRule : BuiltinMacroCallRule("assert_eq", "debu
     }
 }
 
-private object CompileTimeTextMacroRule : BuiltinMacroCallRule("cfg", "stringify", "concat") {
+private object CompileTimeTextMacroRule : BuiltinMacroCallRule("cfg", "stringify", "concat", "module_path") {
     override fun render(ctx: MacroInvocationContext): String =
         when (ctx.macroName) {
             "cfg" -> evalCfgExpressionTokens(ctx.tokens.clone().toList()).toString()
             "stringify" -> renderKotlinDoubleQuotedString(CompileTimeMacroStringEvaluator.stringifyStream(ctx.tokens))
+            "module_path" ->
+                renderKotlinDoubleQuotedString(
+                    ctx.emitter.headerContext.packageName
+                        .orEmpty()
+                        .replace(".", "::"),
+                )
             else ->
                 CompileTimeMacroStringEvaluator
                     .evaluateConcat(
@@ -1716,12 +1722,14 @@ internal fun KotlinJ2KEmitter.isKotlinFloatShadowed(): Boolean =
 internal fun KotlinJ2KEmitter.kotlinF32TypeName(): String =
     if (isKotlinFloatShadowed()) "kotlin.Float" else "Float"
 
-internal fun KotlinJ2KEmitter.isScreamingSnakeIdent(raw: String): Boolean {
+internal fun isScreamingSnakeName(raw: String): Boolean {
     val clean = raw.removePrefix("r#")
     return clean.length >= 2 &&
         clean.any { it.isUpperCase() } &&
         clean.all { it.isUpperCase() || it.isDigit() || it == '_' }
 }
+
+internal fun KotlinJ2KEmitter.isScreamingSnakeIdent(raw: String): Boolean = isScreamingSnakeName(raw)
 
 internal fun KotlinJ2KEmitter.resolveImportedUppercaseTypeBinding(rawIdent: String): String? {
     val clean = rawIdent.removePrefix("r#")

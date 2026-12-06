@@ -307,6 +307,75 @@ internal fun extractStrippedOrphanTypeParams(
     return candidates.filterTo(linkedSetOf()) { it !in bounded && it !in nonPhantomUsed }
 }
 
+internal fun extractDeadPrunedNonNominalTypeParams(
+    sig: Signature,
+    block: Block?,
+    nonNominalOnlyTraits: Set<String>,
+    ownerGenerics: Generics? = null,
+): Set<String> {
+    if (block == null || nonNominalOnlyTraits.isEmpty()) return emptySet()
+    val sigParams = sig.generics.params.toList()
+    val combinedParams =
+        if (ownerGenerics != null) {
+            ownerGenerics.params.toList() + sigParams
+        } else {
+            sigParams
+        }
+    val hasSuppressedNonNominalBound =
+        combinedParams.any { gp ->
+            gp is GenericParam.TypeParam &&
+                gp.bounds.toList().any { b ->
+                    (b as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() in nonNominalOnlyTraits
+                }
+        } ||
+            collectCombinedWherePredicates(ownerGenerics?.whereClause, null, sig.generics.whereClause).any { pred ->
+                pred is WherePredicate.TypePredicate &&
+                    pred.bounds.toList().any { b ->
+                        (b as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() in nonNominalOnlyTraits
+                    }
+            }
+    if (!hasSuppressedNonNominalBound) return emptySet()
+
+    val directUsedIdents = linkedSetOf<String>()
+    val walker =
+        object : Visit() {
+            override fun visitPath(p: Path) {
+                val segs = p.segments.toList()
+                // Ignore pure `T::ASSOC::CONST` witness paths whose values were lifted into parameters.
+                val lastRaw = segs.lastOrNull()?.cleanIdent()
+                val isWitnessConst = lastRaw != null && isScreamingSnakeName(lastRaw) && segs.size >= 2
+                if (!isWitnessConst) {
+                    for (seg in segs) {
+                        directUsedIdents += rustTypeIdentToKotlin(seg.cleanIdent())
+                    }
+                }
+                super.visitPath(p)
+            }
+
+            override fun visitType(t: SynType) {
+                when (val u = unwrapSynType(t)) {
+                    is SynType.Path -> {
+                        for (seg in u.path.segments.toList()) {
+                            directUsedIdents += rustTypeIdentToKotlin(seg.cleanIdent())
+                        }
+                    }
+                    else -> {}
+                }
+                super.visitType(t)
+            }
+        }
+    for (arg in sig.inputs.toList()) {
+        if (arg is FnArg.Typed) walker.visitType(arg.patType.ty)
+    }
+    extractReturnSynType(sig.output)?.let(walker::visitType)
+    walker.visitBlock(block)
+
+    return sigParams
+        .filterIsInstance<GenericParam.TypeParam>()
+        .map { rustTypeIdentToKotlin(it.ident.toString()) }
+        .filterTo(linkedSetOf()) { it !in directUsedIdents }
+}
+
 internal fun extractStrippedPointerParamTypeParams(
     sig: Signature,
     extraOwnerTypeParams: List<String> = emptyList(),
@@ -425,7 +494,14 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                             fnWhere = implItem.sig.generics.whereClause,
                         )
                     val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, ownerTps)
-                    val strippedOrphans = extractStrippedOrphanTypeParams(implItem.sig, implItem.block)
+                    val strippedOrphans =
+                        extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
+                            extractDeadPrunedNonNominalTypeParams(
+                                sig = implItem.sig,
+                                block = implItem.block,
+                                nonNominalOnlyTraits = headerContext.crateNonNominalOnlyTraits,
+                                ownerGenerics = impl.generics,
+                            )
                     val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
                     if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
                         return FnGenericLiftingSpec(
@@ -464,7 +540,13 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                     fnWhere = localFn.sig.generics.whereClause,
                 )
             val strippedPtrs = extractStrippedPointerParamTypeParams(localFn.sig)
-            val strippedOrphans = extractStrippedOrphanTypeParams(localFn.sig, localFn.block)
+            val strippedOrphans =
+                extractStrippedOrphanTypeParams(localFn.sig, localFn.block) +
+                    extractDeadPrunedNonNominalTypeParams(
+                        sig = localFn.sig,
+                        block = localFn.block,
+                        nonNominalOnlyTraits = headerContext.crateNonNominalOnlyTraits,
+                    )
             val valueArity = localFn.sig.inputs.count { it is FnArg.Typed }
             if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
                 return FnGenericLiftingSpec(
@@ -2998,13 +3080,55 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     ) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
-                            registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")
-                            if (resolveCrateSubpackageTargetPkg(constIdent) != null) {
-                                resolveCrateSubpackageTargetPkg(constIdent)?.let { pkg ->
-                                    registerCrateSubpackageSymbolImport(constIdent, pkg, qualifyOnCollision = false)
+                            fun registerEncodingCompanionImport(targetKt: String) {
+                                val resolvedOwner = resolveTypeAliasOwnerName(targetKt)
+                                registerCompanionExtensionImportIfNeeded("$targetKt.ENCODING")
+                                if (resolvedOwner != targetKt) {
+                                    registerCompanionExtensionImportIfNeeded("$resolvedOwner.ENCODING")
+                                }
+                                resolveCrateSubpackageTargetPkg("ENCODING")?.let { pkg ->
+                                    registerCrateSubpackageSymbolImport("ENCODING", pkg, qualifyOnCollision = false)
                                 }
                             }
-                            "$mappedKt.$constIdent"
+                            when {
+                                constIdent == "ENCODINGS" -> {
+                                    val unwrappedTarget = targetArgSyn?.let(::unwrapSynType)
+                                    val elems = (unwrappedTarget as? SynType.Tuple)?.elems?.toList().orEmpty()
+                                    when {
+                                        (unwrappedTarget is SynType.Tuple && elems.isEmpty()) || mappedKt == "Unit" -> {
+                                            registerCompanionExtensionImportIfNeeded("Unit.$constIdent")
+                                            resolveCrateSubpackageTargetPkg(constIdent)?.let { pkg ->
+                                                registerCrateSubpackageSymbolImport(constIdent, pkg, qualifyOnCollision = false)
+                                            }
+                                            "Unit.$constIdent"
+                                        }
+                                        unwrappedTarget is SynType.Tuple -> {
+                                            val encodedElems =
+                                                elems.map { elemSyn ->
+                                                    val elemKt = renderType(elemSyn, selfTypeName).headKotlinTypePath()
+                                                    registerEncodingCompanionImport(elemKt)
+                                                    "$elemKt.ENCODING"
+                                                }
+                                            "listOf(${encodedElems.joinToString(", ")})"
+                                        }
+                                        else -> {
+                                            registerEncodingCompanionImport(mappedKt)
+                                            "listOf($mappedKt.ENCODING)"
+                                        }
+                                    }
+                                }
+                                constIdent in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT") && mappedKt != "Unit" -> {
+                                    registerEncodingCompanionImport(mappedKt)
+                                    "$mappedKt.ENCODING"
+                                }
+                                else -> {
+                                    registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")
+                                    resolveCrateSubpackageTargetPkg(constIdent)?.let { pkg ->
+                                        registerCrateSubpackageSymbolImport(constIdent, pkg, qualifyOnCollision = false)
+                                    }
+                                    "$mappedKt.$constIdent"
+                                }
+                            }
                         } else if (ws.rawMethodName == "try_from") {
                             val fnParamsStr =
                                 ws.kotlinFnType
@@ -3922,7 +4046,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 val segs = p.segments.toList()
                 // Ignore pure `T::ASSOC::CONST` witness paths whose values were lifted into parameters.
                 val lastRaw = segs.lastOrNull()?.cleanIdent()
-                val isWitnessConst = lastRaw != null && isScreamingSnakeIdent(lastRaw) && segs.size >= 2
+                val isWitnessConst = lastRaw != null && isScreamingSnakeName(lastRaw) && segs.size >= 2
                 if (!isWitnessConst) {
                     for (seg in segs) {
                         bodyExplicitIdents += rustTypeIdentToKotlin(seg.cleanIdent())

@@ -730,6 +730,9 @@ internal fun KotlinJ2KEmitter.kotlinBuiltinTypeName(simpleType: String): String 
     return if (shadowed) "kotlin.$simpleType" else simpleType
 }
 
+private val INTERIOR_MUTABILITY_VEC_WRAPPERS =
+    setOf("Mutex", "RwLock", "RefCell", "UnsafeCell", "SyncUnsafeCell", "Cell")
+
 /**
  * Shared state and trait/nominal generic-argument resolution for lowering a `syn.Path` in type position.
  */
@@ -746,15 +749,47 @@ internal class TypePathLoweringContext(
             rawSegments.map { it.ident.toString().removePrefix("r#") },
         )
     }
+    private fun rewriteInteriorMutabilityVecArgs(
+        rawArgsList: List<GenericArgument>,
+        rendered: List<String>,
+    ): List<String> {
+        if (rawName in INTERIOR_MUTABILITY_VEC_WRAPPERS &&
+            rawName !in emitter.inspector.declaredTypeNames &&
+            rendered.size == 1 &&
+            rendered[0].startsWith("List<")
+        ) {
+            val singleArgSyn =
+                rawArgsList
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .singleOrNull()
+                    ?.type
+                    ?.let(::unwrapSynType)
+            val argLastSeg =
+                (singleArgSyn as? SynType.Path)
+                    ?.takeIf { it.qself == null }
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.lastOrNull()
+            if (argLastSeg?.ident?.toString()?.removePrefix("r#") == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames) {
+                return listOf("Mutable${rendered[0]}")
+            }
+        }
+        return rendered
+    }
+
     private val cachedRenderedAngleArgs: List<String> by lazy {
         val angle = lastSeg.arguments as? PathArguments.AngleBracketed ?: return@lazy emptyList()
         val isPureTypeContainer =
             rawName == "Option" ||
                 rawName == "Result" ||
                 rawName in activeRules().typeRulesByName
-        angle.args.toList().mapNotNull {
-            emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
-        }
+        val rawArgsList = angle.args.toList()
+        val rendered =
+            rawArgsList.mapNotNull {
+                emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
+            }
+        rewriteInteriorMutabilityVecArgs(rawArgsList, rendered)
     }
     var externalQualifiedOverride: String? = null
     var prefixQualifier: String = ""
@@ -1136,7 +1171,11 @@ internal class TypePathLoweringContext(
                 ga !is GenericArgument.AssocTypeArg || declaredTraitAssocs == null || rustTypeIdentToKotlin(ga.assoc.ident.toString()) in declaredTraitAssocs
             }
         val rawSegNames = rawSegments.map { it.ident.toString().removePrefix("r#") }
-        val explicitArgs = filteredArgs.mapNotNull { emitter.renderGenericArgument(it, selfTypeName) }
+        val explicitArgs =
+            rewriteInteriorMutabilityVecArgs(
+                filteredArgs,
+                filteredArgs.mapNotNull { emitter.renderGenericArgument(it, selfTypeName) },
+            )
         val rawTypeArgs = rawArgList.filterIsInstance<GenericArgument.TypeArg>()
         if (ktBaseIdent == "Atomic" &&
             "Atomic" !in emitter.inspector.declaredTypeNames &&
