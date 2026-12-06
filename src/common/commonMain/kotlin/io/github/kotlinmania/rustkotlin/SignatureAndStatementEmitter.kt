@@ -615,7 +615,7 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                 }
                 inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)?.let { return it }
             }
-            if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && unwrapped.args.isEmpty()) {
+            if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr" || rawMethod == "as_nonnull_ptr") && unwrapped.args.isEmpty()) {
                 sourceInitializerType(unwrapped)
                     ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
                     ?.let { return it }
@@ -623,7 +623,9 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     val cleanRecv = recvTy.removeSuffix("?").trim()
                     val head = cleanRecv.substringBefore('<').substringAfterLast('.')
                     when (head) {
-                        "List", "MutableList", "ArrayList", "Slice", "MutableSlice", "Array", "Vec", "Box" ->
+                        "List", "MutableList", "ArrayList", "Slice", "MutableSlice", "Array", "Vec", "Box",
+                        "Retained", "Allocated", "PartialInit", "Weak", "NonNull",
+                        ->
                             if (cleanRecv.endsWith(">")) {
                                 return cleanRecv
                                     .substringAfter('<')
@@ -643,6 +645,15 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                         "DoubleArray" -> return "Double"
                         "BooleanArray" -> return "Boolean"
                         "String" -> return "UByte"
+                        else ->
+                            if (rawMethod == "as_nonnull_ptr") {
+                                cleanRecv
+                                    .asKotlinRenderedType()
+                                    ?.singleTypeArg
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() && it != "*" }
+                                    ?.let { return it }
+                            }
                     }
                 }
                 inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)?.let { return it }
@@ -1610,7 +1621,9 @@ private class TypeParamWitnessAnalyzer(
                         if (lastSeg != null && lastSeg.arguments !is PathArguments.AngleBracketed) {
                             emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
                                 val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }
-                                val unified = unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
+                                val unified =
+                                    unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
+                                        .ifEmpty { inferFallbackBoundMatchedBindings(targetFn.sig) }
                                 if (unified.isNotEmpty()) {
                                     propagateCalleeWitnesses(targetFn.sig, targetFn.block, emptyList(), unifiedBindings = unified)
                                 }
@@ -1669,7 +1682,9 @@ private class TypeParamWitnessAnalyzer(
                             } else if (penultClean.firstOrNull()?.isLowerCase() == true) {
                                 emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
                                     val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }
-                                    val unified = unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
+                                    val unified =
+                                        unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
+                                            .ifEmpty { inferFallbackBoundMatchedBindings(targetFn.sig) }
                                     if (unified.isNotEmpty()) {
                                         propagateCalleeWitnesses(targetFn.sig, targetFn.block, emptyList(), unifiedBindings = unified)
                                     }
@@ -1695,6 +1710,68 @@ private class TypeParamWitnessAnalyzer(
                     }
                     paramSynTypes[rawIdent]?.let { return it }
                     return null
+                }
+
+                private fun inferFallbackBoundMatchedBindings(calleeSig: Signature): Map<String, SynType> {
+                    if (fnTypeParams.isEmpty()) return emptyMap()
+                    val calleeBoundsByTp = linkedMapOf<String, MutableSet<String>>()
+                    for (gp in calleeSig.generics.params.toList()) {
+                        if (gp is GenericParam.TypeParam) {
+                            val tp = rustTypeIdentToKotlin(gp.ident.cleanIdent())
+                            val set = calleeBoundsByTp.getOrPut(tp) { linkedSetOf() }
+                            for (b in gp.bounds.toList()) {
+                                if (b is TypeParamBound.Trait && b.maybe == null) {
+                                    b.path
+                                        .lastKotlinTypeName()
+                                        ?.takeIf { it !in IGNORED_TRAIT_BOUNDS }
+                                        ?.let { set += it }
+                                }
+                            }
+                        }
+                    }
+                    for (pred in calleeSig.generics.whereClause
+                        ?.predicates
+                        ?.toList()
+                        .orEmpty()) {
+                        if (pred is WherePredicate.TypePredicate) {
+                            val tp =
+                                pred.boundedTy
+                                    .let(::unwrapSynType)
+                                    .unqualifiedPath()
+                                    ?.singleSegment()
+                                    ?.cleanIdent()
+                                    ?.let(::rustTypeIdentToKotlin)
+                                    ?: continue
+                            val set = calleeBoundsByTp[tp] ?: continue
+                            for (b in pred.bounds.toList()) {
+                                if (b is TypeParamBound.Trait && b.maybe == null) {
+                                    b.path
+                                        .lastKotlinTypeName()
+                                        ?.takeIf { it !in IGNORED_TRAIT_BOUNDS }
+                                        ?.let { set += it }
+                                }
+                            }
+                        }
+                    }
+                    val out = linkedMapOf<String, SynType>()
+                    for ((calleeTp, reqBounds) in calleeBoundsByTp) {
+                        if (reqBounds.isEmpty()) continue
+                        val matchingCallerTp =
+                            fnTypeParams
+                                .singleOrNull { callerTp ->
+                                    val cb = boundsByTp[callerTp].orEmpty()
+                                    reqBounds.all { it in cb }
+                                } ?: continue
+                        out[calleeTp] =
+                            SynType.Path(
+                                null,
+                                Path.from(
+                                    io.github.kotlinmania.procmacro2.Ident
+                                        .new(matchingCallerTp, Span.callSite()),
+                                ),
+                            )
+                    }
+                    return out
                 }
 
                 private fun recordWrappedSingleArgCallHint(call: Expr.Call, payloadHint: String?) {
@@ -2809,7 +2886,19 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     (localKt?.let { currentSourceParameterTypes[it] })
                         ?: sourceInitializerType(argExpr)
                 }
-            unifyCalleeParamTypeBindings(calleeSig, argSyns)
+            val unified = unifyCalleeParamTypeBindings(calleeSig, argSyns).toMutableMap()
+            for ((paramIdx, formalTp) in extractStrippedPointerParamTypeParams(calleeSig)) {
+                if (formalTp in unified) continue
+                val argExpr = rawCallArgs.getOrNull(paramIdx) ?: continue
+                val pointeeKt =
+                    inferErasedPointerPointeeRenderedType(argExpr, selfTypeName)
+                        ?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+                        ?: continue
+                if (pointeeKt.all { it.isLetterOrDigit() || it == '_' }) {
+                    unified[formalTp] = SynType.Path(null, Path.from(Ident.new(pointeeKt, Span.callSite())))
+                }
+            }
+            unified
         } else {
             emptyMap()
         }

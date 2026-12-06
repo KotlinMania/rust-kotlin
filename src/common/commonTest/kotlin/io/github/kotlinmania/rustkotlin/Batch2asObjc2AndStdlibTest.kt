@@ -468,4 +468,50 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(overloadKt, "public fun <Receiver, Return, MF : RetainSemantics<Receiver, Retained<Return>?>> msgSendErrorSendMessageErrorMF(")
         assertContains(overloadKt, "public fun <Receiver, MF : RetainSemantics<Receiver, Boolean>> msgSendErrorSendMessageErrorMFReceiver(")
     }
+
+    @Test
+    fun crossFileErasedPointerWitnessAndTypeArgForwardingForSetFinalized() {
+        val definedIvarsRs =
+            """
+            use core::ptr::NonNull;
+
+            pub trait DefinedClass {
+                type Ivars;
+                const DROP_FLAG_OFFSET: isize;
+            }
+            pub fn ptr_to_drop_flag<T: DefinedClass>(ptr: NonNull<T>) -> isize {
+                let _ = ptr;
+                T::DROP_FLAG_OFFSET
+            }
+            pub unsafe fn set_finalized<T: DefinedClass>(ptr: NonNull<T>) {
+                let _ = ptr_to_drop_flag(ptr);
+            }
+            """.trimIndent()
+        val retainSemanticsRs =
+            """
+            use core::ptr::NonNull;
+            use crate::defined_ivars::{set_finalized, DefinedClass};
+
+            pub struct Retained<T>(*mut T);
+            impl<T> Retained<T> {
+                pub fn as_nonnull_ptr(&self) -> NonNull<T> {
+                    loop {}
+                }
+            }
+            pub fn finalize_init<T: DefinedClass>(ret: Retained<T>) {
+                unsafe { set_finalized(ret.as_nonnull_ptr()) };
+            }
+            """.trimIndent()
+        val out =
+            runSplitObjc2Like(
+                mapOf(
+                    "/crate/src/defined_ivars.rs" to definedIvarsRs,
+                    "/crate/src/retain_semantics.rs" to retainSemanticsRs,
+                ),
+            )
+        val rsKt = out.entries.first { it.key.endsWith("RetainSemantics.kt") }.value
+
+        assertContains(rsKt, "dropFlagOffsetTVal: Int = 0")
+        assertContains(rsKt, "setFinalized<Ivars, T>(ret.asNonnullPtr(), dropFlagOffsetTVal)")
+    }
 }
