@@ -32,6 +32,7 @@ import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
+import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Paren
 
 internal data class TypeParamWitnessSpec(
@@ -2740,7 +2741,7 @@ internal fun resolveLiftedAssocTypeBinding(
                         else -> {
                             val elems = SynTypeList()
                             for (argTy in extraArgs) {
-                                elems.pushValue(argTy)
+                                elems.push(argTy) { Comma.default() }
                             }
                             SynType.Tuple(Paren(Span.callSite()), elems)
                         }

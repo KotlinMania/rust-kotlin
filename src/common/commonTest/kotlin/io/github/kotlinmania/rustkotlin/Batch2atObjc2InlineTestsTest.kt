@@ -36,7 +36,18 @@ class Batch2atObjc2InlineTestsTest {
             """.trimIndent()
         val testUtilsRs =
             """
+            pub trait MethodImplementation {
+                type Arguments;
+            }
+            impl<F> MethodImplementation for F {
+                type Arguments = ();
+            }
+            pub fn add_method<F: MethodImplementation>(_f: F) {}
             pub fn custom_class() -> u32 {
+                extern "C-unwind" fn two_arg(_this: u32, _cmd: u32, a: i32, b: i32) -> i32 {
+                    a + b
+                }
+                add_method(two_arg as extern "C-unwind" fn(_, _, _, _) -> _);
                 42
             }
             """.trimIndent()
