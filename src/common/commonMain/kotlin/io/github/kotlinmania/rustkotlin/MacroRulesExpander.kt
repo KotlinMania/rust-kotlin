@@ -1027,6 +1027,12 @@ internal class MacroRulesFileExpander(
             if (dispatchRule != null) {
                 return super.foldExpr(expandDispatchMacroArgsIfNeeded(e, dispatchRule))
             }
+            if (exprDispatchName == "concat" && (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty())) {
+                expandConcatMacroArgsIfNeeded(e)?.let { return super.foldExpr(it) }
+            }
+            expandAssertMacroExprArgsIfNeeded(e.mac)?.let { expandedMac ->
+                return super.foldExpr(e.copy(mac = expandedMac))
+            }
             if (activeDefinitions.isNotEmpty() || qualifiedExports.isNotEmpty()) {
                 val expandedExpr =
                     expandMacroSyntaxRecursive(
@@ -1086,6 +1092,102 @@ internal class MacroRulesFileExpander(
             rebuilt += slice
         }
         return e.copy(mac = e.mac.copy(tokens = TokenStream.fromTokenTrees(rebuilt)))
+    }
+
+    private fun expandConcatMacroArgsIfNeeded(e: Expr.Macro): Expr.Macro? {
+        val rawSlices = RustTokenCursor(e.mac.clonedTokenList()).splitByTopLevelPunct(',')
+        if (rawSlices.isEmpty()) return null
+        var anyChanged = false
+        val expandedSlices =
+            rawSlices.map { slice ->
+                var cur = RustTokenCursor.unwrapNoneGroupSlice(slice)
+                var sliceChanged = false
+                repeat(8) {
+                    if (cur.isEmpty()) return@repeat
+                    val macroExpr =
+                        parse2(ExprParse::parse, TokenStream.fromTokenTrees(cur)).getOrNull() as? Expr.Macro
+                            ?: return@repeat
+                    val def = resolveLocalMacroDefinition(macroExpr.mac)
+                    if (def != null) {
+                        val next = expandMacroToTokenStream(def, macroExpr.mac)?.toList() ?: return@repeat
+                        cur = RustTokenCursor.unwrapNoneGroupSlice(next)
+                        sliceChanged = true
+                    } else if (macroExpr.mac.path.lastIdentText() == "concat") {
+                        val nestedExpanded = expandConcatMacroArgsIfNeeded(macroExpr) ?: return@repeat
+                        cur = nestedExpanded.toTokenStream().toList()
+                        sliceChanged = true
+                    } else {
+                        return@repeat
+                    }
+                }
+                if (sliceChanged) {
+                    anyChanged = true
+                    cur
+                } else {
+                    slice
+                }
+            }
+        if (!anyChanged) return null
+        val rebuilt = ArrayList<TokenTree>()
+        for ((idx, slice) in expandedSlices.withIndex()) {
+            if (idx > 0) rebuilt += TokenTree.Punct(Punct(',', Spacing.Alone))
+            rebuilt += slice
+        }
+        return e.copy(mac = e.mac.copy(tokens = TokenStream.fromTokenTrees(rebuilt)))
+    }
+
+    private fun tokenTreesContainBang(trees: List<TokenTree>): Boolean =
+        trees.any { tt ->
+            when (tt) {
+                is TokenTree.Punct -> tt.value.asChar() == '!'
+                is TokenTree.Group -> tokenTreesContainBang(tt.value.stream().toList())
+                else -> false
+            }
+        }
+
+    private fun expandAssertMacroExprArgsIfNeeded(mac: Macro): Macro? {
+        if (activeDefinitions.isEmpty() && qualifiedExports.isEmpty()) return null
+        val macName = mac.path.lastIdentText() ?: return null
+        if (macName !in setOf("assert", "debug_assert", "assert_eq", "debug_assert_eq", "assert_ne", "debug_assert_ne")) {
+            return null
+        }
+        val rawTokens = mac.clonedTokenList()
+        if (!tokenTreesContainBang(rawTokens)) return null
+        val rawSlices = RustTokenCursor(rawTokens).splitByTopLevelPunct(',')
+        if (rawSlices.isEmpty()) return null
+        val exprArgCount = if (macName.endsWith("_eq") || macName.endsWith("_ne")) 2 else 1
+        var anyChanged = false
+        val updatedSlices =
+            rawSlices.mapIndexed { idx, slice ->
+                if (idx >= exprArgCount || slice.isEmpty()) {
+                    slice
+                } else {
+                    val parsed =
+                        parse2(ExprParse::parse, TokenStream.fromTokenTrees(slice))
+                            .getOrNull()
+                            ?.let(RustNextAstNormalizer::foldExpr)
+                    if (parsed == null) {
+                        slice
+                    } else {
+                        val beforeTokens = parsed.toTokenStream().toString()
+                        val folded = withExpansionDepth(activeExpansionDepth + 1) { foldExpr(parsed) }
+                        val afterStream = folded.toTokenStream()
+                        if (afterStream.toString() != beforeTokens) {
+                            anyChanged = true
+                            afterStream.toList()
+                        } else {
+                            slice
+                        }
+                    }
+                }
+            }
+        if (!anyChanged) return null
+        val rebuilt = ArrayList<TokenTree>()
+        for ((idx, slice) in updatedSlices.withIndex()) {
+            if (idx > 0) rebuilt += TokenTree.Punct(Punct(',', Spacing.Alone))
+            rebuilt += slice
+        }
+        return mac.copy(tokens = TokenStream.fromTokenTrees(rebuilt))
     }
 
     private fun <N : Any> expandMacroSyntaxRecursive(
@@ -1324,6 +1426,10 @@ internal class MacroRulesFileExpander(
                     if (expandedTl != null) {
                         val tlStmts = expandedTl.map { Stmt.ItemStmt(item = it) }
                         result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(tlStmts, depth + 1) })
+                        continue
+                    }
+                    expandAssertMacroExprArgsIfNeeded(stmt.mac)?.let { expandedMac ->
+                        result.add(foldStmt(stmt.copy(mac = expandedMac)))
                         continue
                     }
                 }

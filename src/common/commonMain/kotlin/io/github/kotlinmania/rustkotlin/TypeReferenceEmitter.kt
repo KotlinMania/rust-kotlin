@@ -1086,7 +1086,9 @@ internal class TypePathLoweringContext(
                     add("*")
                 }
                 for (assocKt in effectiveLookupAssocs) {
-                    if (assocKt in emitter.currentTraitAssocParamNames) {
+                    if (bounded != null && (bounded in emitter.currentTraitAssocParamNames || assocKt == bounded)) {
+                        add("*")
+                    } else if (assocKt in emitter.currentTraitAssocParamNames) {
                         add(assocKt)
                     } else if (bounded != null && !emitter.suppressTraitAssocPlaceholders) {
                         add("Any?")

@@ -3069,6 +3069,17 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     val segs = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.path?.cleanIdentStrings() ?: return@any false
                     segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
                 }
+        val fullTargetRendered =
+            when {
+                hasNeverShortCircuitWrapArg -> null
+                mappedRaw == "Self" -> selfTypeName?.trim()
+                targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).trim()
+                ownerRecvBinding != null -> ownerRecvBinding.trim()
+                retInferredBinding != null -> retInferredBinding.trim()
+                liftedOwnerAssocBinding != null -> liftedOwnerAssocBinding.trim()
+                else -> null
+            }
+        val isNullableTarget = fullTargetRendered?.endsWith("?") == true
         val mappedKt =
             when {
                 hasNeverShortCircuitWrapArg -> "NeverShortCircuit"
@@ -3184,12 +3195,23 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                             ownerGenerics?.let { collectBoundsForNamedGenericParam(it, ws.actualTp, selfTypeName) }.orEmpty()
                                     ).filterIsInstance<TypeParamBound.Trait>()
                                         .firstNotNullOfOrNull { tb -> tb.path.lastKotlinTypeName()?.let(::resolveCrateSubpackageTargetPkg) }
-                                (resolveCrateSubpackageTargetPkg(ktMethod) ?: traitPkg)?.let { pkg ->
-                                    registerCrateSubpackageSymbolImport(ktMethod, pkg, qualifyOnCollision = false)
+                                val nullableKtMethod = "${ktMethod}Nullable"
+                                val hasNullableExt =
+                                    isNullableTarget &&
+                                        (
+                                            "$mappedKt.$nullableKtMethod" in headerContext.crateCompanionExtensionSubpackages ||
+                                                "$mappedKt.$nullableKtMethod" in headerContext.crateInstanceMethodKeys ||
+                                                resolveCrateSubpackageTargetPkg(nullableKtMethod) != null ||
+                                                nullableKtMethod in inspector.declaredTopLevelFnRawNames.map(::rustFunctionIdentToKotlin)
+                                        )
+                                val effKtMethod = if (hasNullableExt) nullableKtMethod else ktMethod
+                                registerCompanionExtensionImportIfNeeded("$mappedKt.$effKtMethod")
+                                (resolveCrateSubpackageTargetPkg(effKtMethod) ?: traitPkg)?.let { pkg ->
+                                    registerCrateSubpackageSymbolImport(effKtMethod, pkg, qualifyOnCollision = false)
                                 }
                                 val params = (0 until arity).map { "wArg$it" }
                                 val fwdArgs = params.drop(1).joinToString(", ")
-                                "{ ${params.joinToString(", ")} -> wArg0.$ktMethod($fwdArgs) }"
+                                "{ ${params.joinToString(", ")} -> wArg0.$effKtMethod($fwdArgs) }"
                             } else if (mappedKt == "Unit" && targetArgSyn != null) {
                                 val tpBounds =
                                     (
@@ -3856,15 +3878,6 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             }
         }
     }
-    val layoutParams =
-        (
-            CoreIntrinsicLowering.coreIntrinsicSignatureParameters(sig, fnBlock, ownerGenerics ?: implGenerics, selfTypeName, this) +
-                genericFactorySignatureParameters(sig, fnBlock, selfTypeName)
-        ).distinctBy { it.first }
-    for ((layoutName, layoutType) in layoutParams) {
-        appendLayoutParam(layoutName, layoutType)
-    }
-
     val baseParamTypeSignatureKeys = paramTypeSignatureKeys.toList()
     val canEmitWitnessDefaults =
         "override" !in openPrefix &&
@@ -3879,6 +3892,14 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             params += "${ws.paramName}: ${ws.kotlinFnType}$defaultSuffix"
             paramTypeSignatureKeys += eraseTypeForSignatureKey(ws.kotlinFnType)
         }
+    }
+    val layoutParams =
+        (
+            CoreIntrinsicLowering.coreIntrinsicSignatureParameters(sig, fnBlock, ownerGenerics ?: implGenerics, selfTypeName, this) +
+                genericFactorySignatureParameters(sig, fnBlock, selfTypeName)
+        ).distinctBy { it.first }
+    for ((layoutName, layoutType) in layoutParams) {
+        appendLayoutParam(layoutName, layoutType)
     }
     val topScope = scopeBuilder.scopeData.mutScope(scopeBuilder.topScopeId())
     topScope.setParamCount(params.size)

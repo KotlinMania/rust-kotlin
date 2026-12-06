@@ -1549,6 +1549,13 @@ private class CrateAbiSessionScanner(
         val fileNominalNames = linkedMapOf<Int, MutableSet<String>>()
         val traitImplSelfTypes = linkedMapOf<String, MutableList<Pair<SynType, Set<String>>>>()
         val declaredTraitSimpleNamesForImpls = declaredTraitAsts.keys.mapTo(linkedSetOf()) { it.substringAfterLast('.') }
+        val traitsWithSameFileNominalImpl = hashSetOf<String>()
+        val supertraitSimpleNames =
+            declaredTraitAsts.values
+                .flatMap { decl -> decl.supertraits.toList() }
+                .filterIsInstance<TypeParamBound.Trait>()
+                .mapNotNull { it.path.lastKotlinTypeName() }
+                .toSet()
 
         fun isNonNominalImplSelfType(
             selfTy: SynType,
@@ -1889,6 +1896,29 @@ private class CrateAbiSessionScanner(
                                                 if (curSubpkg !in list) list += curSubpkg
                                             }
                                             if (hasRecv) instanceMethodKeys += "$cOwnerKt.$effectiveKtFn"
+                                            if (rawTrait != null && cOwnerKt == "Option") {
+                                                val optSeg =
+                                                    (unwrapSynType(item.selfType) as? SynType.Path)
+                                                        ?.path
+                                                        ?.segments
+                                                        ?.toList()
+                                                        ?.lastOrNull()
+                                                val innerTy =
+                                                    (optSeg?.arguments as? PathArguments.AngleBracketed)
+                                                        ?.args
+                                                        ?.toList()
+                                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                                        ?.firstOrNull()
+                                                        ?.type
+                                                val innerKt = innerTy?.let(::extractUnwrappedNominalOwnerName)
+                                                if (innerKt != null && innerKt !in implGenNames) {
+                                                    val nullableFn = "${effectiveKtFn}Nullable"
+                                                    companionExtensionSubpackages.getOrPut("$innerKt.$nullableFn") { mutableListOf() }.let { list ->
+                                                        if (curSubpkg !in list) list += curSubpkg
+                                                    }
+                                                    if (hasRecv) instanceMethodKeys += "$innerKt.$nullableFn"
+                                                }
+                                            }
                                         }
                                         is ImplItem.Const -> {
                                             if (implItemHasDocOnlyCfg(memberItem)) continue
@@ -2003,6 +2033,11 @@ private class CrateAbiSessionScanner(
                                     .filterIsInstance<GenericParam.TypeParam>()
                                     .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
                             traitImplSelfTypes.getOrPut(traitKtForNonNom) { mutableListOf() }.add(item.selfType to implTpNames)
+                            if (!isNonNominalImplSelfType(item.selfType, implTpNames) &&
+                                extractUnwrappedNominalOwnerName(item.selfType) in fileNominalNames[fileIdx].orEmpty()
+                            ) {
+                                traitsWithSameFileNominalImpl += traitKtForNonNom
+                            }
                             recordImplAssocTypeMetadata(
                                 item = item,
                                 traitKt = traitKtForNonNom,
@@ -2185,10 +2220,14 @@ private class CrateAbiSessionScanner(
         entries.forEachIndexed { fileIdx, (rootSubpkg, file, splitMods) ->
             collectImpls(fileIdx, file.items, rootSubpkg, splitMods)
         }
+        val crossFileNominalTraits = crossFileTraitImpls.values.flatten().mapTo(hashSetOf()) { it.traitSimpleName }
         for ((traitKt, impls) in traitImplSelfTypes) {
             if (traitKt in declaredTraitSimpleNamesForImpls &&
                 impls.isNotEmpty() &&
-                impls.all { (selfTy, tpNames) -> isNonNominalImplSelfType(selfTy, tpNames) }
+                (
+                    impls.all { (selfTy, tpNames) -> isNonNominalImplSelfType(selfTy, tpNames) } ||
+                        (traitKt !in traitsWithSameFileNominalImpl && traitKt !in crossFileNominalTraits && traitKt !in supertraitSimpleNames)
+                )
             ) {
                 nonNominalOnlyTraits += traitKt
             }

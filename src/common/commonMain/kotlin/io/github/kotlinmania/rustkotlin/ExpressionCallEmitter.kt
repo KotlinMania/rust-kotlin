@@ -15,6 +15,7 @@ import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
+import io.github.kotlinmania.syn.TypeParamBound
 
 private val HOMOGENEOUS_BINARY_SIMD_INTRINSICS: Set<String>
     get() = activeRules().words("homogeneousBinarySimdIntrinsics")
@@ -285,21 +286,16 @@ internal class CallLoweringContext(
         val explicitGenericArgs = (funcLastSeg?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
         val constValueArgs = resolveConstGenericValueArgs(plainCalleeBase, explicitGenericArgs)
         val layoutArgs = resolveTransparentFieldLayoutArgs(plainCalleeBase)
-        val explicitArgs =
-            (
-                listOf(args).filter(String::isNotEmpty) +
-                    constValueArgs +
-                    layoutArgs +
-                    CoreIntrinsicLowering.coreIntrinsicCallArguments(expr, selfTypeName, emitter) +
-                    emitter.genericFactoryCallArguments(expr, selfTypeName)
-            ).joinToString(", ")
+        val positionalExplicitArgs =
+            listOf(args).filter(String::isNotEmpty) +
+                constValueArgs +
+                layoutArgs
+        val namedTrailingLayoutArgs =
+            CoreIntrinsicLowering.coreIntrinsicCallArguments(expr, selfTypeName, emitter) +
+                emitter.genericFactoryCallArguments(expr, selfTypeName)
         tryRenderBlanketTraitDefaultStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
-            when {
-                forwardedWitnesses.isEmpty() -> explicitArgs
-                explicitArgs.isEmpty() -> forwardedWitnesses.joinToString(", ")
-                else -> "$explicitArgs, ${forwardedWitnesses.joinToString(", ")}"
-            }
+            (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
         return renderFinalCallWithAdapters(plainCalleeBase, explicitGenericArgs, fullArgs, savedParseTarget, subslicePreStmts, subslicePostStmts)
     }
 
@@ -937,6 +933,20 @@ internal class CallLoweringContext(
                     "is Bound.Unbounded<*> -> true })"
             }
         }
+        if (qselfPath != null && renderedArgList.isNotEmpty()) {
+            val segs = qselfPath.path.segments.toList()
+            val pos = qselfPath.qself!!.position
+            val methodBase = calleeShape.memberName
+            val methodPart = methodBase + calleeShape.typeArgsSuffix
+            if (pos > 0 && pos < segs.size) {
+                val qTraitKt = rustTypeIdentToKotlin(segs[pos - 1].ident.toString())
+                if (traitDeclHasReceiverMethodTransitive(qTraitKt, methodBase, renderedArgList.size)) {
+                    val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
+                    val rest = renderedArgList.drop(1).joinToString(", ")
+                    return "$recvAtom.$methodPart($rest)"
+                }
+            }
+        }
         if (renderedArgList.size == 1 && renderedArgList[0] == "this" && '.' in callee) {
             val ownerPart = callee.substringBeforeLast('.')
             val methodPart = callee.substringAfterLast('.')
@@ -974,6 +984,12 @@ internal class CallLoweringContext(
                         }
                 }
             }
+        if (ownerSimple == "PartialEq" && "PartialEq" !in emitter.inspector.declaredTypeNames && renderedArgList.size == 2) {
+            when (methodBase) {
+                "eq" -> return "(${renderedArgList[0]} == ${renderedArgList[1]})"
+                "ne" -> return "(${renderedArgList[0]} != ${renderedArgList[1]})"
+            }
+        }
         if (ownerSimple in setOf("PartialOrd", "Ord") && renderedArgList.size == 2) {
             val loweredCmp =
                 emitter.tryRenderUnconstrainedCmpLowering(
@@ -1042,6 +1058,24 @@ internal class CallLoweringContext(
             return "$recvAtom.$methodPart($restArgs)"
         }
         return null
+    }
+
+    private fun traitDeclHasReceiverMethodTransitive(traitKt: String, methodBase: String, argCount: Int): Boolean {
+        val visited = hashSetOf<String>()
+        val queue = ArrayDeque<String>()
+        queue.addLast(traitKt)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            if (!visited.add(cur)) continue
+            val decl = emitter.lookupDeclaredTraitAst(cur) ?: continue
+            if (traitDeclHasReceiverMethod(decl, methodBase, argCount)) return true
+            for (sup in decl.supertraits.toList()) {
+                if (sup is TypeParamBound.Trait && sup.maybe == null) {
+                    sup.path.lastKotlinTypeName()?.let(queue::addLast)
+                }
+            }
+        }
+        return false
     }
 
     private fun traitDeclHasReceiverMethod(traitDecl: Item.Trait, methodBase: String, argCount: Int): Boolean =

@@ -1104,17 +1104,29 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         val right = renderExpr(expr.right, indent, selfTypeName)
         return "$borrowedPlace = $right"
     }
+    val isDerefAssign = leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref
     val targetLeftExpr =
-        if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        if (isDerefAssign) {
             leftExpr.expr
         } else {
             leftExpr
         }
     val left = renderExpr(targetLeftExpr, indent, selfTypeName)
     val leftTargetTy = currentTypedLocals[left] ?: inferExprRenderedType(targetLeftExpr, selfTypeName)
+    val isMutRefDeref =
+        isDerefAssign &&
+            leftTargetTy?.removeSuffix("?")?.trim()?.let {
+                it.startsWith("RustMutableReference<") || ".mem.RustMutableReference<" in it
+            } == true
+    val effectiveTargetTy =
+        if (isMutRefDeref) {
+            mutableReferencePointeeType(leftTargetTy) ?: leftTargetTy
+        } else {
+            leftTargetTy
+        }
     val prevParseTarget = currentExpectedParseTargetType
-    currentExpectedParseTargetType = leftTargetTy
-    val leftKind = inferExprNumericKind(targetLeftExpr, selfTypeName)
+    currentExpectedParseTargetType = effectiveTargetTy
+    val leftKind = effectiveTargetTy?.let(::resolveNumericKind) ?: if (isMutRefDeref) null else inferExprNumericKind(targetLeftExpr, selfTypeName)
     val right =
         try {
             if (leftKind != null) {
@@ -1127,6 +1139,9 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         }
     if (left in currentSmartCastNonNullLocals) {
         currentSmartCastNonNullLocals = currentSmartCastNonNullLocals - left
+    }
+    if (isMutRefDeref) {
+        return "($left).write($right)"
     }
     if (left == "this") {
         val selfBase = selfTypeName?.simpleKotlinTypeName()
