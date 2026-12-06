@@ -359,4 +359,80 @@ class Batch2bfObjc2BatchNTest {
         assertContains(combined, "GenericDefineClass")
         assertFalse(combined.contains("GenericDefineClass.generic"), combined)
     }
+
+    @Test
+    fun oBatchRefinesFromRawAnyNullAssocItemCollectCoreHashAndAsRefElemPtrCoercion() {
+        val out =
+            runSampleKmpProject(
+                mapOf(
+                    "/crate/src/retained.rs" to
+                        """
+                        use core::ptr::NonNull;
+
+                        pub struct Retained<T>(NonNull<T>);
+                        impl<T> Retained<T> {
+                            pub unsafe fn new_nonnull(ptr: NonNull<T>) -> Self { Self(ptr) }
+                            pub unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
+                                NonNull::new(ptr).map(|ptr| Self::new_nonnull(ptr))
+                            }
+                        }
+                        """.trimIndent(),
+                    "/crate/src/method_iter.rs" to
+                        """
+                        pub struct EncodingBox;
+                        pub struct EncodingParseError;
+                        pub struct MethodEncodingIter;
+                        impl Iterator for MethodEncodingIter {
+                            type Item = Result<(EncodingBox, Option<isize>), EncodingParseError>;
+                            fn next(&mut self) -> Option<Self::Item> { None }
+                        }
+                        pub fn collect_encodings() -> Vec<(EncodingBox, Option<isize>)> {
+                            MethodEncodingIter.collect::<Result<_, _>>().unwrap_or_else(|_e| panic!("bad"))
+                        }
+                        """.trimIndent(),
+                    "/crate/src/hash_mod.rs" to
+                        """
+                        use std::collections::hash_map::DefaultHasher;
+                        use std::hash::Hash;
+
+                        pub fn hash_int() {
+                            let integer = 5;
+                            let mut hasher = DefaultHasher::new();
+                            integer.hash(&mut hasher);
+                        }
+                        """.trimIndent(),
+                    "/crate/src/define_mod.rs" to
+                        """
+                        use core::ptr;
+
+                        #[repr(transparent)]
+                        pub struct AnyClass(*const ());
+                        impl AnyClass {
+                            pub fn classes() -> impl AsRef<[&'static AnyClass]> { Vec::new() }
+                        }
+
+                        pub fn is_present(cls: *const AnyClass, items: impl AsRef<[&'static AnyClass]>) -> bool {
+                            items.as_ref().iter().any(|item| ptr::eq(cls, *item))
+                        }
+
+                        pub fn is_present_classes(cls: *const AnyClass) -> bool {
+                            AnyClass::classes().iter().any(|item| ptr::eq(cls, *item))
+                        }
+                        """.trimIndent(),
+                ),
+            )
+        val retainedKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/retained/Retained.kt")
+        assertContains(retainedKt, "Retained.newNonnull(ptr1)")
+        assertFalse(retainedKt.contains("Retained.newNonnull<Any?>"), retainedKt)
+
+        val methodIterKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/methoditer/MethodIter.kt")
+        assertContains(methodIterKt, "run<Result<MutableList<Pair<EncodingBox, Int?>>, EncodingParseError>>")
+
+        val hashKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/hashmod/HashMod.kt")
+        assertContains(hashKt, "import io.github.kotlinmania.rustlang.core.hash.hash")
+
+        val defineKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/definemod/DefineMod.kt")
+        assertContains(defineKt, "items.asRef().any({ item -> eq(cls, NonNull.from(item).asPtr().asConstPtr()) })")
+        assertContains(defineKt, "AnyClass.classes().any({ item -> eq(cls, NonNull.from(item).asPtr().asConstPtr()) })")
+    }
 }

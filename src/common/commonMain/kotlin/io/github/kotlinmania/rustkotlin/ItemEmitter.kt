@@ -276,6 +276,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevSourceParameterTypes = emitter.currentSourceParameterTypes
     private val prevTypedLocals = emitter.currentTypedLocals
     private val prevRefTypedLocals = emitter.currentRefTypedLocals
+    private val prevDefaultPrimitiveLitLocals = emitter.currentDefaultPrimitiveLitLocals
     private val prevWitnessedBounds = emitter.currentWitnessedTraitBounds
     private val prevTypeParamBounds = emitter.currentTypeParamTraitBounds
     private val prevTypeParamAssocBindings = emitter.currentTypeParamAssocBindings
@@ -311,6 +312,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentReceiverIsSharedBorrow = firstReceiverRef?.let { it.mutability == null } == true
         emitter.currentReceiverIsMutBorrow = firstReceiverRef?.let { it.mutability != null } == true
         emitter.currentRefTypedLocals = emptySet()
+        emitter.currentDefaultPrimitiveLitLocals = emptySet()
         emitter.currentMutableListLocals = emptySet()
         emitter.currentDequeLocals = emptySet()
         emitter.currentIterableLocals = emptySet()
@@ -380,6 +382,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentSourceParameterTypes = prevSourceParameterTypes
         emitter.currentTypedLocals = prevTypedLocals
         emitter.currentRefTypedLocals = prevRefTypedLocals
+        emitter.currentDefaultPrimitiveLitLocals = prevDefaultPrimitiveLitLocals
         emitter.currentWitnessedTraitBounds = prevWitnessedBounds
         emitter.currentTypeParamTraitBounds = prevTypeParamBounds
         emitter.currentTypeParamAssocBindings = prevTypeParamAssocBindings

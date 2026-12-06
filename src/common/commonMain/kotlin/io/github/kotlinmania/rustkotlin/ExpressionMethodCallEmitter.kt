@@ -1682,9 +1682,19 @@ private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
                 return "(${ctx.receiver}).hashCode()"
             }
             val cleanRecv = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+            val unwrappedRecvExpr = ctx.emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+            val isLiteralRecv =
+                (unwrappedRecvExpr as? Expr.Lit)?.lit?.let { lit ->
+                    lit is Lit.Int || lit is Lit.Float || lit is Lit.Char
+                } == true
+            val recvLocalName = ctx.emitter.extractSingleSegmentLocalKotlinName(unwrappedRecvExpr)
             val hasBuiltinCoreHash =
                 ctx.emitter.inferExprNumericKind(ctx.expr.receiver, ctx.selfTypeName) != null ||
-                    cleanRecv in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
+                    cleanRecv?.let(ctx.emitter::resolveNumericKind) != null ||
+                    cleanRecv?.headKotlinTypePath() in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128", "Pair", "Triple", "List", "MutableList") ||
+                    isLiteralRecv ||
+                    (recvLocalName != null && recvLocalName in ctx.emitter.currentDefaultPrimitiveLitLocals) ||
+                    (cleanRecv == null && ctx.emitter.importedSimpleNameToPkg["Hash"]?.endsWith(".hash") == true)
             if (hasBuiltinCoreHash) {
                 CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "${ctx.coreNs}.hash.hash")
                 return null
@@ -1862,14 +1872,42 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val elemTyFromContainer = recvClean?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
             val nextRetTy =
                 if (elemTyFromContainer == null && recvOwnerSimple != null) {
+                    val assocItemTy =
+                        (
+                            emitter.inspector.ownerAssocTypes[recvOwnerSimple]
+                                ?.get("Item")
+                                ?.let { emitter.renderType(it, rawRecvTy) }
+                                ?: run {
+                                    val matchingImpls =
+                                        (emitter.file.items + TranslationSession.sharedModuleFile?.items.orEmpty())
+                                            .filterIsInstance<Item.Impl>()
+                                            .filter {
+                                                emitter.renderType(it.selfType, rawRecvTy).headKotlinTypePath().simpleKotlinTypeName() ==
+                                                    recvOwnerSimple
+                                            }
+                                    emitter.extractDirectIteratorItemRenderedType(
+                                        matchingImpls,
+                                        "Iterator",
+                                        rawRecvTy,
+                                        requireOwnedSelf = false,
+                                    )
+                                }
+                        )?.trim()?.removeSuffix("?")?.trim()
                     val sigRet =
                         emitter
                             .resolveMethodSignatureForOwner(recvOwnerSimple, "next")
                             ?.second
                             ?.let { extractReturnSynType(it.output) }
                             ?.let { emitter.renderType(it, rawRecvTy) }
+                            ?.trim()
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.takeIf { rustResultTypeArguments(it) != null }
                             ?: emitter.headerContext.crateFnReturnTypes["$recvOwnerSimple.next"]
-                    sigRet?.trim()?.removeSuffix("?")?.trim()
+                                ?.trim()
+                                ?.removeSuffix("?")
+                                ?.trim()
+                    assocItemTy?.takeIf { rustResultTypeArguments(it) != null } ?: sigRet
                 } else {
                     null
                 }
@@ -1877,16 +1915,9 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val resultPair = rustResultTypeArguments(itemTy)
             if (resultPair != null) {
                 val (okTy, errTy) = resultPair
-                okTy
-                    .headKotlinTypePath()
-                    .simpleKotlinTypeName()
-                    .takeIf { it.isNotEmpty() }
-                    ?.let(emitter::ensureCrateSubpackageTypeImport)
-                errTy
-                    .headKotlinTypePath()
-                    .simpleKotlinTypeName()
-                    .takeIf { it.isNotEmpty() }
-                    ?.let(emitter::ensureCrateSubpackageTypeImport)
+                val upperIdentRegex = Regex("[A-Z][A-Za-z0-9_]*")
+                upperIdentRegex.findAll(okTy).forEach { emitter.ensureCrateSubpackageTypeImport(it.value) }
+                upperIdentRegex.findAll(errTy).forEach { emitter.ensureCrateSubpackageTypeImport(it.value) }
                 return "run<$resName<MutableList<$okTy>, $errTy>> { val collectAcc = mutableListOf<$okTy>(); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.add(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<MutableList<$okTy>, $errTy>(collectItem.errValue()) } }; $resName.Ok<MutableList<$okTy>, $errTy>(collectAcc) }"
             }
         }

@@ -1266,11 +1266,28 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
         }
         if (inferredByFormal.size < spec.formalTypeParams.size &&
             spec.liftedAssocs.isEmpty() &&
+            currentExpectedParseTargetType == null &&
             spec.formalTypeParams.all { it in inferredByFormal || spec.strippedPointerParamTypeParams.any { p -> p.second == it } }
         ) {
-            for ((_, formalTp) in spec.strippedPointerParamTypeParams) {
+            for ((paramIdx, formalTp) in spec.strippedPointerParamTypeParams) {
                 if (formalTp !in inferredByFormal) {
-                    inferredByFormal[formalTp] = "Any?"
+                    val unwrappedArg = rawArgs.getOrNull(paramIdx)?.let(::unwrapParenOrGroupExpr)
+                    val isUntypedNullPtrCall =
+                        unwrappedArg is Expr.Call &&
+                            unwrappedArg.args.isEmpty() &&
+                            run {
+                                val fnPath = unwrapParenOrGroupExpr(unwrappedArg.func) as? Expr.Path ?: return@run false
+                                if (fnPath.qself != null) return@run false
+                                val lastSeg =
+                                    fnPath.path.segments
+                                        .toList()
+                                        .lastOrNull() ?: return@run false
+                                val lastIdent = lastSeg.cleanIdent()
+                                (lastIdent == "null" || lastIdent == "null_mut") && lastSeg.arguments is PathArguments.None
+                            }
+                    if (isUntypedNullPtrCall) {
+                        inferredByFormal[formalTp] = "Any?"
+                    }
                 }
             }
         }

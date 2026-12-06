@@ -301,6 +301,7 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
         PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
             ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
+            ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
     }
 
 internal fun KotlinJ2KEmitter.isKnownNonNullableNonOptionReceiver(
@@ -1910,7 +1911,11 @@ private class ExprTypeInferenceEngine(
                 if (pointee != null) {
                     if (pointee.endsWith("?")) pointee else "$pointee?"
                 } else {
-                    null
+                    lazyRecvType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.singleArgOf("AsRef", "AsMut")
                 }
             }
             (rawMethod == "cast_mut" || rawMethod == "cast_const") && expr.args.isEmpty() -> {

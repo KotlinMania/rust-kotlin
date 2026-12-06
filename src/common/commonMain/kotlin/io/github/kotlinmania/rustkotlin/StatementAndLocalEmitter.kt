@@ -504,6 +504,7 @@ private class BlockEmissionScope(
         val prevAddressableLocals = emitter.currentAddressableLocals
         val prevTypedLocals = emitter.currentTypedLocals
         val prevRefTypedLocals = emitter.currentRefTypedLocals
+        val prevDefaultPrimitiveLitLocals = emitter.currentDefaultPrimitiveLitLocals
         val prevBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
         val prevLocalClosureParamTypes = emitter.currentLocalClosureParamSynTypes
@@ -558,6 +559,7 @@ private class BlockEmissionScope(
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentTypedLocals = prevTypedLocals
             emitter.currentRefTypedLocals = prevRefTypedLocals
+            emitter.currentDefaultPrimitiveLitLocals = prevDefaultPrimitiveLitLocals
             emitter.currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
@@ -1513,6 +1515,14 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         currentTypedLocals = currentTypedLocals + (patText to numericKindToPureTypeName(inferredKind))
     } else if (rhs.endsWith(".encodeToByteArray()")) {
         currentTypedLocals = currentTypedLocals + (patText to "ByteArray")
+    } else {
+        val unwrappedInit = unwrapParenOrGroupExpr(initExpr)
+        val unwrappedLit =
+            ((unwrappedInit as? Expr.Unary)?.takeIf { it.op is UnOp.Neg }?.expr?.let(::unwrapParenOrGroupExpr) ?: unwrappedInit)
+                as? Expr.Lit
+        if (unwrappedLit?.lit?.let { it is Lit.Int || it is Lit.Float || it is Lit.Char } == true) {
+            currentDefaultPrimitiveLitLocals = currentDefaultPrimitiveLitLocals + patText
+        }
     }
 }
 
