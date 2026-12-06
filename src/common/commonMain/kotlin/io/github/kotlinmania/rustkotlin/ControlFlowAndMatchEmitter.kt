@@ -7,12 +7,14 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.RangeLimits
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
@@ -2156,12 +2158,131 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
             loopIterExpr
         }
     val rawIterText = renderExpr(effectiveIterExpr, indent, selfTypeName)
-    val iterText =
+    var iterText =
         if (effectiveIterExpr !== loopIterExpr && inferExprRenderedType(effectiveIterExpr, selfTypeName)?.endsWith("?") == true && !rawIterText.endsWith("!!")) {
             "$rawIterText!!"
         } else {
             rawIterText
         }
+    val iterSourceTy = inferExprRenderedType(effectiveIterExpr, selfTypeName)?.removeSuffix("?")?.trim()
+    val iterSourceHead = iterSourceTy?.simpleKotlinTypeName()
+    val knownKotlinIterableHeads =
+        setOf(
+            "List",
+            "MutableList",
+            "ArrayList",
+            "Set",
+            "MutableSet",
+            "HashSet",
+            "LinkedHashSet",
+            "Map",
+            "MutableMap",
+            "HashMap",
+            "LinkedHashMap",
+            "ArrayDeque",
+            "Iterable",
+            "Iterator",
+            "Sequence",
+            "IntRange",
+            "LongRange",
+            "UIntRange",
+            "ULongRange",
+            "CharRange",
+            "IntProgression",
+            "LongProgression",
+            "String",
+            "Array",
+            "ByteArray",
+            "UByteArray",
+            "ShortArray",
+            "UShortArray",
+            "IntArray",
+            "UIntArray",
+            "LongArray",
+            "ULongArray",
+            "FloatArray",
+            "DoubleArray",
+            "BooleanArray",
+            "CharArray",
+        )
+    if (iterSourceTy != null &&
+        iterSourceHead != null &&
+        iterSourceHead !in knownKotlinIterableHeads &&
+        unwrapParenOrGroupExpr(effectiveIterExpr) !is Expr.Range &&
+        effectiveIterExpr === loopIterExpr
+    ) {
+        val unwrappedLoop = unwrapParenOrGroupExpr(effectiveIterExpr)
+        val innerDerefTarget =
+            (unwrappedLoop as? Expr.Reference)
+                ?.let { unwrapParenOrGroupExpr(it.expr) }
+                ?.let { refInner ->
+                    if (refInner is Expr.Unary && refInner.op is UnOp.Deref) {
+                        val baseTy = inferExprRenderedType(refInner.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                        val targetTy = baseTy?.let { resolveDirectDerefTarget(it) }
+                        if (baseTy != null && targetTy != null) baseTy to targetTy else null
+                    } else {
+                        null
+                    }
+                }
+        val recvAtom = if (isAtomicPostfixReceiver(effectiveIterExpr, iterText)) iterText else "($iterText)"
+        if (innerDerefTarget != null && !iterText.endsWith(".deref()")) {
+            val (baseTy, derefTy) = innerDerefTarget
+            val derefOwner = derefTy.simpleKotlinTypeName()
+            if (derefOwner.isNotEmpty() &&
+                (
+                    "intoIter" in inspector.instanceMethodsByType[derefOwner].orEmpty() ||
+                        "$derefOwner.intoIter" in headerContext.crateInstanceMethodKeys ||
+                        "$derefOwner.intoIter" in headerContext.crateCompanionExtensionSubpackages
+                )
+            ) {
+                registerCompanionExtensionImportIfNeeded("${baseTy.headKotlinTypePath()}.deref")
+                registerCompanionExtensionImportIfNeeded("$derefOwner.intoIter")
+                iterText = "$recvAtom.deref().intoIter()"
+            }
+        } else if (
+            "intoIter" in inspector.instanceMethodsByType[iterSourceHead].orEmpty() ||
+            "$iterSourceHead.intoIter" in headerContext.crateInstanceMethodKeys ||
+            "$iterSourceHead.intoIter" in headerContext.crateCompanionExtensionSubpackages
+        ) {
+            registerCompanionExtensionImportIfNeeded("$iterSourceHead.intoIter")
+            val methodTuple: Triple<Signature, Block?, Generics?>? =
+                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, iterSourceHead, "into_iter")
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, iterSourceHead, "intoIter")
+                    ?: resolveMethodSignatureForOwner(iterSourceHead, "intoIter")?.let { Triple(it.second, null, null) }
+            val witnessArgs =
+                if (methodTuple != null) {
+                    val recvTypeArgSyns =
+                        iterSourceTy
+                            .asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.mapNotNull(::renderedKotlinTypeToSynType)
+                            .orEmpty()
+                    val sigToInspect =
+                        methodTuple.third?.let { ownerGen ->
+                            if (methodTuple.first.generics.params
+                                    .isEmpty() && !ownerGen.params.isEmpty()
+                            ) {
+                                methodTuple.first.copy(generics = ownerGen)
+                            } else {
+                                methodTuple.first
+                            }
+                        } ?: methodTuple.first
+                    resolveForwardedWitnessArgsForSignature(
+                        calleeSig = sigToInspect,
+                        calleeBlock = methodTuple.second,
+                        explicitTypeArgs = recvTypeArgSyns,
+                        renderedExistingArgs = emptyList(),
+                        selfTypeName = selfTypeName,
+                        ownerGenerics = methodTuple.third,
+                        calleeSelfTypeName = iterSourceTy,
+                        receiverRenderedType = iterSourceTy,
+                    )
+                } else {
+                    emptyList()
+                }
+            iterText = "$recvAtom.intoIter(${witnessArgs.joinToString(", ")})"
+        }
+    }
     val prevSmart = currentSmartCastNonNullLocals
     val prevTyped = currentTypedLocals
     val prevNullable = currentNullableLocals

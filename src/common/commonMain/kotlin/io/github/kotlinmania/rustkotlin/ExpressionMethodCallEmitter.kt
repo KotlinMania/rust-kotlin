@@ -1852,6 +1852,80 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         }
         if (isMapRenderedType(effectiveCollectTarget)) return "$recvAtom.toMap(LinkedHashMap())"
         if (isSetRenderedType(effectiveCollectTarget)) return "$recvAtom.toMutableSet()"
+        if (effectiveCollectTarget == "Result" || effectiveCollectTarget.startsWith("Result<")) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val resName = emitter.sourceResultName()
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.$resName")
+            val rawRecvTy = ctx.inferredRecvTy ?: emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName)
+            val recvClean = rawRecvTy?.removeSuffix("?")?.trim()
+            val recvOwnerSimple = recvClean?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
+            val elemTyFromContainer = recvClean?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+            val nextRetTy =
+                if (elemTyFromContainer == null && recvOwnerSimple != null) {
+                    val sigRet =
+                        emitter
+                            .resolveMethodSignatureForOwner(recvOwnerSimple, "next")
+                            ?.second
+                            ?.let { extractReturnSynType(it.output) }
+                            ?.let { emitter.renderType(it, rawRecvTy) }
+                            ?: emitter.headerContext.crateFnReturnTypes["$recvOwnerSimple.next"]
+                    sigRet?.trim()?.removeSuffix("?")?.trim()
+                } else {
+                    null
+                }
+            val itemTy = elemTyFromContainer ?: nextRetTy
+            val resultPair = rustResultTypeArguments(itemTy)
+            if (resultPair != null) {
+                val (okTy, errTy) = resultPair
+                okTy
+                    .headKotlinTypePath()
+                    .simpleKotlinTypeName()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let(emitter::ensureCrateSubpackageTypeImport)
+                errTy
+                    .headKotlinTypePath()
+                    .simpleKotlinTypeName()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let(emitter::ensureCrateSubpackageTypeImport)
+                return "run<$resName<MutableList<$okTy>, $errTy>> { val collectAcc = mutableListOf<$okTy>(); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.add(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<MutableList<$okTy>, $errTy>(collectItem.errValue()) } }; $resName.Ok<MutableList<$okTy>, $errTy>(collectAcc) }"
+            }
+        }
+        val parsedCollectTarget = effectiveCollectTarget.removeSuffix("?").trim().asKotlinRenderedType()
+        if (parsedCollectTarget != null && parsedCollectTarget.typeArgs.isNotEmpty()) {
+            val targetBase = parsedCollectTarget.simpleName
+            val picked =
+                CrateFnAstRegistry
+                    .lookupStandaloneFromIterFns(emitter.headerContext.crateFnAstRegistryKey)
+                    .singleOrNull { (_, spec) ->
+                        emitter.renderType(spec.implSelfType, null).simpleKotlinTypeName() == targetBase
+                    }
+            if (picked != null) {
+                val (fnName, spec) = picked
+                val calleeSelf = emitter.renderType(spec.implSelfType, null)
+                val combinedSig = spec.sig.copy(generics = emitter.mergeGenerics(spec.implGenerics, spec.sig.generics))
+                val witnessArgs =
+                    emitter.resolveForwardedWitnessArgsForSignature(
+                        calleeSig = combinedSig,
+                        calleeBlock = spec.block,
+                        explicitTypeArgs = emptyList(),
+                        renderedExistingArgs = listOf(recvAtom),
+                        selfTypeName = ctx.selfTypeName,
+                        rawCallArgs = listOf(ctx.expr.receiver),
+                        calleeSelfTypeName = calleeSelf,
+                        expectedReturnRenderedType = effectiveCollectTarget,
+                    )
+                val nsPrefix = emitter.currentNamespacePrefix()
+                val fnCall =
+                    if (nsPrefix != null && spec.sourceSubpkg != emitter.currentSubpackageString()) {
+                        val targetPkg = if (spec.sourceSubpkg.isEmpty()) nsPrefix else "$nsPrefix.${spec.sourceSubpkg}"
+                        emitter.bindOrQualifyResolvedCrossSymbol("$targetPkg.$fnName")
+                    } else {
+                        fnName
+                    }
+                val callArgsText = (listOf(recvAtom) + witnessArgs).joinToString(", ")
+                return "$fnCall($callArgsText)"
+            }
+        }
         return null
     }
 }

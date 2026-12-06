@@ -169,9 +169,29 @@ internal class CastExpressionLowering(
     }
 
     private fun disambiguateSamFnRefCast(targetHead: String): String? {
-        if (targetHead !in emitter.synthesizedSamDeclarations || "::" !in inner) return null
-        val path = (emitter.unwrapParenOrGroupExpr(sourceExpr) as? Expr.Path)?.takeIf { it.qself == null } ?: return null
+        if (targetHead !in emitter.synthesizedSamDeclarations) return null
+        val path = emitter.unwrapParenOrGroupExpr(sourceExpr) as? Expr.Path ?: return null
         val segs = path.path.segments.toList()
+        if (path.qself != null) {
+            val qs = path.qself!!
+            if (qs.position != 0 || segs.size != 1) return null
+            val methodRaw = segs[0].cleanIdent()
+            if (methodRaw.isEmpty()) return null
+            val ownerFull = emitter.renderType(qs.ty, selfTypeName).trim()
+            val ownerSimple = ownerFull.headKotlinTypePath().simpleKotlinTypeName()
+            if (ownerSimple.isEmpty() || !ownerSimple.first().isUpperCase()) return null
+            val methodKt = rustFunctionIdentToKotlin(methodRaw)
+            val (_, sig) = emitter.resolveMethodSignatureForOwner(ownerSimple, methodKt) ?: return null
+            if (!sig.hasSelfReceiver()) return null
+            val typedParams = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
+            val paramTypes = listOf(ownerFull) + typedParams.map { emitter.renderType(it.patType.ty, ownerFull) }
+            val retType = extractReturnSynType(sig.output)?.let { emitter.renderType(it, ownerFull) } ?: "Unit"
+            if (paramTypes.any { '*' in it } || '*' in retType) return null
+            val argNames = (0 until paramTypes.size).map { "cbArg$it" }
+            val callRest = argNames.drop(1).joinToString(", ")
+            return "run<(${paramTypes.joinToString(", ")}) -> $retType> { { ${argNames.joinToString(", ")} -> cbArg0.$methodKt($callRest) } }"
+        }
+        if ("::" !in inner) return null
         if (segs.size < 2) return null
         val ownerRaw = segs[segs.size - 2].cleanIdent()
         val methodRaw = segs.last().cleanIdent()
@@ -2125,8 +2145,8 @@ internal class TypeParameterClauseEmitter(
                     }
                 }
             return when {
-                itemTy != null -> if (last == "IntoIterator") "Iterable<$itemTy>" else "Iterator<$itemTy>"
-                last != "IntoIterator" && "Item" in emitter.activeTypeParamNames -> "Iterator<Item>"
+                itemTy != null -> "Iterable<$itemTy>"
+                last != "IntoIterator" && "Item" in emitter.activeTypeParamNames -> "Iterable<Item>"
                 else -> null
             }
         }

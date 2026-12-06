@@ -503,6 +503,7 @@ private class BlockEmissionScope(
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
         val prevTypedLocals = emitter.currentTypedLocals
+        val prevRefTypedLocals = emitter.currentRefTypedLocals
         val prevBlockStaticConstTypedLocals = emitter.currentBlockStaticConstTypedLocals
         val prevArrayElementTypes = emitter.currentAddressableArrayElementTypes
         val prevLocalClosureParamTypes = emitter.currentLocalClosureParamSynTypes
@@ -556,6 +557,7 @@ private class BlockEmissionScope(
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentTypedLocals = prevTypedLocals
+            emitter.currentRefTypedLocals = prevRefTypedLocals
             emitter.currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
             emitter.currentAddressableArrayElementTypes = prevArrayElementTypes
             emitter.currentSourceParameterTypes = prevSourceParameterTypes
@@ -1474,6 +1476,13 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         } else {
             sourceInitializerType(initExpr) ?: rawExplicitSynType?.takeUnless { it is SynType.Infer }
         }
+    if ((rawExplicitSynType != null && unwrapSynType(rawExplicitSynType) is SynType.Reference) ||
+        unwrapParenOrGroupExpr(initExpr) is Expr.Reference
+    ) {
+        currentRefTypedLocals = currentRefTypedLocals + patText
+    } else if (inferredInitSynType != null && unwrapSynType(inferredInitSynType) is SynType.Reference) {
+        currentRefTypedLocals = currentRefTypedLocals + patText
+    }
     if (inferredInitSynType != null) {
         currentSourceParameterTypes = currentSourceParameterTypes + (patText to inferredInitSynType)
     }

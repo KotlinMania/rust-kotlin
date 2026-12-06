@@ -970,7 +970,15 @@ internal class CallLoweringContext(
             }
         val effectivePtrKind =
             expectedPointerKind
-                ?: if (isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx)) {
+                ?: if (
+                    isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx) ||
+                    (
+                        argIdx in 0..1 &&
+                            rawCallSegs.size == 1 &&
+                            rawCallSegs[0] in setOf("eq", "addr_eq") &&
+                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawCallSegs[0])]?.endsWith(".ptr") == true
+                    )
+                ) {
                     "CONST_PTR"
                 } else {
                     val unwrappedParam = paramSynTy?.let(::unwrapSynType)
@@ -1184,12 +1192,26 @@ internal class CallLoweringContext(
                 }
                 if (qTraitKt == "Hash" && "Hash" !in emitter.inspector.declaredTypeNames && methodBase == "hash" && renderedArgList.size == 2) {
                     val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
+                    val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
+                    if (recvOwnerSimple != null &&
+                        (
+                            "hashHash" in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty() ||
+                                "$recvOwnerSimple.hashHash" in emitter.headerContext.crateInstanceMethodKeys ||
+                                "$recvOwnerSimple.hashHash" in emitter.headerContext.crateCompanionExtensionSubpackages
+                        )
+                    ) {
+                        emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hashHash")
+                        return "$recvAtom.hashHash(${renderedArgList[1]})"
+                    }
                     val recvClean = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
                     if (emitter.inferExprNumericKind(rawArgs[0], selfTypeName) != null ||
+                        recvClean?.let(emitter::resolveNumericKind) != null ||
                         recvClean in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
                     ) {
                         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.hash.hash")
+                    } else if (recvOwnerSimple != null) {
+                        emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hash")
                     }
                     return "$recvAtom.hash(${renderedArgList[1]})"
                 }
@@ -1253,8 +1275,25 @@ internal class CallLoweringContext(
             if (hasherState != null && renderedArgList[1] == hasherState) {
                 return "$hasherState = 31 * $hasherState + $recvAtom.hashCode()"
             }
-            val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
-            if (recvOwnerSimple != null) {
+            val recvClean = inferPointeeNormalizedType(rawArgs[0])
+            val recvOwnerSimple = recvClean?.simpleKotlinTypeName()
+            if (recvOwnerSimple != null &&
+                (
+                    "hashHash" in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty() ||
+                        "$recvOwnerSimple.hashHash" in emitter.headerContext.crateInstanceMethodKeys ||
+                        "$recvOwnerSimple.hashHash" in emitter.headerContext.crateCompanionExtensionSubpackages
+                )
+            ) {
+                emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hashHash")
+                return "$recvAtom.hashHash(${renderedArgList[1]})"
+            }
+            if (emitter.inferExprNumericKind(rawArgs[0], selfTypeName) != null ||
+                recvClean?.let(emitter::resolveNumericKind) != null ||
+                recvClean in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.hash.hash")
+            } else if (recvOwnerSimple != null) {
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hash")
             }
             return "$recvAtom.hash(${renderedArgList[1]})"
@@ -2308,8 +2347,10 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     targetTyRaw: String?,
     rawCalleeFallback: String? = null,
 ): String? {
-    val targetTy = targetTyRaw?.removeSuffix("?")?.trim()
-    if (targetTy.isNullOrEmpty()) return rawCalleeFallback?.let { "$it()" }
+    val trimmedRaw = targetTyRaw?.trim()
+    if (trimmedRaw.isNullOrEmpty()) return rawCalleeFallback?.let { "$it()" }
+    if (trimmedRaw.endsWith("?")) return "null"
+    val targetTy = trimmedRaw
     currentTypeParamWitnessCalls[targetTy to "default"]?.let { return "$it()" }
     val parsedTarget = targetTy.asKotlinRenderedType()
     val targetBase = targetTy.simpleKotlinTypeName()
@@ -2319,6 +2360,39 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
         if (!innerTy.isNullOrBlank()) {
             val innerDef = resolveDefaultTraitExpr(innerTy)
             if (!innerDef.isNullOrBlank()) return "$targetBase.default(defaultTFn = { $innerDef })"
+        }
+    }
+    if (parsedTarget != null && parsedTarget.typeArgs.isNotEmpty()) {
+        val picked =
+            CrateFnAstRegistry
+                .lookupStandaloneDefaultFns(headerContext.crateFnAstRegistryKey)
+                .singleOrNull { (_, spec) ->
+                    renderType(spec.implSelfType, null).simpleKotlinTypeName() == targetBase
+                }
+        if (picked != null) {
+            val (fnName, spec) = picked
+            val explicitTypeSyns = parsedTarget.typeArgs.mapNotNull(::renderedKotlinTypeToSynType)
+            if (explicitTypeSyns.size == parsedTarget.typeArgs.size) {
+                val combinedSig = spec.sig.copy(generics = mergeGenerics(spec.implGenerics, spec.sig.generics))
+                val witnessArgs =
+                    resolveForwardedWitnessArgsForSignature(
+                        calleeSig = combinedSig,
+                        calleeBlock = spec.block,
+                        explicitTypeArgs = explicitTypeSyns,
+                        renderedExistingArgs = emptyList(),
+                        selfTypeName = null,
+                        expectedReturnRenderedType = targetTy,
+                    )
+                val nsPrefix = currentNamespacePrefix()
+                val fnCall =
+                    if (nsPrefix != null && spec.sourceSubpkg != currentSubpackageString()) {
+                        val targetPkg = if (spec.sourceSubpkg.isEmpty()) nsPrefix else "$nsPrefix.${spec.sourceSubpkg}"
+                        bindOrQualifyResolvedCrossSymbol("$targetPkg.$fnName")
+                    } else {
+                        fnName
+                    }
+                return "$fnCall(${witnessArgs.joinToString(", ")})"
+            }
         }
     }
     val init = defaultInitializerForType(targetTy)

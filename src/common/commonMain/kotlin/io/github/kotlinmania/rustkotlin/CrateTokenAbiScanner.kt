@@ -15,6 +15,7 @@ import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
@@ -96,6 +97,30 @@ internal object CrateFnAstRegistry {
                 spec.sig.ident
                     .toString()
                     .removePrefix("r#") == "from" &&
+                    spec.sig.inputs.size == 1
+            }.map { it.key to it.value }
+    }
+
+    fun lookupStandaloneDefaultFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> {
+        val map = if (key == null) return emptyList() else registry[key]?.standaloneTraitFnsByKtName.orEmpty()
+        return map.entries
+            .filter { (ktKey, spec) ->
+                ktKey.startsWith("default") &&
+                    spec.sig.ident
+                        .toString()
+                        .removePrefix("r#") == "default" &&
+                    spec.sig.inputs.isEmpty()
+            }.map { it.key to it.value }
+    }
+
+    fun lookupStandaloneFromIterFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> {
+        val map = if (key == null) return emptyList() else registry[key]?.standaloneTraitFnsByKtName.orEmpty()
+        return map.entries
+            .filter { (ktKey, spec) ->
+                ktKey.startsWith("fromIterator") &&
+                    spec.sig.ident
+                        .toString()
+                        .removePrefix("r#") == "from_iter" &&
                     spec.sig.inputs.size == 1
             }.map { it.key to it.value }
     }
@@ -2536,8 +2561,21 @@ private class CrateAbiSessionScanner(
         }
     }
 
+    private fun disambiguateScannerTraitArgFnName(ktFn: String, lastSeg: PathSegment?): String {
+        if (lastSeg == null) return ktFn
+        val angleArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList()
+        val typeArgs = angleArgs?.mapNotNull { (it as? GenericArgument.TypeArg)?.type }.orEmpty()
+        if (typeArgs.isNotEmpty()) {
+            val suffix = typeArgs.joinToString("") { describeScannerImplSelf(it) }
+            if (suffix.isNotEmpty()) return "$ktFn$suffix"
+        }
+        val traitKt = KotlinNamingPolicy.Default.toTypeIdentifier(lastSeg.ident.toString(), allowRawAbi = rawAbiMode)
+        return if (traitKt.isNotEmpty() && !traitKt.equals(ktFn, ignoreCase = true)) "$ktFn$traitKt" else ktFn
+    }
+
     private fun recordFnGenericLiftingSpecs(entries: List<Triple<String, File, Set<Item.Mod>>>) {
         val declaredTraitSimpleNames = declaredTraitAsts.keys.map { it.substringAfterLast('.') }.toSet()
+        val seenOwnerInstanceMethodArities = hashSetOf<Triple<String, String, Int>>()
         fun collectFromItems(
             items: List<Item>,
             curSubpkg: String,
@@ -2714,9 +2752,31 @@ private class CrateAbiSessionScanner(
                                 val cleanRaw = rawIdent.removePrefix("r#")
                                 val ktFn = rustFunctionIdentToKotlin(rawIdent)
                                 if (implItem.sig.hasSelfReceiver()) {
+                                    val valArity = implItem.sig.inputs.count { it is FnArg.Typed }
+                                    val isCollision =
+                                        !implItemHasDocOnlyCfg(implItem) &&
+                                            !seenOwnerInstanceMethodArities.add(Triple(implOwnerKt, ktFn, valArity)) &&
+                                            item.traitPath != null
+                                    val disambigFn =
+                                        if (isCollision) {
+                                            disambiguateScannerTraitArgFnName(
+                                                ktFn,
+                                                item.traitPath!!
+                                                    .path.segments
+                                                    .last(),
+                                            )
+                                        } else {
+                                            ktFn
+                                        }
                                     instanceMethodKeys += "$implOwnerKt.$ktFn"
                                     if (curSubpkg.isNotEmpty()) {
                                         instanceMethodKeys += "$curSubpkg.$implOwnerKt.$ktFn"
+                                    }
+                                    if (disambigFn != ktFn) {
+                                        instanceMethodKeys += "$implOwnerKt.$disambigFn"
+                                        if (curSubpkg.isNotEmpty()) {
+                                            instanceMethodKeys += "$curSubpkg.$implOwnerKt.$disambigFn"
+                                        }
                                     }
                                 } else if (!implItemHasDocOnlyCfg(implItem) && !hasNonImplicitImplTraitBounds) {
                                     val arity = implItem.sig.inputs.count { it is FnArg.Typed }

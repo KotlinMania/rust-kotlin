@@ -1146,6 +1146,7 @@ internal class DeclarativeItemWrapperMacroRule(
     val superAttr: String?,
     val superCtorTemplate: YamlTemplate?,
     val forceOpenClass: Boolean,
+    val synthesizeProtocolTypeImpl: Boolean = false,
 ) {
     companion object {
         fun fromYaml(node: YamlNode.Mapping): DeclarativeItemWrapperMacroRule =
@@ -1155,6 +1156,7 @@ internal class DeclarativeItemWrapperMacroRule(
                 superAttr = node.optionalString("superAttr"),
                 superCtorTemplate = node.optionalString("superCtorTemplate")?.let(YamlTemplate::compile),
                 forceOpenClass = node.bool("forceOpenClass", default = false),
+                synthesizeProtocolTypeImpl = node.bool("synthesizeProtocolTypeImpl", default = false),
             )
     }
 }

@@ -1432,18 +1432,14 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             members = members,
         )
         val dynCompanionSpecs =
-            if (!isLocalItem) {
-                collectAttachedDynTraitCompanionImplSpecs(
-                    traitName = traitName,
-                    indent = indent,
-                    isLocalItem = isLocalItem,
-                    prevTraitAssoc = prevTraitAssoc,
-                    prevTraitTypeParams = prevTraitTypeParams,
-                    prevTraitConstParams = prevTraitConstParams,
-                )
-            } else {
-                emptyList()
-            }
+            collectAttachedDynTraitCompanionImplSpecs(
+                traitName = traitName,
+                indent = indent,
+                isLocalItem = isLocalItem,
+                prevTraitAssoc = prevTraitAssoc,
+                prevTraitTypeParams = prevTraitTypeParams,
+                prevTraitConstParams = prevTraitConstParams,
+            )
         val companionSupers = dynCompanionSpecs.map { it.first }.distinct()
         val dynCompanionMembers = dynCompanionSpecs.flatMap { it.second }
         val allCompanionMembers = companionDefaultMethods + dynCompanionMembers
@@ -1870,7 +1866,7 @@ private fun KotlinJ2KEmitter.appendUniqueReceiverlessTraitCompanion(
     if (receiverlessTraitFns.isEmpty()) return
 
     val rawTraitIdent = item.ident.toString()
-    val moduleItems = (TranslationSession.sharedModuleFile?.items ?: file.items).toList()
+    val moduleItems = (TranslationSession.sharedModuleFile?.items ?: file.items).toList() + activeLocalBlockItems
     val uniqueImpl =
         moduleItems
             .filterIsInstance<Item.Impl>()
@@ -2111,7 +2107,11 @@ private fun KotlinJ2KEmitter.isAttachedDynTraitCompanionImplFor(
     val singleDynTrait = (primaryTraitBounds.singleOrNull() as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: return null
     val dynTraitKt = singleDynTrait.path.lastKotlinTypeName() ?: return null
     if (targetTraitName != null && dynTraitKt != targetTraitName) return null
-    if (dynTraitKt !in inspector.declaredTraitsByName) return null
+    if (dynTraitKt !in inspector.declaredTraitsByName &&
+        activeLocalBlockItems.none { it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == dynTraitKt }
+    ) {
+        return null
+    }
     if (isImplicitStdlibSupertraitPath(implTraitPath)) return null
     val superTraitKt = implTraitPath.lastKotlinTypeName() ?: return null
     val superTraitDecl = lookupDeclaredTraitAst(superTraitKt, implTraitPath) ?: return null
@@ -2132,7 +2132,15 @@ private fun KotlinJ2KEmitter.collectAttachedDynTraitCompanionImplSpecs(
     prevTraitTypeParams: Set<String>,
     prevTraitConstParams: Set<String>,
 ): List<Pair<String, List<String>>> {
-    val moduleItems = (TranslationSession.sharedModuleFile?.items ?: file.items).toList()
+    val moduleItems =
+        buildList {
+            addAll(file.items)
+            val sharedItems = TranslationSession.sharedModuleFile?.items
+            if (sharedItems != null && sharedItems !== file.items) {
+                addAll(sharedItems)
+            }
+            addAll(activeLocalBlockItems)
+        }
     val matchingImpls =
         moduleItems
             .filterIsInstance<Item.Impl>()
@@ -2221,7 +2229,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     if (!isLocalItem && isRedundantAutoTraitDynForwardingImpl(item)) {
         return ""
     }
-    if (!isLocalItem && isAttachedDynTraitCompanionImplFor(item) != null) {
+    if (isAttachedDynTraitCompanionImplFor(item) != null) {
         return ""
     }
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
@@ -3220,10 +3228,10 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                     )
                 if (bridgeParts != null) {
                     val callTypeArgs =
-                        if (bridgeParts.typeParamNames.isEmpty()) {
+                        if (sigParts.typeParamNames.isEmpty()) {
                             ""
                         } else {
-                            "<${bridgeParts.typeParamNames.joinToString(", ")}>"
+                            "<${sigParts.typeParamNames.joinToString(", ")}>"
                         }
                     val forwardArgs = bridgeParts.paramForwardArgs.joinToString(", ")
                     val bridgeBody =

@@ -211,6 +211,7 @@ internal class KotlinJ2KEmitter(
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
+    internal var currentRefTypedLocals: Set<String> = emptySet()
     internal var currentBlockStaticConstTypedLocals: Map<String, String> = emptyMap()
     internal var currentLocalClosureParamSynTypes: Map<String, List<SynType?>> = emptyMap()
     internal var currentClosureInferredParamTypes: Map<Int, String> = emptyMap()
@@ -1469,7 +1470,7 @@ private class KotlinFileImportSynthesizer(
 
     private companion object {
         val OVERLOADABLE_CORE_SUBPKGS =
-            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone")
+            setOf("ptr", "ptr.constptr", "ptr.mutptr", "mem", "num", "num.f32", "num.f64", "slice", "str", "sync.atomic", "clone", "hash")
     }
 }
 

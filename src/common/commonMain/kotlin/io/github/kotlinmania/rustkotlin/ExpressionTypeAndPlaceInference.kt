@@ -800,7 +800,12 @@ private class ExprTypeInferenceEngine(
                     ?: run {
                         val unwrappedInner = emitter.unwrapParenOrGroupExpr(expr.expr)
                         if (unwrappedInner is Expr.Unary && unwrappedInner.op is UnOp.Deref && innerTy != null) {
-                            emitter.resolveDirectDerefTarget(innerTy.removeSuffix("?").trim())
+                            val firstHop = emitter.resolveDirectDerefTarget(innerTy.removeSuffix("?").trim())
+                            if (!emitter.isRustReferenceValueExpr(unwrappedInner.expr, selfTypeName) && firstHop != null) {
+                                emitter.resolveDirectDerefTarget(firstHop) ?: firstHop
+                            } else {
+                                firstHop
+                            }
                         } else {
                             null
                         }
@@ -3395,6 +3400,23 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
             .zip(parsed.typeArgs)
             .toMap()
     return substituteTypeParamsLexical(crateSpec.targetRenderedType, substMap)
+}
+
+internal fun KotlinJ2KEmitter.isRustReferenceValueExpr(
+    expr: Expr,
+    selfTypeName: String?,
+): Boolean {
+    val unwrapped = unwrapParenOrGroupExpr(expr)
+    if (unwrapped is Expr.Reference) return true
+    if (unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.segments.len() == 1) {
+        val raw = unwrapped.path.firstCleanIdent() ?: return false
+        if (raw == "self") return currentReceiverIsSharedBorrow || currentReceiverIsMutBorrow
+        val ktLocal = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+        if (ktLocal in currentRefTypedLocals) return true
+        val paramOrLocalSyn = currentSourceParameterTypes[ktLocal] ?: currentSourceParameterTypes[raw]
+        if (paramOrLocalSyn != null && unwrapSynType(paramOrLocalSyn) is SynType.Reference) return true
+    }
+    return false
 }
 
 internal fun substituteTypeParamsLexical(

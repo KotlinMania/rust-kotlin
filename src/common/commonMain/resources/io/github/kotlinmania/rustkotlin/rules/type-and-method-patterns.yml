@@ -689,6 +689,9 @@ calleePatternRules:
   - { match: "String.new String.withCapacity", matchSuffix: "String.new String.withCapacity", maxArity: 1, unlessDeclaredTypes: "String", replace: "\"\"" }
   - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", calleeGuard: strArg0, replace: "{arg0}" }
   - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", replace: "({arg0}).toString()" }
+  - { match: "String.fromUtf8 String.from_utf8", matchSuffix: "String.fromUtf8 String.from_utf8", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8"], replace: "fromUtf8({arg0})" }
+  - { match: "String.fromUtf8Unchecked String.from_utf8_unchecked", matchSuffix: "String.fromUtf8Unchecked String.from_utf8_unchecked", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Unchecked"], replace: "fromUtf8Unchecked({arg0})" }
+  - { match: "String.fromUtf8Lossy String.from_utf8_lossy", matchSuffix: "String.fromUtf8Lossy String.from_utf8_lossy", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Lossy"], replace: "fromUtf8Lossy({arg0})" }
   - { match: "HashMap.new BTreeMap.new HashMap.withCapacity BTreeMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap BTreeMap", replace: "mutableMapOf{turbofish}()" }
   - { match: "HashSet.new BTreeSet.new HashSet.withCapacity BTreeSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet BTreeSet", replace: "mutableSetOf{turbofish}()" }
   - { match: "empty iter.empty", matchOnBase: false, arity: 0, unlessTopSignatures: "empty", replace: "ArrayDeque()" }

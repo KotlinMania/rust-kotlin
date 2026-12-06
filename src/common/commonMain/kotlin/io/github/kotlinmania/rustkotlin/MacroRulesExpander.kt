@@ -1260,7 +1260,8 @@ internal class MacroRulesFileExpander(
                         val normalized = SynAstFragmentParser.parseNormalizedFile(item.mac.tokens.clone())
                         if (normalized != null) {
                             val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
-                            val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
+                            val withProtocolImpls = synthesizeProtocolTypeImplItemsIfRequested(wrapperRule, expanded)
+                            val propagated = propagateOuterAttrsToItems(item.attrs, withProtocolImpls)
                             attachWrapperSpansToFirstExpandedItem(wrapperSpans, propagated)
                             result.addAll(propagated)
                             continue
@@ -1429,7 +1430,8 @@ internal class MacroRulesFileExpander(
                     val normalized = SynAstFragmentParser.parseNormalizedFile(stmt.mac.tokens.clone())
                     if (normalized != null) {
                         val expandedItems = withExpansionDepth(depth + 1) { expandAndFoldItemList(normalized.items, depth + 1) }
-                        result.addAll(expandedItems.map { Stmt.ItemStmt(item = it) })
+                        val withProtocolImpls = synthesizeProtocolTypeImplItemsIfRequested(wrapperRule, expandedItems)
+                        result.addAll(withProtocolImpls.map { Stmt.ItemStmt(item = it) })
                         continue
                     }
                 }
@@ -2628,6 +2630,55 @@ private fun tryExpandThreadLocalMacro(mac: Macro): List<Item>? {
 }
 
 private fun flattenAnonymousConstBlocks(file: File): File = AnonymousConstBlockFlattener().foldFile(file)
+
+private fun synthesizeProtocolTypeImplItemsIfRequested(
+    wrapperRule: DeclarativeItemWrapperMacroRule,
+    expanded: List<Item>,
+): List<Item> {
+    if (!wrapperRule.synthesizeProtocolTypeImpl) return expanded
+    val out = ArrayList<Item>(expanded.size * 2)
+    for (item in expanded) {
+        out += item
+        if (item is Item.Trait) {
+            val traitRaw = item.ident.toString()
+            val protoName = extractStringMetaAttribute(item.attrs, "name") ?: traitRaw.removePrefix("r#")
+            val bodyTokens =
+                TokenStream.fromTokenTrees(
+                    listOf(
+                        RustTokenCursor.identTree("const"),
+                        RustTokenCursor.identTree("NAME"),
+                        RustTokenCursor.punctTree(':', Spacing.Alone),
+                        RustTokenCursor.punctTree('&', Spacing.Alone),
+                        RustTokenCursor.identTree("str"),
+                        RustTokenCursor.punctTree('=', Spacing.Alone),
+                        RustTokenCursor.stringLiteralTree(protoName),
+                        RustTokenCursor.punctTree(';', Spacing.Alone),
+                        RustTokenCursor.identTree("const"),
+                        RustTokenCursor.identTree("__INNER"),
+                        RustTokenCursor.punctTree(':', Spacing.Alone),
+                        RustTokenCursor.groupTree(Delimiter.Parenthesis),
+                        RustTokenCursor.punctTree('=', Spacing.Alone),
+                        RustTokenCursor.groupTree(Delimiter.Parenthesis),
+                        RustTokenCursor.punctTree(';', Spacing.Alone),
+                    ),
+                )
+            val implTokens =
+                TokenStream.fromTokenTrees(
+                    listOf(
+                        RustTokenCursor.identTree("unsafe"),
+                        RustTokenCursor.identTree("impl"),
+                        RustTokenCursor.identTree("ProtocolType"),
+                        RustTokenCursor.identTree("for"),
+                        RustTokenCursor.identTree("dyn"),
+                        RustTokenCursor.identTree(traitRaw),
+                        RustTokenCursor.groupStreamTree(Delimiter.Brace, bodyTokens),
+                    ),
+                )
+            SynAstFragmentParser.parseNormalizedFile(implTokens)?.items?.let(out::addAll)
+        }
+    }
+    return out
+}
 
 private fun isFlattenableAnonymousConst(item: Item): Boolean {
     if (item !is Item.Const || item.ident.toString().removePrefix("r#") != "_") return false

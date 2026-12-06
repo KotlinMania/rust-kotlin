@@ -1264,6 +1264,16 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
             val renderedInner = inferErasedPointerPointeeRenderedType(argExpr, selfTypeName) ?: continue
             inferredByFormal[formalTp] = renderedInner
         }
+        if (inferredByFormal.size < spec.formalTypeParams.size &&
+            spec.liftedAssocs.isEmpty() &&
+            spec.formalTypeParams.all { it in inferredByFormal || spec.strippedPointerParamTypeParams.any { p -> p.second == it } }
+        ) {
+            for ((_, formalTp) in spec.strippedPointerParamTypeParams) {
+                if (formalTp !in inferredByFormal) {
+                    inferredByFormal[formalTp] = "Any?"
+                }
+            }
+        }
         if (inferredByFormal.size == spec.formalTypeParams.size) {
             val formalArgs = spec.formalTypeParams.mapNotNull(inferredByFormal::get)
             val singleFormalKt = formalArgs.singleOrNull()
@@ -3632,7 +3642,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         if (head == "Self") selfTypeName?.headKotlinTypePath().orEmpty() else head
                     }.filter { it.isNotEmpty() && it !in activeTypeParamNames && it !in calleeTypeParams }
                     .firstNotNullOfOrNull { ownerCand ->
-                        resolveOwnerAssocTypeForLifting(ownerCand, ws.actualTp, selfTypeName)?.headKotlinTypePath()
+                        resolveOwnerAssocTypeForLifting(ownerCand, ws.actualTp, selfTypeName)
                     }
             } else {
                 null
@@ -3663,7 +3673,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
                 ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
                 retInferredBinding != null -> retInferredBinding.headKotlinTypePath()
-                liftedOwnerAssocBinding != null -> liftedOwnerAssocBinding
+                liftedOwnerAssocBinding != null -> liftedOwnerAssocBinding.headKotlinTypePath()
                 else -> ws.actualTp
             }
         val resolvedExpr =
@@ -3840,6 +3850,16 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                         val params = (0 until arity).map { "wArg$it" }
                                         "{ ${params.joinToString(", ")} -> $mappedKt.$ktMethod(${params.joinToString(", ")}) }"
                                     }
+                                }
+                            } else if (ws.rawMethodName == "default" && arity == 0) {
+                                val resolvedDefault =
+                                    resolveDefaultTraitExpr(fullTargetRendered ?: mappedKt)
+                                        ?.takeIf { !it.startsWith("null as ") }
+                                if (resolvedDefault != null) {
+                                    "{ $resolvedDefault }"
+                                } else {
+                                    registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
+                                    "{ $mappedKt.$ktMethod() }"
                                 }
                             } else {
                                 registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
@@ -4378,6 +4398,9 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 params += "$pName: $pType"
                 typedValueParams += Triple(pName, pType, arg.patType.ty)
                 currentTypedLocals = currentTypedLocals + (pName to pType)
+                if (unwrapSynType(arg.patType.ty) is SynType.Reference) {
+                    currentRefTypedLocals = currentRefTypedLocals + pName
+                }
                 currentSourceParameterTypes = currentSourceParameterTypes + (pName to arg.patType.ty)
                 val rawArgPath = unwrapSynType(arg.patType.ty) as? SynType.Path
                 if (rawArgPath != null && rawArgPath.qself == null && rawArgPath.path.segments.size == 1) {
