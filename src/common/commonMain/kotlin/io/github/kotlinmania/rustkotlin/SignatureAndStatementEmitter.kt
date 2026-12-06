@@ -3297,6 +3297,31 @@ internal fun KotlinJ2KEmitter.renderFunctionSignature(
         fnBlock = fnBlock,
     )?.header
 
+private fun KotlinJ2KEmitter.collectNominalBoundLiftedAssocNames(
+    combinedParams: List<GenericParam>,
+    ownerWhere: WhereClause?,
+    implWhere: WhereClause?,
+    fnWhere: WhereClause?,
+): Set<String> =
+    buildSet {
+        fun addFromBounds(bounds: List<TypeParamBound>) {
+            for (b in bounds) {
+                if (b is TypeParamBound.Trait && b.maybe == null) {
+                    val trKt = b.path.lastKotlinTypeName() ?: continue
+                    if (trKt !in headerContext.crateNonNominalOnlyTraits) {
+                        addAll(lookupTraitDefaultlessAssocTypes(trKt, b.path))
+                    }
+                }
+            }
+        }
+        for (gp in combinedParams) {
+            if (gp is GenericParam.TypeParam) addFromBounds(gp.bounds.toList())
+        }
+        for (pred in collectCombinedWherePredicates(ownerWhere, implWhere, fnWhere)) {
+            if (pred is WherePredicate.TypePredicate) addFromBounds(pred.bounds.toList())
+        }
+    }
+
 internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     sig: Signature,
     visPrefix: String,
@@ -3762,7 +3787,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     }
             )
     if (fnBlock != null && !isInterfaceMethod && "override" !in openPrefix && "actual" !in openPrefix &&
-        hasSuppressedNonNominalBoundOnFn
+        !rawFnName.startsWith("blanket") && hasSuppressedNonNominalBoundOnFn
     ) {
         val signatureUsedIdents =
             buildSet {
@@ -3799,9 +3824,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 super.visitType(t)
             }
         }.visitBlock(fnBlock)
+        val isNonNominalTraitImplMethod =
+            asTopLevelExtension &&
+                standaloneTraitPath?.lastKotlinTypeName() in headerContext.crateNonNominalOnlyTraits
+        val nominalBoundLiftedAssocs =
+            if (isNonNominalTraitImplMethod) {
+                emptySet()
+            } else {
+                collectNominalBoundLiftedAssocNames(combinedParams, effectiveOwnerWhere, effectiveImplWhere, sig.generics.whereClause)
+            }
         val directUsedIdents = signatureUsedIdents + bodyExplicitIdents
         for (assoc in initialLiftedAssocNames) {
-            if (assoc !in directUsedIdents) {
+            if (assoc !in directUsedIdents && assoc !in nominalBoundLiftedAssocs) {
                 deadPrunedTypeParams += assoc
             }
         }

@@ -284,4 +284,46 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(builderKt, "import io.github.kotlinmania.sample.runtime.mi.Imp")
         assertContains(builderKt, "impFFn: (F) -> Imp")
     }
+
+    @Test
+    fun mixedNonNominalAndNominalBoundsKeepNominalAssocsAndBlanketHelpersKeepTypeParams() {
+        val defsRs =
+            """
+            pub trait EncodeReturn {
+                const ENCODING_RETURN: usize;
+            }
+            impl EncodeReturn for () {
+                const ENCODING_RETURN: usize = 0;
+            }
+            pub trait MsgSendFn: EncodeReturn {
+                const MSG_SEND: usize;
+            }
+            impl<T: EncodeReturn> MsgSendFn for T {
+                const MSG_SEND: usize = 0;
+            }
+            pub fn send<R: EncodeReturn>(v: R) -> (R, usize) {
+                (v, R::MSG_SEND)
+            }
+            pub trait TupleExtender {}
+            impl TupleExtender for () {}
+            pub trait ClassType {
+                type Super;
+            }
+            pub fn encountered_error<E: ClassType>() -> usize {
+                0
+            }
+            pub fn call_error<A: TupleExtender, E: ClassType>() -> usize {
+                encountered_error::<E>()
+            }
+            """.trimIndent()
+        val out =
+            runSplitObjc2Like(
+                mapOf("/crate/src/defs.rs" to defsRs),
+            )
+        val defsKt = out.entries.first { it.key.endsWith("Defs.kt") }.value
+
+        assertContains(defsKt, "fun <T> blanketMsgSendFnMsgSend(): Int")
+        assertContains(defsKt, "blanketMsgSendFnMsgSend<R>()")
+        assertContains(defsKt, "fun <Super, E : ClassType<Super>> callError(): Int = encounteredError<Super, E>()")
+    }
 }
