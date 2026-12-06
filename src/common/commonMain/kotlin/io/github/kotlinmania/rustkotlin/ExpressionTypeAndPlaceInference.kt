@@ -1342,6 +1342,21 @@ private class ExprTypeInferenceEngine(
                 resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[witnessFn])?.let { return it }
             }
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
+            fun lookupCrateStaticFnReturnType(): String? {
+                val modPrefix = segs.dropLast(2).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
+                if (modPrefix.isNotEmpty()) {
+                    headerContext.crateFnReturnTypes["$modPrefix.$canonicalOwner.$methodKt"]?.let { return it }
+                    headerContext.crateFnReturnTypes["$modPrefix.$ownerKt.$methodKt"]?.let { return it }
+                }
+                val ownerKeys = (emitter.scopedAbiKeysForRenderedType(canonicalOwner) + emitter.scopedAbiKeysForRenderedType(ownerKt)).distinct()
+                for (ownerKey in ownerKeys) {
+                    headerContext.crateFnReturnTypes["$ownerKey.$methodKt"]?.let { return it }
+                }
+                return headerContext.crateFnReturnTypes["$canonicalOwner.$methodKt"]
+                    ?: headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]
+                    ?: headerContext.externalCrateFnReturnTypes["$canonicalOwner.$methodKt"]
+                    ?: headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]
+            }
             resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
             resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
             val matchedDirectSig =
@@ -1351,7 +1366,27 @@ private class ExprTypeInferenceEngine(
                 }
             matchedDirectSig?.let { (resolvedOwner, sig) ->
                 return when (val out = sig.output) {
-                    is ReturnType.TypeReturn -> emitter.renderType(out.ty, resolvedOwner)
+                    is ReturnType.TypeReturn -> {
+                        val rendered = emitter.renderType(out.ty, resolvedOwner)
+                        if ('<' !in rendered) {
+                            val renderedHead = rendered.removeSuffix("?").trim().substringAfterLast('.')
+                            val crateRet = lookupCrateStaticFnReturnType()
+                            if (crateRet != null &&
+                                '<' in crateRet &&
+                                crateRet
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .substringAfterLast('.') == renderedHead
+                            ) {
+                                crateRet
+                            } else {
+                                rendered
+                            }
+                        } else {
+                            rendered
+                        }
+                    }
                     is ReturnType.Default -> "Unit"
                 }
             }
@@ -1406,19 +1441,7 @@ private class ExprTypeInferenceEngine(
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
                 }
             }
-            val modPrefix = segs.dropLast(2).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
-            if (modPrefix.isNotEmpty()) {
-                headerContext.crateFnReturnTypes["$modPrefix.$canonicalOwner.$methodKt"]?.let { return it }
-                headerContext.crateFnReturnTypes["$modPrefix.$ownerKt.$methodKt"]?.let { return it }
-            }
-            val ownerKeys = (emitter.scopedAbiKeysForRenderedType(canonicalOwner) + emitter.scopedAbiKeysForRenderedType(ownerKt)).distinct()
-            for (ownerKey in ownerKeys) {
-                headerContext.crateFnReturnTypes["$ownerKey.$methodKt"]?.let { return it }
-            }
-            return headerContext.crateFnReturnTypes["$canonicalOwner.$methodKt"]
-                ?: headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]
-                ?: headerContext.externalCrateFnReturnTypes["$canonicalOwner.$methodKt"]
-                ?: headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]
+            return lookupCrateStaticFnReturnType()
         }
         val modSubpkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
         headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"]?.let { return it }

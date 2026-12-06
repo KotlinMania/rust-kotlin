@@ -261,4 +261,57 @@ class Batch2ayObjc2BatchGTest {
         assertContains(testsKt, "RefCell.default(defaultTFn = { ThreadTestData.default() })")
         assertContains(testsKt, "ProtocolObject.fromRef(obj.deref())")
     }
+
+    @Test
+    fun defaultTypeParamEnumStaticConstructorPreservesDefaultTypeArgInCrossFileMatch() {
+        val libRs =
+            """
+            pub enum Encoding {
+                Char,
+            }
+            pub mod helper;
+            pub mod static_str;
+            """.trimIndent()
+        val helperRs =
+            """
+            use super::Encoding;
+
+            pub enum Helper<'a, E = Encoding> {
+                Item(&'a E),
+                None,
+            }
+
+            impl Helper<'_> {
+                pub fn new(_e: &Encoding) -> Self {
+                    Self::None
+                }
+            }
+            """.trimIndent()
+        val staticStrRs =
+            """
+            use crate::Encoding;
+            use crate::helper::Helper;
+
+            pub fn check_encoding(enc: &Encoding) -> u32 {
+                match Helper::new(enc) {
+                    Helper::Item(inner) => match inner {
+                        Encoding::Char => 1,
+                    },
+                    Helper::None => 0,
+                }
+            }
+            """.trimIndent()
+
+        val generated =
+            runSampleKmpProject(
+                mapOf(
+                    "/crate/src/lib.rs" to libRs,
+                    "/crate/src/helper.rs" to helperRs,
+                    "/crate/src/static_str.rs" to staticStrRs,
+                ),
+            )
+        val staticStrKt = generated.entries.firstOrNull { it.key.endsWith("StaticStr.kt") }?.value
+        assertNotNull(staticStrKt, "Expected StaticStr.kt")
+        assertContains(staticStrKt, "as Helper.Item<Encoding>")
+    }
 }
