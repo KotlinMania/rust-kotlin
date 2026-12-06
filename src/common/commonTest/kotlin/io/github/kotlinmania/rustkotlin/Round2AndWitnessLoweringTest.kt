@@ -4878,6 +4878,12 @@ class Round2AndWitnessLoweringTest {
             pub fn bit_bytes(size_bits: u8, other: usize) -> usize {
                 (usize::from(size_bits).next_power_of_two().max(8) / 8).max(other)
             }
+
+            pub fn write_appendable<T: core::fmt::Write>(out: &mut T, args: core::fmt::Arguments<'_>) {
+                let _ = out.write_str("hi");
+                let _ = out.write_char('!');
+                let _ = out.write_fmt(args);
+            }
             """.trimIndent()
         val kt =
             translateRustSourceToKotlin(
@@ -4908,6 +4914,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public open class Retained<T>(public var value: Int)")
         assertContains(kt, "public fun <T : Message<T>> Retained<T>.clone(): Retained<T>")
         assertContains(kt, "maxOf(")
+        assertContains(kt, "out.append(\"hi\")")
+        assertContains(kt, "out.append('!')")
+        assertContains(kt, "out.writeFmt(args)")
 
         val splitSources =
             mapOf(
@@ -4919,11 +4928,13 @@ class Round2AndWitnessLoweringTest {
                     mod rc;
                     mod forwarding;
                     mod helper;
+                    mod msg_send;
                     """.trimIndent(),
                 "/crate/src/ffi.rs" to
                     """
                     extern "C" {
                         pub fn objc_msg_send();
+                        pub fn objc_msg_send_stret();
                     }
                     """.trimIndent(),
                 "/crate/src/runtime.rs" to
@@ -4933,21 +4944,36 @@ class Round2AndWitnessLoweringTest {
                     pub fn get_imp() -> Imp {
                         ffi::objc_msg_send
                     }
+                    pub fn get_imp_cond(flag: bool) -> Imp {
+                        if flag {
+                            ffi::objc_msg_send
+                        } else {
+                            ffi::objc_msg_send_stret
+                        }
+                    }
                     pub trait MsgReceiver {
-                        fn send_msg<A: crate::encode::EncodeArgs>(self, a: A) {
-                            A::invoke(a);
+                        fn send_msg<A: crate::encode::EncodeArgs, R: crate::encode::EncodeReturn>(self, a: A) -> R {
+                            A::invoke(get_imp(), a)
                         }
                     }
                     impl MsgReceiver for *mut () {}
                     """.trimIndent(),
                 "/crate/src/encode.rs" to
                     """
+                    pub trait EncodeReturn {}
                     pub trait EncodeArgs {
-                        fn invoke(a: Self);
+                        fn invoke<R: EncodeReturn>(imp: crate::runtime::Imp, a: Self) -> R;
                     }
-                    impl EncodeArgs for () {
-                        fn invoke(_a: Self) {}
+                    macro_rules! unit_encode_args {
+                        () => {
+                            impl EncodeArgs for () {
+                                fn invoke<R: EncodeReturn>(_imp: crate::runtime::Imp, _a: Self) -> R {
+                                    loop {}
+                                }
+                            }
+                        };
                     }
+                    unit_encode_args!();
                     """.trimIndent(),
                 "/crate/src/rc.rs" to
                     """
@@ -4983,18 +5009,46 @@ class Round2AndWitnessLoweringTest {
                     """.trimIndent(),
                 "/crate/src/helper.rs" to
                     """
-                    use crate::encode::EncodeArgs;
+                    use crate::encode::{EncodeArgs, EncodeReturn};
                     use crate::runtime::MsgReceiver;
                     pub trait MsgSendForward {
-                        fn forward<A: EncodeArgs>(ptr: *mut (), a: A);
+                        fn forward<A: EncodeArgs, R: EncodeReturn>(ptr: *mut (), a: A) -> R;
                     }
                     impl MsgSendForward for () {
-                        fn forward<A: EncodeArgs>(ptr: *mut (), a: A) {
-                            MsgReceiver::send_msg(ptr, a);
+                        fn forward<A: EncodeArgs, R: EncodeReturn>(ptr: *mut (), a: A) -> R {
+                            MsgReceiver::send_msg(ptr, a)
                         }
                     }
-                    pub fn call_unit(ptr: *mut ()) {
-                        MsgReceiver::send_msg(ptr, ());
+                    pub fn call_unit<R: EncodeReturn>(ptr: *mut ()) -> R {
+                        MsgReceiver::send_msg(ptr, ())
+                    }
+                    """.trimIndent(),
+                "/crate/src/msg_send.rs" to
+                    """
+                    use crate::encode::{EncodeArgs, EncodeReturn};
+                    use crate::runtime::MsgReceiver;
+                    pub trait ConvertArguments<Inner: EncodeArgs> {
+                        type WritebackOnDrop;
+                        fn __into_arguments(self) -> (Inner, Self::WritebackOnDrop);
+                    }
+                    pub trait RetainSemantics<Receiver, Return> {
+                        type ReturnInner: EncodeReturn;
+                        fn prepare_message_send(receiver: Receiver) -> *mut ();
+                        fn convert_message_return(ret: Self::ReturnInner, ptr: *mut ()) -> Return;
+                    }
+                    pub trait MsgSend<Receiver, Return> {
+                        fn send_message<A: ConvertArguments<Inner>, Inner: EncodeArgs>(receiver: Receiver, args: A) -> Return;
+                    }
+                    impl<Receiver, Return, MethodFamily> MsgSend<Receiver, Return> for MethodFamily
+                    where
+                        MethodFamily: RetainSemantics<Receiver, Return>,
+                    {
+                        fn send_message<A: ConvertArguments<Inner>, Inner: EncodeArgs>(receiver: Receiver, args: A) -> Return {
+                            let ptr = Self::prepare_message_send(receiver);
+                            let (args, _helper) = A::__into_arguments(args);
+                            let ret = MsgReceiver::send_msg(ptr, args);
+                            Self::convert_message_return(ret, ptr)
+                        }
                     }
                     """.trimIndent(),
             )
@@ -5013,12 +5067,19 @@ class Round2AndWitnessLoweringTest {
         val runtimeKt = out.entries.first { it.key.endsWith("Runtime.kt") }.value
         val forwardingKt = out.entries.first { it.key.endsWith("Forwarding.kt") }.value
         val helperKt = out.entries.first { it.key.endsWith("Helper.kt") }.value
-        assertContains(runtimeKt, "::objcMsgSend")
+        val msgSendKt = out.entries.first { it.key.endsWith("MsgSend.kt") }.value
+        assertContains(runtimeKt, "Imp(::objcMsgSend)")
+        assertContains(runtimeKt, "Imp(::objcMsgSendStret)")
         assertContains(forwardingKt, "public fun <T> RcBox<T>.finish(): ULong where T : Hasher = (this.deref()).finish()")
         assertContains(forwardingKt, "this.deref() == other.deref()")
         assertContains(forwardingKt, "this.deref() != other.deref()")
-        assertContains(helperKt, "invokeAFn: (A) -> Unit")
+        assertContains(helperKt, "invokeAFn: (Imp, A) -> R")
+        assertContains(helperKt, "import io.github.kotlinmania.objc2sample.encode.encodeArgsInvoke")
         assertContains(helperKt, "encodeArgsInvoke")
         assertFalse(helperKt.contains("Unit.invoke("), "Unit trait witness must use encodeArgsInvoke, not Unit.invoke:\n$helperKt")
+        assertContains(msgSendKt, "import io.github.kotlinmania.objc2sample.runtime.Imp")
+        assertContains(msgSendKt, "invokeInnerFn: (Imp, Inner) -> ReturnInner")
+        assertContains(msgSendKt, "ptr.sendMsg(args1, invokeInnerFn)")
+        assertFalse(msgSendKt.contains("(Any?) -> Any?"), "RetainSemantics send_message witness must infer ReturnInner, not Any?:\n$msgSendKt")
     }
 }

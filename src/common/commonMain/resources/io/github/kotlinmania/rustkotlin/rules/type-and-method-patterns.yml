@@ -488,6 +488,7 @@ methodCallPatternRules:
   - { receiver: charsIter, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.enumerate()" }
 
   - { receiver: fmtBuilder, match: "write_str write_char pad write_fmt", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
+  - { receiver: appendable, match: "write_str write_char", arity: 1, noTurbofish: true, replace: "{recv}.append({arg0})" }
 
   - { receiver: any, match: "append_all", arity: 1, noTurbofish: true, replace: "for (item in {arg0}) item.toTokens({recv})" }
   - { receiver: stringOrStrLit, match: "find", arity: 1, noTurbofish: true, argGuard: closureArg0, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }

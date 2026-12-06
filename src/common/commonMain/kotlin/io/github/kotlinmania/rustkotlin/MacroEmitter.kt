@@ -2286,13 +2286,27 @@ private class ExprPathResolutionEmitter(
                     ktFnIdent !in inspector.declaredTypeNames &&
                     isCrossModuleFn
                 ) {
-                    return if ('.' in boundHead) {
-                        val pkgPart = boundHead.substringBeforeLast('.')
-                        val fnPart = boundHead.substringAfterLast('.')
-                        "$pkgPart::$fnPart"
-                    } else {
-                        "::$boundHead"
-                    }
+                    val fnRef =
+                        if ('.' in boundHead) {
+                            val pkgPart = boundHead.substringBeforeLast('.')
+                            val fnPart = boundHead.substringAfterLast('.')
+                            "$pkgPart::$fnPart"
+                        } else {
+                            "::$boundHead"
+                        }
+                    val expectedSamType =
+                        (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType.takeIf { emitter.callArgumentNestingDepth == 0 })
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    val expectedSamSimple = expectedSamType?.headKotlinTypePath()?.substringAfterLast('.')
+                    val isSamFnPtrType =
+                        expectedSamSimple != null &&
+                            (
+                                expectedSamSimple in headerContext.crateFnPtrTypeAliases ||
+                                    emitter.scopedAbiKeysForRenderedType(expectedSamSimple).any { it in headerContext.crateFnPtrTypeAliases } ||
+                                    emitter.inspector.typeAliasTargets[expectedSamSimple]?.let(::unwrapSynType) is SynType.FnPtr
+                            )
+                    return if (isSamFnPtrType) "$expectedSamType($fnRef)" else fnRef
                 }
             }
             val headTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)

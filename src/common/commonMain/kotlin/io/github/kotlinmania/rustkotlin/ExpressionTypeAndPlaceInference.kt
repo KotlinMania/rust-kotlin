@@ -1233,6 +1233,9 @@ private class ExprTypeInferenceEngine(
                 else -> null
             }
         if (ownerKt != null) {
+            emitter.currentTypeParamWitnessCalls[ownerKt to lastRaw]?.let { witnessFn ->
+                resolveLocalCallableReturnType(emitter, selfTypeName, emitter.currentTypedLocals[witnessFn])?.let { return it }
+            }
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
             resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
             resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
