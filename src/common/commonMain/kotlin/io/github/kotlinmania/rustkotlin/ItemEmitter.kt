@@ -197,31 +197,35 @@ internal inline fun <R> KotlinJ2KEmitter.withOwnerSupertraitScope(
     block: () -> R,
 ): R {
     val prevOverrideNames = currentStructOverrideMethodNames
+    val prevOverrideArities = currentStructOverrideMethodArities
     val prevSuperTraitBases = currentAttachedStructSuperTraitBaseNames
     val prevAbstractConstSpecs = currentStructAbstractConstSpecs
     val prevAbstractReceiverlessFns = currentStructAbstractReceiverlessFnNames
     if (clearOverrides) {
         currentStructOverrideMethodNames = emptySet()
+        currentStructOverrideMethodArities = emptySet()
         currentAttachedStructSuperTraitBaseNames = emptySet()
         currentStructAbstractConstSpecs = emptyMap()
         currentStructAbstractReceiverlessFnNames = emptySet()
     } else {
-        val (methodNames, abstractConsts, receiverlessFns) =
+        val specs =
             collectLocalSupertraitMemberSpecs(
                 superTraits,
                 includeReceiverlessMethods = includeReceiverlessMethods,
                 ownerIsPublic = ownerIsPublic,
             )
-        currentStructOverrideMethodNames = methodNames
+        currentStructOverrideMethodNames = specs.methodNames
+        currentStructOverrideMethodArities = specs.methodArities
         currentAttachedStructSuperTraitBaseNames =
             superTraits.mapTo(linkedSetOf()) { it.simpleKotlinTypeName() }
-        currentStructAbstractConstSpecs = abstractConsts
-        currentStructAbstractReceiverlessFnNames = receiverlessFns
+        currentStructAbstractConstSpecs = specs.abstractConstSpecs
+        currentStructAbstractReceiverlessFnNames = specs.abstractReceiverlessFnNames
     }
     return try {
         block()
     } finally {
         currentStructOverrideMethodNames = prevOverrideNames
+        currentStructOverrideMethodArities = prevOverrideArities
         currentAttachedStructSuperTraitBaseNames = prevSuperTraitBases
         currentStructAbstractConstSpecs = prevAbstractConstSpecs
         currentStructAbstractReceiverlessFnNames = prevAbstractReceiverlessFns

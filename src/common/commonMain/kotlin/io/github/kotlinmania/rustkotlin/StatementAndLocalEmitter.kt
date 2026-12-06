@@ -1960,11 +1960,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }
     }
-    if (pat is Pat.Wild || (headerContext.isBatchCrateOutput && diverge == null && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))) {
+    val unwrappedPat = unwrapTransparentPat(pat)
+    if (unwrappedPat is Pat.Wild && diverge == null && explicitLocalAnnotation != null &&
+        explicitLocalAnnotation !in setOf("Unit", "Any", "Any?", "*") &&
+        '*' !in explicitLocalAnnotation
+    ) {
+        return "${indent}run<$explicitLocalAnnotation> { $rhs }"
+    }
+    if (unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && diverge == null && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))) {
         return renderDiscardedLocalInitStmt(initExpr, rhs, indent)
     }
-
-    val unwrappedPat = unwrapTransparentPat(pat)
     if (unwrappedPat is Pat.Struct && diverge == null) {
         return renderStructDestructuringLocal(unwrappedPat, rhs, local.nonDrainingSpan(), indent, selfTypeName)
     }

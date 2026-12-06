@@ -1290,6 +1290,12 @@ internal class CrateSymbolInspector(
         val ownerName = extractSimpleSelfOwnerTypeName(i.selfType, i.generics)
         val implHasTypeParams = i.generics.typeParamIdentNames().isNotEmpty()
         val implConsts = i.generics.kotlinConstParamNames()
+        val isBoundedTraitImpl =
+            i.traitPath != null &&
+                declaresExtraNonImplicitImplTraitBounds(i, Generics()) { path ->
+                    val raw = path.lastIdentText()?.removePrefix("r#") ?: return@declaresExtraNonImplicitImplTraitBounds false
+                    raw == "Sized" || rustTypeIdentToKotlin(raw) in RUST_STD_IMPLICIT_SUPERTRAITS
+                }
 
         fun recordImplFn(implItem: ImplItem.Fn) {
             if (ownerName == null || isDocOnlyCfgAttribute(implItem.attrs)) return
@@ -1310,8 +1316,10 @@ internal class CrateSymbolInspector(
                     pendingImplChecks += i to spec
                 }
             } else {
-                companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
-                companionMethodAritiesByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt to valueArity)
+                if (!isBoundedTraitImpl) {
+                    companionMethodsByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt)
+                    companionMethodAritiesByType.getOrPut(ownerName) { linkedSetOf() }.add(fnKt to valueArity)
+                }
                 val combinedConsts = (implConsts + fnConsts).distinct()
                 if (combinedConsts.isNotEmpty()) {
                     val assocKey = "$ownerName.$fnKt"

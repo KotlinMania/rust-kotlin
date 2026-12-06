@@ -188,6 +188,7 @@ internal data class LocalSupertraitMemberSpecs(
     val methodNames: Set<String>,
     val abstractConstSpecs: Map<String, String>,
     val abstractReceiverlessFnNames: Set<String>,
+    val methodArities: Set<Pair<String, Int>> = emptySet(),
 )
 
 internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
@@ -196,6 +197,7 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
     ownerIsPublic: Boolean = true,
 ): LocalSupertraitMemberSpecs {
     val names = linkedSetOf<String>()
+    val methodArities = linkedSetOf<Pair<String, Int>>()
     val abstractConsts = linkedMapOf<String, String>()
     val abstractReceiverlessFns = linkedSetOf<String>()
     val visitedTraits = hashSetOf<String>()
@@ -203,6 +205,7 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
         if (!visitedTraits.add(baseName)) return
         if (baseName == "Error" && "Error" !in inspector.declaredTraitsByName) {
             names += listOf("source", "description", "cause", "provide")
+            methodArities += listOf("source" to 0, "description" to 0, "cause" to 0, "provide" to 1)
             return
         }
         val traitDecl = lookupDeclaredTraitAst(baseName, traitPath) ?: return
@@ -218,10 +221,15 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
                 }
                 is TraitItem.Fn -> {
                     val fnKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                    val typedArity = tItem.sig.inputs.count { it is FnArg.Typed }
                     if (tItem.sig.inputs.firstOrNull() is FnArg.Receiver) {
                         names += fnKt
+                        methodArities += fnKt to typedArity
                     } else {
-                        if (includeReceiverlessMethods) names += fnKt
+                        if (includeReceiverlessMethods) {
+                            names += fnKt
+                            methodArities += fnKt to typedArity
+                        }
                         abstractReceiverlessFns += fnKt
                     }
                 }
@@ -230,8 +238,15 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
         }
         extractIteratorSupertraitSpec(traitDecl.supertraits.toList(), null)?.let { iterSpec ->
             names += "next"
-            if (iterSpec.hasDoubleEnded) names += "nextBack"
-            if (iterSpec.hasExactSize) names += "len"
+            methodArities += "next" to 0
+            if (iterSpec.hasDoubleEnded) {
+                names += "nextBack"
+                methodArities += "nextBack" to 0
+            }
+            if (iterSpec.hasExactSize) {
+                names += "len"
+                methodArities += "len" to 0
+            }
         }
         for (bound in traitDecl.supertraits) {
             val boundPath = (bound as? TypeParamBound.Trait)?.path ?: continue
@@ -241,7 +256,7 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
         }
     }
     for (st in superTraits) visitTraitByBaseName(st.headKotlinTypePath())
-    return LocalSupertraitMemberSpecs(names, abstractConsts, abstractReceiverlessFns)
+    return LocalSupertraitMemberSpecs(names, abstractConsts, abstractReceiverlessFns, methodArities)
 }
 
 internal fun KotlinJ2KEmitter.collectLocalSupertraitMethodNames(
@@ -1416,8 +1431,38 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
             prevTraitConstParams = prevTraitConstParams,
             members = members,
         )
-        if (companionDefaultMethods.isNotEmpty() && members.none { it.trimStart().startsWith("public companion object") }) {
-            members += "$indent    public companion object {\n${companionDefaultMethods.joinToString("\n\n")}\n$indent    }"
+        val dynCompanionSpecs =
+            if (!isLocalItem) {
+                collectAttachedDynTraitCompanionImplSpecs(
+                    traitName = traitName,
+                    indent = indent,
+                    isLocalItem = isLocalItem,
+                    prevTraitAssoc = prevTraitAssoc,
+                    prevTraitTypeParams = prevTraitTypeParams,
+                    prevTraitConstParams = prevTraitConstParams,
+                )
+            } else {
+                emptyList()
+            }
+        val companionSupers = dynCompanionSpecs.map { it.first }.distinct()
+        val dynCompanionMembers = dynCompanionSpecs.flatMap { it.second }
+        val allCompanionMembers = companionDefaultMethods + dynCompanionMembers
+        if (allCompanionMembers.isNotEmpty() || companionSupers.isNotEmpty()) {
+            val existingCompanionIdx = members.indexOfFirst { it.trimStart().startsWith("public companion object") }
+            val superSuffix = if (companionSupers.isEmpty()) "" else " : ${companionSupers.joinToString(", ")}"
+            if (existingCompanionIdx >= 0) {
+                val existing = members[existingCompanionIdx]
+                val innerExisting =
+                    existing
+                        .substringAfter("public companion object {")
+                        .substringBeforeLast("}")
+                        .trim('\n')
+                val combined = (listOf(innerExisting).filter { it.isNotBlank() } + allCompanionMembers).joinToString("\n\n")
+                members[existingCompanionIdx] = "$indent    public companion object$superSuffix {\n$combined\n$indent    }"
+            } else {
+                val combined = allCompanionMembers.joinToString("\n\n")
+                members += "$indent    public companion object$superSuffix {\n$combined\n$indent    }"
+            }
         }
 
         if (members.isNotEmpty()) {
@@ -2048,6 +2093,125 @@ private fun KotlinJ2KEmitter.filterErasedImplGenerics(
     }
 }
 
+private fun KotlinJ2KEmitter.isAttachedDynTraitCompanionImplFor(
+    impl: Item.Impl,
+    targetTraitName: String? = null,
+): String? {
+    if (itemHasDocOnlyCfg(impl) || !impl.generics.params.isEmpty() || impl.generics.whereClause != null) return null
+    val implTraitPath = impl.traitPath?.path ?: return null
+    val dynObj = unwrapSynType(impl.selfType) as? SynType.TraitObject ?: return null
+    val primaryTraitBounds =
+        dynObj.bounds.toList().filter { b ->
+            when (b) {
+                is TypeParamBound.LifetimeBound -> false
+                is TypeParamBound.Trait -> b.path.lastKotlinTypeName() !in setOf("Send", "Sync", "Unpin")
+                else -> true
+            }
+        }
+    val singleDynTrait = (primaryTraitBounds.singleOrNull() as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: return null
+    val dynTraitKt = singleDynTrait.path.lastKotlinTypeName() ?: return null
+    if (targetTraitName != null && dynTraitKt != targetTraitName) return null
+    if (dynTraitKt !in inspector.declaredTraitsByName) return null
+    if (isImplicitStdlibSupertraitPath(implTraitPath)) return null
+    val superTraitKt = implTraitPath.lastKotlinTypeName() ?: return null
+    val superTraitDecl = lookupDeclaredTraitAst(superTraitKt, implTraitPath) ?: return null
+    if (!superTraitDecl.generics.params.isEmpty() ||
+        isSelfParameterizedTraitName(superTraitKt) ||
+        lookupTraitDefaultlessAssocTypes(superTraitKt, implTraitPath).isNotEmpty()
+    ) {
+        return null
+    }
+    return dynTraitKt
+}
+
+private fun KotlinJ2KEmitter.collectAttachedDynTraitCompanionImplSpecs(
+    traitName: String,
+    indent: String,
+    isLocalItem: Boolean,
+    prevTraitAssoc: Set<String>,
+    prevTraitTypeParams: Set<String>,
+    prevTraitConstParams: Set<String>,
+): List<Pair<String, List<String>>> {
+    val moduleItems = (TranslationSession.sharedModuleFile?.items ?: file.items).toList()
+    val matchingImpls =
+        moduleItems
+            .filterIsInstance<Item.Impl>()
+            .filter { isAttachedDynTraitCompanionImplFor(it, targetTraitName = traitName) == traitName }
+    if (matchingImpls.isEmpty()) return emptyList()
+    val savedTraitAssoc = currentTraitAssocParamNames
+    val savedActiveTypeParams = activeTypeParamNames
+    val savedActiveConstParams = activeConstParamNames
+    return try {
+        currentTraitAssocParamNames = prevTraitAssoc
+        activeTypeParamNames = prevTraitTypeParams
+        activeConstParamNames = prevTraitConstParams
+        matchingImpls.mapNotNull { impl ->
+            val implTraitPath = impl.traitPath?.path ?: return@mapNotNull null
+            val superRendered = renderPathAsType(implTraitPath, selfTypeName = null)
+            val superBase = superRendered.headKotlinTypePath().simpleKotlinTypeName()
+            ensureCrateSubpackageTypeImport(superBase)
+            val superMemberSpecs =
+                collectLocalSupertraitMemberSpecs(
+                    listOf(superRendered),
+                    includeReceiverlessMethods = true,
+                    ownerIsPublic = false,
+                )
+            val compSigs = linkedMapOf<String, Int>()
+            val renderedMembers = mutableListOf<String>()
+            val prevAttachedTrait = currentAttachedImplTraitPath
+            val prevAttachedSelf = currentAttachedImplSelfSynType
+            currentAttachedImplTraitPath = implTraitPath
+            currentAttachedImplSelfSynType = impl.selfType
+            try {
+                withOwnerSupertraitScope(listOf(superRendered), ownerIsPublic = false, includeReceiverlessMethods = true) {
+                    for (implItem in impl.items) {
+                        when (implItem) {
+                            is ImplItem.Const -> {
+                                if (implItemHasDocOnlyCfg(implItem)) continue
+                                val constKt = rustConstIdentToKotlin(implItem.ident.toString())
+                                val isOver = constKt in superMemberSpecs.abstractConstSpecs
+                                renderedMembers +=
+                                    renderImplItemConst(
+                                        item = implItem,
+                                        indent = "$indent        ",
+                                        selfTypeName = traitName,
+                                        scopeSignatures = compSigs,
+                                        isLocalItem = isLocalItem,
+                                        isOverride = isOver,
+                                    )
+                            }
+                            is ImplItem.Fn -> {
+                                if (implItemHasDocOnlyCfg(implItem)) continue
+                                renderedMembers +=
+                                    renderImplItemFn(
+                                        item = implItem,
+                                        indent = "$indent        ",
+                                        selfTypeName = traitName,
+                                        ownerGenerics = null,
+                                        implGenerics = impl.generics,
+                                        scopeSignatures = compSigs,
+                                        asTopLevelExtension = false,
+                                        isCompanionMember = true,
+                                        isLocalItem = isLocalItem,
+                                    )
+                            }
+                            else -> {}
+                        }
+                    }
+                }
+            } finally {
+                currentAttachedImplTraitPath = prevAttachedTrait
+                currentAttachedImplSelfSynType = prevAttachedSelf
+            }
+            superRendered to renderedMembers
+        }
+    } finally {
+        currentTraitAssocParamNames = savedTraitAssoc
+        activeTypeParamNames = savedActiveTypeParams
+        activeConstParamNames = savedActiveConstParams
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     item: Item.Impl,
     indent: String,
@@ -2055,6 +2219,9 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     isLocalItem: Boolean = false,
 ): String {
     if (!isLocalItem && isRedundantAutoTraitDynForwardingImpl(item)) {
+        return ""
+    }
+    if (!isLocalItem && isAttachedDynTraitCompanionImplFor(item) != null) {
         return ""
     }
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()

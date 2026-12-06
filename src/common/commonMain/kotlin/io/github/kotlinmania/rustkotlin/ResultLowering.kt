@@ -1,5 +1,6 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Item
@@ -474,7 +475,13 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
         return if (negate) "!$eq" else eq
     }
     renderNullLiteralEqualityFold(lhs, rhs, negate)?.let { return it }
-    return "$lhs ${if (negate) "!=" else "=="} $rhs"
+    fun needsEqParens(e: Expr): Boolean {
+        val bin = unwrapParenOrGroupExpr(e) as? Expr.Binary ?: return false
+        return bin.op is BinOp.Eq || bin.op is BinOp.Ne
+    }
+    val l = if (needsEqParens(left)) "($lhs)" else lhs
+    val r = if (needsEqParens(right)) "($rhs)" else rhs
+    return "$l ${if (negate) "!=" else "=="} $r"
 }
 
 internal fun renderNullLiteralEqualityFold(

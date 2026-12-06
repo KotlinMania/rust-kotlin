@@ -1459,7 +1459,29 @@ internal fun KotlinJ2KEmitter.inferJointIfBranchResultType(
             inferredErr = payloadTy
         }
     }
-    if (!sawResultVariant || (inferredOk == null && inferredErr == null)) return null
+    if (!sawResultVariant || (inferredOk == null && inferredErr == null)) {
+        if (!sawResultVariant) {
+            fun isNonePathExpr(candidate: Expr): Boolean {
+                val p = (unwrapParenOrGroupExpr(candidate) as? Expr.Path)?.takeIf { it.qself == null } ?: return false
+                val idents = p.path.cleanIdentStrings()
+                return idents == listOf("None") || idents.takeLast(2) == listOf("Option", "None")
+            }
+            if (branchTailExprs.any(::isNonePathExpr)) {
+                val nonNoneTy =
+                    branchTailExprs
+                        .filterNot(::isNonePathExpr)
+                        .firstNotNullOfOrNull { tail ->
+                            inferExprRenderedType(tail, selfTypeName)?.trim()?.takeIf {
+                                it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Unit", "Nothing")
+                            }
+                        }
+                if (nonNoneTy != null) {
+                    return if (nonNoneTy.endsWith("?")) nonNoneTy else "$nonNoneTy?"
+                }
+            }
+        }
+        return null
+    }
     return "${sourceResultName()}<${inferredOk ?: "*"}, ${inferredErr ?: "*"}>"
 }
 

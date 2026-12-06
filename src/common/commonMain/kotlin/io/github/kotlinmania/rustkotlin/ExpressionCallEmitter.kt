@@ -884,8 +884,17 @@ internal class CallLoweringContext(
             } else {
                 null
             }
+        val calleeOwnerSelf =
+            calleeBase
+                .substringBeforeLast('.', "")
+                .trim()
+                .takeIf {
+                    it.isNotEmpty() &&
+                        it.simpleKotlinTypeName().firstOrNull()?.isUpperCase() == true &&
+                        it.simpleKotlinTypeName() != "Self"
+                } ?: selfTypeName
         val derefTargetTy =
-            paramSynTy?.let { emitter.renderType(it, selfTypeName).trim() }
+            paramSynTy?.let { emitter.renderType(it, calleeOwnerSelf).trim() }
                 ?: expectedParamSimpleType
                 ?: stdlibCollectionParamFallback
         val finalCoerced =

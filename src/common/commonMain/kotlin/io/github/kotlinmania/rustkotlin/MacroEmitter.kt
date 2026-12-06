@@ -1892,6 +1892,29 @@ private class ExprPathResolutionEmitter(
         val baseTy = emitter.renderType(qself.ty, selfTypeName)
         if (lastConst != null) {
             emitter.currentTypeParamWitnessCalls[baseTy to lastConst]?.let { return it }
+            val ktConst = rustConstIdentToKotlin(lastConst)
+            val hasEncodeCrate =
+                emitter.resolveCrateSubpackageTargetPkg("Encoding") != null || "Encoding" in inspector.declaredTypeNames
+            if (hasEncodeCrate && ktConst in setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")) {
+                val uq = unwrapSynType(qself.ty)
+                val shouldDelegateEncode =
+                    uq is SynType.Ptr ||
+                        uq is SynType.Reference ||
+                        uq is SynType.Tuple ||
+                        uq is SynType.Array ||
+                        emitter.isFnPtrSamEncodeType(uq) ||
+                        ktConst in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS") ||
+                        (uq is SynType.Path && uq.qself != null && uq.path.lastCleanIdent() == "__Inner") ||
+                        (
+                            uq is SynType.Path &&
+                                uq.qself == null &&
+                                uq.path.lastCleanIdent() in
+                                setOf("AtomicPtr", "Option", "ManuallyDrop", "UnsafeCell", "Cell", "MaybeUninit", "Wrapping")
+                        )
+                if (shouldDelegateEncode) {
+                    return emitter.renderEncodeAssociatedConstExpr(qself.ty, baseTy.headKotlinTypePath(), ktConst, selfTypeName)
+                }
+            }
         }
         val unwrappedPtrQSelf = unwrapSynType(qself.ty) as? SynType.Ptr
         if (unwrappedPtrQSelf != null && lastConst != null && emitter.isScreamingSnakeIdent(lastConst)) {
@@ -2134,6 +2157,22 @@ private class ExprPathResolutionEmitter(
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.str.$ktFn")
             }
             return ktFn
+        }
+        if (!asCallee &&
+            filtered.size == 2 &&
+            filtered[1].arguments is PathArguments.None &&
+            (emitter.resolveCrateSubpackageTargetPkg("Encoding") != null || "Encoding" in inspector.declaredTypeNames)
+        ) {
+            val constKt = rustConstIdentToKotlin(filtered[1].cleanIdent())
+            if (constKt in setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")) {
+                val ownerSeg = filtered[0]
+                val ownerRaw = ownerSeg.cleanIdent()
+                val ownerKt = rustTypeIdentToKotlin(ownerRaw)
+                val ownerSyn = SynType.Path(null, Path.from(ownerSeg))
+                if (ownerRaw == "AtomicPtr" || emitter.isFnPtrSamEncodeType(ownerSyn)) {
+                    return emitter.renderEncodeAssociatedConstExpr(ownerSyn, ownerKt, constKt, selfTypeName)
+                }
+            }
         }
         if (filtered.size == 2 && filtered[0].arguments is PathArguments.None) {
             tryRenderTwoSegmentPrimitiveOrWitness(filtered[0], filtered[1], asCallee)?.let { return it }

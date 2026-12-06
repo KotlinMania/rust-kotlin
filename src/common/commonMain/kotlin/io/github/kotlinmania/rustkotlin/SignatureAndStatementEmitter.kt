@@ -3116,6 +3116,189 @@ internal fun unifyCalleeParamTypeBindings(
     return out
 }
 
+private val TRANSPARENT_ENCODE_WRAPPERS: Set<String> =
+    setOf("Option", "ManuallyDrop", "UnsafeCell", "Cell", "MaybeUninit", "Wrapping")
+
+private val ENCODE_ASSOC_CONST_NAMES: Set<String> =
+    setOf("ENCODING", "ENCODING_REF", "ENCODING_RETURN", "ENCODING_ARGUMENT", "ENCODINGS")
+
+internal fun KotlinJ2KEmitter.registerEncodeConstImport(
+    ownerKt: String,
+    constName: String,
+) {
+    val cleanOwner = ownerKt.headKotlinTypePath().simpleKotlinTypeName()
+    if (cleanOwner.isNotEmpty() &&
+        cleanOwner !in
+        setOf(
+            "Unit",
+            "Boolean",
+            "Byte",
+            "Short",
+            "Int",
+            "Long",
+            "UByte",
+            "UShort",
+            "UInt",
+            "ULong",
+            "Float",
+            "Double",
+            "Char",
+            "String",
+        ) &&
+        cleanOwner !in KOTLIN_STDLIB_SHADOWED_IMPORTS
+    ) {
+        ensureCrateSubpackageTypeImport(cleanOwner)
+    }
+    val resolvedOwner = resolveTypeAliasOwnerName(ownerKt)
+    registerCompanionExtensionImportIfNeeded("$ownerKt.$constName")
+    if (resolvedOwner != ownerKt) {
+        registerCompanionExtensionImportIfNeeded("$resolvedOwner.$constName")
+    }
+    resolveCrateSubpackageTargetPkg(constName)?.let { pkg ->
+        registerCrateSubpackageSymbolImport(constName, pkg, qualifyOnCollision = false)
+    }
+}
+
+internal fun KotlinJ2KEmitter.isFnPtrSamEncodeType(ty: SynType?): Boolean {
+    val u = ty?.let(::unwrapSynType) ?: return false
+    if (u is SynType.FnPtr) return true
+    if (u is SynType.Path && u.qself == null) {
+        val ktName = u.path.lastKotlinTypeName() ?: return false
+        return ktName in headerContext.crateFnPtrInvokeTemplates ||
+            ktName in synthesizedSamDeclarations ||
+            inspector.typeAliasTargets[ktName]?.let(::unwrapSynType) is SynType.FnPtr
+    }
+    return false
+}
+
+internal fun KotlinJ2KEmitter.renderEncodeAssociatedConstExpr(
+    synTy: SynType?,
+    fallbackKt: String,
+    requestedConst: String,
+    selfTypeName: String?,
+): String {
+    fun registerEncodingType() {
+        resolveCrateSubpackageTargetPkg("Encoding")?.let { pkg ->
+            registerCrateSubpackageSymbolImport("Encoding", pkg, qualifyOnCollision = false)
+        }
+    }
+
+    fun renderPointerPointeeEncoding(elemRaw: SynType): String {
+        var elem = unwrapSynType(elemRaw)
+        while (elem is SynType.Path && elem.qself == null && elem.path.lastCleanIdent() in TRANSPARENT_ENCODE_WRAPPERS) {
+            val wrappedInner =
+                elem.path
+                    .lastAngleTypeArgs()
+                    .singleOrNull()
+                    ?.let(::unwrapSynType) ?: break
+            if (wrappedInner is SynType.Ptr || wrappedInner is SynType.Reference) {
+                elem = wrappedInner
+            } else {
+                break
+            }
+        }
+        return when {
+            elem is SynType.Ptr || elem is SynType.Reference -> {
+                registerEncodingType()
+                "Encoding.Pointer(${renderEncodeAssociatedConstExpr(elem, fallbackKt, "ENCODING", selfTypeName)})"
+            }
+            elem is SynType.Path && elem.qself == null && elem.path.lastCleanIdent() == "c_void" -> {
+                registerEncodingType()
+                "Encoding.Pointer(Encoding.Void)"
+            }
+            else -> {
+                val elemKt = renderType(elem, selfTypeName).headKotlinTypePath()
+                registerEncodeConstImport(elemKt, "ENCODING_REF")
+                "$elemKt.ENCODING_REF"
+            }
+        }
+    }
+
+    val u = synTy?.let(::unwrapSynType)
+    return when {
+        u is SynType.Tuple && u.elems.isEmpty() -> {
+            val c =
+                when (requestedConst) {
+                    "ENCODING_RETURN" -> "ENCODING_RETURN"
+                    "ENCODINGS" -> "ENCODINGS"
+                    else -> "ENCODING"
+                }
+            registerEncodeConstImport("Unit", c)
+            "Unit.$c"
+        }
+        requestedConst == "ENCODINGS" && u is SynType.Tuple -> {
+            val encodedElems =
+                u.elems.toList().map { elemSyn ->
+                    val elemKt = renderType(elemSyn, selfTypeName).headKotlinTypePath()
+                    renderEncodeAssociatedConstExpr(elemSyn, elemKt, "ENCODING", selfTypeName)
+                }
+            "listOf(${encodedElems.joinToString(", ")})"
+        }
+        u is SynType.Path && u.qself != null && u.path.lastCleanIdent() == "__Inner" -> {
+            val inner = unwrapSynType(u.qself!!.ty)
+            if (inner is SynType.Path && inner.qself == null && inner.path.lastCleanIdent() == "bool") {
+                registerEncodeConstImport("Bool", "ENCODING")
+                "Bool.ENCODING"
+            } else {
+                renderEncodeAssociatedConstExpr(inner, fallbackKt, requestedConst, selfTypeName)
+            }
+        }
+        u is SynType.Path && u.qself == null && u.path.lastCleanIdent() in TRANSPARENT_ENCODE_WRAPPERS -> {
+            val innerSyn = u.path.lastAngleTypeArgs().singleOrNull()
+            if (innerSyn != null) {
+                renderEncodeAssociatedConstExpr(innerSyn, fallbackKt, requestedConst, selfTypeName)
+            } else {
+                registerEncodeConstImport(fallbackKt, requestedConst)
+                "$fallbackKt.$requestedConst"
+            }
+        }
+        u is SynType.Path && u.qself == null && u.path.lastCleanIdent() == "AtomicPtr" -> {
+            val innerSyn = u.path.lastAngleTypeArgs().singleOrNull()
+            if (innerSyn != null) {
+                registerEncodingType()
+                "Encoding.Atomic(${renderPointerPointeeEncoding(innerSyn)})"
+            } else {
+                registerEncodeConstImport(fallbackKt, requestedConst)
+                "$fallbackKt.$requestedConst"
+            }
+        }
+        u is SynType.Ptr || u is SynType.Reference -> {
+            if (requestedConst == "ENCODING_REF") {
+                registerEncodingType()
+                "Encoding.Pointer(${renderEncodeAssociatedConstExpr(u, fallbackKt, "ENCODING", selfTypeName)})"
+            } else {
+                val elem = if (u is SynType.Ptr) u.elem else (u as SynType.Reference).elem
+                renderPointerPointeeEncoding(elem)
+            }
+        }
+        isFnPtrSamEncodeType(u) -> {
+            registerEncodingType()
+            "Encoding.Pointer(Encoding.Unknown)"
+        }
+        u is SynType.Array -> {
+            registerEncodingType()
+            val lenStr = renderTypedNumericInitializer(u.len, NumericKind.U64, "", selfTypeName)
+            val elemKt = renderType(u.elem, selfTypeName).headKotlinTypePath()
+            "Encoding.Array($lenStr, ${renderEncodeAssociatedConstExpr(u.elem, elemKt, "ENCODING", selfTypeName)})"
+        }
+        requestedConst == "ENCODINGS" -> {
+            val kt = u?.let { renderType(it, selfTypeName).headKotlinTypePath() } ?: fallbackKt
+            if (kt == "Unit") {
+                registerEncodeConstImport("Unit", "ENCODINGS")
+                "Unit.ENCODINGS"
+            } else {
+                "listOf(${renderEncodeAssociatedConstExpr(u, kt, "ENCODING", selfTypeName)})"
+            }
+        }
+        else -> {
+            val kt = u?.let { renderType(it, selfTypeName).headKotlinTypePath() } ?: fallbackKt
+            val c = if (requestedConst in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT") && kt != "Unit") "ENCODING" else requestedConst
+            registerEncodeConstImport(kt, c)
+            "$kt.$c"
+        }
+    }
+}
+
 internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
     calleeSig: Signature,
     calleeBlock: Block?,
@@ -3317,101 +3500,11 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     ) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
-                            fun registerEncodeConstImport(
-                                ownerKt: String,
-                                constName: String,
-                            ) {
-                                val resolvedOwner = resolveTypeAliasOwnerName(ownerKt)
-                                registerCompanionExtensionImportIfNeeded("$ownerKt.$constName")
-                                if (resolvedOwner != ownerKt) {
-                                    registerCompanionExtensionImportIfNeeded("$resolvedOwner.$constName")
-                                }
-                                resolveCrateSubpackageTargetPkg(constName)?.let { pkg ->
-                                    registerCrateSubpackageSymbolImport(constName, pkg, qualifyOnCollision = false)
-                                }
-                            }
-                            fun registerEncodingTypeImport() {
-                                resolveCrateSubpackageTargetPkg("Encoding")?.let { pkg ->
-                                    registerCrateSubpackageSymbolImport("Encoding", pkg, qualifyOnCollision = false)
-                                }
-                            }
-                            fun renderEncodeConstExpr(
-                                synTy: SynType?,
-                                fallbackKt: String,
-                                requestedConst: String,
-                            ): String {
-                                val u = synTy?.let(::unwrapSynType)
-                                return when {
-                                    u is SynType.Tuple && u.elems.isEmpty() -> {
-                                        val c = if (requestedConst == "ENCODING_RETURN") "ENCODING_RETURN" else "ENCODING"
-                                        registerEncodeConstImport("Unit", c)
-                                        "Unit.$c"
-                                    }
-                                    u is SynType.Path && u.qself == null && u.path.lastCleanIdent() == "Option" -> {
-                                        val innerSyn = u.path.lastAngleTypeArgs().singleOrNull()
-                                        if (innerSyn != null) {
-                                            renderEncodeConstExpr(innerSyn, fallbackKt, requestedConst)
-                                        } else {
-                                            registerEncodeConstImport(fallbackKt, requestedConst)
-                                            "$fallbackKt.$requestedConst"
-                                        }
-                                    }
-                                    u is SynType.Ptr || u is SynType.Reference -> {
-                                        val elem = unwrapSynType(if (u is SynType.Ptr) u.elem else (u as SynType.Reference).elem)
-                                        when {
-                                            elem is SynType.Ptr || elem is SynType.Reference -> {
-                                                registerEncodingTypeImport()
-                                                "Encoding.Pointer(${renderEncodeConstExpr(elem, fallbackKt, "ENCODING")})"
-                                            }
-                                            elem is SynType.Path && elem.qself == null && elem.path.lastCleanIdent() == "c_void" -> {
-                                                registerEncodingTypeImport()
-                                                "Encoding.Pointer(Encoding.Void)"
-                                            }
-                                            else -> {
-                                                val elemKt = renderType(elem, selfTypeName).headKotlinTypePath()
-                                                registerEncodeConstImport(elemKt, "ENCODING_REF")
-                                                "$elemKt.ENCODING_REF"
-                                            }
-                                        }
-                                    }
-                                    u is SynType.FnPtr -> {
-                                        registerEncodingTypeImport()
-                                        "Encoding.Pointer(Encoding.Unknown)"
-                                    }
-                                    else -> {
-                                        val kt = u?.let { renderType(it, selfTypeName).headKotlinTypePath() } ?: fallbackKt
-                                        val c = if (requestedConst in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT") && kt != "Unit") "ENCODING" else requestedConst
-                                        registerEncodeConstImport(kt, c)
-                                        "$kt.$c"
-                                    }
-                                }
-                            }
-                            when {
-                                constIdent == "ENCODINGS" -> {
-                                    val unwrappedTarget = targetArgSyn?.let(::unwrapSynType)
-                                    val elems = (unwrappedTarget as? SynType.Tuple)?.elems?.toList().orEmpty()
-                                    when {
-                                        (unwrappedTarget is SynType.Tuple && elems.isEmpty()) || mappedKt == "Unit" -> {
-                                            registerEncodeConstImport("Unit", constIdent)
-                                            "Unit.$constIdent"
-                                        }
-                                        unwrappedTarget is SynType.Tuple -> {
-                                            val encodedElems =
-                                                elems.map { elemSyn ->
-                                                    val elemKt = renderType(elemSyn, selfTypeName).headKotlinTypePath()
-                                                    renderEncodeConstExpr(elemSyn, elemKt, "ENCODING")
-                                                }
-                                            "listOf(${encodedElems.joinToString(", ")})"
-                                        }
-                                        else -> "listOf(${renderEncodeConstExpr(targetArgSyn, mappedKt, "ENCODING")})"
-                                    }
-                                }
-                                constIdent in setOf("ENCODING", "ENCODING_RETURN", "ENCODING_ARGUMENT") ->
-                                    renderEncodeConstExpr(targetArgSyn, mappedKt, constIdent)
-                                else -> {
-                                    registerEncodeConstImport(mappedKt, constIdent)
-                                    "$mappedKt.$constIdent"
-                                }
+                            if (constIdent in ENCODE_ASSOC_CONST_NAMES) {
+                                renderEncodeAssociatedConstExpr(targetArgSyn, mappedKt, constIdent, selfTypeName)
+                            } else {
+                                registerEncodeConstImport(mappedKt, constIdent)
+                                "$mappedKt.$constIdent"
                             }
                         } else if (ws.rawMethodName == "try_from") {
                             val fnParamsStr =
@@ -4486,7 +4579,14 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             !selfTypeName.isNullOrBlank() &&
             (hasReceiver || currentAttachedImplIsObjectOwner) &&
             (
-                effectiveFnName in currentStructOverrideMethodNames ||
+                (
+                    effectiveFnName in currentStructOverrideMethodNames &&
+                        (
+                            attachedTraitBase != null ||
+                                currentStructOverrideMethodArities.isEmpty() ||
+                                (effectiveFnName to inputs.count { it is FnArg.Typed }) in currentStructOverrideMethodArities
+                        )
+                ) ||
                     (
                         hasReceiver &&
                             attachedTraitBase != null &&

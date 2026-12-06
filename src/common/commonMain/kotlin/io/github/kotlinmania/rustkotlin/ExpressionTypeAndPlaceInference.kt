@@ -1062,7 +1062,7 @@ private class ExprTypeInferenceEngine(
                         .substituteCallReturnType(
                             sig = resolvedSpec.sig,
                             implGenerics = resolvedSpec.implGenerics,
-                            implSelfType = resolvedSpec.implSelfType,
+                            implSelfType = qself.ty,
                             explicitTypeArgs = explicitTypeArgs,
                             callArgs = expr.args.toList(),
                             selfTypeName = selfTypeName,
@@ -3370,7 +3370,10 @@ internal fun replaceSelfSynTypeInSig(
                             }
                         },
                     )
-                ty.copy(path = Path(ty.path.leadingColon, updatedSegs))
+                ty.copy(
+                    qself = ty.qself?.let { qs -> qs.copy(ty = replaceSelfSynTypeInSig(qs.ty, replacement)) },
+                    path = Path(ty.path.leadingColon, updatedSegs),
+                )
             }
         else -> ty
     }
@@ -3431,6 +3434,17 @@ internal fun KotlinJ2KEmitter.substituteCallReturnType(
                     val tpKt = rustTypeIdentToKotlin(pIdent)
                     if (tpKt in tpSet) {
                         if (tpKt !in subst) subst[tpKt] = argRenderedRaw.trim()
+                        return
+                    }
+                }
+                if (u.path.segments.size == 2 && pArgs.isEmpty()) {
+                    val firstSeg =
+                        u.path.segments
+                            .first()
+                            ?.cleanIdent()
+                    val firstKt = firstSeg?.let(::rustTypeIdentToKotlin)
+                    if (firstKt != null && firstKt in tpSet && baseRendered == firstKt) {
+                        if (firstKt !in subst) subst[firstKt] = argRenderedRaw.trim()
                         return
                     }
                 }
