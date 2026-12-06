@@ -202,10 +202,8 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
     val nonUnitArgs = rawArgs.filter { !(it is Expr.Tuple && it.elems.isEmpty()) }
     if (variant == "Ok" &&
         nonUnitArgs.isEmpty() &&
-        (
-            currentEnclosingReturnRenderedType == "Unit" ||
-                (currentEnclosingReturnsFmtResult && currentEnclosingReturnRenderedType == null && currentExpectedParseTargetType == null)
-        )
+        currentEnclosingReturnsFmtResult &&
+        currentExpectedParseTargetType == null
     ) {
         return "Unit"
     }

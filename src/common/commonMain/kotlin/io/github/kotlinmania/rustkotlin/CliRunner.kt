@@ -984,6 +984,12 @@ private fun executeTranslate(
         }
     val partitionPlansByRoot = linkedMapOf<String, CrateCfgPartitionPlan>()
     val disabledByRoot = mutableMapOf<String, Set<String>>()
+    val disabledWithTestByRoot = mutableMapOf<String, Set<String>>()
+    val testEnabledBaseProfile =
+        parsed.cfgTargetProfile.copy(
+            enabledCfgFlags = parsed.cfgTargetProfile.enabledCfgFlags + "test",
+            disabledCfgFlags = parsed.cfgTargetProfile.disabledCfgFlags - "test",
+        )
     if (parsed.recursive && discovered.size > 1) {
         for ((discRoot, entriesInRoot) in discovered.groupBy { it.discoveryRoot }) {
             if (discRoot == null) continue
@@ -1007,8 +1013,15 @@ private fun executeTranslate(
                     cfgProfile = baseCfgProfile,
                     skipCfgTest = !allTestInputs,
                 )
+            disabledWithTestByRoot[discRoot] =
+                collectCfgDisabledChildModuleRelPrefixes(
+                    sourcesByRelPath = relTextMap,
+                    cfgProfile = testEnabledBaseProfile,
+                    skipCfgTest = false,
+                )
         }
     }
+    val cfgTestOnlyEntryPaths = linkedSetOf<String>()
     val filteredDiscovered =
         if (parsed.recursive && discovered.size > 1) {
             discovered.filterNot { ent ->
@@ -1024,8 +1037,16 @@ private fun executeTranslate(
                         partition is CfgSourcePartition.TargetSourceSet -> false
                     isUnsupportedTargetRustRelPath(relPath, baseCfgProfile) -> true
                     discRoot != null -> {
-                        val disabledSet = disabledByRoot[discRoot].orEmpty()
-                        disabledSet.isNotEmpty() && isRelPathUnderDisabledModulePrefix(relPath, disabledSet)
+                        val disabledMain = disabledByRoot[discRoot].orEmpty()
+                        val disabledTest = disabledWithTestByRoot[discRoot].orEmpty()
+                        val isDisabledInMain = disabledMain.isNotEmpty() && isRelPathUnderDisabledModulePrefix(relPath, disabledMain)
+                        val isDisabledWithTest = disabledTest.isNotEmpty() && isRelPathUnderDisabledModulePrefix(relPath, disabledTest)
+                        if (isDisabledInMain && !isDisabledWithTest && !allTestInputs && isProjectRootTarget && !parsed.toStdout) {
+                            cfgTestOnlyEntryPaths += ent.inputPath
+                            false
+                        } else {
+                            isDisabledInMain
+                        }
                     }
                     else -> false
                 }
@@ -1043,8 +1064,7 @@ private fun executeTranslate(
         } else {
             null
         }
-    var cachedMetadataKey: String? = null
-    var cachedMetadata = CrateRawAbiMetadata()
+    val cachedMetadataByKey = mutableMapOf<String, CrateRawAbiMetadata>()
     val artifactWriter =
         CliArtifactWriter(
             parsed = parsed,
@@ -1065,7 +1085,7 @@ private fun executeTranslate(
         cfgProfile: CfgTargetProfile,
     ): CrateRawAbiMetadata {
         val metaKey = "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile"
-        if (metaKey == cachedMetadataKey) return cachedMetadata
+        cachedMetadataByKey[metaKey]?.let { return it }
         val prevCfg = TranslationSession.cfgTargetProfile
         val prevRaw = TranslationSession.rawAbiMode
         val prevFinal = TranslationSession.finalStructs
@@ -1081,8 +1101,7 @@ private fun executeTranslate(
                 TranslationSession.finalStructs = prevFinal
             }
         if (metadataRoot != null) {
-            cachedMetadataKey = metaKey
-            cachedMetadata = resolved
+            cachedMetadataByKey[metaKey] = resolved
         }
         return resolved
     }
@@ -1090,16 +1109,17 @@ private fun executeTranslate(
     fun translateDiscoveredEntry(entry: DiscoveredRustInput) {
         val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
         val isModRoot = isRustModuleRootFileName(rustFileName)
+        val isCfgTestOnlyEntry = entry.inputPath in cfgTestOnlyEntryPaths
         val probeProps =
             resolveRustKotlinProperties(parsed.classicOutputPath ?: parsed.outputTarget)
                 ?: resolveRustKotlinProperties(entry.inputPath)
         val rawAbiMode = probeProps?.rawAbi == true
         val finalStructs = probeProps?.finalStructs == true
         val entryDirective =
-            if (isModRoot) {
-                "none"
-            } else {
-                inferPortLintDirectiveFromPaths(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
+            when {
+                isModRoot -> "none"
+                isCfgTestOnlyEntry -> "tests"
+                else -> inferPortLintDirectiveFromPaths(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
             }
         val partitionPlan = entry.discoveryRoot?.let { partitionPlansByRoot[it] }
         val entryPartition =
@@ -1350,7 +1370,7 @@ private fun executeTranslate(
                     ?.let { KotlinNamingPolicy.Default.toTypeIdentifier(it, allowRawAbi = false) }
 
         fun emitInlineTestsIfPresent() {
-            if (parsed.toStdout || entryDirective == "tests") return
+            if (parsed.toStdout || entryDirective == "tests" || isCfgTestOnlyEntry) return
             val siblingTestDir = resolveSiblingCommonTestDir(outputPath, entryPartition) ?: return
             val normalizedInput = entry.inputPath.replace('\\', '/')
             val testStem = normalizedInput.substringAfterLast('/').substringBeforeLast('.')
@@ -1361,15 +1381,27 @@ private fun executeTranslate(
                 } else {
                     KotlinNamingPolicy.Default.toTypeIdentifier(testStem, allowRawAbi = false) + "InlineTests"
                 }
+            val testEntryCfgProfile =
+                entryCfgProfile.copy(
+                    enabledCfgFlags = entryCfgProfile.enabledCfgFlags + "test",
+                    disabledCfgFlags = entryCfgProfile.disabledCfgFlags - "test",
+                )
+            val testCrateMetadata =
+                if (metadataRoot != null || rawAbiMode || finalStructs || dirOutputMode) {
+                    obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, testEntryCfgProfile)
+                } else {
+                    crateMetadata
+                }
+            val baseInlineHeader = headerContext.withCrateMetadata(testCrateMetadata)
             val inlineHeader =
                 if (isModRoot) {
-                    headerContext.copy(
+                    baseInlineHeader.copy(
                         portLintDirective = "none",
                         portLintSourcePath = null,
                         testClassName = baseSuiteName,
                     )
                 } else {
-                    headerContext.copy(testClassName = baseSuiteName)
+                    baseInlineHeader.copy(testClassName = baseSuiteName)
                 }
             val inlineTests = renderInlineRustTests(source, inlineHeader) ?: return
             val testPath = "$siblingTestDir/$baseSuiteName.kt"

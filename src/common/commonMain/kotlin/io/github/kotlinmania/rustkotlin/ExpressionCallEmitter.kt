@@ -598,6 +598,26 @@ internal class CallLoweringContext(
             } else {
                 null
             }
+        val containerNewInnerTarget =
+            if (argIdx == 0 && rawCallSegs.lastOrNull() == "new" && callExpectedResultTy != null) {
+                val cleanTarget = callExpectedResultTy.removeSuffix("?").trim()
+                val parsedTarget = cleanTarget.asKotlinRenderedType()
+                val targetOwner = parsedTarget?.headPath?.simpleKotlinTypeName()
+                val calleeOwner = if (rawCallSegs.size >= 2) rawCallSegs[rawCallSegs.size - 2] else null
+                if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
+                    (calleeOwner == null || calleeOwner == targetOwner)
+                ) {
+                    parsedTarget
+                        ?.typeArgs
+                        ?.singleOrNull()
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && it != "*" }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
         val paramParseTarget =
             resolveExplicitParamParseTarget(paramSynTy, unwrappedArg, rawCallSegs, isTransmuteOrConversionArg)
                 ?: emitter.resolveCallArgExpectedCollectionOrArrayType(
@@ -608,6 +628,7 @@ internal class CallLoweringContext(
                 )
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)
                 ?: primBinaryOpTarget
+                ?: containerNewInnerTarget
         emitter.currentExpectedParseTargetType = paramParseTarget
         val closureExpectation =
             if (unwrappedArg is Expr.Closure) {
@@ -1702,8 +1723,7 @@ private object OptionAndResultCtorCallRule : CalleeDispatchRule() {
         }
         if ((callee == "Ok" || callee.endsWith(".Ok")) && ctx.rawArgs.size == 1 && args.isEmpty()) {
             val returnsUnit =
-                emitter.currentEnclosingReturnRenderedType == "Unit" ||
-                    (emitter.currentEnclosingReturnsFmtResult && emitter.currentEnclosingReturnRenderedType == null && emitter.currentExpectedParseTargetType == null)
+                emitter.currentEnclosingReturnsFmtResult && emitter.currentExpectedParseTargetType == null
             return if (returnsUnit) "Unit" else "$callee(Unit)"
         }
         return null

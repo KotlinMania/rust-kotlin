@@ -565,8 +565,18 @@ private object InlineHostMacroRule : BuiltinMacroCallRule("cpp", "c", "inline_c"
     }
 }
 
+private object StaticAssertionsMacroRule : BuiltinMacroCallRule(
+    "assert_impl_all",
+    "assert_not_impl_any",
+    "assert_impl_any",
+    "assert_impl_one",
+) {
+    override fun render(ctx: MacroInvocationContext): String = ""
+}
+
 private val BUILTIN_MACRO_CALL_RULES: List<BuiltinMacroCallRule> =
     listOf(
+        StaticAssertionsMacroRule,
         VecMacroRule,
         EqualityAssertMacroRule,
         CompileTimeTextMacroRule,

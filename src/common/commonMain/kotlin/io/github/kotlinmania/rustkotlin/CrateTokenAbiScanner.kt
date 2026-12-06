@@ -513,6 +513,7 @@ private class CrateAbiSessionScanner(
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
 
     private val cfgProfile = TranslationSession.cfgTargetProfile
+    private val skipCfgTestMods = "test" in cfgProfile.disabledCfgFlags || "test" !in cfgProfile.enabledCfgFlags
     private val ptrWidth = cfgProfile.pointerWidth
     private val isWindows =
         cfgProfile.targetOs == "windows" ||
@@ -1335,7 +1336,7 @@ private class CrateAbiSessionScanner(
                     }
                     is Item.Mod -> {
                         val content = item.content
-                        if (content is ModContent.Inline && !hasCfgTestModAttribute(item.attrs)) {
+                        if (content is ModContent.Inline && !(skipCfgTestMods && hasCfgTestModAttribute(item.attrs))) {
                             val modKt = rustModuleIdentToKotlin(item.ident.cleanIdent().replace('-', '_'))
                             val childSubpkg =
                                 if (item in splitMods && modKt.isNotEmpty()) {
@@ -1835,7 +1836,7 @@ private class CrateAbiSessionScanner(
                     }
                     is Item.Mod -> {
                         val content = item.content
-                        if (content is ModContent.Inline && !hasCfgTestModAttribute(item.attrs)) {
+                        if (content is ModContent.Inline && !(skipCfgTestMods && hasCfgTestModAttribute(item.attrs))) {
                             val modKt = rustModuleIdentToKotlin(item.ident.cleanIdent().replace('-', '_'))
                             val childSubpkg =
                                 if (item in splitMods && modKt.isNotEmpty()) {
@@ -2046,7 +2047,7 @@ private class CrateAbiSessionScanner(
                     }
                     is Item.Mod -> {
                         val content = item.content
-                        if (content is ModContent.Inline && !hasCfgTestModAttribute(item.attrs)) {
+                        if (content is ModContent.Inline && !(skipCfgTestMods && hasCfgTestModAttribute(item.attrs))) {
                             val modKt = rustModuleIdentToKotlin(item.ident.cleanIdent().replace('-', '_'))
                             val childSubpkg =
                                 if (item in splitInlineMods && modKt.isNotEmpty()) {
@@ -2318,7 +2319,7 @@ private class CrateAbiSessionScanner(
                         sameFileTraitNames += KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
                     is Item.Mod -> {
                         val content = i.content
-                        if (content is ModContent.Inline && !hasCfgTestModAttribute(i.attrs)) {
+                        if (content is ModContent.Inline && !(skipCfgTestMods && hasCfgTestModAttribute(i.attrs))) {
                             content.items.forEach(::visitItem)
                         }
                     }
@@ -2330,7 +2331,7 @@ private class CrateAbiSessionScanner(
                 is Item.Trait -> inspectTraitItem(i)
                 is Item.Mod -> {
                     val content = i.content
-                    if (content is ModContent.Inline && !hasCfgTestModAttribute(i.attrs)) {
+                    if (content is ModContent.Inline && !(skipCfgTestMods && hasCfgTestModAttribute(i.attrs))) {
                         val rawMod = i.ident.cleanIdent()
                         val modKt = rustModuleIdentToKotlin(rawMod.replace('-', '_'))
                         val prevSub = currentSubpkg

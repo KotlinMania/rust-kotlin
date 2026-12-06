@@ -20,14 +20,20 @@ private fun collectCleanScannerUseLeaves(
     }
 }
 
+private fun shouldSkipCfgTestItemsInSession(): Boolean {
+    val profile = TranslationSession.cfgTargetProfile
+    return "test" in profile.disabledCfgFlags || "test" !in profile.enabledCfgFlags
+}
+
 private fun isPureUseInlineScannerMod(modItem: Item.Mod): Boolean {
     val content = modItem.content as? ModContent.Inline ?: return false
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     for (sub in content.items) {
         if (itemHasDocOnlyCfg(sub)) continue
         when (sub) {
             is Item.Use -> {}
             is Item.Mod -> {
-                if (hasCfgTestModAttribute(sub.attrs) || !isPureUseInlineScannerMod(sub)) return false
+                if ((skipCfgTest && hasCfgTestModAttribute(sub.attrs)) || !isPureUseInlineScannerMod(sub)) return false
             }
             else -> return false
         }
@@ -40,11 +46,12 @@ private fun collectInlineScannerModUseLeaves(
     out: MutableList<Pair<List<String>, String?>>,
 ) {
     val content = modItem.content as? ModContent.Inline ?: return
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     for (sub in content.items) {
         if (itemHasDocOnlyCfg(sub)) continue
         when (sub) {
             is Item.Use -> collectCleanScannerUseLeaves(sub.tree, out)
-            is Item.Mod -> if (!hasCfgTestModAttribute(sub.attrs)) collectInlineScannerModUseLeaves(sub, out)
+            is Item.Mod -> if (!(skipCfgTest && hasCfgTestModAttribute(sub.attrs))) collectInlineScannerModUseLeaves(sub, out)
             else -> {}
         }
     }
@@ -69,9 +76,10 @@ internal fun scanRootAliasesAndExternalReexports(
 
     val externCrateAliases = linkedMapOf<String, String>()
     val externalCrateNames = linkedSetOf("core", "alloc", "std", "proc_macro")
+    val skipCfgTest = shouldSkipCfgTestItemsInSession()
     val activeRootItems =
         recognized.file.items.filterNot { item ->
-            itemHasDocOnlyCfg(item) || (item is Item.Mod && hasCfgTestModAttribute(item.attrs))
+            itemHasDocOnlyCfg(item) || (skipCfgTest && item is Item.Mod && hasCfgTestModAttribute(item.attrs))
         }
 
     var pointsToRootModRs = false
@@ -188,7 +196,7 @@ internal fun scanRootAliasesAndExternalReexports(
         recognizedModRs
             ?.file
             ?.items
-            ?.filterNot { itemHasDocOnlyCfg(it) || (it is Item.Mod && hasCfgTestModAttribute(it.attrs)) }
+            ?.filterNot { itemHasDocOnlyCfg(it) || (skipCfgTest && it is Item.Mod && hasCfgTestModAttribute(it.attrs)) }
             ?.forEach { item ->
                 if (item is Item.Mod && item.content is ModContent.Inline) {
                     inspectPureUseInlineMod(item)
@@ -393,7 +401,7 @@ private fun partitionCfgIfBranchBodies(innerTrees: List<TokenTree>): List<Pair<L
 private class ScannerAttrGroupInspector(
     private val attrGroups: List<List<TokenTree>>,
 ) {
-    fun hasSkippedAttrs(skipCfgTest: Boolean = true): Boolean {
+    fun hasSkippedAttrs(skipCfgTest: Boolean = shouldSkipCfgTestItemsInSession()): Boolean {
         for (attrTokens in attrGroups) {
             val cursor = RustTokenCursor(attrTokens)
             val innerGrp = if (cursor.size == 2 && cursor.identAt(0) == "cfg") cursor.groupAt(1, Delimiter.Parenthesis) else null

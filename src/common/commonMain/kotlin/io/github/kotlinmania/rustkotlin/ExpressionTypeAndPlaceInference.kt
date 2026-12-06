@@ -628,7 +628,7 @@ private class ExprTypeInferenceEngine(
             is Expr.MethodCall -> inferMethodCallType(expr)
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
-            is Expr.If -> inferBlockTailType(expr.thenBranch.stmts)
+            is Expr.If -> emitter.inferJointIfBranchResultType(expr, selfTypeName) ?: inferBlockTailType(expr.thenBranch.stmts)
             is Expr.Loop -> inferLoopBreakValueType(expr.body)
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
@@ -1699,7 +1699,33 @@ private class ExprTypeInferenceEngine(
                     recvTy
                 }
             }
-            else -> inferDeclaredOrCrateMethodReturn(expr, rawMethod, lazyRecvType ?: return null)
+            else -> {
+                if (expr.turbofish == null && expr.args.isEmpty()) {
+                    val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+                    val recvHead = parsedRecv?.headPath?.simpleKotlinTypeName()
+                    val singleArg =
+                        parsedRecv
+                            ?.typeArgs
+                            ?.singleOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    when {
+                        rawMethod == "get" && recvHead in setOf("SyncUnsafeCell", "UnsafeCell") && singleArg != null ->
+                            return registerCorePtrType(isMut = true, pointee = singleArg)
+                        rawMethod in setOf("read", "read_unaligned", "read_volatile") ->
+                            rawPointerPointeeType(lazyRecvType)?.trim()?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }?.let { return it }
+                        rawMethod == "lock" && recvHead == "Mutex" && singleArg != null ->
+                            return "MutexGuard<$singleArg>"
+                        rawMethod in setOf("read", "try_read") && recvHead == "RwLock" && singleArg != null ->
+                            return "RwLockReadGuard<$singleArg>"
+                        rawMethod in setOf("write", "try_write") && recvHead == "RwLock" && singleArg != null ->
+                            return "RwLockWriteGuard<$singleArg>"
+                        rawMethod in setOf("assume_init", "assume_init_read") && recvHead == "MaybeUninit" && singleArg != null ->
+                            return singleArg
+                    }
+                }
+                inferDeclaredOrCrateMethodReturn(expr, rawMethod, lazyRecvType ?: return null)
+            }
         }
     }
 
@@ -2237,7 +2263,16 @@ internal fun KotlinJ2KEmitter.mutableReferenceProjection(
 internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? {
     val parsed = rendered.asKotlinRenderedType()?.takeIf { !it.isNullable } ?: return null
     parsed.singleArgOf("MaybeUninit")?.let { return it }
-    val elem = parsed.singleArgOf("List") ?: parsed.singleArgOf("MutableList") ?: return null
+    val elem =
+        parsed.singleArgOf("List")
+            ?: parsed.singleArgOf("MutableList")
+            ?: parsed.singleArgOf("SyncUnsafeCell")
+            ?: parsed.singleArgOf("UnsafeCell")
+            ?: parsed.singleArgOf("Cell")
+            ?: parsed.singleArgOf("RefCell")
+            ?: parsed.singleArgOf("Mutex")
+            ?: parsed.singleArgOf("RwLock")
+            ?: return null
     return elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit")
 }
 

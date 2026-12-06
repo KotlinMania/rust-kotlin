@@ -1372,33 +1372,119 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         val elseSuffix = renderElseBranchSuffix(expr, indent, selfTypeName)
         return "if ($patHeader) $thenBlock$elseSuffix"
     }
-    val condText = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
-    val postCondSmartCast = currentSmartCastNonNullLocals
-    val nullChecked = extractNullCheckedIdent(condText)
-    if (nullChecked != null && !nullChecked.second) {
-        currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
-    }
-    val thenText =
-        try {
-            renderBlock(expr.thenBranch, indent, selfTypeName)
-        } finally {
-            currentSmartCastNonNullLocals = postCondSmartCast
+    val savedParseTargetBeforeIf = currentExpectedParseTargetType
+    val jointIfResultTarget =
+        if (savedParseTargetBeforeIf == null && expr.elseBranch != null && usesTaggedCoreResult()) {
+            inferJointIfBranchResultType(expr, selfTypeName)
+        } else {
+            null
         }
-    if (nullChecked != null && nullChecked.second) {
-        currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
+    if (jointIfResultTarget != null) {
+        currentExpectedParseTargetType = jointIfResultTarget
     }
-    val elseSuffix =
-        try {
-            renderElseBranchSuffix(expr, indent, selfTypeName)
-        } finally {
-            currentSmartCastNonNullLocals =
-                if (nullChecked != null && nullChecked.second && expr.elseBranch == null && blockAlwaysDiverges(expr.thenBranch)) {
-                    postCondSmartCast + nullChecked.first
-                } else {
-                    postCondSmartCast
+    return try {
+        val condText = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
+        val postCondSmartCast = currentSmartCastNonNullLocals
+        val nullChecked = extractNullCheckedIdent(condText)
+        if (nullChecked != null && !nullChecked.second) {
+            currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
+        }
+        val thenText =
+            try {
+                renderBlock(expr.thenBranch, indent, selfTypeName)
+            } finally {
+                currentSmartCastNonNullLocals = postCondSmartCast
+            }
+        if (nullChecked != null && nullChecked.second) {
+            currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
+        }
+        val elseSuffix =
+            try {
+                renderElseBranchSuffix(expr, indent, selfTypeName)
+            } finally {
+                currentSmartCastNonNullLocals =
+                    if (nullChecked != null && nullChecked.second && expr.elseBranch == null && blockAlwaysDiverges(expr.thenBranch)) {
+                        postCondSmartCast + nullChecked.first
+                    } else {
+                        postCondSmartCast
+                    }
+            }
+        "if ($condText) $thenText$elseSuffix"
+    } finally {
+        currentExpectedParseTargetType = savedParseTargetBeforeIf
+    }
+}
+
+internal fun KotlinJ2KEmitter.inferJointIfBranchResultType(
+    expr: Expr.If,
+    selfTypeName: String?,
+): String? {
+    val branchTailExprs = mutableListOf<Expr>()
+    fun collectBranchTails(e: Expr?) {
+        when (val u = e?.let(::unwrapParenOrGroupExpr)) {
+            is Expr.If -> {
+                collectBranchTailsFromBlock(u.thenBranch, branchTailExprs)
+                u.elseBranch?.expr?.let(::collectBranchTails)
+            }
+            is Expr.BlockExpr -> collectBranchTailsFromBlock(u.block, branchTailExprs)
+            null -> {}
+            else -> branchTailExprs += u
+        }
+    }
+    collectBranchTails(expr)
+    if (branchTailExprs.isEmpty()) return null
+    var inferredOk: String? = null
+    var inferredErr: String? = null
+    var sawResultVariant = false
+    for (tail in branchTailExprs) {
+        if (!isSourceResultConstructor(tail)) continue
+        val call = unwrapParenOrGroupExpr(tail) as? Expr.Call ?: continue
+        val path = (unwrapParenOrGroupExpr(call.func) as? Expr.Path)?.takeIf { it.qself == null }?.path ?: continue
+        val variant =
+            path.segments
+                .toList()
+                .lastOrNull()
+                ?.ident
+                ?.toString() ?: continue
+        sawResultVariant = true
+        val rawArg = call.args.toList().singleOrNull()
+        val payloadTy =
+            when {
+                rawArg == null || (rawArg is Expr.Tuple && rawArg.elems.isEmpty()) -> "Unit"
+                else -> inferExprRenderedType(rawArg, selfTypeName)?.takeUnless { it == "Any?" || it == "*" }
+            }
+        if (variant == "Ok" && inferredOk == null && payloadTy != null) {
+            inferredOk = payloadTy
+        } else if (variant == "Err" && inferredErr == null && payloadTy != null) {
+            inferredErr = payloadTy
+        }
+    }
+    if (!sawResultVariant || (inferredOk == null && inferredErr == null)) return null
+    return "${sourceResultName()}<${inferredOk ?: "*"}, ${inferredErr ?: "*"}>"
+}
+
+private fun collectBranchTailsFromBlock(
+    block: Block,
+    out: MutableList<Expr>,
+) {
+    val tailStmt = block.stmts.lastOrNull { it !is Stmt.ItemStmt } as? Stmt.ExprStmt ?: return
+    if (tailStmt.semiToken != null) return
+    val tail = tailStmt.expr
+    if (tail is Expr.If) {
+        collectBranchTailsFromBlock(tail.thenBranch, out)
+        tail.elseBranch?.expr?.let { elseExpr ->
+            when (elseExpr) {
+                is Expr.BlockExpr -> collectBranchTailsFromBlock(elseExpr.block, out)
+                is Expr.If -> {
+                    collectBranchTailsFromBlock(elseExpr.thenBranch, out)
+                    elseExpr.elseBranch?.expr?.let { out += it }
                 }
+                else -> out += elseExpr
+            }
         }
-    return "if ($condText) $thenText$elseSuffix"
+    } else {
+        out += tail
+    }
 }
 
 internal fun KotlinJ2KEmitter.extractNullCheckedIdent(condText: String): Pair<String, Boolean>? {

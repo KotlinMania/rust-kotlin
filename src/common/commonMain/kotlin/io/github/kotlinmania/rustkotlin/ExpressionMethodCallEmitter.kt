@@ -1080,8 +1080,31 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
         }
         var cachedLayout: String? = null
         val renderedArgs = arrayOfNulls<String>(nonUnitArgs.size)
-        fun rawArgAt(idx: Int): String =
-            renderedArgs[idx] ?: emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName).also { renderedArgs[idx] = it }
+        val writeArgExpectedPointee =
+            if (rawMethod in setOf("write", "write_unaligned", "write_volatile") &&
+                sourcePointee.isNotEmpty() &&
+                sourcePointee != "*" &&
+                sourcePointee != "CVoid"
+            ) {
+                sourcePointee
+            } else {
+                null
+            }
+        fun rawArgAt(idx: Int): String {
+            renderedArgs[idx]?.let { return it }
+            val savedTarget = emitter.currentExpectedParseTargetType
+            val rendered =
+                try {
+                    if (idx == 0 && writeArgExpectedPointee != null) {
+                        emitter.currentExpectedParseTargetType = writeArgExpectedPointee
+                    }
+                    emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName)
+                } finally {
+                    emitter.currentExpectedParseTargetType = savedTarget
+                }
+            renderedArgs[idx] = rendered
+            return rendered
+        }
         return ptrRule.action.render(
             rawAbi = emitter.headerContext.rawAbiMode,
             onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
@@ -2181,6 +2204,41 @@ private object WriteMacroUnwrapMethodRule : MethodLoweringRule() {
     }
 }
 
+private object MutexGuardUnwrapMethodRule : MethodLoweringRule() {
+    private val GUARD_OWNERS = wordSet("MutexGuard RwLockReadGuard RwLockWriteGuard")
+
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        if (ctx.typeArgs.isNotEmpty()) return null
+        val isUnwrap =
+            (ctx.rawMethod in setOf("unwrap", "unwrap_unchecked") && ctx.renderedValueArgs.isEmpty()) ||
+                (ctx.rawMethod == "expect" && ctx.renderedValueArgs.size == 1)
+        if (!isUnwrap) return null
+        val recvHead =
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
+        if (recvHead in GUARD_OWNERS) return ctx.receiver
+        val recvCall = ctx.emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.MethodCall ?: return null
+        if (recvCall.args.isEmpty() && recvCall.turbofish == null) {
+            val recvMethod = recvCall.method.toString().removePrefix("r#")
+            val innerHead =
+                ctx.emitter
+                    .inferExprRenderedType(recvCall.receiver, ctx.selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val matchesLock =
+                (recvMethod == "lock" && innerHead == "Mutex") ||
+                    (recvMethod in setOf("read", "write", "try_read", "try_write") && innerHead == "RwLock")
+            if (matchesLock) return ctx.receiver
+        }
+        return null
+    }
+}
+
 private object TypeParamWitnessMethodDispatchRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.typeArgs.isNotEmpty() || ctx.emitter.currentTypeParamWitnessCalls.isEmpty()) return null
@@ -2233,6 +2291,7 @@ private object TypeParamWitnessMethodDispatchRule : MethodLoweringRule() {
 private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
         WriteMacroUnwrapMethodRule,
+        MutexGuardUnwrapMethodRule,
         TypeParamWitnessMethodDispatchRule,
         AddressableLocalGetMethodRule,
         UnsafeCellGetPointerRule,
