@@ -3148,6 +3148,20 @@ internal fun KotlinJ2KEmitter.disambiguateReceiverTraitImplFnName(
                 (unwrappedSelf is SynType.Ptr || unwrappedSelf is SynType.Tuple || unwrappedSelf is SynType.Slice) ->
                 "From${describeSynTypeForDisambiguation(unwrappedSelf)}"
             traitArgSuffix.isEmpty() && selfTypeName?.trim()?.endsWith("?") == true -> "Nullable"
+            traitArgSuffix.isEmpty() && unwrappedSelf is SynType.FnPtr -> {
+                val retDesc =
+                    extractReturnSynType(unwrappedSelf.output)
+                        ?.let(this::describeSynTypeForDisambiguation)
+                        .orEmpty()
+                retDesc.ifEmpty {
+                    unwrappedSelf.inputs
+                        .toList()
+                        .firstOrNull()
+                        ?.ty
+                        ?.let(this::describeSynTypeForDisambiguation)
+                        .orEmpty()
+                }
+            }
             else -> ""
         }
     return "$fnName$traitArgSuffix$selfArrSuffix"
@@ -3722,6 +3736,8 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             when {
                 asTopLevelExtension && hasReceiver && standaloneTraitPath != null ->
                     disambiguateReceiverTraitImplFnName(standaloneTraitPath, effectiveFnName, standaloneSelfSynType, selfTypeName)
+                asTopLevelExtension && !hasReceiver && standaloneTraitPath != null ->
+                    disambiguateTraitArgCollisionFnName(effectiveFnName, standaloneTraitPath)
                 !asTopLevelExtension && attachedTraitPath != null && !currentAttachedImplIsRefSelf ->
                     disambiguateTraitArgCollisionFnName(effectiveFnName, attachedTraitPath)
                 else -> effectiveFnName
@@ -4604,20 +4620,23 @@ internal fun KotlinJ2KEmitter.computeReceiverSignatureKey(receiverPrefix: String
         receiverPrefix.isEmpty() -> ""
         receiverPrefix.endsWith(".Companion.") ->
             receiverPrefix.removeSuffix(".Companion.").headKotlinTypePath() + ".Companion."
-        else ->
-            receiverPrefix.removeSuffix(".").headKotlinTypePath() + "."
+        else -> {
+            val rawRecv = receiverPrefix.removeSuffix(".")
+            erasedFunctionTypeSignatureKey(rawRecv)?.let { "$it." } ?: (rawRecv.headKotlinTypePath() + ".")
+        }
     }
 
 private fun erasedFunctionTypeSignatureKey(renderedType: String): String? {
     var cur = renderedType.trim()
+    while (cur.length >= 2 && cur.startsWith("(") && cur.endsWith(")") && KotlinTokenWalker.hasOuterBalancedParens(cur)) {
+        cur = cur.substring(1, cur.length - 1).trim()
+    }
     var nullable = false
     if (cur.endsWith("?")) {
         val inner = cur.dropLast(1).trim()
-        if (inner.startsWith("(") && inner.endsWith(")")) {
+        if (inner.startsWith("(") && inner.endsWith(")") && KotlinTokenWalker.hasOuterBalancedParens(inner)) {
             cur = inner.substring(1, inner.length - 1).trim()
             nullable = true
-        } else {
-            return null
         }
     }
     var parenDepth = 0

@@ -424,7 +424,7 @@ class ObjcExternMacrosTest {
         assertContains(nativeActuals, "name.ptr.rawAddress.toCPointer<ByteVar>()")
         assertContains(nativeActuals, "Bool(objc2FfiClsClassClassRespondsToSelector")
         assertContains(nativeActuals, "Sel(NonNull.newUnchecked(MutPtr(objc2FfiClsClassSelRegisterName")
-        assertContains(nativeActuals, "run { objc2FfiClsClassClassReplaceMethod")
+        assertContains(nativeActuals, "run {\n        objc2FfiClsClassClassReplaceMethod")
         assertContains(jvmActuals, "sel.ptr.rawAddress")
         assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassClassAddMethod")
         assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassClassRespondsToSelector")

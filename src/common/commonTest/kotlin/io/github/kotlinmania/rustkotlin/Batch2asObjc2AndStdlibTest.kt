@@ -418,4 +418,54 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(warningsKt, "val overridden = false")
         assertContains(warningsKt, "val variable: String? = null")
     }
+
+    @Test
+    fun erasedFunctionOverloadsRenameKotlinDeclarationUniformlyWithoutJvmName() {
+        val modRs =
+            """
+            pub struct Allocated<T>(T);
+            pub struct Retained<T>(T);
+            pub struct Sel;
+            pub struct Imp;
+            pub struct RetainedReturnValue;
+
+            pub trait MethodImplementation {
+                fn imp(self) -> Imp;
+            }
+            impl<T, R> MethodImplementation for fn(T, Sel) -> R {
+                fn imp(self) -> Imp { Imp }
+            }
+            impl<T> MethodImplementation for fn(Allocated<T>, Sel) -> RetainedReturnValue {
+                fn imp(self) -> Imp { Imp }
+            }
+
+            pub trait RetainSemantics<Receiver, Return> {
+                fn send_inner(receiver: Receiver, sel: Sel) -> Return;
+            }
+            pub trait MsgSendError<Receiver, Return> {
+                fn send_message_error(receiver: Receiver, sel: Sel) -> Result<Return, ()>;
+            }
+            impl<Receiver, Return, MF: RetainSemantics<Receiver, Option<Retained<Return>>>> MsgSendError<Receiver, Retained<Return>> for MF {
+                fn send_message_error(receiver: Receiver, sel: Sel) -> Result<Retained<Return>, ()> {
+                    match MF::send_inner(receiver, sel) {
+                        Some(v) => Ok(v),
+                        None => Err(()),
+                    }
+                }
+            }
+            impl<Receiver, MF: RetainSemantics<Receiver, bool>> MsgSendError<Receiver, ()> for MF {
+                fn send_message_error(receiver: Receiver, sel: Sel) -> Result<(), ()> {
+                    if MF::send_inner(receiver, sel) { Ok(()) } else { Err(()) }
+                }
+            }
+            """.trimIndent()
+        val out = runSplitObjc2Like(mapOf("/crate/src/overload.rs" to modRs))
+        val overloadKt = out.entries.first { it.key.endsWith("Overload.kt") }.value
+
+        assertFalse(overloadKt.contains("JvmName"), overloadKt)
+        assertContains(overloadKt, "public fun <T, R> ((T, Sel) -> R).imp(): Imp")
+        assertContains(overloadKt, "public fun <T> ((Allocated<T>, Sel) -> RetainedReturnValue).impRetainedReturnValue(): Imp")
+        assertContains(overloadKt, "public fun <Receiver, Return, MF : RetainSemantics<Receiver, Retained<Return>?>> msgSendErrorSendMessageErrorMF(")
+        assertContains(overloadKt, "public fun <Receiver, MF : RetainSemantics<Receiver, Boolean>> msgSendErrorSendMessageErrorMFReceiver(")
+    }
 }

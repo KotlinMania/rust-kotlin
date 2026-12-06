@@ -1070,7 +1070,7 @@ internal class FfiInteropCollector(
                     profile.pointerImport?.let { importsOut += it }
                     renderRawPointerNumericReturn(profile, kotlinReturnType, retNonNullNumeric, profile.callbackConvertsNonLongNumeric)
                 } else {
-                    "run { $rawCall; $returnDefaultExpr }"
+                    "run {\n        $rawCall\n        $returnDefaultExpr\n    }"
                 }
             CAbiBridgeKind.CONST_CSTR,
             CAbiBridgeKind.MUT_CSTR,
