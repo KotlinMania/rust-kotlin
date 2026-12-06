@@ -433,6 +433,6 @@ class Batch2bfObjc2BatchNTest {
 
         val defineKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/definemod/DefineMod.kt")
         assertContains(defineKt, "items.asRef().any({ item -> eq(cls, NonNull.from(item).asPtr().asConstPtr()) })")
-        assertContains(defineKt, "AnyClass.classes().any({ item -> eq(cls, NonNull.from(item).asPtr().asConstPtr()) })")
+        assertContains(defineKt, "AnyClass.classes().asRef().any({ item -> eq(cls, NonNull.from(item).asPtr().asConstPtr()) })")
     }
 }

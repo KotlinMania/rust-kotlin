@@ -369,7 +369,7 @@ private class MethodCallLoweringContext(
     val nonUnitArgs: List<Expr>,
 ) {
     private val initialRecvTyForAsRef: String? =
-        (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.trim()
+        (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName))?.trim()
     private val asRefForwardingTargetTy: String? =
         if (rawMethod !in setOf("as_ref", "borrow", "clone", "fmt", "into") &&
             initialRecvTyForAsRef?.endsWith("?") != true
@@ -386,7 +386,7 @@ private class MethodCallLoweringContext(
 
     var receiver: String =
         if (asRefForwardingTargetTy != null) {
-            val atom = emitter.atomicRecvExpr(expr.receiver, initialReceiver)
+            val atom = emitter.atomicRecvExpr(effectiveReceiverExpr, initialReceiver)
             "$atom.asRef()"
         } else {
             initialReceiver
