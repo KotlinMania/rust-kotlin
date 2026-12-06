@@ -295,6 +295,7 @@ internal class CallLoweringContext(
                 emitter.genericFactoryCallArguments(expr, selfTypeName) +
                 resolveWrapperDefaultFnArgs(plainCalleeBase, explicitGenericArgs, savedParseTarget)
         tryRenderBlanketTraitDefaultStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
+        tryRenderStandaloneCompanionTraitStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
         return renderFinalCallWithAdapters(plainCalleeBase, explicitGenericArgs, fullArgs, savedParseTarget, subslicePreStmts, subslicePostStmts)
@@ -429,6 +430,31 @@ internal class CallLoweringContext(
         }
     }
 
+    private fun hasDirectOrCrossFileCompanionMethod(
+        ownerSimple: String,
+        ktMethod: String,
+        arity: Int,
+    ): Boolean {
+        val hasDirectSameFileCompanion =
+            if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
+                (ktMethod to arity) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
+            } else {
+                ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
+            }
+        val ownerKeys = emitter.scopedAbiKeysForRenderedType(ownerSimple).map { "$it.$ktMethod" } + "$ownerSimple.$ktMethod"
+        val hasCrossFileCompanion =
+            ownerKeys.any { key ->
+                val knownArities = emitter.headerContext.crateCompanionFnArities[key]
+                if (knownArities != null) {
+                    arity in knownArities
+                } else {
+                    key in emitter.headerContext.crateFnReturnTypes ||
+                        key in emitter.headerContext.crateCompanionExtensionSubpackages
+                }
+            }
+        return hasDirectSameFileCompanion || hasCrossFileCompanion
+    }
+
     private fun tryRenderBlanketTraitDefaultStaticCall(
         plainCalleeBase: String,
         explicitGenericArgs: List<GenericArgument>,
@@ -449,24 +475,7 @@ internal class CallLoweringContext(
             return null
         }
         val arity = renderedArgList.size
-        val hasDirectSameFileCompanion =
-            if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
-                (ktMethod to arity) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
-            } else {
-                ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
-            }
-        val ownerKeys = emitter.scopedAbiKeysForRenderedType(ownerSimple).map { "$it.$ktMethod" } + "$ownerSimple.$ktMethod"
-        val hasCrossFileCompanion =
-            ownerKeys.any { key ->
-                val knownArities = emitter.headerContext.crateCompanionFnArities[key]
-                if (knownArities != null) {
-                    arity in knownArities
-                } else {
-                    key in emitter.headerContext.crateFnReturnTypes ||
-                        key in emitter.headerContext.crateCompanionExtensionSubpackages
-                }
-            }
-        if (hasDirectSameFileCompanion || hasCrossFileCompanion) return null
+        if (hasDirectOrCrossFileCompanionMethod(ownerSimple, ktMethod, arity)) return null
         val matchedSpec =
             emitter.selectBlanketTraitDefaultSpec(ownerSimple, ktMethod, arity, selfTypeName)
                 ?: return null
@@ -498,6 +507,70 @@ internal class CallLoweringContext(
         val allTypeArgs = (listOf(ownerPart) + extraTypeArgs).joinToString(", ")
         val allCallArgs = (renderedArgList + forwardedWitnesses).joinToString(", ")
         return "$helperSym<$allTypeArgs>($allCallArgs)"
+    }
+
+    private fun tryRenderStandaloneCompanionTraitStaticCall(
+        plainCalleeBase: String,
+        explicitGenericArgs: List<GenericArgument>,
+        renderedArgList: List<String>,
+    ): String? {
+        val fp = plainFuncPath ?: return null
+        if (fp.qself != null || '.' !in plainCalleeBase) return null
+        val dotIdx = plainCalleeBase.lastIndexOf('.')
+        val ownerPart = plainCalleeBase.substring(0, dotIdx).trim()
+        val ktMethod = plainCalleeBase.substring(dotIdx + 1).trim()
+        if (ktMethod !in setOf("from", "tryFrom", "fromStr", "default")) return null
+        val ownerSimple = ownerPart.headKotlinTypePath().simpleKotlinTypeName()
+        if (ownerSimple.isEmpty() || ownerSimple.first().isLowerCase()) return null
+        if (ownerSimple in emitter.inspector.declaredTraitsByName ||
+            ownerSimple in emitter.headerContext.crateTraitSupertraits ||
+            ownerSimple in emitter.activeTypeParamNames ||
+            ownerSimple in COMPANION_CAPABLE_VALUE_TYPES
+        ) {
+            return null
+        }
+        val hasDirectSameFileCompanion =
+            if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
+                (ktMethod to renderedArgList.size) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
+            } else {
+                ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
+            }
+        if (hasDirectSameFileCompanion) return null
+        val standaloneCand = "$ktMethod${ownerSimple}T"
+        val standaloneSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, standaloneCand)
+        val knownSameFile = standaloneCand in emitter.inspector.declaredTopLevelFnRawNames.map(::rustFunctionIdentToKotlin)
+        val knownCrateSubpkg = emitter.resolveCrateSubpackageTargetPkg(standaloneCand)
+        if (standaloneSpec == null && !knownSameFile && knownCrateSubpkg == null) return null
+        val targetCall =
+            if (knownCrateSubpkg != null) {
+                emitter.registerCrateSubpackageSymbolImport(standaloneCand, knownCrateSubpkg, qualifyOnCollision = true)
+            } else {
+                standaloneCand
+            }
+        val ownerTypeArgs =
+            (
+                fp.path.segments
+                    .toList()
+                    .dropLast(1)
+                    .lastOrNull()
+                    ?.arguments as? PathArguments.AngleBracketed
+            )?.args
+                ?.toList()
+                .orEmpty()
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .filterNot { it.type is SynType.Infer }
+        val explicitArgsSuffix =
+            explicitGenericArgs
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .filterNot { it.type is SynType.Infer }
+                .takeIf { it.isNotEmpty() }
+                ?.joinToString(", ", prefix = "<", postfix = ">") { emitter.renderType(it.type, selfTypeName) }
+                ?: calleeShape.typeArgsSuffix.takeIf { it.isNotEmpty() }
+                ?: ownerTypeArgs
+                    .takeIf { it.isNotEmpty() }
+                    ?.joinToString(", ", prefix = "<", postfix = ">") { emitter.renderType(it.type, selfTypeName) }
+                    .orEmpty()
+        return "$targetCall$explicitArgsSuffix(${renderedArgList.joinToString(", ")})"
     }
 
     private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? {
@@ -1004,6 +1077,10 @@ internal class CallLoweringContext(
                 } else {
                     "(${renderedArgList[0]})"
                 }
+            val hasherState = emitter.currentHasherStateParam
+            if (hasherState != null && renderedArgList[1] == hasherState) {
+                return "$hasherState = 31 * $hasherState + $recvAtom.hashCode()"
+            }
             val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
             if (recvOwnerSimple != null) {
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hash")
@@ -1161,6 +1238,42 @@ internal class CallLoweringContext(
                 rawCallArgs = nonUnitArgs,
                 expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
             )
+        }
+        if (segs.size >= 2) {
+            val penultRaw = segs[segs.size - 2].cleanIdent()
+            val ownerKt =
+                when {
+                    penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+                    penultRaw.firstOrNull()?.isUpperCase() == true -> rustTypeIdentToKotlin(penultRaw)
+                    else -> null
+                }
+            if (ownerKt != null) {
+                val rawMethod = segs.last().cleanIdent()
+                val ktMethod = rustFunctionIdentToKotlin(rawMethod)
+                val methodTuple =
+                    CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)
+                        ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, ktMethod)
+                if (methodTuple != null && !methodTuple.first.hasSelfReceiver()) {
+                    val explicitTypeArgs =
+                        (segs.last().arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.map { it.type }
+                            .orEmpty()
+                    return emitter.resolveForwardedWitnessArgsForSignature(
+                        calleeSig = methodTuple.first,
+                        calleeBlock = methodTuple.second,
+                        explicitTypeArgs = explicitTypeArgs,
+                        renderedExistingArgs = renderedArgList,
+                        selfTypeName = selfTypeName,
+                        rawCallArgs = nonUnitArgs,
+                        ownerGenerics = methodTuple.third,
+                        calleeSelfTypeName = ownerKt,
+                        expectedReturnRenderedType = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType,
+                    )
+                }
+            }
         }
         val simpleKtCallee = plainCalleeBase.substringAfterLast('.')
         val standaloneSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, simpleKtCallee)
@@ -1687,6 +1800,7 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     currentTypeParamWitnessCalls[targetTy to "default"]?.let { return "$it()" }
     val parsedTarget = targetTy.asKotlinRenderedType()
     val targetBase = targetTy.simpleKotlinTypeName()
+    if (targetBase == "Unit") return "Unit"
     if (targetBase in DEFAULT_TFN_WRAPPER_TYPES && targetBase !in inspector.declaredTypeNames) {
         val innerTy = parsedTarget?.singleArgOf(targetBase)
         if (!innerTy.isNullOrBlank()) {

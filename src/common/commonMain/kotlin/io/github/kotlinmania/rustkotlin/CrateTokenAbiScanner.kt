@@ -1984,7 +1984,12 @@ private class CrateAbiSessionScanner(
                                                 standaloneTraitImplReceiverMethods += Triple(traitKt, selfDesc, ktFn)
                                             } else {
                                                 val standaloneKtName =
-                                                    "${traitKt.replaceFirstChar { it.lowercase() }}${ktFn.replaceFirstChar { it.uppercase() }}$selfDesc"
+                                                    if (traitKt.equals(ktFn, ignoreCase = true)) {
+                                                        "$ktFn$selfDesc"
+                                                    } else {
+                                                        "${traitKt.replaceFirstChar { it.lowercase() }}${ktFn.replaceFirstChar { it.uppercase() }}$selfDesc"
+                                                    }
+                                                registerSymbol(standaloneKtName, curSubpkg)
                                                 crateStandaloneTraitFnCandidates
                                                     .getOrPut(standaloneKtName) { mutableListOf() }
                                                     .add(
@@ -2008,7 +2013,7 @@ private class CrateAbiSessionScanner(
                                         is ImplItem.Fn -> {
                                             if (implItemHasDocOnlyCfg(memberItem)) continue
                                             val hasRecv = memberItem.sig.inputs.any { it is FnArg.Receiver }
-                                            if (rawTrait != null && !hasRecv && rawTrait !in standaloneCompanionTraits) continue
+                                            if (rawTrait != null && !hasRecv && (rawTrait !in standaloneCompanionTraits || hasExtraImplBounds)) continue
                                             explicitMethodRawNames += memberItem.sig.cleanFnName()
                                             val rawFn = memberItem.sig.cleanFnName()
                                             val ktFn = rustFunctionIdentToKotlin(memberItem.sig.ident.toString())
@@ -2580,6 +2585,31 @@ private class CrateAbiSessionScanner(
                             }
                             val ownerTps = extractGenericTypeParamsReferencedInSelfType(item.selfType, item.generics)
 
+                            val hasNonImplicitImplTraitBounds =
+                                item.traitPath != null &&
+                                    (
+                                        item.generics.params.toList().any { gp ->
+                                            gp is GenericParam.TypeParam &&
+                                                gp.bounds.toList().any { b ->
+                                                    b is TypeParamBound.Trait &&
+                                                        b.maybe == null &&
+                                                        b.path.lastIdentText() !in RUST_STD_IMPLICIT_SUPERTRAITS
+                                                }
+                                        } ||
+                                            item.generics.whereClause
+                                                ?.predicates
+                                                ?.toList()
+                                                .orEmpty()
+                                                .any { pred ->
+                                                    pred is WherePredicate.TypePredicate &&
+                                                        pred.bounds.toList().any { b ->
+                                                            b is TypeParamBound.Trait &&
+                                                                b.maybe == null &&
+                                                                b.path.lastIdentText() !in RUST_STD_IMPLICIT_SUPERTRAITS
+                                                        }
+                                                }
+                                    )
+
                             fun recordImplFnMetadata(
                                 implItem: ImplItem.Fn,
                                 fromDirectImplItem: Boolean = true,
@@ -2592,7 +2622,7 @@ private class CrateAbiSessionScanner(
                                     if (curSubpkg.isNotEmpty()) {
                                         instanceMethodKeys += "$curSubpkg.$implOwnerKt.$ktFn"
                                     }
-                                } else if (!implItemHasDocOnlyCfg(implItem)) {
+                                } else if (!implItemHasDocOnlyCfg(implItem) && !hasNonImplicitImplTraitBounds) {
                                     val arity = implItem.sig.inputs.count { it is FnArg.Typed }
                                     companionFnArities.getOrPut("$implOwnerKt.$ktFn") { linkedSetOf() }.add(arity)
                                     if (curSubpkg.isNotEmpty()) {

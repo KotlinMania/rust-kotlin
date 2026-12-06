@@ -1474,7 +1474,7 @@ private class SourceAstTypeInferrer(
             is Expr.Field -> inferFieldInitializer(source)
             is Expr.Call -> CoreIntrinsicLowering.inferCoreIntrinsicReturnSynType(source, emitter) ?: inferFnCallInitializer(source)
             is Expr.MethodCall -> inferMethodCallInitializer(source)
-            is Expr.Cast -> source.ty
+            is Expr.Cast -> emitter.resolveInferredFnPtrCastType(source, null) ?: source.ty
             is Expr.Repeat -> inferInitializer(source.expr)?.let { SynType.Array(it, source.len) }
             is Expr.Array -> inferArrayLiteralInitializer(source, expression)
             is Expr.Tuple -> {
@@ -1601,7 +1601,52 @@ private class SourceAstTypeInferrer(
                                 inferAssociatedFnReturn(implementation, function, call)
                             }
                     }.distinctBy { it.toTokenStream().toString() }
-            return returns.singleOrNull()
+            returns.singleOrNull()?.let { return it }
+        }
+        if (path.size >= 2) {
+            val penultRaw = path[path.size - 2].cleanIdent()
+            val methodRaw = path.last().cleanIdent()
+            val methodKt = rustFunctionIdentToKotlin(methodRaw)
+            val ownerKt =
+                if (penultRaw.firstOrNull()?.isUpperCase() == true) {
+                    rustTypeIdentToKotlin(penultRaw)
+                } else {
+                    null
+                }
+            if (ownerKt != null) {
+                val crateMethod =
+                    CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, methodRaw)
+                        ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, methodKt)
+                if (crateMethod != null && !crateMethod.first.hasSelfReceiver()) {
+                    val (sig, _, ownerGen) = crateMethod
+                    val retSyn = extractReturnSynType(sig.output)
+                    if (retSyn != null) {
+                        val substitutions = linkedMapOf<String, SynType>()
+                        val ownerTps = ownerGen.typeParamIdentNames()
+                        if (ownerTps.isNotEmpty()) {
+                            for (argExpr in call.args.toList()) {
+                                val argParsed =
+                                    emitter
+                                        .inferExprRenderedType(argExpr, null)
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                        ?.asKotlinRenderedType()
+                                if (argParsed != null && argParsed.simpleName == ownerKt && argParsed.typeArgs.size == ownerTps.size) {
+                                    ownerTps.zip(argParsed.typeArgs).forEach { (tpRaw, argRendered) ->
+                                        renderedKotlinTypeToSynType(argRendered)?.let { substitutions[tpRaw] = it }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        val fnTps = sig.generics.typeParamIdentNames()
+                        last?.arguments?.angleTypeArgs()?.forEachIndexed { idx, argTy ->
+                            if (idx < fnTps.size && argTy !is SynType.Infer) substitutions[fnTps[idx]] = argTy
+                        }
+                        return substituteSourceType(retSyn, substitutions)
+                    }
+                }
+            }
         }
         return null
     }

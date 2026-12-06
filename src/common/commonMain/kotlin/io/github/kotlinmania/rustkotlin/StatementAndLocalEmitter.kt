@@ -1477,7 +1477,10 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         currentTypedLocals = currentTypedLocals + (patText to numericKindToPureTypeName(inferredLocalNumKind))
         return
     }
-    val inferredRenderedTy = preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName)
+    val inferredRenderedTy =
+        preInferredInitType
+            ?: inferExprRenderedType(initExpr, selfTypeName)
+            ?: extractExplicitObjcMsgSendReturnType(rhs)
     if (inferredRenderedTy != null) {
         val isMutListInit =
             rhs.startsWith("MutableList(") ||
@@ -1494,6 +1497,29 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     } else if (rhs.endsWith(".encodeToByteArray()")) {
         currentTypedLocals = currentTypedLocals + (patText to "ByteArray")
     }
+}
+
+private fun extractExplicitObjcMsgSendReturnType(rhs: String): String? {
+    val trimmed = rhs.trim()
+    val matchedPrefix =
+        listOf("objcMsgSend<", "objcMsgSendSuper<", "objcClassMsgSend<", "objcInitMsgSend<")
+            .firstOrNull { trimmed.startsWith(it) }
+            ?: return null
+    var depth = 1
+    var idx = matchedPrefix.length
+    while (idx < trimmed.length && depth > 0) {
+        when (trimmed[idx]) {
+            '<' -> depth++
+            '>' -> {
+                depth--
+                if (depth == 0) break
+            }
+        }
+        idx++
+    }
+    if (depth != 0 || idx >= trimmed.length) return null
+    val retTy = trimmed.substring(matchedPrefix.length, idx).trim()
+    return retTy.takeIf { it.isNotEmpty() && it !in setOf("*", "Any?", "Unit", "Nothing") }
 }
 
 private fun KotlinJ2KEmitter.refineStarProjectedCallReturnTypeFromRhs(

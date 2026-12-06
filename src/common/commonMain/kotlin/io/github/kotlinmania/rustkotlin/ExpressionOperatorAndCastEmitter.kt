@@ -1016,7 +1016,7 @@ internal fun KotlinJ2KEmitter.renderExprCast(expr: Expr.Cast, indent: String, se
                 ?: inferExprRenderedType(expr.expr, selfTypeName)?.takeIf { it != "Unit" && it != "_" }
                 ?: return inner
         } else {
-            renderType(expr.ty, selfTypeName)
+            resolveInferredFnPtrCastType(expr, selfTypeName)?.let { renderType(it, selfTypeName) } ?: renderType(expr.ty, selfTypeName)
         }
     return renderCastExpression(inner, target, expr.expr, selfTypeName)
 }

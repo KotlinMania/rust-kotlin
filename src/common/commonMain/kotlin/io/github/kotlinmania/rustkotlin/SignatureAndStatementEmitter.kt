@@ -21,6 +21,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
@@ -579,6 +580,131 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
     return headerContext.crateFnGenericLiftingSpecs[simple]
 }
 
+internal fun KotlinJ2KEmitter.resolveInferredFnPtrCastType(
+    castExpr: Expr.Cast,
+    selfTypeName: String?,
+): SynType.FnPtr? {
+    val fnPtr = unwrapSynType(castExpr.ty) as? SynType.FnPtr ?: return null
+    val inputsList = fnPtr.inputs.toList()
+    val hasInferredInput = inputsList.any { unwrapSynType(it.ty) is SynType.Infer }
+    val outReturn = fnPtr.output
+    val hasInferredOutput = outReturn is ReturnType.TypeReturn && unwrapSynType(outReturn.ty) is SynType.Infer
+    if (!hasInferredInput && !hasInferredOutput) return fnPtr
+
+    val effectiveSelfKt =
+        selfTypeName?.headKotlinTypePath()?.takeIf { it.isNotEmpty() }
+            ?: (currentStandaloneImplSelfSynType ?: currentAttachedImplSelfSynType)?.let { renderType(it, null).headKotlinTypePath() }
+    val targetPathExpr = unwrapParenOrGroupExpr(castExpr.expr) as? Expr.Path ?: return null
+    val resolved: Pair<String?, Signature>? =
+        if (targetPathExpr.qself != null) {
+            val qOwnerKt = renderType(targetPathExpr.qself!!.ty, selfTypeName).headKotlinTypePath()
+            val lastSeg = targetPathExpr.path.segments.last()
+            lastSeg?.cleanIdent()?.let { rawM ->
+                val ktM = rustFunctionIdentToKotlin(rawM)
+                resolveMethodSignatureForOwner(qOwnerKt, ktM)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, qOwnerKt, rawM)?.let { qOwnerKt to it.first }
+            }
+        } else {
+            val segs = targetPathExpr.path.segments.toList()
+            when {
+                segs.size == 1 -> {
+                    val raw = segs[0].cleanIdent()
+                    val kt = rustFunctionIdentToKotlin(raw)
+                    val localFn =
+                        activeLocalBlockItems
+                            .filterIsInstance<Item.Fn>()
+                            .firstOrNull { !itemHasDocOnlyCfg(it) && (it.sig.cleanFnName() == raw || rustFunctionIdentToKotlin(it.sig.ident.toString()) == kt) }
+                            ?: sameFileUniqueTopFn(raw)
+                            ?: sameFileUniqueTopFn(kt)
+                            ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, raw)
+                    localFn?.let { null to it.sig }
+                }
+                segs.size >= 2 -> {
+                    val penultRaw = segs[segs.size - 2].cleanIdent()
+                    val lastRaw = segs.last().cleanIdent()
+                    val lastKt = rustFunctionIdentToKotlin(lastRaw)
+                    if (penultRaw == "Self" || penultRaw.firstOrNull()?.isUpperCase() == true) {
+                        val ownerKt = if (penultRaw == "Self") effectiveSelfKt else rustTypeIdentToKotlin(penultRaw)
+                        ownerKt?.let { ok ->
+                            resolveMethodSignatureForOwner(ok, lastKt)
+                                ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ok, lastRaw)?.let { ok to it.first }
+                        }
+                    } else {
+                        val fn = sameFileUniqueTopFn(lastRaw) ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, lastRaw)
+                        fn?.let { null to it.sig }
+                    }
+                }
+                else -> null
+            }
+        }
+    val (resolvedOwnerKt, sig) = resolved ?: return null
+    val ownerReplacementSyn =
+        resolvedOwnerKt?.takeIf { it.isNotEmpty() }?.let { ok ->
+            SynType.Path(null, Path.from(Ident.new(ok, castExpr.ty.span())))
+        }
+    val concreteParamTypes =
+        sig.inputs.toList().mapNotNull { arg ->
+            when (arg) {
+                is FnArg.Receiver -> {
+                    val baseSelf = ownerReplacementSyn ?: return@mapNotNull null
+                    when (val rk = arg.kind) {
+                        ReceiverKind.Value -> baseSelf
+                        is ReceiverKind.Reference -> SynType.Reference(rk.andToken, rk.lifetime, rk.mutability, baseSelf)
+                        is ReceiverKind.Typed -> replaceSelfSynTypeInSig(rk.ty, ownerReplacementSyn)
+                    }
+                }
+                is FnArg.Typed -> replaceSelfSynTypeInSig(arg.patType.ty, ownerReplacementSyn)
+            }
+        }
+    var changed = false
+    var nextIdx = 0
+    val updatedInputs =
+        fnPtr.inputs.copy(
+            copyValue = { bareArg ->
+                val idx = nextIdx++
+                if (unwrapSynType(bareArg.ty) is SynType.Infer) {
+                    val rep = concreteParamTypes.getOrNull(idx)
+                    if (rep != null) {
+                        changed = true
+                        bareArg.copy(ty = rep)
+                    } else {
+                        bareArg
+                    }
+                } else {
+                    bareArg
+                }
+            },
+        )
+    val updatedOutput =
+        if (hasInferredOutput) {
+            when (val sigOut = sig.output) {
+                is ReturnType.TypeReturn -> {
+                    changed = true
+                    sigOut.copy(ty = replaceSelfSynTypeInSig(sigOut.ty, ownerReplacementSyn))
+                }
+                is ReturnType.Default -> {
+                    changed = true
+                    sigOut
+                }
+            }
+        } else {
+            fnPtr.output
+        }
+    return if (changed) fnPtr.copy(inputs = updatedInputs, output = updatedOutput) else fnPtr
+}
+
+private fun KotlinJ2KEmitter.isUsableInferredPointeeType(ty: String?): Boolean {
+    val clean = ty?.removeSuffix("?")?.trim() ?: return false
+    if (clean.isEmpty() || clean in setOf("CVoid", "*", "Any?", "Any", "Unit", "Nothing")) return false
+    val isBareUnboundTp =
+        clean.length == 1 &&
+            clean[0].isUpperCase() &&
+            clean !in activeTypeParamNames &&
+            clean !in inspector.declaredTypeNames &&
+            clean !in headerContext.crateSymbolSubpackages
+    return !isBareUnboundTp
+}
+
 private fun extractPointeeRenderedFromKotlinType(renderedTy: String?): String? {
     val clean = renderedTy?.removeSuffix("?")?.trim() ?: return null
     val head = clean.substringBefore('<').substringAfterLast('.')
@@ -766,7 +892,7 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     }
                 val out = targetFn?.sig?.output
                 if (out is ReturnType.TypeReturn) {
-                    val extracted = extractPointeeRenderedFromSynType(out.ty, selfTypeName)
+                    val extracted = extractPointeeRenderedFromSynType(out.ty, selfTypeName)?.takeIf(::isUsableInferredPointeeType)
                     if (extracted != null) {
                         val formalParams =
                             targetFn.sig.generics.params
@@ -782,19 +908,77 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                         val idx = formalParams.indexOf(extracted)
                         if (idx >= 0 && idx < explicitAngleArgs.size) {
                             val substituted = explicitAngleArgs[idx]
-                            if (substituted.isNotEmpty() && substituted != "CVoid" && substituted != "*" && substituted != "Any?") {
+                            if (isUsableInferredPointeeType(substituted)) {
                                 return substituted
                             }
                         }
-                        if (idx < 0 || extracted in activeTypeParamNames) {
+                        if ((idx < 0 || extracted in activeTypeParamNames) && isUsableInferredPointeeType(extracted)) {
                             return extracted
+                        }
+                    }
+                }
+            } else if (segs.size >= 2 && lastSeg != null) {
+                val penultRaw = segs[segs.size - 2].cleanIdent()
+                val rawMethod = lastSeg.cleanIdent()
+                val methodKt = rustFunctionIdentToKotlin(rawMethod)
+                val ownerKt =
+                    when {
+                        penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+                        penultRaw.firstOrNull()?.isUpperCase() == true -> rustTypeIdentToKotlin(penultRaw)
+                        else -> null
+                    }
+                if (ownerKt != null) {
+                    val sigAndGen =
+                        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)?.let { it.first to it.third }
+                            ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, methodKt)?.let { it.first to it.third }
+                            ?: resolveMethodSignatureForOwner(ownerKt, methodKt)?.let { (_, s) -> s to Generics() }
+                    if (sigAndGen != null) {
+                        val (sig, ownerGen) = sigAndGen
+                        val out = sig.output
+                        if (out is ReturnType.TypeReturn) {
+                            val rawPointeeSyn = extractOuterPointerElemSynType(out.ty)
+                            if (rawPointeeSyn != null) {
+                                val ownerTps =
+                                    ownerGen.params
+                                        .toList()
+                                        .filterIsInstance<GenericParam.TypeParam>()
+                                        .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                val syntheticSelf =
+                                    if (ownerTps.isEmpty()) {
+                                        SynType.Path(null, Path.from(Ident.new(ownerKt, unwrapped.span())))
+                                    } else {
+                                        SynAstFragmentParser.parseSynTypeFromString("$ownerKt<${ownerTps.joinToString(", ")}>")
+                                    }
+                                val explicitTypeArgs =
+                                    (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.map { it.type }
+                                        .orEmpty()
+                                val substSig = sig.copy(output = out.copy(ty = rawPointeeSyn))
+                                val inferredPointee =
+                                    substituteCallReturnType(
+                                        sig = substSig,
+                                        implGenerics = ownerGen,
+                                        implSelfType = syntheticSelf,
+                                        explicitTypeArgs = explicitTypeArgs,
+                                        callArgs = unwrapped.args.toList(),
+                                        selfTypeName = selfTypeName,
+                                    )
+                                if (isUsableInferredPointeeType(inferredPointee)) {
+                                    return inferredPointee
+                                }
+                            }
                         }
                     }
                 }
             }
         }
         is Expr.Cast -> {
-            extractPointeeRenderedFromSynType(unwrapped.ty, selfTypeName)?.let { return it }
+            extractPointeeRenderedFromSynType(unwrapped.ty, selfTypeName)
+                ?.takeIf(::isUsableInferredPointeeType)
+                ?.let { return it }
         }
         is Expr.Path -> {
             if (unwrapped.qself == null) {
@@ -803,6 +987,7 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
                     currentSourceParameterTypes[localKt]
                         ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
+                        ?.takeIf(::isUsableInferredPointeeType)
                         ?.let { return it }
                 }
             }
@@ -822,6 +1007,7 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                 inspector.structFieldSynTypesByType[owner]
                     ?.get(fieldKtName)
                     ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
+                    ?.takeIf(::isUsableInferredPointeeType)
                     ?.let { return it }
             }
         }
@@ -829,8 +1015,10 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
     }
     sourceInitializerType(unwrapped)
         ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
+        ?.takeIf(::isUsableInferredPointeeType)
         ?.let { return it }
     return extractPointeeRenderedFromKotlinType(inferExprRenderedType(unwrapped, selfTypeName))
+        ?.takeIf(::isUsableInferredPointeeType)
 }
 
 internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
@@ -2845,7 +3033,7 @@ internal fun resolveLiftedAssocTypeBinding(
     return null
 }
 
-private fun renderedKotlinTypeToSynType(renderedRaw: String): SynType? {
+internal fun renderedKotlinTypeToSynType(renderedRaw: String): SynType? {
     val trimmed = renderedRaw.trim()
     if (trimmed.isEmpty() || '(' in trimmed || "->" in trimmed || '*' in trimmed) return null
     val rustSrc =
@@ -3129,14 +3317,73 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     ) {
                         if (!ws.paramName.endsWith("Fn")) {
                             val constIdent = rustConstIdentToKotlin(ws.rawMethodName)
-                            fun registerEncodingCompanionImport(targetKt: String) {
-                                val resolvedOwner = resolveTypeAliasOwnerName(targetKt)
-                                registerCompanionExtensionImportIfNeeded("$targetKt.ENCODING")
-                                if (resolvedOwner != targetKt) {
-                                    registerCompanionExtensionImportIfNeeded("$resolvedOwner.ENCODING")
+                            fun registerEncodeConstImport(
+                                ownerKt: String,
+                                constName: String,
+                            ) {
+                                val resolvedOwner = resolveTypeAliasOwnerName(ownerKt)
+                                registerCompanionExtensionImportIfNeeded("$ownerKt.$constName")
+                                if (resolvedOwner != ownerKt) {
+                                    registerCompanionExtensionImportIfNeeded("$resolvedOwner.$constName")
                                 }
-                                resolveCrateSubpackageTargetPkg("ENCODING")?.let { pkg ->
-                                    registerCrateSubpackageSymbolImport("ENCODING", pkg, qualifyOnCollision = false)
+                                resolveCrateSubpackageTargetPkg(constName)?.let { pkg ->
+                                    registerCrateSubpackageSymbolImport(constName, pkg, qualifyOnCollision = false)
+                                }
+                            }
+                            fun registerEncodingTypeImport() {
+                                resolveCrateSubpackageTargetPkg("Encoding")?.let { pkg ->
+                                    registerCrateSubpackageSymbolImport("Encoding", pkg, qualifyOnCollision = false)
+                                }
+                            }
+                            fun renderEncodeConstExpr(
+                                synTy: SynType?,
+                                fallbackKt: String,
+                                requestedConst: String,
+                            ): String {
+                                val u = synTy?.let(::unwrapSynType)
+                                return when {
+                                    u is SynType.Tuple && u.elems.isEmpty() -> {
+                                        val c = if (requestedConst == "ENCODING_RETURN") "ENCODING_RETURN" else "ENCODING"
+                                        registerEncodeConstImport("Unit", c)
+                                        "Unit.$c"
+                                    }
+                                    u is SynType.Path && u.qself == null && u.path.lastCleanIdent() == "Option" -> {
+                                        val innerSyn = u.path.lastAngleTypeArgs().singleOrNull()
+                                        if (innerSyn != null) {
+                                            renderEncodeConstExpr(innerSyn, fallbackKt, requestedConst)
+                                        } else {
+                                            registerEncodeConstImport(fallbackKt, requestedConst)
+                                            "$fallbackKt.$requestedConst"
+                                        }
+                                    }
+                                    u is SynType.Ptr || u is SynType.Reference -> {
+                                        val elem = unwrapSynType(if (u is SynType.Ptr) u.elem else (u as SynType.Reference).elem)
+                                        when {
+                                            elem is SynType.Ptr || elem is SynType.Reference -> {
+                                                registerEncodingTypeImport()
+                                                "Encoding.Pointer(${renderEncodeConstExpr(elem, fallbackKt, "ENCODING")})"
+                                            }
+                                            elem is SynType.Path && elem.qself == null && elem.path.lastCleanIdent() == "c_void" -> {
+                                                registerEncodingTypeImport()
+                                                "Encoding.Pointer(Encoding.Void)"
+                                            }
+                                            else -> {
+                                                val elemKt = renderType(elem, selfTypeName).headKotlinTypePath()
+                                                registerEncodeConstImport(elemKt, "ENCODING_REF")
+                                                "$elemKt.ENCODING_REF"
+                                            }
+                                        }
+                                    }
+                                    u is SynType.FnPtr -> {
+                                        registerEncodingTypeImport()
+                                        "Encoding.Pointer(Encoding.Unknown)"
+                                    }
+                                    else -> {
+                                        val kt = u?.let { renderType(it, selfTypeName).headKotlinTypePath() } ?: fallbackKt
+                                        val c = if (requestedConst in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT") && kt != "Unit") "ENCODING" else requestedConst
+                                        registerEncodeConstImport(kt, c)
+                                        "$kt.$c"
+                                    }
                                 }
                             }
                             when {
@@ -3145,36 +3392,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     val elems = (unwrappedTarget as? SynType.Tuple)?.elems?.toList().orEmpty()
                                     when {
                                         (unwrappedTarget is SynType.Tuple && elems.isEmpty()) || mappedKt == "Unit" -> {
-                                            registerCompanionExtensionImportIfNeeded("Unit.$constIdent")
-                                            resolveCrateSubpackageTargetPkg(constIdent)?.let { pkg ->
-                                                registerCrateSubpackageSymbolImport(constIdent, pkg, qualifyOnCollision = false)
-                                            }
+                                            registerEncodeConstImport("Unit", constIdent)
                                             "Unit.$constIdent"
                                         }
                                         unwrappedTarget is SynType.Tuple -> {
                                             val encodedElems =
                                                 elems.map { elemSyn ->
                                                     val elemKt = renderType(elemSyn, selfTypeName).headKotlinTypePath()
-                                                    registerEncodingCompanionImport(elemKt)
-                                                    "$elemKt.ENCODING"
+                                                    renderEncodeConstExpr(elemSyn, elemKt, "ENCODING")
                                                 }
                                             "listOf(${encodedElems.joinToString(", ")})"
                                         }
-                                        else -> {
-                                            registerEncodingCompanionImport(mappedKt)
-                                            "listOf($mappedKt.ENCODING)"
-                                        }
+                                        else -> "listOf(${renderEncodeConstExpr(targetArgSyn, mappedKt, "ENCODING")})"
                                     }
                                 }
-                                constIdent in setOf("ENCODING_RETURN", "ENCODING_ARGUMENT") && mappedKt != "Unit" -> {
-                                    registerEncodingCompanionImport(mappedKt)
-                                    "$mappedKt.ENCODING"
-                                }
+                                constIdent in setOf("ENCODING", "ENCODING_RETURN", "ENCODING_ARGUMENT") ->
+                                    renderEncodeConstExpr(targetArgSyn, mappedKt, constIdent)
                                 else -> {
-                                    registerCompanionExtensionImportIfNeeded("$mappedKt.$constIdent")
-                                    resolveCrateSubpackageTargetPkg(constIdent)?.let { pkg ->
-                                        registerCrateSubpackageSymbolImport(constIdent, pkg, qualifyOnCollision = false)
-                                    }
+                                    registerEncodeConstImport(mappedKt, constIdent)
                                     "$mappedKt.$constIdent"
                                 }
                             }
@@ -3224,9 +3459,19 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 (resolveCrateSubpackageTargetPkg(effKtMethod) ?: traitPkg)?.let { pkg ->
                                     registerCrateSubpackageSymbolImport(effKtMethod, pkg, qualifyOnCollision = false)
                                 }
+                                val isSynthesizedSamTarget = mappedKt in synthesizedSamDeclarations || targetArgSyn?.let(::unwrapSynType) is SynType.FnPtr
                                 val params = (0 until arity).map { "wArg$it" }
                                 val fwdArgs = params.drop(1).joinToString(", ")
-                                "{ ${params.joinToString(", ")} -> wArg0.$effKtMethod($fwdArgs) }"
+                                if (isSynthesizedSamTarget) {
+                                    (resolveCrateSubpackageTargetPkg(effKtMethod) ?: traitPkg)?.let { pkg ->
+                                        registerCrateSubpackageSymbolImport(effKtMethod, pkg, qualifyOnCollision = false)
+                                    }
+                                    "{ ${params.joinToString(", ")} -> (${params[0]}::invoke).$effKtMethod($fwdArgs) }"
+                                } else {
+                                    "{ ${params.joinToString(", ")} -> wArg0.$effKtMethod($fwdArgs) }"
+                                }
+                            } else if (ws.rawMethodName == "default" && arity == 0 && mappedKt == "Unit") {
+                                "{ Unit }"
                             } else if (mappedKt == "Unit" && targetArgSyn != null) {
                                 val tpBounds =
                                     (

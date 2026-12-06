@@ -1039,9 +1039,18 @@ private class ExprTypeInferenceEngine(
                 val selfDesc = emitter.describeSynTypeForDisambiguation(qself.ty)
                 val standaloneKtName =
                     "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}$selfDesc"
+                val blanketKtName =
+                    "${traitKt.replaceFirstChar { it.lowercase() }}${fnKt.replaceFirstChar { it.uppercase() }}T"
                 val standaloneSpec =
                     CrateFnAstRegistry.lookupStandaloneTraitFn(headerContext.crateFnAstRegistryKey, standaloneKtName)
-                if (standaloneSpec != null) {
+                val blanketSpec =
+                    if (standaloneSpec == null) {
+                        CrateFnAstRegistry.lookupStandaloneTraitFn(headerContext.crateFnAstRegistryKey, blanketKtName)
+                    } else {
+                        null
+                    }
+                val resolvedSpec = standaloneSpec ?: blanketSpec
+                if (resolvedSpec != null) {
                     val explicitTypeArgs =
                         (qSegs.last().arguments as? PathArguments.AngleBracketed)
                             ?.args
@@ -1051,9 +1060,9 @@ private class ExprTypeInferenceEngine(
                             .orEmpty()
                     emitter
                         .substituteCallReturnType(
-                            sig = standaloneSpec.sig,
-                            implGenerics = standaloneSpec.implGenerics,
-                            implSelfType = standaloneSpec.implSelfType,
+                            sig = resolvedSpec.sig,
+                            implGenerics = resolvedSpec.implGenerics,
+                            implSelfType = resolvedSpec.implSelfType,
                             explicitTypeArgs = explicitTypeArgs,
                             callArgs = expr.args.toList(),
                             selfTypeName = selfTypeName,
@@ -1441,7 +1450,32 @@ private class ExprTypeInferenceEngine(
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
                 }
             }
-            return lookupCrateStaticFnReturnType()
+            return lookupCrateStaticFnReturnType() ?: run {
+                if (methodKt in setOf("from", "tryFrom", "fromStr", "default")) {
+                    val standaloneCand = "$methodKt${canonicalOwner}T"
+                    if (standaloneCand in headerContext.crateSymbolSubpackages ||
+                        CrateFnAstRegistry.lookupStandaloneTraitFn(headerContext.crateFnAstRegistryKey, standaloneCand) != null
+                    ) {
+                        if (methodKt == "default" && callArgs.isEmpty()) {
+                            val exp = emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+                            if (exp != null && exp.asKotlinRenderedType()?.simpleName == canonicalOwner) {
+                                return@run exp
+                            }
+                        } else if (callArgs.size == 1) {
+                            val arg0Ty = emitter.inferExprRenderedType(callArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                            val arg0Parsed = arg0Ty?.asKotlinRenderedType()
+                            val innerArg =
+                                when {
+                                    arg0Parsed?.simpleName == "Retained" && arg0Parsed.typeArgs.size == 1 -> arg0Parsed.typeArgs[0]
+                                    arg0Ty != null && arg0Ty !in setOf("Any", "Any?", "*") -> arg0Ty
+                                    else -> null
+                                }
+                            if (innerArg != null) return@run "$canonicalOwner<$innerArg>"
+                        }
+                    }
+                }
+                null
+            }
         }
         val modSubpkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.identText().replace('-', '_')) }
         headerContext.crateFnReturnTypes["$modSubpkg.$methodKt"]?.let { return it }
@@ -1512,6 +1546,53 @@ private class ExprTypeInferenceEngine(
         }
         if (rawMethod in ENDIAN_INT_METHODS && expr.args.isEmpty()) {
             return lazyRecvType ?: inferNumericKind(expr.receiver)?.let(emitter::numericKindToPureTypeName)
+        }
+        if (rawMethod == "then" && expr.args.size == 1 && lazyRecvType == "Boolean") {
+            val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.first()!!)
+            val thenRet =
+                when (arg0) {
+                    is Expr.Closure -> emitter.inferExprRenderedType(arg0.body, selfTypeName)
+                    is Expr.Path ->
+                        if (arg0.qself == null) {
+                            val pSegs = arg0.path.segments.toList()
+                            when {
+                                pSegs.size == 1 -> {
+                                    val fnRaw = pSegs[0].cleanIdent()
+                                    val fnKt = rustFunctionIdentToKotlin(fnRaw)
+                                    val targetFn =
+                                        emitter.sameFileUniqueTopFn(fnRaw)
+                                            ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, fnRaw)
+                                    when (val out = targetFn?.sig?.output) {
+                                        is ReturnType.TypeReturn -> emitter.renderType(out.ty, selfTypeName)
+                                        else -> headerContext.crateFnReturnTypes[fnKt]
+                                    }
+                                }
+                                pSegs.size >= 2 -> {
+                                    val penultRaw = pSegs[pSegs.size - 2].cleanIdent()
+                                    val lastRaw = pSegs.last().cleanIdent()
+                                    val ownerKt =
+                                        when {
+                                            penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+                                            penultRaw.firstOrNull()?.isUpperCase() == true -> rustTypeIdentToKotlin(penultRaw)
+                                            else -> null
+                                        }
+                                    val mKt = rustFunctionIdentToKotlin(lastRaw)
+                                    ownerKt?.let { ok ->
+                                        resolveImplMethodReturnType(ok, mKt)
+                                            ?: emitter.resolveMethodSignatureForOwner(ok, mKt)?.let { (resolved, sig) ->
+                                                (sig.output as? ReturnType.TypeReturn)?.let { emitter.renderType(it.ty, resolved) }
+                                            }
+                                            ?: headerContext.crateFnReturnTypes["$ok.$mKt"]
+                                    }
+                                }
+                                else -> null
+                            }
+                        } else {
+                            null
+                        }
+                    else -> null
+                }?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() && it != "Unit" }
+            if (thenRet != null) return "$thenRet?"
         }
         if (!emitter.hasDeclaredOptionEnum() && expr.turbofish == null) {
             val optRecvTy = lazyRecvType
@@ -3154,7 +3235,16 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         if (cand.typeArgs.isEmpty() && exp.typeArgs.isEmpty()) return true
         if (cand.typeArgs.isEmpty() || exp.typeArgs.isEmpty() || cand.typeArgs.size != exp.typeArgs.size) return false
         return cand.typeArgs.zip(exp.typeArgs).all { (cArg, eArg) ->
-            cArg.simpleKotlinTypeName() == eArg.simpleKotlinTypeName()
+            val cleanEArg = eArg.trim()
+            val isUnresolvedGenericPlaceholder =
+                cleanEArg == "*" ||
+                    (
+                        cleanEArg.length == 1 &&
+                            cleanEArg[0].isUpperCase() &&
+                            cleanEArg !in inspector.declaredTypeNames &&
+                            cleanEArg !in headerContext.crateSymbolSubpackages
+                    )
+            isUnresolvedGenericPlaceholder || cArg.simpleKotlinTypeName() == eArg.simpleKotlinTypeName()
         }
     }
 
@@ -3240,7 +3330,7 @@ private fun substituteKotlinTypeIdent(
     return sb.toString()
 }
 
-private fun replaceSelfSynTypeInSig(
+internal fun replaceSelfSynTypeInSig(
     ty: SynType,
     replacement: SynType?,
 ): SynType {
@@ -3251,11 +3341,36 @@ private fun replaceSelfSynTypeInSig(
         is SynType.Reference -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
         is SynType.Ptr -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
         is SynType.Slice -> ty.copy(elem = replaceSelfSynTypeInSig(ty.elem, replacement))
+        is SynType.Tuple -> ty.copy(elems = ty.elems.copy(copyValue = { elem -> replaceSelfSynTypeInSig(elem, replacement) }))
         is SynType.Path ->
             if (ty.qself == null && ty.path.segments.size == 1 && ty.path.firstCleanIdent() == "Self") {
                 replacement
             } else {
-                ty
+                val updatedSegs =
+                    ty.path.segments.copy(
+                        copyValue = { seg ->
+                            when (val args = seg.arguments) {
+                                is PathArguments.AngleBracketed ->
+                                    seg.copy(
+                                        arguments =
+                                            args.copy(
+                                                args =
+                                                    args.args.copy(
+                                                        copyValue = { ga ->
+                                                            if (ga is GenericArgument.TypeArg) {
+                                                                ga.copy(type = replaceSelfSynTypeInSig(ga.type, replacement))
+                                                            } else {
+                                                                ga
+                                                            }
+                                                        },
+                                                    ),
+                                            ),
+                                    )
+                                else -> seg
+                            }
+                        },
+                    )
+                ty.copy(path = Path(ty.path.leadingColon, updatedSegs))
             }
         else -> ty
     }

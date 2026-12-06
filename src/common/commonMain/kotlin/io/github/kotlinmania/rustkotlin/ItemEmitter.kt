@@ -1570,6 +1570,34 @@ private class StructDeclarationEmitter(
                     else -> tupleAliases
                 } + constGenericProps
             val isMultiFileCrate = emitter.headerContext.isBatchCrateOutput || emitter.headerContext.crateSymbolSubpackages.isNotEmpty()
+            val hasExplicitDefaultImplOrStatic =
+                effectiveAttachedImpls.any { impl ->
+                    impl.traitPath?.path?.lastIdentText() == "Default" ||
+                        impl.items.any { it is ImplItem.Fn && !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == "default" && !it.sig.hasSelfReceiver() }
+                }
+            if (!isLocalItem && !isOpaqueHandle && typeParamCount == 0 && !hasExplicitDefaultImplOrStatic && hasDeriveTrait(item.attrs, "Default")) {
+                val defaultArgs =
+                    when (val fields = item.fields) {
+                        is Fields.Named ->
+                            fields.fields.named
+                                .toList()
+                                .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                                .joinToString(", ") { field ->
+                                    val ft = emitter.renderType(field.ty, typeName)
+                                    emitter.renderStructFieldDefault(field.ty, ft, typeName)
+                                }
+                        is Fields.Unnamed ->
+                            fields.fields.unnamed
+                                .toList()
+                                .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                                .joinToString(", ") { field ->
+                                    val ft = emitter.renderType(field.ty, typeName)
+                                    emitter.renderStructFieldDefault(field.ty, ft, typeName)
+                                }
+                        is Fields.Unit -> ""
+                    }
+                extraCompanionMembers += "$indent        public fun default(): $typeName = $typeName($defaultArgs)"
+            }
             val memberLines =
                 emitter.withOwnerSupertraitScope(superTraits, ownerIsPublic = (vis == "public ")) {
                     emitter.renderAttachedImplMembers(
