@@ -449,7 +449,11 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
     ): String =
         when {
             ownKind == null && otherKind != null -> {
-                val raw = withExpectedNumericKind(otherKind) { renderExpr(expr, indent, selfType) }
+                val effectiveOtherType = otherType ?: numericKindToPureTypeName(otherKind)
+                val raw =
+                    withExpectedNumericKind(otherKind) {
+                        withExpectedTargetIfUnconstrained(expr, effectiveOtherType) { renderExpr(expr, indent, selfType) }
+                    }
                 if (raw != "null" && isNumericLiteralOperand(expr)) coerceRenderedNumericExpr(expr, raw, otherKind) else raw
             }
             ownSomeArg != null && inferExprNumericKind(ownSomeArg, selfType) == null && otherOptElemKind != null -> {

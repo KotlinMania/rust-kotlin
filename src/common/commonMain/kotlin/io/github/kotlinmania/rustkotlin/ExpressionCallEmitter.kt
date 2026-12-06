@@ -620,7 +620,10 @@ internal class CallLoweringContext(
             }
         val calleeParamPointerKinds = resolveCalleeParamPointerKinds(plainCalleeBase)
         val calleeParamSimpleTypes = resolveCalleeParamSimpleTypes(plainCalleeBase)
-        val callExpectedResultTy = savedParseTarget ?: emitter.currentEnclosingReturnRenderedType
+        val callExpectedResultTy =
+            savedParseTarget
+                ?: savedKind?.let(emitter::numericKindToPureTypeName)
+                ?: emitter.currentEnclosingReturnRenderedType
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
                 val subsliceSpec =
@@ -808,6 +811,27 @@ internal class CallLoweringContext(
             } else {
                 null
             }
+        val calleeRetSyn =
+            if (paramSynTy is SynType.Path &&
+                paramSynTy.qself == null &&
+                paramSynTy.path.segments.len() == 1
+            ) {
+                emitter.resolveCalleeExprReturnSynType(expr.func, selfTypeName)
+            } else {
+                null
+            }
+        val matchesIdentityTypeParam =
+            calleeRetSyn is SynType.Path &&
+                calleeRetSyn.qself == null &&
+                calleeRetSyn.path.segments.len() == 1 &&
+                paramSynTy is SynType.Path &&
+                calleeRetSyn.path.lastCleanIdent() == paramSynTy.path.lastCleanIdent()
+        val identityReturnTarget =
+            if (matchesIdentityTypeParam && expectedParamSimpleType == null && callExpectedResultTy != null) {
+                callExpectedResultTy.removeSuffix("?").trim().takeIf { emitter.resolveNumericKind(it) != null }
+            } else {
+                null
+            }
         val paramParseTarget =
             resolveExplicitParamParseTarget(paramSynTy, unwrappedArg, rawCallSegs, isTransmuteOrConversionArg)
                 ?: emitter.resolveCallArgExpectedCollectionOrArrayType(
@@ -821,6 +845,7 @@ internal class CallLoweringContext(
                     val clean = it.removeSuffix("?").trim()
                     clean.startsWith("Pair<") || clean.startsWith("Triple<")
                 }
+                ?: identityReturnTarget
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)
                 ?: primBinaryOpTarget
                 ?: containerNewInnerTarget
@@ -850,7 +875,12 @@ internal class CallLoweringContext(
                         emitter.currentClosureExpectedReturnType = closureExpectation.second
                     }
                 }
-                emitter.renderExpr(argExpr, indent, selfTypeName)
+                val identityNumKind = identityReturnTarget?.let(emitter::resolveNumericKind)
+                if (identityNumKind != null) {
+                    emitter.renderTypedNumericInitializer(argExpr, identityNumKind, indent, selfTypeName)
+                } else {
+                    emitter.renderExpr(argExpr, indent, selfTypeName)
+                }
             } finally {
                 emitter.currentClosureInferredParamTypes = prevClosureInferredParams
                 emitter.currentClosureExpectedParamTypes = prevClosureExpectedParams
@@ -1786,6 +1816,61 @@ private object BytesAndTransmutePreCallRule : PreCalleeCallRule() {
     }
 }
 
+private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        val segs = ctx.rawFuncPathSegs
+        if (segs.size >= 2) {
+            val tail2 = segs.takeLast(2)
+            if (tail2[0] == "DefaultHasher" &&
+                tail2[1] in setOf("new", "default") &&
+                ctx.nonUnitArgs.isEmpty() &&
+                "DefaultHasher" !in emitter.inspector.declaredTypeNames &&
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .none { "DefaultHasher" in it }
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.hash.Hasher")
+                return "object : Hasher { " +
+                    "private var state: ULong = 0xcbf29ce484222325uL; " +
+                    "override fun finish(): ULong = state; " +
+                    "override fun write(bytes: UByteArray) { " +
+                    "for (b in bytes) { state = (state xor b.toULong()) * 0x100000001b3uL } " +
+                    "} }"
+            }
+        }
+        val isCatchUnwind =
+            (segs == listOf("catch_unwind") || segs.takeLast(2) == listOf("panic", "catch_unwind")) &&
+                "catch_unwind" !in emitter.inspector.declaredTopLevelFnRawNames &&
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .none { "catchUnwind" in it }
+        if (isCatchUnwind && ctx.nonUnitArgs.size == 1) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val resName =
+                if (emitter.usesTaggedCoreResult()) {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.${emitter.sourceResultName()}")
+                    emitter.sourceResultName()
+                } else {
+                    "Result"
+                }
+            val arg0 = ctx.nonUnitArgs[0]
+            val unwrapped = emitter.unwrapParenOrGroupExpr(arg0)
+            val okBody =
+                if (unwrapped is Expr.Closure && unwrapped.inputs.isEmpty()) {
+                    emitter.renderExpr(unwrapped.body, ctx.indent, ctx.selfTypeName)
+                } else {
+                    "(${ctx.renderArg(0)})()"
+                }
+            return if (emitter.usesTaggedCoreResult()) {
+                "try { $resName.Ok($okBody) } catch (e: Throwable) { $resName.Err(e) }"
+            } else {
+                "try { Result.success($okBody) } catch (e: Throwable) { Result.failure(e) }"
+            }
+        }
+        return null
+    }
+}
+
 private object IntoUfcsPreCallRule : PreCalleeCallRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         if (ctx.nonUnitArgs.size != 1 || "Into" in ctx.emitter.inspector.declaredTypeNames) return null
@@ -1816,11 +1901,118 @@ private object IntoUfcsPreCallRule : PreCalleeCallRule() {
     }
 }
 
+private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
+    private val KNOWN_STD_TRAIT_NAMES =
+        setOf(
+            "Hash",
+            "Clone",
+            "Copy",
+            "Debug",
+            "Display",
+            "PartialEq",
+            "Eq",
+            "PartialOrd",
+            "Ord",
+            "Default",
+            "Deref",
+            "DerefMut",
+            "AsRef",
+            "AsMut",
+            "Borrow",
+            "BorrowMut",
+            "From",
+            "TryFrom",
+            "Into",
+            "TryInto",
+            "Drop",
+            "Iterator",
+            "IntoIterator",
+            "ExactSizeIterator",
+            "DoubleEndedIterator",
+            "FusedIterator",
+        )
+
+    private val NON_STRUCT_BUILTIN_OWNERS: Set<String>
+        get() =
+            activeRules().words("stdlibIntTypes") +
+                setOf("Boolean", "Char", "String", "Float", "Double", "Unit", "List", "MutableList", "Map", "MutableMap", "Set", "MutableSet")
+
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.isEmpty()) return null
+        val emitter = ctx.emitter
+        val path = ctx.plainFuncPath?.path ?: return null
+        val segs = path.segments.toList()
+        if (segs.size < 2) return null
+        val ownerSeg = segs[segs.size - 2]
+        val methodSeg = segs.last()
+        val ownerRaw = ownerSeg.cleanIdent()
+        val methodRaw = methodSeg.cleanIdent()
+        if (ownerRaw.isEmpty() || methodRaw.isEmpty() || !ownerRaw.first().isUpperCase()) return null
+        val ownerKt = if (ownerRaw == "Self") ctx.selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(ownerRaw)
+        if (ownerKt.isNullOrEmpty() || ownerKt == "Box" || ownerKt == "Option" || ownerKt == "Result") return null
+        if (ownerKt in NON_STRUCT_BUILTIN_OWNERS) return null
+        if (ownerKt in KNOWN_STD_TRAIT_NAMES ||
+            ownerKt in emitter.inspector.declaredTraitsByName ||
+            emitter.lookupDeclaredTraitAst(ownerKt, path) != null
+        ) {
+            return null
+        }
+        val methodKt = rustFunctionIdentToKotlin(methodRaw)
+        val hasCompanionArity =
+            if (ownerKt in emitter.inspector.companionMethodAritiesByType) {
+                (methodKt to ctx.rawArgs.size) in emitter.inspector.companionMethodAritiesByType[ownerKt].orEmpty()
+            } else {
+                val ownerKeys = emitter.scopedAbiKeysForRenderedType(ownerKt).map { "$it.$methodKt" } + "$ownerKt.$methodKt"
+                ownerKeys.any { ctx.rawArgs.size in emitter.headerContext.crateCompanionFnArities[it].orEmpty() }
+            }
+        if (hasCompanionArity) return null
+        val isKnownInstanceMethod =
+            methodKt in emitter.inspector.instanceMethodsByType[ownerKt].orEmpty() ||
+                emitter
+                    .sameFileUniqueImplMethod(ownerKt, methodRaw)
+                    ?.first
+                    ?.sig
+                    ?.hasSelfReceiver() == true ||
+                emitter.hasCrossFileDirectReceiverMethod(ownerKt, methodKt, methodRaw)
+        if (!isKnownInstanceMethod) return null
+        val restExprs = ctx.nonUnitArgs.drop(1)
+        val argList =
+            io.github.kotlinmania.syn
+                .ExprList()
+        for (idx in restExprs.indices) {
+            argList.pushValue(restExprs[idx])
+            if (idx < restExprs.lastIndex) {
+                argList.pushPunct(
+                    io.github.kotlinmania.syn.token.Comma
+                        .default(),
+                )
+            }
+        }
+        val syntheticCall =
+            Expr.MethodCall(
+                attrs = emptyList(),
+                receiver = ctx.nonUnitArgs[0],
+                dotToken =
+                    io.github.kotlinmania.syn.token.Dot
+                        .default(),
+                method = Ident.new(methodRaw, Span.callSite()),
+                turbofish = methodSeg.arguments as? PathArguments.AngleBracketed,
+                parenToken =
+                    io.github.kotlinmania.syn.token.Paren
+                        .default(),
+                args = argList,
+            )
+        return emitter.renderExprMethodCall(syntheticCall, ctx.indent, ctx.selfTypeName)
+    }
+}
+
 private val PRE_CALLEE_CALL_RULES: List<PreCalleeCallRule> =
     listOf(
         CoreAndPlacePreCallRule,
+        DefaultHasherAndCatchUnwindPreCallRule,
         IntoUfcsPreCallRule,
         DeclarativePreCalleeDispatchRule,
+        UfcsNominalReceiverPreCallRule,
         BytesAndTransmutePreCallRule,
     )
 

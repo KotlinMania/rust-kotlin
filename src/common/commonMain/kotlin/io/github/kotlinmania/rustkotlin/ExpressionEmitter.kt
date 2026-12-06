@@ -774,6 +774,9 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
             else -> "field$index"
         }
     }
+    if (index == 0 && effectiveBaseTy in setOf("AssertUnwindSafe", "Wrapping", "Saturating", "Reverse")) {
+        return "value"
+    }
     val knownArity =
         effectiveBaseTy?.let {
             inspector.tupleStructArityByType[it] ?: headerContext.externalCrateTupleStructArity[it]

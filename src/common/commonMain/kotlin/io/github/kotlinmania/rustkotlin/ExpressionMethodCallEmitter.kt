@@ -1056,7 +1056,14 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
         val receiver = ctx.receiver
         val nonUnitArgs = ctx.nonUnitArgs
         val recvRawPtrRenderedTy = emitter.inferExprRenderedType(expr.receiver, ctx.selfTypeName)
-        val sourcePointee = rawPointerPointeeType(recvRawPtrRenderedTy) ?: return null
+        val recvRawPtrHead = recvRawPtrRenderedTy?.headKotlinTypePath()?.substringAfterLast('.')
+        val sourcePointee =
+            rawPointerPointeeType(recvRawPtrRenderedTy)
+                ?: if (rawMethod in setOf("cast", "cast_mut", "cast_const") && (recvRawPtrHead == "MutPtr" || recvRawPtrHead == "ConstPtr")) {
+                    "*"
+                } else {
+                    return null
+                }
         val isMutPtr = isMutRawPointerRenderedType(recvRawPtrRenderedTy)
         val ptrSubpkg = if (isMutPtr) "mutptr" else "constptr"
         val ptrMemberPkg = "${ctx.coreNs}.ptr.$ptrSubpkg"
@@ -2533,14 +2540,14 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 ?.hasSelfReceiver() == true ||
                             emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod)
                     )
+            val recvFullTy =
+                if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
+                    selfTypeName
+                } else {
+                    emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)
+                }?.removeSuffix("?")?.trim()
             val derefTarget =
                 if (!directReceiverMethod && inferredRecvOwnerSimple != null) {
-                    val recvFullTy =
-                        if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
-                            selfTypeName
-                        } else {
-                            emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)
-                        }?.removeSuffix("?")?.trim()
                     recvFullTy?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
                 } else {
                     null
@@ -2569,66 +2576,83 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     false
                 }
-            val derefConcreteHasMethod =
+            val derefConcreteHops: Int =
                 if (!derefTraitHasMethod && derefTarget != null && derefTp == null) {
-                    val targetOwner = derefTarget.headKotlinTypePath()
-                    val targetSimple = targetOwner.simpleKotlinTypeName()
-                    val directTargetMethod =
-                        targetOwner.isNotEmpty() &&
-                            targetOwner != inferredRecvOwnerSimple &&
-                            (
-                                method in emitter.inspector.instanceMethodsByType[targetOwner].orEmpty() ||
-                                    method in emitter.inspector.instanceMethodsByType[targetSimple].orEmpty() ||
-                                    emitter
-                                        .sameFileUniqueImplMethod(targetOwner, rawMethod)
-                                        ?.first
-                                        ?.sig
-                                        ?.hasSelfReceiver() == true ||
-                                    emitter
-                                        .sameFileUniqueImplMethod(targetSimple, rawMethod)
-                                        ?.first
-                                        ?.sig
-                                        ?.hasSelfReceiver() == true ||
-                                    emitter.hasCrossFileDirectReceiverMethod(targetOwner, method, rawMethod) ||
-                                    emitter.hasCrossFileDirectReceiverMethod(targetSimple, method, rawMethod)
-                            )
-                    directTargetMethod ||
-                        (
-                            targetSimple.isNotEmpty() &&
-                                targetSimple != inferredRecvOwnerSimple &&
-                                sameFileNestedItems(emitter.file.items)
-                                    .filterIsInstance<Item.Impl>()
-                                    .any { implItem ->
-                                        !itemHasDocOnlyCfg(implItem) &&
-                                            implItem.traitPath != null &&
-                                            emitter.extractDirectOwnerTypeName(implItem.selfType, implItem.generics) == targetSimple &&
-                                            run {
-                                                val trKt = implItem.traitPath!!.path.lastKotlinTypeName() ?: return@run false
-                                                val visited = hashSetOf<String>()
-                                                val queue = ArrayDeque(listOf(trKt to (implItem.traitPath!!.path as Path?)))
-                                                while (queue.isNotEmpty()) {
-                                                    val (curTr, curPath) = queue.removeFirst()
-                                                    if (!visited.add(curTr)) continue
-                                                    val decl = emitter.lookupDeclaredTraitAst(curTr, curPath) ?: continue
-                                                    if (decl.items.any { tItem ->
-                                                            tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver()
-                                                        }
-                                                    ) {
-                                                        return@run true
-                                                    }
-                                                    for (sup in decl.supertraits.toList()) {
-                                                        if (sup is TypeParamBound.Trait && sup.maybe == null) {
-                                                            sup.path.lastKotlinTypeName()?.let { queue.addLast(it to sup.path) }
-                                                        }
-                                                    }
-                                                }
-                                                false
-                                            }
+                    var matchedHops = 0
+                    var curTy: String? = derefTarget
+                    val visitedTargets = hashSetOf<String>()
+                    if (inferredRecvOwnerSimple != null) visitedTargets += inferredRecvOwnerSimple
+                    for (hop in 1..4) {
+                        val hopTy = curTy ?: break
+                        val targetOwner = hopTy.headKotlinTypePath()
+                        val targetSimple = targetOwner.simpleKotlinTypeName()
+                        if (targetOwner.isEmpty() || !visitedTargets.add(hopTy)) break
+                        val hasDirectTargetMethod =
+                            method in emitter.inspector.instanceMethodsByType[targetOwner].orEmpty() ||
+                                method in emitter.inspector.instanceMethodsByType[targetSimple].orEmpty() ||
+                                emitter
+                                    .sameFileUniqueImplMethod(targetOwner, rawMethod)
+                                    ?.first
+                                    ?.sig
+                                    ?.hasSelfReceiver() == true ||
+                                emitter
+                                    .sameFileUniqueImplMethod(targetSimple, rawMethod)
+                                    ?.first
+                                    ?.sig
+                                    ?.hasSelfReceiver() == true ||
+                                emitter.hasCrossFileDirectReceiverMethod(targetOwner, method, rawMethod) ||
+                                emitter.hasCrossFileDirectReceiverMethod(targetSimple, method, rawMethod)
+                        val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
+                        for (implItem in sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>()) {
+                            if (!itemHasDocOnlyCfg(implItem) &&
+                                implItem.traitPath != null &&
+                                emitter.extractDirectOwnerTypeName(implItem.selfType, implItem.generics) == targetSimple
+                            ) {
+                                implItem.traitPath!!.path.lastKotlinTypeName()?.let { trKt ->
+                                    implTraitsToCheck += trKt to (implItem.traitPath!!.path as Path?)
+                                }
+                            }
+                        }
+                        for (scopedKey in emitter.scopedAbiKeysForRenderedType(hopTy) + listOfNotNull(targetSimple.takeIf { it.isNotEmpty() })) {
+                            for (trKt in emitter.headerContext.crateOwnerImplementedTraits[scopedKey].orEmpty()) {
+                                implTraitsToCheck += trKt to null
+                            }
+                        }
+                        val hasTraitMethod =
+                            run {
+                                val visitedTraits = hashSetOf<String>()
+                                val queue = ArrayDeque(implTraitsToCheck.toList())
+                                var found = false
+                                while (queue.isNotEmpty()) {
+                                    val (curTr, curPath) = queue.removeFirst()
+                                    if (!visitedTraits.add(curTr)) continue
+                                    val decl = emitter.lookupDeclaredTraitAst(curTr, curPath) ?: continue
+                                    if (decl.items.any { tItem ->
+                                            tItem is TraitItem.Fn && tItem.sig.cleanFnName() == rawMethod && tItem.sig.hasSelfReceiver()
+                                        }
+                                    ) {
+                                        found = true
+                                        break
                                     }
-                        )
+                                    for (sup in decl.supertraits.toList()) {
+                                        if (sup is TypeParamBound.Trait && sup.maybe == null) {
+                                            sup.path.lastKotlinTypeName()?.let { queue.addLast(it to sup.path) }
+                                        }
+                                    }
+                                }
+                                found
+                            }
+                        if (hasDirectTargetMethod || hasTraitMethod) {
+                            matchedHops = hop
+                            break
+                        }
+                        curTy = emitter.resolveDirectDerefTarget(hopTy)?.removeSuffix("?")?.trim()
+                    }
+                    matchedHops
                 } else {
-                    false
+                    0
                 }
+            val derefConcreteHasMethod = derefConcreteHops > 0
             val derefSliceOrStringProp =
                 if (!derefTraitHasMethod && !derefConcreteHasMethod && derefTarget != null && derefTp == null) {
                     val targetOwner = derefTarget.headKotlinTypePath()
@@ -2675,7 +2699,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             val effectiveTypeArgs =
                 if (typeArgs.isNotEmpty() && inferredRecvOwnerSimple != null) {
                     val spec = emitter.resolveFnGenericLiftingSpec("$inferredRecvOwnerSimple.$method", selfTypeName)
-                    if (spec != null && spec.strippedOrphanTypeParams.isNotEmpty()) {
+                    if (spec != null && (spec.strippedOrphanTypeParams.isNotEmpty() || spec.liftedAssocs.isNotEmpty())) {
                         emitter.augmentCalleeGenericTypeArgs(
                             plainCalleeBase = "$inferredRecvOwnerSimple.$method",
                             explicitGenericArgs =
@@ -2693,10 +2717,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     typeArgs
                 }
+            val derefSuffix = if (derefConcreteHops > 0) ".deref()".repeat(derefConcreteHops) else ".deref()"
             when {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
                 derefMutableListMethod != null -> derefMutableListMethod
-                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver.deref().$method$effectiveTypeArgs($args)"
+                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver$derefSuffix.$method$effectiveTypeArgs($args)"
                 else -> {
                     val enclTrait = emitter.currentEnclosingTraitDecl
                     val enclName = enclTrait?.ident?.toString()?.let(::rustTypeIdentToKotlin)
@@ -2772,7 +2797,7 @@ private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(
     return null
 }
 
-private fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
+internal fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
     ownerSimple: String,
     methodKt: String,
     rawMethod: String,

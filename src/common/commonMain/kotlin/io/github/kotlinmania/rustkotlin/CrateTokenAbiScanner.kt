@@ -1688,6 +1688,7 @@ private class CrateAbiSessionScanner(
                 is SynType.Slice,
                 is SynType.Array,
                 is SynType.Never,
+                is SynType.TraitObject,
                 -> true
                 is SynType.Path -> {
                     if (cur.qself != null) return false
@@ -2547,12 +2548,24 @@ private class CrateAbiSessionScanner(
                                 },
                             )
                         val strippedPtrs = extractStrippedPointerParamTypeParams(item.sig)
+                        val witnessTraitFns =
+                            buildMap<String, MutableSet<String>> {
+                                for (trDecl in declaredTraitAsts.values) {
+                                    val trKt = rustTypeIdentToKotlin(trDecl.ident.toString().removePrefix("r#"))
+                                    for (tItem in trDecl.items) {
+                                        if (tItem is TraitItem.Fn && !traitItemHasDocOnlyCfg(tItem) && !tItem.sig.hasSelfReceiver()) {
+                                            getOrPut(trKt) { linkedSetOf() } += tItem.sig.cleanFnName()
+                                        }
+                                    }
+                                }
+                            }
                         val strippedOrphans =
                             extractStrippedOrphanTypeParams(item.sig, item.block) +
                                 extractDeadPrunedNonNominalTypeParams(
                                     sig = item.sig,
                                     block = item.block,
                                     nonNominalOnlyTraits = nonNominalOnlyTraits,
+                                    witnessTraitMethodsByTrait = witnessTraitFns,
                                 )
                         val valueArity = item.sig.inputs.count { it is FnArg.Typed }
                         if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {
@@ -2726,6 +2739,17 @@ private class CrateAbiSessionScanner(
                                         },
                                     )
                                 val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, prependedOwner)
+                                val witnessTraitFns =
+                                    buildMap<String, MutableSet<String>> {
+                                        for (trDecl in declaredTraitAsts.values) {
+                                            val trKt = rustTypeIdentToKotlin(trDecl.ident.toString().removePrefix("r#"))
+                                            for (tItem in trDecl.items) {
+                                                if (tItem is TraitItem.Fn && !traitItemHasDocOnlyCfg(tItem) && !tItem.sig.hasSelfReceiver()) {
+                                                    getOrPut(trKt) { linkedSetOf() } += tItem.sig.cleanFnName()
+                                                }
+                                            }
+                                        }
+                                    }
                                 val strippedOrphans =
                                     extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
                                         extractDeadPrunedNonNominalTypeParams(
@@ -2733,6 +2757,7 @@ private class CrateAbiSessionScanner(
                                             block = implItem.block,
                                             nonNominalOnlyTraits = nonNominalOnlyTraits,
                                             ownerGenerics = item.generics,
+                                            witnessTraitMethodsByTrait = witnessTraitFns,
                                         )
                                 val valueArity = implItem.sig.inputs.count { it is FnArg.Typed }
                                 if (formalTypeParams.isNotEmpty() || liftedAssocs.isNotEmpty() || strippedPtrs.isNotEmpty() || strippedOrphans.isNotEmpty()) {

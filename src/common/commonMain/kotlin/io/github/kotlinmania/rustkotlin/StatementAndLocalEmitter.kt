@@ -645,7 +645,15 @@ private class BlockEmissionScope(
                     emitter.currentTailExpectsUnitResultOk = false
                     emitter.currentExpectedParseTargetType = null
                 }
-            if (rendered.isNotBlank()) lines += rendered
+            if (rendered.isNotBlank()) {
+                if (lines.isNotEmpty() && rendered.trimStart().startsWith("{")) {
+                    val prev = lines[lines.lastIndex]
+                    if (!prev.trimEnd().endsWith(";")) {
+                        lines[lines.lastIndex] = "$prev;"
+                    }
+                }
+                lines += rendered
+            }
             idx++
         }
     }
@@ -1478,9 +1486,9 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
         return
     }
     val inferredRenderedTy =
-        preInferredInitType
+        extractExplicitObjcMsgSendReturnType(rhs)
+            ?: preInferredInitType
             ?: inferExprRenderedType(initExpr, selfTypeName)
-            ?: extractExplicitObjcMsgSendReturnType(rhs)
     if (inferredRenderedTy != null) {
         val isMutListInit =
             rhs.startsWith("MutableList(") ||

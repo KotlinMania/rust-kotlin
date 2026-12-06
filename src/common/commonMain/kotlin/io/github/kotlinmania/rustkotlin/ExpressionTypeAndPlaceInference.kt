@@ -739,7 +739,7 @@ private class ExprTypeInferenceEngine(
                     inspector.implConstTypesByOwner[ownerSimple to lastRaw]
                         ?: inspector.implConstTypesByOwner[ownerSimple to rustConstIdentToKotlin(lastRaw)]
                 if (implConstTy != null) {
-                    return emitter.renderType(implConstTy, selfTypeName)
+                    return emitter.renderType(implConstTy, ownerSimple)
                 }
             }
             val witnessParam = ownerSimple?.let { emitter.currentTypeParamWitnessCalls[it to lastRaw] }
@@ -943,6 +943,14 @@ private class ExprTypeInferenceEngine(
             expr.args.len() == 1
         ) {
             return emitter.inferExprRenderedType(expr.args.first()!!, selfTypeName)
+        }
+        val wrapperCtor = rawCalleeSegs.lastOrNull()
+        if (wrapperCtor in setOf("AssertUnwindSafe", "Wrapping", "Saturating", "Reverse") &&
+            wrapperCtor !in inspector.declaredTypeNames &&
+            expr.args.len() == 1
+        ) {
+            val innerTy = emitter.inferExprRenderedType(expr.args.first()!!, selfTypeName)?.takeIf { it.isNotEmpty() }
+            return if (innerTy != null) "$wrapperCtor<$innerTy>" else wrapperCtor
         }
         if ("TypeId" in inspector.declaredTypeNames &&
             rawCalleeSegs.lastOrNull() == "type_id" &&
@@ -2907,6 +2915,96 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         .lookupTopFn(headerContext.crateFnAstRegistryKey, segs.last().cleanIdent())
         ?.sig
         ?.typedParamSynTypeAt(argIdx)
+}
+
+internal fun KotlinJ2KEmitter.resolveCalleeExprReturnSynType(
+    calleeExpr: Expr,
+    selfTypeName: String?,
+): SynType? {
+    val pathExpr = unwrapParenOrGroupExpr(calleeExpr) as? Expr.Path ?: return null
+    if (pathExpr.qself != null) return null
+    val segs = pathExpr.path.segments.toList()
+    if (segs.isEmpty()) return null
+    val methodKt = rustFunctionIdentToKotlin(segs.last().cleanIdent())
+    if (segs.size == 1) {
+        val rawCalleeIdent = segs[0].cleanIdent()
+        val preferLocalForeign = rawCalleeIdent in activeLocalForeignFnRenames
+
+        fun matchesFnIdent(rawDeclIdent: String, ktCallee: String, isForeign: Boolean): Boolean {
+            val cleanDecl = rawDeclIdent.removePrefix("r#")
+            if (cleanDecl == rawCalleeIdent || rustFunctionIdentToKotlin(cleanDecl) == ktCallee) return true
+            if (!isForeign) return false
+            val renamed =
+                activeLocalForeignFnRenames[cleanDecl]
+                    ?: inspector.collidingTopLevelForeignFnRenames[cleanDecl]
+                    ?: currentModPathPrefix.lastOrNull()?.let { inspector.collidingInlineForeignFnRenames[it to cleanDecl] }
+            return renamed == ktCallee
+        }
+
+        fun findRetInBlockItems(includeRegularFns: Boolean, includeForeignFns: Boolean): SynType? {
+            for (item in activeLocalBlockItems) {
+                if (includeRegularFns && item is Item.Fn && !itemHasDocOnlyCfg(item) && matchesFnIdent(item.sig.ident.toString(), methodKt, isForeign = false)) {
+                    return extractReturnSynType(item.sig.output)
+                }
+                if (includeForeignFns && item is Item.ForeignMod && !itemHasDocOnlyCfg(item)) {
+                    for (foreign in item.items) {
+                        if (foreign is ForeignItem.Fn &&
+                            !foreignItemHasDocOnlyCfg(foreign) &&
+                            matchesFnIdent(foreign.sig.ident.toString(), methodKt, isForeign = true)
+                        ) {
+                            return extractReturnSynType(foreign.sig.output)
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        findRetInBlockItems(includeRegularFns = !preferLocalForeign, includeForeignFns = true)?.let { return it }
+        val fnIndex = getFnLookupIndex()
+        val candidateSet = linkedSetOf<IndexedFnEntry>()
+        fnIndex.entriesByKey[rawCalleeIdent]?.let(candidateSet::addAll)
+        fnIndex.entriesByKey[methodKt]?.let(candidateSet::addAll)
+        for ((origRaw, renamedKt) in activeLocalForeignFnRenames) {
+            if (renamedKt == methodKt) {
+                fnIndex.entriesByKey[origRaw]?.let(candidateSet::addAll)
+                break
+            }
+        }
+        val orderedCandidates = if (candidateSet.size <= 1) candidateSet.toList() else candidateSet.sortedBy { it.order }
+        for (entry in orderedCandidates) {
+            if ((!preferLocalForeign || entry.isForeign) && matchesFnIdent(entry.cleanDecl, methodKt, isForeign = entry.isForeign)) {
+                entry.sig?.let { return extractReturnSynType(it.output) }
+            }
+        }
+        if (preferLocalForeign) {
+            findRetInBlockItems(includeRegularFns = true, includeForeignFns = false)?.let { return it }
+            for (entry in orderedCandidates) {
+                if (!entry.isForeign && matchesFnIdent(entry.cleanDecl, methodKt, isForeign = false)) {
+                    entry.sig?.let { return extractReturnSynType(it.output) }
+                }
+            }
+        }
+        return CrateFnAstRegistry
+            .lookupTopFn(headerContext.crateFnAstRegistryKey, rawCalleeIdent)
+            ?.sig
+            ?.let { extractReturnSynType(it.output) }
+    }
+    val penultRaw = segs[segs.size - 2].cleanIdent()
+    val ownerKt =
+        when {
+            penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+            penultRaw.isNotEmpty() && penultRaw.first().isUpperCase() -> rustTypeIdentToKotlin(penultRaw)
+            else -> null
+        }
+    if (ownerKt != null) {
+        val (_, sig) = resolveMethodSignatureForOwner(ownerKt, methodKt) ?: return null
+        return extractReturnSynType(sig.output)
+    }
+    return CrateFnAstRegistry
+        .lookupTopFn(headerContext.crateFnAstRegistryKey, segs.last().cleanIdent())
+        ?.sig
+        ?.let { extractReturnSynType(it.output) }
 }
 
 internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(

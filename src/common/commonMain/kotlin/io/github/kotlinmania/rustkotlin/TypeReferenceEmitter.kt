@@ -154,8 +154,39 @@ internal class CastExpressionLowering(
         }
         tryRenderCratePointerAliasCast(targetBase, isSourceRawPtrOrAlias)?.let { return it }
         tryRenderNullableTargetCast()?.let { return it }
+        if (inner == "listOf()") {
+            val targetParsed = targetBase.asKotlinRenderedType()
+            val listElem = targetParsed?.singleArgOf("List", "MutableList")?.takeIf { it != "*" }
+            if (listElem != null) {
+                return "emptyList<$listElem>()"
+            }
+        }
+        disambiguateSamFnRefCast(targetHead)?.let { typedInner ->
+            return "(($typedInner as Any?) as $targetType)"
+        }
         if (targetType == inner) return inner
         return "(($inner as Any?) as $targetType)"
+    }
+
+    private fun disambiguateSamFnRefCast(targetHead: String): String? {
+        if (targetHead !in emitter.synthesizedSamDeclarations || "::" !in inner) return null
+        val path = (emitter.unwrapParenOrGroupExpr(sourceExpr) as? Expr.Path)?.takeIf { it.qself == null } ?: return null
+        val segs = path.path.segments.toList()
+        if (segs.size < 2) return null
+        val ownerRaw = segs[segs.size - 2].cleanIdent()
+        val methodRaw = segs.last().cleanIdent()
+        if (ownerRaw.isEmpty() || methodRaw.isEmpty() || !ownerRaw.first().isUpperCase()) return null
+        val ownerKt = if (ownerRaw == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(ownerRaw)
+        if (ownerKt.isNullOrEmpty()) return null
+        val methodKt = rustFunctionIdentToKotlin(methodRaw)
+        if (!inner.trim().endsWith("::$methodKt")) return null
+        val (_, sig) = emitter.resolveMethodSignatureForOwner(ownerKt, methodKt) ?: return null
+        if (!sig.hasSelfReceiver()) return null
+        val typedParams = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
+        val paramTypes = listOf(ownerKt) + typedParams.map { emitter.renderType(it.patType.ty, ownerKt) }
+        val retType = extractReturnSynType(sig.output)?.let { emitter.renderType(it, ownerKt) } ?: "Unit"
+        if (paramTypes.any { '*' in it } || '*' in retType) return null
+        return "($inner as (${paramTypes.joinToString(", ")}) -> $retType)"
     }
 
     private fun renderRawPointerTargetCast(resolvedPtrTarget: String?, pointerPointee: String): String {
@@ -2050,7 +2081,10 @@ internal class TypeParameterClauseEmitter(
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
-            (!forImplOrTraitType && ktTrait in emitter.headerContext.crateNonNominalOnlyTraits) ||
+            (
+                !forImplOrTraitType &&
+                    ktTrait in emitter.headerContext.crateNonNominalOnlyTraits
+            ) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null
