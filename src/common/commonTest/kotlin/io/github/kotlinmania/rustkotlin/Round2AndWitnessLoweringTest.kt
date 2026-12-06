@@ -4884,6 +4884,10 @@ class Round2AndWitnessLoweringTest {
                 let _ = out.write_char('!');
                 let _ = out.write_fmt(args);
             }
+
+            pub fn finish_hasher<H: Hasher>(h: &H) -> u64 {
+                h.finish()
+            }
             """.trimIndent()
         val kt =
             translateRustSourceToKotlin(
@@ -5081,5 +5085,29 @@ class Round2AndWitnessLoweringTest {
         assertContains(msgSendKt, "invokeInnerFn: (Imp, Inner) -> ReturnInner")
         assertContains(msgSendKt, "ptr.sendMsg(args1, invokeInnerFn)")
         assertFalse(msgSendKt.contains("(Any?) -> Any?"), "RetainSemantics send_message witness must infer ReturnInner, not Any?:\n$msgSendKt")
+
+        val onlyHashKt =
+            translateRustSourceToKotlin(
+                recognizeRust(
+                    """
+                    use core::hash::{Hash, Hasher};
+                    pub struct OnlyHash(pub i32);
+                    impl Hash for OnlyHash {
+                        fn hash<H: Hasher>(&self, state: &mut H) {
+                            self.0.hash(state);
+                        }
+                    }
+                    """.trimIndent(),
+                ),
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.syn",
+                        projectNamespace = "io.github.kotlinmania.syn",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        externalCrateSymbolPackages =
+                            mapOf("core" to mapOf("Hasher" to listOf("io.github.kotlinmania.rustlang.core.hash"))),
+                    ),
+            )
+        assertFalse(onlyHashKt.contains("core.hash"), "Unused Hasher import when Hash lowers to hashCode() must be pruned:\n$onlyHashKt")
     }
 }

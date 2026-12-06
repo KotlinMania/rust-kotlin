@@ -2276,7 +2276,8 @@ private class UseItemImportEmitter(
             TranslationSession.sharedModuleFile != null ||
             headerContext.isModuleRootSource ||
             headerContext.isBatchCrateOutput ||
-            localBoundIdent in emitter.witnessedSuppressedTraitNames
+            localBoundIdent in emitter.witnessedSuppressedTraitNames ||
+            localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
 
     companion object {
         private val FILE_OR_DIR_NAMES = wordSet("FILE DIR")
