@@ -1557,6 +1557,61 @@ private class CrateAbiSessionScanner(
                 .mapNotNull { it.path.lastKotlinTypeName() }
                 .toSet()
 
+        fun isOptionImplSelfType(selfTy: SynType): Boolean {
+            var cur = unwrapSynType(selfTy)
+            while (cur is SynType.Reference) {
+                cur = unwrapSynType(cur.elem)
+            }
+            val p = cur as? SynType.Path ?: return false
+            return p.qself == null && p.path.lastCleanIdent() == "Option"
+        }
+
+        fun isBlanketTypeParamImplSelfType(
+            selfTy: SynType,
+            implTpNames: Set<String>,
+        ): Boolean {
+            var cur = unwrapSynType(selfTy)
+            while (cur is SynType.Reference || cur is SynType.Ptr) {
+                cur =
+                    when (cur) {
+                        is SynType.Reference -> unwrapSynType(cur.elem)
+                        is SynType.Ptr -> unwrapSynType(cur.elem)
+                    }
+            }
+            val p = cur as? SynType.Path ?: return false
+            if (p.qself != null) return false
+            val raw = p.path.singleSegment()?.cleanIdent() ?: return false
+            return rustTypeIdentToKotlin(raw) in implTpNames
+        }
+
+        fun traitMethodReturnsOwnAssocType(traitKt: String): Boolean {
+            val decl =
+                declaredTraitAsts[traitKt]
+                    ?: declaredTraitAsts.entries.firstOrNull { it.key.endsWith(".$traitKt") }?.value
+                    ?: return false
+            val defaultlessRawAssocs =
+                decl.items
+                    .filterIsInstance<TraitItem.AssocType>()
+                    .filter { it.default == null }
+                    .mapTo(hashSetOf()) { it.ident.cleanIdent() }
+            if (defaultlessRawAssocs.isEmpty()) return false
+            var mentionsAssoc = false
+            for (tItem in decl.items) {
+                if (tItem !is TraitItem.Fn) continue
+                val outTy = (tItem.sig.output as? ReturnType.TypeReturn)?.ty ?: continue
+                object : Visit() {
+                    override fun visitPath(p: io.github.kotlinmania.syn.Path) {
+                        if (p.segments.toList().any { it.cleanIdent() in defaultlessRawAssocs }) {
+                            mentionsAssoc = true
+                        }
+                        super.visitPath(p)
+                    }
+                }.visitType(outTy)
+                if (mentionsAssoc) return true
+            }
+            return false
+        }
+
         fun isNonNominalImplSelfType(
             selfTy: SynType,
             implTpNames: Set<String>,
@@ -2222,14 +2277,18 @@ private class CrateAbiSessionScanner(
         }
         val crossFileNominalTraits = crossFileTraitImpls.values.flatten().mapTo(hashSetOf()) { it.traitSimpleName }
         for ((traitKt, impls) in traitImplSelfTypes) {
-            if (traitKt in declaredTraitSimpleNamesForImpls &&
-                impls.isNotEmpty() &&
-                (
-                    impls.all { (selfTy, tpNames) -> isNonNominalImplSelfType(selfTy, tpNames) } ||
-                        (traitKt !in traitsWithSameFileNominalImpl && traitKt !in crossFileNominalTraits && traitKt !in supertraitSimpleNames)
-                )
-            ) {
-                nonNominalOnlyTraits += traitKt
+            if (traitKt in declaredTraitSimpleNamesForImpls && impls.isNotEmpty()) {
+                val allNonNominal = impls.all { (selfTy, tpNames) -> isNonNominalImplSelfType(selfTy, tpNames) }
+                val isCrossFileOptionOnlyTrait =
+                    traitKt !in traitsWithSameFileNominalImpl &&
+                        traitKt !in crossFileNominalTraits &&
+                        traitKt !in supertraitSimpleNames &&
+                        impls.any { (selfTy, _) -> isOptionImplSelfType(selfTy) } &&
+                        impls.none { (selfTy, tpNames) -> isBlanketTypeParamImplSelfType(selfTy, tpNames) } &&
+                        !traitMethodReturnsOwnAssocType(traitKt)
+                if (allNonNominal || isCrossFileOptionOnlyTrait) {
+                    nonNominalOnlyTraits += traitKt
+                }
             }
         }
         if (!rawAbiMode && crossFileTraitImpls.isNotEmpty()) {

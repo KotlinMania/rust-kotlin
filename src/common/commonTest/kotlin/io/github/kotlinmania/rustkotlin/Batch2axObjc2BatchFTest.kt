@@ -152,6 +152,31 @@ class Batch2axObjc2BatchFTest {
                 v.macos == OSVersion::MIN
             }
 
+            pub trait ConvertArg {
+                type Inner;
+                type Writeback;
+                fn into_arg(self) -> (Self::Inner, Self::Writeback);
+            }
+            pub trait ConvertTarget {
+                fn as_raw(self) -> usize;
+            }
+            impl<T> ConvertTarget for T {
+                fn as_raw(self) -> usize { 0 }
+            }
+            impl<T: ConvertTarget> ConvertArg for T {
+                type Inner = T;
+                type Writeback = ();
+                fn into_arg(self) -> (Self::Inner, Self::Writeback) { (self, ()) }
+            }
+            impl<T> ConvertArg for Option<Retained<T>> {
+                type Inner = usize;
+                type Writeback = ();
+                fn into_arg(self) -> (Self::Inner, Self::Writeback) { (0, ()) }
+            }
+            pub fn into_arguments<Inner, Writeback, A: ConvertArg<Inner = Inner, Writeback = Writeback>>(arg: A) -> (Inner, Writeback) {
+                arg.into_arg()
+            }
+
             pub trait MaybeOptionRetained {
                 type Inner;
                 fn consumed_return(self) -> usize;
@@ -305,8 +330,10 @@ class Batch2axObjc2BatchFTest {
         // F2B: Super : ClassType<*, *> uses wildcards for inner assocs
         assertContains(macroHelpersKt, "Super : ClassType<*, *>")
         assertFalse(macroHelpersKt.contains("ClassType<Super, Super, ThreadKind>"), macroHelpersKt)
-        // F3A: MaybeOptionRetained treated as non-nominal-only (no superinterface in header of messageReceiveIntoReturn)
+        // F3A: MaybeOptionRetained treated as non-nominal-only (no superinterface in header of messageReceiveIntoReturn),
+        // while ConvertArg (blanket + returns own assoc types) stays nominal!
         assertContains(macroHelpersKt, "consumedReturnRetFn: (Ret) -> Int")
+        assertContains(macroHelpersKt, "fun <Inner, Writeback, A : ConvertArg<Inner, Writeback>> intoArguments(arg: A): Pair<Inner, Writeback>")
 
         val callerKt = outputs["/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/caller/Caller.kt"]
         assertNotNull(callerKt)
