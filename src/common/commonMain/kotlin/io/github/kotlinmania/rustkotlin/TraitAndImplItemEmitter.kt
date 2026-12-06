@@ -2404,13 +2404,22 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         if (!isLocalItem && traitPath != null && closureRecv == null && standaloneTraitKt != null) {
             val selfBase = selfTypeRendered.simpleKotlinTypeName()
             val rawSelfUnwrapped = unwrapSynType(item.selfType)
+            val selfTargetSyn = if (rawSelfUnwrapped is SynType.Reference) unwrapSynType(rawSelfUnwrapped.elem) else rawSelfUnwrapped
+            val implTypeParamNames = collectGenericTypeParamNames(item.generics)
+            val selfIsConstrainedTypeParam =
+                selfBase in implTypeParamNames &&
+                    filteredImplGenerics.params.toList().any { gp ->
+                        gp is GenericParam.TypeParam &&
+                            rustTypeIdentToKotlin(gp.ident.cleanIdent()) == selfBase &&
+                            gp.bounds.toList().any { b -> b is TypeParamBound.Trait && b.maybe == null }
+                    }
             val isExternalConcreteReceiver =
                 selfBase.isNotEmpty() &&
-                    selfBase !in inspector.declaredTypeNames &&
-                    selfBase !in collectGenericTypeParamNames(item.generics) &&
+                    (selfBase !in inspector.declaredTypeNames || selfIsConstrainedTypeParam) &&
+                    (selfBase !in implTypeParamNames || selfIsConstrainedTypeParam) &&
                     selfBase !in KOTLIN_JVM_VALUE_TYPES &&
                     selfBase !in setOf("Unit", "Any", "String") &&
-                    (rawSelfUnwrapped is SynType.Ptr || (rawSelfUnwrapped is SynType.Path && rawSelfUnwrapped.qself == null))
+                    (selfTargetSyn is SynType.Ptr || (selfTargetSyn is SynType.Path && selfTargetSyn.qself == null))
             if (isExternalConcreteReceiver) {
                 val traitDecl = inspector.declaredTraitsByName[standaloneTraitKt]
                 if (traitDecl != null) {

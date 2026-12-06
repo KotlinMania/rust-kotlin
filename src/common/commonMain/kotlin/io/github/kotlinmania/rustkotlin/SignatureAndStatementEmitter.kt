@@ -841,6 +841,47 @@ private fun KotlinJ2KEmitter.inferInnerPointerTargetSynType(
     return sourceInitializerType(unwrapped)?.let(::extractOuterPointerElemSynType)
 }
 
+private fun KotlinJ2KEmitter.extractWrapperPointeeFromRenderedType(
+    recvTy: String?,
+    allowGenericFallback: Boolean = false,
+): String? {
+    val cleanRecv = recvTy?.removeSuffix("?")?.trim() ?: return null
+    val head = cleanRecv.substringBefore('<').substringAfterLast('.')
+    return when (head) {
+        "List", "MutableList", "ArrayList", "Slice", "MutableSlice", "Array", "Vec", "Box",
+        "Retained", "Allocated", "PartialInit", "Weak", "NonNull",
+        ->
+            cleanRecv
+                .takeIf { it.endsWith(">") }
+                ?.substringAfter('<')
+                ?.dropLast(1)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "*" }
+        "UByteArray" -> "UByte"
+        "ByteArray" -> "Byte"
+        "UShortArray" -> "UShort"
+        "ShortArray" -> "Short"
+        "UIntArray" -> "UInt"
+        "IntArray" -> "Int"
+        "ULongArray" -> "ULong"
+        "LongArray" -> "Long"
+        "FloatArray" -> "Float"
+        "DoubleArray" -> "Double"
+        "BooleanArray" -> "Boolean"
+        "String" -> "UByte"
+        else ->
+            if (allowGenericFallback) {
+                cleanRecv
+                    .asKotlinRenderedType()
+                    ?.singleTypeArg
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it != "*" }
+            } else {
+                null
+            }
+    }
+}
+
 private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
     argExpr: Expr,
     selfTypeName: String?,
@@ -875,43 +916,10 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                 sourceInitializerType(unwrapped)
                     ?.let { extractPointeeRenderedFromSynType(it, selfTypeName) }
                     ?.let { return it }
-                inferExprRenderedType(unwrapped.receiver, selfTypeName)?.let { recvTy ->
-                    val cleanRecv = recvTy.removeSuffix("?").trim()
-                    val head = cleanRecv.substringBefore('<').substringAfterLast('.')
-                    when (head) {
-                        "List", "MutableList", "ArrayList", "Slice", "MutableSlice", "Array", "Vec", "Box",
-                        "Retained", "Allocated", "PartialInit", "Weak", "NonNull",
-                        ->
-                            if (cleanRecv.endsWith(">")) {
-                                return cleanRecv
-                                    .substringAfter('<')
-                                    .dropLast(1)
-                                    .trim()
-                                    .takeIf { it.isNotEmpty() && it != "*" }
-                            }
-                        "UByteArray" -> return "UByte"
-                        "ByteArray" -> return "Byte"
-                        "UShortArray" -> return "UShort"
-                        "ShortArray" -> return "Short"
-                        "UIntArray" -> return "UInt"
-                        "IntArray" -> return "Int"
-                        "ULongArray" -> return "ULong"
-                        "LongArray" -> return "Long"
-                        "FloatArray" -> return "Float"
-                        "DoubleArray" -> return "Double"
-                        "BooleanArray" -> return "Boolean"
-                        "String" -> return "UByte"
-                        else ->
-                            if (rawMethod == "as_nonnull_ptr") {
-                                cleanRecv
-                                    .asKotlinRenderedType()
-                                    ?.singleTypeArg
-                                    ?.trim()
-                                    ?.takeIf { it.isNotEmpty() && it != "*" }
-                                    ?.let { return it }
-                            }
-                    }
-                }
+                extractWrapperPointeeFromRenderedType(
+                    inferExprRenderedType(unwrapped.receiver, selfTypeName),
+                    allowGenericFallback = rawMethod == "as_nonnull_ptr",
+                )?.let { return it }
                 inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)?.let { return it }
             }
         }
@@ -925,6 +933,16 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     .orEmpty()
             val lastSeg = segs.lastOrNull()
             val rawCallName = lastSeg?.cleanIdent()
+            if (segs.size >= 2 &&
+                rawCallName in setOf("as_ptr", "as_mut_ptr", "as_nonnull_ptr", "into_raw") &&
+                unwrapped.args.size == 1
+            ) {
+                val arg0Expr = unwrapped.args.first()!!
+                extractWrapperPointeeFromRenderedType(
+                    inferExprRenderedType(arg0Expr, selfTypeName),
+                    allowGenericFallback = rawCallName == "as_nonnull_ptr",
+                )?.let { return it }
+            }
             if (segs.size == 1 && rawCallName != null) {
                 val ktCallName = rustFunctionIdentToKotlin(rawCallName)
                 val targetFn =
@@ -3522,7 +3540,22 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                             ?.singleSegment()
                             ?.cleanIdent()
                     val localKt = pathIdent?.let { scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
-                    (localKt?.let { currentSourceParameterTypes[it] })
+                    val tupleSyn =
+                        (unwrapped as? Expr.Tuple)?.takeIf { it.elems.size >= 2 }?.let { tup ->
+                            val elemList = SynTypeList()
+                            for (elem in tup.elems.toList()) {
+                                val elemSyn =
+                                    sourceInitializerType(elem)
+                                        ?: inferExprRenderedType(elem, selfTypeName)?.let(::renderedKotlinTypeToSynType)
+                                        ?: inferExprNumericKind(elem, selfTypeName)
+                                            ?.let { renderedKotlinTypeToSynType(numericKindToPureTypeName(it)) }
+                                        ?: renderedKotlinTypeToSynType("Any?")!!
+                                elemList.push(elemSyn) { Comma.default() }
+                            }
+                            SynType.Tuple(Paren(Span.callSite()), elemList)
+                        }
+                    tupleSyn
+                        ?: (localKt?.let { currentSourceParameterTypes[it] })
                         ?: sourceInitializerType(argExpr)
                         ?: inferExprRenderedType(argExpr, selfTypeName)?.let(::renderedKotlinTypeToSynType)
                 }
@@ -3722,7 +3755,8 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 }
                             } else if (ws.rawMethodName == "default" && arity == 0 && mappedKt == "Unit") {
                                 "{ Unit }"
-                            } else if (mappedKt == "Unit" && targetArgSyn != null) {
+                            } else if (targetArgSyn != null && (mappedKt == "Unit" || unwrapSynType(targetArgSyn) is SynType.Tuple)) {
+                                val unwrappedTuple = unwrapSynType(targetArgSyn) as? SynType.Tuple
                                 val tpBounds =
                                     (
                                         collectBoundsForNamedGenericParam(calleeSig.generics, ws.actualTp, selfTypeName) +
@@ -3737,9 +3771,40 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                             } == true
                                         }?.path ?: tpBounds.singleOrNull()?.path
                                 if (matchingBoundPath != null) {
-                                    val standaloneFnName = disambiguateReceiverlessTraitImplFnName(matchingBoundPath, ktMethod, targetArgSyn)
+                                    val tupleTemplateSyn =
+                                        if (unwrappedTuple != null && unwrappedTuple.elems.size in 1..26) {
+                                            val elems = SynTypeList()
+                                            for (idx in 0 until unwrappedTuple.elems.size) {
+                                                elems.push(
+                                                    SynType.Path(null, Path.from(Ident.new(('A' + idx).toString(), Span.callSite()))),
+                                                ) { Comma.default() }
+                                            }
+                                            SynType.Tuple(Paren(Span.callSite()), elems)
+                                        } else {
+                                            targetArgSyn
+                                        }
+                                    val concreteStandaloneFn = disambiguateReceiverlessTraitImplFnName(matchingBoundPath, ktMethod, targetArgSyn)
+                                    val genericTupleFn = disambiguateReceiverlessTraitImplFnName(matchingBoundPath, ktMethod, tupleTemplateSyn)
+                                    fun lookupStandalonePkg(fnName: String): String? =
+                                        resolveCrateSubpackageTargetPkg(fnName)
+                                            ?: headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { symMap ->
+                                                symMap[fnName]?.firstOrNull()
+                                            }
+                                    val concretePkg = lookupStandalonePkg(concreteStandaloneFn)
+                                    val genericPkg =
+                                        if (concretePkg == null && genericTupleFn != concreteStandaloneFn) {
+                                            lookupStandalonePkg(genericTupleFn)
+                                        } else {
+                                            null
+                                        }
+                                    val (standaloneFnName, foundPkg) =
+                                        if (genericPkg != null) {
+                                            genericTupleFn to genericPkg
+                                        } else {
+                                            concreteStandaloneFn to concretePkg
+                                        }
                                     val targetPkg =
-                                        resolveCrateSubpackageTargetPkg(standaloneFnName)
+                                        foundPkg
                                             ?: matchingBoundPath.lastKotlinTypeName()?.let(::resolveCrateSubpackageTargetPkg)
                                     val callTarget =
                                         if (targetPkg != null) {
@@ -3748,17 +3813,24 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                             registerCompanionExtensionImportIfNeeded(standaloneFnName)
                                             standaloneFnName
                                         }
-                                    val explicitRetTypeArg =
-                                        if (ktMethod == "invoke" && expectedReturnRenderedType == "Unit") {
-                                            "<Unit>"
-                                        } else {
-                                            ""
+                                    val explicitFnTypeArgs =
+                                        when {
+                                            genericPkg != null &&
+                                                unwrappedTuple != null &&
+                                                expectedReturnRenderedType != null &&
+                                                expectedReturnRenderedType !in setOf("Any", "Any?", "*") -> {
+                                                val elemTypes = unwrappedTuple.elems.toList().map { renderType(it, selfTypeName).trim() }
+                                                val retClean = expectedReturnRenderedType.trim()
+                                                "<${(elemTypes + retClean).joinToString(", ")}>"
+                                            }
+                                            ktMethod == "invoke" && expectedReturnRenderedType == "Unit" -> "<Unit>"
+                                            else -> ""
                                         }
                                     if (arity == 0) {
-                                        "{ $callTarget$explicitRetTypeArg() }"
+                                        "{ $callTarget$explicitFnTypeArgs() }"
                                     } else {
                                         val params = (0 until arity).map { "wArg$it" }
-                                        "{ ${params.joinToString(", ")} -> $callTarget$explicitRetTypeArg(${params.joinToString(", ")}) }"
+                                        "{ ${params.joinToString(", ")} -> $callTarget$explicitFnTypeArgs(${params.joinToString(", ")}) }"
                                     }
                                 } else {
                                     registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")

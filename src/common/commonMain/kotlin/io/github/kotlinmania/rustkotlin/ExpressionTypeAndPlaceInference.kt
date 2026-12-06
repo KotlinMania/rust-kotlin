@@ -16,6 +16,7 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Meta
+import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
@@ -1404,17 +1405,23 @@ private class ExprTypeInferenceEngine(
                     ?: headerContext.externalCrateFnReturnTypes["$canonicalOwner.$methodKt"]
                     ?: headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]
             }
-            resolveImplMethodReturnType(canonicalOwner, methodKt)?.let { return it }
-            resolveImplMethodReturnType(ownerKt, methodKt)?.let { return it }
+            val fallbackCanonicalWithPenult =
+                if (penultTypeArgs.isNotEmpty()) "$canonicalOwner<${penultTypeArgs.joinToString(", ")}>" else canonicalOwner
+            val fallbackOwnerWithPenult =
+                if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
+            resolveImplMethodReturnType(canonicalOwner, methodKt, fallbackSelfType = fallbackCanonicalWithPenult)?.let { return it }
+            resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = fallbackOwnerWithPenult)?.let { return it }
             val matchedDirectSig =
                 emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.takeIf { (_, sig) ->
                     val typedArity = sig.inputs.toList().count { it is FnArg.Typed }
                     typedArity == callArgs.size || emitter.selectBlanketTraitDefaultSpec(ownerKt, methodKt, callArgs.size, selfTypeName) == null
                 }
             matchedDirectSig?.let { (resolvedOwner, sig) ->
+                val resolvedOwnerWithPenult =
+                    if (penultTypeArgs.isNotEmpty()) "$resolvedOwner<${penultTypeArgs.joinToString(", ")}>" else resolvedOwner
                 return when (val out = sig.output) {
                     is ReturnType.TypeReturn -> {
-                        val rendered = emitter.renderType(out.ty, resolvedOwner)
+                        val rendered = emitter.renderType(out.ty, resolvedOwnerWithPenult)
                         if ('<' !in rendered) {
                             val renderedHead = rendered.removeSuffix("?").trim().substringAfterLast('.')
                             val crateRet = lookupCrateStaticFnReturnType()
@@ -1995,41 +2002,110 @@ private class ExprTypeInferenceEngine(
                     }
                 }
                 if (expr.turbofish == null && expr.args.isEmpty()) {
-                    val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
-                    val recvHead = parsedRecv?.headPath?.simpleKotlinTypeName()
-                    val singleArg =
-                        parsedRecv
-                            ?.typeArgs
-                            ?.singleOrNull()
-                            ?.trim()
-                            ?.takeIf { it.isNotEmpty() && it != "*" }
-                    when {
-                        rawMethod == "get" && recvHead in setOf("SyncUnsafeCell", "UnsafeCell") && singleArg != null ->
-                            return registerCorePtrType(isMut = true, pointee = singleArg)
-                        rawMethod == "as_ptr" && recvHead in setOf("Cell", "RefCell") && singleArg != null ->
-                            return "kotlin.reflect.KMutableProperty0<$singleArg>"
-                        rawMethod in setOf("read", "read_unaligned", "read_volatile") ->
-                            rawPointerPointeeType(lazyRecvType)?.trim()?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }?.let { return it }
-                        rawMethod == "lock" && recvHead == "Mutex" && singleArg != null ->
-                            return "MutexGuard<$singleArg>"
-                        rawMethod in setOf("read", "try_read") && recvHead == "RwLock" && singleArg != null ->
-                            return "RwLockReadGuard<$singleArg>"
-                        rawMethod in setOf("write", "try_write") && recvHead == "RwLock" && singleArg != null ->
-                            return "RwLockWriteGuard<$singleArg>"
-                        rawMethod == "borrow" && recvHead == "RefCell" && singleArg != null ->
-                            return "Ref<$singleArg>"
-                        rawMethod == "borrow_mut" && recvHead == "RefCell" && singleArg != null ->
-                            return "RefMut<$singleArg>"
-                        rawMethod in setOf("assume_init", "assume_init_read") && recvHead == "MaybeUninit" && singleArg != null ->
-                            return singleArg
-                    }
+                    lazyRecvType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.let { recvClean ->
+                            emitter.walkLocalAliasChain(recvClean, selfTypeName, includeCrateDefaults = true) { parsedRecv ->
+                                val recvHead = parsedRecv.headPath.simpleKotlinTypeName()
+                                val singleArg =
+                                    parsedRecv.typeArgs
+                                        .singleOrNull()
+                                        ?.trim()
+                                        ?.takeIf { it.isNotEmpty() && it != "*" }
+                                when {
+                                    rawMethod == "get" && recvHead in setOf("SyncUnsafeCell", "UnsafeCell") && singleArg != null ->
+                                        registerCorePtrType(isMut = true, pointee = singleArg)
+                                    rawMethod == "as_ptr" && recvHead in setOf("Cell", "RefCell") && singleArg != null ->
+                                        "kotlin.reflect.KMutableProperty0<$singleArg>"
+                                    rawMethod in setOf("read", "read_unaligned", "read_volatile") ->
+                                        rawPointerPointeeType(parsedRecv.nonNullText)
+                                            ?.trim()
+                                            ?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }
+                                    rawMethod == "lock" && recvHead == "Mutex" && singleArg != null ->
+                                        "MutexGuard<$singleArg>"
+                                    rawMethod in setOf("read", "try_read") && recvHead == "RwLock" && singleArg != null ->
+                                        "RwLockReadGuard<$singleArg>"
+                                    rawMethod in setOf("write", "try_write") && recvHead == "RwLock" && singleArg != null ->
+                                        "RwLockWriteGuard<$singleArg>"
+                                    rawMethod == "borrow" && recvHead == "RefCell" && singleArg != null ->
+                                        "Ref<$singleArg>"
+                                    rawMethod == "borrow_mut" && recvHead == "RefCell" && singleArg != null ->
+                                        "RefMut<$singleArg>"
+                                    rawMethod in setOf("assume_init", "assume_init_read") && recvHead == "MaybeUninit" && singleArg != null ->
+                                        singleArg
+                                    else -> null
+                                }
+                            }
+                        }?.let { return it }
                 }
                 inferDeclaredOrCrateMethodReturn(expr, rawMethod, lazyRecvType ?: return null)
             }
         }
     }
 
+    private fun resolveBareMethodAssocReturn(
+        ownerKt: String,
+        recvTy: String,
+        rawRet: String?,
+    ): String? {
+        val trimmed = rawRet?.trim() ?: return null
+        val builtinNames =
+            setOf(
+                "Unit",
+                "Any",
+                "String",
+                "Boolean",
+                "Char",
+                "Byte",
+                "Short",
+                "Int",
+                "Long",
+                "UByte",
+                "UShort",
+                "UInt",
+                "ULong",
+                "Float",
+                "Double",
+                "Nothing",
+            )
+        val isBareAssocCandidate =
+            trimmed.isNotEmpty() &&
+                trimmed.first().isUpperCase() &&
+                trimmed.all { it.isLetterOrDigit() || it == '_' } &&
+                trimmed !in emitter.inspector.declaredTypeNames &&
+                trimmed !in emitter.activeTypeParamNames &&
+                trimmed !in builtinNames
+        if (isBareAssocCandidate) {
+            emitter.resolveOwnerAssocTypeForLifting(ownerKt, trimmed, recvTy)?.let { return it }
+        }
+        return trimmed
+    }
+
     private fun inferDeclaredOrCrateMethodReturn(
+        expr: Expr.MethodCall,
+        rawMethod: String,
+        receiverType: String,
+    ): String? {
+        var curRecv = receiverType
+        val visited = hashSetOf<String>()
+        repeat(5) {
+            val cleanCur = curRecv.removeSuffix("?").trim()
+            if (!visited.add(cleanCur)) return null
+            inferDeclaredOrCrateMethodReturnDirect(expr, rawMethod, curRecv)?.let { rawRet ->
+                val ownerForAssoc = cleanCur.asKotlinRenderedType()?.simpleName.orEmpty()
+                return if (ownerForAssoc.isNotEmpty()) {
+                    resolveBareMethodAssocReturn(ownerForAssoc, cleanCur, rawRet)
+                } else {
+                    rawRet
+                }
+            }
+            curRecv = emitter.resolveDirectDerefTarget(cleanCur) ?: return null
+        }
+        return null
+    }
+
+    private fun inferDeclaredOrCrateMethodReturnDirect(
         expr: Expr.MethodCall,
         rawMethod: String,
         receiverType: String,
@@ -2093,7 +2169,7 @@ private class ExprTypeInferenceEngine(
         emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
         headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
         headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
-        emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.let { (resolvedOwner, sig) ->
+        emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.let { (_, sig) ->
             if (explicitMethodTypeArgs.isNotEmpty()) {
                 emitter
                     .substituteCallReturnType(
@@ -2106,7 +2182,7 @@ private class ExprTypeInferenceEngine(
                     )?.let { return it }
             }
             extractReturnSynType(sig.output)?.let { retSyn ->
-                return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: resolvedOwner)
+                return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
             }
         }
         emitter.sameFileUniqueMethodWitnessTarget(ownerKt, rawMethod)?.let { (sig, _, ownerGen) ->
@@ -2133,8 +2209,11 @@ private class ExprTypeInferenceEngine(
     ): String? {
         val retSyn = inspector.implMethodReturnSynTypes[ownerKt to methodKt] ?: return null
         val ownerSyn = inspector.implMethodOwnerSynTypes[ownerKt to methodKt]
+        val hasConcreteFallback = fallbackSelfType != ownerKt && fallbackSelfType.startsWith("$ownerKt<")
         val resolvedSelf =
-            if (ownerSyn != null) {
+            if (hasConcreteFallback) {
+                fallbackSelfType
+            } else if (ownerSyn != null) {
                 val baseRendered = emitter.renderType(ownerSyn, ownerKt)
                 val defaultArgs = inspector.typeDefaultArgsByType[ownerKt].orEmpty()
                 val seg = (unwrapSynType(ownerSyn) as? SynType.Path)?.path?.segments?.last()
@@ -2854,6 +2933,11 @@ internal fun KotlinJ2KEmitter.getFnLookupIndex(): EmitterFnLookupIndex {
                 }
             }
         }
+        for (item in items) {
+            if (item is Item.Mod && !itemHasDocOnlyCfg(item)) {
+                (item.content as? ModContent.Inline)?.items?.let(::scanItems)
+            }
+        }
     }
 
     sharedMod?.items?.let(::scanItems)
@@ -3495,7 +3579,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     return renderedExpr
 }
 
-private fun substituteKotlinTypeIdent(
+internal fun substituteKotlinTypeIdent(
     renderedType: String,
     subst: Map<String, String>,
 ): String {

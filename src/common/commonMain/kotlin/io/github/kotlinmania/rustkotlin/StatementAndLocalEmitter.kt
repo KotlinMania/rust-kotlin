@@ -1532,8 +1532,14 @@ private fun extractDirectObjcMsgSendReturnType(exprText: String): String? {
 
 private fun extractRunBlockTailExprText(blockText: String): String? {
     val trimmed = blockText.trim()
-    if (!trimmed.startsWith("run {") || !trimmed.endsWith("}")) return null
-    val inner = trimmed.removePrefix("run {").dropLast(1).trim()
+    val inner =
+        when {
+            trimmed.startsWith("run {") && trimmed.endsWith("}") ->
+                trimmed.removePrefix("run {").dropLast(1).trim()
+            trimmed.startsWith("{") && trimmed.endsWith("}") ->
+                trimmed.removePrefix("{").dropLast(1).trim()
+            else -> return null
+        }
     if (inner.isEmpty()) return null
     var parenDepth = 0
     var braceDepth = 0
@@ -1547,7 +1553,7 @@ private fun extractRunBlockTailExprText(blockText: String): String? {
             '{' -> braceDepth++
             '}' -> if (braceDepth > 0) braceDepth--
             '<' -> angleDepth++
-            '>' -> if (angleDepth > 0) angleDepth--
+            '>' -> if ((i == 0 || inner[i - 1] != '-') && angleDepth > 0) angleDepth--
             ';', '\n' -> if (parenDepth == 0 && braceDepth == 0 && angleDepth == 0) lastSepIdx = i
         }
         i++

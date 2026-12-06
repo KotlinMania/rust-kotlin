@@ -117,6 +117,33 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
             return null
         }
     }
+    val initRefSyn = sourceInitializerType(unwrapped)?.let(::unwrapSynType)
+    if (initRefSyn is SynType.Reference && initRefSyn.mutability == null) {
+        return null
+    }
+    if (unwrapped is Expr.MethodCall) {
+        val recvClean =
+            inferExprRenderedType(unwrapped.receiver, selfTypeName)
+                ?.removeSuffix("?")
+                ?.trim()
+        val ownerSimple = recvClean?.simpleKotlinTypeName()
+        if (!ownerSimple.isNullOrEmpty()) {
+            val rawMethod = unwrapped.method.toString().removePrefix("r#")
+            val methodKt = rustFunctionIdentToKotlin(rawMethod)
+            val methodSig =
+                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerSimple, rawMethod)?.first
+                    ?: resolveMethodSignatureForOwner(ownerSimple, methodKt)?.second
+            val retSyn = methodSig?.output?.let(::extractReturnSynType)?.let(::unwrapSynType)
+            if (retSyn is SynType.Reference && retSyn.mutability == null) {
+                return null
+            }
+        }
+    } else if (unwrapped is Expr.Call) {
+        val retSyn = resolveCalleeExprReturnSynType(unwrapped.func, selfTypeName)?.let(::unwrapSynType)
+        if (retSyn is SynType.Reference && retSyn.mutability == null) {
+            return null
+        }
+    }
     val renderedTy = inferExprRenderedType(expr, selfTypeName)
     return when {
         rawPointerPointeeType(renderedTy) != null -> DerefPlaceKind.RAW_POINTER
@@ -1099,7 +1126,34 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
                         pointeeLayout = resolveRenderedTypeLayoutExpr(rhsTy)
                     }
                 }
-                return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, ${renderExpr(expr.right, indent, selfTypeName)})"
+                val rhsNumKind =
+                    when {
+                        pointeeLayout.startsWith("PrimitiveLayouts.") ->
+                            when (pointeeLayout.removePrefix("PrimitiveLayouts.")) {
+                                "U8" -> NumericKind.U8
+                                "U16" -> NumericKind.U16
+                                "U32" -> NumericKind.U32
+                                "U64" -> NumericKind.U64
+                                "USIZE" -> resolvePointerSizedNumericKind(signed = false)
+                                "I8" -> NumericKind.I8
+                                "I16" -> NumericKind.I16
+                                "I32" -> NumericKind.I32
+                                "I64" -> NumericKind.I64
+                                "ISIZE" -> resolvePointerSizedNumericKind(signed = true)
+                                "F32" -> NumericKind.F32
+                                "F64" -> NumericKind.F64
+                                else -> null
+                            }
+                        else ->
+                            rawPointerPointeeType(inferExprRenderedType(leftExpr.expr, selfTypeName))?.let(::resolveNumericKind)
+                    }
+                val renderedRight =
+                    if (rhsNumKind != null) {
+                        renderTypedNumericInitializer(expr.right, rhsNumKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, $renderedRight)"
             }
             DerefPlaceKind.MUTABLE_REFERENCE ->
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write(${renderExpr(expr.right, indent, selfTypeName)})"

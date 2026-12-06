@@ -595,7 +595,12 @@ private class MethodCallLoweringContext(
         emitter.currentClosureTupleElemType = zipElemType
         emitter.currentClosureSingleParamType = iterSingleElemType
         val recvOwnerSimple = inferredRecvTy?.simpleKotlinTypeName()
-        if (recvOwnerSimple != null && method.isNotEmpty()) {
+        val rawHashZeroArgDerefGuard =
+            rawMethod == "hash" &&
+                allMethodArgs.isEmpty() &&
+                recvOwnerSimple != null &&
+                recvOwnerSimple in emitter.headerContext.crateDerefTargetSpecs
+        if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
             emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
         }
         val methodLookupKeys: List<String> =
@@ -1671,10 +1676,19 @@ private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
         if (hasherState == null &&
             ctx.rawMethod == "hash" &&
             ctx.renderedValueArgs.size == 1 &&
-            ctx.typeArgs.isEmpty() &&
-            ctx.emitter.currentStandaloneImplTraitPath?.lastIdentText() == "Hash"
+            ctx.typeArgs.isEmpty()
         ) {
-            return "(${ctx.receiver}).hashCode()"
+            if (ctx.emitter.currentStandaloneImplTraitPath?.lastIdentText() == "Hash") {
+                return "(${ctx.receiver}).hashCode()"
+            }
+            val cleanRecv = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+            val hasBuiltinCoreHash =
+                ctx.emitter.inferExprNumericKind(ctx.expr.receiver, ctx.selfTypeName) != null ||
+                    cleanRecv in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
+            if (hasBuiltinCoreHash) {
+                CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "${ctx.coreNs}.hash.hash")
+                return null
+            }
         }
         return null
     }
@@ -1759,7 +1773,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     }
                 }
                 when {
-                    recvSimple == targetSimple && qualifiedRecvHead == qualifiedTargetHead ->
+                    recvRendered == targetTy && qualifiedRecvHead == qualifiedTargetHead ->
                         return receiver
                     recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
                         val fnName = "from${recvSimple}T"
@@ -1768,10 +1782,13 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     }
                     recvSimple == "CString" && targetSimple == "CStr" ->
                         return "${ctx.recvAtom}.asCStr()"
-                    emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
-                        (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs ->
-                        return "${resolveFromOwner()}.from(${ctx.recvAtom})"
                     else -> {
+                        emitter.tryResolveStandaloneFromIntoCall(recvRendered, targetTy, ctx.recvAtom)?.let { return it }
+                        if (emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
+                            (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs
+                        ) {
+                            return "${resolveFromOwner()}.from(${ctx.recvAtom})"
+                        }
                         val listElemTy =
                             when {
                                 recvRendered.startsWith("MutableList<") && recvRendered.endsWith(">") ->
@@ -2571,6 +2588,39 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     }
     val callRendered =
         run {
+            if (rawMethod == "as_ref" && allMethodArgs.isEmpty() && typeArgs.isEmpty() && inferredRecvOwnerSimple != null) {
+                val expectedAsRefTargetSimple =
+                    (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.simpleKotlinTypeName()
+                        ?.takeIf { it.isNotEmpty() }
+                if (expectedAsRefTargetSimple != null) {
+                    val disambig = "asRef$expectedAsRefTargetSimple"
+                    val hasDisambig =
+                        disambig in emitter.inspector.instanceMethodsByType[inferredRecvOwnerSimple].orEmpty() ||
+                            "$inferredRecvOwnerSimple.$disambig" in emitter.headerContext.crateInstanceMethodKeys ||
+                            "$inferredRecvOwnerSimple.$disambig" in emitter.headerContext.crateFnReturnTypes ||
+                            emitter.scopedAbiKeysForRenderedType(inferredRecvOwnerSimple).any {
+                                "$it.$disambig" in emitter.headerContext.crateInstanceMethodKeys ||
+                                    "$it.$disambig" in emitter.headerContext.crateFnReturnTypes
+                            }
+                    if (hasDisambig) {
+                        method = disambig
+                    }
+                }
+            }
+            val zeroArgHashPrefersDeref =
+                rawMethod == "hash" &&
+                    allMethodArgs.isEmpty() &&
+                    inferredRecvOwnerSimple != null &&
+                    inferredRecvOwnerSimple in emitter.headerContext.crateDerefTargetSpecs
+            val resolvedSigForOwner =
+                if (!zeroArgHashPrefersDeref && inferredRecvOwnerSimple != null) {
+                    emitter.resolveMethodSignatureForOwner(inferredRecvOwnerSimple, method)?.second
+                } else {
+                    null
+                }
             val directReceiverMethod =
                 inferredRecvOwnerSimple != null &&
                     (
@@ -2580,7 +2630,8 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 ?.first
                                 ?.sig
                                 ?.hasSelfReceiver() == true ||
-                            emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod)
+                            resolvedSigForOwner?.hasSelfReceiver() == true ||
+                            emitter.hasCrossFileDirectReceiverMethod(inferredRecvOwnerSimple, method, rawMethod, allMethodArgs.size)
                     )
             val recvFullTy =
                 if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
@@ -2858,7 +2909,11 @@ internal fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
     ownerSimple: String,
     methodKt: String,
     rawMethod: String,
+    valueArity: Int = -1,
 ): Boolean {
+    if (rawMethod == "hash" && valueArity == 0 && ownerSimple in headerContext.crateDerefTargetSpecs) {
+        return false
+    }
     val recvKeys = (scopedAbiKeysForRenderedType(ownerSimple) + ownerSimple).distinct()
     if (recvKeys.any { "$it.$methodKt" in headerContext.crateInstanceMethodKeys }) {
         return true
@@ -2889,6 +2944,118 @@ internal fun KotlinJ2KEmitter.hasCrossFileDirectReceiverMethod(
         }
     }
     return false
+}
+
+private fun matchStandaloneFromTypePattern(
+    pattern: String,
+    concrete: String,
+    typeVars: Set<String>,
+    bindings: MutableMap<String, String>,
+): Int? {
+    val pTrim = pattern.trim()
+    val cTrim = concrete.trim()
+    val pNullable = pTrim.endsWith("?")
+    val cNullable = cTrim.endsWith("?")
+    if (pTrim !in typeVars && pNullable != cNullable) return null
+    val pClean = if (pNullable && pTrim !in typeVars) pTrim.dropLast(1).trim() else pTrim
+    val cClean = if (cNullable && pTrim !in typeVars) cTrim.dropLast(1).trim() else cTrim
+    if (pClean in typeVars) {
+        val existing = bindings[pClean]
+        if (existing != null && existing != cClean) return null
+        bindings[pClean] = cClean
+        return 0
+    }
+    val pHasArgs = pClean.endsWith(">") && '<' in pClean
+    val cHasArgs = cClean.endsWith(">") && '<' in cClean
+    val pHead = (if (pHasArgs) pClean.substringBefore('<') else pClean).trim().simpleKotlinTypeName()
+    val cHead = (if (cHasArgs) cClean.substringBefore('<') else cClean).trim().simpleKotlinTypeName()
+    if (pHead != cHead) return null
+    val pArgs =
+        if (pHasArgs) {
+            KotlinTokenWalker.splitTopLevelCommaList(pClean.substringAfter('<').dropLast(1)).map { it.trim() }
+        } else {
+            emptyList()
+        }
+    val cArgs =
+        if (cHasArgs) {
+            KotlinTokenWalker.splitTopLevelCommaList(cClean.substringAfter('<').dropLast(1)).map { it.trim() }
+        } else {
+            emptyList()
+        }
+    if (pArgs.size != cArgs.size) return null
+    var score = 1
+    for (i in pArgs.indices) {
+        val subScore = matchStandaloneFromTypePattern(pArgs[i], cArgs[i], typeVars, bindings) ?: return null
+        score += subScore
+    }
+    return score
+}
+
+private fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
+    recvRendered: String,
+    targetTy: String,
+    recvAtom: String,
+): String? {
+    val candidates = CrateFnAstRegistry.lookupStandaloneFromFns(headerContext.crateFnAstRegistryKey)
+    if (candidates.isEmpty()) return null
+    val matches = mutableListOf<Triple<Int, String, CrateStandaloneTraitFnSpec>>()
+    for ((fnName, spec) in candidates) {
+        val paramSyn =
+            (
+                spec.sig.inputs
+                    .toList()
+                    .singleOrNull() as? FnArg.Typed
+            )?.patType?.ty ?: continue
+        val typeVars =
+            (
+                spec.implGenerics.params.toList() +
+                    spec.sig.generics.params
+                        .toList()
+            ).filterIsInstance<GenericParam.TypeParam>()
+                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                .toSet()
+        val paramPattern = renderType(paramSyn, selfTypeName = null).trim()
+        val retPattern = renderType(spec.implSelfType, selfTypeName = null).trim()
+        val bindings = linkedMapOf<String, String>()
+        val pScore = matchStandaloneFromTypePattern(paramPattern, recvRendered, typeVars, bindings) ?: continue
+        val rScore = matchStandaloneFromTypePattern(retPattern, targetTy, typeVars, bindings) ?: continue
+        if (paramPattern in typeVars) {
+            val boundAsAsRef =
+                (
+                    spec.implGenerics.params.toList() +
+                        spec.sig.generics.params
+                            .toList()
+                ).filterIsInstance<GenericParam.TypeParam>()
+                    .any { tp ->
+                        rustTypeIdentToKotlin(tp.ident.cleanIdent()) == paramPattern &&
+                            tp.bounds.toList().any { b ->
+                                (b as? TypeParamBound.Trait)?.path?.lastIdentText() == "AsRef"
+                            }
+                    }
+            if (boundAsAsRef && recvRendered.simpleKotlinTypeName() == targetTy.simpleKotlinTypeName()) {
+                val recvOwner = recvRendered.simpleKotlinTypeName()
+                val ownerTraits =
+                    scopedAbiKeysForRenderedType(recvOwner).flatMap { headerContext.crateOwnerImplementedTraits[it].orEmpty() } +
+                        headerContext.crateOwnerImplementedTraits[recvOwner].orEmpty()
+                if ("AsRef" !in ownerTraits) continue
+            }
+        }
+        matches += Triple(pScore + rScore, fnName, spec)
+    }
+    if (matches.isEmpty()) return null
+    val bestScore = matches.maxOf { it.first }
+    val winners = matches.filter { it.first == bestScore }
+    val (_, bestFnName, bestSpec) = winners.singleOrNull() ?: return null
+    if (bestSpec.sourceSubpkg != currentSubpackageString()) {
+        val nsPrefix = currentNamespacePrefix()
+        if (nsPrefix != null) {
+            val targetPkg = if (bestSpec.sourceSubpkg.isEmpty()) nsPrefix else "$nsPrefix.${bestSpec.sourceSubpkg}"
+            if (targetPkg != headerContext.packageName) {
+                CoreIntrinsicLowering.registerCoreImport(this, "$targetPkg.$bestFnName")
+            }
+        }
+    }
+    return "$bestFnName($recvAtom)"
 }
 
 internal fun KotlinJ2KEmitter.renderIntToBytesMethodCall(

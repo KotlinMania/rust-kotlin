@@ -17,6 +17,7 @@ import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
+import io.github.kotlinmania.syn.UnOp
 
 private val HOMOGENEOUS_BINARY_SIMD_INTRINSICS: Set<String>
     get() = activeRules().words("homogeneousBinarySimdIntrinsics")
@@ -1009,10 +1010,45 @@ internal class CallLoweringContext(
                         it.simpleKotlinTypeName().firstOrNull()?.isUpperCase() == true &&
                         it.simpleKotlinTypeName() != "Self"
                 } ?: selfTypeName
-        val derefTargetTy =
+        val rawDerefTargetTy =
             paramSynTy?.let { emitter.renderType(it, calleeOwnerSelf).trim() }
                 ?: expectedParamSimpleType
                 ?: stdlibCollectionParamFallback
+        val explicitCallTypeArgs =
+            (
+                (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.lastOrNull()
+                    ?.arguments as? PathArguments.AngleBracketed
+            )?.args
+                ?.toList()
+                ?.filterIsInstance<GenericArgument.TypeArg>()
+                .orEmpty()
+        val derefTargetTy =
+            if (rawDerefTargetTy != null && explicitCallTypeArgs.isNotEmpty() && paramSynTy != null) {
+                val formalNames = emitter.resolveCalleeFormalTypeParamNames(expr.func, selfTypeName)
+                if (formalNames.isNotEmpty() && explicitCallTypeArgs.size <= formalNames.size) {
+                    val subst =
+                        formalNames
+                            .zip(explicitCallTypeArgs)
+                            .mapNotNull { (tp, arg) ->
+                                arg.type.takeUnless { it is SynType.Infer }?.let { ty ->
+                                    tp to emitter.renderType(ty, selfTypeName).trim()
+                                }
+                            }.toMap()
+                    if (subst.isNotEmpty()) {
+                        substituteKotlinTypeIdent(rawDerefTargetTy, subst)
+                    } else {
+                        rawDerefTargetTy
+                    }
+                } else {
+                    rawDerefTargetTy
+                }
+            } else {
+                rawDerefTargetTy
+            }
         val finalCoerced =
             if (derefTargetTy != null && effectivePtrKind == null) {
                 emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName, requiredTrait = requiredTrait)
@@ -1146,6 +1182,17 @@ internal class CallLoweringContext(
                     val rest = renderedArgList.drop(1).joinToString(", ")
                     return "$recvAtom.$methodPart($rest)"
                 }
+                if (qTraitKt == "Hash" && "Hash" !in emitter.inspector.declaredTypeNames && methodBase == "hash" && renderedArgList.size == 2) {
+                    val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
+                    val recvClean = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                    if (emitter.inferExprNumericKind(rawArgs[0], selfTypeName) != null ||
+                        recvClean in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
+                    ) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.hash.hash")
+                    }
+                    return "$recvAtom.hash(${renderedArgList[1]})"
+                }
             }
         }
         if (renderedArgList.size == 1 && renderedArgList[0] == "this" && '.' in callee) {
@@ -1224,16 +1271,65 @@ internal class CallLoweringContext(
             if (loweredCmp != null) return loweredCmp
         }
         if (isUfcsTraitReceiverCall) {
-            val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
-            val recvOwnerSimple = inferPointeeNormalizedType(rawArgs[0])?.simpleKotlinTypeName()
+            val unwrappedRefArg0 = (emitter.unwrapParenOrGroupExpr(rawArgs[0]) as? Expr.Reference)?.expr ?: rawArgs[0]
+            val unwrappedDerefArg0 = emitter.unwrapParenOrGroupExpr(unwrappedRefArg0)
+            val rawRecvTy = inferPointeeNormalizedType(rawArgs[0])
+            val derefRecvTarget =
+                if (unwrappedDerefArg0 is Expr.Unary &&
+                    unwrappedDerefArg0.op is UnOp.Deref &&
+                    !renderedArgList[0].endsWith(".deref()") &&
+                    rawRecvTy != null
+                ) {
+                    val innerDerefTy = emitter.inferExprRenderedType(unwrappedDerefArg0.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                    innerDerefTy?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
+                } else {
+                    null
+                }
+            val needsUfcsDeref =
+                derefRecvTarget != null &&
+                    rawRecvTy != null &&
+                    methodBase !in emitter.inspector.instanceMethodsByType[rawRecvTy.simpleKotlinTypeName()].orEmpty()
+            val effectiveRecvRendered =
+                if (needsUfcsDeref) {
+                    if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) {
+                        "${renderedArgList[0]}.deref()"
+                    } else {
+                        "(${renderedArgList[0]}).deref()"
+                    }
+                } else {
+                    renderedArgList[0]
+                }
+            val recvAtom =
+                if (needsUfcsDeref || emitter.isAtomicPostfixReceiver(rawArgs[0], effectiveRecvRendered)) {
+                    effectiveRecvRendered
+                } else {
+                    "($effectiveRecvRendered)"
+                }
+            val recvOwnerSimple = (if (needsUfcsDeref) derefRecvTarget else rawRecvTy)?.simpleKotlinTypeName()
             if (recvOwnerSimple != null && methodBase.isNotEmpty()) {
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$methodBase")
             }
-            val ownerPkg = emitter.importedSimpleNameToPkg[ownerSimple]
+            val ownerPkg =
+                emitter.importedSimpleNameToPkg[ownerSimple]
+                    ?: emitter.resolveCrateSubpackageTargetPkg(ownerSimple)
+                    ?: emitter.headerContext.crateStandaloneTraitImplSubpackages.entries
+                        .firstOrNull { (k, _) -> k.first == ownerSimple }
+                        ?.value
+                        ?.let { sub ->
+                            val ns = emitter.currentNamespacePrefix()
+                            if (ns == null || sub.isEmpty()) ns else "$ns.$sub"
+                        }
+            val hasStandaloneExtensionImpl =
+                emitter.headerContext.crateStandaloneTraitImplSubpackages.keys
+                    .any { it.first == ownerSimple }
             if (ownerPkg != null &&
                 ownerPkg != emitter.headerContext.packageName &&
                 methodBase.isNotEmpty() &&
-                (recvOwnerSimple == null || (recvOwnerSimple in emitter.activeTypeParamNames && ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()))
+                (
+                    recvOwnerSimple == null ||
+                        hasStandaloneExtensionImpl ||
+                        (recvOwnerSimple in emitter.activeTypeParamNames && ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty())
+                )
             ) {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$ownerPkg.$methodBase")
             }
@@ -1603,6 +1699,44 @@ internal class CallLoweringContext(
                             currentTypeArgsSuffix = calleeShape.typeArgsSuffix,
                             selfTypeName = selfTypeName,
                         )
+                    val effectiveTypeArgs =
+                        if (augmentedTypeArgs.isEmpty() && calleeShape.typeArgsSuffix.isEmpty() && plainFuncPath != null) {
+                            val pathSegs = plainFuncPath.path.segments.toList()
+                            val penultTypeArgs =
+                                if (pathSegs.size >= 2) {
+                                    (pathSegs[pathSegs.size - 2].arguments as? PathArguments.AngleBracketed)
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.takeIf { list -> list.isNotEmpty() && list.none { it.type is SynType.Infer } }
+                                } else {
+                                    null
+                                }
+                            val liftSpec =
+                                if (penultTypeArgs != null) {
+                                    emitter.resolveFnGenericLiftingSpec(plainCalleeBase, selfTypeName)
+                                } else {
+                                    null
+                                }
+                            if (penultTypeArgs != null &&
+                                liftSpec != null &&
+                                liftSpec.prependedOwnerTypeParams.size == penultTypeArgs.size &&
+                                liftSpec.formalTypeParams.size >= penultTypeArgs.size &&
+                                liftSpec.liftedAssocs.isEmpty()
+                            ) {
+                                val penultRendered = penultTypeArgs.map { emitter.renderType(it.type, selfTypeName).trim() }
+                                if (penultRendered.none { it.isEmpty() || it == "*" || it == "Any?" }) {
+                                    val trailingWildcards = List(liftSpec.formalTypeParams.size - penultRendered.size) { "_" }
+                                    "<${(penultRendered + trailingWildcards).joinToString(", ")}>"
+                                } else {
+                                    ""
+                                }
+                            } else {
+                                ""
+                            }
+                        } else {
+                            augmentedTypeArgs
+                        }
                     val pkgShadowQual =
                         if ('.' !in plainCalleeBase &&
                             (emitter.inTopLevelExtensionImpl || !selfTypeName.isNullOrEmpty()) &&
@@ -1621,8 +1755,8 @@ internal class CallLoweringContext(
                         } else {
                             ""
                         }
-                    if (augmentedTypeArgs != calleeShape.typeArgsSuffix) {
-                        "$pkgShadowQual${calleeShape.basePath}$augmentedTypeArgs($fullArgs)"
+                    if (effectiveTypeArgs != calleeShape.typeArgsSuffix) {
+                        "$pkgShadowQual${calleeShape.basePath}$effectiveTypeArgs($fullArgs)"
                     } else {
                         "$pkgShadowQual$callee($fullArgs)"
                     }
@@ -1708,6 +1842,46 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprPointerKind(
             ?.getOrNull(argIdx)
             ?.takeIf { it.isNotEmpty() }
     }
+}
+
+private fun KotlinJ2KEmitter.resolveCalleeFormalTypeParamNames(
+    funcExpr: Expr,
+    selfTypeName: String?,
+): List<String> {
+    val fnPath = unwrapParenOrGroupExpr(funcExpr) as? Expr.Path ?: return emptyList()
+    if (fnPath.qself != null) return emptyList()
+    val segs = fnPath.path.segments.toList()
+    val lastSeg = segs.lastOrNull() ?: return emptyList()
+    val rawName = lastSeg.cleanIdent()
+    val ktName = rustFunctionIdentToKotlin(rawName)
+    if (segs.size == 1) {
+        val localFn =
+            activeLocalBlockItems
+                .filterIsInstance<Item.Fn>()
+                .firstOrNull { !itemHasDocOnlyCfg(it) && it.sig.cleanFnName() == rawName }
+        val resolvedSig =
+            localFn?.sig
+                ?: getFnLookupIndex().entriesByKey[rawName]?.firstOrNull { !it.isForeign }?.sig
+                ?: getFnLookupIndex().nonForeignByKtName[ktName]?.firstOrNull()?.sig
+        if (resolvedSig != null) {
+            return resolvedSig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+        }
+    } else if (segs.size >= 2) {
+        val penultRaw = segs[segs.size - 2].cleanIdent()
+        val ownerKt =
+            when {
+                penultRaw == "Self" -> selfTypeName?.headKotlinTypePath()
+                penultRaw.firstOrNull()?.isUpperCase() == true -> rustTypeIdentToKotlin(penultRaw)
+                else -> null
+            }
+        if (ownerKt != null) {
+            resolveFnGenericLiftingSpec("$ownerKt.$ktName", selfTypeName)?.let { return it.formalTypeParams }
+        }
+    }
+    return emptyList()
 }
 
 internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase: String) {

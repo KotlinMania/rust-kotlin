@@ -89,6 +89,17 @@ internal object CrateFnAstRegistry {
     ): CrateStandaloneTraitFnSpec? =
         if (key == null) null else registry[key]?.standaloneTraitFnsByKtName?.get(ktFnName)
 
+    fun lookupStandaloneFromFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> {
+        val map = if (key == null) return emptyList() else registry[key]?.standaloneTraitFnsByKtName.orEmpty()
+        return map.entries
+            .filter { (_, spec) ->
+                spec.sig.ident
+                    .toString()
+                    .removePrefix("r#") == "from" &&
+                    spec.sig.inputs.size == 1
+            }.map { it.key to it.value }
+    }
+
     fun lookupBlanketTraitConst(
         key: String?,
         traitKtOrNull: String?,
@@ -566,6 +577,7 @@ private class CrateAbiSessionScanner(
     private val structFieldNames = linkedMapOf<String, List<String>>()
     private val companionFnArities = linkedMapOf<String, MutableSet<Int>>()
     private val crateStandaloneTraitFnCandidates = linkedMapOf<String, MutableList<CrateStandaloneTraitFnSpec>>()
+    private val seenStandaloneFromKeys = linkedSetOf<Pair<String, String>>()
     private data class PendingAssocTypeEntry(
         val traitKt: String,
         val selfKeys: List<String>,
@@ -1984,11 +1996,34 @@ private class CrateAbiSessionScanner(
                                             if (memberItem.sig.hasSelfReceiver()) {
                                                 standaloneTraitImplReceiverMethods += Triple(traitKt, selfDesc, ktFn)
                                             } else {
-                                                val standaloneKtName =
+                                                val baseStandaloneKtName =
                                                     if (traitKt.equals(ktFn, ignoreCase = true)) {
                                                         "$ktFn$selfDesc"
                                                     } else {
                                                         "${traitKt.replaceFirstChar { it.lowercase() }}${ktFn.replaceFirstChar { it.uppercase() }}$selfDesc"
+                                                    }
+                                                val standaloneKtName =
+                                                    if (traitKt == "From" &&
+                                                        ktFn == "from" &&
+                                                        memberItem.sig.inputs.size == 1 &&
+                                                        !seenStandaloneFromKeys.add(curSubpkg to baseStandaloneKtName)
+                                                    ) {
+                                                        val traitArgSuffix =
+                                                            (
+                                                                item.traitPath
+                                                                    ?.path
+                                                                    ?.segments
+                                                                    ?.toList()
+                                                                    ?.lastOrNull()
+                                                                    ?.arguments as? PathArguments.AngleBracketed
+                                                            )?.args
+                                                                ?.toList()
+                                                                ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let(::describeScannerImplSelf) }
+                                                                ?.joinToString("")
+                                                                .orEmpty()
+                                                        if (traitArgSuffix.isNotEmpty()) "$baseStandaloneKtName$traitArgSuffix" else baseStandaloneKtName
+                                                    } else {
+                                                        baseStandaloneKtName
                                                     }
                                                 registerSymbol(standaloneKtName, curSubpkg)
                                                 crateStandaloneTraitFnCandidates

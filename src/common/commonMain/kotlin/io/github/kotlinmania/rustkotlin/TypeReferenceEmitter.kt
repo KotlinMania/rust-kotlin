@@ -1278,6 +1278,23 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
             }
             val assocKt = rustTypeIdentToKotlin(assocIdent)
             val selfBase = ctx.selfTypeName?.headKotlinTypePath()
+            if (selfBase != null) {
+                emitter.inspector.ownerAssocTypes[selfBase]?.let { map ->
+                    (map[assocKt] ?: map[assocIdent])?.let { ownerAssocSyn ->
+                        val cycleKey = selfBase to assocKt
+                        if (emitter.activeQSelfAssocResolutions.add(cycleKey)) {
+                            val prevAssoc = emitter.currentImplAssocTypes
+                            emitter.currentImplAssocTypes = emptyMap()
+                            return try {
+                                emitter.renderType(ownerAssocSyn, ctx.selfTypeName)
+                            } finally {
+                                emitter.currentImplAssocTypes = prevAssoc
+                                emitter.activeQSelfAssocResolutions.remove(cycleKey)
+                            }
+                        }
+                    }
+                }
+            }
             if (selfBase != null && emitter.enumOwnerContainsVariant(selfBase, assocKt)) {
                 return "$selfBase.$assocKt"
             }
