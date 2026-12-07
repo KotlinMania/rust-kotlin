@@ -193,6 +193,7 @@ internal class KotlinJ2KEmitter(
     internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
+    internal val runtimeDeficitReports = linkedSetOf<String>()
     internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
     internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
@@ -421,6 +422,7 @@ internal class KotlinJ2KEmitter(
             }
         return KotlinFileDocumentEmitter(headerContext)
             .emitPortLintHeaderIfPresent()
+            .emitRuntimeDeficitReports(runtimeDeficitReports)
             .emitUnsignedOptInIfNeeded(needsUnsignedArrayOptIn)
             .emitPackageHeaderIfPresent()
             .emitImportBlock(importLines)

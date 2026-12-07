@@ -63,12 +63,95 @@ internal fun KotlinJ2KEmitter.currentSubpackageString(): String {
     }
 }
 
+private val AFFINITY_APPLE_OS: Set<String> = setOf("macos", "ios", "tvos", "watchos", "visionos")
+private val AFFINITY_WASI_OS: Set<String> = setOf("wasi", "wasm32", "wasm64", "wasm32-wasi")
+
+private fun libcArchAffinitySeg(targetArch: String?): String = when (targetArch) {
+    "x86_64", "x86_64h" -> "x8664"
+    "x86", "i686", "i586", "i386" -> "x86"
+    "aarch64" -> "aarch64"
+    "arm", "armv7", "armv5te" -> "arm"
+    "powerpc64" -> "powerpc64"
+    "powerpc" -> "powerpc"
+    "riscv64" -> "riscv64"
+    "riscv32" -> "riscv32"
+    "mips64" -> "mips64"
+    "mips", "mips32" -> "mips"
+    "s390x" -> "s390x"
+    "sparc64" -> "sparc64"
+    "sparc" -> "sparc"
+    "loongarch64" -> "loongarch64"
+    "csky" -> "csky"
+    "m68k" -> "m68k"
+    "hexagon" -> "hexagon"
+    else -> ""
+}
+
+private fun libcWidthAffinitySeg(pointerWidth: Int): String = when (pointerWidth) {
+    64 -> "b64"
+    32 -> "b32"
+    16 -> "b16"
+    else -> ""
+}
+
+/**
+ * Derives a synthetic platform subpackage — relative to an external crate's root namespace —
+ * encoding the active [CfgTargetProfile], suitable for [SubpackageAffinityScorer] matching
+ * against platform-split backends such as the `libc` `unix.bsd.apple` /
+ * `unix.linuxlike.linux.gnu` / `windows` / `fuchsia` hierarchy.
+ *
+ * Returns `""` when no concrete target OS is pinned; callers then fall back to the legacy
+ * shallowest-subpackage selection so behaviour is unchanged for target-agnostic translations.
+ */
+internal fun cfgTargetPlatformAffinitySubpackage(profile: CfgTargetProfile): String {
+    val p = profile
+    val os = p.targetOs ?: return ""
+    val fams = p.targetFamilies ?: emptySet()
+    val env = p.targetEnv
+    val width = libcWidthAffinitySeg(p.pointerWidth)
+    val arch = libcArchAffinitySeg(p.targetArch)
+    val envSeg = env?.takeIf { it.isNotEmpty() }
+    fun join(vararg segs: String) = segs.filter { it.isNotEmpty() }.joinToString(".")
+    return when {
+        os == "windows" || "windows" in fams ->
+            join("windows", if (env == "msvc") "msvc" else if (env == "gnu") "gnu" else "", arch)
+        os in AFFINITY_APPLE_OS || p.targetVendor == "apple" -> join("unix", "bsd", "apple", width, arch)
+        os == "linux" -> join("unix", "linuxlike", "linux", envSeg ?: "gnu", width, arch)
+        os == "android" -> join("unix", "linuxlike", "android", width, arch)
+        os == "freebsd" -> join("unix", "bsd", "freebsdlike", "freebsd", width, arch)
+        os == "openbsd" -> join("unix", "bsd", "freebsdlike", "openbsd", width, arch)
+        os == "netbsd" -> join("unix", "bsd", "netbsdlike", "netbsd", width, arch)
+        os == "dragonfly" -> join("unix", "bsd", "freebsdlike", "dragonfly", width, arch)
+        os == "solaris" -> join("unix", "solarish", "solaris", arch)
+        os == "illumos" -> join("unix", "solarish", "illumos", arch)
+        os == "fuchsia" -> join("fuchsia", arch)
+        os in AFFINITY_WASI_OS || "wasi" in fams -> "wasi"
+        os == "redox" -> join("unix", "redox")
+        os == "haiku" -> join("unix", "haiku", width, arch)
+        os == "hermit" -> "hermit"
+        "unix" in fams -> "unix"
+        else -> ""
+    }
+}
+
+internal fun KotlinJ2KEmitter.targetPlatformAffinitySubpackage(): String =
+    cfgTargetPlatformAffinitySubpackage(activeCfgProfile)
+
+/**
+ * Builds the human-readable port-deficit message recorded when a `std::*` symbol has no
+ * KotlinMania runtime equivalent. The phantom `rustlang.std.*` reference is still emitted so
+ * kotlinc fails honestly; this comment names exactly what is missing rather than silently faking.
+ */
+internal fun stdRuntimeDeficitReport(rustPath: String): String =
+    "$rustPath has no KotlinMania runtime equivalent (rust-lang-kotlin does not provide this type); the emitted rustlang.std.* import will not resolve"
+
 internal fun matchExternalSymbolPackage(
     depCrate: String,
     baseNs: String,
     modPath: String,
     candidates: List<String>,
     expandLibmMath: Boolean = true,
+    targetAffinityCur: String = "",
 ): String? {
     val modPaths =
         if (expandLibmMath && depCrate == "libm" && (modPath == "support" || modPath.startsWith("support."))) {
@@ -82,9 +165,23 @@ internal fun matchExternalSymbolPackage(
             if (exactPkg in candidates) {
                 exactPkg
             } else {
-                candidates
-                    .filter { it.startsWith("$exactPkg.") }
-                    .minByOrNull { it.count { ch -> ch == '.' } }
+                val filtered = candidates.filter { it.startsWith("$exactPkg.") }
+                if (filtered.isEmpty()) {
+                    null
+                } else {
+                    // Candidates are full packages under [exactPkg]; reduce to subpackages
+                    // relative to the crate root [baseNs] so [SubpackageAffinityScorer] can
+                    // match them against the target-platform affinity. When no concrete target
+                    // is pinned, preserve the legacy shallowest-subpackage selection.
+                    val relCands = filtered.map { it.removePrefix("$baseNs.") }
+                    val best =
+                        if (targetAffinityCur.isEmpty()) {
+                            relCands.minByOrNull { c -> c.count { ch -> ch == '.' } }
+                        } else {
+                            SubpackageAffinityScorer(targetAffinityCur).pickBest(relCands)
+                        }
+                    if (best.isNullOrEmpty()) null else "$baseNs.$best"
+                }
             }
         if (matched != null) return matched
     }
@@ -96,6 +193,7 @@ internal fun KotlinJ2KEmitter.resolveExternalDepReexportPkg(
     symKt: String,
     nsPrefix: String?,
 ): String? {
+    val targetCur = targetPlatformAffinitySubpackage()
     for (depCrate in EXTERNAL_REEXPORT_SEARCH_CRATES) {
         val depNs =
             headerContext.crateNamespaces[depCrate]
@@ -104,7 +202,7 @@ internal fun KotlinJ2KEmitter.resolveExternalDepReexportPkg(
                 ?.takeIf { it.isNotEmpty() } ?: continue
         if (depNs == nsPrefix) continue
         val extCandidates = headerContext.externalCrateSymbolPackages[depCrate]?.get(symKt) ?: continue
-        matchExternalSymbolPackage(depCrate, depNs, explicitModule, extCandidates)?.let { return "$it.$symKt" }
+        matchExternalSymbolPackage(depCrate, depNs, explicitModule, extCandidates, targetAffinityCur = targetCur)?.let { return "$it.$symKt" }
     }
     if (nsPrefix != null && explicitModule.isNotEmpty()) {
         val targetPkgPrefix = "$nsPrefix.$explicitModule"
@@ -118,7 +216,7 @@ internal fun KotlinJ2KEmitter.resolveExternalDepReexportPkg(
                     else -> continue
                 }
             val extCandidates = headerContext.externalCrateSymbolPackages[depCrate]?.get(symKt) ?: continue
-            matchExternalSymbolPackage(depCrate, depNs, modUnderDep, extCandidates)?.let { return "$it.$symKt" }
+            matchExternalSymbolPackage(depCrate, depNs, modUnderDep, extCandidates, targetAffinityCur = targetCur)?.let { return "$it.$symKt" }
         }
     }
     return null
@@ -1627,6 +1725,33 @@ private class KotlinImportPathResolver(
         if (isStdOrCrateFfi) {
             tryResolveFfiLeafSymbol(cleanSegs.last())?.let { return it }
         }
+        // std::os::unix::io / std::os::windows::io descriptor types & traits, and std::fs file
+        // handles. `RawFd` is faithfully `c_int` (=> CInt, a real rust-lang-kotlin ffi type). The
+        // trait bounds (AsRawFd/FromRawFd/IntoRawFd/AsRawHandle/FromRawHandle/IntoRawHandle), the
+        // Windows `RawHandle`, and `std::fs::{File,OpenOptions,OpenOptionsExt}` have no
+        // KotlinMania runtime equivalent — record a named port-deficit and fall through so the
+        // (nonexistent) rustlang.std.* reference makes kotlinc fail honestly rather than silently
+        // faking an implementation.
+        if (!headerContext.rawAbiMode && cleanSegs.size == 5 && cleanSegs[0] == "std" &&
+            cleanSegs[1] == "os" && cleanSegs[3] == "io"
+        ) {
+            val family = cleanSegs[2]
+            val leaf = cleanSegs[4]
+            if (family == "unix" && leaf == "RawFd") {
+                tryResolveFfiLeafSymbol("c_int")?.let { return it }
+            }
+            val isUnixIoTrait = family == "unix" && leaf in setOf("AsRawFd", "FromRawFd", "IntoRawFd")
+            val isWindowsIoSymbol =
+                family == "windows" && leaf in setOf("RawHandle", "AsRawHandle", "FromRawHandle", "IntoRawHandle")
+            if (isUnixIoTrait || isWindowsIoSymbol) {
+                emitter.runtimeDeficitReports += stdRuntimeDeficitReport("std::os::${family}::io::${leaf}")
+            }
+        }
+        if (!headerContext.rawAbiMode && cleanSegs.size == 3 && cleanSegs[0] == "std" && cleanSegs[1] == "fs" &&
+            cleanSegs[2] in setOf("File", "OpenOptions", "OpenOptionsExt")
+        ) {
+            emitter.runtimeDeficitReports += stdRuntimeDeficitReport("std::fs::${cleanSegs[2]}")
+        }
         if (cleanSegs.size == 3 && cleanSegs[0] == "alloc" && cleanSegs[1] == "ffi" && cleanSegs[2] == "CString") {
             emitter.resolveStdlibFfiSymbolImport("CString", isAllocCString = true)?.let { return it }
         }
@@ -1964,16 +2089,21 @@ private class KotlinImportPathResolver(
                 }
             }
         }
+        val indexedTargetCur = emitter.targetPlatformAffinitySubpackage()
         for (searchCrate in candidateCrates) {
             val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
             val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf).orEmpty()
             if (candidates.isNotEmpty()) {
-                matchExternalSymbolPackage(searchCrate, searchNs, midPath, candidates)?.let { return "$it.$mappedLeaf" }
+                matchExternalSymbolPackage(searchCrate, searchNs, midPath, candidates, targetAffinityCur = indexedTargetCur)?.let { return "$it.$mappedLeaf" }
             }
         }
         for (searchCrate in candidateCrates) {
             val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf)
-            if (!candidates.isNullOrEmpty()) return "${candidates.first()}.$mappedLeaf"
+            if (!candidates.isNullOrEmpty()) {
+                val ownerNs = resolveCrateNamespaceForLookup(searchCrate)
+                val bestPkg = if (ownerNs != null) matchExternalSymbolPackage(searchCrate, ownerNs, "", candidates, targetAffinityCur = indexedTargetCur) else null
+                return "${bestPkg ?: candidates.first()}.$mappedLeaf"
+            }
         }
         return resolveExternalPenultOwnerType(candidateCrates, mapped, mappedLeaf)
     }
@@ -1990,7 +2120,7 @@ private class KotlinImportPathResolver(
             val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
             val ownerCandidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(penultType) ?: continue
             val resolvedOwnerPkg =
-                matchExternalSymbolPackage(searchCrate, searchNs, ownerMidPath, ownerCandidates, expandLibmMath = false)
+                matchExternalSymbolPackage(searchCrate, searchNs, ownerMidPath, ownerCandidates, expandLibmMath = false, targetAffinityCur = emitter.targetPlatformAffinitySubpackage())
                     ?: ownerCandidates.firstOrNull()
             if (resolvedOwnerPkg != null) return "$resolvedOwnerPkg.$penultType.$mappedLeaf"
         }

@@ -85,6 +85,19 @@ internal fun runSingleFileCommand(
     writeForce: (String, String) -> Unit = ::writeOverwrite,
     exists: (String) -> Boolean = { probeTargetKotlinFile(it).exists },
     isDirectory: (String) -> Boolean = { SystemFileSystem.metadataOrNull(KmPath(it))?.isDirectory == true },
+    listKtFilesInDir: (String) -> List<String> = { dir ->
+        val kmDir = KmPath(dir)
+        val normalizedDir = dir.replace('\\', '/').trimEnd('/')
+        if (SystemFileSystem.metadataOrNull(kmDir)?.isDirectory != true) {
+            emptyList()
+        } else {
+            SystemFileSystem.list(kmDir).mapNotNull { entry ->
+                val name = entry.toString().replace('\\', '/').substringAfterLast('/')
+                if (!name.endsWith(".kt")) null else "$normalizedDir/$name"
+            }
+        }
+    },
+    deleteKt: (String) -> Unit = { path -> SystemFileSystem.delete(KmPath(path), false) },
     collectRustFiles: ((List<String>) -> List<String>)? = null,
     report: (String) -> Unit = ::println,
     resolveRustKotlinProperties: (String?) -> RustKotlinProperties? = ::findNearestRustKotlinProperties,
@@ -141,6 +154,8 @@ internal fun runSingleFileCommand(
                 writeForce = writeForce,
                 exists = exists,
                 isDirectory = isDirectory,
+                listKtFilesInDir = listKtFilesInDir,
+                deleteKt = deleteKt,
                 collectRustFiles = effectiveCollectRustFiles,
                 report = report,
                 resolveRustKotlinProperties = resolveRustKotlinProperties,
@@ -772,6 +787,8 @@ private class CliArtifactWriter(
     private val write: (String, String) -> Unit,
     private val writeForce: (String, String) -> Unit,
     private val exists: (String) -> Boolean,
+    private val listKtFilesInDir: (String) -> List<String>,
+    private val deleteKt: (String) -> Unit,
     private val report: (String) -> Unit,
 ) {
     private val availableExternalArtifactsByNamespace = linkedMapOf<String, DiscoveredKotlinCrateArtifact>()
@@ -877,6 +894,43 @@ private class CliArtifactWriter(
             writtenKotlinPaths += path
         }
         return true
+    }
+
+    /**
+     * Ownership-aware stale-output cleanup for in-place batch regeneration.
+     *
+     * After a fresh batch write, scans the output directories the generator wrote
+     * to this run for `.kt` files that were NOT (re)written and are NOT marked
+     * `// rust-kotlin: manual`. Such files are superseded split outputs from a
+     * previous layout (e.g. a stale `MmapOptions.kt` left beside a new
+     * `Memmap2Structs.kt`) and are removed so they no longer collide with the
+     * current declarations. Independent/manual/user files and files regenerated
+     * this run are always retained. No-op in dry-run or stdout mode.
+     */
+    fun removeSupersededSplitOutputs(
+        listKtFilesInDir: (String) -> List<String>,
+        deleteKt: (String) -> Unit,
+    ) {
+        if (parsed.dryRun || parsed.toStdout) return
+        if (writtenKotlinPaths.isEmpty()) return
+        val writtenNormalized = writtenKotlinPaths
+            .map { it.replace('\\', '/') }
+            .toMutableSet()
+        val outputDirs = writtenNormalized
+            .map { it.substringBeforeLast('/') }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val candidates = linkedSetOf<String>()
+        for (dir in outputDirs) {
+            for (entry in listKtFilesInDir(dir)) {
+                candidates += entry.replace('\\', '/')
+            }
+        }
+        val superseded = findSupersededKotlinOutputs(writtenNormalized, candidates, readExistingOrNull)
+        for (stale in superseded) {
+            deleteKt(stale.path)
+            if (!parsed.quiet) report("remove stale ${stale.path}")
+        }
     }
 
     fun emitRenderedUnit(
@@ -1142,6 +1196,8 @@ private fun executeTranslate(
     writeForce: (String, String) -> Unit,
     exists: (String) -> Boolean,
     isDirectory: (String) -> Boolean,
+    listKtFilesInDir: (String) -> List<String>,
+    deleteKt: (String) -> Unit,
     collectRustFiles: (List<String>) -> List<String>,
     report: (String) -> Unit,
     resolveRustKotlinProperties: (String?) -> RustKotlinProperties?,
@@ -1265,6 +1321,8 @@ private fun executeTranslate(
             write = write,
             writeForce = writeForce,
             exists = exists,
+            listKtFilesInDir = listKtFilesInDir,
+            deleteKt = deleteKt,
             report = report,
         )
     val batchFailures = mutableListOf<String>()
@@ -1839,6 +1897,9 @@ private fun executeTranslate(
         }
     }
 
+    if (batchFailures.isEmpty() && isBatchOutput && !parsed.dryRun && !parsed.toStdout) {
+        artifactWriter.removeSupersededSplitOutputs(listKtFilesInDir, deleteKt)
+    }
     artifactWriter.syncProjectMetadata(resolvedProjectNamespaceForCatalog)
     if (batchFailures.isNotEmpty()) {
         throw IllegalStateException(

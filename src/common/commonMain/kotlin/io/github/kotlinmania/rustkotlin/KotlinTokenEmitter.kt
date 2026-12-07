@@ -649,6 +649,14 @@ internal class KotlinFileDocumentEmitter(
             }
         }
 
+    fun emitRuntimeDeficitReports(reports: Set<String>): KotlinFileDocumentEmitter =
+        apply {
+            for (report in reports) {
+                lineComment("port-deficit: $report")
+            }
+            if (reports.isNotEmpty()) blankLine()
+        }
+
     fun emitUnsignedOptInIfNeeded(needed: Boolean): KotlinFileDocumentEmitter =
         apply {
             if (needed) {
