@@ -1968,10 +1968,6 @@ internal fun KotlinJ2KEmitter.coreResultVariantMatchInfo(pat: Pat.TupleStruct): 
 }
 
 internal fun KotlinJ2KEmitter.controlFlowVariantMatchInfo(pat: Pat.TupleStruct): Pair<String, String>? {
-    val hasCore =
-        "core" in headerContext.crateNamespaces ||
-            headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.core") == true
-    if (!hasCore) return null
     if ("Break" in inspector.declaredTypeNames || "Continue" in inspector.declaredTypeNames) return null
     val pathSegs = pat.path.segments.toList()
     val segs = pathSegs.map { it.ident.toString().removePrefix("r#") }
@@ -2515,14 +2511,13 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
             isStdlibResultArmPat(p1, "Ok") && (isStdlibResultArmPat(p0, "Err") || p0 is Pat.Wild) -> arms[1] to arms[0]
             else -> return null
         }
-    val taggedCoreResult = usesTaggedCoreResult()
     val wrapInRun = !isSimpleSubject
     return withMatchScrutineeScope(expr.expr, subject, bindFreshSubject = wrapInRun, selfTypeName = selfTypeName) { subjectVar ->
         val ifIndent = if (wrapInRun) "$indent    " else indent
         val okSubPat = (unwrapTransparentPat(armPattern(okArm)) as Pat.TupleStruct).elems.toList().firstOrNull()
         val errSubPat = (unwrapTransparentPat(armPattern(errArm)) as? Pat.TupleStruct)?.elems?.toList()?.firstOrNull()
-        val okValueExpr = if (taggedCoreResult) "$subjectVar.okValue()" else "$subjectVar.getOrThrow()"
-        val errValueExpr = if (taggedCoreResult) "$subjectVar.errValue()" else "$subjectVar.exceptionOrNull()!!"
+        val okValueExpr = "$subjectVar.okValue()"
+        val errValueExpr = "$subjectVar.errValue()"
 
         val okBranch =
             withComprehensionTypedScope {
@@ -2549,13 +2544,8 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
                 renderResultBranchBlock(errArm.body, bindings, ifIndent, selfTypeName)
             }
 
-        val ifText =
-            if (taggedCoreResult) {
-                val result = sourceResultName()
-                "when ($subjectVar) { is $result.Ok<*, *> -> $okBranch; is $result.Err<*, *> -> $errBranch }"
-            } else {
-                "if ($subjectVar.isSuccess) $okBranch else $errBranch"
-            }
+        val result = sourceResultName()
+        val ifText = "when ($subjectVar) { is $result.Ok<*, *> -> $okBranch; is $result.Err<*, *> -> $errBranch }"
         if (wrapInRun) {
             "run {\n${ifIndent}val $subjectVar = $subject\n$ifIndent$ifText\n$indent}"
         } else {

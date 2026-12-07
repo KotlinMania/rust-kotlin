@@ -69,9 +69,10 @@ class EnvieAndScalarLoweringTest {
         assertContains(kt, "rm.value = \"\"")
         assertContains(kt, "r.value.length")
         assertContains(kt, "cell.borrowMut().useMut")
-        assertContains(kt, "public fun writeFmtUnit(f: StringBuilder)")
-        assertContains(kt, "public fun writeFmtTagged(f: StringBuilder): Result<Unit, Unit>")
-        assertContains(kt, "Result.Ok<Unit, Unit>(Unit)")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.Error")
+        assertContains(kt, "public fun writeFmtUnit(f: StringBuilder): Result<Unit, Error>")
+        assertContains(kt, "public fun writeFmtTagged(f: StringBuilder): Result<Unit, Error>")
+        assertContains(kt, "Result.Ok<Unit, Error>(Unit)")
     }
 
     @Test

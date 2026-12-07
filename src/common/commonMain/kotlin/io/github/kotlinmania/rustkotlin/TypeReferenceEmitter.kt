@@ -816,6 +816,12 @@ internal fun KotlinJ2KEmitter.kotlinBuiltinTypeName(simpleType: String): String 
     return if (shadowed) "kotlin.$simpleType" else simpleType
 }
 
+private val STDLIB_EARLY_RULE_OWNED_TYPES: Set<String> =
+    wordSet(
+        "Result Option Box Cow ManuallyDrop NoDrop String " +
+            "HashMap HashSet VecDeque Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
+    )
+
 /**
  * Shared state and trait/nominal generic-argument resolution for lowering a `syn.Path` in type position.
  */
@@ -856,8 +862,17 @@ internal class TypePathLoweringContext(
     fun renderedAngleTypeArgs(): List<String> = cachedRenderedAngleArgs
 
     fun resolvePrefixAndQualification() {
+        val firstClean =
+            rawSegments
+                .firstOrNull()
+                ?.ident
+                ?.toString()
+                ?.removePrefix("r#")
+        val skipStdlibCrossLookup =
+            firstClean in STDLIB_CRATE_ROOTS &&
+                rawName in STDLIB_EARLY_RULE_OWNED_TYPES
         val crossTarget =
-            if (rawSegments.size >= 2 && rawSegments.dropLast(1).all { it.arguments is PathArguments.None }) {
+            if (!skipStdlibCrossLookup && rawSegments.size >= 2 && rawSegments.dropLast(1).all { it.arguments is PathArguments.None }) {
                 emitter.resolveCrossModulePathTarget(rawSegments.map { it.ident.toString() }, inTypePosition = true)
             } else {
                 null
@@ -1312,7 +1327,10 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
             return rustTypeIdentToKotlin(segs[1].ident.toString())
         }
         if (ctx.rawName == "PhantomData" && "PhantomData" !in emitter.inspector.declaredTypeNames) {
-            return "Unit"
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val bound = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.marker.PhantomData")
+            val args = ctx.renderedAngleTypeArgs()
+            return if (args.isNotEmpty()) "$bound<${args.joinToString(", ")}>" else "$bound<Unit>"
         }
         return null
     }
@@ -1355,9 +1373,10 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
             when {
                 rawName == "Formatter" -> return "StringBuilder"
                 rawName == "Write" -> return "Appendable"
-                (rawName == "Result" || rawName == "Error") &&
-                    emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") != true ->
-                    return "Unit"
+                rawName == "Error" -> {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    return emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
+                }
                 rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames ->
                     return rawName
             }
@@ -1387,14 +1406,9 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
 
         val rawSegNames = ctx.rewrittenCleanSegs
         val symLeaf = rawSegNames.last()
-        val isSelfContainedLibcFfi =
-            rawSegNames.size == 2 &&
-                rawSegNames[0] == "libc" &&
-                FfiInteropCollector.resolveLibcNamespace(emitter.headerContext) == null
         val isStdlibFfiModule =
             (rawSegNames.size == 3 && rawSegNames[0] in setOf("core", "std") && rawSegNames[1] == "ffi") ||
                 (rawSegNames.size == 4 && rawSegNames[0] == "std" && rawSegNames[1] == "os" && rawSegNames[2] == "raw") ||
-                isSelfContainedLibcFfi ||
                 (
                     rawSegNames.size == 2 && rawSegNames[0] in setOf("ffi", "raw") &&
                         run {
@@ -1403,18 +1417,6 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                         }
                 )
         val isAllocFfiCString = rawSegNames.size == 3 && rawSegNames[0] == "alloc" && rawSegNames[1] == "ffi" && symLeaf == "CString"
-        if (isSelfContainedLibcFfi && symLeaf !in CoreIntrinsicLowering.STDLIB_CORE_FFI_SYMBOLS) {
-            val rules = activeRules()
-            val ptr64 = emitter.activeCfgProfile.pointerWidth != 32
-            val ptrMap =
-                if (ptr64) {
-                    rules.groupedMap("libcSelfContainedPtrWidth64Types")
-                } else {
-                    rules.groupedMap("libcSelfContainedPtrWidth32Types")
-                }
-            ptrMap[symLeaf]?.let { return it }
-            rules.groupedMap("libcSelfContainedFixedScalarTypes")[symLeaf]?.let { return it }
-        }
         val resolvedFfiImport =
             when {
                 isAllocFfiCString || (isStdlibFfiModule && symLeaf == "CString") ->
@@ -1434,9 +1436,6 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
         val rawSegNames = ctx.rewrittenCleanSegs
         val modHead = rawSegNames.getOrNull(rawSegNames.size - 2)
         val resolvedModImp = if (rawSegNames.size == 2 && modHead != null) emitter.scopeBuilder.resolveModuleBinding(modHead)?.importedPath else null
-        val isTaggedOrRustLangStd =
-            emitter.usesTaggedCoreResult() ||
-                emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
         if ("Ok" !in emitter.inspector.declaredTypeNames) {
             fun matchesCoreOrStdMod(expected: String): Boolean {
                 val modIdx = rawSegNames.size - 2
@@ -1445,17 +1444,15 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
                     resolvedModImp == "core.$expected" ||
                     resolvedModImp == "std.$expected" ||
                     resolvedModImp == "alloc.$expected" ||
-                    resolvedModImp == "crate.$expected"
+                    resolvedModImp == "crate.$expected" ||
+                    resolvedModImp?.endsWith(".rustlang.core.$expected") == true ||
+                    resolvedModImp?.endsWith(".rustlang.std.$expected") == true
             }
             if (ctx.lastSeg.arguments is PathArguments.None &&
                 rawSegNames.size >= 2 &&
                 matchesCoreOrStdMod("fmt") &&
-                isTaggedOrRustLangStd &&
                 ("Result" !in emitter.inspector.declaredTypeNames || rawSegNames.dropLast(1).lastOrNull() == "fmt" || resolvedModImp != null)
             ) {
-                if (!emitter.usesTaggedCoreResult()) {
-                    return if ("Result" in emitter.inspector.declaredTypeNames) "kotlin.Result<Unit>" else "Result<Unit>"
-                }
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 val errRef = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
                 val resName =
@@ -1470,19 +1467,16 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
                 val isStdOrCoreResult = rawSegNames.size == 1 || matchesCoreOrStdMod("result") || (rawSegNames.size == 2 && modHead == "result")
                 val argsList = ctx.renderedAngleTypeArgs()
                 if (isStdOrCoreResult && argsList.size == 2 && (rawSegNames.size >= 2 || "Result" !in emitter.inspector.declaredTypeNames)) {
-                    return when {
-                        emitter.usesTaggedCoreResult() && "Result" in emitter.inspector.declaredTypeNames ->
-                            "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.result.Result<${argsList.joinToString(", ")}>"
-                        emitter.usesTaggedCoreResult() -> "${emitter.sourceResultName()}<${argsList.joinToString(", ")}>"
-                        "Result" in emitter.inspector.declaredTypeNames -> "kotlin.Result<${argsList[0]}>"
-                        else -> "Result<${argsList[0]}>"
+                    return if ("Result" in emitter.inspector.declaredTypeNames) {
+                        "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.result.Result<${argsList.joinToString(", ")}>"
+                    } else {
+                        "${emitter.sourceResultName()}<${argsList.joinToString(", ")}>"
                     }
                 }
             }
         }
         if ("Result" !in emitter.inspector.declaredTypeNames &&
             !emitter.hasDeclaredResultEnum() &&
-            isTaggedOrRustLangStd &&
             ctx.lastSeg.arguments is PathArguments.AngleBracketed
         ) {
             val typeArgs = ctx.renderedAngleTypeArgs()
@@ -1497,24 +1491,16 @@ private object StdlibResultTypePathRule : TypePathLoweringRule() {
                                             resolvedModImp == null ||
                                                 resolvedModImp.startsWith("std.") ||
                                                 resolvedModImp.startsWith("crate.") ||
+                                                resolvedModImp.endsWith(".rustlang.std.$expected") ||
+                                                resolvedModImp.endsWith(".rustlang.core.$expected") ||
                                                 emitter.headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.std") == true
                                         )
                                 )
                         )
-                val resName = if (emitter.usesTaggedCoreResult()) emitter.sourceResultName() else "Result"
+                val resName = emitter.sourceResultName()
                 if (matchesStdCrateMod("io")) {
-                    val crateNsMap = emitter.headerContext.crateNamespaces
-                    val rawStd = crateNsMap["std"]?.trim()?.removeSuffix(".")
-                    val stdNs =
-                        rawStd?.takeIf { it.isNotEmpty() }
-                            ?: "io.github.kotlinmania.rustlang.std".takeIf { emitter.headerContext.packageName?.startsWith(it) == true }
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                    val ioErr =
-                        if (stdNs != null || "core" in emitter.headerContext.crateNamespaces || emitter.headerContext.packageName?.startsWith("$coreNs.") == true) {
-                            emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.error.Error")
-                        } else {
-                            "Error"
-                        }
+                    val ioErr = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.Error")
                     return "$resName<${typeArgs[0]}, $ioErr>"
                 }
                 if (matchesStdCrateMod("thread")) {
@@ -1633,22 +1619,14 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                 rawSegments.size >= 3 &&
                 rawSegments[rawSegments.size - 3].ident.toString() in setOf("std", "core") &&
                 rawSegments[rawSegments.size - 2].ident.toString() == "result"
-        if (isExplicitStdResultPath && rawName in emitter.inspector.declaredTypeNames && typeArgs.isNotEmpty()) {
-            val crateNsMap = emitter.headerContext.crateNamespaces
-            val rawCore = crateNsMap["core"]?.trim()?.removeSuffix(".")
-            val explicitCoreNs = rawCore?.takeIf { it.isNotEmpty() }
-            return if (explicitCoreNs != null && typeArgs.size == 2) {
-                "$explicitCoreNs.result.Result<${typeArgs.joinToString(", ")}>"
-            } else {
-                "kotlin.Result<${typeArgs[0]}>"
-            }
+        if (isExplicitStdResultPath && rawName in emitter.inspector.declaredTypeNames && typeArgs.size == 2) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            return "$coreNs.result.Result<${typeArgs.joinToString(", ")}>"
         }
         if (rawName in emitter.inspector.declaredTypeNames) return null
         return when {
-            rawName == "Result" && "Ok" !in emitter.inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum() && emitter.usesTaggedCoreResult() && typeArgs.size == 2 ->
+            rawName == "Result" && "Ok" !in emitter.inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum() && typeArgs.size == 2 ->
                 "${emitter.sourceResultName()}<${typeArgs.joinToString(", ")}>"
-            rawName == "Result" && "Ok" !in emitter.inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum() && !emitter.usesTaggedCoreResult() && typeArgs.isNotEmpty() ->
-                "Result<${typeArgs[0]}>"
             else -> null
         }
     }
@@ -1671,14 +1649,9 @@ private val STDLIB_AUTO_IMPORT_EXT_SYMBOLS: Set<String> =
 internal fun KotlinJ2KEmitter.tryRegisterExternalStdSymbolImport(ktName: String) {
     if (headerContext.rawAbiMode || ktName in inspector.declaredTypeNames || ktName in importedSimpleNameToPkg) return
     if (ktName !in STDLIB_AUTO_IMPORT_EXT_SYMBOLS) return
-    val coreExtPkg =
-        if ("core" in headerContext.crateNamespaces) {
-            headerContext.externalCrateSymbolPackages["core"]?.get(ktName)?.firstOrNull()
-        } else {
-            null
-        }
+    val coreExtPkg = headerContext.externalCrateSymbolPackages["core"]?.get(ktName)?.firstOrNull()
     val allocExtPkg =
-        if (coreExtPkg == null && ktName == "ToOwned" && "alloc" in headerContext.crateNamespaces) {
+        if (coreExtPkg == null && ktName == "ToOwned") {
             headerContext.externalCrateSymbolPackages["alloc"]?.get(ktName)?.firstOrNull()
         } else {
             null
@@ -2790,14 +2763,13 @@ internal fun KotlinJ2KEmitter.isStdlibDynAnyTraitObject(ty: SynType.TraitObject)
 internal fun KotlinJ2KEmitter.isSuppressedStdlibModuleAlias(id: String): Boolean {
     val imp = scopeBuilder.resolveModuleBinding(id)?.importedPath ?: return false
     val segs = imp.split('.')
+    val modLeaf = segs.lastOrNull()?.removePrefix("r#") ?: return false
+    if (modLeaf !in STDLIB_UNIMPORTED_SUBMODULES) return false
     if (segs.size == 2) {
-        val isMappedOrSelfStdCrate =
-            (
-                segs[0] in STDLIB_CRATE_ROOTS &&
-                    (segs[0] in headerContext.crateNamespaces || headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
-            ) ||
+        val isStdCrate =
+            segs[0] in STDLIB_CRATE_ROOTS ||
                 (segs[0] == "crate" && headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
-        if (isMappedOrSelfStdCrate && segs[1].firstOrNull()?.isLowerCase() == true && !isKnownFunctionLeafIdent(segs[1])) {
+        if (isStdCrate && segs[1].firstOrNull()?.isLowerCase() == true && !isKnownFunctionLeafIdent(segs[1])) {
             return true
         }
     }

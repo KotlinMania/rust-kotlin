@@ -1545,14 +1545,14 @@ internal class FfiInteropCollector(
             }
         }
 
-        internal fun resolveLibcNamespace(headerContext: FileHeaderContext): String? {
+        internal fun resolveLibcNamespace(headerContext: FileHeaderContext): String {
             val fromCrate = headerContext.crateNamespaces["libc"]?.trim()?.removeSuffix(".")
             if (!fromCrate.isNullOrEmpty()) return fromCrate
             val fromProj = headerContext.projectNamespace?.trim()?.removeSuffix(".")
             if (!fromProj.isNullOrEmpty() && (fromProj == "libc" || fromProj.endsWith(".libc"))) {
                 return fromProj
             }
-            return null
+            return "io.github.kotlinmania.libc"
         }
 
         internal fun extractLinkNameAttribute(attrs: List<Attribute>): String? =

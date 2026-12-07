@@ -270,7 +270,6 @@ internal class KotlinJ2KEmitter(
     internal var currentExpectedNumericKind: NumericKind? = null
     internal var currentFunctionParamNumericKinds: Map<String, List<NumericKind?>> = emptyMap()
     internal var currentFunctionParamPointerKinds: Map<String, List<String>> = emptyMap()
-    internal var currentOmittedTestIdents: Set<String> = emptySet()
     internal var currentClosureLabel: String? = null
     internal var currentLoopBreakLabel: String? = null
     internal var currentClosureTupleElemType: String? = null
@@ -497,7 +496,6 @@ internal class KotlinJ2KEmitter(
         val localTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
         val standaloneItems = mutableListOf<Item>()
 
-        currentOmittedTestIdents = computeTransitivelyOmittedQuickcheckOrRandIdents(file.items, emptySet())
         val sharedModFile = TranslationSession.sharedModuleFile
         if (sharedModFile != null) {
             for (sharedItem in sharedModFile.items) {
@@ -514,7 +512,7 @@ internal class KotlinJ2KEmitter(
                 }
                 continue
             }
-            if (item is Item.Impl && !shouldOmitItemForUnportedQuickcheckOrRand(item)) {
+            if (item is Item.Impl) {
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
                     val ownerGenerics = inspector.attachableGenericsByName[ownerType]
@@ -592,14 +590,6 @@ internal class KotlinJ2KEmitter(
         val pendingTopLevelTestFns = mutableListOf<String>()
         val topLevelTestSignatures = linkedMapOf<String, Int>()
         for (item in standaloneItems) {
-            if (shouldOmitItemForUnportedQuickcheckOrRand(item)) {
-                val omissionComment =
-                    "// Omitted quickcheck/rand property test items pending quickcheck-kotlin / rand-kotlin port (Hermes Kanban card 19971811)."
-                if (renderedItems.lastOrNull() != omissionComment) {
-                    renderedItems += omissionComment
-                }
-                continue
-            }
             val isTopLevelTestFn = emitTestSuite && item is Item.Fn && hasTestAttribute(item.attrs)
             val targetSignatures = if (isTopLevelTestFn) topLevelTestSignatures else topLevelSignatureCounts
             val rendered = renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures)
@@ -1168,12 +1158,16 @@ private class KotlinFileImportSynthesizer(
             }
         }
         if (emitter.usesSourceResult && emitter.usesTaggedCoreResult() && !emitter.hasDeclaredResultEnum()) {
-            extraImports +=
-                if (emitter.hasConflictingResultBinding()) {
-                    "import $activeCoreNs.result.Result as RustResult"
-                } else {
-                    "import $activeCoreNs.result.Result"
-                }
+            val conflict = emitter.hasConflictingResultBinding()
+            val resIdent = if (conflict) "RustResult" else "Result"
+            if (bodyTokens.hasIdent(resIdent)) {
+                extraImports +=
+                    if (conflict) {
+                        "import $activeCoreNs.result.Result as RustResult"
+                    } else {
+                        "import $activeCoreNs.result.Result"
+                    }
+            }
         }
         val combinedExtraTypeImports = linkedSetOf<String>()
         combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
@@ -1457,8 +1451,7 @@ private class KotlinFileImportSynthesizer(
         }
         val projNs = headerContext.projectNamespace.nonBlankNormalizedNs()
         val libcNs = FfiInteropCollector.resolveLibcNamespace(headerContext)
-        if (libcNs != null &&
-            headerContext.packageName != libcNs &&
+        if (headerContext.packageName != libcNs &&
             projNs == libcNs &&
             headerContext.crateSymbolSubpackages.isNotEmpty() &&
             "CEnumRepr" !in inspector.declaredTypeNames &&

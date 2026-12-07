@@ -1,6 +1,5 @@
 package io.github.kotlinmania.rustkotlin
 
-import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
@@ -12,207 +11,7 @@ import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
-import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.span
-
-private val UNPORTED_QUICKCHECK_IDENTS =
-    setOf(
-        "quickcheck",
-        "QuickCheck",
-        "StdGen",
-        "TestResult",
-        "Arbitrary",
-    )
-
-private val UNPORTED_RAND_TEST_IDENTS =
-    setOf(
-        "rand",
-        "Rng",
-        "RngCore",
-        "SeedableRng",
-        "SmallRng",
-        "StdRng",
-        "ThreadRng",
-        "thread_rng",
-    )
-
-internal fun KotlinJ2KEmitter.itemDependsOnUnportedQuickcheckOrRand(item: Item): Boolean {
-    val unportedQuickcheck = "quickcheck" !in headerContext.crateNamespaces
-    val unportedRand = "rand" !in headerContext.crateNamespaces
-    if (!unportedQuickcheck && !unportedRand) return false
-    if (item is Item.Mod || item is Item.Use) return false
-    if (item is Item.Macro) {
-        val macroName =
-            item.mac.path.segments
-                .toList()
-                .lastOrNull()
-                ?.ident
-                ?.toString()
-                ?.removePrefix("r#")
-        if (unportedQuickcheck && macroName == "quickcheck") return true
-        if (unportedRand && macroName == "rand") return true
-    }
-    val inTestContext = isQuickcheckOrRandTestContext(item)
-    val importedQuickcheckGen =
-        unportedQuickcheck &&
-            inspector.allUseItems.any { useItem ->
-                val leaves = mutableListOf<UseLeaf>()
-                collectUseLeaves(useItem.tree, emptyList(), leaves)
-                leaves.any { leaf ->
-                    leaf.segments.firstOrNull()?.removePrefix("r#") == "quickcheck" &&
-                        (leaf.segments.lastOrNull() == "*" || leaf.segments.lastOrNull()?.removePrefix("r#") == "Gen")
-                }
-            }
-    return UnportedTestDepTokenScanner(
-        trees = item.toTokenStream().toList(),
-        unportedQuickcheck = unportedQuickcheck,
-        unportedRand = unportedRand,
-        inTestContext = inTestContext,
-        importedQuickcheckGen = importedQuickcheckGen,
-    ).matches()
-}
-
-private class UnportedTestDepTokenScanner(
-    trees: List<TokenTree>,
-    private val unportedQuickcheck: Boolean,
-    private val unportedRand: Boolean,
-    private val inTestContext: Boolean,
-    private val importedQuickcheckGen: Boolean,
-) : RustTokenCursor(trees) {
-    fun matches(): Boolean {
-        for (idx in 0 until size) {
-            when (val tt = trees[idx]) {
-                is TokenTree.Ident -> {
-                    val raw = cleanIdentAt(idx).orEmpty()
-                    val nextIsPathSep = punctCharAt(idx + 1) == ':' && punctCharAt(idx + 2) == ':'
-                    if (unportedQuickcheck &&
-                        (
-                            (raw == "quickcheck" && nextIsPathSep) ||
-                                (inTestContext && raw in UNPORTED_QUICKCHECK_IDENTS) ||
-                                (inTestContext && importedQuickcheckGen && raw == "Gen")
-                        )
-                    ) {
-                        return true
-                    }
-                    if (unportedRand &&
-                        ((raw == "rand" && nextIsPathSep) || (inTestContext && raw in UNPORTED_RAND_TEST_IDENTS))
-                    ) {
-                        return true
-                    }
-                }
-                is TokenTree.Group ->
-                    if (UnportedTestDepTokenScanner(
-                            trees = tt.value.stream().toList(),
-                            unportedQuickcheck = unportedQuickcheck,
-                            unportedRand = unportedRand,
-                            inTestContext = inTestContext,
-                            importedQuickcheckGen = importedQuickcheckGen,
-                        ).matches()
-                    ) {
-                        return true
-                    }
-                else -> {}
-            }
-        }
-        return false
-    }
-}
-
-private const val OMITTED_QUICKCHECK_OR_RAND_COMMENT: String =
-    "// Omitted quickcheck/rand property test items pending quickcheck-kotlin / rand-kotlin port (Hermes Kanban card 19971811)."
-
-private fun KotlinJ2KEmitter.isQuickcheckOrRandTestContext(item: Item? = null): Boolean =
-    headerContext.portLintDirective == "tests" ||
-        headerContext.testClassName != null ||
-        currentModPathPrefix.any { it == "test" || it == "tests" || it == "stdtests" } ||
-        (item != null && hasTestAttribute(item.attributes))
-
-private fun KotlinJ2KEmitter.declaredOmittedQuickcheckIdents(item: Item): Set<String> =
-    when (item) {
-        is Item.Fn ->
-            setOf(
-                item.sig.ident
-                    .toString()
-                    .removePrefix("r#"),
-            )
-        is Item.Struct -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Enum -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Union -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.ItemType -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Const -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Static -> setOf(item.ident.toString().removePrefix("r#"))
-        is Item.Impl -> {
-            val unportedQuickcheck = "quickcheck" !in headerContext.crateNamespaces
-            val unportedRand = "rand" !in headerContext.crateNamespaces
-            val traitLast =
-                item.traitPath
-                    ?.path
-                    ?.segments
-                    ?.toList()
-                    ?.lastOrNull()
-                    ?.ident
-                    ?.toString()
-                    ?.removePrefix("r#")
-            if ((unportedQuickcheck && traitLast == "Arbitrary") ||
-                (unportedRand && traitLast in UNPORTED_RAND_TEST_IDENTS)
-            ) {
-                val selfRaw =
-                    (unwrapSynType(item.selfType) as? SynType.Path)
-                        ?.takeIf { it.qself == null }
-                        ?.path
-                        ?.segments
-                        ?.toList()
-                        ?.lastOrNull()
-                        ?.ident
-                        ?.toString()
-                        ?.removePrefix("r#")
-                listOfNotNull(selfRaw, selfRaw?.let(::rustTypeIdentToKotlin)).toSet()
-            } else {
-                emptySet()
-            }
-        }
-        else -> emptySet()
-    }
-
-internal fun KotlinJ2KEmitter.computeTransitivelyOmittedQuickcheckOrRandIdents(
-    items: List<Item>,
-    parentOmitted: Set<String>,
-): Set<String> {
-    if ("quickcheck" in headerContext.crateNamespaces && "rand" in headerContext.crateNamespaces) {
-        return emptySet()
-    }
-    val omitted = parentOmitted.toMutableSet()
-    var changed = true
-    while (changed) {
-        changed = false
-        for (item in items) {
-            if (item is Item.Mod || item is Item.Use || itemHasDocOnlyCfg(item)) continue
-            if (!isQuickcheckOrRandTestContext(item)) continue
-            val directHit = itemDependsOnUnportedQuickcheckOrRand(item)
-            val declared = declaredOmittedQuickcheckIdents(item)
-            val transitiveHit =
-                !directHit &&
-                    (
-                        declared.any { it in omitted } ||
-                            RustTokenCursor.containsAnyIdentRecursive(item.toTokenStream(), omitted)
-                    )
-            if (directHit || transitiveHit) {
-                if (omitted.addAll(declared)) {
-                    changed = true
-                }
-            }
-        }
-    }
-    return omitted
-}
-
-internal fun KotlinJ2KEmitter.shouldOmitItemForUnportedQuickcheckOrRand(item: Item): Boolean {
-    if (itemDependsOnUnportedQuickcheckOrRand(item)) return true
-    if (item is Item.Mod || item is Item.Use) return false
-    if (!isQuickcheckOrRandTestContext(item) || currentOmittedTestIdents.isEmpty()) return false
-    return declaredOmittedQuickcheckIdents(item).any { it in currentOmittedTestIdents } ||
-        RustTokenCursor.containsAnyIdentRecursive(item.toTokenStream(), currentOmittedTestIdents)
-}
 
 internal fun KotlinJ2KEmitter.allocateTopLevelTestSuiteClassName(
     candidate: String,
@@ -265,89 +64,63 @@ internal fun KotlinJ2KEmitter.renderItemMod(
     currentModPathPrefix = prevModPath + modRawName
     scopeBuilder.enterModuleSubscope()
     return try {
-        val prevOmittedTestIdents = currentOmittedTestIdents
-        try {
-            val visibleItems = content.items.filterNot { itemHasDocOnlyCfg(it) }
-            currentOmittedTestIdents =
-                computeTransitivelyOmittedQuickcheckOrRandIdents(visibleItems, prevOmittedTestIdents)
-            val modAttachableNames =
-                visibleItems
-                    .filterNot { shouldOmitItemForUnportedQuickcheckOrRand(it) }
-                    .mapNotNull { sub ->
-                        when (sub) {
-                            is Item.Struct -> rustTypeIdentToKotlin(sub.ident.toString())
-                            is Item.Enum -> rustTypeIdentToKotlin(sub.ident.toString())
-                            is Item.Union -> rustTypeIdentToKotlin(sub.ident.toString())
-                            else -> null
-                        }
-                    }.toSet()
-            val modLocalTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
-            val standaloneModItems = mutableListOf<Item>()
-            val nonTestOutputs = mutableListOf<String>()
-            val modTestFns = mutableListOf<String>()
-            val nestedModOutputs = mutableListOf<String>()
-            val modTestSignatures = linkedMapOf<String, Int>()
-            var emittedOmissionComment = false
-            for (sub in visibleItems) {
-                if (sub is Item.Use) {
-                    registerUseItemInScope(sub)
+        val visibleItems = content.items.filterNot { itemHasDocOnlyCfg(it) }
+        val modAttachableNames =
+            visibleItems
+                .mapNotNull { sub ->
+                    when (sub) {
+                        is Item.Struct -> rustTypeIdentToKotlin(sub.ident.toString())
+                        is Item.Enum -> rustTypeIdentToKotlin(sub.ident.toString())
+                        is Item.Union -> rustTypeIdentToKotlin(sub.ident.toString())
+                        else -> null
+                    }
+                }.toSet()
+        val modLocalTypeImpls = linkedMapOf<String, MutableList<Item.Impl>>()
+        val standaloneModItems = mutableListOf<Item>()
+        val nonTestOutputs = mutableListOf<String>()
+        val modTestFns = mutableListOf<String>()
+        val nestedModOutputs = mutableListOf<String>()
+        val modTestSignatures = linkedMapOf<String, Int>()
+        for (sub in visibleItems) {
+            if (sub is Item.Use) {
+                registerUseItemInScope(sub)
+                continue
+            }
+            if (sub is Item.Impl) {
+                val ownerType = extractDirectOwnerTypeName(sub.selfType, sub.generics)
+                if (ownerType != null && ownerType in modAttachableNames) {
+                    modLocalTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(sub)
                     continue
                 }
-                if (shouldOmitItemForUnportedQuickcheckOrRand(sub)) {
-                    if (!emittedOmissionComment) {
-                        nonTestOutputs += "$indent$OMITTED_QUICKCHECK_OR_RAND_COMMENT"
-                        emittedOmissionComment = true
-                    }
-                    continue
-                }
-                if (sub is Item.Impl) {
-                    val ownerType = extractDirectOwnerTypeName(sub.selfType, sub.generics)
-                    if (ownerType != null && ownerType in modAttachableNames) {
-                        modLocalTypeImpls.getOrPut(ownerType) { mutableListOf() }.add(sub)
-                        continue
-                    }
-                }
-                standaloneModItems += sub
             }
-            for (sub in standaloneModItems) {
-                val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
-                val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures
-                val r = renderItem(sub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
-                if (r.isBlank()) continue
-                when {
-                    sub is Item.Mod -> nestedModOutputs += r
-                    isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" } -> modTestFns += r
-                    else -> nonTestOutputs += r
-                }
-            }
-            if (modTestFns.isNotEmpty()) {
-                if (indent.isEmpty()) {
-                    val suiteName = allocateTopLevelTestSuiteClassName(resolveModTestSuiteCandidateName(), scopeSignatures)
-                    nonTestOutputs +=
-                        KotlinDeclarationEmitter()
-                            .emitSuiteClass(
-                                visibility = "public",
-                                className = suiteName,
-                                memberDeclarations = modTestFns,
-                            ).render()
-                } else {
-                    nonTestOutputs += modTestFns
-                }
-            }
-            val combined = mutableListOf<String>()
-            for (part in nonTestOutputs + nestedModOutputs) {
-                if (part.trim() == OMITTED_QUICKCHECK_OR_RAND_COMMENT) {
-                    if (emittedOmissionComment && combined.any { it.trim() == OMITTED_QUICKCHECK_OR_RAND_COMMENT }) {
-                        continue
-                    }
-                    emittedOmissionComment = true
-                }
-                combined += part
-            }
-            combined.joinToString("\n\n")
-        } finally {
-            currentOmittedTestIdents = prevOmittedTestIdents
+            standaloneModItems += sub
         }
+        for (sub in standaloneModItems) {
+            val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
+            val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures
+            val r = renderItem(sub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
+            if (r.isBlank()) continue
+            when {
+                sub is Item.Mod -> nestedModOutputs += r
+                isTestFn && r.lines().any { it.trimStart() == "@kotlin.test.Test" } -> modTestFns += r
+                else -> nonTestOutputs += r
+            }
+        }
+        if (modTestFns.isNotEmpty()) {
+            if (indent.isEmpty()) {
+                val suiteName = allocateTopLevelTestSuiteClassName(resolveModTestSuiteCandidateName(), scopeSignatures)
+                nonTestOutputs +=
+                    KotlinDeclarationEmitter()
+                        .emitSuiteClass(
+                            visibility = "public",
+                            className = suiteName,
+                            memberDeclarations = modTestFns,
+                        ).render()
+            } else {
+                nonTestOutputs += modTestFns
+            }
+        }
+        (nonTestOutputs + nestedModOutputs).joinToString("\n\n")
     } finally {
         currentModPathPrefix = prevModPath
         scopeBuilder.exitModuleSubscope()

@@ -386,8 +386,9 @@ class CoreIntrinsicLoweringTest {
         assertFalse(archKt.contains("$coreArchNs.arch."))
         assertContains(archKt, "Unit")
         assertFalse(archKt.contains("asm("))
-        assertContains(archKt, "(f).let { }")
-        assertContains(archKt, "(b).let { }")
+        assertContains(archKt, "import $coreNs.mem.drop")
+        assertContains(archKt, "drop(f)")
+        assertContains(archKt, "drop(b)")
 
         val coreHeader =
             FileHeaderContext(
@@ -432,7 +433,7 @@ class CoreIntrinsicLoweringTest {
                 crateNamespaces = mapOf("core" to coreNs),
                 isBatchCrateOutput = true,
             )
-        assertNull(FfiInteropCollector.resolveLibcNamespace(headerWithoutLibc))
+        assertEquals("io.github.kotlinmania.libc", FfiInteropCollector.resolveLibcNamespace(headerWithoutLibc))
 
         val libcFallbackSource =
             """
@@ -441,8 +442,8 @@ class CoreIntrinsicLoweringTest {
             pub fn noop(_p: *const c_void) {}
             """.trimIndent()
         val libcFallbackKt = renderSingleKotlinFile(libcFallbackSource, headerWithoutLibc).text
-        assertFalse(libcFallbackKt.contains("import io.github.kotlinmania.libc"))
-        assertFalse(libcFallbackKt.contains("import io.github.kotlinmania.rustlang.libc"))
+        assertContains(libcFallbackKt, "import io.github.kotlinmania.libc.SizeT")
+        assertContains(libcFallbackKt, "public typealias Sz = SizeT")
     }
 
     @Test

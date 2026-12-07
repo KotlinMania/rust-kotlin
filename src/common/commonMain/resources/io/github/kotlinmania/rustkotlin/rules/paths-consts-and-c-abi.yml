@@ -10,25 +10,25 @@
 
 # `core::f32::consts` and `core::f64::consts` mathematical constants.
 rustFloatMathConstants:
-  - { name: PI, f32: "3.1415927f", f64: "kotlin.math.PI" }
-  - { name: TAU, f32: "6.2831855f", f64: "6.283185307179586" }
-  - { name: FRAC_PI_2, f32: "1.5707964f", f64: "1.5707963267948966" }
-  - { name: FRAC_PI_3, f32: "1.0471976f", f64: "1.0471975511965979" }
-  - { name: FRAC_PI_4, f32: "0.7853982f", f64: "0.7853981633974483" }
-  - { name: FRAC_PI_6, f32: "0.5235988f", f64: "0.5235987755982989" }
-  - { name: FRAC_PI_8, f32: "0.3926991f", f64: "0.39269908169872414" }
-  - { name: FRAC_1_PI, f32: "0.31830987f", f64: "0.3183098861837907" }
-  - { name: FRAC_2_PI, f32: "0.63661975f", f64: "0.6366197723675814" }
-  - { name: FRAC_2_SQRT_PI, f32: "1.1283792f", f64: "1.1283791670955126" }
-  - { name: SQRT_2, f32: "1.4142135f", f64: "1.4142135623730951" }
-  - { name: FRAC_1_SQRT_2, f32: "0.70710677f", f64: "0.7071067811865476" }
-  - { name: E, f32: "2.7182817f", f64: "kotlin.math.E" }
-  - { name: LOG2_E, f32: "1.442695f", f64: "1.4426950408889634" }
-  - { name: LOG2_10, f32: "3.321928f", f64: "3.321928094887362" }
-  - { name: LOG10_E, f32: "0.4342945f", f64: "0.4342944819032518" }
-  - { name: LOG10_2, f32: "0.30103f", f64: "0.3010299956639812" }
-  - { name: LN_2, f32: "0.6931472f", f64: "0.6931471805599453" }
-  - { name: LN_10, f32: "2.3025851f", f64: "2.302585092994046" }
+  - { name: PI, f32: "{coreNs}.num.f32.PI", f64: "{coreNs}.num.f64.PI" }
+  - { name: TAU, f32: "{coreNs}.num.f32.TAU", f64: "{coreNs}.num.f64.TAU" }
+  - { name: FRAC_PI_2, f32: "{coreNs}.num.f32.FRAC_PI_2", f64: "{coreNs}.num.f64.FRAC_PI_2" }
+  - { name: FRAC_PI_3, f32: "{coreNs}.num.f32.FRAC_PI_3", f64: "{coreNs}.num.f64.FRAC_PI_3" }
+  - { name: FRAC_PI_4, f32: "{coreNs}.num.f32.FRAC_PI_4", f64: "{coreNs}.num.f64.FRAC_PI_4" }
+  - { name: FRAC_PI_6, f32: "{coreNs}.num.f32.FRAC_PI_6", f64: "{coreNs}.num.f64.FRAC_PI_6" }
+  - { name: FRAC_PI_8, f32: "{coreNs}.num.f32.FRAC_PI_8", f64: "{coreNs}.num.f64.FRAC_PI_8" }
+  - { name: FRAC_1_PI, f32: "{coreNs}.num.f32.FRAC_1_PI", f64: "{coreNs}.num.f64.FRAC_1_PI" }
+  - { name: FRAC_2_PI, f32: "{coreNs}.num.f32.FRAC_2_PI", f64: "{coreNs}.num.f64.FRAC_2_PI" }
+  - { name: FRAC_2_SQRT_PI, f32: "{coreNs}.num.f32.FRAC_2_SQRT_PI", f64: "{coreNs}.num.f64.FRAC_2_SQRT_PI" }
+  - { name: SQRT_2, f32: "{coreNs}.num.f32.SQRT_2", f64: "{coreNs}.num.f64.SQRT_2" }
+  - { name: FRAC_1_SQRT_2, f32: "{coreNs}.num.f32.FRAC_1_SQRT_2", f64: "{coreNs}.num.f64.FRAC_1_SQRT_2" }
+  - { name: E, f32: "{coreNs}.num.f32.E", f64: "{coreNs}.num.f64.E" }
+  - { name: LOG2_E, f32: "{coreNs}.num.f32.LOG2_E", f64: "{coreNs}.num.f64.LOG2_E" }
+  - { name: LOG2_10, f32: "{coreNs}.num.f32.LOG2_10", f64: "{coreNs}.num.f64.LOG2_10" }
+  - { name: LOG10_E, f32: "{coreNs}.num.f32.LOG10_E", f64: "{coreNs}.num.f64.LOG10_E" }
+  - { name: LOG10_2, f32: "{coreNs}.num.f32.LOG10_2", f64: "{coreNs}.num.f64.LOG10_2" }
+  - { name: LN_2, f32: "{coreNs}.num.f32.LN_2", f64: "{coreNs}.num.f64.LN_2" }
+  - { name: LN_10, f32: "{coreNs}.num.f32.LN_10", f64: "{coreNs}.num.f64.LN_10" }
 
 intBitsByPrim:
   u8: "8u"
@@ -146,10 +146,7 @@ wasipVersionSegs: "wasip1 wasip2 wasip3"
 kotlinBuiltinQualifySimpleTypeNames: "String Boolean Char Byte Short Int Long UByte UShort UInt ULong Float Double Unit Nothing Any"
 
 stdlibUnimportedSubmodules:
-  - "alloc any arch ascii bool borrow boxed cell char clone cmp collections convert core default"
-  - "env error f32 f64 ffi fmt fs hash hint i128 i16 i32 i64 i8 io isize iter marker mem net num"
-  - "ops option panic path pin process ptr rc result slice std str string sync task thread time"
-  - "u128 u16 u32 u64 u8 usize vec"
+  - "bool char collections f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize option prelude"
 
 coreMemIntrinsics: "transmute transmute_unchecked size_of size_of_val align_of align_of_val needs_drop forget"
 
@@ -158,16 +155,14 @@ stdlibCoreSubmodules:
   - "any arch cell hint num panic pin sync task time char borrow error"
 
 coreIntrinsicOrPreludeLeaves:
-  - "Option Some None Result Ok Err Box Rc Arc Cow PhantomData ManuallyDrop MaybeUninit"
-  - "Cell RefCell OnceCell Iter IterMut IntoIter Range RangeInclusive min max once empty drop"
-  - "transmute transmute_unchecked size_of size_of_val align_of align_of_val needs_drop forget"
+  - "Option Some None Box Rc Arc Cow ManuallyDrop MaybeUninit"
+  - "Cell RefCell OnceCell Iter IterMut IntoIter Range RangeInclusive once empty"
+  - "transmute transmute_unchecked size_of size_of_val align_of align_of_val forget"
 
 stdlibCellTypes: "Cell RefCell Ref RefMut"
-stdlibPrimitiveOrPreludeSecondSegs: "f32 f64 f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize consts prelude"
-stdlibUnindexedSkipSecondSegs: "convert marker default clone hash borrow iter option hint panic pin task error fmt"
-stdlibAllowedWildcardSubmodules: "alloc cell cmp ffi mem num ops ptr result sync atomic"
+stdlibPrimitiveOrPreludeSecondSegs: "f16 f128 i8 i16 i32 i64 i128 isize u8 u16 u32 u64 u128 usize consts prelude"
 
-unloweredStdModules: "net collections"
+unloweredStdModules: "collections"
 windowsOsPreludeSyms: [OsStrExt, OsStringExt, encode_wide]
 unixOsPreludeSyms: [OsStrExt, OsStringExt, as_bytes, into_vec, from_bytes, from_vec]
 floatOrConstsSegs: "f16 f32 f64 f128 consts"

@@ -217,7 +217,6 @@ commentCodeOnlyIdents:
   f32: Float
   f64: Double
   str: String
-  Vec: List
   macro_rules: macroRules
 
 # Rust lifetime nouns rewritten in KDoc prose.

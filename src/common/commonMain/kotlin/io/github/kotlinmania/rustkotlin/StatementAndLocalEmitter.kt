@@ -1193,7 +1193,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                         (isTailReturn || (isLastExecutableStmt && currentTailExpectsUnitResultOk))
                 val rendered =
                     if (isWriteMacTail && rawRendered.isNotBlank()) {
-                        val okVal = enclosingUnitResultOkExpr() ?: if (usesTaggedCoreResult()) "${sourceResultName()}.Ok(Unit)" else "Result.success(Unit)"
+                        val okVal = enclosingUnitResultOkExpr() ?: "${sourceResultName()}.Ok(Unit)"
                         if (rawRendered.contains('\n')) "run {\n$rawRendered\n$okVal\n}" else "run { $rawRendered; $okVal }"
                     } else {
                         rawRendered

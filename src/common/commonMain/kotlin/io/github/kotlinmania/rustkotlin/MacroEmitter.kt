@@ -2103,13 +2103,20 @@ private class ExprPathResolutionEmitter(
                 val id = seg.ident.toString()
                 val cleanId = id.removePrefix("r#")
                 val idKtType = rustTypeIdentToKotlin(cleanId)
+                val isNavOrLocalMod =
+                    cleanId in IGNORED_PATH_PREFIXES ||
+                        cleanId in STDLIB_CRATE_ROOTS ||
+                        cleanId in STDLIB_PRELUDE_REEXPORT_MODULES ||
+                        cleanId in inspector.localInlineModuleNames ||
+                        cleanId in headerContext.selfCrateAliases
                 idx == effectiveRawSegments.lastIndex ||
                     id.first().isUpperCase() ||
                     id in PRIMITIVE_TYPE_NAMES ||
                     (scopeBuilder.isImportedModuleInScope(id) && !emitter.isSuppressedStdlibModuleAlias(id)) ||
                     emitter.resolveImportedUppercaseTypeBinding(id) != null ||
                     idKtType in inspector.declaredTypeNames ||
-                    emitter.scopedAbiKeysForRenderedType(idKtType).any { it in headerContext.crateSymbolSubpackages }
+                    emitter.scopedAbiKeysForRenderedType(idKtType).any { it in headerContext.crateSymbolSubpackages } ||
+                    (!isNavOrLocalMod && !emitter.isSuppressedStdlibModuleAlias(id) && cleanId !in STDLIB_UNIMPORTED_SUBMODULES)
             }
         if (filtered.isEmpty()) {
             val only = rawSegments.last().ident.toString()
@@ -2153,7 +2160,10 @@ private class ExprPathResolutionEmitter(
             }
         }
         if (filtered.size == 1 && filtered[0].ident.toString() == "PhantomData" && "PhantomData" !in inspector.declaredTypeNames) {
-            return "Unit"
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val bound = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.marker.PhantomData")
+            val tf = renderAngleTypeArgs(filtered[0].arguments, "PhantomData")
+            return "$bound$tf()"
         }
         val isStdStrFromUtf8 =
             !headerContext.rawAbiMode &&
@@ -2446,10 +2456,10 @@ private class ExprPathResolutionEmitter(
     private fun tryRenderSingleValuePositionSegment(singleRaw: String): String? {
         val cleanSingle = singleRaw.removePrefix("r#")
         if (singleRaw == "Ok" && "Ok" !in inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum()) {
-            return if (emitter.usesTaggedCoreResult()) "{ ${emitter.sourceResultName()}.Ok(it) }" else "{ Result.success(it) }"
+            return "{ ${emitter.sourceResultName()}.Ok(it) }"
         }
         if (singleRaw == "Err" && "Err" !in inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum()) {
-            return if (emitter.usesTaggedCoreResult()) "{ ${emitter.sourceResultName()}.Err(it) }" else "{ Result.failure(it) }"
+            return "{ ${emitter.sourceResultName()}.Err(it) }"
         }
         if (singleRaw == "Some" && "Some" !in inspector.declaredTypeNames && !emitter.hasDeclaredOptionEnum()) {
             return "{ it }"
@@ -2896,12 +2906,21 @@ private class ExprPathResolutionEmitter(
             }
         }
         if (norm.size == 3 && norm[1] == "consts") {
-            val mathPair = RUST_FLOAT_MATH_CONSTANTS[norm[2]] ?: return null
+            val constName = norm[2]
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val mathPair = RUST_FLOAT_MATH_CONSTANTS[constName]
+            fun resolveFloatConstExpr(template: String?, prim: String): String =
+                when {
+                    template == null -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.num.$prim.$constName")
+                    template.startsWith("{coreNs}.") ->
+                        emitter.bindOrQualifyResolvedCrossSymbol(template.replace("{coreNs}", coreNs))
+                    else -> template
+                }
             return when (norm[0]) {
-                "f32" -> mathPair.first
-                "f16" -> "F16.fromFloat(${mathPair.first})"
-                "f64" -> mathPair.second
-                "f128" -> "F128.fromDouble(${mathPair.second})"
+                "f32" -> resolveFloatConstExpr(mathPair?.first, "f32")
+                "f64" -> resolveFloatConstExpr(mathPair?.second, "f64")
+                "f16" -> "F16.fromFloat(${resolveFloatConstExpr(mathPair?.first, "f32")})"
+                "f128" -> "F128.fromDouble(${resolveFloatConstExpr(mathPair?.second, "f64")})"
                 else -> null
             }
         }
@@ -2940,12 +2959,8 @@ private class ExprPathResolutionEmitter(
         if ((cleanPrev == "str" || cleanPrev == "String") && baseMethodKt == "parse") {
             val strParseMethod = typeArgContent?.let { STR_PRIMITIVE_PARSE_METHODS[it] }
             if (strParseMethod != null) {
-                return if (emitter.usesTaggedCoreResult()) {
-                    val res = emitter.sourceResultName()
-                    "{ (it.$strParseMethod?.let { v -> $res.Ok(v) } ?: $res.Err(\"failed to parse $typeArgContent\")) }"
-                } else {
-                    "{ (it.$strParseMethod?.let { v -> Result.success(v) } ?: Result.failure(IllegalArgumentException(\"failed to parse $typeArgContent\"))) }"
-                }
+                val res = emitter.sourceResultName()
+                return "{ (it.$strParseMethod?.let { v -> $res.Ok(v) } ?: $res.Err(\"failed to parse $typeArgContent\")) }"
             }
             return "{ it.$methodKt() }"
         }

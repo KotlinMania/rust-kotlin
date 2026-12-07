@@ -558,9 +558,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         currentExpectedNumericKind = savedKind
                         currentExpectedParseTargetType = savedParseTarget
                     }
-                if ("RangeInclusive" !in inspector.declaredTypeNames &&
-                    ("core" in headerContext.crateNamespaces || headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
-                ) {
+                if ("RangeInclusive" !in inspector.declaredTypeNames) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeInclusive")
                 }
@@ -584,8 +582,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         currentExpectedParseTargetType = savedParseTarget
                     }
                 if ("Range" !in inspector.declaredTypeNames &&
-                    "Range" !in importedSimpleNameToPkg &&
-                    ("core" in headerContext.crateNamespaces || headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true)
+                    "Range" !in importedSimpleNameToPkg
                 ) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")

@@ -203,7 +203,6 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
     val needsGlobalDefault =
         when {
             existingArgs.size == 1 && simpleBase in ALLOC_SINGLE_DEFAULT_GLOBAL_TYPES -> true
-            existingArgs.size == 2 && simpleBase == "BTreeMap" -> true
             existingArgs.size == 1 &&
                 simpleBase == "Weak" &&
                 (rawName !in inspector.declaredTypeNames || rawSegNames.any { it in setOf("sync", "rc", "rcs", "alloc") }) -> true

@@ -384,7 +384,8 @@ class SingleFileTranslationSynAndMacrosTest {
         val exportKt = renderSingleKotlinFile(exportSource, exportHeader).text
         assertContains(exportKt, "import io.github.kotlinmania.procmacro2.TokenStream")
         assertContains(exportKt, "public typealias Formatter = StringBuilder")
-        assertContains(exportKt, "public typealias FmtResult = Unit")
+        assertContains(exportKt, "import io.github.kotlinmania.rustlang.core.fmt.Error")
+        assertContains(exportKt, "public typealias FmtResult = Result<Unit, Error>")
         assertContains(exportKt, "public typealias TokenStream2 = TokenStream")
         assertContains(exportKt, "public open class Private(internal var value: Unit)")
         assertFalse(exportKt.contains("= Any"))
@@ -579,7 +580,7 @@ class SingleFileTranslationSynAndMacrosTest {
         val pqKt = renderSingleKotlinFile(parseAndQuoteSource, header).text
         assertContains(pqKt, "public interface Parse<T>")
         assertContains(pqKt, "public fun parse(input: ParseStream): Result<T>")
-        assertContains(pqKt, "public interface Parser<Output>")
+        assertContains(pqKt, "public interface Parser<out Output>")
         assertContains(pqKt, "public fun <T> ((ParseStream) -> Result<T>).parse2(")
         assertContains(pqKt, "public interface ParseQuote<T>")
         assertContains(pqKt, "parseTFn: (ParseStream) -> Result<T>")
@@ -823,8 +824,8 @@ class SingleFileTranslationSynAndMacrosTest {
         val metaParseKt = renderSingleKotlinFile(metaAndParseSource, header.copy(portLintSourcePath = "meta.rs")).text
         assertContains(metaParseKt, "@tea(kind = \"EarlGrey\", hot)")
         assertContains(metaParseKt, "public fun diverge(): kotlin.Nothing")
-        assertContains(metaParseKt, "is Unexpected.Some -> Result.success(Unit)")
-        assertContains(metaParseKt, ".getOrElse {")
+        assertContains(metaParseKt, "is Unexpected.Some -> RustResult.Ok(Unit)")
+        assertContains(metaParseKt, "when (val matchResult =")
         assertFalse(metaParseKt.contains("var content: Any?"))
 
         val parseQuoteAndIterSource =
@@ -1228,7 +1229,8 @@ class SingleFileTranslationSynAndMacrosTest {
         assertFalse(kt.contains("crate::Attribute"))
         assertContains(kt, "open class FormatArgs")
         assertContains(kt, "public var positionalArgs: Vec<Expr, Global>")
-        assertContains(kt, ".getOrElse { return Result.failure(it) }")
+        assertContains(kt, "when (val tryResult =")
+        assertContains(kt, "RustResult.Err(tryResult.errValue())")
         assertContains(kt, "parseQuote(\"@tea(kind = \\\"EarlGrey\\\")\")")
         assertFalse(kt.contains("input.parse()?"))
         assertFalse(kt.contains("Token!["))
@@ -1298,12 +1300,12 @@ class SingleFileTranslationSynAndMacrosTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource).text
-        assertContains(kt, "val semiToken: Semi = input.parse(Semi::parse)")
+        assertContains(kt, "val semiToken: Semi = when (val tryResult = input.parse(Semi::parse))")
         assertFalse(kt.contains("val semiToken: Token"))
-        assertContains(kt, "val safeToken: Safe? = (if (input.peek(Safe)) input.parse(Safe::parse) else Result.success(null))")
-        assertContains(kt, "val abi: Abi? = (if (input.peek(Extern)) input.parse(Abi::parse) else Result.success(null))")
-        assertContains(kt, "(if (input.peek(Question)) input.parse(Question::parse) else Result.success(null))")
-        assertContains(kt, "dot2Token = input.parse(DotDot::parse).getOrElse { return Result.failure(it) }")
+        assertContains(kt, "val safeToken: Safe? = when (val tryResult = (if (input.peek(Safe)) input.parse(Safe::parse) else Result.Ok(null)))")
+        assertContains(kt, "val abi: Abi? = when (val tryResult = (if (input.peek(Extern)) input.parse(Abi::parse) else Result.Ok(null)))")
+        assertContains(kt, "(if (input.peek(Question)) input.parse(Question::parse) else Result.Ok(null))")
+        assertContains(kt, "dot2Token = when (val tryResult = input.parse(DotDot::parse))")
         assertContains(kt, "vis.isSome()")
         assertContains(kt, "!vis.isNone()")
         assertContains(kt, "opt != null")

@@ -74,9 +74,9 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "public interface MTLBuffer : MTLResource")
         assertContains(rendered, "public fun length(): NSUInteger")
         assertContains(rendered, "public fun newTextureWithDescriptorOffsetBytesPerRow(")
-        assertContains(rendered, "): MTLTexture?")
-        assertFalse(rendered.contains("ProtocolObject"))
-        assertFalse(rendered.contains("Retained<"))
+        assertContains(rendered, "import io.github.kotlinmania.objc2.rc.retained.Retained")
+        assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.protocolobject.ProtocolObject")
+        assertContains(rendered, "): Retained<ProtocolObject<MTLTexture>>?")
     }
 
     @Test
@@ -126,13 +126,13 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSend")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSendError")
         assertContains(rendered, "import io.github.kotlinmania.objc2.runtime.objcMsgSendUnit")
-        assertContains(rendered, "return objcClassMsgSend<MTLCaptureManager>(\"MTLCaptureManager\", \"sharedCaptureManager\")")
-        assertContains(rendered, "return objcInitMsgSend<MTLCaptureManager>(thisRef, \"init\")")
-        assertContains(rendered, "public open fun outputURL(): Nsurl?")
-        assertContains(rendered, "return objcMsgSend<Nsurl?>(this, \"outputURL\")")
-        assertFalse(rendered.contains("Retained?"))
+        assertContains(rendered, "import io.github.kotlinmania.objc2.rc.retained.Retained")
+        assertContains(rendered, "return objcClassMsgSend<Retained<MTLCaptureManager>>(\"MTLCaptureManager\", \"sharedCaptureManager\")")
+        assertContains(rendered, "return objcInitMsgSend<Retained<MTLCaptureManager>>(thisRef, \"init\")")
+        assertContains(rendered, "public open fun outputURL(): Retained<Nsurl>?")
+        assertContains(rendered, "return objcMsgSend<Retained<Nsurl>?>(this, \"outputURL\")")
         assertContains(rendered, "return objcMsgSend<Boolean>(this, \"supportsDestination:\", destination)")
-        assertContains(rendered, "return objcMsgSendError<Unit, NSError>(this, \"startCaptureWithDescriptor:error:\", descriptor)")
+        assertContains(rendered, "return objcMsgSendError<Unit, Retained<NSError>>(this, \"startCaptureWithDescriptor:error:\", descriptor)")
         assertContains(rendered, "objcMsgSendUnit(this, \"stopCapture\")")
     }
 

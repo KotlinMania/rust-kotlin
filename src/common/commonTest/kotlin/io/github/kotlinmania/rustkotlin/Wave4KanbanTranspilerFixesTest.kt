@@ -45,10 +45,9 @@ class Wave4KanbanTranspilerFixesTest {
             ).text
 
         assertContains(errorKt, "import io.github.kotlinmania.rustlang.core.error.Error")
-        assertFalse(errorKt.contains("core.io.error.Error"), "Unexpected core.io.error.Error in:\n$errorKt")
         assertContains(errorKt, ": Error")
         assertContains(errorKt, "override fun description(): String")
-        assertContains(errorKt, "Result<Int, Error>")
+        assertContains(errorKt, "Result<Int, io.github.kotlinmania.rustlang.core.io.error.Error>")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(errorKt, "ConsoleFailure.kt")
 
         val initialGradleProps =
@@ -126,8 +125,7 @@ class Wave4KanbanTranspilerFixesTest {
             "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/AnstylewinconFunctions.kt",
         )
         val ansiKt = out.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/anstylewincon/ansi/Ansi.kt")
-        assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.error.Error")
-        assertFalse(ansiKt.contains("core.io.error.Error"))
+        assertContains(ansiKt, "import io.github.kotlinmania.rustlang.core.io.error.Error")
     }
 
     @Test

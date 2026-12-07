@@ -2089,7 +2089,10 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                             )
                     )
             if (isSliceSingleElemFn) {
-                return "listOf(${ctx.renderArg(0)})"
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val fnName = if (leafFn == "from_mut") "fromMut" else "fromRef"
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.raw.$fnName")
+                return "$fnName(${ctx.renderArg(0)})"
             }
         }
         emitter.tryRenderSimdLaneVectorStaticCall(ctx.expr, ctx.rawArgs, ctx.indent, ctx.selfTypeName)?.let { return it }
@@ -2166,13 +2169,8 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
                     .none { "catchUnwind" in it }
         if (isCatchUnwind && ctx.nonUnitArgs.size == 1) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-            val resName =
-                if (emitter.usesTaggedCoreResult()) {
-                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.${emitter.sourceResultName()}")
-                    emitter.sourceResultName()
-                } else {
-                    "Result"
-                }
+            val resName = emitter.sourceResultName()
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.$resName")
             val arg0 = ctx.nonUnitArgs[0]
             val unwrapped = emitter.unwrapParenOrGroupExpr(arg0)
             val okBody =
@@ -2202,11 +2200,7 @@ private object DefaultHasherAndCatchUnwindPreCallRule : PreCalleeCallRule() {
             val okTy =
                 rawOkTy?.takeIf { it.isNotEmpty() && '*' !in it }
                     ?: if (okBody.isEmpty()) "Unit" else "Any?"
-            return if (emitter.usesTaggedCoreResult()) {
-                "try { $resName.Ok<$okTy, Throwable>($okBody) } catch (e: Throwable) { $resName.Err<$okTy, Throwable>(e) }"
-            } else {
-                "try { Result.success($okBody) } catch (e: Throwable) { Result.failure(e) }"
-            }
+            return "try { $resName.Ok<$okTy, Throwable>($okBody) } catch (e: Throwable) { $resName.Err<$okTy, Throwable>(e) }"
         }
         return null
     }
@@ -2698,7 +2692,7 @@ private object ZeroedAndPaddingCallRule : CalleeDispatchRule() {
         val structDecl = emitter.sameFileUniqueSimpleStruct(baseSimple)
         val computedLayout = structDecl?.let { StructLayoutComputer.computeStructLayout(it, emitter) }
         val isExternalFfiStruct =
-            (libcNs != null && (targetType.startsWith("$libcNs.") || impPkg == libcNs || impPkg?.startsWith("$libcNs.") == true)) ||
+            (targetType.startsWith("$libcNs.") || impPkg == libcNs || impPkg?.startsWith("$libcNs.") == true) ||
                 impPkg?.contains(".libc") == true ||
                 impPkg?.contains(".wasip1") == true ||
                 impPkg?.contains(".windowssys") == true ||
@@ -2771,16 +2765,10 @@ private object StdlibCollectionFactoryCallRule : CalleeDispatchRule() {
         if (args.size != 1) return null
         val emitter = ctx.emitter
         val cb = ctx.calleeBase
-        if ((cb == "HashMap.from" || cb == "BTreeMap.from") &&
-            "HashMap" !in emitter.inspector.declaredTypeNames &&
-            "BTreeMap" !in emitter.inspector.declaredTypeNames
-        ) {
+        if (cb == "HashMap.from" && "HashMap" !in emitter.inspector.declaredTypeNames) {
             return renderMapFromArg(ctx, args[0])
         }
-        if ((cb == "HashSet.from" || cb == "BTreeSet.from") &&
-            "HashSet" !in emitter.inspector.declaredTypeNames &&
-            "BTreeSet" !in emitter.inspector.declaredTypeNames
-        ) {
+        if (cb == "HashSet.from" && "HashSet" !in emitter.inspector.declaredTypeNames) {
             val arrExpr = emitter.unwrapParenOrGroupExpr(args[0]) as? Expr.Array
             return if (arrExpr != null) {
                 val elems = arrExpr.elems.toList().joinToString(", ") { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
@@ -2973,7 +2961,7 @@ internal fun KotlinJ2KEmitter.renderPlaceOperation(expr: Expr.Call, indent: Stri
  */
 
 internal fun KotlinJ2KEmitter.renderOptionalSynParseExpr(receiver: String, peekTok: String, innerTarget: String): String {
-    val noneResult = if (usesTaggedCoreResult()) "${sourceResultName()}.Ok(null)" else "Result.success(null)"
+    val noneResult = "${sourceResultName()}.Ok(null)"
     val isSimpleReceiver = receiver.all { it.isLetterOrDigit() || it == '_' }
     return if (isSimpleReceiver) {
         "(if ($receiver.peek($peekTok)) $receiver.parse($innerTarget::parse) else $noneResult)"

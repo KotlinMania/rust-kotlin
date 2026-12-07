@@ -128,10 +128,8 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
                 resultUseLeafPrefixes.any { segs -> "io" in segs }
         val errName =
             when {
-                importsCoreIoErrorResult ->
+                importsCoreIoErrorResult || importsIoResult ->
                     if (headerContext.packageName == "$coreNs.io.error") "Error" else "$coreNs.io.error.Error"
-                importsIoResult ->
-                    if (headerContext.packageName == "$coreNs.error") "Error" else "$coreNs.error.Error"
                 "Error" in importedSimpleNameToPkg || "Error" in inspector.declaredTypeNames -> "Error"
                 else -> return null
             }
@@ -156,8 +154,7 @@ internal fun rustResultOkPayloadType(rendered: String?): String? =
         ?.typeArgs
         ?.firstOrNull()
 
-internal fun KotlinJ2KEmitter.usesTaggedCoreResult(): Boolean =
-    hasDeclaredResultEnum() || "core" in headerContext.crateNamespaces
+internal fun KotlinJ2KEmitter.usesTaggedCoreResult(): Boolean = true
 
 internal fun KotlinJ2KEmitter.hasConflictingResultBinding(): Boolean {
     if (hasDeclaredResultEnum()) return false
@@ -186,7 +183,15 @@ internal fun KotlinJ2KEmitter.hasConflictingResultBinding(): Boolean {
 
 internal fun KotlinJ2KEmitter.sourceResultName(): String {
     if (!hasDeclaredResultEnum() && usesTaggedCoreResult()) usesSourceResult = true
-    return if (hasConflictingResultBinding()) "RustResult" else "Result"
+    return if (hasConflictingResultBinding()) {
+        "RustResult"
+    } else {
+        if (!hasDeclaredResultEnum() && "Result" !in importedSimpleNameToPkg) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            importedSimpleNameToPkg["Result"] = "$coreNs.result"
+        }
+        "Result"
+    }
 }
 
 internal fun KotlinJ2KEmitter.isSourceResultConstructor(expression: Expr): Boolean {
@@ -207,27 +212,6 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
         currentExpectedParseTargetType == null
     ) {
         return "Unit"
-    }
-    if (!usesTaggedCoreResult()) {
-        if (variant == "Ok") {
-            if (nonUnitArgs.isEmpty()) return "Result.success(Unit)"
-            val enclosingRes =
-                rustResultOkPayloadType(currentExpectedParseTargetType)
-                    ?: rustResultOkPayloadType(currentEnclosingReturnRenderedType)
-            val okKind = enclosingRes?.let(this::resolveNumericKind) ?: currentExpectedNumericKind
-            val previousExpected = currentExpectedParseTargetType
-            currentExpectedParseTargetType = enclosingRes
-            val renderedOk =
-                try {
-                    renderTypedNumericInitializer(nonUnitArgs[0], okKind, indent, selfType)
-                } finally {
-                    currentExpectedParseTargetType = previousExpected
-                }
-            return "Result.success($renderedOk)"
-        } else {
-            val errVal = if (nonUnitArgs.isEmpty()) "Unit" else renderExpr(nonUnitArgs[0], indent, selfType)
-            return "Result.failure($errVal)"
-        }
     }
     val path = call.func as Expr.Path
     val explicit =
@@ -343,9 +327,6 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
     val cleanSrc = sourceType?.removeSuffix("?")?.trim()
     if (cleanSrc == "Unit" || cleanSrc == "StringBuilder" || cleanSrc == "Appendable") {
         return expression
-    }
-    if (!usesTaggedCoreResult()) {
-        return "$expression.getOrElse { $returnKeyword Result.failure(it) }"
     }
     val enclosingPair =
         if (returnKeyword.startsWith("return")) {
@@ -765,12 +746,8 @@ internal fun KotlinJ2KEmitter.enclosingUnitResultOkExpr(): String? {
     val enclosingPair = resolveEnclosingResultTypeArguments(currentEnclosingReturnRenderedType)
     val okPayload = enclosingPair?.first ?: rustResultOkPayloadType(currentEnclosingReturnRenderedType)
     if (okPayload != "Unit") return null
-    return if (usesTaggedCoreResult()) {
-        val okTypeArgs = buildExplicitResultTypeArgsSuffix("Unit", enclosingPair?.second)
-        "${sourceResultName()}.Ok$okTypeArgs(Unit)"
-    } else {
-        "Result.success(Unit)"
-    }
+    val okTypeArgs = buildExplicitResultTypeArgsSuffix("Unit", enclosingPair?.second)
+    return "${sourceResultName()}.Ok$okTypeArgs(Unit)"
 }
 
 /** Coerce a Unit/Appendable/StringBuilder tail expression to Result.Ok(Unit) when returning Result<Unit, E>. */

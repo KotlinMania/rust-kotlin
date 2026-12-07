@@ -170,12 +170,15 @@ class YamlRuleEngineTest {
         assertContains(kt, "items.push(boxed)")
         assertContains(kt, "val cow: String = text")
         assertContains(kt, ".takeIf { it.startsWith(\"pre_\") }?.removePrefix(\"pre_\")")
-        assertContains(kt, "(stripped).let { }")
-        assertContains(kt, "6.283185307179586")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.drop")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.min")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
+        assertContains(kt, "drop(stripped)")
+        assertContains(kt, "val tau = TAU")
         assertContains(kt, "1.1920929E-7f")
         assertContains(kt, "32u")
         assertContains(kt, "opt?.let({ v -> v + 1 }) ?: 0")
-        assertContains(kt, "minOf(mapped, items.len())")
+        assertContains(kt, "min(mapped, items.len())")
     }
 
     @Test
@@ -241,7 +244,7 @@ class YamlRuleEngineTest {
                         "paths-consts-and-c-abi.yml" ->
                             original
                                 .replace(
-                                    "- { name: TAU, f32: \"6.2831855f\", f64: \"6.283185307179586\" }",
+                                    "- { name: TAU, f32: \"{coreNs}.num.f32.TAU\", f64: \"{coreNs}.num.f64.TAU\" }",
                                     "- { name: TAU, f32: \"6.28f\", f64: \"CustomMath.TAU_CONST\" }",
                                 ).replace(
                                     "- { match: \"unimplemented todo\", emptyTokens: true, replace: \"error(\\\"unsupported\\\")\" }",
@@ -291,7 +294,8 @@ class YamlRuleEngineTest {
             val restoredDefault = renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.restored")).text
             assertContains(restoredDefault, "error(\"unsupported\")")
             assertContains(restoredDefault, "Vec.withCapacity(16)")
-            assertContains(restoredDefault, "6.283185307179586")
+            assertContains(restoredDefault, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
+            assertContains(restoredDefault, "return TAU")
         } finally {
             cleanupCustomDir()
         }

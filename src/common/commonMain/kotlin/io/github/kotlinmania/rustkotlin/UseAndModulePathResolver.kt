@@ -15,7 +15,12 @@ private val EXTERNAL_REEXPORT_SEARCH_CRATES: List<String>
     get() = activeRules().stringList("externalReexportSearchCrates")
 
 internal fun KotlinJ2KEmitter.normalizeNetcLibcSegments(segs: List<String>): List<String> =
-    if (segs.firstOrNull()?.removePrefix("r#") == "netc" && FfiInteropCollector.resolveLibcNamespace(headerContext) != null) {
+    if (segs.firstOrNull()?.removePrefix("r#") == "netc" &&
+        (
+            headerContext.crateNamespaces["libc"] != null ||
+                headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
+        )
+    ) {
         listOf("libc") + segs.drop(1)
     } else {
         segs
@@ -331,7 +336,7 @@ internal fun KotlinJ2KEmitter.isDeclaredTopLevelFnKotlinName(ktName: String): Bo
     ktName == currentEnclosingFunctionName ||
         inspector.declaredTopLevelFnRawNames.any { rustFunctionIdentToKotlin(it) == ktName }
 
-private val STDLIB_UNIMPORTED_SUBMODULES: Set<String>
+internal val STDLIB_UNIMPORTED_SUBMODULES: Set<String>
     get() = activeRules().words("stdlibUnimportedSubmodules")
 
 internal fun KotlinJ2KEmitter.bindOrQualifyResolvedCrossSymbol(resolvedFullImport: String): String {
@@ -651,7 +656,7 @@ internal open class RustModulePathResolver(
         secondClean: String?,
         symClean: String,
     ): String? {
-        if (headerContext.rawAbiMode || !isInRustLangCrate()) return null
+        if (headerContext.rawAbiMode) return null
         if (firstClean !in ALLOC_STD_CRATE_ROOTS) return null
         val pkg = headerContext.packageName.orEmpty()
         if (firstClean == "crate" &&
@@ -781,7 +786,7 @@ internal open class RustModulePathResolver(
         thirdClean: String?,
     ): Boolean =
         !headerContext.rawAbiMode &&
-            isInRustLangCrate() &&
+            (firstClean != "crate" || isInRustLangCrate()) &&
             segs.size in 4..5 &&
             firstClean in CORE_STD_CRATE_ROOTS &&
             secondClean == "sync" &&
@@ -874,11 +879,6 @@ private class CrossModulePathTargetResolver(
                 return it to rawSegStrings.drop(3)
             }
         }
-        if (firstRaw == "std" && headerContext.externalCrateSymbolPackages["std"] != null && rawSegStrings.size >= 3) {
-            resolvePeeledImportTarget(listOf("std"), rawSegStrings.drop(1), inTypePosition = false)?.let {
-                return it
-            }
-        }
         return null
     }
 
@@ -886,7 +886,7 @@ private class CrossModulePathTargetResolver(
         rawSegStrings: List<String>,
         firstRaw: String,
     ): Boolean {
-        if (firstRaw == "std" || firstRaw == "alloc" || firstRaw == "Self" || firstRaw in PRIMITIVE_TYPE_NAMES) {
+        if (firstRaw == "Self" || firstRaw in PRIMITIVE_TYPE_NAMES) {
             return true
         }
         if (rawSegStrings.dropLast(1).any { it.removePrefix("r#") in STDLIB_PRELUDE_REEXPORT_MODULES }) {
@@ -920,7 +920,7 @@ private class CrossModulePathTargetResolver(
             ) {
                 return BranchDecision.Done(resolve(listOf("crate") + rawSegStrings.drop(1), inTypePosition))
             }
-            return BranchDecision.Done(null)
+            return BranchDecision.Continue
         }
         return BranchDecision.Continue
     }
@@ -1075,7 +1075,13 @@ private class CrossModulePathTargetResolver(
         if (importedPath in headerContext.crateNamespaces) {
             return importedPath to emptyList()
         }
-        return headerContext.crateNamespaces.entries
+        val effectiveNamespaces = linkedMapOf<String, String>()
+        effectiveNamespaces["core"] = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        effectiveNamespaces["alloc"] = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+        effectiveNamespaces["std"] = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+        effectiveNamespaces["libc"] = FfiInteropCollector.resolveLibcNamespace(headerContext)
+        effectiveNamespaces.putAll(headerContext.crateNamespaces)
+        effectiveNamespaces.entries
             .mapNotNull { (k, v) ->
                 val cleanNs = v.trim().removeSuffix(".")
                 when {
@@ -1085,6 +1091,7 @@ private class CrossModulePathTargetResolver(
                         val subSegs = importedPath.removePrefix("$cleanNs.").split('.').filter { it.isNotEmpty() }
                         Triple(k, cleanNs.length, subSegs)
                     }
+                    importedPath == k -> Triple(k, k.length, emptyList<String>())
                     importedPath.startsWith("$k.") -> {
                         val subSegs = importedPath.removePrefix("$k.").split('.').filter { it.isNotEmpty() }
                         Triple(k, k.length, subSegs)
@@ -1092,7 +1099,25 @@ private class CrossModulePathTargetResolver(
                     else -> null
                 }
             }.maxByOrNull { it.second }
-            ?.let { it.first to it.third }
+            ?.let { return it.first to it.third }
+        val groupPrefix = cleanDotPrefix(headerContext.projectGroup)
+        if (groupPrefix != null && importedPath.startsWith("$groupPrefix.")) {
+            val afterGroup = importedPath.removePrefix("$groupPrefix.").split('.').filter { it.isNotEmpty() }
+            if (afterGroup.isNotEmpty()) {
+                return afterGroup.first() to afterGroup.drop(1)
+            }
+        }
+        if (importedPath.isNotEmpty() &&
+            importedPath != nsPrefix &&
+            (nsPrefix == null || !importedPath.startsWith("$nsPrefix."))
+        ) {
+            val parts = importedPath.split('.').filter { it.isNotEmpty() }
+            val head = parts.firstOrNull()?.removePrefix("r#")
+            if (head != null && head.firstOrNull()?.isLowerCase() == true && head !in NAV_KEYWORDS && head !in IGNORED_USE_ROOTS) {
+                return head to parts.drop(1)
+            }
+        }
+        return null
     }
 
     private fun evaluateSelfOrRelativeNavBranch(
@@ -1188,6 +1213,13 @@ private class CrossModulePathTargetResolver(
         ) {
             return null
         }
+        if (firstRaw in STDLIB_CRATE_ROOTS) {
+            val firstUpperIdx = (1 until rawSegStrings.size).firstOrNull { rawSegStrings[it].removePrefix("r#").firstOrNull()?.isUpperCase() == true }
+            val headLeaf = firstUpperIdx?.let { rawSegStrings[it].removePrefix("r#") } ?: rawSegStrings.last().removePrefix("r#")
+            if (headLeaf in TIER2_ERASED_OR_BUILTIN_STDLIB_CROSS_LEAVES) {
+                return null
+            }
+        }
         if (!inTypePosition && rawSegStrings.size == 2 && !isKnownExternalCrateRoot(firstRaw)) {
             return null
         }
@@ -1196,15 +1228,16 @@ private class CrossModulePathTargetResolver(
             val resolved = emitter.resolveKotlinImportPath(rawSegStrings, forceTypeLeaf = inTypePosition) ?: return null
             return resolved to emptyList()
         }
-        val penultClean = if (rawSegStrings.size >= 3) rawSegStrings[rawSegStrings.size - 2].removePrefix("r#") else null
-        if (!inTypePosition &&
-            penultClean != null &&
-            penultClean.firstOrNull()?.isUpperCase() == true &&
-            rawSegStrings.drop(1).dropLast(2).all { it.removePrefix("r#").firstOrNull()?.isLowerCase() == true } &&
+        val firstUpperIdx =
+            (1 until rawSegStrings.lastIndex).firstOrNull { idx ->
+                rawSegStrings[idx].removePrefix("r#").firstOrNull()?.isUpperCase() == true
+            }
+        if (firstUpperIdx != null &&
+            rawSegStrings.subList(1, firstUpperIdx).all { it.removePrefix("r#").firstOrNull()?.isLowerCase() == true } &&
             isKnownExternalCrateRoot(firstRaw)
         ) {
-            val resolved = emitter.resolveKotlinImportPath(rawSegStrings.dropLast(1), forceTypeLeaf = true) ?: return null
-            return resolved to listOf(rawSegStrings.last())
+            val resolved = emitter.resolveKotlinImportPath(rawSegStrings.take(firstUpperIdx + 1), forceTypeLeaf = true) ?: return null
+            return resolved to rawSegStrings.drop(firstUpperIdx + 1)
         }
         return null
     }
@@ -1215,14 +1248,20 @@ private class CrossModulePathTargetResolver(
             firstRaw in headerContext.crateNamespaces ||
             firstRaw in STDLIB_CRATE_ROOTS ||
             (
-                !headerContext.isBatchCrateOutput &&
-                    !headerContext.projectGroup.isNullOrBlank() &&
-                    firstRaw !in STDLIB_UNIMPORTED_SUBMODULES
+                firstRaw !in STDLIB_UNIMPORTED_SUBMODULES &&
+                    firstRaw !in IGNORED_USE_ROOTS &&
+                    firstRaw !in PRIMITIVE_TYPE_NAMES &&
+                    firstRaw !in NAV_KEYWORDS
             )
     }
 
     companion object {
         private val INTRINSICS_OR_FFI = setOf("intrinsics", "ffi")
+        private val TIER2_ERASED_OR_BUILTIN_STDLIB_CROSS_LEAVES =
+            wordSet(
+                "Option Some None Result Ok Err Box Cow ManuallyDrop NoDrop String " +
+                    "HashMap HashSet VecDeque Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
+            )
         private val NAV_KEYWORDS = setOf("crate", "super", "self")
     }
 }
@@ -1259,7 +1298,6 @@ private class KotlinImportPathResolver(
         if (!isSelfImport) {
             tryResolveEarlyStdlibOrFfiUsePath(segs, forceTypeLeaf)?.let { return it }
         }
-        if (root == "libc" && FfiInteropCollector.resolveLibcNamespace(headerContext) == null) return null
         if (!isSelfImport && headerContext.rawAbiMode && segs.last().removePrefix("r#") == "c_void") return null
         val isCrateSelfRoot = root == "crate" || root in headerContext.selfCrateAliases
         val mapped =
@@ -1746,7 +1784,15 @@ private class KotlinImportPathResolver(
         isSelfImport: Boolean,
     ): String? {
         val crateKey = resolveEffectiveExternalCrateKey(root, mapped.first())
-        val customCrateNs = cleanConfiguredCrateNamespace(crateKey)
+        val customCrateNs =
+            cleanConfiguredCrateNamespace(crateKey)
+                ?: when (root) {
+                    "core" -> CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    "alloc" -> CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+                    "std" -> CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+                    "libc" -> FfiInteropCollector.resolveLibcNamespace(headerContext)
+                    else -> null
+                }
         val flattenSubmodules =
             headerContext.projectGroup == "io.github.kotlinmania" &&
                 crateKey in FLAT_KOTLINMANIA_CRATES &&
@@ -1765,31 +1811,12 @@ private class KotlinImportPathResolver(
         }
         val joined = "$crateKey.$effectiveTail"
         val groupPrefix = cleanDotPrefix(headerContext.projectGroup)
-        if (groupPrefix != null && root in STDLIB_CRATE_ROOTS) {
-            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            return when {
-                mapped.size == 3 && mapped[1] == "cell" && mapped[2] == "OnceCell" -> "$coreNs.cell.once.OnceCell"
-                mapped.size == 3 && mapped[1] == "cell" && mapped[2] in STDLIB_CELL_TYPES -> "$coreNs.cell.${mapped[2]}"
-                else -> null
-            }
-        }
         if (root !in STDLIB_CRATE_ROOTS &&
             root !in headerContext.crateNamespaces &&
             crateKey !in headerContext.crateNamespaces &&
             headerContext.externalCrateSymbolPackages[crateKey] == null
         ) {
             emitter.unavailableExternalCrates += root
-        }
-        if ((
-                headerContext.isBatchCrateOutput ||
-                    headerContext.portLintDirective == "tests" ||
-                    headerContext.testClassName != null
-            ) &&
-            root !in STDLIB_CRATE_ROOTS &&
-            root !in headerContext.crateNamespaces &&
-            crateKey !in headerContext.crateNamespaces
-        ) {
-            return null
         }
         return if (groupPrefix != null && !joined.startsWith("$groupPrefix.")) "$groupPrefix.$joined" else joined
     }
@@ -1823,45 +1850,77 @@ private class KotlinImportPathResolver(
             }
         val anyCandidateExtPkgs = candidateCrates.any { headerContext.externalCrateSymbolPackages[it] != null }
         val secondSeg = segs.getOrNull(1)?.removePrefix("r#")
+        if (root in STDLIB_CRATE_ROOTS && (secondSeg == "f32" || secondSeg == "f64") && mapped.size >= 3) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val tailAfterPrim =
+                if (segs.getOrNull(2)?.removePrefix("r#") == "consts") {
+                    mapped.drop(3)
+                } else {
+                    mapped.drop(2)
+                }
+            if (tailAfterPrim.isNotEmpty()) {
+                return "$coreNs.num.$secondSeg.${tailAfterPrim.joinToString(".")}"
+            }
+        }
         if (root in STDLIB_CRATE_ROOTS && secondSeg in STDLIB_PRIMITIVE_OR_PRELUDE_SECOND_SEGS) {
             return null
         }
-        if (!anyCandidateExtPkgs && root in STDLIB_CRATE_ROOTS && secondSeg in STDLIB_UNINDEXED_SKIP_SECOND_SEGS) {
-            return null
+        if (root in STDLIB_CRATE_ROOTS) {
+            resolveCanonicalStdlibUsePath(mapped)?.let { return it }
         }
         val mappedLeaf = mapped.lastOrNull()
         if (anyCandidateExtPkgs && mappedLeaf != null && mappedLeaf != "*") {
             resolveIndexedExternalSymbol(candidateCrates, mapped, segs.last(), mappedLeaf)?.let { return it }
-            if (root in STDLIB_CRATE_ROOTS) return null
         } else if (root in STDLIB_CRATE_ROOTS && mappedLeaf == "*") {
             if (anyCandidateExtPkgs && mapped.size >= 4) {
                 resolveExternalPenultOwnerType(candidateCrates, mapped, mappedLeaf)?.let { return it }
             }
-            val subTail = mapped.drop(1).dropLast(1).joinToString(".")
-            val hasExternalWildcardPkg =
-                anyCandidateExtPkgs &&
-                    mapped.size >= 3 &&
-                    candidateCrates.any { searchCrate ->
-                        val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: return@any false
-                        val searchExtPkgs = headerContext.externalCrateSymbolPackages[searchCrate] ?: return@any false
-                        val candidateSubPkg = if (subTail.isEmpty()) searchNs else "$searchNs.$subTail"
-                        searchExtPkgs.values.any { pkgs -> candidateSubPkg in pkgs }
-                    }
-            if (!hasExternalWildcardPkg && (mapped.size != 3 || mapped[1] !in STDLIB_ALLOWED_WILDCARD_SUBMODULES)) {
-                return null
-            }
-        }
-        if (root in STDLIB_CRATE_ROOTS) {
-            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            if (mapped.size == 3 && mapped[1] == "mem" && mapped[2] == "MaybeUninit") {
-                return "$coreNs.mem.maybeuninit.MaybeUninit"
-            }
-            if (mapped.size == 3 && mapped[1] == "cell" && mapped[2] == "OnceCell") {
-                return "$coreNs.cell.once.OnceCell"
-            }
         }
         return "$customCrateNs.$effectiveTail"
     }
+
+    private fun resolveCanonicalStdlibUsePath(mapped: List<String>): String? {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+        val stdNs = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+        val btreeNs = cleanConfiguredCrateNamespace("btree") ?: "io.github.kotlinmania.btree"
+        val leaf = mapped.lastOrNull() ?: return null
+        if (mapped.size >= 3 && (mapped[1] == "collections" || mapped[1] == "btreemap" || mapped[1] == "btreeset")) {
+            if (leaf == "BTreeMap" || leaf == "BTreeSet") return "$btreeNs.$leaf"
+        }
+        if (mapped.size != 3) return null
+        val sub = mapped[1]
+        return when {
+            sub == "mem" && leaf == "MaybeUninit" -> "$coreNs.mem.maybeuninit.MaybeUninit"
+            sub == "mem" && leaf == "drop" -> "$coreNs.mem.drop"
+            sub == "cell" && leaf == "OnceCell" -> "$coreNs.cell.once.OnceCell"
+            sub == "cell" && leaf in STDLIB_CELL_TYPES -> "$coreNs.cell.$leaf"
+            sub == "vec" && leaf == "Vec" -> "$allocNs.vec.Vec"
+            sub == "result" && leaf == "Result" -> "$coreNs.result.Result"
+            sub == "fmt" && leaf == "Error" -> "$coreNs.fmt.Error"
+            sub == "io" && leaf == "Error" -> "$coreNs.io.error.Error"
+            sub == "marker" && leaf == "PhantomData" -> "$coreNs.marker.PhantomData"
+            sub == "thread" && leaf == "ThreadId" -> "$stdNs.thread.id.ThreadId"
+            sub == "cmp" && (leaf == "min" || leaf == "max") -> "$coreNs.cmp.$leaf"
+            sub == "slice" && (leaf == "fromRef" || leaf == "fromMut") -> "$coreNs.slice.raw.$leaf"
+            sub == "ops" && (leaf == "Range" || leaf == "RangeInclusive") -> "$coreNs.ops.range.$leaf"
+            sub == "ops" && leaf == "ControlFlow" -> "$coreNs.ops.controlflow.ControlFlow"
+            sub == "any" && leaf == "TypeId" -> "$coreNs.any.TypeId"
+            sub == "time" && leaf == "Duration" -> "$coreNs.time.Duration"
+            sub == "time" && leaf == "Instant" -> "$stdNs.time.Instant"
+            else -> null
+        }
+    }
+
+    private fun resolveCrateNamespaceForLookup(searchCrate: String): String? =
+        cleanConfiguredCrateNamespace(searchCrate)
+            ?: when (searchCrate) {
+                "core" -> CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                "alloc" -> CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+                "std" -> CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+                "libc" -> FfiInteropCollector.resolveLibcNamespace(headerContext)
+                else -> null
+            }
 
     private fun resolveIndexedExternalSymbol(
         candidateCrates: List<String>,
@@ -1871,7 +1930,7 @@ private class KotlinImportPathResolver(
     ): String? {
         val midPath = mapped.drop(1).dropLast(1).joinToString(".")
         for (searchCrate in candidateCrates) {
-            val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+            val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
             val exactPkg = if (midPath.isEmpty()) searchNs else "$searchNs.$midPath"
             val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf).orEmpty()
             if (exactPkg in candidates) {
@@ -1882,7 +1941,7 @@ private class KotlinImportPathResolver(
         if (cleanLastRaw.firstOrNull()?.isLowerCase() == true) {
             val subTail = mapped.drop(1).joinToString(".")
             for (searchCrate in candidateCrates) {
-                val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+                val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
                 val searchExtPkgs = headerContext.externalCrateSymbolPackages[searchCrate] ?: continue
                 val candidateSubPkg = if (subTail.isEmpty()) searchNs else "$searchNs.$subTail"
                 if (searchExtPkgs.values.any { pkgs -> pkgs.any { it == candidateSubPkg || it.startsWith("$candidateSubPkg.") } }) {
@@ -1891,7 +1950,7 @@ private class KotlinImportPathResolver(
             }
         }
         for (searchCrate in candidateCrates) {
-            val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+            val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
             val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf).orEmpty()
             if (candidates.isNotEmpty()) {
                 matchExternalSymbolPackage(searchCrate, searchNs, midPath, candidates)?.let { return "$it.$mappedLeaf" }
@@ -1913,7 +1972,7 @@ private class KotlinImportPathResolver(
         val penultType = mapped[mapped.size - 2]
         val ownerMidPath = mapped.drop(1).dropLast(2).joinToString(".")
         for (searchCrate in candidateCrates) {
-            val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+            val searchNs = resolveCrateNamespaceForLookup(searchCrate) ?: continue
             val ownerCandidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(penultType) ?: continue
             val resolvedOwnerPkg =
                 matchExternalSymbolPackage(searchCrate, searchNs, ownerMidPath, ownerCandidates, expandLibmMath = false)
@@ -1931,10 +1990,6 @@ private class KotlinImportPathResolver(
         private val STDLIB_CELL_TYPES: Set<String> get() = activeRules().words("stdlibCellTypes")
         private val STDLIB_PRIMITIVE_OR_PRELUDE_SECOND_SEGS: Set<String>
             get() = activeRules().words("stdlibPrimitiveOrPreludeSecondSegs")
-        private val STDLIB_UNINDEXED_SKIP_SECOND_SEGS: Set<String>
-            get() = activeRules().words("stdlibUnindexedSkipSecondSegs")
-        private val STDLIB_ALLOWED_WILDCARD_SUBMODULES: Set<String>
-            get() = activeRules().words("stdlibAllowedWildcardSubmodules")
     }
 }
 
@@ -2072,18 +2127,11 @@ private class UseItemImportEmitter(
                 emitter.resolveKotlinImportPath(rewrittenSegs, leaf.alias, leaf.isSelfImport)
                     ?: fallbackScopedImportPath(rewrittenSegs)
             val isKnownSubpkgModule = emitter.isResolvedCrateSubpackageModule(importedPath, lastSeg)
-            val stdCrateConfigured =
-                "std" in headerContext.crateNamespaces ||
-                    "std" in headerContext.externalCrateSymbolPackages ||
-                    headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
             val isStdlibUnloweredModule =
                 !leaf.isSelfImport &&
                     leaf.alias == null &&
                     leaf.segments.firstOrNull()?.removePrefix("r#") in STDLIB_CRATE_ROOTS &&
-                    (
-                        lastSeg.removePrefix("r#") in UNLOWERED_STD_MODULES ||
-                            (!stdCrateConfigured && lastSeg.removePrefix("r#") in setOf("env", "fs", "process", "path", "time"))
-                    )
+                    lastSeg.removePrefix("r#") in UNLOWERED_STD_MODULES
             val isModuleImport =
                 !isStdlibUnloweredModule &&
                     (
@@ -2202,8 +2250,7 @@ private class UseItemImportEmitter(
             val root = leaf.segments.firstOrNull()
             val isStdOrSelf = isStdOrSelfStdCrate(root)
             val isMappedOrSelf =
-                (root in STDLIB_CRATE_ROOTS && (root in headerContext.crateNamespaces || inRustLangPkg)) ||
-                    (root == "crate" && inRustLangPkg)
+                root in STDLIB_CRATE_ROOTS || (root == "crate" && inRustLangPkg)
             if (leaf.isSelfImport && isStdOrSelf) continue
             if (isMappedOrSelf &&
                 leaf.segments.size == 2 &&
@@ -2218,7 +2265,12 @@ private class UseItemImportEmitter(
             ) {
                 continue
             }
-            if (isStdOrSelf && leaf.segments.getOrNull(1)?.removePrefix("r#") in FLOAT_OR_CONSTS_SEGS) continue
+            if (isStdOrSelf &&
+                leaf.segments.getOrNull(1)?.removePrefix("r#") in FLOAT_OR_CONSTS_SEGS &&
+                leaf.segments.getOrNull(1)?.removePrefix("r#") !in setOf("f32", "f64")
+            ) {
+                continue
+            }
             if (root == "crate" && leaf.segments.getOrNull(1) == "drops" && leaf.segments.lastOrNull() in DROP_MARKER_LEAVES) {
                 continue
             }
@@ -2233,8 +2285,7 @@ private class UseItemImportEmitter(
                 continue
             }
             val coreMappedFmtOrHashLeaf =
-                "core" in headerContext.crateNamespaces &&
-                    !headerContext.rawAbiMode &&
+                !headerContext.rawAbiMode &&
                     finalSimpleName in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
             if (leaf.alias == null &&
                 (
@@ -2270,8 +2321,7 @@ private class UseItemImportEmitter(
                 }
             val localBoundIdent = aliasIdent ?: finalSimpleName
             val coreMappedBoundLeaf =
-                "core" in headerContext.crateNamespaces &&
-                    !headerContext.rawAbiMode &&
+                !headerContext.rawAbiMode &&
                     localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
             if (localBoundIdent in STDLIB_ERASED_OR_BUILTIN_IMPORTS && !coreMappedBoundLeaf && root in STDLIB_CRATE_ROOTS) continue
             if (leaf.alias == null && isLocallyDeclaredSymbol(localBoundIdent)) continue
@@ -2312,7 +2362,7 @@ private class UseItemImportEmitter(
         importPkg: String,
         bodyTokensForPubUseFilter: KotlinCodeTokenIndex?,
     ): Boolean {
-        if (root !in STDLIB_CRATE_ROOTS || bodyTokensForPubUseFilter == null || bodyTokensForPubUseFilter.identifiers.isEmpty()) {
+        if (root == null || bodyTokensForPubUseFilter == null || bodyTokensForPubUseFilter.identifiers.isEmpty()) {
             return false
         }
         val symbolsInPkg =

@@ -4667,13 +4667,11 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 val okTy = okSyn?.let { renderType(it, selfTypeName) } ?: "Unit"
                 val errTy =
                     errSyn?.let { renderType(it, selfTypeName) }
-                        ?: if (usesTaggedCoreResult()) {
+                        ?: run {
                             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                             bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
-                        } else {
-                            "Unit"
                         }
-                if (usesTaggedCoreResult()) "${sourceResultName()}<$okTy, $errTy>" else "Result<$okTy>"
+                "${sourceResultName()}<$okTy, $errTy>"
             } else {
                 null
             }
@@ -4688,7 +4686,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         } finally {
             inExternAbiSignature = prevExternRet
         }
-    currentEnclosingReturnsFmtResult = isFmtResultRet && implTraitResultOverride == null
+    currentEnclosingReturnsFmtResult = isFmtResultRet && renderedReturnType == "Unit"
     currentEnclosingReturnRenderedType = renderedReturnType
     currentEnclosingReturnSynType = retType
     currentTailExpectsUnitResultOk = false

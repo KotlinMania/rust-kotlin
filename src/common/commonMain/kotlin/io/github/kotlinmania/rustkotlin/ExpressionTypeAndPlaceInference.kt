@@ -417,9 +417,7 @@ private class ExprTypeInferenceEngine(
     private val scopeBuilder get() = emitter.scopeBuilder
     private val coreNs: String get() = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
 
-    private fun isInCoreOrRustLangScope(): Boolean =
-        "core" in headerContext.crateNamespaces ||
-            headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
+    private fun isInCoreOrRustLangScope(): Boolean = true
 
     private fun registerCorePtrType(isMut: Boolean, pointee: String? = null): String {
         val ptrType = if (isMut) "MutPtr" else "ConstPtr"
@@ -1363,10 +1361,14 @@ private class ExprTypeInferenceEngine(
             penultRaw == "CStr" && lastRaw in setOf("from_ptr", "from_bytes_with_nul_unchecked", "from_bytes_until_nul_unchecked") && "CStr" !in inspector.declaredTypeNames ->
                 return "CStr"
             penultRaw == "Vec" && isFactoryCtor && "Vec" !in inspector.declaredTypeNames ->
-                return if (penultTypeArgs.size == 1) "MutableList<${penultTypeArgs[0]}>" else "MutableList<*>"
-            (penultRaw == "HashMap" || penultRaw == "BTreeMap") && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
+                return if (penultTypeArgs.size == 1) "Vec<${penultTypeArgs[0]}, Global>" else "Vec<*, Global>"
+            penultRaw == "BTreeMap" && isFactoryCtor && "BTreeMap" !in inspector.declaredTypeNames ->
+                return if (penultTypeArgs.size >= 2) "BTreeMap<${penultTypeArgs[0]}, ${penultTypeArgs[1]}>" else "BTreeMap<*, *>"
+            penultRaw == "BTreeSet" && isFactoryCtor && "BTreeSet" !in inspector.declaredTypeNames ->
+                return if (penultTypeArgs.isNotEmpty()) "BTreeSet<${penultTypeArgs[0]}>" else "BTreeSet<*>"
+            penultRaw == "HashMap" && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size >= 2) "MutableMap<${penultTypeArgs[0]}, ${penultTypeArgs[1]}>" else "MutableMap<*, *>"
-            (penultRaw == "HashSet" || penultRaw == "BTreeSet") && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
+            penultRaw == "HashSet" && isFactoryCtor && penultRaw !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.isNotEmpty()) "MutableSet<${penultTypeArgs[0]}>" else "MutableSet<*>"
             atomicOwnerValueRenderedType(penultRaw) != null && lastRaw == "new" && penultRaw !in inspector.declaredTypeNames ->
                 return penultRaw

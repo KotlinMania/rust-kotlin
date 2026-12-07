@@ -40,7 +40,7 @@ stdlibExplicitSupertraitsExtra: "Error Borrow"
 # Stdlib symbols (in addition to `rustStdImplicitSupertraits`) omitted from Kotlin `import` statements.
 stdlibErasedOrBuiltinImportsExtra:
   - "Hasher Formatter DebugStruct DebugTuple DebugList DebugSet DebugMap"
-  - "ManuallyDrop needs_drop PhantomData ThreadId Rc Arc VecDeque None Some Ok Err TypeId"
+  - "Cow ManuallyDrop Rc Arc VecDeque None Some"
 
 knownSelfParameterizedTraits: "Parse ParseQuote Read Write"
 kotlinCollectionInterfaces: "List MutableList Map MutableMap Set MutableSet ArrayDeque"
@@ -58,9 +58,9 @@ knownOptionReturningMethods:
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 
 kotlinStdlibShadowedImportsExtra:
-  - "String Unit Nothing Any Result Iterator Iterable Comparable"
+  - "String Unit Nothing Any Iterator Iterable Comparable"
   - "List MutableList Map MutableMap Set MutableSet Pair Triple"
-  - "Box HashMap BTreeMap HashSet BTreeSet"
+  - "Box HashMap HashSet"
 
 forwardDeserializeKeys:
   - "bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string"
@@ -135,7 +135,7 @@ synPunctTokens:
 # ==============================================================================
 
 sizedTypePropertyNames: "SIZE ALIGN ALIGNMENT IS_ZST LAYOUT MAX_SLICE_LEN"
-allocSingleDefaultGlobalTypes: "Box Vec Arc Rc RawVec VecDeque LinkedList BinaryHeap BTreeSet BoxedArrayIntoIter"
+allocSingleDefaultGlobalTypes: "Box Vec Arc Rc RawVec VecDeque LinkedList BinaryHeap BoxedArrayIntoIter"
 allocIntoIterModuleHints: "vec binary_heap linked_list vec_deque btree boxed alloc"
 
 stdlibConstPtrFirstArgCalls:

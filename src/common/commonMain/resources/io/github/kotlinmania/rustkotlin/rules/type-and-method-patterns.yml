@@ -80,17 +80,42 @@ stdlibGenericTypeRules:
     unlessDeclared: true
     replace: "{0}"
 
-  - match: "Retained Allocated ProtocolObject"
+  - match: "Retained"
     minArity: 1
     unlessDeclaredInCrate: true
-    replace: "{0}"
+    imports: ["io.github.kotlinmania.objc2.rc.retained.Retained"]
+    replace: "Retained<{0}>"
 
-  - match: "HashMap BTreeMap"
+  - match: "Allocated"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.objc2.rc.allocatedpartialinit.Allocated"]
+    replace: "Allocated<{0}>"
+
+  - match: "ProtocolObject"
+    minArity: 1
+    unlessDeclaredInCrate: true
+    imports: ["io.github.kotlinmania.objc2.runtime.protocolobject.ProtocolObject"]
+    replace: "ProtocolObject<{0}>"
+
+  - match: "BTreeMap"
+    minArity: 2
+    unlessDeclared: true
+    imports: ["io.github.kotlinmania.btree.BTreeMap"]
+    replace: "BTreeMap<{0}, {1}>"
+
+  - match: "BTreeSet"
+    minArity: 1
+    unlessDeclared: true
+    imports: ["io.github.kotlinmania.btree.BTreeSet"]
+    replace: "BTreeSet<{0}>"
+
+  - match: "HashMap"
     minArity: 2
     unlessDeclared: true
     replace: "MutableMap<{0}, {1}>"
 
-  - match: "HashSet BTreeSet"
+  - match: "HashSet"
     minArity: 1
     unlessDeclared: true
     replace: "MutableSet<{0}>"
@@ -112,37 +137,6 @@ builtinScalarTypes:
   str: String
   char: Char
   AnyObject: Any
-
-# Self-contained `libc::<ty>` scalar typedefs when no external `libc` crate namespace is bound.
-libcSelfContainedPtrWidth64Types:
-  - value: "ULong"
-    keys: "size_t usize uintptr_t"
-  - value: "Long"
-    keys: "ssize_t isize intptr_t ptrdiff_t"
-
-libcSelfContainedPtrWidth32Types:
-  - value: "UInt"
-    keys: "size_t usize uintptr_t"
-  - value: "Int"
-    keys: "ssize_t isize intptr_t ptrdiff_t"
-
-libcSelfContainedFixedScalarTypes:
-  - value: "Byte"
-    keys: "int8_t"
-  - value: "UByte"
-    keys: "uint8_t"
-  - value: "Short"
-    keys: "int16_t"
-  - value: "UShort"
-    keys: "uint16_t"
-  - value: "Int"
-    keys: "int32_t pid_t clockid_t wchar_t"
-  - value: "UInt"
-    keys: "uint32_t uid_t gid_t socklen_t useconds_t mode_t"
-  - value: "Long"
-    keys: "int64_t off_t time_t suseconds_t"
-  - value: "ULong"
-    keys: "uint64_t dev_t ino_t rlim_t"
 
 # ==============================================================================
 # Primitive Layout Constants & Numeric Operation Catalog (`PrimitiveNumericOpCatalog`)
@@ -681,7 +675,7 @@ calleePatternRules:
     rawAbiReplace: "0L"
     replace: "{nullPtrCtor}{turbofish}(0L)"
 
-  - { match: "drop", matchSuffix: "mem.drop", arity: 1, unlessDeclaredTopFns: "drop", replace: "({arg0}).let {{ }}" }
+  - { match: "drop", matchSuffix: "mem.drop", arity: 1, unlessDeclaredTopFns: "drop", imports: ["{coreNs}.mem.drop"], replace: "drop({arg0})" }
   - { matchSuffix: "TypeId.of RustTypeId.of", arity: 0, unlessDeclaredTypes: "TypeId", replace: "RustTypeId.of{turbofish}()" }
   - { match: "Cow.Borrowed Cow.Owned", matchSuffix: "Cow.Borrowed Cow.Owned", arity: 1, unlessDeclaredTypes: "Cow", replace: "{arg0}" }
   - { match: "Box.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Box", replace: "{arg0}" }
@@ -726,11 +720,14 @@ calleePatternRules:
   - { match: "String.fromUtf8 String.from_utf8", matchSuffix: "String.fromUtf8 String.from_utf8", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8"], replace: "fromUtf8({arg0})" }
   - { match: "String.fromUtf8Unchecked String.from_utf8_unchecked", matchSuffix: "String.fromUtf8Unchecked String.from_utf8_unchecked", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Unchecked"], replace: "fromUtf8Unchecked({arg0})" }
   - { match: "String.fromUtf8Lossy String.from_utf8_lossy", matchSuffix: "String.fromUtf8Lossy String.from_utf8_lossy", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Lossy"], replace: "fromUtf8Lossy({arg0})" }
-  - { match: "HashMap.new BTreeMap.new HashMap.withCapacity BTreeMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap BTreeMap", replace: "mutableMapOf{turbofish}()" }
-  - { match: "HashSet.new BTreeSet.new HashSet.withCapacity BTreeSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet BTreeSet", replace: "mutableSetOf{turbofish}()" }
+  - { match: "BTreeMap.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "BTreeMap", imports: ["io.github.kotlinmania.btree.BTreeMap"], replace: "BTreeMap.new{turbofish}()" }
+  - { match: "BTreeSet.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "BTreeSet", imports: ["io.github.kotlinmania.btree.BTreeSet"], replace: "BTreeSet.new{turbofish}()" }
+  - { match: "HashMap.new HashMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap", replace: "mutableMapOf{turbofish}()" }
+  - { match: "HashSet.new HashSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet", replace: "mutableSetOf{turbofish}()" }
   - { match: "empty iter.empty", matchOnBase: false, arity: 0, unlessTopSignatures: "empty", replace: "ArrayDeque()" }
   - { match: "once", matchSuffix: "iter.once", arity: 1, unlessTopSignatures: "once", unlessDeclaredTopFns: "once", replace: "listOf{turbofish}({arg0})" }
-  - { match: "min cmp.min", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "min", replace: "minOf({arg0}, {arg1})" }
+  - { match: "min cmp.min", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "min", imports: ["{coreNs}.cmp.min"], replace: "min({arg0}, {arg1})" }
+  - { match: "max cmp.max", matchOnBase: false, arity: 2, unlessDeclaredTopFns: "max", imports: ["{coreNs}.cmp.max"], replace: "max({arg0}, {arg1})" }
 
   # Raw slice views, `MaybeUninit`, `ptr::from_ref`/`from_mut`, and `any::type_name`
   - match: "fromRawParts from_raw_parts"
@@ -762,9 +759,15 @@ calleePatternRules:
     imports: ["{coreNs}.mem.maybeuninit.MaybeUninit"]
     replace: "MaybeUninit.new({arg0}, {maybeUninitArg0Layout})"
 
-  - matchSuffix: "slice.fromRef slice.from_ref slice.fromMut slice.from_mut"
+  - matchSuffix: "slice.fromRef slice.from_ref"
     arity: 1
-    replace: "listOf({arg0})"
+    imports: ["{coreNs}.slice.raw.fromRef"]
+    replace: "fromRef({arg0})"
+
+  - matchSuffix: "slice.fromMut slice.from_mut"
+    arity: 1
+    imports: ["{coreNs}.slice.raw.fromMut"]
+    replace: "fromMut({arg0})"
 
   - match: "fromRef from_ref fromMut from_mut"
     matchSuffix: "ptr.fromRef ptr.from_ref ptr.fromMut ptr.from_mut"

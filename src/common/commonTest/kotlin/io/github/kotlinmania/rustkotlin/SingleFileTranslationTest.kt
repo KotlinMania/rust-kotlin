@@ -167,7 +167,8 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
-        assertContains(result.text, "return u.arbitraryIter().getOrElse { return Result.failure(it) }.collect()")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
+        assertContains(result.text, "when (val tryResult = u.arbitraryIter()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err(tryResult.errValue()) }.collect()")
     }
 
     @Test fun rustKotlinPropertiesAndPerFolderPackagePropertiesResolveViaKmIo() {
@@ -223,14 +224,16 @@ class SingleFileTranslationTest {
             }
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
-        assertContains(result.text, "public fun checkCrc(data: List<UByte>, start: Int): io.Result<Int>")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.io.error.Error")
+        assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
+        assertContains(result.text, "public fun checkCrc(data: List<UByte>, start: Int): Result<Int, Error>")
         assertContains(result.text, "var reader = Crc32Reader.new(data, 0x9be3e0a3, false)")
-        assertContains(result.text, "val count = reader.read(buf[0 until 0]).getOrElse { return Result.failure(it) }")
+        assertContains(result.text, "val count = when (val tryResult = reader.read(buf[0 until 0])) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Int, Error>(tryResult.errValue()) }")
         assertContains(result.text, "val reader1 = reader.intoInner()")
         assertContains(result.text, "consume(reader1)")
         assertContains(result.text, "var reader2 = Crc32Reader.new(((data).subList(start, (data).size)), 1, false)")
         assertContains(result.text, "if (reader2.read(buf[0 until count]).isErr())")
-        assertContains(result.text, "io.Error.new(io.ErrorKind.InvalidData, \"Invalid checksum\")")
+        assertContains(result.text, "Error.new(ErrorKind.InvalidData, \"Invalid checksum\")")
     }
 
     @Test fun unitStructValueConstructionUnreachableOkUnitAndDerefSelf() {
@@ -291,7 +294,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "return error(\"unreachable\")")
         assertContains(result.text, "return Error()")
         assertContains(result.text, "check(result.unwrapOr(0) == buf.size)")
-        assertContains(result.text, "return Result.success(Unit)")
+        assertContains(result.text, "return RustResult.Ok<Unit, Error>(Unit)")
         assertFalse(result.text.contains("fun <W : Write> W.write("))
     }
 
@@ -365,8 +368,8 @@ class SingleFileTranslationTest {
         assertContains(result.text, "in 49u.toUByte()..57u.toUByte() ->")
         assertContains(result.text, "val c = next")
         assertContains(result.text, "val other = next")
-        assertContains(result.text, "val matchVal = selfPeek.getOrElse { return Result.failure(it) }")
-        assertContains(result.text, "matchVal != null && (matchVal == 32u.toUByte() || matchVal == 10u.toUByte() || matchVal == 9u.toUByte() || matchVal == 13u.toUByte()) -> Result.success(0u.toUByte())")
+        assertContains(result.text, "val matchVal = when (val tryResult = selfPeek) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<UByte, Error>(tryResult.errValue()) }")
+        assertContains(result.text, "matchVal != null && (matchVal == 32u.toUByte() || matchVal == 10u.toUByte() || matchVal == 9u.toUByte() || matchVal == 13u.toUByte()) -> Result.Ok<UByte, Error>(0u.toUByte())")
     }
 
     @Test fun cliRichOptionsSupportRecursiveBatchStdoutDryRunForceSkipAndHeaderOverrides() {
@@ -735,7 +738,7 @@ class SingleFileTranslationTest {
                 crateNamespaces = crateNamespaces,
             )
         val stdlibKt = renderSingleKotlinFile(source, header(emptyMap())).text
-        assertContains(stdlibKt, "typealias Result<T> = kotlin.Result<T>")
+        assertContains(stdlibKt, "typealias Result<T> = io.github.kotlinmania.rustlang.core.result.Result<T, Error>")
         val taggedKt = renderSingleKotlinFile(source, header(mapOf("core" to "org.rustlang.core"))).text
         assertContains(taggedKt, "typealias Result<T> = org.rustlang.core.result.Result<T, Error>")
     }

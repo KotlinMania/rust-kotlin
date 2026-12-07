@@ -227,7 +227,8 @@ private class ConcretePrimitiveOpEmitter(
             }
             if (rawMethod == "max" || rawMethod == "min") {
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
-                return "${if (rawMethod == "max") "maxOf" else "minOf"}($renderedRecv, $rhs)"
+                val cmpFn = if (rawMethod == "max") "max" else "min"
+                return emitCorePackageMemberCall("$coreNs.cmp", cmpFn, rhs)
             }
             PrimitiveNumericOpCatalog.integerBinaryOpMethods[rawMethod]?.let { binMethod ->
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
@@ -390,7 +391,9 @@ private class ConcretePrimitiveOpEmitter(
                 }
                 "max", "min" -> {
                     val arg0Scalar = scalarizeArg(extraExprs[0], renderedExtras[0])
-                    wrapResult("${if (rawMethod == "max") "maxOf" else "minOf"}($scalarExpr, $arg0Scalar)")
+                    val cmpFn = if (rawMethod == "max") "max" else "min"
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.cmp.$cmpFn")
+                    wrapResult("$cmpFn($scalarExpr, $arg0Scalar)")
                 }
                 else -> null
             }

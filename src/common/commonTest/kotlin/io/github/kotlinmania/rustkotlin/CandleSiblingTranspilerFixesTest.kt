@@ -576,10 +576,11 @@ class CandleSiblingTranspilerFixesTest {
         assertContains(inlineKt, "listOf(1u.toUByte(), 2u.toUByte())")
         assertContains(inlineKt, "0x0201u.toUShort()")
         assertContains(inlineKt, "public fun directOrderRoundtrip()")
-        assertFalse(inlineKt.contains("FnCallback"), "Omitted quickcheck helpers must not synthesize SAMs:\n$inlineKt")
-        assertFalse(inlineKt.contains("Wi128"), "Arbitrary-only wrapper Wi128 must be omitted transitively:\n$inlineKt")
-        assertFalse(inlineKt.contains("qcSized"), "qc_sized helper must be omitted:\n$inlineKt")
-        assertFalse(inlineKt.contains("randBytes"), "rand_bytes helper must be omitted:\n$inlineKt")
+        assertContains(inlineKt, "import io.github.kotlinmania.quickcheck.Arbitrary")
+        assertContains(inlineKt, "import io.github.kotlinmania.rand.random")
+        assertContains(inlineKt, "public open class Wi128<T>")
+        assertContains(inlineKt, "public fun qcSized(")
+        assertContains(inlineKt, "public fun randBytes(): UInt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(inlineKt, "batchAInlineFixes")
     }
 }

@@ -130,28 +130,24 @@ private fun KotlinJ2KEmitter.tryRenderStringPrimitiveParse(
     if (!isStringLike) return null
     val atom = atomicRecvExpr(expr.receiver, receiver)
     val strTarget = if (refCellGuardPointeeType(parseRecvTy) == "String") "$atom.value" else atom
-    return if (usesTaggedCoreResult()) {
-        val res = sourceResultName()
-        val expectedResultTy = currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType
-        val expectedErrTy =
-            expectedResultTy
-                ?.let { rustResultTypeArguments(it)?.second }
-                ?.removeSuffix("?")
-                ?.trim()
-        if (expectedErrTy == "ParseIntError" || expectedErrTy?.endsWith(".ParseIntError") == true) {
-            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            if (headerContext.packageName != "$coreNs.num.error") {
-                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.ParseIntError")
-                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.IntErrorKind")
-            }
-            val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, expectedErrTy)
-            "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(ParseIntError(IntErrorKind.InvalidDigit)))"
-        } else {
-            val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, "String")
-            "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(\"failed to parse $targetTypeName\"))"
+    val res = sourceResultName()
+    val expectedResultTy = currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType
+    val expectedErrTy =
+        expectedResultTy
+            ?.let { rustResultTypeArguments(it)?.second }
+            ?.removeSuffix("?")
+            ?.trim()
+    return if (expectedErrTy == "ParseIntError" || expectedErrTy?.endsWith(".ParseIntError") == true) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        if (headerContext.packageName != "$coreNs.num.error") {
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.ParseIntError")
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.error.IntErrorKind")
         }
+        val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, expectedErrTy)
+        "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(ParseIntError(IntErrorKind.InvalidDigit)))"
     } else {
-        "($strTarget.$strParseMethod?.let { Result.success(it) } ?: Result.failure(IllegalArgumentException(\"failed to parse $targetTypeName\")))"
+        val suffix = buildExplicitResultTypeArgsSuffix(targetTypeName, "String")
+        "($strTarget.$strParseMethod?.let { $res.Ok$suffix(it) } ?: $res.Err$suffix(\"failed to parse $targetTypeName\"))"
     }
 }
 
@@ -2227,17 +2223,6 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
         val arg0Rendered = ctx.renderedValueArgs[0]
         val errExprText = if (ctx.rawMethod == "ok_or_else") emitter.unwrapZeroArgClosureText(arg0Rendered) else arg0Rendered
         val isEager = ctx.rawMethod == "ok_or" && !emitter.isSideEffectFreeExpr(arg0Expr)
-        if (!emitter.usesTaggedCoreResult()) {
-            return ctx.renderOptionEagerEvaluation(
-                isEager = isEager,
-                argExpr = arg0Expr,
-                argText = errExprText,
-                lazyExpr = "(${ctx.recvAtom}?.let { Result.success(it) } ?: Result.failure($errExprText))",
-                defaultTmpPrefix = "optErr",
-                someExpr = { recvTmp -> "Result.success($recvTmp)" },
-                runtimeIfExpr = { recvTmp, errTmp -> "if ($recvTmp != null) Result.success($recvTmp) else Result.failure($errTmp)" },
-            )
-        }
         val res = emitter.sourceResultName()
         val expectedRes = rustResultTypeArguments(emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
         val okTy = ctx.inferredRecvTy?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" } ?: expectedRes?.first
@@ -2473,7 +2458,7 @@ private object ThreadLocalKeyMethodRule : MethodLoweringRule() {
             } ?: ctx.renderedValueArgs[0]
         val bodyExpr = "${ctx.receiver}.let($renderedClosureArg)"
         return if (ctx.rawMethod == "try_with") {
-            if (ctx.emitter.usesTaggedCoreResult()) "${ctx.emitter.sourceResultName()}.Ok($bodyExpr)" else "Result.success($bodyExpr)"
+            "${ctx.emitter.sourceResultName()}.Ok($bodyExpr)"
         } else {
             bodyExpr
         }
