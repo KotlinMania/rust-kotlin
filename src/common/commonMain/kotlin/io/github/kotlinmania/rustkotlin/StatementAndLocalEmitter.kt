@@ -7,6 +7,7 @@ import io.github.kotlinmania.syn.Arm
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
@@ -20,6 +21,7 @@ import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
@@ -27,6 +29,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.gen.clone
+import io.github.kotlinmania.syn.parse2
 import io.github.kotlinmania.syn.span
 
 internal fun KotlinJ2KEmitter.singlePlainPathCleanIdent(expr: Expr?): String? {
@@ -800,6 +803,7 @@ private class BlockEmissionScope(
 
         val prevTyped = emitter.currentTypedLocals
         val prevMutableLists = emitter.currentMutableListLocals
+        val prevVecs = emitter.currentVecLocals
         val prevSmartCast = emitter.currentSmartCastNonNullLocals
         val scopeLines = mutableListOf<String>()
         emitter.scopeBuilder.enterCompr()
@@ -809,6 +813,8 @@ private class BlockEmissionScope(
                 emitter.currentTypedLocals = prevTyped + (ktVar to guardVarTy)
                 if (!isStringMut && innerTy.startsWith("MutableList<")) {
                     emitter.currentMutableListLocals = prevMutableLists + ktVar
+                } else if (!isStringMut && innerTy.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames) {
+                    emitter.currentVecLocals = prevVecs + ktVar
                 }
                 val capturedTailKind =
                     if (guardCapturesTail) {
@@ -833,6 +839,7 @@ private class BlockEmissionScope(
             } finally {
                 emitter.currentTypedLocals = prevTyped
                 emitter.currentMutableListLocals = prevMutableLists
+                emitter.currentVecLocals = prevVecs
                 emitter.currentSmartCastNonNullLocals = prevSmartCast
                 emitter.scopeBuilder.exitCompr()
             }
@@ -1501,6 +1508,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     }
     val inferredRenderedTy =
         extractExplicitObjcMsgSendReturnType(rhs)
+            ?: inferVecRhsRenderedType(rhs, initExpr, selfTypeName)
             ?: preInferredInitType
             ?: inferExprRenderedType(initExpr, selfTypeName)
     if (inferredRenderedTy != null) {
@@ -1527,6 +1535,88 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
             currentDefaultPrimitiveLitLocals = currentDefaultPrimitiveLitLocals + patText
         }
     }
+}
+
+private fun KotlinJ2KEmitter.inferVecRhsRenderedType(
+    rhs: String,
+    initExpr: Expr,
+    selfTypeName: String?,
+): String? {
+    if ("Vec" in inspector.declaredTypeNames) return null
+    val trimmed = rhs.trim()
+    if (trimmed.startsWith("fromVecUByte(")) return "Vec<UByte, Global>"
+    val explicitPrefix =
+        listOf("Vec.new<", "Vec.withCapacity<", "Vec.fromElem<")
+            .firstOrNull { trimmed.startsWith(it) }
+    if (explicitPrefix != null) {
+        var depth = 1
+        var idx = explicitPrefix.length
+        while (idx < trimmed.length && depth > 0) {
+            when (trimmed[idx]) {
+                '<' -> depth++
+                '>' -> {
+                    depth--
+                    if (depth == 0) break
+                }
+            }
+            idx++
+        }
+        if (depth == 0 && idx < trimmed.length) {
+            val elemTy = trimmed.substring(explicitPrefix.length, idx).trim()
+            if (elemTy.isNotEmpty() && elemTy !in setOf("*", "Any?", "Unit", "Nothing")) {
+                return "Vec<$elemTy, Global>"
+            }
+        }
+    }
+    if (trimmed.startsWith("Vec.fromElem(")) {
+        val mac = unwrapParenOrGroupExpr(initExpr) as? Expr.Macro
+        if (mac != null && mac.mac.path.lastCleanIdent() == "vec") {
+            val trees =
+                mac.mac.tokens
+                    .clone()
+                    .toList()
+            val semiIdx = trees.indexOfFirst { it is TokenTree.Punct && it.value.asChar() == ';' }
+            if (semiIdx > 0) {
+                val elemExpr = parse2(ExprParse::parse, TokenStream.fromTokenTrees(trees.subList(0, semiIdx))).getOrNull()
+                val elemTy =
+                    elemExpr?.let {
+                        inferExprRenderedType(it, selfTypeName)
+                            ?: inferExprNumericKind(it, selfTypeName)?.let(this::numericKindToPureTypeName)
+                            ?: when ((unwrapParenOrGroupExpr(it) as? Expr.Lit)?.lit) {
+                                is Lit.Int -> "Int"
+                                is Lit.Float -> "Double"
+                                is Lit.Bool -> "Boolean"
+                                is Lit.Str -> "String"
+                                is Lit.Char -> "Char"
+                                else -> null
+                            }
+                    }
+                if (!elemTy.isNullOrBlank()) return "Vec<$elemTy, Global>"
+            }
+        }
+    }
+    if (trimmed.startsWith("Vec.from(listOf(")) {
+        val mac = unwrapParenOrGroupExpr(initExpr) as? Expr.Macro
+        if (mac != null && mac.mac.path.lastCleanIdent() == "vec") {
+            val firstArg = RustTokenCursor.splitMacroCommaArgsWithComparisonFallback(mac.mac.tokens).firstOrNull { it.isNotEmpty() }
+            val elemExpr = firstArg?.let { parse2(ExprParse::parse, TokenStream.fromTokenTrees(it)).getOrNull() }
+            val elemTy =
+                elemExpr?.let {
+                    inferExprRenderedType(it, selfTypeName)
+                        ?: inferExprNumericKind(it, selfTypeName)?.let(this::numericKindToPureTypeName)
+                        ?: when ((unwrapParenOrGroupExpr(it) as? Expr.Lit)?.lit) {
+                            is Lit.Int -> "Int"
+                            is Lit.Float -> "Double"
+                            is Lit.Bool -> "Boolean"
+                            is Lit.Str -> "String"
+                            is Lit.Char -> "Char"
+                            else -> null
+                        }
+                }
+            if (!elemTy.isNullOrBlank()) return "Vec<$elemTy, Global>"
+        }
+    }
+    return null
 }
 
 private fun extractDirectObjcMsgSendReturnType(exprText: String): String? {
@@ -1717,11 +1807,15 @@ private class UntypedLocalNumericKindInferrer(
     private val emitter: KotlinJ2KEmitter,
     private val rawLocalIdent: String,
     private val selfTypeName: String?,
+    private val wantFloat: Boolean = false,
 ) : Visit() {
     var shadowedAtTopLevel: Boolean = false
     private var inferred: NumericKind? = null
     private var shadowed: Boolean = false
     private var blockDepth: Int = 0
+
+    private fun matchesTargetKind(kind: NumericKind): Boolean =
+        if (wantFloat) kind.isFloatNumericKind() else kind.isIntegerNumericKind()
 
     fun infer(remainingStmts: List<Stmt>): NumericKind? {
         for (stmt in remainingStmts) {
@@ -1769,12 +1863,12 @@ private class UntypedLocalNumericKindInferrer(
     override fun visitExprAssign(e: Expr.Assign) {
         if (inferred != null || shadowed) return
         if (rawLocalIdent in emitter.extractAssignedRootIdents(e.left)) {
-            emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+            emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                 inferred = it
                 return
             }
         } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
-            emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+            emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                 inferred = it
                 return
             }
@@ -1788,12 +1882,12 @@ private class UntypedLocalNumericKindInferrer(
         if (emitter.isCompoundAssignOp(op)) {
             if (op !is BinOp.ShlAssign && op !is BinOp.ShrAssign) {
                 if (rawLocalIdent in emitter.extractAssignedRootIdents(e.left)) {
-                    emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                    emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                         inferred = it
                         return
                     }
                 } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
-                    emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                    emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                         inferred = it
                         return
                     }
@@ -1801,12 +1895,12 @@ private class UntypedLocalNumericKindInferrer(
             }
         } else if (op !is BinOp.Shl && op !is BinOp.Shr && op !is BinOp.And && op !is BinOp.Or) {
             if (emitter.singlePlainPathCleanIdent(e.left) == rawLocalIdent) {
-                emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                emitter.inferExprNumericKind(e.right, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                     inferred = it
                     return
                 }
             } else if (emitter.singlePlainPathCleanIdent(e.right) == rawLocalIdent) {
-                emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf { it.isIntegerNumericKind() }?.let {
+                emitter.inferExprNumericKind(e.left, selfTypeName)?.takeIf(::matchesTargetKind)?.let {
                     inferred = it
                     return
                 }
@@ -1824,7 +1918,7 @@ private class UntypedLocalNumericKindInferrer(
                     paramSynTy
                         ?.let { emitter.renderType(it, selfTypeName) }
                         ?.let(emitter::resolveNumericKind)
-                        ?.takeIf { it.isIntegerNumericKind() }
+                        ?.takeIf(::matchesTargetKind)
                 if (paramKind != null) {
                     inferred = paramKind
                     return
@@ -1843,7 +1937,7 @@ private class UntypedLocalNumericKindInferrer(
         ) {
             emitter.currentEnclosingReturnRenderedType
                 ?.let(emitter::resolveNumericKind)
-                ?.takeIf { it.isIntegerNumericKind() }
+                ?.takeIf(::matchesTargetKind)
                 ?.let {
                     inferred = it
                     return
@@ -1863,17 +1957,19 @@ internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
     val unwrappedPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
     val coreInit = unwrapParenOrGroupExpr(initExpr)
     val isBitwiseNotInit = coreInit is Expr.Unary && coreInit.op is UnOp.NotOp
-    if (unwrappedPat.mutability == null && !isBitwiseNotInit) return null
-    val rawLocalIdent = unwrappedPat.ident.toString().removePrefix("r#")
-    val intLitExpr =
+    val litExpr =
         when {
             coreInit is Expr.Lit -> coreInit
             coreInit is Expr.Unary && (coreInit.op is UnOp.Neg || coreInit.op is UnOp.NotOp) ->
                 unwrapParenOrGroupExpr(coreInit.expr) as? Expr.Lit
             else -> null
         }
-    if ((intLitExpr?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() != true) return null
-    val visitor = UntypedLocalNumericKindInferrer(this, rawLocalIdent, selfTypeName)
+    val isUnsuffixedInt = (litExpr?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+    val isUnsuffixedFloat = (litExpr?.lit as? Lit.Float)?.value?.suffix()?.isEmpty() == true
+    if (!isUnsuffixedInt && !isUnsuffixedFloat) return null
+    if (unwrappedPat.mutability == null && !isBitwiseNotInit && !isUnsuffixedFloat) return null
+    val rawLocalIdent = unwrappedPat.ident.toString().removePrefix("r#")
+    val visitor = UntypedLocalNumericKindInferrer(this, rawLocalIdent, selfTypeName, wantFloat = isUnsuffixedFloat)
     visitor.infer(remainingStmts)?.let { return it }
     val lastStmt = remainingStmts.lastOrNull() as? Stmt.ExprStmt
     if (!visitor.shadowedAtTopLevel &&
@@ -1881,7 +1977,9 @@ internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
         lastStmt.semiToken == null &&
         singlePlainPathCleanIdent(lastStmt.expr) == rawLocalIdent
     ) {
-        return currentEnclosingReturnRenderedType?.let(this::resolveNumericKind)
+        return currentEnclosingReturnRenderedType?.let(this::resolveNumericKind)?.takeIf {
+            if (isUnsuffixedFloat) it.isFloatNumericKind() else it.isIntegerNumericKind()
+        }
     }
     return null
 }
@@ -2160,12 +2258,21 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val preBindInitType = if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
-    if ((rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) && typeAnnotation == null) {
+    if ((rhs == "Vec.new()" || rhs.startsWith("Vec.withCapacity(") || rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) &&
+        typeAnnotation == null
+    ) {
         val inferredElem =
             EmptyListLocalElemTypeInferrer(this, pat, selfTypeName).infer(remainingStmts)
                 ?: inferEmptyListElementTypeFromReturn(currentEnclosingReturnRenderedType)
         if (inferredElem != null) {
-            rhs = if (rhs == "mutableListOf()") "mutableListOf<$inferredElem>()" else "ArrayList<$inferredElem>(${rhs.removePrefix("ArrayList(")}"
+            val resolvedElem = registerInferredListElemImportIfNeeded(inferredElem)
+            rhs =
+                when {
+                    rhs == "Vec.new()" -> "Vec.new<$resolvedElem>()"
+                    rhs.startsWith("Vec.withCapacity(") -> "Vec.withCapacity<$resolvedElem>(${rhs.removePrefix("Vec.withCapacity(")}"
+                    rhs == "mutableListOf()" -> "mutableListOf<$resolvedElem>()"
+                    else -> "ArrayList<$resolvedElem>(${rhs.removePrefix("ArrayList(")}"
+                }
         }
     } else if (typeAnnotation == null && !patText.startsWith("(")) {
         val unwrappedRet =
@@ -2258,9 +2365,24 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else preBindInitType)
     recordLocalClosureParamSynTypes(patText, initExpr)
     if (!patText.startsWith("(")) {
+        val isStdVecRhs =
+            "Vec" !in inspector.declaredTypeNames &&
+                (
+                    rhs.startsWith("Vec.new") ||
+                        rhs.startsWith("Vec.withCapacity") ||
+                        rhs.startsWith("Vec.from") ||
+                        rhs.startsWith("fromVecUByte(") ||
+                        typeAnnotation?.asKotlinRenderedType()?.simpleName == "Vec" ||
+                        currentTypedLocals[patText]?.asKotlinRenderedType()?.simpleName == "Vec"
+                )
         if (rhs.startsWith("ArrayDeque(")) {
             currentDequeLocals = currentDequeLocals + patText
             currentMutableListLocals = currentMutableListLocals - patText
+            currentVecLocals = currentVecLocals - patText
+        } else if (isStdVecRhs) {
+            currentVecLocals = currentVecLocals + patText
+            currentMutableListLocals = currentMutableListLocals - patText
+            currentDequeLocals = currentDequeLocals - patText
         } else if (rhs.startsWith("mutableListOf") ||
             rhs.startsWith("MutableList(") ||
             (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs) ||
@@ -2270,7 +2392,10 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             typeAnnotation?.startsWith("MutableList<") == true
         ) {
             currentMutableListLocals = currentMutableListLocals + patText
+            currentVecLocals = currentVecLocals - patText
             currentDequeLocals = currentDequeLocals - patText
+        } else {
+            currentVecLocals = currentVecLocals - patText
         }
         if (!isTaggedOptionInit && (typeAnnotation?.endsWith("?") == true || rhs == "null" || somePayload != null)) {
             currentNullableLocals = currentNullableLocals + patText
@@ -2341,7 +2466,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             localClosureRawName != null &&
             !patText.startsWith("(") &&
             (
-                rhs.startsWith("mutableListOf") ||
+                rhs.startsWith("Vec.new") ||
+                    rhs.startsWith("Vec.withCapacity") ||
+                    rhs.startsWith("Vec.from") ||
+                    rhs.startsWith("fromVecUByte(") ||
+                    rhs.startsWith("mutableListOf") ||
                     rhs.startsWith("MutableList(") ||
                     (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
             ) &&
@@ -2416,6 +2545,10 @@ internal fun KotlinJ2KEmitter.inferEmptyListElementTypeFromReturn(enclosingRet: 
         } else {
             enclosingRet
         }
+    val parsed = unwrappedResult.removeSuffix("?").trim().asKotlinRenderedType()
+    if (parsed != null && parsed.simpleName == "Vec" && parsed.typeArgs.isNotEmpty()) {
+        return parsed.typeArgs[0].trim()
+    }
     for (prefix in listOf("List<", "MutableList<", "ArrayList<", "ArrayDeque<", "IntoIter<")) {
         if (unwrappedResult.startsWith(prefix) && unwrappedResult.endsWith(">")) {
             return unwrappedResult.removePrefix(prefix).removeSuffix(">").trim()
@@ -2431,6 +2564,36 @@ internal fun KotlinJ2KEmitter.inferEmptyListElementTypeFromReturn(enclosingRet: 
         return elemCandidates.singleOrNull()
     }
     return null
+}
+
+internal fun KotlinJ2KEmitter.registerInferredListElemImportIfNeeded(elemType: String): String {
+    val clean = elemType.trim()
+    if (clean.isEmpty() ||
+        '.' in clean ||
+        '<' in clean ||
+        '?' in clean ||
+        resolveNumericKind(clean) != null ||
+        clean in setOf("Boolean", "Char", "String", "Unit", "Any", "Nothing") ||
+        clean in inspector.declaredTypeNames ||
+        clean in importedSimpleNameToPkg
+    ) {
+        return clean
+    }
+    val extPkg =
+        headerContext.externalCrateSymbolPackages.values
+            .firstNotNullOfOrNull { symMap -> symMap[clean]?.singleOrNull()?.trim()?.takeIf { it.isNotEmpty() } }
+    if (!extPkg.isNullOrEmpty() && extPkg != headerContext.packageName) {
+        return bindOrQualifyResolvedCrossSymbol("$extPkg.$clean")
+    }
+    val subpkg = headerContext.crateSymbolSubpackages[clean]?.singleOrNull()
+    val nsPrefix = currentNamespacePrefix()
+    if (subpkg != null && nsPrefix != null) {
+        val targetPkg = if (subpkg.isEmpty()) nsPrefix else "$nsPrefix.$subpkg"
+        if (targetPkg != headerContext.packageName) {
+            return bindOrQualifyResolvedCrossSymbol("$targetPkg.$clean")
+        }
+    }
+    return clean
 }
 
 private class EmptyListLocalElemTypeInferrer(
@@ -2567,7 +2730,110 @@ private class EmptyListLocalElemTypeInferrer(
                 }
             resolveOwnerKt(ownerRaw)?.let { inferred = resolveStructFieldElem(it) }
         }
+        if (inferred == null) {
+            val callPath = (emitter.unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+            val segs = callPath?.segments?.toList().orEmpty()
+            val rawFnIdent =
+                segs
+                    .lastOrNull()
+                    ?.ident
+                    ?.toString()
+                    ?.removePrefix("r#")
+            if (rawFnIdent != null) {
+                val fnKt = rustFunctionIdentToKotlin(rawFnIdent)
+                val argsList = e.args.toList()
+                val arity = argsList.size
+                argsList.forEachIndexed { idx, arg ->
+                    if (inferred != null) return@forEachIndexed
+                    val unwrappedArg = emitter.unwrapTransparentCastExpr(arg)
+                    if (emitter.singlePlainPathCleanIdent(unwrappedArg) == rawLocalName) {
+                        val paramTy = resolveCalleeListParamType(segs, rawFnIdent, fnKt, arity, idx)
+                        val elem = paramTy?.let(emitter::inferEmptyListElementTypeFromReturn)
+                        if (isConcreteElemType(elem)) inferred = elem
+                    }
+                }
+            }
+        }
         super.visitExprCall(e)
+    }
+
+    private fun resolveCalleeListParamType(
+        segs: List<PathSegment>,
+        rawFnIdent: String,
+        fnKt: String,
+        arity: Int,
+        argIdx: Int,
+    ): String? {
+        if (segs.size == 1) {
+            val sameFileFn =
+                sameFileNestedItems(emitter.file.items)
+                    .filterIsInstance<Item.Fn>()
+                    .firstOrNull { fn ->
+                        !itemHasDocOnlyCfg(fn) &&
+                            (fn.sig.cleanFnName() == rawFnIdent || rustFunctionIdentToKotlin(fn.sig.cleanFnName()) == fnKt) &&
+                            fn.sig.inputs
+                                .toList()
+                                .count { it is FnArg.Typed } == arity
+                    }
+            if (sameFileFn != null) {
+                val typedInputs =
+                    sameFileFn.sig.inputs
+                        .toList()
+                        .filterIsInstance<FnArg.Typed>()
+                val paramSyn = typedInputs.getOrNull(argIdx)?.patType?.ty
+                if (paramSyn != null) {
+                    return emitter.renderType(paramSyn, selfTypeName).trim()
+                }
+            }
+        }
+        val candidateKeys =
+            buildList {
+                if (segs.size >= 2) {
+                    val modSegs =
+                        segs
+                            .dropLast(1)
+                            .map { it.ident.toString().removePrefix("r#") }
+                            .filter { it.isNotEmpty() && it !in setOf("crate", "self", "super") }
+                    if (modSegs.isNotEmpty()) {
+                        val modPrefix = modSegs.joinToString(".") { rustModuleIdentToKotlin(it.replace('-', '_')) }
+                        add("$modPrefix.$fnKt#$arity")
+                        add("$modPrefix.$fnKt")
+                        val penult = modSegs.last()
+                        val ownerKt = if (penult == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(penult)
+                        if (!ownerKt.isNullOrEmpty()) {
+                            emitter.scopedAbiKeysForRenderedType(ownerKt).forEach { scopedOwner ->
+                                add("$scopedOwner.$fnKt#$arity")
+                                add("$scopedOwner.$fnKt")
+                            }
+                            add("$ownerKt.$fnKt#$arity")
+                            add("$ownerKt.$fnKt")
+                        }
+                    }
+                }
+                val importedPkg = emitter.importedSimpleNameToPkg[fnKt]
+                val nsPrefix = emitter.currentNamespacePrefix()
+                if (importedPkg != null && nsPrefix != null && importedPkg.startsWith("$nsPrefix.")) {
+                    val sub = importedPkg.removePrefix("$nsPrefix.")
+                    if (sub.isNotEmpty()) {
+                        add("$sub.$fnKt#$arity")
+                        add("$sub.$fnKt")
+                    }
+                }
+                emitter.scopedAbiKeysForRenderedType(fnKt).forEach { scopedFn ->
+                    add("$scopedFn#$arity")
+                    add(scopedFn)
+                }
+                add("$fnKt#$arity")
+                add(fnKt)
+            }.distinct()
+        return candidateKeys.firstNotNullOfOrNull { k ->
+            emitter.headerContext.crateFnParamSimpleTypes[k]
+                ?.takeIf { k.endsWith("#$arity") || it.size == arity }
+                ?.getOrNull(argIdx)
+                ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k]
+                    ?.takeIf { k.endsWith("#$arity") || it.size == arity }
+                    ?.getOrNull(argIdx)
+        }
     }
 
     override fun visitExprStruct(e: Expr.Struct) {
@@ -3496,7 +3762,7 @@ internal fun KotlinJ2KEmitter.renderStructDestructuringLocal(
                         if (fieldTy.endsWith("?")) currentNullableLocals = currentNullableLocals + ktVar
                     }
                     if (fieldProp in inspector.vecFieldsByType[structTypeName].orEmpty()) {
-                        currentMutableListLocals = currentMutableListLocals + ktVar
+                        currentVecLocals = currentVecLocals + ktVar
                     }
                     if (fieldProp in inspector.nullableFieldsByType[structTypeName].orEmpty()) {
                         currentNullableLocals = currentNullableLocals + ktVar
@@ -3560,7 +3826,9 @@ internal fun KotlinJ2KEmitter.renderTupleStructDestructuringLocal(
             currentTypedLocals = currentTypedLocals + (ktVar to fieldTy)
             val parsedFieldTy = fieldTy.asKotlinRenderedType()
             val fieldHead = if (parsedFieldTy?.isNullable == true) "" else parsedFieldTy?.headPath.orEmpty()
-            if (fieldHead in setOf("MutableList", "ArrayList", "Vec", "List")) {
+            if (fieldHead == "Vec" && "Vec" !in inspector.declaredTypeNames) {
+                currentVecLocals = currentVecLocals + ktVar
+            } else if (fieldHead in setOf("MutableList", "ArrayList", "List")) {
                 currentMutableListLocals = currentMutableListLocals + ktVar
             } else if (fieldHead in setOf("VecDeque", "ArrayDeque")) {
                 currentDequeLocals = currentDequeLocals + ktVar

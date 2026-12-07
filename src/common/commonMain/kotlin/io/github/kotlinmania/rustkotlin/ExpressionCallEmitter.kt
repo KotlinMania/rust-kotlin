@@ -384,10 +384,44 @@ internal class CallLoweringContext(
         }
         calleeLookupKeys
             .firstNotNullOfOrNull { k ->
-                (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
-                    ?.takeIf { it.size == rawArgs.size }
+                val paramTypes =
+                    emitter.headerContext.crateFnParamSimpleTypes["$k#${rawArgs.size}"]
+                        ?: emitter.headerContext.crateFnParamSimpleTypes[k]?.takeIf { it.size == rawArgs.size }
+                        ?: emitter.headerContext.crateEnumVariantTupleFieldTypes[k]?.takeIf { it.size == rawArgs.size }
+                        ?: emitter.headerContext.externalCrateFnParamSimpleTypes["$k#${rawArgs.size}"]
+                        ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k]?.takeIf { it.size == rawArgs.size }
+                paramTypes
                     ?.map { fieldTy -> emitter.resolveNumericKind(fieldTy.removeSuffix("?").trim()) }
                     ?.takeIf { kinds -> kinds.any { it != null } }
+            }?.let { return it }
+        val simpleCallee = plainCalleeBase.simpleKotlinTypeName()
+        emitter.inspector.structFieldNamesByType[simpleCallee]
+            ?.takeIf { it.size == rawArgs.size }
+            ?.let { fieldNames ->
+                val synMap = emitter.inspector.structFieldSynTypesByType[simpleCallee].orEmpty()
+                val kinds =
+                    fieldNames.map { fName ->
+                        synMap[fName]?.let { fSyn ->
+                            emitter.resolveNumericKind(emitter.renderType(fSyn, selfTypeName).removeSuffix("?").trim())
+                        }
+                    }
+                if (kinds.any { it != null }) return kinds
+            }
+        (calleeLookupKeys + simpleCallee)
+            .distinct()
+            .firstNotNullOfOrNull { k ->
+                val fieldNames =
+                    emitter.headerContext.crateStructFieldNames[k]
+                        ?.takeIf { it.size == rawArgs.size }
+                        ?: return@firstNotNullOfOrNull null
+                val kinds =
+                    fieldNames.map { fName ->
+                        val fTy =
+                            emitter.headerContext.crateStructFieldTypes["$k.$fName"]
+                                ?: emitter.headerContext.crateStructFieldTypes["$simpleCallee.$fName"]
+                        fTy?.let { emitter.resolveNumericKind(it.removeSuffix("?").trim()) }
+                    }
+                kinds.takeIf { it.any { kind -> kind != null } }
             }?.let { return it }
         if (isExternalCalleePkg) return null
         val rawIdent =
@@ -2355,6 +2389,12 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     val parsedTarget = targetTy.asKotlinRenderedType()
     val targetBase = targetTy.simpleKotlinTypeName()
     if (targetBase == "Unit") return "Unit"
+    if (parsedTarget != null && parsedTarget.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames) {
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
+        CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.new")
+        return "Vec.new()"
+    }
     if (targetBase in DEFAULT_TFN_WRAPPER_TYPES && targetBase !in inspector.declaredTypeNames) {
         val innerTy = parsedTarget?.singleArgOf(targetBase)
         if (!innerTy.isNullOrBlank()) {
@@ -2556,6 +2596,7 @@ private fun tryRenderDeclarativeCalleeRules(
             )
         ) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
             return rule.action.render(
                 rawAbi = emitter.headerContext.rawAbiMode,
                 finalClasses = emitter.headerContext.finalClasses,
@@ -2565,6 +2606,7 @@ private fun tryRenderDeclarativeCalleeRules(
                     "callee" -> callee
                     "turbofish" -> ctx.turbofishSuffix
                     "coreNs" -> coreNs
+                    "allocNs" -> allocNs
                     "resName" -> emitter.sourceResultName()
                     "fmtErr" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
                     "arg0" -> arg(0)
@@ -2579,6 +2621,7 @@ private fun tryRenderDeclarativeCalleeRules(
                         val n0 = neutralArg(0)
                         if (emitter.isAtomicPostfixReceiver(ctx.nonUnitArgs[0], n0)) n0 else "($n0)"
                     }
+                    "arg0I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[0], arg(0), NumericKind.I32, ctx.selfTypeName)
                     "arg1I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[1], arg(1), NumericKind.I32, ctx.selfTypeName)
                     "arg0PointeeLayout" -> emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
                     "maybeUninitCallLayout" ->

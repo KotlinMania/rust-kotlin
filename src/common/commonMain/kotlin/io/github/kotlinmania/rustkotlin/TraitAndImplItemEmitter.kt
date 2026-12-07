@@ -1829,6 +1829,7 @@ internal inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: 
     val prevCompIterable = currentIterableLocals
     val prevCompNullable = currentNullableLocals
     val prevCompMutList = currentMutableListLocals
+    val prevCompVec = currentVecLocals
     val prevCompNumKinds = currentFunctionParamNumericKinds
     inSignatureInspectionDefScope = true
     scopeBuilder.enterDef()
@@ -1843,6 +1844,7 @@ internal inline fun <R> KotlinJ2KEmitter.withSignatureInspectionDefScope(block: 
         currentIterableLocals = prevCompIterable
         currentNullableLocals = prevCompNullable
         currentMutableListLocals = prevCompMutList
+        currentVecLocals = prevCompVec
         currentFunctionParamNumericKinds = prevCompNumKinds
     }
 }

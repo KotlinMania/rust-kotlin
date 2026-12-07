@@ -474,7 +474,7 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ),
             )
         assertContains(buildersArtifact.text, "package io.github.kotlinmania.regex.builders")
-        assertContains(buildersArtifact.text, "class Builder(")
+        assertContains(buildersArtifact.text, "class Builder internal constructor(")
         assertFalse(buildersArtifact.text.contains("class RegexBuilder"), buildersArtifact.text)
         val companionByPath = buildersArtifact.companionFiles.associate { it.relativePath to it.content }
         val stringMod = companionByPath.getValue("string/String.kt")
@@ -580,7 +580,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(loweredKt, "this.field0")
         assertFalse(loweredKt.contains("Result.failure"), loweredKt)
         assertContains(loweredKt, "public open fun extract(n: Int): Int")
-        assertContains(loweredKt, "check(n == this.items.size)")
+        assertContains(loweredKt, "check(n == this.items.len())")
         assertContains(loweredKt, "matches: MutableList<Boolean>")
         assertContains(loweredKt, "pat: String")
         assertContains(loweredKt, "mat.asBytes()")
@@ -957,12 +957,12 @@ class SingleFileTranslationTypesAndLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
-        assertContains(kt, "val result = mutableListOf<Pair<String, String>>()")
+        assertContains(kt, "val result = Vec.new<Pair<String, String>>()")
         assertContains(kt, ".subList(1, (input).size)))?.let({")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")
         assertFalse(kt.contains("return run {"), "Tail unsafe ending in return should not emit unreachable outer return:\n$kt")
-        assertFalse(kt.contains(".toVec()"), "Byte slice .to_vec() should lower to .toMutableList():\n$kt")
+        assertFalse(kt.contains(".toVec()"), "Byte slice .to_vec() should lower to Vec.from(...):\n$kt")
         assertFalse(kt.contains(".flatten()"), "Option .flatten() should erase in Kotlin:\n$kt")
     }
 
@@ -1012,7 +1012,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "r: Result<Unit, Error>")
         assertContains(kt, "res.map({ Unit })")
         assertContains(kt, "public companion object {")
-        assertContains(kt, "public fun fromBytesVec(vec: List<UByte>): Holder = Holder.fromBytesVec(vec)")
+        assertContains(kt, "public fun fromBytesVec(vec: Vec<UByte, Global>): Holder = Holder.fromBytesVec(vec)")
         assertContains(kt, "{ it.intoInner() }")
         assertContains(kt, "{ HolderExt.fromBytesVec(it) }")
     }

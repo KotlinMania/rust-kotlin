@@ -374,6 +374,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         rawBase
                     }
                 val indexExpr = expr.index
+                val isVecBase = isMutableVecExpr(expr.expr, base, selfTypeName) || (asRefInnerBaseTy ?: rawBaseTy)?.asKotlinRenderedType()?.simpleName == "Vec"
                 if (indexExpr is Expr.Range) {
                     val start = indexExpr.start?.let { renderExpr(it, indent, selfTypeName) }
                     val end = indexExpr.end?.let { renderExpr(it, indent, selfTypeName) }
@@ -384,6 +385,19 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         }
                     val baseTy = asRefInnerBaseTy ?: rawBaseTy
                     when {
+                        isVecBase -> {
+                            val startIdx = start ?: "0"
+                            val endExcl =
+                                when {
+                                    end == null -> "($base).len()"
+                                    indexExpr.limits is RangeLimits.Closed -> "(($end) + 1)"
+                                    else -> end
+                                }
+                            when {
+                                start == null && end == null -> "($base).asSlice()"
+                                else -> "(($base).asSlice().subList($startIdx, $endExcl))"
+                            }
+                        }
                         baseTy == "String" ->
                             when {
                                 start == null && end == null -> base
@@ -428,7 +442,18 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     }
                 } else {
                     val idx = renderExpr(indexExpr, indent, selfTypeName)
-                    "$base[$idx]"
+                    if (isVecBase) {
+                        val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                        val idxNorm =
+                            if (inferExprNumericKind(indexExpr, selfTypeName).let { it != null && it != NumericKind.I32 }) {
+                                normalizeArrayLengthToIntExpr(idx, indexExpr, selfTypeName)
+                            } else {
+                                idx
+                            }
+                        "$baseAtom.get($idxNorm)"
+                    } else {
+                        "$base[$idx]"
+                    }
                 }
             } finally {
                 currentExpectedNumericKind = savedKind

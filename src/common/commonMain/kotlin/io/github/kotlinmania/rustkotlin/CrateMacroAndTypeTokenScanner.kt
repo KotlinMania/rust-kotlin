@@ -462,6 +462,23 @@ private class ScannerAttrGroupInspector(
             (0 until inner.size).any { idx -> inner.identAt(idx) == "transparent" }
         }
 
+    fun hasReprSimd(): Boolean =
+        reprBodies().any { inner ->
+            (0 until inner.size).any { idx -> inner.identAt(idx) == "simd" }
+        }
+
+    fun hasDeriveDefault(): Boolean =
+        attrGroups.any { attrTokens ->
+            val c = RustTokenCursor(attrTokens)
+            val grp = if (c.size == 2 && c.identAt(0) == "derive") c.groupAt(1, Delimiter.Parenthesis) else null
+            if (grp != null) {
+                val inner = RustTokenCursor(grp.stream().toList())
+                (0 until inner.size).any { idx -> inner.identAt(idx) == "Default" }
+            } else {
+                false
+            }
+        }
+
     fun extractEnumReprKind(
         rawAbiMode: Boolean,
         defaultKind: String = "U32",
@@ -939,8 +956,18 @@ internal class ModuleTokenTreeScanner(
             val hasAnyGenerics = afterGenericsIdx > afterIdent
             val bodyGroup = cursor.findStructOrUnionBodyGroup(afterGenericsIdx)
             if (isPublic && !hasAnyGenerics) {
+                val attrInspector = ScannerAttrGroupInspector(pendingAttrs)
+                val hasZeroArgCtor =
+                    rawAbiMode ||
+                        finalStructs ||
+                        attrInspector.hasReprSimd() ||
+                        bodyGroup == null ||
+                        bodyGroup.stream().toList().isEmpty()
                 if (rawIdent.removePrefix("r#") != "c_void") {
-                    sink.putScopedDefault(subpkg, ktType, "$ktType()")
+                    when {
+                        hasZeroArgCtor -> sink.putScopedDefault(subpkg, ktType, "$ktType()")
+                        attrInspector.hasDeriveDefault() -> sink.putScopedDefault(subpkg, ktType, "$ktType.default()")
+                    }
                 }
                 if (bodyGroup != null) {
                     val parsedFields =
@@ -952,7 +979,6 @@ internal class ModuleTokenTreeScanner(
                             subpkg = subpkg,
                             isUnion = isUnion,
                         )
-                    val attrInspector = ScannerAttrGroupInspector(pendingAttrs)
                     if (parsedFields.isNotEmpty()) {
                         val decl =
                             RawRecordTokenDecl(

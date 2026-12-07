@@ -700,7 +700,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".encodeToByteArray().asPtr()")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
-        assertContains(kt, "val items = mutableListOf<Int>()")
+        assertContains(kt, "val items = Vec.new<Int>()")
         assertContains(kt, "UByte.tryFrom(valU64)")
         assertContains(kt, "acceptBytes(part.asList())")
 

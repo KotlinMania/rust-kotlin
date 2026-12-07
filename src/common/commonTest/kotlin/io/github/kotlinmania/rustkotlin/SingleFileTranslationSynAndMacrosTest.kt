@@ -645,7 +645,7 @@ class SingleFileTranslationSynAndMacrosTest {
             }
             """.trimIndent()
         val punctKt = renderSingleKotlinFile(punctSource, punctHeader).text
-        assertContains(punctKt, "public open class Punctuated<T, P>(public var inner: MutableList<kotlin.Pair<T, P>>, public var last: T?)")
+        assertContains(punctKt, "public open class Punctuated<T, P> internal constructor(innerCtorArg: Vec<kotlin.Pair<T, P>, Global>, public var last: T?)")
         assertContains(punctKt, "kotlin.Pair(last, punctuation)")
         assertContains(punctKt, "defaultPFn: () -> P")
         assertContains(punctKt, "public fun <T, P, I : Iterable<T>> fromIter(")
@@ -781,7 +781,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(punctRichKt, "return this.inner.removeLastOrNull()")
         assertContains(punctRichKt, "val inner = this.inner")
         assertContains(punctRichKt, "val last = this.last")
-        assertContains(punctRichKt, "(this.inner.removeLastOrNull() ?: return null)")
+        assertContains(punctRichKt, "(this.inner.pop() ?: return null)")
         assertFalse(punctRichKt.contains("is Any ->"))
 
         val metaAndParseSource =
@@ -1226,8 +1226,8 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "[`firstItem`, `secondItem`]")
         assertContains(kt, "`syn.parse2<T>(mac.tokens)`")
         assertFalse(kt.contains("crate::Attribute"))
-        assertContains(kt, "open class FormatArgs(")
-        assertContains(kt, "public var positionalArgs: List<Expr>")
+        assertContains(kt, "open class FormatArgs")
+        assertContains(kt, "public var positionalArgs: Vec<Expr, Global>")
         assertContains(kt, ".getOrElse { return Result.failure(it) }")
         assertContains(kt, "parseQuote(\"@tea(kind = \\\"EarlGrey\\\")\")")
         assertFalse(kt.contains("input.parse()?"))

@@ -2717,6 +2717,7 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
     val elemKind = elemTy?.let(::resolveNumericKind)
     val recvStr = renderExpr(uScrut.receiver, indent, selfTypeName)
     val recvAtom = if (isAtomicPostfixReceiver(uScrut.receiver, recvStr)) recvStr else "($recvStr)"
+    val isVecRecv = recvHead == "Vec" || isMutableVecExpr(uScrut.receiver, recvStr, selfTypeName)
 
     val renderedRawIdx = renderExpr(idxExpr, indent, selfTypeName)
     val idxKind = inferExprNumericKind(idxExpr, selfTypeName)
@@ -2772,14 +2773,25 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
 
     val thenBlockText =
         if (directAssignParts != null) {
-            val (opStr, rhsExpr, _) = directAssignParts
+            val (opStr, rhsExpr, isPlainAssign) = directAssignParts
             val renderedRhs =
                 if (elemKind != null) {
                     renderTypedNumericInitializer(rhsExpr, elemKind, branchIndent, selfTypeName)
                 } else {
                     renderExpr(rhsExpr, branchIndent, selfTypeName)
                 }
-            "{\n$branchIndent$recvAtom[$idxSlot] $opStr $renderedRhs\n$ifIndent}"
+            val updateLine =
+                if (isVecRecv) {
+                    if (isPlainAssign) {
+                        "$recvAtom.set($idxSlot, $renderedRhs)"
+                    } else {
+                        val plainOp = opStr.removeSuffix("=")
+                        "$recvAtom.set($idxSlot, $recvAtom.get($idxSlot) $plainOp ($renderedRhs))"
+                    }
+                } else {
+                    "$recvAtom[$idxSlot] $opStr $renderedRhs"
+                }
+            "{\n$branchIndent$updateLine\n$ifIndent}"
         } else {
             withComprehensionTypedScope {
                 val vKt =
@@ -2818,17 +2830,11 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
                             .append("var ")
                             .append(vKt)
                             .append(" = ")
-                            .append(recvAtom)
-                            .append('[')
-                            .append(idxSlot)
-                            .append("]\n")
+                            .append(if (isVecRecv) "$recvAtom.get($idxSlot)" else "$recvAtom[$idxSlot]")
+                            .append('\n')
                         append(branchIndent).append("try ").append(tryBody).append(" finally {\n")
                         append(tryIndent)
-                            .append(recvAtom)
-                            .append('[')
-                            .append(idxSlot)
-                            .append("] = ")
-                            .append(vKt)
+                            .append(if (isVecRecv) "$recvAtom.set($idxSlot, $vKt)" else "$recvAtom[$idxSlot] = $vKt")
                             .append('\n')
                         append(branchIndent).append("}\n")
                         append(ifIndent).append("}")
@@ -2854,7 +2860,8 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
             " else $elseBlock"
         }
 
-    val ifText = "if ($idxSlot in $recvAtom.indices) $thenBlockText$elseSuffix"
+    val boundsCheck = if (isVecRecv) "$idxSlot in 0 until $recvAtom.len()" else "$idxSlot in $recvAtom.indices"
+    val ifText = "if ($boundsCheck) $thenBlockText$elseSuffix"
     return when {
         !hoistIdx -> ifText
         isDirectStmt -> "val $idxSlot = $normalizedIdx\n$indent$ifText"

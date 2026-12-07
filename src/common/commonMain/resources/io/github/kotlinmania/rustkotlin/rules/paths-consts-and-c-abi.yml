@@ -158,7 +158,7 @@ stdlibCoreSubmodules:
   - "any arch cell hint num panic pin sync task time char borrow error"
 
 coreIntrinsicOrPreludeLeaves:
-  - "Option Some None Result Ok Err Vec Box Rc Arc Cow PhantomData ManuallyDrop MaybeUninit"
+  - "Option Some None Result Ok Err Box Rc Arc Cow PhantomData ManuallyDrop MaybeUninit"
   - "Cell RefCell OnceCell Iter IterMut IntoIter Range RangeInclusive min max once empty drop"
   - "transmute transmute_unchecked size_of size_of_val align_of align_of_val needs_drop forget"
 
@@ -167,7 +167,7 @@ stdlibPrimitiveOrPreludeSecondSegs: "f32 f64 f16 f128 i8 i16 i32 i64 i128 isize 
 stdlibUnindexedSkipSecondSegs: "convert marker default clone hash borrow iter option hint panic pin task error fmt"
 stdlibAllowedWildcardSubmodules: "alloc cell cmp ffi mem num ops ptr result sync atomic"
 
-unloweredStdModules: "env fs process net path time collections"
+unloweredStdModules: "net collections"
 windowsOsPreludeSyms: [OsStrExt, OsStringExt, encode_wide]
 unixOsPreludeSyms: [OsStrExt, OsStringExt, as_bytes, into_vec, from_bytes, from_vec]
 floatOrConstsSegs: "f16 f32 f64 f128 consts"

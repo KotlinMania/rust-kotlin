@@ -312,9 +312,14 @@ private abstract class BuiltinMacroCallRule(
 private object VecMacroRule : BuiltinMacroCallRule("vec") {
     override fun render(ctx: MacroInvocationContext): String {
         val emitter = ctx.emitter
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+        CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
         val outerListTarget = emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+        val parsedOuter = outerListTarget?.asKotlinRenderedType()
         val elemTarget =
             when {
+                parsedOuter != null && parsedOuter.simpleName == "Vec" && parsedOuter.typeArgs.isNotEmpty() ->
+                    parsedOuter.typeArgs[0].trim().takeIf { it.isNotEmpty() && it != "*" }
                 outerListTarget != null && outerListTarget.startsWith("MutableList<") && outerListTarget.endsWith(">") ->
                     outerListTarget.removePrefix("MutableList<").dropLast(1).trim()
                 outerListTarget != null && outerListTarget.startsWith("List<") && outerListTarget.endsWith(">") ->
@@ -325,17 +330,14 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
         if (repeatStreams != null) {
             val (elemStream, countStream) = repeatStreams
             val elemKind = elemTarget?.let(emitter::resolveNumericKind)
-            val (elemRendered, isLiteralElem) =
+            val elemRendered =
                 emitter.withExpectedTargetAndKind(elemTarget, elemKind) {
                     val parsedElem = parse2(ExprParse::parse, elemStream.clone()).getOrNull()
-                    val rendered =
-                        if (parsedElem != null) {
-                            emitter.renderTypedNumericInitializer(parsedElem, elemKind, ctx.indent, ctx.selfTypeName)
-                        } else {
-                            ctx.renderStreamAsExpr(elemStream)
-                        }
-                    val isLit = parsedElem != null && emitter.unwrapParenOrGroupExpr(parsedElem) is Expr.Lit
-                    rendered to isLit
+                    if (parsedElem != null) {
+                        emitter.renderTypedNumericInitializer(parsedElem, elemKind, ctx.indent, ctx.selfTypeName)
+                    } else {
+                        ctx.renderStreamAsExpr(elemStream)
+                    }
                 }
             val countInt =
                 emitter.withExpectedTargetAndKind(null, NumericKind.I32) {
@@ -348,11 +350,10 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                         }
                     emitter.normalizeArrayLengthToIntExpr(rawCount, parsedCount, ctx.selfTypeName)
                 }
-            return if (isLiteralElem) {
-                "MutableList($countInt) { $elemRendered }"
+            return if (elemRendered == "null" && elemTarget != null) {
+                "Vec.fromElem<$elemTarget>(null, $countInt)"
             } else {
-                val repeatElemName = "repeatElem${emitter.closureLabelCounter++}"
-                "run { val $repeatElemName = $elemRendered; MutableList($countInt) { $repeatElemName } }"
+                "Vec.fromElem($elemRendered, $countInt)"
             }
         }
         val inferredSiblingTarget =
@@ -368,7 +369,15 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
         val targetArgType = elemTarget ?: inferredSiblingTarget ?: emitter.currentExpectedParseTargetType
         val targetArgKind = elemTarget?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
         val args = emitter.withExpectedTargetAndKind(targetArgType, targetArgKind) { ctx.renderCommaExprs() }
-        return "mutableListOf(${args.joinToString(", ")})"
+        if (args.isEmpty()) {
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
+            return if (elemTarget != null && elemTarget !in setOf("Any", "Any?", "Nothing", "Unit", "*")) {
+                "Vec.new<$elemTarget>()"
+            } else {
+                "Vec.new()"
+            }
+        }
+        return "Vec.from(listOf(${args.joinToString(", ")}))"
     }
 
     private fun splitTopLevelVecRepeatSemicolon(tokens: TokenStream): Pair<TokenStream, TokenStream>? {
@@ -478,7 +487,7 @@ private object IncludeFileMacroRule : BuiltinMacroCallRule("include_bytes", "inc
                 ?: error("${ctx.macroName}! expects a compile-time string path argument")
         if (evaluator.referencesUnresolvedBuildEnv) {
             return when (ctx.macroName) {
-                "include_bytes" -> "byteArrayOf()"
+                "include_bytes" -> "emptyList()"
                 "include_str" -> "\"\""
                 else -> error("unsupported include macro: ${ctx.macroName}")
             }
@@ -493,10 +502,10 @@ private object IncludeFileMacroRule : BuiltinMacroCallRule("include_bytes", "inc
         return when (ctx.macroName) {
             "include_bytes" -> {
                 if (bytes.isEmpty()) {
-                    "byteArrayOf()"
+                    "emptyList()"
                 } else {
                     ctx.emitter.extraTypePathImports += "import kotlin.io.encoding.Base64"
-                    renderChunkedBase64ByteArrayExpr(Base64.Default.encode(bytes), ctx.indent)
+                    "${renderChunkedBase64ByteArrayExpr(Base64.Default.encode(bytes), ctx.indent)}.map { it.toUByte() }"
                 }
             }
             "include_str" -> renderChunkedStringLiteralExpr(bytes.decodeToString(throwOnInvalidSequence = true), ctx.indent)

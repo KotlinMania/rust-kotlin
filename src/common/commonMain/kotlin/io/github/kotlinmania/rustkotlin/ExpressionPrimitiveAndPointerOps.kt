@@ -528,16 +528,34 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     val rangeExpr = unwrapParenOrGroupExpr(place.index) as? Expr.Range ?: return null
     if (rangeExpr.start == null && rangeExpr.end == null) return null
     val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim() ?: return null
+    val isStdVec = baseTy.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
     val isKotlinArray =
         baseTy in PRIMITIVE_ARRAY_TYPES ||
             baseTy == "CharArray" ||
             baseTy.startsWith("Array<")
-    if (!isKotlinArray) return null
-    val needsMutableList = expectMutableList()
+    if (!isKotlinArray && !isStdVec) return null
+    val needsMutableList = isStdVec || expectMutableList()
     val base = renderExpr(place.expr, indent, selfTypeName)
     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
     val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
     val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+    val startOffset = start ?: "0"
+    val subVar = "subSlice$argIndex"
+    if (isStdVec) {
+        val toIdx =
+            when {
+                end == null -> "$baseAtom.len()"
+                rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                else -> end
+            }
+        val idxVar = "subIdx$argIndex"
+        val destIdx = if (startOffset == "0") idxVar else "($startOffset) + $idxVar"
+        return Triple(
+            "val $subVar = $baseAtom.asSlice().subList($startOffset, $toIdx).toMutableList()",
+            subVar,
+            "for ($idxVar in $subVar.indices) $baseAtom.set($destIdx, $subVar[$idxVar])",
+        )
+    }
     val op = if (rangeExpr.limits is RangeLimits.Closed) ".." else " until "
     val rangeStr =
         when {
@@ -545,8 +563,6 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
             start != null -> "$start until $baseAtom.size"
             else -> "0$op$end"
         }
-    val startOffset = start ?: "0"
-    val subVar = "subSlice$argIndex"
     return if (needsMutableList) {
         val idxVar = "subIdx$argIndex"
         val destIdx = if (startOffset == "0") idxVar else "($startOffset) + $idxVar"

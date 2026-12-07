@@ -741,28 +741,8 @@ private fun renderVerbatimTypeTokens(stream: TokenStream): String {
 
 private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfTypeName: String?): String {
     val mutElem = if (ty.mutability != null) unwrapSynType(ty.elem) else null
-    val mutVecElemType =
-        if (mutElem is SynType.Path && mutElem.qself == null && "Vec" !in inspector.declaredTypeNames) {
-            val segs = mutElem.path.segments.toList()
-            val lastSeg = segs.lastOrNull()
-            val prefixOk =
-                segs.dropLast(1).all { seg ->
-                    val raw = seg.ident.toString().removePrefix("r#")
-                    raw in STDLIB_TYPE_PATH_PREFIXES || raw == "vec"
-                }
-            val lastName = lastSeg?.ident?.toString()?.removePrefix("r#")
-            if (prefixOk && lastName == "Vec") {
-                val angleArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList()
-                angleArgs?.firstNotNullOfOrNull { (it as? GenericArgument.TypeArg)?.type }
-            } else {
-                null
-            }
-        } else {
-            null
-        }
     return when {
         mutElem is SynType.Slice -> "MutableList<${renderType(mutElem.elem, selfTypeName)}>"
-        mutVecElemType != null -> "MutableList<${renderType(mutVecElemType, selfTypeName)}>"
         ty.mutability != null && shouldUseAddressBackedMutableReference(ty.elem, selfTypeName) -> {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
@@ -836,9 +816,6 @@ internal fun KotlinJ2KEmitter.kotlinBuiltinTypeName(simpleType: String): String 
     return if (shadowed) "kotlin.$simpleType" else simpleType
 }
 
-private val INTERIOR_MUTABILITY_VEC_WRAPPERS =
-    setOf("Mutex", "RwLock", "RefCell", "UnsafeCell", "SyncUnsafeCell", "Cell")
-
 /**
  * Shared state and trait/nominal generic-argument resolution for lowering a `syn.Path` in type position.
  */
@@ -855,35 +832,6 @@ internal class TypePathLoweringContext(
             rawSegments.map { it.ident.toString().removePrefix("r#") },
         )
     }
-    private fun rewriteInteriorMutabilityVecArgs(
-        rawArgsList: List<GenericArgument>,
-        rendered: List<String>,
-    ): List<String> {
-        if (rawName in INTERIOR_MUTABILITY_VEC_WRAPPERS &&
-            rawName !in emitter.inspector.declaredTypeNames &&
-            rendered.size == 1 &&
-            rendered[0].startsWith("List<")
-        ) {
-            val singleArgSyn =
-                rawArgsList
-                    .filterIsInstance<GenericArgument.TypeArg>()
-                    .singleOrNull()
-                    ?.type
-                    ?.let(::unwrapSynType)
-            val argLastSeg =
-                (singleArgSyn as? SynType.Path)
-                    ?.takeIf { it.qself == null }
-                    ?.path
-                    ?.segments
-                    ?.toList()
-                    ?.lastOrNull()
-            if (argLastSeg?.ident?.toString()?.removePrefix("r#") == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames) {
-                return listOf("Mutable${rendered[0]}")
-            }
-        }
-        return rendered
-    }
-
     private val cachedRenderedAngleArgs: List<String> by lazy {
         val angle = lastSeg.arguments as? PathArguments.AngleBracketed ?: return@lazy emptyList()
         val isPureTypeContainer =
@@ -891,11 +839,9 @@ internal class TypePathLoweringContext(
                 rawName == "Result" ||
                 rawName in activeRules().typeRulesByName
         val rawArgsList = angle.args.toList()
-        val rendered =
-            rawArgsList.mapNotNull {
-                emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
-            }
-        rewriteInteriorMutabilityVecArgs(rawArgsList, rendered)
+        rawArgsList.mapNotNull {
+            emitter.renderGenericArgument(it, selfTypeName, allowConstArgDrop = !isPureTypeContainer)
+        }
     }
     var externalQualifiedOverride: String? = null
     var prefixQualifier: String = ""
@@ -1279,11 +1225,7 @@ internal class TypePathLoweringContext(
                 ga !is GenericArgument.AssocTypeArg || declaredTraitAssocs == null || rustTypeIdentToKotlin(ga.assoc.ident.toString()) in declaredTraitAssocs
             }
         val rawSegNames = rawSegments.map { it.ident.toString().removePrefix("r#") }
-        val explicitArgs =
-            rewriteInteriorMutabilityVecArgs(
-                filteredArgs,
-                filteredArgs.mapNotNull { emitter.renderGenericArgument(it, selfTypeName) },
-            )
+        val explicitArgs = filteredArgs.mapNotNull { emitter.renderGenericArgument(it, selfTypeName) }
         val rawTypeArgs = rawArgList.filterIsInstance<GenericArgument.TypeArg>()
         if (ktBaseIdent == "Atomic" &&
             "Atomic" !in emitter.inspector.declaredTypeNames &&
@@ -1598,7 +1540,10 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.AngleBracketed) {
             renderStdlibGenericType(ctx, emitter, rawName, rawSegments)?.let { return it }
         } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && rawName !in emitter.inspector.declaredTypeNames) {
-            return "List<*>"
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.alloc.Global")
+            return "Vec<*, Global>"
         }
 
         if (rawName == "TypeId" &&
@@ -1667,6 +1612,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         }
         val segmentIdents = rawSegments.map { it.ident.toString() }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
         val crateDeclaredTypes = emitter.headerContext.crateSymbolSubpackages.keys
         for (rule in activeRules().typeRulesByName[rawName].orEmpty()) {
             val rendered =
@@ -1677,6 +1623,7 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
                     declaredTypeNames = emitter.inspector.declaredTypeNames,
                     crateDeclaredTypes = crateDeclaredTypes,
                     coreNs = coreNs,
+                    allocNs = allocNs,
                     onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
                 )
             if (rendered != null) return rendered

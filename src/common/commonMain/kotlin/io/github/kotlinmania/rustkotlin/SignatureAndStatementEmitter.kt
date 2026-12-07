@@ -4428,6 +4428,9 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 if (pType in intoIterBoundedTypeParams || pType.startsWith("Iterable<")) currentIterableLocals = currentIterableLocals + pName
                 if (pType.endsWith("?")) currentNullableLocals = currentNullableLocals + pName
                 if (pType.startsWith("MutableList<")) currentMutableListLocals = currentMutableListLocals + pName
+                if (pType.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames) {
+                    currentVecLocals = currentVecLocals + pName
+                }
                 paramTypeSignatureKeys += eraseTypeForSignatureKey(pType)
                 paramIdx++
             }

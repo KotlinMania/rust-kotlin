@@ -550,7 +550,7 @@ class SingleFileTranslationTest {
         assertFalse(kt.contains("import core.result.Result"))
         assertFalse(kt.contains("import core.fmt.Display"))
 
-        assertContains(kt, "public typealias ItemSlot<T> = List<T>")
+        assertContains(kt, "public typealias ItemSlot<T> = Vec<T, Global>")
         assertContains(kt, "public typealias WordChunk = ULong")
         assertFalse(kt.contains("typealias WordChunk = UInt"))
 
@@ -997,11 +997,11 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "VecRepeat.kt")
-        assertContains(result.text, "MutableList(3) { 7 }")
-        assertContains(result.text, "MutableList(0) { 7 }")
-        assertContains(result.text, "run { val repeatElem0 = nextValue(); MutableList(3) { repeatElem0 } }")
-        assertContains(result.text, "run { val repeatElem1 = nextValue(); MutableList(0) { repeatElem1 } }")
-        assertContains(result.text, "mutableListOf(nextValue(), 3)")
+        assertContains(result.text, "Vec.fromElem(7, 3)")
+        assertContains(result.text, "Vec.fromElem(7, 0)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 3)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 0)")
+        assertContains(result.text, "Vec.from(listOf(nextValue(), 3))")
     }
 
     @Test fun trailingEofCommentsPreservedOnMainFileAndOmittedFromSplitModCompanions() {
@@ -1105,7 +1105,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "error(\"boom\")")
         assertFalse(result.text.contains("repeatElem4"), "Direct diverging repeat must not allocate a repeatElem temp:\n${result.text}")
         assertContains(result.text, "IntArray(4) { 0 }")
-        assertContains(result.text, "Pair(List(4) { 0 }, List(3) { mutableListOf() })")
+        assertContains(result.text, "Pair(List(4) { 0 }, List(3) { Vec.new() })")
     }
 
     @Test fun optionEagerUnwrapOrAndMapOrEvaluateFallbackBeforeBranchingWhileElseStaysLazy() {

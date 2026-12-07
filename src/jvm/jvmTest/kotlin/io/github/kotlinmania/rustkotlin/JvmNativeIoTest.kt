@@ -288,9 +288,9 @@ class JvmNativeIoTest {
                 ).text
 
             assertContains(kt, "import kotlin.io.encoding.Base64")
-            assertContains(kt, "return byteArrayOf()")
-            assertContains(kt, "Base64.decode(\"${Base64.Default.encode(smallBytes)}\")")
-            assertContains(kt, "Base64.decode(\"${Base64.Default.encode(concatBytes)}\")")
+            assertContains(kt, "return emptyList()")
+            assertContains(kt, "Base64.decode(\"${Base64.Default.encode(smallBytes)}\").map { it.toUByte() }")
+            assertContains(kt, "Base64.decode(\"${Base64.Default.encode(concatBytes)}\").map { it.toUByte() }")
             assertContains(kt, "return \"line1 \\\"quote\\\" \\\$var\\nline2 café \uD83D\uDE80\"")
 
             val largeEncoded = Base64.Default.encode(largeBytes)

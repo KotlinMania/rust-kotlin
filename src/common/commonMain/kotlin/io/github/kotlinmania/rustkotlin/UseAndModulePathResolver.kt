@@ -1586,6 +1586,16 @@ private class KotlinImportPathResolver(
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
             return "$coreNs.str.${rustFunctionIdentToKotlin(cleanSegs[2])}"
         }
+        if (!headerContext.rawAbiMode &&
+            cleanSegs.size == 3 &&
+            (cleanSegs[0] == "alloc" || cleanSegs[0] == "std") &&
+            cleanSegs[1] == "vec" &&
+            cleanSegs[2] == "Vec" &&
+            "Vec" !in inspector.declaredTypeNames
+        ) {
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+            return "$allocNs.vec.Vec"
+        }
         if (cleanSegs.size == 3) {
             tryResolveStdlibRcOrArc(cleanSegs[0], cleanSegs[1], cleanSegs[2])?.let { return it }
         }
@@ -2062,11 +2072,18 @@ private class UseItemImportEmitter(
                 emitter.resolveKotlinImportPath(rewrittenSegs, leaf.alias, leaf.isSelfImport)
                     ?: fallbackScopedImportPath(rewrittenSegs)
             val isKnownSubpkgModule = emitter.isResolvedCrateSubpackageModule(importedPath, lastSeg)
+            val stdCrateConfigured =
+                "std" in headerContext.crateNamespaces ||
+                    "std" in headerContext.externalCrateSymbolPackages ||
+                    headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
             val isStdlibUnloweredModule =
                 !leaf.isSelfImport &&
                     leaf.alias == null &&
                     leaf.segments.firstOrNull()?.removePrefix("r#") in STDLIB_CRATE_ROOTS &&
-                    lastSeg.removePrefix("r#") in UNLOWERED_STD_MODULES
+                    (
+                        lastSeg.removePrefix("r#") in UNLOWERED_STD_MODULES ||
+                            (!stdCrateConfigured && lastSeg.removePrefix("r#") in setOf("env", "fs", "process", "path", "time"))
+                    )
             val isModuleImport =
                 !isStdlibUnloweredModule &&
                     (

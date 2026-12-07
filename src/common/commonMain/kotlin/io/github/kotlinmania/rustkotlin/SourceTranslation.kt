@@ -233,6 +233,7 @@ internal class KotlinJ2KEmitter(
     internal var currentEnclosingReturnSynType: SynType? = null
     internal var currentExpectedParseTargetType: String? = null
     internal var currentMutableListLocals: Set<String> = emptySet()
+    internal var currentVecLocals: Set<String> = emptySet()
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()

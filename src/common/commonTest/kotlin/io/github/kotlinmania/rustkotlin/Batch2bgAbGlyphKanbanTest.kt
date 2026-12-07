@@ -90,10 +90,12 @@ class Batch2bgAbGlyphKanbanTest {
 
         val kt = translateRustSourceToKotlin(recognizeRust(rasterRs))
         assertFalse(kt.contains("getOrNull"), "get_mut write must not copy via getOrNull:\n$kt")
-        assertContains(kt, "public var a: MutableList<Float>")
-        assertContains(kt, "in this.a.indices")
-        assertContains(kt, "this.a[mutIdx] += d - d * xmf")
-        assertContains(kt, "this.a[mutIdx1] += d * xmf")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.alloc.Global")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
+        assertContains(kt, "public var a: Vec<Float, Global>")
+        assertContains(kt, "in 0 until this.a.len()")
+        assertContains(kt, "this.a.set(mutIdx, this.a.get(mutIdx) + (d - d * xmf))")
+        assertContains(kt, "this.a.set(mutIdx1, this.a.get(mutIdx1) + (d * xmf))")
         assertContains(kt, "val y0 = p01.y.coerceAtLeast(0.0f).toInt()")
         assertContains(kt, "coerceAtLeast(0.0f).toInt()")
         assertContains(kt, "val x0i = x0floor.toInt()")
@@ -529,5 +531,214 @@ class Batch2bgAbGlyphKanbanTest {
             ).text
         assertContains(floatLitOut, "check(result == 0.0)")
         assertFalse(floatLitOut.contains("0.0.toDouble()"), "Unexpected redundant `.toDouble()`:\n$floatLitOut")
+    }
+
+    @Test
+    fun t7b405bbcWorkspaceBatchStripsCargoSrcAndTestsWhilePreservingBenchesAndNestedSrcModules() {
+        val sources =
+            linkedMapOf(
+                "tmp/ws/glyph/src/outlined.rs" to "pub struct Outline;\n",
+                "tmp/ws/glyph/src/src/helper.rs" to "pub fn nested_src() {}\n",
+                "tmp/ws/rasterizer/tests/issues.rs" to "#[test]\nfn raster_issue() {}\n",
+                "tmp/ws/dev/src/layout.rs" to "pub fn layout_paragraph() {}\n",
+                "tmp/ws/dev/benches/layout.rs" to "pub fn bench_layout() {}\n",
+            )
+        val written = linkedMapOf<String, String>()
+        val props =
+            RustKotlinProperties(
+                projectGroup = "io.github.kotlinmania",
+                projectName = "ws-kotlin",
+                projectNamespace = "io.github.kotlinmania.ws",
+                crateNamespaces =
+                    mapOf(
+                        "glyph" to "io.github.kotlinmania.ws",
+                        "rasterizer" to "io.github.kotlinmania.ws",
+                        "dev" to "io.github.kotlinmania.ws",
+                    ),
+            )
+        runSingleFileCommand(
+            args =
+                arrayOf(
+                    "translate",
+                    "-r",
+                    "--force",
+                    "-o",
+                    "/proj",
+                    "tmp/ws",
+                ),
+            read = { path -> sources[path] ?: error("missing $path") },
+            readExistingOrNull = { path ->
+                when (path) {
+                    "/proj/gradle.properties" -> "project.namespace=io.github.kotlinmania.ws\n"
+                    else -> written[path]
+                }
+            },
+            write = { path, text -> written[path] = text },
+            writeForce = { path, text -> written[path] = text },
+            exists = { path -> path in written || path == "/proj/gradle.properties" },
+            isDirectory = { path -> path == "/proj" || path == "tmp/ws" },
+            collectRustFiles = { sources.keys.toList() },
+            report = {},
+            resolveRustKotlinProperties = { props },
+            resolvePackageProperties = { null },
+            resolveCrateMacroSources = { emptyList() },
+            resolveCrateFlatFileModules = { _, _ -> emptySet() },
+            resolveCrateRawAbiMetadata = { _, root, raw, split ->
+                buildCrateRawAbiMetadataFromSources(
+                    sources = sources.entries.map { (k, v) -> k.removePrefix("tmp/ws/") to v },
+                    rawAbiMode = raw,
+                    splitModuleRoots = split,
+                    stripCargoContainerDirs = (root?.substringAfterLast('/')?.lowercase() !in setOf("src", "tests", "benches", "examples")),
+                )
+            },
+        )
+        assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/glyph/outlined/Outlined.kt" in written, "${written.keys}")
+        assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/glyph/src/helper/Helper.kt" in written, "${written.keys}")
+        assertTrue("/proj/src/common/commonTest/kotlin/io/github/kotlinmania/ws/rasterizer/issues/Issues.kt" in written, "${written.keys}")
+        assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/dev/layout/Layout.kt" in written, "${written.keys}")
+        assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/dev/benches/layout/Layout.kt" in written, "${written.keys}")
+        assertContains(
+            written.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/glyph/outlined/Outlined.kt"),
+            "package io.github.kotlinmania.ws.glyph.outlined",
+        )
+    }
+
+    @Test
+    fun t12501f24UsesCompanionDefaultAndMutableListDefaultForStructFields() {
+        val geometryRs =
+            """
+            #[derive(Default, Clone, Copy)]
+            pub struct Point {
+                pub x: f32,
+                pub y: f32,
+            }
+            """.trimIndent()
+        val outlinedRs =
+            """
+            use crate::geometry::Point;
+
+            #[derive(Default)]
+            pub struct Rect {
+                pub min: Point,
+                pub max: Point,
+            }
+
+            #[derive(Default)]
+            pub struct OutlineCurveBuilder {
+                pub last: Point,
+                pub last_move: Option<Point>,
+                pub outline: Vec<u32>,
+            }
+            """.trimIndent()
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                sources = listOf("geometry.rs" to geometryRs, "outlined.rs" to outlinedRs),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+            )
+        val out =
+            renderSingleKotlinFile(
+                outlinedRs,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.abglyph.glyph.outlined",
+                    projectNamespace = "io.github.kotlinmania.abglyph",
+                    sourceFilePath = "tmp/ab_glyph/glyph/src/outlined.rs",
+                    isBatchCrateOutput = true,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                    crateTypeAliasDefaults = meta.typeAliasDefaults,
+                    crateOwnerImplementedTraits = meta.ownerImplementedTraits,
+                    crateCompanionFnArities = meta.companionFnArities,
+                ),
+            ).text
+        assertContains(out, "public fun default(): Rect = Rect(Point.default(), Point.default())")
+        assertContains(out, "public fun default(): OutlineCurveBuilder = OutlineCurveBuilder(Point.default(), null, Vec.new())")
+        assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
+        assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.new")
+        assertFalse(out.contains("Point()"), "Unexpected 0-arg `Point()` call:\n$out")
+    }
+
+    @Test
+    fun tD7621f98AndFontMethodInferEmptyVecElemTypeCoerceTupleStructUShortAndFloatLocals() {
+        val devLayoutRs =
+            """
+            pub struct Glyph;
+            pub fn layout_paragraph(max_width: f32, target: &mut Vec<Glyph>) {
+                let _ = (max_width, target);
+            }
+            """.trimIndent()
+        val benchRs =
+            """
+            pub struct GlyphId(pub u16);
+
+            pub trait Font {
+                fn h_advance_unscaled(&self, id: GlyphId) -> f32;
+                fn kern_unscaled(&self, first: GlyphId, second: GlyphId) -> f32;
+            }
+
+            pub fn bench_layout<F: Font>(font: &F) {
+                let mut glyphs = vec![];
+                let wrap = |x: f32| {
+                    glyphs.clear();
+                    dev::layout_paragraph(x, &mut glyphs);
+                };
+                wrap(600.0);
+                let g = GlyphId(91);
+                let g2 = GlyphId(92);
+                let mut h_advance = 0.0;
+                let mut kern = 0.0;
+                let run_metrics = || {
+                    h_advance = font.h_advance_unscaled(g);
+                    kern = font.kern_unscaled(g, g2);
+                };
+                run_metrics();
+                let _ = (h_advance, kern);
+            }
+            """.trimIndent()
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                sources = listOf("dev/src/layout.rs" to devLayoutRs, "dev/benches/layout.rs" to benchRs),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+                stripCargoContainerDirs = true,
+            )
+        val calleeOut =
+            renderSingleKotlinFile(
+                devLayoutRs,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.abglyph.dev.layout",
+                    projectNamespace = "io.github.kotlinmania.abglyph",
+                    sourceFilePath = "tmp/ab_glyph/dev/src/layout.rs",
+                    isBatchCrateOutput = true,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                    crateFnParamSimpleTypes = meta.fnParamSimpleTypes,
+                    crateStructFieldNames = meta.structFieldNames,
+                    crateStructFieldTypes = meta.structFieldTypes,
+                ),
+            ).text
+        assertContains(calleeOut, "import io.github.kotlinmania.rustlang.alloc.alloc.Global")
+        assertContains(calleeOut, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
+        assertContains(calleeOut, "target: Vec<Glyph, Global>")
+
+        val out =
+            renderSingleKotlinFile(
+                benchRs,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.abglyph.dev.benches.layout",
+                    projectNamespace = "io.github.kotlinmania.abglyph",
+                    sourceFilePath = "tmp/ab_glyph/dev/benches/layout.rs",
+                    isBatchCrateOutput = true,
+                    crateSymbolSubpackages = meta.symbolSubpackages,
+                    crateFnParamSimpleTypes = meta.fnParamSimpleTypes,
+                    crateStructFieldNames = meta.structFieldNames,
+                    crateStructFieldTypes = meta.structFieldTypes,
+                ),
+            ).text
+        assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
+        assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.new")
+        assertContains(out, "import io.github.kotlinmania.abglyph.dev.layout.Glyph")
+        assertContains(out, "val glyphs = Vec.new<Glyph>()")
+        assertContains(out, "GlyphId(91u.toUShort())")
+        assertContains(out, "var hAdvance = 0.0f")
+        assertContains(out, "var kern = 0.0f")
     }
 }

@@ -16,7 +16,7 @@ junit = "4.13.2"
 kmIo = "0.4.0"
 libcKotlin = "0.1.13"
 randKotlin = "0.2.1"
-rustLangKotlin = "0.3.0"
+rustLangKotlin = "0.3.4"
 windowsSysKotlin = "0.1.2"
 serdeJsonKotlin = "0.2.0"
 procMacro2Kotlin = "0.1.8"
@@ -48,6 +48,7 @@ collections-immutable = { module = "org.jetbrains.kotlinx:kotlinx-collections-im
 kotlinx-benchmark-runtime = { module = "org.jetbrains.kotlinx:kotlinx-benchmark-runtime", version.ref = "kotlinxBenchmark" }
 androidx-test-runner = { module = "androidx.test:runner", version.ref = "androidxTestRunner" }
 junit = { module = "junit:junit", version.ref = "junit" }
+kotlin-compiler-embeddable = { module = "org.jetbrains.kotlin:kotlin-compiler-embeddable", version.ref = "kotlin" }
 km-io = { module = "io.github.kotlinmania:km-io", version.ref = "kmIo" }
 libc-kotlin = { module = "io.github.kotlinmania:libc-kotlin", version.ref = "libcKotlin" }
 rand-kotlin = { module = "io.github.kotlinmania:rand-kotlin", version.ref = "randKotlin" }

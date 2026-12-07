@@ -813,9 +813,11 @@ private class MethodCallLoweringContext(
                     isDequeIterReceiver ||
                     inferredRecvTy?.startsWith("ArrayDeque<") == true
             "vec" -> isVecReceiver
-            "vecOrMutableList" -> isVecReceiver || localOrInferredRecvTy?.startsWith("MutableList<") == true
+            "mutableListOnly" ->
+                !isVecReceiver &&
+                    (receiver in emitter.currentMutableListLocals || localOrInferredRecvTy?.startsWith("MutableList<") == true)
             "listOrIterable" ->
-                isVecReceiver ||
+                !isVecReceiver &&
                     localOrInferredRecvTy?.headKotlinTypePath() in setOf("List", "MutableList", "ArrayDeque", "Set", "MutableSet", "Iterable")
             "nonVecFieldOrNullableLocal" ->
                 !isVecReceiver && (expr.receiver is Expr.Field || receiver in emitter.currentNullableLocals)
@@ -876,7 +878,7 @@ private class MethodCallLoweringContext(
                 (refCellInnerType() ?: localOrInferredRecvTy)?.let { ty ->
                     ty in PRIMITIVE_ARRAY_TYPES || SIZED_COLLECTION_PREFIXES.any(ty::startsWith)
                 } == true
-            "arrayElemKind" -> emitter.inferArrayElementNumericKind(expr.receiver, selfTypeName) != null
+            "arrayElemKind" -> !isVecReceiver && emitter.inferArrayElementNumericKind(expr.receiver, selfTypeName) != null
             "refCellGuard" -> refCellInnerType() != null
             "refCellString" -> refCellInnerType() == "String"
             "stringBytesOrUninferred" -> {
@@ -926,6 +928,11 @@ private class MethodCallLoweringContext(
                     emitter.isFmtStringBuilderReceiver(allMethodArgs[0], renderedValueArgs[0], selfTypeName)
             "nonRangeArg0" ->
                 allMethodArgs.isNotEmpty() && emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) !is Expr.Range
+            "rangeFullArg0" ->
+                allMethodArgs.size == 1 &&
+                    (emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) as? Expr.Range)?.let {
+                        it.start == null && it.end == null
+                    } == true
             "setInsertArgs" ->
                 renderedValueArgs.size == 1 || (renderedValueArgs.size == 2 && renderedValueArgs[1] == "Unit")
             "charPatArg0" -> {
@@ -969,6 +976,7 @@ private class MethodCallLoweringContext(
                 )
             } ?: return null
         val stdNs = CoreIntrinsicLowering.resolveStdNamespace(emitter.headerContext)
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
         return matched.action.render(
             rawAbi = emitter.headerContext.rawAbiMode,
             finalClasses = emitter.headerContext.finalClasses,
@@ -981,6 +989,7 @@ private class MethodCallLoweringContext(
                 "derefStrRecv" -> if (refCellInnerType() == "String") "$recvAtom.value" else recvAtom
                 "typeArgs" -> if (preArg) "" else typeArgs
                 "coreNs" -> coreNs
+                "allocNs" -> allocNs
                 "stdNs" -> stdNs
                 "arg0" -> if (preArg) null else renderedValueArgs.getOrNull(0)
                 "arg1" -> if (preArg) null else renderedValueArgs.getOrNull(1)
@@ -1874,6 +1883,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
             return "$recvAtom.joinToString(\"\")"
         }
+        if (explicitCollectTarget.startsWith("Vec<") || effectiveCollectTarget.startsWith("Vec<")) {
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+            return "Vec.from($recvAtom.toList())"
+        }
         if (explicitCollectTarget == "List<*>" || effectiveCollectTarget.startsWith("List<") || effectiveCollectTarget.startsWith("MutableList<")) {
             return "$recvAtom.toMutableList()"
         }
@@ -1935,7 +1949,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 val upperIdentRegex = Regex("[A-Z][A-Za-z0-9_]*")
                 upperIdentRegex.findAll(okTy).forEach { emitter.ensureCrateSubpackageTypeImport(it.value) }
                 upperIdentRegex.findAll(errTy).forEach { emitter.ensureCrateSubpackageTypeImport(it.value) }
-                return "run<$resName<MutableList<$okTy>, $errTy>> { val collectAcc = mutableListOf<$okTy>(); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.add(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<MutableList<$okTy>, $errTy>(collectItem.errValue()) } }; $resName.Ok<MutableList<$okTy>, $errTy>(collectAcc) }"
+                val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.alloc.Global")
+                return "run<$resName<Vec<$okTy, Global>, $errTy>> { val collectAcc = Vec.new<$okTy>(); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.push(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<Vec<$okTy, Global>, $errTy>(collectItem.errValue()) } }; $resName.Ok<Vec<$okTy, Global>, $errTy>(collectAcc) }"
             }
         }
         val parsedCollectTarget = effectiveCollectTarget.removeSuffix("?").trim().asKotlinRenderedType()
@@ -2897,15 +2915,42 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     derefSliceOrStringProp == null &&
                     derefTarget != null &&
                     inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
-                    derefTarget.headKotlinTypePath() == "MutableList" &&
                     typeArgs.isEmpty()
                 ) {
+                    val targetHead = derefTarget.headKotlinTypePath()
                     when {
-                        rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().add($args)"
-                        rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
-                        rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().removeLastOrNull()"
-                        rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().addAll($args)"
-                        rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retainAll($args)"
+                        targetHead == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames ->
+                            when {
+                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().push($args)"
+                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
+                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().pop()"
+                                rawMethod == "len" && valueArgs.isEmpty() -> "$receiver.deref().len()"
+                                rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver.deref().isEmpty()"
+                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().extend($args)"
+                                rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver.deref().extendFromSlice($args)"
+                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retain($args)"
+                                rawMethod == "resize" && valueArgs.size == 2 -> "$receiver.deref().resize($args)"
+                                rawMethod == "truncate" && valueArgs.size == 1 -> "$receiver.deref().truncate($args)"
+                                rawMethod == "reserve" && valueArgs.size == 1 -> "$receiver.deref().reserve($args)"
+                                rawMethod == "insert" && valueArgs.size == 2 -> "$receiver.deref().insert($args)"
+                                rawMethod == "remove" && valueArgs.size == 1 -> "$receiver.deref().remove($args)"
+                                rawMethod == "swap_remove" && valueArgs.size == 1 -> "$receiver.deref().swapRemove($args)"
+                                rawMethod == "as_slice" && valueArgs.isEmpty() -> "$receiver.deref().asSlice()"
+                                rawMethod in setOf("first", "first_mut") && valueArgs.isEmpty() -> "$receiver.deref().first()"
+                                rawMethod in setOf("last", "last_mut") && valueArgs.isEmpty() -> "$receiver.deref().last()"
+                                rawMethod in setOf("get", "get_mut") && valueArgs.size == 1 -> "$receiver.deref().getChecked($args)"
+                                rawMethod == "clone" && valueArgs.isEmpty() -> "$receiver.deref().clone()"
+                                else -> null
+                            }
+                        targetHead == "MutableList" ->
+                            when {
+                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().add($args)"
+                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
+                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().removeLastOrNull()"
+                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().addAll($args)"
+                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retainAll($args)"
+                                else -> null
+                            }
                         else -> null
                     }
                 } else {

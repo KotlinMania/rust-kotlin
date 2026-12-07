@@ -827,6 +827,7 @@ internal class DeclarativeTypePathPatternRule(
         declaredTypeNames: Set<String>,
         crateDeclaredTypes: Set<String> = emptySet(),
         coreNs: String,
+        allocNs: String = CoreIntrinsicLowering.DEFAULT_ALLOC_NAMESPACE,
         onImport: (String) -> Unit,
     ): String? {
         if (rawName !in names) return null
@@ -840,6 +841,7 @@ internal class DeclarativeTypePathPatternRule(
             when (key) {
                 "rawName" -> rawName
                 "coreNs" -> coreNs
+                "allocNs" -> allocNs
                 "last" -> typeArgs.lastOrNull()
                 "args" -> typeArgs.joinToString(", ")
                 else -> key.toIntOrNull()?.let { typeArgs.getOrNull(it) }

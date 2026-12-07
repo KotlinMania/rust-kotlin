@@ -271,6 +271,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevEnclosingFmtResult = emitter.currentEnclosingReturnsFmtResult
     private val prevTailExpectsUnitResultOk = emitter.currentTailExpectsUnitResultOk
     private val prevMutableListLocals = emitter.currentMutableListLocals
+    private val prevVecLocals = emitter.currentVecLocals
     private val prevDequeLocals = emitter.currentDequeLocals
     private val prevIterableLocals = emitter.currentIterableLocals
     private val prevSourceParameterTypes = emitter.currentSourceParameterTypes
@@ -314,6 +315,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentRefTypedLocals = emptySet()
         emitter.currentDefaultPrimitiveLitLocals = emptySet()
         emitter.currentMutableListLocals = emptySet()
+        emitter.currentVecLocals = emptySet()
         emitter.currentDequeLocals = emptySet()
         emitter.currentIterableLocals = emptySet()
         emitter.currentSourceParameterTypes = emptyMap()
@@ -377,6 +379,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentEnclosingReturnsFmtResult = prevEnclosingFmtResult
         emitter.currentTailExpectsUnitResultOk = prevTailExpectsUnitResultOk
         emitter.currentMutableListLocals = prevMutableListLocals
+        emitter.currentVecLocals = prevVecLocals
         emitter.currentDequeLocals = prevDequeLocals
         emitter.currentIterableLocals = prevIterableLocals
         emitter.currentSourceParameterTypes = prevSourceParameterTypes
@@ -954,7 +957,12 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
     synthesizedSamDefaultsByName[clean]?.let { return it }
     for (key in scopedKeys) {
         headerContext.crateTypeAliasDefaults[key]?.let { def ->
-            val resolved = if ('.' in clean && def == "$simpleClean()") "$clean()" else def
+            val resolved =
+                when {
+                    '.' in clean && def == "$simpleClean()" -> "$clean()"
+                    '.' in clean && def == "$simpleClean.default()" -> "$clean.default()"
+                    else -> def
+                }
             return registerPtrDefaultImportIfNeeded(resolved)
         }
     }
@@ -987,6 +995,12 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.MaybeUninit")
             return "MaybeUninit.uninit(${resolveRenderedTypeLayoutExpr(maybeInner)})"
         }
+        if (parsed.simpleName == "Vec" && parsed.typeArgs.isNotEmpty() && "Vec" !in inspector.declaredTypeNames) {
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
+            CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.new")
+            return "Vec.new()"
+        }
         for (wrapperName in listOf("Cell", "RefCell", "UnsafeCell", "ManuallyDrop")) {
             val inner = parsed.singleArgOf(wrapperName) ?: continue
             val innerDefault = renderFallbackDefaultForRenderedType(inner)
@@ -999,7 +1013,31 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
             return "$retainedInner.defaultRetained()"
         }
     }
+    if (!headerContext.rawAbiMode &&
+        !headerContext.finalClasses &&
+        parsed != null &&
+        !parsed.isNullable &&
+        parsed.arity == 0 &&
+        supportsCompanionDefault(clean)
+    ) {
+        return "$clean.default()"
+    }
     return registerPtrDefaultImportIfNeeded(defaultInitializerForType(clean))
+}
+
+private fun KotlinJ2KEmitter.supportsCompanionDefault(renderedType: String): Boolean {
+    val cleanInner = renderedType.trim().removeSuffix("?")
+    val simpleInner = cleanInner.simpleKotlinTypeName()
+    if (simpleInner in inspector.declaredTypeNames &&
+        inspector.companionMethodAritiesByType[simpleInner]?.contains("default" to 0) == true
+    ) {
+        return true
+    }
+    val candidateKeys = scopedAbiKeysForRenderedType(cleanInner) + listOfNotNull(simpleInner.takeIf { it.isNotEmpty() })
+    return candidateKeys.any { key ->
+        headerContext.crateOwnerImplementedTraits[key]?.contains("Default") == true ||
+            headerContext.crateCompanionFnArities["$key.default"]?.contains(0) == true
+    }
 }
 
 private fun KotlinJ2KEmitter.supportsDefaultRetained(retainedInner: String): Boolean {
@@ -1649,24 +1687,30 @@ private class StructDeclarationEmitter(
                         impl.items.any { it is ImplItem.Fn && !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == "default" && !it.sig.hasSelfReceiver() }
                 }
             if (!isLocalItem && !isOpaqueHandle && typeParamCount == 0 && !hasExplicitDefaultImplOrStatic && hasDeriveTrait(item.attrs, "Default")) {
+                val fieldTypeByName = fieldNameAndTypes.toMap()
                 val defaultArgs =
                     when (val fields = item.fields) {
                         is Fields.Named ->
                             fields.fields.named
                                 .toList()
                                 .filterNot { isDocOnlyCfgAttribute(it.attrs) }
-                                .joinToString(", ") { field ->
-                                    val ft = emitter.renderType(field.ty, typeName)
+                                .mapIndexed { idx, field ->
+                                    val fName = rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
+                                    val ft = fieldTypeByName[fName] ?: emitter.renderType(field.ty, typeName)
                                     emitter.renderStructFieldDefault(field.ty, ft, typeName)
-                                }
-                        is Fields.Unnamed ->
-                            fields.fields.unnamed
-                                .toList()
-                                .filterNot { isDocOnlyCfgAttribute(it.attrs) }
-                                .joinToString(", ") { field ->
-                                    val ft = emitter.renderType(field.ty, typeName)
+                                }.joinToString(", ")
+                        is Fields.Unnamed -> {
+                            val unnamedList =
+                                fields.fields.unnamed
+                                    .toList()
+                                    .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                            unnamedList
+                                .mapIndexed { idx, field ->
+                                    val fName = tupleFieldPropertyName(idx, unnamedList.size)
+                                    val ft = fieldTypeByName[fName] ?: emitter.renderType(field.ty, typeName)
                                     emitter.renderStructFieldDefault(field.ty, ft, typeName)
-                                }
+                                }.joinToString(", ")
+                        }
                         is Fields.Unit -> ""
                     }
                 extraCompanionMembers += "$indent        public fun default(): $typeName = $typeName($defaultArgs)"

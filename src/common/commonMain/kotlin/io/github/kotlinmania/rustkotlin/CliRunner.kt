@@ -524,6 +524,8 @@ private fun discoverInputs(
             }
         } else {
             val normRoot = rawInput.replace('\\', '/').trimEnd('/')
+            val rootAlreadyAtCargoTarget =
+                normRoot.substringAfterLast('/').lowercase() in CARGO_TARGET_ROOT_DIR_NAMES
             val collected = collectRustFiles(listOf(rawInput))
             for (filePath in collected) {
                 val normFile = filePath.replace('\\', '/')
@@ -534,7 +536,13 @@ private fun discoverInputs(
                     } else {
                         normFile.substringAfterLast('/')
                     }
-                val relDir = relPath.substringBeforeLast('/', missingDelimiterValue = "")
+                val rawRelDir = relPath.substringBeforeLast('/', missingDelimiterValue = "")
+                val relDir =
+                    if (rootAlreadyAtCargoTarget) {
+                        rawRelDir
+                    } else {
+                        stripCargoContainerSegmentFromRelDir(rawRelDir)
+                    }
                 discovered +=
                     DiscoveredRustInput(
                         inputPath = filePath,
@@ -615,7 +623,9 @@ private fun computeEffectiveRelativePackageSegments(
     val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
     if (isRustModuleRootFileName(rustFileName)) return dirSegs
     val relFile = if (entry.relativeDir.isEmpty()) rustFileName else "${entry.relativeDir}/$rustFileName"
-    if (relFile in sharedInlineModuleRelFiles) return dirSegs
+    if (relFile in sharedInlineModuleRelFiles || entry.relativePathFromDiscoveryRoot() in sharedInlineModuleRelFiles) {
+        return dirSegs
+    }
     val stem = rustFileName.removeSuffix(".rs").removeSuffix(".RS")
     if (stem.isEmpty()) return dirSegs
     return dirSegs + rustModuleIdentToKotlin(stem.replace('-', '_'))
@@ -644,6 +654,17 @@ private fun computeEffectiveKotlinOutRoot(
     } else {
         "$normOut/$sourceSetDir/kotlin/$nsPath"
     }
+}
+
+internal fun stripCargoContainerSegmentFromRelDir(relDir: String): String {
+    val parts =
+        relDir
+            .replace('\\', '/')
+            .split('/')
+            .filter { it.isNotEmpty() && it != "." }
+    val idx = parts.indexOfFirst { it.lowercase() in setOf("src", "tests") }
+    if (idx < 0) return parts.joinToString("/")
+    return parts.filterIndexed { i, _ -> i != idx }.joinToString("/")
 }
 
 private fun stripTrailingRustContainerSegments(rootPath: String): List<String> {

@@ -258,11 +258,14 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
         }
         collectDir(resolvedRoot)
 
+        val stripCargoContainers =
+            normResolvedRoot.substringAfterLast('/').lowercase() !in setOf("src", "tests", "benches", "examples")
         buildCrateRawAbiMetadataFromSources(
             sources = collectedSources,
             rawAbiMode = rawAbiMode,
             splitModuleRoots = splitModuleRoots,
             finalStructs = finalStructs,
+            stripCargoContainerDirs = stripCargoContainers,
         )
     }
 }
@@ -415,6 +418,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
     rawAbiMode: Boolean = false,
     splitModuleRoots: Boolean = false,
     finalStructs: Boolean = false,
+    stripCargoContainerDirs: Boolean = false,
 ): CrateRawAbiMetadata {
     if (sources.isEmpty()) return CrateRawAbiMetadata()
 
@@ -428,6 +432,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
             rawAbiMode = rawAbiMode,
             splitModuleRoots = splitModuleRoots,
             finalStructs = finalStructs,
+            stripCargoContainerDirs = stripCargoContainerDirs,
         ).scan(sources)
     } finally {
         TranslationSession.rawAbiMode = prevRawAbi
@@ -443,6 +448,7 @@ internal open class CrateTokenScanSink(
     val rawAbiMode: Boolean,
     val finalStructs: Boolean,
     val splitModuleRoots: Boolean,
+    val stripCargoContainerDirs: Boolean = false,
 ) {
     val subpkgToRawLeaf = linkedMapOf<String, String>()
     val optionFnTypes = linkedSetOf<String>()
@@ -573,7 +579,8 @@ private class CrateAbiSessionScanner(
     rawAbiMode: Boolean,
     splitModuleRoots: Boolean,
     finalStructs: Boolean,
-) : CrateTokenScanSink(rawAbiMode, finalStructs, splitModuleRoots) {
+    stripCargoContainerDirs: Boolean = false,
+) : CrateTokenScanSink(rawAbiMode, finalStructs, splitModuleRoots, stripCargoContainerDirs) {
     private val includedSubdirModules = linkedMapOf<String, String>()
     private val rootSelfDirModuleAliases = linkedSetOf<String>()
     private val rootExternalModuleReexports = linkedMapOf<String, String>()
@@ -879,7 +886,13 @@ private class CrateAbiSessionScanner(
     }
 
     private fun computeSubpkgAndRecordAncestors(relFile: String, sharedInlineRelFiles: Set<String>): Pair<String, String?> {
-        val relDir = relFile.substringBeforeLast('/', missingDelimiterValue = "")
+        val rawRelDir = relFile.substringBeforeLast('/', missingDelimiterValue = "")
+        val relDir =
+            if (stripCargoContainerDirs) {
+                stripCargoContainerSegmentFromRelDir(rawRelDir)
+            } else {
+                rawRelDir
+            }
         val fileName = relFile.substringAfterLast('/')
         val stem = fileName.removeSuffix(".rs").removeSuffix(".RS")
         val rawDirParts = relDir.split('/').filter { it.isNotEmpty() }
@@ -1326,19 +1339,47 @@ private class CrateAbiSessionScanner(
                     insideExternBlock = isExtern,
                     subpkg = fnSubpkg,
                 )
-            mapped
-                ?.trim()
+            val normalizedMapped =
+                mapped?.trim()?.let { ty ->
+                    val parsed = ty.asKotlinRenderedType()
+                    if (parsed != null && parsed.simpleName == "Vec" && parsed.typeArgs.size == 1) {
+                        "Vec<${parsed.typeArgs[0].trim()}, Global>"
+                    } else {
+                        ty
+                    }
+                }
+            normalizedMapped
                 ?.takeIf { ty ->
                     val cleanNoOpt = ty.removeSuffix("?").trim()
-                    val isPrimitiveSliceList =
-                        (ty.startsWith("List<") || ty.startsWith("MutableList<")) &&
-                            ty.endsWith(">") &&
-                            ty.substringAfter('<').substringBeforeLast('>').trim() in PRIMITIVE_SLICE_LIST_ELEMS
+                    val parsed = cleanNoOpt.asKotlinRenderedType()
+                    val listElem =
+                        when {
+                            parsed != null && parsed.simpleName == "Vec" && parsed.typeArgs.isNotEmpty() ->
+                                parsed.typeArgs[0].trim()
+                            ty.startsWith("MutableList<") && ty.endsWith(">") ->
+                                ty.removePrefix("MutableList<").removeSuffix(">").trim()
+                            ty.startsWith("List<") && ty.endsWith(">") ->
+                                ty.removePrefix("List<").removeSuffix(">").trim()
+                            else -> null
+                        }
+                    val isSupportedListParam =
+                        listElem != null &&
+                            (
+                                listElem in PRIMITIVE_SLICE_LIST_ELEMS ||
+                                    (
+                                        listElem.firstOrNull()?.isUpperCase() == true &&
+                                            '<' !in listElem &&
+                                            '*' !in listElem &&
+                                            '(' !in listElem &&
+                                            listElem !in NON_DEREF_SIMPLE_PARAM_TYPES &&
+                                            listElem != "Any"
+                                    )
+                            )
                     val isSimpleTuple =
                         ((cleanNoOpt.startsWith("Pair<") || cleanNoOpt.startsWith("Triple<")) && cleanNoOpt.endsWith(">")) &&
                             '*' !in cleanNoOpt &&
                             '(' !in cleanNoOpt
-                    isPrimitiveSliceList ||
+                    isSupportedListParam ||
                         isSimpleTuple ||
                         (
                             ty.isNotEmpty() &&

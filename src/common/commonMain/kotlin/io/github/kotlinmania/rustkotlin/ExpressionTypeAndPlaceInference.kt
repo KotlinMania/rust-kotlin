@@ -235,8 +235,15 @@ internal fun KotlinJ2KEmitter.isDequeIterFieldExpr(expr: Expr, selfTypeName: Str
 }
 
 internal fun KotlinJ2KEmitter.isMutableVecExpr(expr: Expr, renderedReceiver: String, selfTypeName: String?): Boolean {
-    if (renderedReceiver in currentMutableListLocals) return true
-    val (ownerType, fieldName) = extractOwnerAndFieldName(expr, selfTypeName) ?: return false
+    if ("Vec" in inspector.declaredTypeNames) return false
+    if (renderedReceiver in currentVecLocals) return true
+    val typedLocal = currentTypedLocals[renderedReceiver]?.removeSuffix("?")?.trim()
+    if (typedLocal?.asKotlinRenderedType()?.simpleName == "Vec") return true
+    val (ownerType, fieldName) =
+        extractOwnerAndFieldName(expr, selfTypeName) ?: run {
+            val inferred = inferExprRenderedType(expr, selfTypeName)?.removeSuffix("?")?.trim()
+            return inferred?.asKotlinRenderedType()?.simpleName == "Vec"
+        }
     if (ownerType != null && fieldName in inspector.vecFieldsByType[ownerType].orEmpty()) return true
     if (ownerType == null && fieldName == "inner" && inspector.vecFieldsByType.values.any { "inner" in it }) {
         val baseCore = unwrapTransparentCastExpr((unwrapTransparentCastExpr(expr) as Expr.Field).base)
@@ -245,7 +252,8 @@ internal fun KotlinJ2KEmitter.isMutableVecExpr(expr: Expr, renderedReceiver: Str
             if (rustTypeIdentToKotlin(rawVar) in inspector.vecFieldsByType) return true
         }
     }
-    return false
+    val inferred = inferExprRenderedType(expr, selfTypeName)?.removeSuffix("?")?.trim()
+    return inferred?.asKotlinRenderedType()?.simpleName == "Vec"
 }
 
 internal fun KotlinJ2KEmitter.isKnownNullableOptionExpr(expr: Expr, renderedReceiver: String, selfTypeName: String?): Boolean =
@@ -300,6 +308,11 @@ internal fun KotlinJ2KEmitter.inferArrayElementNumericKind(expr: Expr, selfTypeN
 internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: String, selfTypeName: String?): String? =
     walkLocalAliasChain(containerTy, selfTypeName) { parsed ->
         PrimitiveArrayTypeCatalog.elemType(parsed.nonNullText, kotlinF32TypeName())
+            ?: parsed
+                .takeIf { it.simpleName == "Vec" && it.typeArgs.isNotEmpty() }
+                ?.typeArgs
+                ?.first()
+                ?.trim()
             ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
             ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
     }
@@ -2440,6 +2453,8 @@ private val NUMERIC_KIND_BY_NAME: Map<String, NumericKind> = NumericKind.entries
 
 internal fun NumericKind.isIntegerNumericKind(): Boolean =
     this != NumericKind.F16 && this != NumericKind.F32 && this != NumericKind.F64 && this != NumericKind.F128
+
+internal fun NumericKind.isFloatNumericKind(): Boolean = !isIntegerNumericKind()
 
 internal fun KotlinJ2KEmitter.resolvePointerSizedNumericKind(signed: Boolean): NumericKind =
     if (headerContext.rawAbiMode || inExternAbiSignature) {

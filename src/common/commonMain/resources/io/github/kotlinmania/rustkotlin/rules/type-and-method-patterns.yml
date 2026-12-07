@@ -53,9 +53,16 @@ stdlibGenericTypeRules:
 
   # Stdlib containers, smart pointers, cows, and integer ranges.
   - match: "Vec"
-    minArity: 1
+    arity: 1
     unlessDeclared: true
-    replace: "List<{0}>"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.alloc.Global"]
+    replace: "Vec<{0}, Global>"
+
+  - match: "Vec"
+    minArity: 2
+    unlessDeclared: true
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec<{args}>"
 
   - match: "Cow"
     minArity: 1
@@ -449,12 +456,11 @@ methodCallPatternRules:
   - { phase: preArg, receiver: dequeIter, match: "next_back", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
   - { phase: preArg, receiver: dequeIter, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
   - { phase: preArg, receiver: dequeIter, match: "clone", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
-  - { phase: preArg, receiver: vec, match: "pop", arity: 0, noTurbofish: true, replace: "{recv}.removeLastOrNull()" }
-  - { phase: preArg, receiver: vec, match: "len", arity: 0, noTurbofish: true, replace: "{recv}.size" }
+  - { phase: preArg, receiver: vec, match: "drain", arity: 1, noTurbofish: true, argGuard: rangeFullArg0, replace: "{recvAtom}.asSlice().also {{ {recvAtom}.clear() }}" }
+  - { phase: preArg, receiver: vec, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.asSlice())" }
   - { phase: preArg, receiver: listOrIterable, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
-  - { phase: preArg, receiver: vec, match: "clone", arity: 0, noTurbofish: true, replace: "{recv}.toMutableList()" }
-  - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.lastOrNull()" }
-  - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.firstOrNull()" }
+  - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.last()" }
+  - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.first()" }
   - { phase: preArg, receiver: intoSubstParam, match: "into", arity: 0, noTurbofish: true, replace: "{recv}" }
   - { phase: preArg, receiver: sharedBorrowRecv, match: "into_token_stream", arity: 0, noTurbofish: true, replace: "TokenStream.new().also {{ tokens -> {recvAtom}.toTokens(tokens) }}" }
 
@@ -500,16 +506,13 @@ methodCallPatternRules:
   - { receiver: any, match: "debug_struct", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugStruct", replace: "DebugStruct({recv}, {arg0})" }
   - { receiver: any, match: "debug_tuple", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugTuple", replace: "DebugTuple({recv}, {arg0})" }
   - { receiver: any, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
-  - { receiver: vecOrMutableList, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
+  - { receiver: mutableListOnly, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
 
-  - { receiver: vec, match: "push", arity: 1, noTurbofish: true, replace: "{recv}.add({arg0})" }
-  - { receiver: vec, match: "insert", arity: 2, noTurbofish: true, replace: "{recv}.add({arg0}, {arg1})" }
-  - { receiver: vec, match: "clone_from", arity: 1, noTurbofish: true, replace: "run {{ {recv}.clear(); {recv}.addAll({arg0}) }}" }
   - { receiver: map, match: "insert", arity: 2, noTurbofish: true, replace: "{recvAtom}.put({arg0}, {arg1})" }
   - { receiver: map, match: "clone", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableMap()" }
   - { receiver: map, match: "get get_mut", arity: 1, noTurbofish: true, replace: "{recvAtom}.get({arg0})" }
   - { receiver: set, match: "clone", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableSet()" }
-  - { receiver: vec, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recv}.getOrNull({idx0})" }
+  - { receiver: vec, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recv}.getChecked({idx0})" }
   - { receiver: indexedSliceOrArray, match: "get get_mut", arity: 1, noTurbofish: true, argGuard: nonRangeArg0, replace: "{recvAtom}.getOrNull({idx0})" }
   - { receiver: set, match: "insert", minArity: 1, maxArity: 2, noTurbofish: true, argGuard: setInsertArgs, replace: "{recvAtom}.add({arg0})" }
   - { receiver: nonVecFieldOrNullableLocal, match: "clone_from", arity: 1, noTurbofish: true, replace: "{recv} = {arg0}" }
@@ -555,7 +558,13 @@ methodCallPatternRules:
   - { receiver: stringOrCharSeq, match: "to_uppercase", arity: 0, noTurbofish: true, replace: "{recvAtom}.uppercase()" }
   - { receiver: uninferredRecv, match: "to_lowercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toLowercase", replace: "{recvAtom}.lowercase()" }
   - { receiver: uninferredRecv, match: "to_uppercase", arity: 0, noTurbofish: true, unlessAnyInstanceMethod: "toUppercase", replace: "{recvAtom}.uppercase()" }
-  - { receiver: listOrByteSlice, match: "to_vec", arity: 0, noTurbofish: true, replace: "{recvAtom}.toMutableList()" }
+  - { receiver: vec, match: "to_vec", arity: 0, noTurbofish: true, replace: "{recvAtom}.clone()" }
+  - receiver: listOrByteSlice
+    match: "to_vec"
+    arity: 0
+    noTurbofish: true
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec.from({recvAtom})"
 
   - { receiver: any, match: "filter_map", arity: 1, noTurbofish: true, unlessAnyInstanceMethod: "filterMap", replace: "{recvAtom}.mapNotNull({cb0})" }
   - { receiver: dequeOrIter, match: "as_slice", arity: 0, noTurbofish: true, replace: "{recvAtom}.toList()" }
@@ -682,9 +691,34 @@ calleePatternRules:
   - { match: "ManuallyDrop.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "ManuallyDrop", replace: "{arg0}" }
   - { matchSuffix: "Arc.clone", arity: 1, unlessDeclaredTypes: "Arc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
   - { matchSuffix: "Rc.clone", arity: 1, unlessDeclaredTypes: "Rc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
-  - { match: "Vec.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "Vec", replace: "mutableListOf()" }
-  - { match: "Vec.withCapacity", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Vec", replace: "ArrayList({arg0})" }
-  - { match: "Vec.from", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Vec", replace: "{arg0}.toMutableList()" }
+  - match: "Vec.new"
+    matchOnBase: false
+    arity: 0
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.vec.new"]
+    replace: "Vec.new{turbofish}()"
+
+  - match: "Vec.withCapacity"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec", "{allocNs}.vec.withCapacity"]
+    replace: "Vec.withCapacity{turbofish}({arg0I32})"
+
+  - match: "Vec.from"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    calleeGuard: strArg0
+    imports: ["{allocNs}.vec.fromVecUByte"]
+    replace: "fromVecUByte({arg0})"
+
+  - match: "Vec.from"
+    matchOnBase: false
+    arity: 1
+    unlessDeclaredTypes: "Vec"
+    imports: ["{allocNs}.vec.Vec"]
+    replace: "Vec.from({arg0})"
   - { match: "VecDeque.from", matchOnBase: false, arity: 1, unlessDeclaredTypes: "VecDeque", replace: "ArrayDeque({arg0})" }
   - { match: "String.new String.withCapacity", matchSuffix: "String.new String.withCapacity", maxArity: 1, unlessDeclaredTypes: "String", replace: "\"\"" }
   - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", calleeGuard: strArg0, replace: "{arg0}" }

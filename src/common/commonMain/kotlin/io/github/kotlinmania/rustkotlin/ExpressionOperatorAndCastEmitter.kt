@@ -400,6 +400,45 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } else {
             rawLeftOperand
         }
+    val rawLeftIndex =
+        if (isCompoundAssignOp(expr.op)) {
+            (unwrapParenOrGroupExpr(leftOperand) as? Expr.Index)?.takeIf { it.index !is Expr.Range }
+        } else {
+            null
+        }
+    if (rawLeftIndex != null) {
+        val vecBase = renderExpr(rawLeftIndex.expr, indent, selfTypeName)
+        if (isMutableVecExpr(rawLeftIndex.expr, vecBase, selfTypeName)) {
+            val baseAtom = if (isAtomicPostfixReceiver(rawLeftIndex.expr, vecBase)) vecBase else "($vecBase)"
+            val elemTy = inferExprRenderedType(rawLeftIndex.expr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            val elemKind = elemTy?.let(::resolveNumericKind)
+            val rawIdx = renderExpr(rawLeftIndex.index, indent, selfTypeName)
+            val normIdx =
+                if (inferExprNumericKind(rawLeftIndex.index, selfTypeName).let { it != null && it != NumericKind.I32 }) {
+                    normalizeArrayLengthToIntExpr(rawIdx, rawLeftIndex.index, selfTypeName)
+                } else {
+                    rawIdx
+                }
+            val renderedRhs =
+                if (elemKind != null) {
+                    renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                } else {
+                    renderExpr(expr.right, indent, selfTypeName)
+                }
+            val bitOp = compoundBitwiseKotlinOp(expr.op)
+            val opStr = bitOp ?: renderBinOp(expr.op).removeSuffix("=")
+            val safeRhs = if (expr.right is Expr.Binary || expr.right is Expr.Cast) "($renderedRhs)" else renderedRhs
+            val unwrappedIdx = unwrapParenOrGroupExpr(rawLeftIndex.index)
+            val isSimpleIdx =
+                (unwrappedIdx is Expr.Path && unwrappedIdx.qself == null && unwrappedIdx.path.segments.len() == 1) ||
+                    unwrappedIdx is Expr.Lit
+            return if (isSimpleIdx) {
+                "$baseAtom.set($normIdx, $baseAtom.get($normIdx) $opStr $safeRhs)"
+            } else {
+                "run { val vecIdx = $normIdx; $baseAtom.set(vecIdx, $baseAtom.get(vecIdx) $opStr $safeRhs) }"
+            }
+        }
+    }
     val rightOperand = expr.right
     val savedKind = currentExpectedNumericKind
     fun inferAliasedExprNumericKind(operand: Expr): NumericKind? {
@@ -896,6 +935,22 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             if (rangeExpr != null) {
                 val base = renderExpr(place.expr, indent, selfTypeName)
                 val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (isMutableVecExpr(place.expr, base, selfTypeName)) {
+                    val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    if (start == null && end == null) {
+                        return "$baseAtom.asSlice()"
+                    }
+                    val fromIdx = start ?: "0"
+                    val toIdx =
+                        when {
+                            end == null -> "$baseAtom.len()"
+                            rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                            else -> end
+                        }
+                    return "$baseAtom.asSlice().subList($fromIdx, $toIdx)"
+                }
                 if (base in currentMutableListLocals ||
                     baseTy?.startsWith("MutableList<") == true ||
                     baseTy?.startsWith("ArrayList<") == true
@@ -1197,6 +1252,40 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         } else {
             leftExpr
         }
+    val targetLeftIndex =
+        if (!isDerefAssign) {
+            (unwrapParenOrGroupExpr(targetLeftExpr) as? Expr.Index)?.takeIf { it.index !is Expr.Range }
+        } else {
+            null
+        }
+    if (targetLeftIndex != null) {
+        val vecBase = renderExpr(targetLeftIndex.expr, indent, selfTypeName)
+        if (isMutableVecExpr(targetLeftIndex.expr, vecBase, selfTypeName)) {
+            val baseAtom = if (isAtomicPostfixReceiver(targetLeftIndex.expr, vecBase)) vecBase else "($vecBase)"
+            val elemTy = inferExprRenderedType(targetLeftIndex.expr, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            val prevParseTarget = currentExpectedParseTargetType
+            currentExpectedParseTargetType = elemTy
+            val elemKind = elemTy?.let(::resolveNumericKind)
+            val rightVal =
+                try {
+                    if (elemKind != null) {
+                        renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                } finally {
+                    currentExpectedParseTargetType = prevParseTarget
+                }
+            val rawIdx = renderExpr(targetLeftIndex.index, indent, selfTypeName)
+            val normIdx =
+                if (inferExprNumericKind(targetLeftIndex.index, selfTypeName).let { it != null && it != NumericKind.I32 }) {
+                    normalizeArrayLengthToIntExpr(rawIdx, targetLeftIndex.index, selfTypeName)
+                } else {
+                    rawIdx
+                }
+            return "$baseAtom.set($normIdx, $rightVal)"
+        }
+    }
     val left = renderExpr(targetLeftExpr, indent, selfTypeName)
     val leftTargetTy = currentTypedLocals[left] ?: inferExprRenderedType(targetLeftExpr, selfTypeName)
     val isMutRefDeref =

@@ -119,7 +119,7 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.rules")).text
-        assertContains(kt, "MutableMap<String, List<UByte>>")
+        assertContains(kt, "MutableMap<String, Vec<UByte, Global>>")
         assertContains(kt, "OnceCell<Int>")
         assertContains(kt, "MaybeUninit<ULong>")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.isNull")
@@ -165,9 +165,9 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.wave2")).text
-        assertContains(kt, "ArrayList(4)")
+        assertContains(kt, "Vec.withCapacity(4)")
         assertContains(kt, "val boxed = 7")
-        assertContains(kt, "items.add(boxed)")
+        assertContains(kt, "items.push(boxed)")
         assertContains(kt, "val cow: String = text")
         assertContains(kt, ".takeIf { it.startsWith(\"pre_\") }?.removePrefix(\"pre_\")")
         assertContains(kt, "(stripped).let { }")
@@ -175,7 +175,7 @@ class YamlRuleEngineTest {
         assertContains(kt, "1.1920929E-7f")
         assertContains(kt, "32u")
         assertContains(kt, "opt?.let({ v -> v + 1 }) ?: 0")
-        assertContains(kt, "minOf(mapped, items.size)")
+        assertContains(kt, "minOf(mapped, items.len())")
     }
 
     @Test
@@ -235,7 +235,7 @@ class YamlRuleEngineTest {
                     when (srcFile.name) {
                         "type-and-method-patterns.yml" ->
                             original.replace(
-                                "replace: \"ArrayList({arg0})\"",
+                                "replace: \"Vec.withCapacity{turbofish}({arg0I32})\"",
                                 "replace: \"CustomVecPool.allocate({arg0})\"",
                             )
                         "paths-consts-and-c-abi.yml" ->
@@ -290,7 +290,7 @@ class YamlRuleEngineTest {
 
             val restoredDefault = renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.restored")).text
             assertContains(restoredDefault, "error(\"unsupported\")")
-            assertContains(restoredDefault, "ArrayList(16)")
+            assertContains(restoredDefault, "Vec.withCapacity(16)")
             assertContains(restoredDefault, "6.283185307179586")
         } finally {
             cleanupCustomDir()

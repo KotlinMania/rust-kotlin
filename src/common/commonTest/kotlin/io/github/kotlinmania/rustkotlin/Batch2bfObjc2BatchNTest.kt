@@ -288,9 +288,9 @@ class Batch2bfObjc2BatchNTest {
         assertContains(rcKt, "fromIteratorFromIterRetainedU(")
 
         val iterKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/itermod/IterMod.kt")
-        assertContains(iterKt, "run<Result<MutableList<UByte>, ParseError>>")
-        assertContains(iterKt, "is Result.Ok -> collectAcc.add(collectItem.okValue())")
-        assertContains(iterKt, "is Result.Err -> return@run Result.Err<MutableList<UByte>, ParseError>(collectItem.errValue())")
+        assertContains(iterKt, "run<Result<Vec<UByte, Global>, ParseError>>")
+        assertContains(iterKt, "is Result.Ok -> collectAcc.push(collectItem.okValue())")
+        assertContains(iterKt, "is Result.Err -> return@run Result.Err<Vec<UByte, Global>, ParseError>(collectItem.errValue())")
     }
 
     @Test
@@ -426,7 +426,7 @@ class Batch2bfObjc2BatchNTest {
         assertFalse(retainedKt.contains("Retained.newNonnull<Any?>"), retainedKt)
 
         val methodIterKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/methoditer/MethodIter.kt")
-        assertContains(methodIterKt, "run<Result<MutableList<Pair<EncodingBox, Int?>>, EncodingParseError>>")
+        assertContains(methodIterKt, "run<Result<Vec<Pair<EncodingBox, Int?>, Global>, EncodingParseError>>")
 
         val hashKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/hashmod/HashMod.kt")
         assertContains(hashKt, "import io.github.kotlinmania.rustlang.core.hash.hash")

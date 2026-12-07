@@ -166,7 +166,7 @@ class BatchTransliterationDefectsTest {
                     ),
                 ).text
             assertContains(kt, "public val CURRENT_TARGET: String = \"\"")
-            assertContains(kt, "public val STDLIB_SYMBOLS: List<UByte> = byteArrayOf()")
+            assertContains(kt, "public val STDLIB_SYMBOLS: List<UByte> = emptyList()")
             assertContains(kt, "public val BANNER: String = \"banner-ok\"")
             assertContains(kt, "\"2.0.16\"")
             assertContains(kt, "\"assert_cmd\"")

@@ -60,7 +60,7 @@ kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort
 kotlinStdlibShadowedImportsExtra:
   - "String Unit Nothing Any Result Iterator Iterable Comparable"
   - "List MutableList Map MutableMap Set MutableSet Pair Triple"
-  - "Vec Box HashMap BTreeMap HashSet BTreeSet"
+  - "Box HashMap BTreeMap HashSet BTreeSet"
 
 forwardDeserializeKeys:
   - "bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string"

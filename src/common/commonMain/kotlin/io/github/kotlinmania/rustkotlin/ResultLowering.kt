@@ -474,8 +474,56 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
     val rawRhs = renderEqualitySide(right, rightKind, rightSomeArg, leftType, leftKind, leftOptElemKind)
     val cleanLeftType = leftType?.removeSuffix("?")?.trim()
     val cleanRightType = rightType?.removeSuffix("?")?.trim()
-    val lhs = rewriteEmptyListEqualitySide(rawLhs, cleanRightType)
-    val rhs = rewriteEmptyListEqualitySide(rawRhs, cleanLeftType)
+    val effectiveLeftType =
+        if (rawLhs.endsWith(".deref()") && cleanLeftType != null) {
+            resolveDirectDerefTarget(cleanLeftType)?.removeSuffix("?")?.trim() ?: cleanLeftType
+        } else {
+            cleanLeftType
+        }
+    val effectiveRightType =
+        if (rawRhs.endsWith(".deref()") && cleanRightType != null) {
+            resolveDirectDerefTarget(cleanRightType)?.removeSuffix("?")?.trim() ?: cleanRightType
+        } else {
+            cleanRightType
+        }
+    val rawRewrittenLhs = rewriteEmptyListEqualitySide(rawLhs, effectiveRightType)
+    val rawRewrittenRhs = rewriteEmptyListEqualitySide(rawRhs, effectiveLeftType)
+    val leftIsStdVec = effectiveLeftType?.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
+    val rightIsStdVec = effectiveRightType?.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
+    val leftIsListLike =
+        cleanLeftType?.asKotlinRenderedType()?.simpleName in setOf("List", "MutableList") ||
+            rawRewrittenLhs.startsWith("listOf(") ||
+            rawRewrittenLhs.startsWith("emptyList<") ||
+            rawRewrittenLhs == "emptyList()"
+    val rightIsListLike =
+        cleanRightType?.asKotlinRenderedType()?.simpleName in setOf("List", "MutableList") ||
+            rawRewrittenRhs.startsWith("listOf(") ||
+            rawRewrittenRhs.startsWith("emptyList<") ||
+            rawRewrittenRhs == "emptyList()"
+    val lhs =
+        if (leftIsStdVec && rightIsListLike) {
+            val atom =
+                if (rawRewrittenLhs.endsWith(".deref()") || isAtomicPostfixReceiver(left, rawRewrittenLhs)) {
+                    rawRewrittenLhs
+                } else {
+                    "($rawRewrittenLhs)"
+                }
+            "$atom.asSlice()"
+        } else {
+            rawRewrittenLhs
+        }
+    val rhs =
+        if (rightIsStdVec && leftIsListLike) {
+            val atom =
+                if (rawRewrittenRhs.endsWith(".deref()") || isAtomicPostfixReceiver(right, rawRewrittenRhs)) {
+                    rawRewrittenRhs
+                } else {
+                    "($rawRewrittenRhs)"
+                }
+            "$atom.asSlice()"
+        } else {
+            rawRewrittenRhs
+        }
     if (cleanLeftType != null && cleanLeftType == cleanRightType && cleanLeftType in PRIMITIVE_ARRAY_TYPES) {
         val eq = "($lhs).contentEquals($rhs)"
         return if (negate) "!$eq" else eq
@@ -495,13 +543,20 @@ internal fun rewriteEmptyListEqualitySide(
     peerRenderedType: String?,
 ): String {
     if (renderedSide != "listOf()") return renderedSide
-    val elemTy =
+    val parsedPeer =
         peerRenderedType
             ?.removeSuffix("?")
             ?.trim()
             .asKotlinRenderedType()
-            ?.singleArgOf("List", "MutableList")
-            ?.takeIf { it != "*" }
+    val elemTy =
+        (
+            parsedPeer?.singleArgOf("List", "MutableList")
+                ?: parsedPeer
+                    ?.takeIf { it.simpleName == "Vec" && it.typeArgs.isNotEmpty() }
+                    ?.typeArgs
+                    ?.first()
+                    ?.trim()
+        )?.takeIf { it != "*" }
             ?: return renderedSide
     return "emptyList<$elemTy>()"
 }
