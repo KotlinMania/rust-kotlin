@@ -193,7 +193,9 @@ private object ControlAndHintIntrinsicFamilyRule : CoreIntrinsicFamilyRule() {
         if (ctx.canonicalName == "black_box") {
             val arg0 = ctx.renderedArgs.firstOrNull() ?: return "Unit"
             val kind = ctx.callArgsList.firstOrNull()?.let { ctx.emitter.inferExprNumericKind(it, ctx.selfTypeName) }
-            return if (kind == NumericKind.U64) ctx.callIntr("kmBlackBoxU64", arg0) else arg0
+            if (kind == NumericKind.U64) return ctx.callIntr("kmBlackBoxU64", arg0)
+            CoreIntrinsicLowering.registerCoreImport(ctx.emitter, "${ctx.coreNs}.hint.blackBox")
+            return "blackBox($arg0)"
         }
         val rule = rulesByName[ctx.canonicalName] ?: return null
         val callAction = rule.callAction ?: return null
@@ -1458,7 +1460,10 @@ public object CoreIntrinsicLowering {
                     registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.intrinsics.kmBlackBoxU64")
                     "kmBlackBoxU64(($argRendered).toULong()).toLong()"
                 }
-                else -> argRendered
+                else -> {
+                    registerCoreImport(emitter, "${resolveCoreNamespace(emitter.headerContext)}.hint.blackBox")
+                    "blackBox($argRendered)"
+                }
             }
         }
         return null

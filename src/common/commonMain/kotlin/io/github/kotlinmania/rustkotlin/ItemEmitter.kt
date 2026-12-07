@@ -675,7 +675,14 @@ internal fun KotlinJ2KEmitter.renderItemFn(
     scopeSignatures: MutableMap<String, Int>,
     isLocalItem: Boolean = false,
 ): String {
-    val vis = if (isLocalItem) "" else renderVisibility(item.vis)
+    val isTest = !isLocalItem && hasTestAttribute(item.attrs)
+    val vis =
+        when {
+            isLocalItem -> ""
+            isTest -> "public "
+            item.vis is Visibility.Inherited -> "internal "
+            else -> renderVisibility(item.vis)
+        }
     return withFunctionRenderScope(sig = item.sig, selfTypeName = null) {
         val sigHeader =
             renderFunctionSignature(
@@ -691,7 +698,6 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         val sb = StringBuilder()
         sb.append(renderLeadingTrivia(item, indent))
         sb.append(renderKDocFromAttributes(item.attrs, indent))
-        val isTest = !isLocalItem && hasTestAttribute(item.attrs)
         if (isTest) sb.append(indent).append("@kotlin.test.Test\n")
         sb.append(indent).append(sigHeader)
         val fnBlock = item.block

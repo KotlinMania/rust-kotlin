@@ -579,8 +579,8 @@ class CandleSiblingTranspilerFixesTest {
         assertContains(inlineKt, "import io.github.kotlinmania.quickcheck.Arbitrary")
         assertContains(inlineKt, "import io.github.kotlinmania.rand.random")
         assertContains(inlineKt, "public open class Wi128<T>")
-        assertContains(inlineKt, "public fun qcSized(")
-        assertContains(inlineKt, "public fun randBytes(): UInt")
+        assertContains(inlineKt, "internal fun qcSized(")
+        assertContains(inlineKt, "internal fun randBytes(): UInt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(inlineKt, "batchAInlineFixes")
     }
 }

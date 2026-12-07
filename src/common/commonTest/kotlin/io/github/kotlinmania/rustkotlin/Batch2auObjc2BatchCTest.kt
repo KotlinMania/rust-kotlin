@@ -152,8 +152,8 @@ class Batch2auObjc2BatchCTest {
         assertContains(inlineKt, "ops.deref().asSlice() == expected")
         assertContains(inlineKt, "ops.deref().clear()")
         assertContains(inlineKt, "OPERATIONS.lock().deref().push(Operation.DropIvar)")
-        assertContains(inlineKt, "public fun retBool(): Bool")
-        assertContains(inlineKt, "public fun retPtr(): MutPtr")
+        assertContains(inlineKt, "internal fun retBool(): Bool")
+        assertContains(inlineKt, "internal fun retPtr(): MutPtr")
         assertFalse(inlineKt.contains("Unresolved") && inlineKt.contains("SubclassingType"))
     }
 

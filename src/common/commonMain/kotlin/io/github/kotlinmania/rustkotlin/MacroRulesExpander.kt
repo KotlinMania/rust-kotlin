@@ -169,6 +169,112 @@ internal fun cfgAttrPreferenceScore(attrs: List<Attribute>): Int {
     return 0
 }
 
+private class InlineAsmMacroDetector : Visit() {
+    var foundAsm: Boolean = false
+
+    override fun visitMacro(m: Macro) {
+        val leaf = m.path.lastIdentText()?.removePrefix("r#")
+        if (leaf == "asm" || leaf == "global_asm" || leaf == "naked_asm") {
+            foundAsm = true
+            return
+        }
+        super.visitMacro(m)
+    }
+}
+
+private fun blockContainsInlineAsm(block: Block): Boolean =
+    InlineAsmMacroDetector().also { it.visitBlock(block) }.foundAsm
+
+private fun cfgTokensContainPositiveTargetArch(trees: List<TokenTree>): Boolean {
+    val cursor = RustTokenCursor(trees)
+    if (cursor.size == 2) {
+        val fnIdent = cursor.cleanIdentAt(0)
+        val grp = cursor.groupAt(1, Delimiter.Parenthesis)
+        if (fnIdent != null && grp != null) {
+            val clauses = RustTokenCursor(grp.stream().clone().toList()).splitByTopLevelPunct(',')
+            return when (fnIdent) {
+                "not" -> false
+                "all", "any" -> clauses.any(::cfgTokensContainPositiveTargetArch)
+                else -> false
+            }
+        }
+    }
+    if (cursor.size >= 3 && cursor.punctCharAt(cursor.size - 2) == '=') {
+        return cursor.cleanIdentAt(0) == "target_arch"
+    }
+    return false
+}
+
+private fun attrsHaveCfgPredicate(attrs: List<Attribute>): Boolean =
+    attrs.any { attr ->
+        val meta = attr.meta
+        meta is Meta.List && meta.path.isIdent("cfg")
+    }
+
+private fun attrsHavePositiveTargetArchCfg(attrs: List<Attribute>): Boolean =
+    attrs.any { attr ->
+        val meta = attr.meta
+        meta is Meta.List && meta.path.isIdent("cfg") && cfgTokensContainPositiveTargetArch(meta.tokens.clone().toList())
+    }
+
+private fun portableCfgFnPreferenceScore(
+    attrs: List<Attribute>,
+    block: Block,
+): Int {
+    var score = cfgAttrPreferenceScore(attrs)
+    if (TranslationSession.cfgTargetProfile.targetArch == null) {
+        if (blockContainsInlineAsm(block)) {
+            score -= 10
+        }
+        if (!attrsHavePositiveTargetArchCfg(attrs)) {
+            score += 5
+        }
+    }
+    return score
+}
+
+private fun <N> pruneNonPreferredCfgFnSiblings(
+    nodes: List<N>,
+    fnNameOf: (N) -> String?,
+    attrsOf: (N) -> List<Attribute>,
+    blockOf: (N) -> Block?,
+): List<N> {
+    if (nodes.size < 2 || TranslationSession.cfgTargetProfile.targetArch != null) return nodes
+    val groupsByName = linkedMapOf<String, MutableList<Int>>()
+    for ((idx, node) in nodes.withIndex()) {
+        val name = fnNameOf(node) ?: continue
+        val attrs = attrsOf(node)
+        if (isDocOnlyCfgAttribute(attrs)) continue
+        groupsByName.getOrPut(name) { mutableListOf() } += idx
+    }
+    val droppedIndices = linkedSetOf<Int>()
+    for ((_, group) in groupsByName) {
+        if (group.size < 2) continue
+        if (group.count { attrsHaveCfgPredicate(attrsOf(nodes[it])) } < 2) continue
+        val scored =
+            group.map { idx ->
+                val node = nodes[idx]
+                val block = blockOf(node)
+                val score =
+                    if (block != null) {
+                        portableCfgFnPreferenceScore(attrsOf(node), block)
+                    } else {
+                        cfgAttrPreferenceScore(attrsOf(node))
+                    }
+                idx to score
+            }
+        val bestScore = scored.maxOf { it.second }
+        val minScore = scored.minOf { it.second }
+        if (bestScore <= minScore) continue
+        val winnerIdx = scored.first { it.second == bestScore }.first
+        for (idx in group) {
+            if (idx != winnerIdx) droppedIndices += idx
+        }
+    }
+    if (droppedIndices.isEmpty()) return nodes
+    return nodes.filterIndexed { idx, _ -> idx !in droppedIndices }
+}
+
 internal val UNSUPPORTED_RUST_TARGET_OS =
     wordSet(
         "hermit motor solid_asp3 teeos uefi vexos xous zkvm l4re nuttx psp psx trusty vita vxworks",
@@ -1271,7 +1377,12 @@ internal class MacroRulesFileExpander(
             }
             result.add(foldItem(item))
         }
-        return result
+        return pruneNonPreferredCfgFnSiblings(
+            nodes = result,
+            fnNameOf = { (it as? Item.Fn)?.sig?.ident?.toString()?.removePrefix("r#") },
+            attrsOf = { it.attributes },
+            blockOf = { (it as? Item.Fn)?.block },
+        )
     }
 
     private fun expandAndFoldImplItemList(items: List<ImplItem>, depth: Int): List<ImplItem> {
@@ -1325,7 +1436,12 @@ internal class MacroRulesFileExpander(
             }
             result.add(foldImplItem(item))
         }
-        return result
+        return pruneNonPreferredCfgFnSiblings(
+            nodes = result,
+            fnNameOf = { (it as? ImplItem.Fn)?.sig?.ident?.toString()?.removePrefix("r#") },
+            attrsOf = { (it as? ImplItem.Fn)?.attrs.orEmpty() },
+            blockOf = { (it as? ImplItem.Fn)?.block },
+        )
     }
 
     private fun <N> propagateOuterAttrs(
