@@ -570,4 +570,204 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
         assertTrue(inlineTestKt != null, "Expected inline test translation")
         assertContains(inlineTestKt, "import io.github.kotlinmania.digest.array.AsArrayMut")
     }
+
+    @Test
+    fun multiCrateWorkspaceMembersResolveAsSelfCrateAndFeaturePartitionedIoVisibleToLibRs() {
+        val root = KmPath("build/test-scratch/cargo-c3c-regressions")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            // 1. Multi-crate Cargo workspace (ab_glyph shape): member path deps become selfCrateAliases
+            val abRepo = KmPath(root, "ws/ab-glyph-kotlin")
+            writeFile(KmPath(abRepo, "settings.gradle.kts"), "rootProject.name = \"ab-glyph-kotlin\"\n")
+            writeFile(
+                KmPath(abRepo, "gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=ab-glyph-kotlin
+                project.version=0.1.0
+                project.namespace=io.github.kotlinmania.abglyph
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/Cargo.toml"),
+                """
+                [workspace]
+                members = ["rasterizer", "glyph", "dev"]
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/rasterizer/Cargo.toml"),
+                """
+                [package]
+                name = "ab_glyph_rasterizer"
+                version = "0.1.0"
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/rasterizer/src/raster.rs"),
+                """
+                pub struct Rasterizer;
+                impl Rasterizer {
+                    pub fn new() -> Self {
+                        Self
+                    }
+                }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/rasterizer/tests/issues.rs"),
+                """
+                use ab_glyph_rasterizer::*;
+
+                #[test]
+                fn smoke_rasterizer() {
+                    let _r = Rasterizer::new();
+                }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/glyph/Cargo.toml"),
+                """
+                [package]
+                name = "ab_glyph"
+                version = "0.1.0"
+
+                [dependencies]
+                ab_glyph_rasterizer = { path = "../rasterizer" }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/glyph/src/font.rs"),
+                "pub trait Font {}\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/glyph/src/outlined.rs"),
+                """
+                use ab_glyph_rasterizer::Rasterizer;
+
+                pub fn make_rasterizer() -> Rasterizer {
+                    Rasterizer
+                }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/dev/Cargo.toml"),
+                """
+                [package]
+                name = "ab_glyph_dev"
+                version = "0.1.0"
+
+                [dependencies]
+                ab_glyph = { path = "../glyph" }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/dev/src/layout.rs"),
+                """
+                use ab_glyph::Font;
+
+                pub fn use_font<F: Font>(_f: &F) {}
+                """.trimIndent() + "\n",
+            )
+
+            val abReports = mutableListOf<String>()
+            runSingleFileCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        "--package",
+                        "io.github.kotlinmania.abglyph",
+                        KmPath(abRepo, "tmp/ab_glyph").toString(),
+                        "-o",
+                        abRepo.toString(),
+                    ),
+                report = { abReports += it },
+            )
+            val outlinedKt =
+                readKmFileText(
+                    KmPath(abRepo, "src/common/commonMain/kotlin/io/github/kotlinmania/abglyph/glyph/outlined/Outlined.kt"),
+                )
+            val layoutKt =
+                readKmFileText(
+                    KmPath(abRepo, "src/common/commonMain/kotlin/io/github/kotlinmania/abglyph/dev/layout/Layout.kt"),
+                )
+            val issuesKt =
+                readKmFileText(
+                    KmPath(abRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/abglyph/rasterizer/issues/Issues.kt"),
+                )
+            assertContains(outlinedKt, "import io.github.kotlinmania.abglyph.rasterizer.raster.Rasterizer")
+            assertFalse(outlinedKt.contains("abglyphrasterizer"), "Workspace member must not emit external abglyphrasterizer:\n$outlinedKt")
+            assertContains(layoutKt, "import io.github.kotlinmania.abglyph.glyph.font.Font")
+            assertFalse(layoutKt.contains("import io.github.kotlinmania.abglyph.Font\n"), "Must resolve subpackage Font:\n$layoutKt")
+            assertContains(issuesKt, "import io.github.kotlinmania.abglyph.rasterizer.raster.Rasterizer")
+            assertFalse(issuesKt.contains("abglyphrasterizer"), "Workspace member test must not emit external abglyphrasterizer:\n$issuesKt")
+            assertFalse(abReports.any { "unavailable external Rust crate 'ab_glyph" in it }, abReports.joinToString("\n"))
+
+            // 2. Feature-partitioned sibling module `src/io.rs` visible to `lib.rs` under `-o <projectRoot>`
+            val b3Repo = KmPath(root, "ws/blake3-demo-kotlin")
+            writeFile(KmPath(b3Repo, "settings.gradle.kts"), "rootProject.name = \"blake3-demo-kotlin\"\n")
+            writeFile(
+                KmPath(b3Repo, "gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=blake3-demo-kotlin
+                project.version=0.1.0
+                project.namespace=io.github.kotlinmania.blake3demo
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(b3Repo, "tmp/blake3_demo/Cargo.toml"),
+                """
+                [package]
+                name = "blake3_demo"
+                version = "0.1.0"
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(b3Repo, "tmp/blake3_demo/src/io.rs"),
+                """
+                pub fn copy_wide(x: usize) -> usize { x + 1 }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(b3Repo, "tmp/blake3_demo/src/lib.rs"),
+                """
+                #[cfg(feature = "std")]
+                mod io;
+
+                pub struct Hasher;
+
+                impl Hasher {
+                    pub fn update_reader(&mut self, x: usize) -> usize {
+                        io::copy_wide(x)
+                    }
+                }
+                """.trimIndent() + "\n",
+            )
+
+            runSingleFileCommand(
+                args =
+                    arrayOf(
+                        "-r",
+                        "--force",
+                        KmPath(b3Repo, "tmp/blake3_demo/src").toString(),
+                        "-o",
+                        b3Repo.toString(),
+                    ),
+                report = {},
+            )
+            val structsKt =
+                readKmFileText(
+                    KmPath(b3Repo, "src/common/commonMain/kotlin/io/github/kotlinmania/blake3demo/Blake3demoStructs.kt"),
+                )
+            assertContains(structsKt, "import io.github.kotlinmania.blake3demo.io.copyWide")
+            assertFalse(structsKt.contains("Io.copyWide"), "Must not emit unresolved Io.copyWide:\n$structsKt")
+            assertFalse(structsKt.contains("import io.github.kotlinmania.io.copyWide"), "Must not resolve external io:\n$structsKt")
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
+    }
 }

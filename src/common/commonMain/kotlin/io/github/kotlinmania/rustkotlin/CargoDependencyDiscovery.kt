@@ -37,6 +37,7 @@ public data class CargoDependencyDiscoveryResult(
     val crateNamespaces: Map<String, String> = emptyMap(),
     val missingCargoDeps: List<CargoDependencySpec> = emptyList(),
     val allAvailableByNamespace: Map<String, DiscoveredKotlinCrateArtifact> = emptyMap(),
+    val localWorkspaceCrateAliases: Set<String> = emptySet(),
 )
 
 public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
@@ -448,13 +449,41 @@ public fun discoverCargoDependenciesFromDisk(
     }
 
     val localWorkspaceCrates = linkedSetOf<String>()
+    val inBatchMemberKeys = linkedSetOf<String>()
+    val localWorkspaceCrateAliases = linkedSetOf<String>()
     val allDeps = linkedMapOf<String, CargoDependencySpec>()
+    val anchorDirNorm = startDir.toString().replace('\\', '/').trimEnd('/')
+    for ((tomlPath, info) in manifests) {
+        val tomlDirNorm =
+            tomlPath.parent
+                ?.toString()
+                ?.replace('\\', '/')
+                ?.trimEnd('/')
+                .orEmpty()
+        val isInBatchScope =
+            tomlDirNorm.isNotEmpty() &&
+                (
+                    tomlDirNorm == anchorDirNorm ||
+                        tomlDirNorm.startsWith("$anchorDirNorm/") ||
+                        anchorDirNorm.startsWith("$tomlDirNorm/")
+                )
+        info.packageName?.let { pkg ->
+            val keys = candidateLookupKeysForStem(pkg)
+            localWorkspaceCrates += keys
+            if (isInBatchScope) {
+                inBatchMemberKeys += keys
+                localWorkspaceCrateAliases += pkg.replace('-', '_')
+            }
+        }
+    }
     for ((_, info) in manifests) {
-        info.packageName?.let { localWorkspaceCrates += candidateLookupKeysForStem(it) }
         for (dep in info.dependencies) {
             if (dep.isLocalPathDep) {
                 localWorkspaceCrates += candidateLookupKeysForStem(dep.rustAlias)
                 localWorkspaceCrates += candidateLookupKeysForStem(dep.packageName)
+                if (candidateLookupKeysForStem(dep.packageName).any { it in inBatchMemberKeys }) {
+                    localWorkspaceCrateAliases += dep.rustAlias.replace('-', '_')
+                }
             }
             val prev = allDeps[dep.rustAlias]
             if (prev == null || (prev.section != CargoDepSection.MAIN && dep.section == CargoDepSection.MAIN)) {
@@ -501,6 +530,7 @@ public fun discoverCargoDependenciesFromDisk(
             crateNamespaces = crateNamespaces,
             missingCargoDeps = missingCargoDeps,
             allAvailableByNamespace = availableByNamespace,
+            localWorkspaceCrateAliases = localWorkspaceCrateAliases,
         )
     cargoDiscoveryCache[cacheKey] = result
     return result

@@ -1465,6 +1465,27 @@ private fun executeTranslate(
             initialPlans
         }
 
+    val batchSiblingSubpkgLeavesByRoot = linkedMapOf<String, MutableMap<String, String>>()
+    val batchSiblingFlatModulesByRoot = linkedMapOf<String, MutableSet<String>>()
+    for (plan in plannedEntries) {
+        val ent = plan.entry
+        val discRoot = ent.discoveryRoot ?: continue
+        val fileName = ent.inputPath.replace('\\', '/').substringAfterLast('/')
+        if (isRustModuleRootFileName(fileName)) continue
+        val rawStem = fileName.removeSuffix(".rs")
+        if (rawStem.isEmpty()) continue
+        val segs = computeEffectiveRelativePackageSegments(ent, appendLeafStemSubpackage, plan.sharedInlineFiles)
+        if (segs.isNotEmpty()) {
+            val subpkg = segs.joinToString(".")
+            batchSiblingSubpkgLeavesByRoot
+                .getOrPut(discRoot) { linkedMapOf() }
+                .putIfAbsentCompat(subpkg, rawStem)
+            if (segs.size == 1) {
+                batchSiblingFlatModulesByRoot.getOrPut(discRoot) { linkedSetOf() } += rawStem
+            }
+        }
+    }
+
     fun translateDiscoveredEntry(plan: PlannedEntryOutput) {
         val entry = plan.entry
         val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
@@ -1573,6 +1594,12 @@ private fun executeTranslate(
                 crateNamespaces = mergedCrateNamespaces,
             )
 
+        val mergedSubpkgRawLeafNames =
+            (metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty()) + crateMetadata.subpackageRawLeafNames
+        val mergedFlatFileModules =
+            (inferredHeader.crateFlatFileModules + metadataRoot?.let { batchSiblingFlatModulesByRoot[it] }.orEmpty()).distinct()
+        val mergedSelfCrateAliases = crateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases
+
         val headerContext =
             FileHeaderContext(
                 portLintSourcePath = if (isModRoot) null else inferredHeader.portLintSourcePath,
@@ -1585,10 +1612,10 @@ private fun executeTranslate(
                 portLintDirective = entryDirective,
                 crateMacroSources = inferredHeader.crateMacroSources,
                 crateExportedMacroSources = inferredHeader.crateExportedMacroSources,
-                crateFlatFileModules = inferredHeader.crateFlatFileModules,
+                crateFlatFileModules = mergedFlatFileModules,
                 rawAbiMode = rawAbiMode,
                 finalClasses = finalStructs,
-                selfCrateAliases = crateMetadata.selfCrateAliases,
+                selfCrateAliases = mergedSelfCrateAliases,
                 includedSubdirModuleMap = crateMetadata.includedSubdirModuleMap,
                 rootSelfDirModuleAliases = crateMetadata.rootSelfDirModuleAliases,
                 rootExternalModuleReexports = crateMetadata.rootExternalModuleReexports,
@@ -1599,7 +1626,7 @@ private fun executeTranslate(
                 crateStructFieldTypes = crateMetadata.structFieldTypes,
                 crateFnReturnTypes = crateMetadata.fnReturnTypes,
                 crateSymbolSubpackages = crateMetadata.symbolSubpackages,
-                crateSubpackageRawLeafNames = crateMetadata.subpackageRawLeafNames,
+                crateSubpackageRawLeafNames = mergedSubpkgRawLeafNames,
                 crateValueParamPackTemplates = crateMetadata.valueParamPackTemplates,
                 crateValueReturnUnpackTemplates = crateMetadata.valueReturnUnpackTemplates,
                 crateFnPtrInvokeTemplates = crateMetadata.fnPtrInvokeTemplates,
