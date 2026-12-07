@@ -161,6 +161,7 @@ internal fun selectSplitCandidateInlineModsForFile(file: File): List<Item.Mod> {
                 !itemHasDocOnlyCfg(modItem) &&
                 !hasCfgTestModAttribute(modItem.attrs) &&
                 !isSealedMarkerInlineMod(modItem) &&
+                !isRustCompilerSymbolRegistrationModule(modItem) &&
                 modItem.ident.toString().removePrefix("r#") !in setOf("tests", "test")
         }
     if (candidates.isEmpty()) return emptyList()
@@ -529,13 +530,20 @@ internal fun translateModuleRootIntoFocusedChunks(
     source: String,
     modulePascalName: String,
     headerContext: FileHeaderContext,
+    cfgModuleEmission: CfgModuleEmission? = null,
 ): List<ModuleRootChunkTranslation> =
     TranslationSessionGuard.withHeaderContext(headerContext, preserveSharedModuleFile = true) { sessionAllowStdlibDestructors ->
         val recognized = recognizeRust(source)
         if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext emptyList()
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = sessionAllowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
+        val module =
+            if (cfgModuleEmission is CfgModuleEmission.Common) {
+                recognized.file.copy(items = cfgModuleEmission.dispatcher.commonItems(recognized.file))
+            } else {
+                recognized.file
+            }
+        val macroExpansion = expandFileMacroRules(module, headerContext)
         val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (TranslationSession.sourceLayoutFile == null) TranslationSession.sourceLayoutFile = expandedFile
 
@@ -549,7 +557,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                     else -> true
                 }
             }
-        if (substantiveItems.isEmpty()) {
+        if (substantiveItems.isEmpty() && cfgModuleEmission == null) {
             return@withHeaderContext emptyList()
         }
 
@@ -635,7 +643,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                 portLintSourcePath = null,
                 portLintDirective = "none",
                 isModuleRootSource = true,
-                moduleDeclaredTypeNames = fullInspector.declaredTypeNames.toSet(),
+                moduleDeclaredTypeNames = fullInspector.declaredTypeNames + cfgModuleEmission?.dispatcher?.typeNames.orEmpty(),
             )
         val sharedDeclaredTypeNames = fullInspector.declaredTypeNames.toMutableSet()
         val sharedSamNamesByShape = linkedMapOf<String, String>()
@@ -682,11 +690,18 @@ internal fun translateModuleRootIntoFocusedChunks(
                 sharedSamNamesByShape = if (includeSharedState) sharedSamNamesByShape else null,
                 sharedSamDefaultsByName = if (includeSharedState) sharedSamDefaultsByName else null,
                 sharedSamFnPtrByName = if (includeSharedState) sharedSamFnPtrByName else null,
+                cfgModuleEmission = cfgModuleEmission,
             )
         }
 
         val emittedChunks = mutableListOf<ModuleRootChunkTranslation>()
-        for ((chunkFileName, chunkItems) in plannedChunks) {
+        val chunks =
+            if (cfgModuleEmission != null) {
+                listOf("${modulePascalName}Functions.kt" to substantiveItems)
+            } else {
+                plannedChunks
+            }
+        for ((chunkFileName, chunkItems) in chunks) {
             val emitter = buildChunkEmitter(chunkFileName, chunkItems, includeSharedState = true)
             latestEmitter = emitter
             val text = emitter.emitFile()

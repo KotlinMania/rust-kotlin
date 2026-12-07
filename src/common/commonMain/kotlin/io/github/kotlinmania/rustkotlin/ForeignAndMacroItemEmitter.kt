@@ -1,6 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
+import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericParam
@@ -11,6 +12,7 @@ import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
+import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.span
 
 internal fun KotlinJ2KEmitter.allocateTopLevelTestSuiteClassName(
@@ -56,7 +58,7 @@ internal fun KotlinJ2KEmitter.renderItemMod(
     isLocalItem: Boolean = false,
 ): String {
     val content = item.content as? ModContent.Inline ?: return ""
-    if (isSealedMarkerInlineMod(item)) {
+    if (isSealedMarkerInlineMod(item) || isRustCompilerSymbolRegistrationModule(item)) {
         return ""
     }
     val modRawName = item.ident.toString().removePrefix("r#")
@@ -127,6 +129,17 @@ internal fun KotlinJ2KEmitter.renderItemMod(
     }
 }
 
+internal fun isRustCompilerSymbolRegistrationModule(item: Item.Mod): Boolean {
+    val content = item.content as? ModContent.Inline ?: return false
+    val declarations = content.items.filterNot { it is Item.Use }
+    return declarations.isNotEmpty() && declarations.all { declaration ->
+        declaration is Item.ForeignMod && declaration.items.isNotEmpty() && declaration.items.all { foreign ->
+            foreign is ForeignItem.Fn && foreign.vis is Visibility.Inherited &&
+                foreign.attrs.any { it.path().isIdent("rustc_canonical_symbol") }
+        }
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderItemMacro(
     item: Item.Macro,
     indent: String,
@@ -177,20 +190,27 @@ internal fun KotlinJ2KEmitter.renderWindowsLinkMacro(item: Item.Macro, indent: S
         } finally {
             scopeBuilder.exitDef()
         } ?: return ""
-    val retSynType = extractReturnSynType(foreignFn.sig.output)
-    ffiCollector.recordForeignFunction(
-        visibilityPrefix = "public ",
-        kotlinName = fnName,
-        rawRustName = exportedSymbol,
-        attrs = item.attrs + foreignFn.attrs,
-        params = interopParams,
-        kotlinReturnType = retRendered,
-        returnSynType = retSynType,
-        isVariadic = foreignFn.sig.variadic != null,
-        returnDefaultExpr = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered),
-        dllName = parsed.dllName,
+    return ForeignFnEmissionStrategy.emit(
+        ForeignFnRenderContext(
+            emitter = this,
+            foreign = foreignFn,
+            vis = "public ",
+            rawFnName = exportedSymbol,
+            fnName = fnName,
+            sig = sig,
+            retRendered = retRendered,
+            retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered),
+            interopParams = interopParams,
+            fnTrivia = trivia,
+            doc = doc,
+            indent = indent,
+            isLocalItem = false,
+            modLinkSpec = null,
+            isSystemAbi = false,
+            attrs = item.attrs + foreignFn.attrs,
+            dllName = parsed.dllName,
+        ),
     )
-    return "$trivia$doc$indent$sig"
 }
 
 internal fun KotlinJ2KEmitter.renderImplOrTraitMacroMembers(
@@ -332,6 +352,8 @@ internal data class ForeignFnRenderContext(
     val isLocalItem: Boolean,
     val modLinkSpec: ForeignLinkSpec?,
     val isSystemAbi: Boolean,
+    val attrs: List<Attribute> = foreign.attrs,
+    val dllName: String? = null,
 )
 
 internal sealed class ForeignFnEmissionStrategy {
@@ -342,6 +364,7 @@ internal sealed class ForeignFnEmissionStrategy {
             wordSet("__rust_no_alloc_shim_is_unstable __rust_no_alloc_shim_is_unstable_v2")
 
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
+            if (ctx.dllName != null) return null
             val pNames = ctx.interopParams.map { it.kotlinName }
             val shimExpr =
                 when {
@@ -368,11 +391,11 @@ internal sealed class ForeignFnEmissionStrategy {
         }
     }
 
-    object HoistedLocalExtern : ForeignFnEmissionStrategy() {
+    object HoistedExtern : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
-            if (!ctx.isLocalItem) return null
             val emitter = ctx.emitter
             val collector = emitter.ffiCollector
+            if (!ctx.isLocalItem && collector.emitsExpectDeclarations) return null
             val hoistedName =
                 collector.allocateHoistedExpectName(
                     enclosingFnKotlinName = emitter.currentEnclosingFunctionName,
@@ -384,29 +407,31 @@ internal sealed class ForeignFnEmissionStrategy {
                 visibilityPrefix = "internal ",
                 kotlinName = hoistedName,
                 rawRustName = ctx.rawFnName,
-                attrs = ctx.foreign.attrs,
+                attrs = ctx.attrs,
                 params = ctx.interopParams,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
+                dllName = ctx.dllName,
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
             )
-            val hoistedExpectDecl =
-                "internal " +
+            if (collector.emitsExpectDeclarations) {
+                val hoistedSig =
                     ctx.sig
                         .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $hoistedName(")
                         .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
-            collector.recordHoistedExpectDeclaration(hoistedExpectDecl)
-            val localSig = ctx.sig.replaceFirst("expect fun ", "fun ")
+                collector.recordHoistedExpectDeclaration("internal $hoistedSig")
+            }
+            val wrapperSig = ctx.sig.replaceFirst("expect fun ", "fun ")
             val callArgs =
                 buildList {
                     for (p in ctx.interopParams) add(p.kotlinName)
                     if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
                 }.joinToString(", ")
-            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$localSig = $hoistedName($callArgs)"
+            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$wrapperSig = $hoistedName($callArgs)"
         }
     }
 
@@ -417,12 +442,13 @@ internal sealed class ForeignFnEmissionStrategy {
                 visibilityPrefix = ctx.vis,
                 kotlinName = ctx.fnName,
                 rawRustName = ctx.rawFnName,
-                attrs = ctx.foreign.attrs,
+                attrs = ctx.attrs,
                 params = ctx.interopParams,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retType,
                 isVariadic = ctx.foreign.sig.variadic != null,
                 returnDefaultExpr = ctx.retDefault,
+                dllName = ctx.dllName,
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
@@ -433,7 +459,7 @@ internal sealed class ForeignFnEmissionStrategy {
 
     companion object {
         private val STRATEGIES: List<ForeignFnEmissionStrategy> =
-            listOf(RustAllocShim, HoistedLocalExtern, CollectedExtern)
+            listOf(RustAllocShim, HoistedExtern, CollectedExtern)
 
         fun emit(ctx: ForeignFnRenderContext): String =
             STRATEGIES.firstNotNullOf { it.tryRender(ctx) }
@@ -557,7 +583,7 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
         rawIdent == "__rust_no_alloc_shim_is_unstable" || rawIdent == "__rust_no_alloc_shim_is_unstable_v2"
     return when {
         isUnstableAllocMarker -> "$stTrivia$doc$indent$vis$kw $name: $ty = $defaultExpr"
-        isLocalItem -> {
+        isLocalItem || !ffiCollector.emitsExpectDeclarations -> {
             val hoistedName =
                 ffiCollector.allocateHoistedExpectName(
                     enclosingFnKotlinName = currentEnclosingFunctionName,
@@ -575,11 +601,18 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 defaultExpr = defaultExpr,
             )
             ffiCollector.recordHoistedExpectDeclaration("internal expect $kw $hoistedName: $ty")
-            if (isMut) {
-                inspector.declaredConstNames[rawIdent] = hoistedName
-                ""
-            } else {
-                "$stTrivia$doc${indent}val $name: $ty = $hoistedName"
+            when {
+                !isLocalItem ->
+                    buildString {
+                        appendLine("$stTrivia$doc$indent$vis$kw $name: $ty")
+                        append("$indent    get() = $hoistedName")
+                        if (isMut) append("\n$indent    set(value) { $hoistedName = value }")
+                    }
+                isMut -> {
+                    inspector.declaredConstNames[rawIdent] = hoistedName
+                    ""
+                }
+                else -> "$stTrivia$doc${indent}val $name: $ty = $hoistedName"
             }
         }
         else -> {

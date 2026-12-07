@@ -974,6 +974,7 @@ internal class DeclarativeCalleePatternRule(
     val maxArity: Int?,
     val calleeGuard: String?,
     val unlessDeclaredTypes: Set<String>,
+    val unlessCrateTypes: Set<String>,
     val unlessDeclaredTopFns: Set<String>,
     val unlessTopSignatures: Set<String>,
     val action: DeclarativeReplacementAction,
@@ -985,6 +986,7 @@ internal class DeclarativeCalleePatternRule(
         declaredTypeNames: Set<String>,
         declaredTopLevelFnRawNames: Set<String>,
         topLevelSignatureCounts: Map<String, Int>,
+        crateDeclaredTypes: Set<String> = emptySet(),
         guardPredicate: (String) -> Boolean = { true },
     ): Boolean {
         if (arity != null && argCount != arity) return false
@@ -997,6 +999,7 @@ internal class DeclarativeCalleePatternRule(
                 (exactCallees.isEmpty() && suffixCallees.isEmpty() && calleeGuard != null)
         if (!nameMatched) return false
         if (unlessDeclaredTypes.any { it in declaredTypeNames }) return false
+        if (unlessCrateTypes.any { it in declaredTypeNames || it in crateDeclaredTypes }) return false
         if (unlessDeclaredTopFns.any { it in declaredTopLevelFnRawNames }) return false
         if (unlessTopSignatures.any { it in topLevelSignatureCounts }) return false
         if (calleeGuard != null && !guardPredicate(calleeGuard)) return false
@@ -1015,6 +1018,7 @@ internal class DeclarativeCalleePatternRule(
                 maxArity = node.optionalInt("maxArity"),
                 calleeGuard = node.optionalString("calleeGuard"),
                 unlessDeclaredTypes = node.optionalWordSet("unlessDeclaredTypes"),
+                unlessCrateTypes = node.optionalWordSet("unlessCrateTypes"),
                 unlessDeclaredTopFns = node.optionalWordSet("unlessDeclaredTopFns"),
                 unlessTopSignatures = node.optionalWordSet("unlessTopSignatures"),
                 action = DeclarativeReplacementAction.fromYaml(node),

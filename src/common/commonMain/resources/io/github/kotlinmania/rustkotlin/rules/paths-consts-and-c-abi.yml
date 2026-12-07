@@ -373,7 +373,8 @@ builtinKotlinIdents:
 # Evaluated top-to-bottom per macro name via `RuntimeRuleRegistry.macroRulesByName`.
 macroCallPatternRules:
   - { match: "tri", replace: "{tryExpr}" }
-  - { match: "format format_args", replace: "{format}" }
+  - { match: "format", replace: "{ownedFormat}" }
+  - { match: "format_args", replace: "{format}" }
 
   - { match: "write writeln", arity: 0, replace: "{macroKtName}()" }
   - { match: "write", arity: 1, replace: "{arg0}.append(\"\")" }

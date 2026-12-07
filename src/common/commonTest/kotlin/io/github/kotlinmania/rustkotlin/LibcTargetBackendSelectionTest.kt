@@ -72,18 +72,32 @@ class LibcTargetBackendSelectionTest {
         assertEquals("", cfgTargetPlatformAffinitySubpackage(CfgTargetProfile()))
     }
 
+    @Test fun sharedUnixSourceResolvesTheSharedLibcDeclaration() {
+        val profile = CfgTargetProfile(targetFamilies = setOf("unix"))
+        assertEquals("unix", cfgTargetPlatformAffinitySubpackage(profile))
+        val header = syntheticLibcHeader(profile).copy(
+            externalCrateSymbolPackages = mapOf("libc" to mapOf(
+                "dup2" to listOf(pkg("fuchsia"), pkg("unix"), pkg("windows")),
+            )),
+        )
+        val source = "use libc::dup2; pub fn duplicate(src: i32, dst: i32) -> i32 { unsafe { dup2(src, dst) } }"
+        val output = translateRustSourceToKotlin(recognizeRust(source), header)
+        assertTrue(output.contains("import $libcNs.unix.dup2"), output)
+    }
+
     // ---------------------------------------------------------------------------
     // matchExternalSymbolPackage: target-aware backend selection
     // ---------------------------------------------------------------------------
 
-    private val mapConstants: List<String> = listOf(
-        pkg("fuchsia"),
-        pkg("unix", "bsd", "apple"),
-        pkg("unix", "bsd", "freebsdlike"),
-        pkg("unix", "linuxlike", "android"),
-        pkg("unix", "linuxlike", "linux", "gnu", "b64", "x8664"),
-        pkg("unix", "linuxlike", "linux", "musl", "b64", "x8664"),
-    )
+    private val mapConstants: List<String> =
+        listOf(
+            pkg("fuchsia"),
+            pkg("unix", "bsd", "apple"),
+            pkg("unix", "bsd", "freebsdlike"),
+            pkg("unix", "linuxlike", "android"),
+            pkg("unix", "linuxlike", "linux", "gnu", "b64", "x8664"),
+            pkg("unix", "linuxlike", "linux", "musl", "b64", "x8664"),
+        )
 
     @Test fun selectsAppleBackendForMacosTarget() {
         assertEquals(
@@ -96,7 +110,10 @@ class LibcTargetBackendSelectionTest {
         assertEquals(
             pkg("unix", "linuxlike", "linux", "gnu", "b64", "x8664"),
             matchExternalSymbolPackage(
-                "libc", libcNs, "", mapConstants,
+                "libc",
+                libcNs,
+                "",
+                mapConstants,
                 targetAffinityCur = "unix.linuxlike.linux.gnu.b64.x8664",
             ),
         )
@@ -106,7 +123,10 @@ class LibcTargetBackendSelectionTest {
         assertEquals(
             pkg("unix", "linuxlike", "linux", "musl", "b64", "x8664"),
             matchExternalSymbolPackage(
-                "libc", libcNs, "", mapConstants,
+                "libc",
+                libcNs,
+                "",
+                mapConstants,
                 targetAffinityCur = "unix.linuxlike.linux.musl.b64.x8664",
             ),
         )
@@ -129,11 +149,12 @@ class LibcTargetBackendSelectionTest {
 
     @Test fun selectsBsdSharedBackendForMacosWhenSymbolIsBsdShared() {
         // madvise lives in the BSD-shared package (unix.bsd), not the apple-specific subtree.
-        val bsdShared = listOf(
-            pkg("fuchsia"),
-            pkg("unix", "bsd"),
-            pkg("unix", "linuxlike"),
-        )
+        val bsdShared =
+            listOf(
+                pkg("fuchsia"),
+                pkg("unix", "bsd"),
+                pkg("unix", "linuxlike"),
+            )
         assertEquals(
             pkg("unix", "bsd"),
             matchExternalSymbolPackage("libc", libcNs, "", bsdShared, targetAffinityCur = "unix.bsd.apple.b64"),
@@ -141,15 +162,25 @@ class LibcTargetBackendSelectionTest {
     }
 
     @Test fun neverSelectsFuchsiaForAppleOrLinuxTargets() {
-        val macosPicked = matchExternalSymbolPackage(
-            "libc", libcNs, "", mapConstants, targetAffinityCur = "unix.bsd.apple.b64",
-        )
+        val macosPicked =
+            matchExternalSymbolPackage(
+                "libc",
+                libcNs,
+                "",
+                mapConstants,
+                targetAffinityCur = "unix.bsd.apple.b64",
+            )
         assertNotNull(macosPicked)
         assertFalse(macosPicked.contains("fuchsia"))
 
-        val linuxPicked = matchExternalSymbolPackage(
-            "libc", libcNs, "", mapConstants, targetAffinityCur = "unix.linuxlike.linux.gnu.b64.x8664",
-        )
+        val linuxPicked =
+            matchExternalSymbolPackage(
+                "libc",
+                libcNs,
+                "",
+                mapConstants,
+                targetAffinityCur = "unix.linuxlike.linux.gnu.b64.x8664",
+            )
         assertNotNull(linuxPicked)
         assertFalse(linuxPicked.contains("fuchsia"))
     }
@@ -166,36 +197,41 @@ class LibcTargetBackendSelectionTest {
             packageName = "io.github.kotlinmania.memmap2",
             projectGroup = "io.github.kotlinmania",
             projectNamespace = "io.github.kotlinmania.memmap2",
-            crateNamespaces = mapOf(
-                "libc" to libcNs,
-                "core" to "io.github.kotlinmania.rustlang.core",
-            ),
-            externalCrateSymbolPackages = mapOf(
-                "libc" to mapOf(
-                    // Provide both the Kotlin-mapped and raw Rust spellings so the lookup hits
-                    // regardless of which name form the resolver indexes by.
-                    "SizeT" to mapConstants,
-                    "size_t" to mapConstants,
-                    "CInt" to mapConstants,
-                    "c_int" to mapConstants,
-                    "MAP_NORESERVE" to listOf(
-                        pkg("fuchsia"),
-                        pkg("unix", "bsd", "apple"),
-                        pkg("unix", "linuxlike", "linux", "gnu", "b64", "x8664"),
-                    ),
+            crateNamespaces =
+                mapOf(
+                    "libc" to libcNs,
+                    "core" to "io.github.kotlinmania.rustlang.core",
                 ),
-            ),
+            externalCrateSymbolPackages =
+                mapOf(
+                    "libc" to
+                        mapOf(
+                            // Provide both the Kotlin-mapped and raw Rust spellings so the lookup hits
+                            // regardless of which name form the resolver indexes by.
+                            "SizeT" to mapConstants,
+                            "size_t" to mapConstants,
+                            "CInt" to mapConstants,
+                            "c_int" to mapConstants,
+                            "MAP_NORESERVE" to
+                                listOf(
+                                    pkg("fuchsia"),
+                                    pkg("unix", "bsd", "apple"),
+                                    pkg("unix", "linuxlike", "linux", "gnu", "b64", "x8664"),
+                                ),
+                        ),
+                ),
             cfgTargetProfile = target,
         )
 
     @Test fun macosTargetEmitsAppleBackendImportNotFuchsia() {
-        val source = """
+        val source =
+            """
             use libc::size_t;
 
             pub fn page_count(bytes: size_t) -> size_t {
                 bytes
             }
-        """.trimIndent()
+            """.trimIndent()
         val output = translateRustSourceToKotlin(recognizeRust(source), syntheticLibcHeader(CfgTargetProfile(targetOs = "macos")))
         assertTrue(
             output.contains("io.github.kotlinmania.libc.unix.bsd.apple"),
@@ -208,17 +244,19 @@ class LibcTargetBackendSelectionTest {
     }
 
     @Test fun linuxGnuTargetEmitsLinuxGnuBackendImportNotFuchsia() {
-        val source = """
+        val source =
+            """
             use libc::size_t;
 
             pub fn page_count(bytes: size_t) -> size_t {
                 bytes
             }
-        """.trimIndent()
-        val output = translateRustSourceToKotlin(
-            recognizeRust(source),
-            syntheticLibcHeader(CfgTargetProfile(targetOs = "linux", targetEnv = "gnu", targetArch = "x86_64")),
-        )
+            """.trimIndent()
+        val output =
+            translateRustSourceToKotlin(
+                recognizeRust(source),
+                syntheticLibcHeader(CfgTargetProfile(targetOs = "linux", targetEnv = "gnu", targetArch = "x86_64")),
+            )
         assertTrue(
             output.contains("io.github.kotlinmania.libc.unix.linuxlike.linux.gnu.b64.x8664"),
             "expected a linux/gnu/x86_64-backend libc import; output was:\n$output",

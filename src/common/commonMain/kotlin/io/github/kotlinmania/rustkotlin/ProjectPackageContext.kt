@@ -578,6 +578,21 @@ public data class FnGenericLiftingSpec(
     public val strippedOrphanTypeParams: Set<String> = emptySet(),
 )
 
+public class RustPathDependencyAbi internal constructor(
+    internal val registryKey: String?,
+    internal val traitRegistryKey: String?,
+    internal val traitImplAssocTypeTargets: Map<String, Pair<String, String?>>,
+    internal val ambiguousSymbols: Set<String>,
+    internal val nominalCompanionFromPairs: Set<Pair<String, String>>,
+    internal val declaredUnitVariantOwners: Map<String, String>,
+    internal val concreteScalarTransparentLayoutOwners: Set<String>,
+    internal val publicUseReexports: Map<String, List<String>>,
+    internal val rootExternalModuleReexports: Map<String, String>,
+    internal val declaredNominalTypes: Set<String>,
+    internal val crateUseReexports: Map<String, List<String>>,
+    internal val scopedInstanceMethodKeys: Set<String>,
+)
+
 public data class FileHeaderContext(
     public val portLintSourcePath: String? = null,
     public val packageName: String? = null,
@@ -603,6 +618,8 @@ public data class FileHeaderContext(
     public val crateFnReturnTypes: Map<String, String> = emptyMap(),
     public val crateSymbolSubpackages: Map<String, List<String>> = emptyMap(),
     public val crateSubpackageRawLeafNames: Map<String, String> = emptyMap(),
+    public val crateFlattenedInlineModules: Map<String, String> = emptyMap(),
+    public val crateModuleUseAliases: Map<String, Map<String, List<String>>> = emptyMap(),
     public val crateValueParamPackTemplates: Map<String, String> = emptyMap(),
     public val crateValueReturnUnpackTemplates: Map<String, String> = emptyMap(),
     public val crateFnPtrInvokeTemplates: Map<String, String> = emptyMap(),
@@ -663,6 +680,14 @@ public data class FileHeaderContext(
     public val crateStructFieldNames: Map<String, List<String>> = emptyMap(),
     public val crateCompanionFnArities: Map<String, Set<Int>> = emptyMap(),
     public val crateFnAstRegistryKey: String? = null,
+    public val rustPathDependencyAbis: Map<String, () -> RustPathDependencyAbi> = emptyMap(),
+    public val kotlinOutputPath: String? = null,
+    public val cratePlatformDispatcherExports: Map<String, String> = emptyMap(),
+    public val crateSharedModuleFiles: Set<String> = emptySet(),
+    public val crateRustPreludePath: List<String>? = null,
+    public val rustStdStaticTraitAbi: (() -> RustPathDependencyAbi)? = null,
+    public val hasInlineCargoTestModules: Boolean = false,
+    public val crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -672,8 +697,25 @@ public data class FileHeaderContext(
         crateNamespaces: Map<String, String>,
     ) : this(portLintSourcePath, packageName, projectGroup, projectNamespace, crateNamespaces, "source")
 
+    internal fun withExternalCrateAbi(abi: ExternalCrateAbiMetadata): FileHeaderContext =
+        copy(
+            externalCrateSymbolPackages = abi.symbolPackages,
+            externalCrateTwoFieldResultFns = abi.twoFieldResultFns,
+            externalCrateNullableReturnFns = abi.nullableReturnFns,
+            externalCrateFnConstParams = abi.fnConstParams,
+            externalCrateTupleStructArity = abi.tupleStructArity,
+            externalEnumVariantTypeArity = abi.enumVariantTypeArity,
+            externalUnitEnumVariants = abi.unitEnumVariants,
+            externalCompanionExtensionPackages = abi.companionExtensionPackages,
+            externalCrateFnReturnTypes = abi.fnReturnTypes,
+            externalCrateFnParamSimpleTypes = abi.fnParamSimpleTypes,
+            externalTraitConstTypes = abi.traitConstTypes,
+        )
+
     internal fun withCrateMetadata(crateMetadata: CrateRawAbiMetadata): FileHeaderContext =
         copy(
+            crateSharedModuleFiles = crateMetadata.sharedInlineModuleRelFiles,
+            crateRustPreludePath = crateMetadata.rustPreludePath,
             selfCrateAliases = crateMetadata.selfCrateAliases,
             includedSubdirModuleMap = crateMetadata.includedSubdirModuleMap,
             rootSelfDirModuleAliases = crateMetadata.rootSelfDirModuleAliases,
@@ -686,6 +728,8 @@ public data class FileHeaderContext(
             crateFnReturnTypes = crateMetadata.fnReturnTypes,
             crateSymbolSubpackages = crateMetadata.symbolSubpackages,
             crateSubpackageRawLeafNames = crateMetadata.subpackageRawLeafNames,
+            crateFlattenedInlineModules = crateMetadata.flattenedInlineModules,
+            crateModuleUseAliases = crateMetadata.moduleUseAliases,
             crateValueParamPackTemplates = crateMetadata.valueParamPackTemplates,
             crateValueReturnUnpackTemplates = crateMetadata.valueReturnUnpackTemplates,
             crateFnPtrInvokeTemplates = crateMetadata.fnPtrInvokeTemplates,
@@ -863,10 +907,15 @@ internal fun inferPortLintDirectiveFromPaths(
     ) {
         return "none"
     }
+    return if (isTestSourcePath(inputPath, outputPath)) "tests" else "source"
+}
+
+internal fun isTestSourcePath(inputPath: String?, outputPath: String?): Boolean {
+    val normIn = inputPath?.replace('\\', '/')
     val normOut = outputPath?.replace('\\', '/')
     val isTestInput = normIn != null && ("/tests/" in normIn || normIn.startsWith("tests/"))
     val isTestOutput = normOut != null && ("Test/kotlin/" in normOut || normOut.endsWith("Tests.kt"))
-    return if (isTestInput || isTestOutput) "tests" else "source"
+    return isTestInput || isTestOutput
 }
 
 internal fun inferFileHeaderContextWithResolvers(
@@ -1055,7 +1104,7 @@ internal fun inferKotlinPackageName(outputPath: String): String? {
     return dirPart.split('/').filter { it.isNotEmpty() }.joinToString(".")
 }
 
-public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.3.4"
+public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.3.5"
 
 public fun emittedKotlinImportsRustLang(kotlinSource: String): Boolean =
     kotlinSource.lineSequence().any { it.trimStart().startsWith("import io.github.kotlinmania.rustlang.") }
@@ -1070,6 +1119,7 @@ public fun extractProjectRootPrefixFromKotlinPath(kotlinPath: String): String? {
             "src/apple/",
             "src/native/",
             "src/android/",
+            "src/jvm/",
             "src/js/",
         )
     for (rootMarker in structuredRootMarkers) {
@@ -1399,15 +1449,15 @@ internal class TomlTokenLineView(
     private val significant: List<TomlLexToken> =
         tokens.filterNot { it is TomlLexToken.Whitespace || it is TomlLexToken.Newline || it is TomlLexToken.Comment }
 
+    fun isArrayOfTablesHeader(): Boolean =
+        significant.size >= 5 && significant[0] is TomlLexToken.LBracket && significant[1] is TomlLexToken.LBracket &&
+            significant[significant.lastIndex - 1] is TomlLexToken.RBracket && significant.last() is TomlLexToken.RBracket
+
     fun sectionHeaderSegments(): List<String>? {
         if (significant.size < 3) return null
         if (significant.first() !is TomlLexToken.LBracket || significant.last() !is TomlLexToken.RBracket) return null
-        val isArrayOfTables =
-            significant.size >= 5 &&
-                significant[1] is TomlLexToken.LBracket &&
-                significant[significant.lastIndex - 1] is TomlLexToken.RBracket
         val middle =
-            if (isArrayOfTables) {
+            if (isArrayOfTablesHeader()) {
                 significant.subList(2, significant.size - 2)
             } else {
                 significant.subList(1, significant.size - 1)
@@ -1433,6 +1483,12 @@ internal class TomlTokenLineView(
         val eqIdx = significant.indexOfFirst { it is TomlLexToken.Equals }
         if (eqIdx < 0 || eqIdx + 1 >= significant.size) return null
         return (significant[eqIdx + 1] as? TomlLexToken.StringLit)?.value
+    }
+
+    fun assignedBooleanValue(): Boolean? {
+        val eqIdx = significant.indexOfFirst { it is TomlLexToken.Equals }
+        if (eqIdx < 0) return null
+        return (significant.getOrNull(eqIdx + 1) as? TomlLexToken.BareKey)?.rawText?.toBooleanStrictOrNull()
     }
 
     fun assignmentKey(): String? {
@@ -1917,6 +1973,85 @@ public fun synchronizeProjectExternalCatalog(
     if (currentToml == existingToml) return false
     writeToml(currentToml)
     return true
+}
+
+internal fun synchronizeProjectBenchmarkCatalog(
+    projectNamespace: String?,
+    existingToml: String,
+    existingProps: String?,
+    artifacts: Collection<DiscoveredKotlinCrateArtifact>,
+): String {
+    if (isManualProtectedContent(existingToml)) return existingToml
+    val bundle = existingProps?.lineSequence()
+        ?.filter { it.substringBefore('=').trim() == "project.dependencies.commonBenchmarkBundle" }
+        ?.lastOrNull()?.substringAfter('=', "")?.trim()?.takeIf(String::isNotEmpty)
+    val namespace = projectNamespace?.trim()?.removeSuffix(".")
+    return artifacts.filterNot { artifact ->
+        (namespace != null && (artifact.namespace == namespace || namespace.startsWith("${artifact.namespace}."))) ||
+            (artifact.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+    }.sortedBy { it.artifact }.fold(existingToml) { toml, artifact ->
+        ensureExternalLibraryInLibsVersionsToml(
+            tomlText = toml,
+            group = artifact.group,
+            artifact = artifact.artifact,
+            version = artifact.version,
+            targetBundles = listOfNotNull(bundle),
+            createMissingBundles = setOfNotNull(bundle),
+        )
+    }
+}
+
+internal fun synchronizeProjectFeatureCatalog(
+    projectNamespace: String?,
+    existingToml: String,
+    existingProps: String?,
+    feature: String,
+    tests: Boolean,
+    artifacts: Collection<DiscoveredKotlinCrateArtifact>,
+): Pair<String, String?> {
+    if (isManualProtectedContent(existingToml)) return existingToml to existingProps
+    val namespace = projectNamespace?.trim()?.removeSuffix(".")
+    val external = artifacts.filterNot { art ->
+        (namespace != null && (namespace == art.namespace || namespace.startsWith("${art.namespace}."))) ||
+            (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+    }.distinctBy { "${it.group}:${it.artifact}" }.sortedBy { it.artifact }
+    if (external.isEmpty()) return existingToml to existingProps
+
+    val props = existingProps?.lineSequence()?.mapNotNull { line ->
+        val trimmed = line.trim()
+        val key = trimmed.substringBefore('=').trim()
+        if (key.startsWith('#') || '=' !in trimmed) null else key to trimmed.substringAfter('=').trim()
+    }?.toMap().orEmpty()
+    val propName = "project.feature.$feature.${if (tests) "testBundle" else "bundle"}"
+    val configuredBundle = props[propName]?.takeIf(String::isNotBlank)
+    val canWriteProps = existingProps != null && !isManualProtectedContent(existingProps)
+    val bundle = configuredBundle ?: if (canWriteProps) {
+        val project = props["project.name"]?.takeIf(String::isNotBlank) ?: "crate"
+        "$project-$feature-${if (tests) "featureTest" else "featureMain"}".replace(Regex("[^a-zA-Z0-9_-]"), "-")
+    } else {
+        null
+    }
+    val updatedToml = external.fold(existingToml) { catalog, art ->
+        ensureExternalLibraryInLibsVersionsToml(
+            tomlText = catalog,
+            group = art.group,
+            artifact = art.artifact,
+            version = art.version,
+            targetBundles = listOfNotNull(bundle),
+            createMissingBundles = setOfNotNull(bundle),
+        )
+    }
+    val updatedProps = if (bundle != null && configuredBundle == null && canWriteProps) {
+        val lines = requireNotNull(existingProps).trimEnd('\n').split('\n').toMutableList()
+        val blankAssignment = lines.indexOfLast { line ->
+            '=' in line && line.substringBefore('=').trim() == propName
+        }
+        if (blankAssignment < 0) lines += "$propName=$bundle" else lines[blankAssignment] = "$propName=$bundle"
+        lines.joinToString("\n", postfix = "\n")
+    } else {
+        existingProps
+    }
+    return updatedToml to updatedProps
 }
 
 public fun ensureFfiEnabledInGradleProperties(

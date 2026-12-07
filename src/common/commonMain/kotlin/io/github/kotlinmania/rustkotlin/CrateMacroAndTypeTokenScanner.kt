@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.Group
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.UseTree
@@ -58,14 +59,13 @@ private fun collectInlineScannerModUseLeaves(
 }
 
 internal fun scanRootAliasesAndExternalReexports(
-    libText: String,
+    rootFile: File,
     byRelPath: Map<String, String>,
     selfAliases: Set<String>,
     includedSubdirModules: Map<String, String>,
     rootSelfDirModuleAliasesOut: MutableSet<String>,
     rootExternalModuleReexportsOut: MutableMap<String, String>,
 ) {
-    val recognized = recognizeRustOrNull(libText) ?: return
     val allRelKeys = byRelPath.keys
 
     fun isLocalFileModule(modName: String): Boolean =
@@ -78,7 +78,7 @@ internal fun scanRootAliasesAndExternalReexports(
     val externalCrateNames = linkedSetOf("core", "alloc", "std", "proc_macro")
     val skipCfgTest = shouldSkipCfgTestItemsInSession()
     val activeRootItems =
-        recognized.file.items.filterNot { item ->
+        rootFile.items.filterNot { item ->
             itemHasDocOnlyCfg(item) || (skipCfgTest && item is Item.Mod && hasCfgTestModAttribute(item.attrs))
         }
 
@@ -531,11 +531,13 @@ internal data class PendingPubUseLeaf(
     val exportedRawName: String,
     val targetSegs: List<String>,
     val localChildMods: Set<String>,
+    val isExternallyVisible: Boolean,
 )
 
 internal data class PendingModuleUse(
     val isPublic: Boolean,
     val leaf: UseLeaf,
+    val isExternallyVisible: Boolean,
 )
 
 internal class ModuleTokenTreeScanner(
@@ -746,7 +748,15 @@ internal class ModuleTokenTreeScanner(
             }
         }
 
-        for ((isPublic, leaf) in pendingUses) {
+        if (localUseAliases.isNotEmpty()) {
+            val scopeKey = useScopeRawModSegs.joinToString(".", transform = ::rustModuleIdentToKotlin)
+            val aliases = sink.moduleUseAliases.getOrPut(scopeKey) { linkedMapOf() }
+            for ((name, target) in localUseAliases) {
+                if (target.first() != "super" && target.first() != "self") aliases.putIfMissing(name, target)
+            }
+        }
+
+        for ((isPublic, leaf, isExternallyVisible) in pendingUses) {
             if (!isPublic || leaf.segments.isEmpty()) continue
             val resolved = resolveTargetSegs(leaf.segments)
             if (resolved.isEmpty()) continue
@@ -761,6 +771,7 @@ internal class ModuleTokenTreeScanner(
                         exportedRawName = exportedRaw,
                         targetSegs = resolved,
                         localChildMods = localChildMods.toSet(),
+                        isExternallyVisible = isExternallyVisible,
                     )
             }
         }
@@ -815,8 +826,9 @@ internal class ModuleTokenTreeScanner(
                         if (parsedTree != null) {
                             val leaves = mutableListOf<UseLeaf>()
                             collectUseLeaves(parsedTree, emptyList(), leaves)
+                            val isExternallyVisible = isPublic && baseIdx == startIdx + 1
                             for (leaf in leaves) {
-                                pendingUses += PendingModuleUse(isPublic = isPublic, leaf = leaf)
+                                pendingUses += PendingModuleUse(isPublic, leaf, isExternallyVisible)
                             }
                         }
                     }

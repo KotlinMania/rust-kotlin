@@ -97,12 +97,15 @@ internal fun KotlinJ2KEmitter.resolveEnclosingResultTypeArguments(rendered: Stri
     if (!parsed.matchesSimple("Result", "RustResult")) return null
     val singleOk = parsed.singleTypeArg
     if (singleOk != null) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        if (parsed.headPath == "$coreNs.io.error.Result") {
+            return singleOk to "$coreNs.io.error.Error"
+        }
         val aliasTarget = inspector.typeAliasTargets["Result"]?.let { renderType(it, null) }
         val aliasPair = rustResultTypeArguments(aliasTarget)
         if (aliasPair != null) {
             return singleOk to aliasPair.second
         }
-        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val resultUseLeafPrefixes =
             inspector.allUseItems
                 .flatMap { useItem ->
@@ -299,7 +302,7 @@ internal fun renderTaggedTwoArmTry(
     earlyReturnTypeArgs: String,
     castEarlyPayloadTo: String?,
     isUntypedScrutinee: Boolean,
-    fromWrapperTarget: String? = null,
+    convertEarlyPayload: (String) -> String = { it },
 ): String {
     val rawPayload =
         if (isUntypedScrutinee && castEarlyPayloadTo != null) {
@@ -307,23 +310,31 @@ internal fun renderTaggedTwoArmTry(
         } else {
             "tryResult.$earlyReturnAccessor"
         }
-    val payloadExpr =
-        if (fromWrapperTarget != null) {
-            "$fromWrapperTarget.from($rawPayload)"
-        } else {
-            rawPayload
-        }
+    val payloadExpr = convertEarlyPayload(rawPayload)
     val elseArm =
         if (isUntypedScrutinee) {
             "; else -> error(\"Unexpected $sumTypeName variant: \$tryResult\")"
         } else {
             ""
         }
-    return "when (val tryResult = $scrutineeExpr) { is $sumTypeName.$continueArmSimple<*, *> -> tryResult.$continueAccessor; is $sumTypeName.$earlyReturnArmSimple<*, *> -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm }"
+    val arms = "is $sumTypeName.$continueArmSimple<*, *> -> tryResult.$continueAccessor; " +
+        "is $sumTypeName.$earlyReturnArmSimple<*, *> -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
+    // A when subject declaration cannot contain the writable property used for some Rust borrows.
+    return if ("var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }) {
+        "kotlin.run { val tryResult = $scrutineeExpr; when (tryResult) { $arms } }"
+    } else {
+        "when (val tryResult = $scrutineeExpr) { $arms }"
+    }
 }
 
 /** Lower Rust `?` propagation according to whether tagged core Result or Kotlin Result is active. */
-internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKeyword: String, sourceType: String? = null): String {
+internal fun KotlinJ2KEmitter.renderSourceResultTry(
+    expression: String,
+    returnKeyword: String,
+    sourceType: String? = null,
+    operand: Expr? = null,
+    selfType: String? = null,
+): String {
     val cleanSrc = sourceType?.removeSuffix("?")?.trim()
     if (cleanSrc == "Unit" || cleanSrc == "StringBuilder" || cleanSrc == "Appendable") {
         return expression
@@ -334,26 +345,10 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         } else {
             null
         }
-    val enclosingErrSimple = enclosingPair?.second?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-    val sourceErrSimple =
-        sourceType
-            ?.let { rustResultTypeArguments(it)?.second }
-            ?.simpleKotlinTypeName()
-            ?.takeIf { it.isNotEmpty() }
-    val fromWrapperTarget =
-        if (enclosingErrSimple != null &&
-            sourceErrSimple != null &&
-            enclosingErrSimple != sourceErrSimple &&
-            (
-                hasMatchingFromImplInFile(enclosingErrSimple, sourceErrSimple) ||
-                    (enclosingErrSimple to sourceErrSimple) in headerContext.crateFromImplPairs ||
-                    (enclosingErrSimple to sourceErrSimple.substringBefore('.')) in headerContext.crateFromImplPairs
-            )
-        ) {
-            enclosingErrSimple
-        } else {
-            null
-        }
+    val targetErr = enclosingPair?.second
+    val inferredError = resolveEnclosingResultTypeArguments(sourceType)?.second
+    val sourceErr =
+        if (targetErr != null && operand != null) dependencyMethodResultError(operand, selfType) ?: inferredError else inferredError
     return renderTaggedTwoArmTry(
         scrutineeExpr = expression,
         returnKeyword = returnKeyword,
@@ -362,11 +357,51 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(expression: String, returnKe
         continueAccessor = "okValue()",
         earlyReturnArmSimple = "Err",
         earlyReturnAccessor = "errValue()",
-        earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, enclosingPair?.second),
-        castEarlyPayloadTo = enclosingPair?.second?.takeIf(::isUsableExplicitResultTypeArg),
+        earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, targetErr),
+        castEarlyPayloadTo = (sourceErr ?: targetErr)?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
-        fromWrapperTarget = fromWrapperTarget,
+        convertEarlyPayload = { payload ->
+            if (sourceErr == null || targetErr == null) payload else renderResultResidualConversion(sourceErr, targetErr, payload)
+        },
     )
+}
+
+private fun KotlinJ2KEmitter.dependencyMethodResultError(operand: Expr, selfType: String?): String? {
+    if (headerContext.rustPathDependencyAbis.isEmpty()) return null
+    val method = unwrapParenOrGroupExpr(operand) as? Expr.MethodCall ?: return null
+    val recvType = inferExprRenderedType(method.receiver, selfType) ?: return null
+    val ownerType = (mutableReferencePointeeType(recvType) ?: recvType).headKotlinTypePath()
+    val owner = dependencyNominalTypePath(ownerType) ?: return null
+    val (namespace, provider) = lookupRustPathDependencyAbi(owner) ?: return null
+    val scopedOwner = owner.removePrefix("$namespace.")
+    val path = CrateFnAstRegistry.lookupMethodResultErrorPath(provider.registryKey, scopedOwner, method.method.cleanIdent()) ?: return null
+    return resolveRustPathDependencyNominalType(namespace, path)
+}
+
+private fun KotlinJ2KEmitter.renderResultResidualConversion(source: String, target: String, payload: String): String {
+    val sourceType = qualifyResultErrorType(source)
+    val targetType = qualifyResultErrorType(target)
+    if (sourceType == targetType) return payload
+
+    tryResolvePathDependencyStandaloneFromCall(sourceType, targetType, payload)?.let { return it }
+    tryResolveStandaloneFromIntoCall(sourceType, targetType, payload)?.let { return it }
+    val sourceName = sourceType.simpleKotlinTypeName()
+    val targetName = targetType.simpleKotlinTypeName()
+    if (sourceName.isEmpty() || targetName.isEmpty()) return payload
+    if (!hasMatchingFromImplInFile(targetName, sourceName) && (targetName to sourceName) !in headerContext.crateFromImplPairs) return payload
+
+    val owner = target.headKotlinTypePath()
+    val importedOwner = importedSimpleNameToPkg[targetName]
+    val call = if (owner == "$importedOwner.$targetName") "$targetName.from" else "$owner.from"
+    registerCompanionExtensionImportIfNeeded(call)
+    return "$call($payload)"
+}
+
+private fun KotlinJ2KEmitter.qualifyResultErrorType(type: String): String {
+    dependencyNominalTypePath(type)?.let { return it }
+    val head = type.headKotlinTypePath()
+    val pkg = importedSimpleNameToPkg[head] ?: return type.trim()
+    return "$pkg.${type.trim()}"
 }
 
 /** The typed derived-equality method preserves Rust's equality type constraints.
@@ -593,7 +628,7 @@ private fun isObviouslyNonNullKotlinLiteral(expr: String): Boolean {
         unsignedOrLong.all { it.isLetterOrDigit() || it == '_' || it == '.' }
 }
 
-private fun KotlinJ2KEmitter.isNumericLiteralOperand(expression: Expr): Boolean {
+internal fun KotlinJ2KEmitter.isNumericLiteralOperand(expression: Expr): Boolean {
     val core = unwrapParenOrGroupExpr(expression)
     if (core is Expr.Lit) {
         return core.lit is Lit.Int || core.lit is Lit.Float
@@ -694,7 +729,11 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
     }
     if (core is Expr.MethodCall) {
         val rawMethod = core.method.toString().removePrefix("r#")
-        if (rawMethod in setOf("write_str", "write_char", "pad") && core.args.size == 1 && core.turbofish == null) {
+        if (rawMethod in setOf("write_str", "write_char", "pad") && core.args.size == 1 && core.turbofish == null &&
+            (!headerContext.scalarChar ||
+                isFmtStringBuilderReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName) ||
+                isAppendableTypeParamReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName))
+        ) {
             return true
         }
         if (rawMethod == "write_fmt" && core.args.size == 1 && core.turbofish == null) {
@@ -724,6 +763,7 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
     }
     val callPath = (core as? Expr.Call)?.func?.unqualifiedPath()
     if (core is Expr.Call && callPath != null) {
+        if (resolveSourceFormatterDispatch(core, selfTypeName) != null) return false
         val segs = callPath.cleanIdentStrings()
         val tailPair = if (segs.size >= 2) "${segs[segs.lastIndex - 1]}.${segs.last()}" else segs.lastOrNull()
         if (tailPair != null && tailPair.endsWith(".fmt") && tailPair.removeSuffix(".fmt") in FMT_TRAIT_NAMES &&

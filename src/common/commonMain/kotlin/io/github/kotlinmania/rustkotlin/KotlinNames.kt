@@ -1,6 +1,10 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.serderive.internals.RenameRule
+import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.Visibility
 
 public class KotlinNamingPolicy {
     public fun toValueIdentifier(raw: String, preserveScreamingSnake: Boolean = false): String {
@@ -168,6 +172,65 @@ internal fun rustFunctionIdentToKotlin(raw: String): String =
 
 internal fun rustMethodIdentToKotlin(raw: String): String =
     KotlinNamingPolicy.Default.toValueIdentifier(raw, preserveScreamingSnake = false)
+
+internal data class LocalInherentMethod(
+    val kotlinName: String,
+    val signature: Signature?,
+)
+
+/**
+ * Assigns names only when distinct Rust receiver methods on a local owner
+ * have the same Kotlin spelling. Declarations and calls use the original
+ * Rust name to select the same spelling regardless of source order.
+ */
+internal fun KotlinJ2KEmitter.resolveLocalInherentMethod(ownerType: String?, rawMethod: String): LocalInherentMethod? {
+    val head = ownerType?.headKotlinTypePath()?.takeIf { it.isNotEmpty() } ?: return null
+    if ('.' in head && head.substringBeforeLast('.') != headerContext.packageName) return null
+    val owner = resolveTypeAliasOwnerName(head.substringAfterLast('.'))
+    if (owner !in inspector.attachableTypeNames) return null
+
+    val ownerImpls =
+        file.items.filterIsInstance<Item.Impl>().filter { impl ->
+            !itemHasDocOnlyCfg(impl) &&
+                unwrapSynType(impl.selfType).unqualifiedPath()?.singleSegment()?.let { rustTypeIdentToKotlin(it.cleanIdent()) } == owner
+        }
+    fun receiverMethods(impl: Item.Impl): List<ImplItem.Fn> =
+        impl.items.filterIsInstance<ImplItem.Fn>().filter { it.sig.hasSelfReceiver() && !implItemHasDocOnlyCfg(it) }
+
+    val members = ownerImpls.filter { it.traitPath == null }.flatMap(::receiverMethods)
+    val sourceName = rawMethod.removePrefix("r#")
+    val normalizedName = rustMethodIdentToKotlin(sourceName)
+    val nameGroups = members.groupBy { rustMethodIdentToKotlin(it.sig.cleanFnName()) }
+    val collisions = nameGroups[normalizedName]?.groupBy { it.sig.cleanFnName() } ?: return null
+    if (collisions.size < 2 || sourceName !in collisions) return null
+
+    val occupied = ownerImpls.flatMap(::receiverMethods).mapTo(hashSetOf()) { rustMethodIdentToKotlin(it.sig.cleanFnName()) }
+    for ((base, declarations) in nameGroups.entries.sortedBy { it.key }) {
+        val bySource = declarations.groupBy { it.sig.cleanFnName() }
+        if (bySource.size < 2) continue
+        val ordered =
+            bySource.keys.sortedWith(
+                compareBy<String> { name -> bySource.getValue(name).all { it.vis is Visibility.Inherited } }
+                    .thenBy { it != base }
+                    .thenBy { it.count { ch -> ch == '_' } }
+                    .thenBy { it },
+            )
+        var suffix = 0
+        for ((index, original) in ordered.withIndex()) {
+            var kotlinName = base
+            if (index > 0) {
+                do {
+                    suffix++
+                    kotlinName = "$base$suffix"
+                } while (!occupied.add(kotlinName))
+            }
+            if (original == sourceName) {
+                return LocalInherentMethod(kotlinName, bySource.getValue(original).singleOrNull()?.sig)
+            }
+        }
+    }
+    return null
+}
 
 internal fun rustFieldIdentToKotlin(raw: String): String {
     val ident = KotlinNamingPolicy.Default.toValueIdentifier(raw, preserveScreamingSnake = false)

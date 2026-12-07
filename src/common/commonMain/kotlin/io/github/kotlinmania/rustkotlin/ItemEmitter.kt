@@ -241,10 +241,15 @@ internal inline fun <R> KotlinJ2KEmitter.withGenericParamScope(
     val prevTypeParams = activeTypeParamNames
     val prevConstParams = activeConstParamNames
     val prevTraitAssoc = currentTraitAssocParamNames
+    val prevBoundTraitPaths = currentTypeParamBoundTraitPaths
     activeTypeParamNames = prevTypeParams + collectGenericTypeParamNames(generics) + extraTypeParams
     activeConstParamNames = prevConstParams + collectGenericConstParamNames(generics)
     if (extraTraitAssocs.isNotEmpty()) {
         currentTraitAssocParamNames = prevTraitAssoc + extraTraitAssocs
+    }
+    val projectedBounds = projectedWhereTraitPaths(generics)
+    if (projectedBounds.isNotEmpty()) {
+        currentTypeParamBoundTraitPaths = prevBoundTraitPaths + projectedBounds
     }
     return try {
         block()
@@ -252,6 +257,7 @@ internal inline fun <R> KotlinJ2KEmitter.withGenericParamScope(
         activeConstParamNames = prevConstParams
         activeTypeParamNames = prevTypeParams
         currentTraitAssocParamNames = prevTraitAssoc
+        if (projectedBounds.isNotEmpty()) currentTypeParamBoundTraitPaths = prevBoundTraitPaths
     }
 }
 
@@ -565,6 +571,9 @@ internal fun KotlinJ2KEmitter.renderItemType(
     if (isLocalItem || isExternalIdentityTypeReexportAlias(item, headerContext.selfCrateAliases, inspector.localInlineModuleNames)) {
         return ""
     }
+    // The associated target depends on the applied Rust type argument. Each use
+    // specializes the alias to its concrete Kotlin type.
+    if (item.projectedTypeAliasSpec() != null) return ""
     val name = rustTypeIdentToKotlin(item.ident.toString())
     if (!reserveUniqueSignature(scopeSignatures, "typealias:$name")) return ""
 
@@ -676,6 +685,7 @@ internal fun KotlinJ2KEmitter.renderItemFn(
     isLocalItem: Boolean = false,
 ): String {
     val isTest = !isLocalItem && hasTestAttribute(item.attrs)
+    val platform = cfgModuleEmission?.takeIf { !isLocalItem && item.sig.cleanFnName() in it.dispatcher.functions }
     val vis =
         when {
             isLocalItem -> ""
@@ -687,7 +697,11 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         val sigHeader =
             renderFunctionSignature(
                 sig = item.sig,
-                visPrefix = vis,
+                visPrefix = vis + when (platform) {
+                    is CfgModuleEmission.Common -> "expect "
+                    is CfgModuleEmission.Actual -> "actual "
+                    null -> ""
+                },
                 openPrefix = "",
                 selfTypeName = null,
                 ownerGenerics = null,
@@ -700,6 +714,7 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         sb.append(renderKDocFromAttributes(item.attrs, indent))
         if (isTest) sb.append(indent).append("@kotlin.test.Test\n")
         sb.append(indent).append(sigHeader)
+        if (platform is CfgModuleEmission.Common) return@withFunctionRenderScope sb.toString()
         val fnBlock = item.block
         val retType = extractReturnSynType(item.sig.output)
         val panicExpectation = if (isTest) extractRustPanicExpectation(item.attrs) else null
@@ -1551,6 +1566,7 @@ private class StructDeclarationEmitter(
                 )
             }
             appendIteratorSupertraitIfApplicable(effectiveAttachedImpls, superTraits, extraMembers)
+            extraMembers += emitter.renderSharedBorrowDefaultOverrides(effectiveAttachedImpls, superTraits, selfTypeWithGenerics, "$indent    ")
             val isOpaqueHandle = !emitter.headerContext.rawAbiMode && isOpaqueFfiHandleStruct(item)
             if (isOpaqueHandle) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
@@ -1564,6 +1580,7 @@ private class StructDeclarationEmitter(
 
             val liveField = if (isOpaqueHandle) null else emitter.sourceTransparentField(item, selfTypeWithGenerics)
             val extraCompanionMembers = mutableListOf<String>()
+            var localLayoutFunction: String? = null
             var forceInternalPrimaryCtor = false
             val swiftSafeBodyProps = mutableListOf<String>()
             val useBodyPropertiesForLargeStruct =
@@ -1584,19 +1601,23 @@ private class StructDeclarationEmitter(
                     )
             } else if (liveField != null) {
                 forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, extraMembers, extraCompanionMembers)
-            } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode && !isLocalItem) {
+            } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode &&
+                (!isLocalItem || StructLayoutComputer.parseStructRepr(item.attrs).isReprC)
+            ) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
-                    extraCompanionMembers +=
-                        StructLayoutComputer.renderStructTypeLayoutMethod(
-                            layout = computedStructLayout,
-                            genericTypeParamsRendered = typeParams,
-                            selfTypeWithGenerics = selfTypeWithGenerics,
-                            coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext),
-                            indent = "$indent    ",
-                            emittedFieldTypesByName = fieldNameAndTypes.toMap(),
-                            useBodyPropertiesCtor = useBodyPropertiesForLargeStruct,
-                            emitter = emitter,
-                        )
+                    val layoutFunction = StructLayoutComputer.renderStructTypeLayoutMethod(
+                        layout = computedStructLayout,
+                        genericTypeParamsRendered = typeParams,
+                        selfTypeWithGenerics = selfTypeWithGenerics,
+                        coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext),
+                        indent = if (isLocalItem) indent else "$indent    ",
+                        emittedFieldTypesByName = fieldNameAndTypes.toMap(),
+                        useBodyPropertiesCtor = useBodyPropertiesForLargeStruct,
+                        emitter = emitter,
+                        localFunctionName = if (isLocalItem) item.localTypeLayoutName() else null,
+                        whereClause = if (isLocalItem) whereClause else "",
+                    )
+                    if (isLocalItem) localLayoutFunction = layoutFunction else extraCompanionMembers += layoutFunction
                 }
             }
 
@@ -1744,6 +1765,7 @@ private class StructDeclarationEmitter(
                 if (!memberLines.endsWith('\n')) sb.append('\n')
                 sb.append(indent).append("}")
             }
+            localLayoutFunction?.let { sb.append('\n').append(it) }
             sb.toString()
         }
     }
@@ -1868,15 +1890,28 @@ private class StructDeclarationEmitter(
         extraCompanionMembers: MutableList<String>,
     ): Boolean {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-        for (sym in listOf("$coreNs.ptr.MutPtr", "$coreNs.mem.TypeLayout", "$coreNs.mem.TransparentTypeLayout", "$coreNs.mem.allocateNativeCell", "$coreNs.mem.UnresolvedTypeLayout")) {
+        for (sym in listOf("$coreNs.ptr.MutPtr", "$coreNs.mem.TypeLayout", "$coreNs.mem.TransparentTypeLayout", "$coreNs.mem.allocateNativeCell")) {
             CoreIntrinsicLowering.registerCoreImport(emitter, sym)
         }
         val (fieldName, fieldType) = liveField
+        val fieldLayoutDefault =
+            emitter.primitiveTypeLayoutExpression(fieldType)
+                ?: if (emitter.headerContext.rustPathDependencyAbis.isNotEmpty()) {
+                    val fieldSource = requireNotNull(sourceSingleField(item)).ty
+                    val resolved = emitter.resolveLayoutType(fieldSource, emptyMap())
+                    emitter.rustPathDependencyScalarLayout(resolved, emitter.renderType(resolved, selfTypeWithGenerics))
+                } else {
+                    null
+                }
+                ?: run {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.UnresolvedTypeLayout")
+                    "UnresolvedTypeLayout()"
+                }
         val transparentConcreteForSwift = !isLocalItem && vis == "public " && fieldType.trim() !in unboundedOwnerTypeParams
         val fieldIsConcreteGeneric = isFieldConcreteGeneric(fieldType)
         ctorParams.clear()
         ctorParams += "public val fieldStorage: MutPtr<$fieldType>"
-        ctorParams += "public val fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()"
+        ctorParams += "public val fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault"
         bodyFieldProps.clear()
         val setterPrefix = if (fieldIsConcreteGeneric) "internal set" else "set"
         extraMembers +=
@@ -1890,19 +1925,22 @@ private class StructDeclarationEmitter(
             } ?: "fieldLayout"
         val secCtorVis = if (transparentConcreteForSwift) "internal" else "public"
         extraMembers +=
-            "$indent    $secCtorVis constructor($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()) : " +
+            "$indent    $secCtorVis constructor($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault) : " +
             "this(allocateNativeCell($fieldName, $alignedFieldLayout), $alignedFieldLayout)"
-        extraMembers +=
-            "$indent    public fun pointerLayout(): TypeLayout<$selfTypeWithGenerics> = " +
-            "TransparentTypeLayout(fieldLayout, { ptr, layout -> $selfTypeWithGenerics(ptr, layout) }, { it.$fieldName })"
+        val pointerLayout = "TransparentTypeLayout(fieldLayout, { ptr, layout -> $selfTypeWithGenerics(ptr, layout) }, { it.$fieldName })"
+        extraMembers += "$indent    public fun pointerLayout(): TypeLayout<$selfTypeWithGenerics> = $pointerLayout"
         if (transparentConcreteForSwift) {
             val fnTypeParams = if (typeParams.isNotEmpty()) "$typeParams " else ""
             extraCompanionMembers +=
-                "$indent        public operator fun ${fnTypeParams}invoke($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()): $selfTypeWithGenerics = " +
+                "$indent        public operator fun ${fnTypeParams}invoke($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics = " +
                 "$selfTypeWithGenerics($fieldName, fieldLayout)"
             extraCompanionMembers +=
-                "$indent        public fun ${fnTypeParams}fromFieldStorage(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()): $selfTypeWithGenerics = " +
+                "$indent        public fun ${fnTypeParams}fromFieldStorage(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics = " +
                 "$selfTypeWithGenerics(fieldStorage, fieldLayout)"
+            if (hasConcreteScalarTransparentLayout(item)) {
+                extraCompanionMembers +=
+                    "$indent        public fun typeLayout(fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): TypeLayout<$selfTypeWithGenerics> = $pointerLayout"
+            }
         }
         return transparentConcreteForSwift
     }
@@ -2382,11 +2420,18 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
             return sb.toString()
         }
         val isSimpleEnum = variants.isNotEmpty() && variants.all { it.fields is Fields.Unit }
+        val fixedWidthReprType = if (isLocalItem) null else fixedWidthFieldlessEnumReprType(item)
         val hasVariantCollidingWithTypeName = isSimpleEnum && variants.any { rustTypeIdentToKotlin(it.ident.toString()) == typeName }
         if ((useFinalAbiLayout || hasVariantCollidingWithTypeName) && isSimpleEnum && typeParams.isEmpty() && superTraits.isEmpty()) {
-            return renderReprKotlinEnumClass(sb, item, variants, attachedImpls, typeName, selfTypeWithGenerics, vis, indent, isLocalItem, multilineHeader)
+            return renderReprKotlinEnumClass(
+                sb, item, variants, attachedImpls, typeName, selfTypeWithGenerics, vis, indent, isLocalItem, multilineHeader, fixedWidthReprType,
+            )
         }
 
+        val enumLayoutMembers =
+            fixedWidthReprType?.let { reprType ->
+                listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, variantKotlinNames.toList(), "$indent        "))
+            }.orEmpty()
         val enumAssocTypeParamNames = sourceAssociatedParameters(item.generics).map { it.associated }
         val attachedMembers =
             withOwnerSupertraitScope(superTraits, ownerIsPublic = (vis == "public ")) {
@@ -2397,13 +2442,14 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                         attachedImpls,
                         "$indent    ",
                         extraMembers = crossFileBridgeMembers,
+                        extraCompanionMembers = enumLayoutMembers,
                         isLocalClass = isLocalItem,
                         emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
                     )
                 }
             }
         val hasDiscriminants = isSimpleEnum && typeParams.isEmpty() && variants.any { it.discriminant != null }
-        val reprKotlinType = if (hasDiscriminants) (extractEnumReprKotlinType(item.attrs) ?: "Int") else null
+        val reprKotlinType = fixedWidthReprType ?: if (hasDiscriminants) (extractEnumReprKotlinType(item.attrs) ?: "Int") else null
         val reprNumKind = reprKotlinType?.let(this::resolveNumericKind)
 
         sb.append("${indent}${vis}sealed class $typeName$typeParams")
@@ -2494,9 +2540,15 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
     indent: String,
     isLocalItem: Boolean,
     multilineHeader: Boolean,
+    fixedWidthReprType: String?,
 ): String {
-    val reprKotlinType = extractEnumReprKotlinType(item.attrs) ?: "UInt"
+    val reprKotlinType = fixedWidthReprType ?: extractEnumReprKotlinType(item.attrs) ?: "UInt"
     val reprNumKind = resolveNumericKind(reprKotlinType) ?: NumericKind.U32
+    val enumLayoutMembers =
+        fixedWidthReprType?.let { reprType ->
+            val entries = variants.map { reprKotlinEnumEntryName(it, typeName) }.distinct()
+            listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, entries, "$indent        "))
+        }.orEmpty()
     val enumFilteredImpls =
         attachedImpls.filterNot { it.traitPath?.path?.lastIdentText() in setOf("Clone", "Default") }
     val attachedMembers =
@@ -2506,6 +2558,7 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
                 item.generics,
                 enumFilteredImpls,
                 "$indent    ",
+                extraCompanionMembers = enumLayoutMembers,
                 isLocalClass = isLocalItem,
                 isEnumClass = true,
                 emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
@@ -2518,9 +2571,7 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
     val seenEntryNames = hashSetOf<String>()
     val entryLines = mutableListOf<String>()
     for (v in variants) {
-        val rawVar = v.ident.toString().removePrefix("r#")
-        val rawEntryName = if (isScreamingSnakeIdent(rawVar)) rustConstIdentToKotlin(v.ident.toString()) else rustTypeIdentToKotlin(v.ident.toString())
-        val entryName = if (rawEntryName == typeName) "${rawEntryName}Variant" else rawEntryName
+        val entryName = reprKotlinEnumEntryName(v, typeName)
         if (!seenEntryNames.add(entryName)) continue
         val vHeader = renderLeadingTrivia(v, "$indent    ") + renderKDocFromAttributes(v.attrs, "$indent    ")
         val explicitExpr = v.discriminant?.expr
@@ -2536,12 +2587,54 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
         entryLines += "$vHeader$indent    $entryName($discArg)"
     }
     if (attachedMembers.isNotEmpty()) {
-        sb.append(entryLines.joinToString(",\n")).append(";\n\n$attachedMembers\n")
+        sb.append(entryLines.joinToString(",\n")).append(";\n")
+        if (fixedWidthReprType != null) {
+            appendDiscriminantConversionMethods(sb, indent, attachedMembers, "value", reprKotlinType)
+        }
+        sb.append('\n').append(attachedMembers).append('\n')
     } else {
         sb.append(entryLines.joinToString(",\n")).append(",\n")
     }
     sb.append(indent).append("}")
     return sb.toString()
+}
+
+private val FIXED_WIDTH_ENUM_REPRS = setOf("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")
+
+internal fun KotlinJ2KEmitter.fixedWidthFieldlessEnumReprType(item: Item.Enum): String? {
+    val repr = extractEnumReprRustIdent(item.attrs)?.takeIf { it in FIXED_WIDTH_ENUM_REPRS } ?: return null
+    val variants = item.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
+    if (!item.generics.params.isEmpty() || variants.isEmpty() || variants.any { it.fields !is Fields.Unit }) return null
+    return kotlinBuiltinTypeName(rustTypeIdentToKotlin(repr))
+}
+
+private fun KotlinJ2KEmitter.reprKotlinEnumEntryName(variant: Variant, typeName: String): String {
+    val rawName = variant.ident.cleanIdent()
+    val name = if (isScreamingSnakeIdent(rawName)) rustConstIdentToKotlin(rawName) else rustTypeIdentToKotlin(rawName)
+    return if (name == typeName) "${name}Variant" else name
+}
+
+private fun KotlinJ2KEmitter.renderFixedWidthEnumLayoutMember(
+    typeName: String,
+    reprType: String,
+    variantNames: List<String>,
+    indent: String,
+): String {
+    val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem"
+    val typeLayout = bindOrQualifyResolvedCrossSymbol("$memPkg.TypeLayout")
+    val transparentLayout = bindOrQualifyResolvedCrossSymbol("$memPkg.TransparentTypeLayout")
+    val primitiveLayout = requireNotNull(primitiveTypeLayoutExpression(reprType))
+    return buildString {
+        appendLine("${indent}public fun typeLayout(): $typeLayout<$typeName> =")
+        appendLine("$indent    $transparentLayout<$typeName, $reprType>($primitiveLayout, { discriminant ->")
+        appendLine("$indent        when (discriminant) {")
+        for (variant in variantNames) {
+            appendLine("$indent            $typeName.$variant.value -> $typeName.$variant")
+        }
+        appendLine("$indent            else -> throw IllegalArgumentException(\"Invalid $typeName discriminant: \" + discriminant)")
+        appendLine("$indent        }")
+        append("$indent    }, { it.value })")
+    }
 }
 
 private fun formatSealedVariantStep(prevValueExpr: String, reprNumKind: NumericKind?): String {

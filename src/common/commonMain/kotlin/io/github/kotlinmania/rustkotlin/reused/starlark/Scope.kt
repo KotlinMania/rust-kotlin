@@ -512,5 +512,14 @@ internal class ModuleScopeBuilder(
         return scopeData.getBinding(found.second)
     }
 
+    fun resolveAncestorModuleBinding(rawName: String, levels: Int): Binding? {
+        if (levels !in 0..moduleUnscopes.size) return null
+        var found = scopeData.getScope(ScopeId.module()).getName(rawName)
+        for (scope in moduleUnscopes.takeLast(levels).asReversed()) {
+            scope.bindings[rawName]?.let { binding -> found = binding.undo }
+        }
+        return found?.let { scopeData.getBinding(it.second) }
+    }
+
     fun isImportedModuleInScope(rawName: String): Boolean = resolveModuleBinding(rawName)?.isModuleImport == true
 }

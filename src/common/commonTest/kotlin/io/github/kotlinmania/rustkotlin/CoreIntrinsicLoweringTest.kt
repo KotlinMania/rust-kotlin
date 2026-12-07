@@ -750,7 +750,7 @@ class CoreIntrinsicLoweringTest {
               "km-io",
             ]
             """.trimIndent() + "\n"
-        assertEquals("0.3.4", DEFAULT_RUST_LANG_KOTLIN_VERSION)
+        assertEquals("0.3.5", DEFAULT_RUST_LANG_KOTLIN_VERSION)
         val updated = ensureRustLangInLibsVersionsToml(initialToml, commonMainBundleName = "demo-commonMain")
         assertContains(updated, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
         assertContains(updated, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")

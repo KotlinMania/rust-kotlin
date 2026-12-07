@@ -417,11 +417,11 @@ private class WasmWasiActualsEmitter(
         val signature = formatKotlinActualParamsSig(entry.params, isVariadic = false)
         val call = "$callee(${entry.params.joinToString(", ") { collector.renderWasmWasiScalarArgument(it) }})"
         return if (entry.returnBridgeKind == CAbiBridgeKind.NEVER) {
-            "${entry.visibilityPrefix}actual fun ${entry.kotlinName}($signature): Nothing {\n" +
+            "${entry.visibilityPrefix}${collector.kotlinImplementationModifier}fun ${entry.kotlinName}($signature): Nothing {\n" +
                 "    $call\n    error(\"C noreturn function ${entry.wrapperSymbolName} returned\")\n}"
         } else {
             val result = collector.renderWasmWasiScalarReturn(call, entry.kotlinReturnType, entry.returnBridgeKind)
-            "${entry.visibilityPrefix}actual fun ${entry.kotlinName}($signature): ${entry.kotlinReturnType} =\n    $result"
+            "${entry.visibilityPrefix}${collector.kotlinImplementationModifier}fun ${entry.kotlinName}($signature): ${entry.kotlinReturnType} =\n    $result"
         }
     }
 

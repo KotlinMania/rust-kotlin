@@ -28,6 +28,7 @@ import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.UseTree
+import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
@@ -870,7 +871,7 @@ internal fun KotlinJ2KEmitter.transparentConstructorField(
     return if (constructs) field.first to transparentFactoryLayoutType(declaration, selfType) else null
 }
 
-private fun sourceSingleField(item: Item.Struct) =
+internal fun sourceSingleField(item: Item.Struct) =
     when (val fields = item.fields) {
         is Fields.Named -> {
             val named = fields.fields.named.toList()
@@ -883,11 +884,35 @@ private fun sourceSingleField(item: Item.Struct) =
         is Fields.Unit -> null
     }
 
+internal fun hasConcreteScalarTransparentLayout(item: Item.Struct): Boolean =
+    item.vis is Visibility.Public &&
+        item.generics.params.none { it is GenericParam.TypeParam || it is GenericParam.ConstParam } &&
+        StructLayoutComputer.parseStructRepr(item.attrs).isTransparent &&
+        fixedScalarPointerCodec(sourceSingleField(item)?.ty) != null
+
 internal data class SourceAssociatedParameter(
     val owner: String,
     val trait: String,
     val associated: String,
+    val projectedOwner: SynType? = null,
 )
+
+private fun genericProjectionPredicates(generics: Generics): List<Pair<String, WherePredicate.TypePredicate>> {
+    val parameters = generics.typeParamIdentNames().toSet()
+    return generics.wherePredicatesList().filterIsInstance<WherePredicate.TypePredicate>().mapNotNull { predicate ->
+        val path = unwrapSynType(predicate.boundedTy) as? SynType.Path ?: return@mapNotNull null
+        if (path.qself == null && path.path.segments.size < 2) return@mapNotNull null
+        val owner = path.qself?.let { singleUnqualifiedPathIdent(unwrapSynType(it.ty)) } ?: path.path.segments.first()?.identText()
+        owner?.takeIf { it in parameters }?.let { it to predicate }
+    }
+}
+
+internal fun projectedWhereTraitPaths(generics: Generics): Map<String, List<Path>> =
+    genericProjectionPredicates(generics).mapNotNull { (_, predicate) ->
+        val name = extractAssocProjectionNameFromType(predicate.boundedTy) ?: return@mapNotNull null
+        val paths = predicate.bounds.toList().filterIsInstance<TypeParamBound.Trait>().filter { it.maybe == null }.map { it.path }
+        if (paths.isEmpty()) null else name to paths
+    }.groupBy({ it.first }, { it.second }).mapValues { (_, paths) -> paths.flatten() }
 
 internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
     generics: Generics,
@@ -912,10 +937,8 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
         }
     }
     val ownerSimple = ownerTypeSimpleName ?: currentBoundedTypeName?.headKotlinTypePath()
-    return declaredTypeParams
-        .flatMap { rawParamIdent ->
-            boundsByParam[rawParamIdent]
-                .orEmpty()
+    fun boundParameters(rawParamIdent: String, bounds: List<TypeParamBound>, projectedOwner: SynType? = null): List<SourceAssociatedParameter> =
+        bounds
                 .filterIsInstance<TypeParamBound.Trait>()
                 .filter { bound ->
                     val bIdent = bound.path.lastIdentText()
@@ -937,9 +960,20 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
                             .orEmpty()
                             .mapNotNull { if (it.default == null) rustTypeIdentToKotlin(it.ident.toString()) else null }
                     val assocNames = sameFileAssocs.ifEmpty { lookupTraitDefaultlessAssocTypes(rustTypeIdentToKotlin(trait), bound.path) }
-                    assocNames.mapNotNull { if (it != ownerSimple) SourceAssociatedParameter(rawParamIdent, trait, it) else null }
+                    val explicit = if (projectedOwner == null) emptySet() else {
+                        val arguments = bound.path.segments.last()?.arguments as? PathArguments.AngleBracketed
+                        arguments?.args?.toList().orEmpty().filterIsInstance<GenericArgument.AssocTypeArg>()
+                            .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.toString()) }
+                    }
+                    assocNames.mapNotNull {
+                        if (it != ownerSimple && it !in explicit) SourceAssociatedParameter(rawParamIdent, trait, it, projectedOwner) else null
+                    }
                 }
-        }.distinct()
+    val direct = declaredTypeParams.flatMap { name -> boundParameters(name, boundsByParam[name].orEmpty()) }
+    val projected = genericProjectionPredicates(generics).flatMap { (owner, predicate) ->
+        boundParameters(owner, predicate.bounds.toList(), predicate.boundedTy)
+    }
+    return (direct + projected).distinct()
 }
 
 internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: String?): List<String> {
@@ -966,7 +1000,7 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
         val parameters = declGenerics.typeParamIdentNames()
         val substitutions = parameters.zip(segment.arguments.angleTypeArgs()).toMap()
         sourceAssociatedParameters(declGenerics).map { parameter ->
-            val actual = substitutions[parameter.owner]
+            val actual = parameter.projectedOwner?.let { resolveLayoutType(it, substitutions) } ?: substitutions[parameter.owner]
             val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) }
             when {
                 binding != null -> renderType(binding, selfType)
@@ -1011,6 +1045,12 @@ internal fun KotlinJ2KEmitter.sourceAssociatedBinding(
         if (pattern is SynType.Ptr && actual is SynType.Ptr) {
             return pattern.mutability.toTokenStream().toString() == actual.mutability.toTokenStream().toString() &&
                 match(pattern.elem, actual.elem, parameters, bindings)
+        }
+        if (pattern is SynType.Tuple && actual is SynType.Tuple) {
+            val patternElements = pattern.elems.toList()
+            val actualElements = actual.elems.toList()
+            return patternElements.size == actualElements.size &&
+                patternElements.zip(actualElements).all { (patternElem, actualElem) -> match(patternElem, actualElem, parameters, bindings) }
         }
         val p = pattern as? SynType.Path
         val a = actual as? SynType.Path
@@ -1097,6 +1137,30 @@ private fun KotlinJ2KEmitter.layoutSubstitutions(
 private fun KotlinJ2KEmitter.layoutRenderedType(type: SynType, selfType: String?, substitutions: Map<String, SynType>): String =
     renderType(resolveLayoutType(type, substitutions), selfType)
 
+internal fun KotlinJ2KEmitter.rustPathDependencyScalarLayout(type: SynType, renderedType: String): String? {
+    if (headerContext.rustPathDependencyAbis.isEmpty()) return null
+    val path = type.unqualifiedPath() ?: return null
+    val owner = renderedType.headKotlinTypePath()
+    if (owner.isEmpty() || owner != renderedType) return null
+    val qualifiedOwner =
+        if ('.' in owner) {
+            owner
+        } else {
+            if (owner in inspector.declaredTypeNames || owner in activeTypeParamNames) return null
+            val raw = path.takeIf { it.segments.size == 1 }?.lastCleanIdent()
+            val sourceBinding =
+                raw?.takeIf { rustTypeIdentToKotlin(it) == owner }
+                    ?.let(scopeBuilder::resolveModuleBinding)
+                    ?.takeUnless { it.isModuleImport }
+                    ?.importedPath
+            sourceBinding ?: importedSimpleNameToPkg[owner]?.let { "$it.$owner" } ?: return null
+        }
+    val (namespace, provider) = lookupRustPathDependencyAbi(qualifiedOwner) ?: return null
+    val scopedOwner = qualifiedOwner.removePrefix("$namespace.")
+    if (scopedOwner !in provider.concreteScalarTransparentLayoutOwners) return null
+    return "$owner.typeLayout()"
+}
+
 internal fun KotlinJ2KEmitter.sourcePointerLayout(
     type: SynType,
     selfType: String?,
@@ -1104,6 +1168,19 @@ internal fun KotlinJ2KEmitter.sourcePointerLayout(
     substitutions: Map<String, SynType> = emptyMap(),
     visiting: Set<String> = emptySet(),
 ): String? = SourcePointerLayoutResolver(this).resolve(type, selfType, available, substitutions, visiting)
+
+internal fun KotlinJ2KEmitter.localReprCStruct(type: SynType): Item.Struct? {
+    val name = type.unqualifiedPath()?.singleSegment()?.cleanIdent() ?: return null
+    val declaration = activeLocalBlockItems.filterIsInstance<Item.Struct>().firstOrNull {
+        it.ident.cleanIdent() == name && !itemHasDocOnlyCfg(it)
+    } ?: return null
+    return declaration.takeIf { StructLayoutComputer.parseStructRepr(it.attrs).isReprC }
+}
+
+internal fun Item.Struct.localTypeLayoutName(): String {
+    val start = ident.span().start()
+    return "localTypeLayoutL${start.line}C${start.column}"
+}
 
 internal fun KotlinJ2KEmitter.transparentFactoryLeaf(
     declaration: Item.Struct,
@@ -1228,6 +1305,7 @@ private class SourcePointerLayoutResolver(
         val resolved = emitter.resolveLayoutType(sourceType, substitutions)
         val rendered = emitter.renderType(resolved, selfType)
         available[rendered]?.let { return it }
+        emitter.rustPathDependencyScalarLayout(resolved, rendered)?.let { return it }
         if (resolved is SynType.Tuple && resolved.elems.isEmpty()) return primitiveLayouts("UNIT")
         if (resolved is SynType.Array) {
             val elemRendered = emitter.renderType(resolved.elem, selfType)
@@ -1251,6 +1329,8 @@ private class SourcePointerLayoutResolver(
         if (emitter.currentTypedLocals["fieldLayout"] in expectedLayoutTypes) return "fieldLayout"
         val matchingDict = emitter.currentTypedLocals.entries.singleOrNull { it.value in expectedLayoutTypes }
         if (matchingDict != null) return matchingDict.key
+        emitter.sameFileFixedWidthEnumLayout(rendered)?.let { return it }
+        if (emitter.isRuntimeRustCharType(rendered)) return emitter.primitiveTypeLayoutExpression(rendered)
         fixedScalarPointerCodec(resolved)?.let { return importMem("PrimitiveLayouts", it) }
         when (val primitive = singleUnqualifiedPathIdent(resolved)) {
             "f16", "F16" -> return primitiveLayouts("F16_LAYOUT")
@@ -1305,7 +1385,8 @@ private class SourcePointerLayoutResolver(
                 "TransparentTypeLayout($fieldLayout, $ctorLambda, { it.value })",
             )
         }
-        val declaration = emitter.transparentDeclaration(rendered) ?: return null
+        val localDeclaration = emitter.localReprCStruct(resolved)
+        val declaration = localDeclaration ?: emitter.transparentDeclaration(rendered) ?: return null
         val field = emitter.sourceTransparentField(declaration, rendered)
         if (field != null) {
             val nested = emitter.layoutSubstitutions(resolved, declaration, emptyMap())
@@ -1333,7 +1414,8 @@ private class SourcePointerLayoutResolver(
                     "$paramLayoutName = $argLayout"
                 }
             val renderedTypeArgs = if (typeArgs.isEmpty()) "" else "<${typeArgs.joinToString(", ") { emitter.renderType(it, selfType) }}>"
-            return "$ownerBase.typeLayout$renderedTypeArgs(${argExprs.joinToString(", ")})"
+            val factory = localDeclaration?.localTypeLayoutName() ?: "$ownerBase.typeLayout"
+            return "$factory$renderedTypeArgs(${argExprs.joinToString(", ")})"
         }
         return null
     }
@@ -1472,6 +1554,7 @@ private class SourceAstTypeInferrer(
                 }
             }
             is Expr.Field -> inferFieldInitializer(source)
+            is Expr.Struct -> SynType.Path(source.qself, source.path).takeIf { emitter.localReprCStruct(it) != null }
             is Expr.Call -> CoreIntrinsicLowering.inferCoreIntrinsicReturnSynType(source, emitter) ?: inferFnCallInitializer(source)
             is Expr.MethodCall -> inferMethodCallInitializer(source)
             is Expr.Cast -> emitter.resolveInferredFnPtrCastType(source, null) ?: source.ty

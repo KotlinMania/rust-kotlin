@@ -1544,7 +1544,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public fun readBytes(n: Int = 0)")
         assertContains(out, "public override fun read(buf: MutableList<UByte>)")
         assertContains(out, "public open operator fun div(rhs: MyWrap): MyWrap")
-        assertContains(out, "val empty = \"\"")
+        assertContains(out, "val empty = RustAllocString.new()")
         assertContains(out, "f.append(")
         assertContains(out, "Ordering.Acquire")
         assertContains(out, "val c: CInt = 0")

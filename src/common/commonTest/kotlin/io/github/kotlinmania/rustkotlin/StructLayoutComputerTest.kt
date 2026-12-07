@@ -26,6 +26,49 @@ class StructLayoutComputerTest {
     }
 
     @Test
+    fun reprCKeepsTypedRustMarkersAtZeroSizeAndOneByteAlignment() {
+        val rustSource =
+            """
+            #[repr(C)]
+            pub struct MarkedBytes {
+                pub first: u8,
+                pub phantom: core::marker::PhantomData<u64>,
+                pub pinned: core::marker::PhantomPinned,
+                pub last: u8,
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rustSource).text
+        assertContains(kt, "phantom: PhantomData<ULong>")
+        assertContains(kt, "pinned: PhantomPinned")
+        assertContains(kt, "override val sizeBytes: Long = 2L")
+        assertContains(kt, "override val alignBytes: Long = 1L")
+        assertContains(kt, "(PhantomData.typeLayout<ULong>()).readNative(addr + 1L)")
+        assertContains(kt, "(PhantomPinned.typeLayout()).readNative(addr + 1L)")
+        assertContains(kt, "(PrimitiveLayouts.U8).writeNative(addr + 1L, value.last)")
+    }
+
+    @Test
+    fun reprCUsesTheActualLayoutOfALocalTypeNamedPhantomPinned() {
+        val rustSource =
+            """
+            #[repr(C)]
+            pub struct PhantomPinned { pub word: u32 }
+
+            #[repr(C)]
+            pub struct Header {
+                pub first: u8,
+                pub local: PhantomPinned,
+                pub last: u8,
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rustSource).text
+        assertContains(kt, "override val sizeBytes: Long = 12L")
+        assertContains(kt, "override val alignBytes: Long = 4L")
+        assertContains(kt, "(PhantomPinned.typeLayout()).readNative(addr + 4L)")
+        assertContains(kt, "(PrimitiveLayouts.U8).writeNative(addr + 8L, value.last)")
+    }
+
+    @Test
     fun reprPackedEliminatesInterFieldAndTrailingPadding() {
         val rustSource =
             """

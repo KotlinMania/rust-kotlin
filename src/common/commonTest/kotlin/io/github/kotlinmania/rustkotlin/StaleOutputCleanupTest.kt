@@ -13,23 +13,22 @@ import kotlin.test.assertTrue
  * file in the same output directory is retained.
  */
 class StaleOutputCleanupTest {
-
     private val memmap2Dir = "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/memmap2"
 
     /** A freshly generated chunk — must be retained. */
     private val structsPath = "$memmap2Dir/Memmap2Structs.kt"
     private val structsContent =
-        "package io.github.kotlinmania.memmap2\n\nclass Memmap2Structs\n"
+        "// port-lint: source mapping.rs\npackage io.github.kotlinmania.memmap2\n\nclass Memmap2Structs\n"
 
     /** A previous split output no longer produced — superseded, must be removed. */
     private val staleOptionsPath = "$memmap2Dir/MmapOptions.kt"
     private val staleOptionsContent =
-        "package io.github.kotlinmania.memmap2\n\nclass MmapOptions\n"
+        "// port-lint: source mapping.rs\npackage io.github.kotlinmania.memmap2\n\nclass MmapOptions\n"
 
     /** An independent user file marked manual — must always be retained. */
     private val manualPath = "$memmap2Dir/ManualExtensions.kt"
     private val manualContent =
-        "// rust-kotlin: manual\npackage io.github.kotlinmania.memmap2\n\nfun extra() {}\n"
+        "// rust-kotlin: manual\n// port-lint: source mapping.rs\npackage io.github.kotlinmania.memmap2\n\nfun extra() {}\n"
 
     private fun reader(paths: Map<String, String>): (String) -> String? = { p -> paths[p] }
 
@@ -55,6 +54,19 @@ class StaleOutputCleanupTest {
         val superseded = findSupersededKotlinOutputs(written, candidates, reader(paths))
 
         assertTrue(superseded.none { it.path == manualPath }, "manual-protected file must be retained")
+    }
+
+    @Test
+    fun retainsUnmarkedFilesAndDifferentSourceOrTestOutputs() {
+        val paths =
+            mapOf(
+                structsPath to structsContent,
+                "$memmap2Dir/MemmapError.kt" to "package io.github.kotlinmania.memmap2\n",
+                "$memmap2Dir/Advice.kt" to "// port-lint: source advice.rs\npackage io.github.kotlinmania.memmap2\n",
+                "$memmap2Dir/MappingTest.kt" to "// port-lint: tests mapping.rs\npackage io.github.kotlinmania.memmap2\n",
+            )
+
+        assertTrue(findSupersededKotlinOutputs(setOf(structsPath), paths.keys, reader(paths)).isEmpty())
     }
 
     @Test

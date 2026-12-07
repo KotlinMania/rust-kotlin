@@ -2,9 +2,11 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.io.files.SystemFileSystem
 import io.github.kotlinmania.procmacro2.Delimiter
+import io.github.kotlinmania.procmacro2.Ident
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ForeignItem
@@ -14,17 +16,23 @@ import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
+import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
+import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.token.PathSep
 import io.github.kotlinmania.io.files.Path as KmPath
 
 internal object CrateTraitAstRegistry {
@@ -44,7 +52,88 @@ internal data class CrateStandaloneTraitFnSpec(
     val implGenerics: Generics,
     val implSelfType: SynType,
     val sourceSubpkg: String,
+    val nominalFromEndpoints: Pair<List<String>, List<String>>? = null,
 )
+
+internal data class CrateStandaloneStaticTraitMethod(
+    val trait: String,
+    val kotlinName: String,
+    val sourceSubpkg: String,
+    val arity: Int,
+    val nominalReturnType: String?,
+)
+
+internal data class BorrowedSliceMethodSpec(
+    val elementType: SynType,
+    val subpackage: String,
+    val replacesReceiver: Boolean,
+)
+
+internal fun borrowedSliceImplElement(impl: Item.Impl): SynType? {
+    if (impl.generics.params.toList().any { it !is GenericParam.LifetimeParam }) return null
+    val reference = unwrapSynType(impl.selfType) as? SynType.Reference ?: return null
+    if (reference.mutability != null) return null
+    val slice = unwrapSynType(reference.elem) as? SynType.Slice ?: return null
+    val element = unwrapSynType(slice.elem)
+    val name = singleUnqualifiedPathIdent(element) ?: return null
+    return element.takeIf { name in SCANNER_RUST_TO_SCALAR_KIND || name == "bool" || name == "char" }
+}
+
+internal fun borrowedSliceReceiverMethods(impl: Item.Impl): Map<String, Boolean> {
+    if (borrowedSliceImplElement(impl) == null) return emptyMap()
+    fun unwrapped(expr: Expr): Expr = when (expr) {
+        is Expr.Paren -> unwrapped(expr.expr)
+        is Expr.Group -> unwrapped(expr.expr)
+        else -> expr
+    }
+    fun isSelf(expr: Expr): Boolean = unwrapped(expr).unqualifiedPath()?.isIdent("self") == true
+
+    val methods = impl.items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg)
+    val mutatedReceiver = mutableSetOf<String>()
+    val callsFromMutBorrow = linkedMapOf<String, Set<String>>()
+    for (method in methods) {
+        val receiver = method.sig.inputs.toList().firstOrNull() as? FnArg.Receiver ?: continue
+        val name = method.sig.cleanFnName()
+        if ((receiver.kind as? ReceiverKind.Reference)?.mutability == null) continue
+        val delegatedCalls = mutableSetOf<String>()
+        object : Visit() {
+            override fun visitItem(i: Item) = Unit
+
+            override fun visitExprAssign(e: Expr.Assign) {
+                val lhs = unwrapped(e.left) as? Expr.Unary
+                if (lhs?.op is UnOp.Deref && isSelf(lhs.expr)) mutatedReceiver += name
+                super.visitExprAssign(e)
+            }
+
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                if (isSelf(e.receiver)) delegatedCalls += e.method.cleanIdent()
+                super.visitExprMethodCall(e)
+            }
+        }.visitBlock(method.block)
+        callsFromMutBorrow[name] = delegatedCalls
+    }
+    while (mutatedReceiver.addAll(callsFromMutBorrow.filterValues { calls -> calls.any { it in mutatedReceiver } }.keys)) {
+        // Keep calling methods on the same borrowed place as the method that replaces it.
+    }
+    return methods.filter { it.sig.hasSelfReceiver() }.associate { it.sig.cleanFnName() to (it.sig.cleanFnName() in mutatedReceiver) }
+}
+
+internal data class ProjectedTypeAliasSpec(
+    val typeParameters: List<String>,
+    val projection: SynType.Path,
+)
+
+internal fun Item.ItemType.projectedTypeAliasSpec(): ProjectedTypeAliasSpec? {
+    val projection = unwrapSynType(ty) as? SynType.Path ?: return null
+    val qself = projection.qself ?: return null
+    if (qself.asToken == null || qself.position + 1 != projection.path.segments.size) return null
+    val ownerParam = singleUnqualifiedPathIdent(qself.ty) ?: return null
+    val params = generics.params.filterIsInstance<GenericParam.TypeParam>()
+    if (params.size != generics.params.size || params.any { it.default != null }) return null
+    val typeParameters = params.map { it.ident.toString() }
+    if (ownerParam !in typeParameters) return null
+    return ProjectedTypeAliasSpec(typeParameters, projection)
+}
 
 internal data class CrateFnAstSnapshot(
     val topFnsByRawName: Map<String, Item.Fn> = emptyMap(),
@@ -52,6 +141,12 @@ internal data class CrateFnAstSnapshot(
     val blanketTraitConsts: List<Pair<String, BlanketTraitConstSpec>> = emptyList(),
     val blanketTraitDefaultFns: List<BlanketTraitDefaultFnSpec> = emptyList(),
     val standaloneTraitFnsByKtName: Map<String, CrateStandaloneTraitFnSpec> = emptyMap(),
+    val projectedTypeAliases: Map<String, ProjectedTypeAliasSpec> = emptyMap(),
+    val borrowedSliceMethods: Map<String, List<BorrowedSliceMethodSpec>> = emptyMap(),
+    val scopedStandaloneFromFns: List<Pair<String, CrateStandaloneTraitFnSpec>> = emptyList(),
+    val methodResultErrorPaths: Map<Pair<String, String>, List<String>> = emptyMap(),
+    val standaloneStaticTraitMethods: Map<Pair<String, String>, List<CrateStandaloneStaticTraitMethod>> = emptyMap(),
+    val inherentStaticMethods: Set<Pair<String, String>> = emptySet(),
 )
 
 internal object CrateFnAstRegistry {
@@ -65,7 +160,13 @@ internal object CrateFnAstRegistry {
             snapshot.implMethodsByOwnerAndRawName.isNotEmpty() ||
             snapshot.blanketTraitConsts.isNotEmpty() ||
             snapshot.blanketTraitDefaultFns.isNotEmpty() ||
-            snapshot.standaloneTraitFnsByKtName.isNotEmpty()
+            snapshot.standaloneTraitFnsByKtName.isNotEmpty() ||
+            snapshot.projectedTypeAliases.isNotEmpty() ||
+            snapshot.borrowedSliceMethods.isNotEmpty() ||
+            snapshot.scopedStandaloneFromFns.isNotEmpty() ||
+            snapshot.methodResultErrorPaths.isNotEmpty() ||
+            snapshot.standaloneStaticTraitMethods.isNotEmpty() ||
+            snapshot.inherentStaticMethods.isNotEmpty()
         ) {
             registry.put(key, snapshot)
         }
@@ -76,6 +177,12 @@ internal object CrateFnAstRegistry {
         rawName: String,
     ): Item.Fn? =
         if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    fun lookupBorrowedSliceMethods(key: String?, rawName: String): List<BorrowedSliceMethodSpec> =
+        if (key == null) emptyList() else registry[key]?.borrowedSliceMethods?.get(rawName).orEmpty()
+
+    fun lookupProjectedTypeAlias(key: String?, scopedName: String): ProjectedTypeAliasSpec? =
+        if (key == null) null else registry[key]?.projectedTypeAliases?.get(scopedName)
 
     fun lookupMethod(
         key: String?,
@@ -100,6 +207,18 @@ internal object CrateFnAstRegistry {
                     spec.sig.inputs.size == 1
             }.map { it.key to it.value }
     }
+
+    fun lookupScopedStandaloneFromFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> =
+        if (key == null) emptyList() else registry[key]?.scopedStandaloneFromFns.orEmpty()
+
+    fun lookupMethodResultErrorPath(key: String?, scopedOwner: String, method: String): List<String>? =
+        if (key == null) null else registry[key]?.methodResultErrorPaths?.get(scopedOwner to method)
+
+    fun lookupStandaloneStaticTraitMethods(key: String?, owner: String, method: String): List<CrateStandaloneStaticTraitMethod> =
+        if (key == null) emptyList() else registry[key]?.standaloneStaticTraitMethods?.get(owner to method).orEmpty()
+
+    fun hasInherentStaticMethod(key: String?, owner: String, method: String): Boolean =
+        key != null && (owner to method) in registry[key]?.inherentStaticMethods.orEmpty()
 
     fun lookupStandaloneDefaultFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> {
         val map = if (key == null) return emptyList() else registry[key]?.standaloneTraitFnsByKtName.orEmpty()
@@ -146,6 +265,67 @@ internal object CrateFnAstRegistry {
     }
 }
 
+internal class SignatureUseAliases(
+    private val targets: Map<String, List<String>>,
+) {
+    constructor(items: List<Item>) : this(
+        buildMap {
+            for (item in items) {
+                if (item !is Item.Use || itemHasDocOnlyCfg(item)) continue
+                val leaves = mutableListOf<UseLeaf>()
+                collectUseLeaves(item.tree, emptyList(), leaves)
+                for (leaf in leaves) {
+                    val alias = leaf.alias ?: continue
+                    if (leaf.segments.firstOrNull() == "crate") put(alias, leaf.segments)
+                }
+            }
+        },
+    )
+
+    fun qualify(
+        signature: Signature,
+        shadowedTypeNames: Set<String> = emptySet(),
+        qualifyImportedTypes: Boolean = false,
+    ): Signature {
+        if (targets.isEmpty()) return signature
+        val shadowed =
+            shadowedTypeNames +
+                signature.generics.params
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .map { it.ident.cleanIdent() }
+        return pathFolder(shadowed, qualifyImportedTypes).foldSignature(signature)
+    }
+
+    fun qualifyType(type: SynType, shadowedTypeNames: Set<String> = emptySet()): SynType =
+        if (targets.isEmpty()) type else pathFolder(shadowedTypeNames, qualifyImportedTypes = true).foldType(type)
+
+    private fun pathFolder(shadowed: Set<String>, qualifyImportedTypes: Boolean): Fold =
+        object : Fold() {
+            override fun foldTypePath(typePath: SynType.Path): SynType.Path {
+                val folded = super.foldTypePath(typePath)
+                if (folded.qself != null || folded.path.leadingColon != null) return folded
+                val segments = folded.path.segments.toList()
+                val first = segments.firstOrNull() ?: return folded
+                if (!qualifyImportedTypes && (segments.size < 2 || first.arguments !is PathArguments.None)) return folded
+                val alias = first.cleanIdent()
+                if (alias in shadowed) return folded
+                val target = targets[alias] ?: return folded
+                val rootedSegments = PathSegmentList()
+                for ((index, segment) in target.withIndex()) {
+                    val ident = segment.removePrefix("r#")
+                    val span = first.ident.span()
+                    val targetIdent = if (segment == ident) Ident.new(ident, span) else Ident.newRaw(ident, span)
+                    val args = if (index == target.lastIndex) first.arguments else PathArguments.None
+                    rootedSegments.push(PathSegment(targetIdent, args)) { PathSep.default() }
+                }
+                for (segment in segments.drop(1)) {
+                    rootedSegments.push(segment) { PathSep.default() }
+                }
+                return folded.copy(path = Path(null, rootedSegments))
+            }
+        }
+}
+
 internal data class CrateRawAbiMetadata(
     val selfCrateAliases: Set<String> = emptySet(),
     val includedSubdirModuleMap: Map<String, String> = emptyMap(),
@@ -159,6 +339,8 @@ internal data class CrateRawAbiMetadata(
     val fnReturnTypes: Map<String, String> = emptyMap(),
     val symbolSubpackages: Map<String, List<String>> = emptyMap(),
     val subpackageRawLeafNames: Map<String, String> = emptyMap(),
+    val flattenedInlineModules: Map<String, String> = emptyMap(),
+    val moduleUseAliases: Map<String, Map<String, List<String>>> = emptyMap(),
     val valueParamPackTemplates: Map<String, String> = emptyMap(),
     val valueReturnUnpackTemplates: Map<String, String> = emptyMap(),
     val fnPtrInvokeTemplates: Map<String, String> = emptyMap(),
@@ -183,10 +365,15 @@ internal data class CrateRawAbiMetadata(
     val fnGenericLiftingSpecs: Map<String, FnGenericLiftingSpec> = emptyMap(),
     val crossFileTraitImpls: Map<String, List<CrossFileTraitImplSpec>> = emptyMap(),
     val pubUseReexports: Map<String, List<String>> = emptyMap(),
+    val externallyVisibleUseReexports: Map<String, List<String>> = emptyMap(),
     val pubUseGlobs: Map<String, List<List<String>>> = emptyMap(),
     val companionExtensionSubpackages: Map<String, List<String>> = emptyMap(),
     val derefTargetSpecs: Map<String, CrateDerefTargetSpec> = emptyMap(),
     val fromImplPairs: Set<Pair<String, String>> = emptySet(),
+    val nominalCompanionFromPairs: Set<Pair<String, String>> = emptySet(),
+    val declaredNominalTypes: Set<String> = emptySet(),
+    val declaredUnitVariantOwners: Map<String, String> = emptyMap(),
+    val concreteScalarTransparentLayoutOwners: Set<String> = emptySet(),
     val pointerTraitConstDelegations: Map<String, String> = emptyMap(),
     val instanceMethodKeys: Set<String> = emptySet(),
     val ownerImplementedTraits: Map<String, List<String>> = emptyMap(),
@@ -199,6 +386,8 @@ internal data class CrateRawAbiMetadata(
     val structFieldNames: Map<String, List<String>> = emptyMap(),
     val companionFnArities: Map<String, Set<Int>> = emptyMap(),
     val fnAstRegistryKey: String? = null,
+    val rustPreludePath: List<String>? = null,
+    val bridgedReceiverExtensions: Map<CrossFileTraitImplSpec, Set<String>> = emptyMap(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -234,7 +423,8 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
     finalStructs: Boolean = false,
 ): CrateRawAbiMetadata {
     val resolvedRoot = KmPathFileTreeNavigator.resolveCrateSrcRootFromDisk(inputPath, sourceRoot) ?: return CrateRawAbiMetadata()
-    val cacheKey = "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}"
+    val moduleSources = TranslationSession.crateModuleSources
+    val cacheKey = "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources"
     return diskCrateRawAbiMetadataCache.getOrPut(cacheKey) {
         val normResolvedRoot = resolvedRoot.toString().replace('\\', '/').trimEnd('/')
         val collectedSources = mutableListOf<Pair<String, String>>()
@@ -257,6 +447,14 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
             }
         }
         collectDir(resolvedRoot)
+        if (moduleSources.isNotEmpty()) {
+            val collectedPaths = collectedSources.mapTo(hashSetOf()) { it.first }
+            for (source in moduleSources.values.distinct()) {
+                if (source in collectedPaths) continue
+                val file = KmPath(resolvedRoot, source)
+                if (isKmRegularFile(file)) collectedSources += source to readKmFileText(file)
+            }
+        }
 
         val stripCargoContainers =
             normResolvedRoot.substringAfterLast('/').lowercase() !in setOf("src", "tests", "benches", "examples")
@@ -433,12 +631,27 @@ internal fun buildCrateRawAbiMetadataFromSources(
             splitModuleRoots = splitModuleRoots,
             finalStructs = finalStructs,
             stripCargoContainerDirs = stripCargoContainerDirs,
-        ).scan(sources)
+        ).scan(withLogicalModuleSources(sources, TranslationSession.crateModuleSources))
     } finally {
         TranslationSession.rawAbiMode = prevRawAbi
         TranslationSession.finalStructs = prevFinalStructs
         TranslationSession.currentRelativeSourceDir = prevRelDir
     }
+}
+
+private fun withLogicalModuleSources(
+    sources: List<Pair<String, String>>,
+    moduleSources: Map<String, String>,
+): List<Pair<String, String>> {
+    val relocated = moduleSources.filter { (module, source) -> module != source }
+    if (relocated.isEmpty()) return sources
+    val originals = sources.toMap()
+    val logicalSources = relocated.mapNotNull { (module, source) -> originals[source]?.let { module to it } }
+    val replacedPaths = logicalSources.mapTo(hashSetOf()) { (module, _) -> module }
+    val inactivePhysicalPaths = replacedPaths.mapNotNullTo(hashSetOf()) { module ->
+        relocated[module]?.takeUnless(moduleSources::containsKey)
+    }
+    return sources.filterNot { (path, _) -> path in replacedPaths || path in inactivePhysicalPaths } + logicalSources
 }
 
 /**
@@ -460,6 +673,8 @@ internal open class CrateTokenScanSink(
     val fnTypeSpecs = linkedMapOf<String, RawFnTypeTokenSpec>()
     val structFieldTypes = linkedMapOf<String, String>()
     val symbolSubpackages = linkedMapOf<String, MutableSet<String>>()
+    val flattenedInlineModules = linkedMapOf<String, String>()
+    val moduleUseAliases = linkedMapOf<String, MutableMap<String, List<String>>>()
     val recordDecls = linkedMapOf<String, RawRecordTokenDecl>()
     val recordDeclsBySimple = linkedMapOf<String, RawRecordTokenDecl>()
     val simpleEnumReprs = linkedMapOf<String, String>()
@@ -595,8 +810,13 @@ private class CrateAbiSessionScanner(
     private val opaqueFfiHandleStructs = linkedSetOf<String>()
     private val crossFileTraitImpls = linkedMapOf<String, MutableList<CrossFileTraitImplSpec>>()
     private val companionExtensionSubpackages = linkedMapOf<String, MutableList<String>>()
+    private val bridgedReceiverExtensions = linkedMapOf<CrossFileTraitImplSpec, MutableSet<String>>()
     private val derefTargetSpecs = linkedMapOf<String, CrateDerefTargetSpec>()
     private val fromImplPairs = linkedSetOf<Pair<String, String>>()
+    private val nominalCompanionFromPairs = linkedSetOf<Pair<String, String>>()
+    private val declaredNominalTypes = linkedSetOf<String>()
+    private val declaredUnitVariantOwners = linkedMapOf<String, String>()
+    private val concreteScalarTransparentLayoutOwners = linkedSetOf<String>()
     private val pointerTraitConstDelegations = linkedMapOf<String, String>()
     private val instanceMethodKeys = linkedSetOf<String>()
     private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
@@ -609,6 +829,9 @@ private class CrateAbiSessionScanner(
     private val structFieldNames = linkedMapOf<String, List<String>>()
     private val companionFnArities = linkedMapOf<String, MutableSet<Int>>()
     private val crateStandaloneTraitFnCandidates = linkedMapOf<String, MutableList<CrateStandaloneTraitFnSpec>>()
+    private val methodResultErrorCandidates = linkedMapOf<Pair<String, String>, MutableList<List<String>>>()
+    private val standaloneStaticTraitMethods = linkedMapOf<Pair<String, String>, MutableList<CrateStandaloneStaticTraitMethod>>()
+    private val inherentStaticMethods = linkedSetOf<Pair<String, String>>()
     private val seenStandaloneFromKeys = linkedSetOf<Pair<String, String>>()
     private data class PendingAssocTypeEntry(
         val traitKt: String,
@@ -621,6 +844,8 @@ private class CrateAbiSessionScanner(
     )
     private val pendingAssocTypeEntries = mutableListOf<PendingAssocTypeEntry>()
     private val crateTopFnAstCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
+    private val borrowedSliceMethods = linkedMapOf<String, MutableList<BorrowedSliceMethodSpec>>()
+    private val projectedTypeAliasCandidates = linkedMapOf<String, MutableList<ProjectedTypeAliasSpec>>()
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
@@ -653,8 +878,9 @@ private class CrateAbiSessionScanner(
             }
         val byRelPath = normalizedSources.toMap()
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)
+        val rootFile = (byRelPath["lib.rs"] ?: byRelPath["main.rs"])?.let(::recognizeRustOrNull)?.file
 
-        byRelPath["lib.rs"]?.let { libText -> scanRootLib(libText, byRelPath) }
+        byRelPath["lib.rs"]?.let { libText -> scanRootLib(libText, rootFile, byRelPath) }
         scanAllModuleTokenStreams(normalizedSources, sharedInlineRelFiles)
         propagateAliasesAndStructFields()
         if (rawAbiMode) {
@@ -691,13 +917,21 @@ private class CrateAbiSessionScanner(
         val uniqueTopFns = crateTopFnAstCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val uniqueImplMethods = crateImplMethodAstCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val uniqueStandaloneTraitFns = crateStandaloneTraitFnCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
+        val scopedStandaloneFromFns = crateStandaloneTraitFnCandidates.flatMap { (name, specs) ->
+            specs.filter { it.sig.cleanFnName() == "from" && it.sig.inputs.size == 1 }.map { name to it }
+        }
+        val methodResultErrorPaths = methodResultErrorCandidates.mapNotNull { (key, paths) -> paths.singleOrNull()?.let { key to it } }.toMap()
+        val projectedTypeAliases = projectedTypeAliasCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val pureBlanketTraitConsts = crateBlanketTraitConsts.filter { (_, spec) -> spec.traitKt !in nonBlanketTraitImplNames }
         val fnAstRegistryKey =
             if (uniqueTopFns.isNotEmpty() ||
                 uniqueImplMethods.isNotEmpty() ||
                 pureBlanketTraitConsts.isNotEmpty() ||
                 crateBlanketTraitDefaultFns.isNotEmpty() ||
-                uniqueStandaloneTraitFns.isNotEmpty()
+                uniqueStandaloneTraitFns.isNotEmpty() ||
+                projectedTypeAliases.isNotEmpty() || borrowedSliceMethods.isNotEmpty() ||
+                scopedStandaloneFromFns.isNotEmpty() || methodResultErrorPaths.isNotEmpty() ||
+                standaloneStaticTraitMethods.isNotEmpty() || inherentStaticMethods.isNotEmpty()
             ) {
                 val fnKeyNames =
                     (
@@ -705,7 +939,17 @@ private class CrateAbiSessionScanner(
                             uniqueImplMethods.keys.map { "${it.first}.${it.second}" } +
                             pureBlanketTraitConsts.map { "${it.first}:${it.second.helperFnName}" } +
                             crateBlanketTraitDefaultFns.map { "${it.sourceSubpkg.orEmpty()}:${it.helperFnName}#${it.valueArity}" } +
-                            uniqueStandaloneTraitFns.keys.map { "standalone:$it" }
+                            uniqueStandaloneTraitFns.keys.map { "standalone:$it" } +
+                            scopedStandaloneFromFns.map { (name, spec) ->
+                                "from:${spec.sourceSubpkg}:$name:${spec.nominalFromEndpoints}:${spec.sig.toTokenStream()}"
+                            } +
+                            methodResultErrorPaths.map { (key, path) -> "result:${key.first}:${key.second}:${path.joinToString("::")}" } +
+                            standaloneStaticTraitMethods.map { (key, methods) -> "staticTrait:${key.first}:${key.second}:$methods" } +
+                            inherentStaticMethods.map { (owner, name) -> "inherentStatic:$owner:$name" } +
+                            projectedTypeAliases.map { (name, spec) -> "$name:${spec.projection.toTokenStream()}" } +
+                            borrowedSliceMethods.flatMap { (name, methods) ->
+                                methods.map { "slice:$name:${it.subpackage}:${it.elementType.toTokenStream()}:${it.replacesReceiver}" }
+                            }
                     ).sorted()
                         .joinToString(",")
                 val key = "crate-fns:${normalizedSources.size}:$fnKeyNames:$cfgProfile:${traitRegistryKey.orEmpty()}"
@@ -717,6 +961,12 @@ private class CrateAbiSessionScanner(
                         pureBlanketTraitConsts,
                         crateBlanketTraitDefaultFns.toList(),
                         uniqueStandaloneTraitFns,
+                        projectedTypeAliases,
+                        borrowedSliceMethods,
+                        scopedStandaloneFromFns,
+                        methodResultErrorPaths,
+                        standaloneStaticTraitMethods,
+                        inherentStaticMethods,
                     ),
                 )
                 key
@@ -725,6 +975,7 @@ private class CrateAbiSessionScanner(
             }
 
         val pubUseReexportsOut = linkedMapOf<String, List<String>>()
+        val externallyVisibleUseReexports = linkedMapOf<String, List<String>>()
         for (pending in rawPubUseLeaves) {
             val ktCandidates =
                 listOf(
@@ -758,6 +1009,7 @@ private class CrateAbiSessionScanner(
             val key = if (pending.subpkg.isEmpty()) pending.exportedRawName else "${pending.subpkg}.${pending.exportedRawName}"
             if (key !in pubUseReexportsOut) {
                 pubUseReexportsOut[key] = normalizedTarget
+                if (pending.isExternallyVisible) externallyVisibleUseReexports[key] = normalizedTarget
             }
         }
         val pubUseGlobsOut = rawPubUseGlobs.mapValues { (_, prefixes) -> prefixes.distinct() }
@@ -775,6 +1027,8 @@ private class CrateAbiSessionScanner(
             fnReturnTypes = rawFnReturnTypes.filterValues { it.isNotEmpty() },
             symbolSubpackages = symbolSubpackages.mapValues { it.value.toList() },
             subpackageRawLeafNames = subpkgToRawLeaf,
+            flattenedInlineModules = flattenedInlineModules,
+            moduleUseAliases = moduleUseAliases,
             valueParamPackTemplates = valueParamPackTemplates,
             valueReturnUnpackTemplates = valueReturnUnpackTemplates,
             fnPtrInvokeTemplates = fnPtrInvokeTemplates,
@@ -799,10 +1053,15 @@ private class CrateAbiSessionScanner(
             fnGenericLiftingSpecs = fnGenericLiftingSpecs,
             crossFileTraitImpls = crossFileTraitImpls,
             pubUseReexports = pubUseReexportsOut,
+            externallyVisibleUseReexports = externallyVisibleUseReexports,
             pubUseGlobs = pubUseGlobsOut,
             companionExtensionSubpackages = companionExtensionSubpackages,
             derefTargetSpecs = derefTargetSpecs,
             fromImplPairs = fromImplPairs,
+            nominalCompanionFromPairs = nominalCompanionFromPairs,
+            declaredNominalTypes = declaredNominalTypes,
+            declaredUnitVariantOwners = declaredUnitVariantOwners,
+            concreteScalarTransparentLayoutOwners = concreteScalarTransparentLayoutOwners,
             pointerTraitConstDelegations = pointerTraitConstDelegations,
             instanceMethodKeys = instanceMethodKeys,
             ownerImplementedTraits = ownerImplementedTraits.mapValues { (_, traits) -> traits.toList() },
@@ -815,6 +1074,8 @@ private class CrateAbiSessionScanner(
             structFieldNames = structFieldNames,
             companionFnArities = companionFnArities.mapValues { (_, s) -> s.toSet() },
             fnAstRegistryKey = fnAstRegistryKey,
+            rustPreludePath = rootFile?.rustPreludePath(),
+            bridgedReceiverExtensions = bridgedReceiverExtensions.mapValues { (_, methods) -> methods.toSet() },
         )
     }
 
@@ -914,7 +1175,7 @@ private class CrateAbiSessionScanner(
         return ktDirSegs.joinToString(".") to relDir.ifEmpty { null }
     }
 
-    private fun scanRootLib(libText: String, byRelPath: Map<String, String>) {
+    private fun scanRootLib(libText: String, rootFile: File?, byRelPath: Map<String, String>) {
         val libTokens = lexScannerTokens(libText)
         val includedSubdirs = mutableListOf<String>()
         scanRootLibDirectives(libTokens, selfAliases, includedSubdirs)
@@ -924,8 +1185,9 @@ private class CrateAbiSessionScanner(
                 includedSubdirModules[modIdent] = subdir
             }
         }
+        if (rootFile == null) return
         scanRootAliasesAndExternalReexports(
-            libText = libText,
+            rootFile = rootFile,
             byRelPath = byRelPath,
             selfAliases = selfAliases,
             includedSubdirModules = includedSubdirModules,
@@ -1426,11 +1688,12 @@ private class CrateAbiSessionScanner(
             crateMacroSrcs.any { src ->
                 itemKeywords.any { kw -> "$kw " in src || "$kw\n" in src || "$kw\t" in src }
             }
+        val crateMacros = collectCrateMacroDefinitions(crateMacroSrcs, crateExportedMacroSources)
         val expandedFilesForFns = mutableListOf<Triple<String, File, Set<Item.Mod>>>()
         for ((relFile, text) in normalizedSources) {
             if ("trait" !in text && "struct" !in text && "enum" !in text && "impl" !in text && "fn " !in text && !(anyMacroDefinesItem && "!" in text)) continue
             val recognized = recognizeRustOrNull(text) ?: continue
-            val expandedFile = expandFileMacroRules(recognized.file, crateMacroSrcs, crateExportedMacroSources).file
+            val expandedFile = expandFileMacroRules(recognized.file, crateMacros).file
             val (subpkg, _) = computeSubpkgAndRecordAncestors(relFile, sharedInlineRelFiles)
             val splitInlineMods = if (splitModuleRoots) selectSplitCandidateInlineModsForFile(expandedFile).toSet() else emptySet()
             CrateTraitAstCollector(subpkg, splitInlineMods).collect(expandedFile.items)
@@ -1802,9 +2065,22 @@ private class CrateAbiSessionScanner(
                         val isPub = vis is Visibility.Public || vis is Visibility.Restricted
                         val meta = NominalOwnerMeta(fileIdx, curSubpkg, ktName, generics, isPub)
                         val scopedKey = if (curSubpkg.isEmpty()) ktName else "$curSubpkg.$ktName"
-                        ownersByScopedKey[scopedKey] = meta
+                        val previousOwner = ownersByScopedKey.put(scopedKey, meta)
+                        if (previousOwner != null) {
+                            concreteScalarTransparentLayoutOwners.remove(scopedKey)
+                        } else if (!rawAbiMode && !finalStructs && item is Item.Struct && hasConcreteScalarTransparentLayout(item)) {
+                            concreteScalarTransparentLayoutOwners += scopedKey
+                        }
                         ownersBySimple.getOrPut(ktName) { mutableListOf() }.add(meta)
                         fileNominalNames.getOrPut(fileIdx) { linkedSetOf() }.add(ktName)
+                        if (item is Item.Enum && generics.params.isEmpty()) {
+                            for (variant in item.variants.toList()) {
+                                if (variant.fields is Fields.Unit && !isDocOnlyCfgAttribute(variant.attrs)) {
+                                    val variantKt = KotlinNamingPolicy.Default.toTypeIdentifier(variant.ident.toString(), allowRawAbi = rawAbiMode)
+                                    declaredUnitVariantOwners["$scopedKey.$variantKt"] = scopedKey
+                                }
+                            }
+                        }
                     }
                     is Item.Mod -> {
                         val content = item.content
@@ -1827,6 +2103,9 @@ private class CrateAbiSessionScanner(
         entries.forEachIndexed { fileIdx, (rootSubpkg, file, splitMods) ->
             collectOwners(fileIdx, file.items, rootSubpkg, splitMods)
         }
+        declaredNominalTypes += ownersBySimple.values.flatten().groupBy { owner ->
+            if (owner.subpkg.isEmpty()) owner.ktName else "${owner.subpkg}.${owner.ktName}"
+        }.filterValues { it.size == 1 }.keys
 
         fun renderDerefSynTypeQuick(
             ty: SynType,
@@ -1927,17 +2206,180 @@ private class CrateAbiSessionScanner(
 
         val standaloneCompanionTraits = setOf("From", "TryFrom", "FromStr", "Default")
 
+        fun declaredLocalType(ty: SynType, items: List<Item>): String? {
+            val path = ty.unqualifiedPath()?.takeIf { it.leadingColon == null } ?: return null
+            val segment = path.singleSegment()?.takeIf { it.arguments is PathArguments.None } ?: return null
+            val rawName = segment.cleanIdent()
+            val declaration = items.singleOrNull { item ->
+                !itemHasDocOnlyCfg(item) && when (item) {
+                    is Item.Struct -> item.ident.cleanIdent() == rawName && item.generics.params.isEmpty()
+                    is Item.Enum -> item.ident.cleanIdent() == rawName && item.generics.params.isEmpty()
+                    else -> false
+                }
+            } ?: return null
+            val name = when (declaration) {
+                is Item.Struct -> declaration.ident
+                is Item.Enum -> declaration.ident
+                else -> return null
+            }
+            return KotlinNamingPolicy.Default.toTypeIdentifier(name.toString(), allowRawAbi = rawAbiMode)
+        }
+
+        fun isPreludeFrom(path: Path, items: List<Item>): Boolean {
+            fun isStdlibPath(raw: List<String>): Boolean =
+                raw == listOf("core", "convert", "From") || raw == listOf("std", "convert", "From")
+
+            val raw = path.segments.toList().map { it.cleanIdent() }
+            if (isStdlibPath(raw)) return true
+            if (raw != listOf("From") || path.leadingColon != null) return false
+            if (items.any { it is Item.Trait && it.ident.cleanIdent() == "From" && !itemHasDocOnlyCfg(it) }) return false
+            val imports = mutableListOf<UseLeaf>()
+            for (item in items) {
+                if (item is Item.Use && !itemHasDocOnlyCfg(item)) collectUseLeaves(item.tree, emptyList(), imports)
+            }
+            return imports.none { leaf ->
+                val boundName = leaf.alias ?: leaf.segments.lastOrNull()
+                boundName == "*" || boundName == "From" && !isStdlibPath(leaf.segments)
+            }
+        }
+
+        fun recordNominalCompanionFrom(impl: Item.Impl, traitPath: Path, fromType: SynType, items: List<Item>, subpkg: String) {
+            if (!impl.generics.params.isEmpty() || impl.generics.whereClause != null) return
+            val target = declaredLocalType(impl.selfType, items) ?: return
+            val source = declaredLocalType(fromType, items) ?: return
+            if (!isPreludeFrom(traitPath, items)) return
+            val fromMethod = impl.items.filterIsInstance<ImplItem.Fn>().singleOrNull {
+                !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == "from" && it.sig.inputs.size == 1 && !it.sig.hasSelfReceiver()
+            } ?: return
+            if (declaredLocalType(fromMethod.sig.typedParamSynTypeAt(0) ?: return, items) != source) return
+            val hasInherentFrom = items.filterIsInstance<Item.Impl>().any { other ->
+                other.traitPath == null && !itemHasDocOnlyCfg(other) && declaredLocalType(other.selfType, items) == target &&
+                    other.items.filterIsInstance<ImplItem.Fn>().any { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == "from" && !it.sig.hasSelfReceiver() }
+            }
+            if (hasInherentFrom) return
+            fun scoped(name: String): String = if (subpkg.isEmpty()) name else "$subpkg.$name"
+            nominalCompanionFromPairs += scoped(target) to scoped(source)
+        }
+
         fun collectImpls(
             fileIdx: Int,
             items: List<Item>,
             curSubpkg: String,
             splitMods: Set<Item.Mod>,
         ) {
+            val lexicalImports by lazy(LazyThreadSafetyMode.NONE) {
+                buildList {
+                    for (item in items) {
+                        if (item is Item.Use && !itemHasDocOnlyCfg(item)) collectUseLeaves(item.tree, emptyList(), this)
+                    }
+                }.groupBy { leaf -> (leaf.alias ?: leaf.segments.lastOrNull())?.removePrefix("r#") }
+            }
+            fun rootTypePath(raw: List<String>): List<String> {
+                val root = raw.first()
+                if (root == "self" || root == "super") {
+                    val subpkg = resolveRelativeTokenSubpkg(curSubpkg, raw.dropLast(1))
+                    return listOf("crate") + subpkg.split('.').filter { it.isNotEmpty() } + raw.last()
+                }
+                return rootExternalModuleReexports[root]?.split("::")?.plus(raw.drop(1)) ?: raw
+            }
+            fun resolveTypePath(path: Path): List<String>? {
+                val raw = path.cleanIdentStrings().takeUnless { it.isEmpty() } ?: return null
+                val first = raw.first()
+                if (first in setOf("crate", "self", "super") || path.leadingColon != null) return rootTypePath(raw)
+                val moduleName = rustModuleIdentToKotlin(first.replace('-', '_'))
+                val scopedModule = if (curSubpkg.isEmpty()) moduleName else "$curSubpkg.$moduleName"
+                val typeName = rustTypeIdentToKotlin(first)
+                val scopedType = if (curSubpkg.isEmpty()) typeName else "$curSubpkg.$typeName"
+                val declaresTrait = raw.size == 1 && items.any {
+                    it is Item.Trait && it.ident.cleanIdent() == first && !itemHasDocOnlyCfg(it)
+                }
+                if ((raw.size == 1 && (scopedType in ownersByScopedKey || declaresTrait)) ||
+                    (raw.size > 1 && subpkgToRawLeaf[scopedModule] == first)
+                ) {
+                    return rootTypePath(listOf("self") + raw)
+                }
+                val imports = lexicalImports[first].orEmpty()
+                if (imports.isNotEmpty()) {
+                    val target = imports.map { leaf -> leaf.segments.map { it.removePrefix("r#") } }.distinct().singleOrNull() ?: return null
+                    return rootTypePath(target + raw.drop(1))
+                }
+                return raw.takeIf { it.size > 1 }
+            }
+            fun nominalPath(ty: SynType?): List<String>? {
+                val path = ty?.let(::unwrapSynType)?.unqualifiedPath() ?: return null
+                if (path.segments.toList().any { it.arguments !is PathArguments.None }) return null
+                return resolveTypePath(path)
+            }
+            fun localTypeIdentity(path: List<String>?): String? {
+                if (path == null || path.size < 2 || path.first() != "crate") return null
+                val modules = path.subList(1, path.lastIndex).map { rustModuleIdentToKotlin(it.replace('-', '_')) }
+                val name = KotlinNamingPolicy.Default.toTypeIdentifier(path.last(), allowRawAbi = rawAbiMode)
+                return (modules + name).joinToString(".")
+            }
+            fun recordStandaloneStaticMethod(impl: Item.Impl, member: ImplItem.Fn, kotlinName: String) {
+                if (!impl.generics.params.isEmpty() || !member.sig.generics.params.isEmpty()) return
+                val owner = localTypeIdentity(nominalPath(impl.selfType))?.takeIf { it in declaredNominalTypes } ?: return
+                val traitPath = impl.traitPath?.path ?: return
+                if (traitPath.segments.toList().any { it.arguments !is PathArguments.None }) return
+                val trait = localTypeIdentity(resolveTypePath(traitPath)) ?: return
+                val rawName = member.sig.cleanFnName()
+                val arity = member.sig.inputs.size
+                val declared = declaredTraitAsts[trait]?.items?.filterIsInstance<TraitItem.Fn>().orEmpty().any {
+                    !traitItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == rawName && !it.sig.hasSelfReceiver() &&
+                        it.sig.inputs.size == arity && it.sig.generics.params.isEmpty()
+                }
+                if (declared) {
+                    val returnType = extractReturnSynType(member.sig.output)
+                    val nominalReturn = if (returnType?.unqualifiedPath()?.isIdent("Self") == true) {
+                        owner
+                    } else {
+                        localTypeIdentity(nominalPath(returnType))?.takeIf { it in declaredNominalTypes }
+                    }
+                    standaloneStaticTraitMethods.getOrPut(owner to rawName, ::mutableListOf)
+                        .add(CrateStandaloneStaticTraitMethod(trait, kotlinName, curSubpkg, arity, nominalReturn))
+                }
+            }
+            fun standaloneFromEndpoints(impl: Item.Impl, method: ImplItem.Fn): Pair<List<String>, List<String>>? {
+                if (!impl.generics.params.isEmpty() || impl.generics.whereClause != null) return null
+                val trait = impl.traitPath?.path?.takeIf { isPreludeFrom(it, items) } ?: return null
+                val args = trait.segments.last()?.arguments as? PathArguments.AngleBracketed ?: return null
+                val source = nominalPath((args.args.toList().singleOrNull() as? GenericArgument.TypeArg)?.type) ?: return null
+                if (nominalPath(method.sig.typedParamSynTypeAt(0)) != source) return null
+                val target = nominalPath(impl.selfType) ?: return null
+                return source to target
+            }
+            fun resultErrorPath(method: Signature, implGenerics: Generics): List<String>? {
+                val path = extractReturnSynType(method.output)?.let(::unwrapSynType)?.unqualifiedPath() ?: return null
+                val last = path.segments.last() ?: return null
+                val args = last.arguments as? PathArguments.AngleBracketed ?: return null
+                val typeArgs = args.args.toList().filterIsInstance<GenericArgument.TypeArg>()
+                if (args.args.size != 2 || typeArgs.size != 2) return null
+                val resolved = resolveTypePath(path)
+                if (resolved != listOf("core", "result", "Result") && resolved != listOf("std", "result", "Result")) {
+                    val moduleDeclaresResult = items.any { it is Item.ItemType && it.ident.cleanIdent() == "Result" && !itemHasDocOnlyCfg(it) }
+                    val isPreludeResult = path.leadingColon == null && path.segments.size == 1 && last.cleanIdent() == "Result"
+                    if (resolved != null || !isPreludeResult || lexicalImports["Result"].orEmpty().isNotEmpty() || moduleDeclaresResult) return null
+                }
+                val error = typeArgs[1].type
+                val errorName = unwrapSynType(error).unqualifiedPath()?.singleSegment()?.cleanIdent()
+                if (errorName != null && (implGenerics.params.toList() + method.generics.params.toList()).any {
+                        it is GenericParam.TypeParam && it.ident.cleanIdent() == errorName
+                    }
+                ) return null
+                return nominalPath(error)
+            }
             for (item in items) {
                 if (itemHasDocOnlyCfg(item)) continue
                 when (item) {
                     is Item.Impl -> {
                         val fileLocalOwners = fileNominalNames[fileIdx].orEmpty()
+                        val sliceElement = borrowedSliceImplElement(item)
+                        if (sliceElement != null) {
+                            for ((method, replacesReceiver) in borrowedSliceReceiverMethods(item)) {
+                                borrowedSliceMethods.getOrPut(method, ::mutableListOf)
+                                    .add(BorrowedSliceMethodSpec(sliceElement, curSubpkg, replacesReceiver))
+                            }
+                        }
                         val rawTrait = item.traitPath?.path?.lastIdentText()
                         if (rawTrait == "Deref") {
                             val dOwnerKt = extractUnwrappedNominalOwnerName(item.selfType)
@@ -1991,76 +2433,82 @@ private class CrateAbiSessionScanner(
                                         !implItemHasDocOnlyCfg(m) &&
                                         m.sig.inputs.none { it is FnArg.Receiver }
                                 }
+                        if (hasAnyReceiverlessInherentFn) {
+                            val owner = localTypeIdentity(nominalPath(item.selfType))?.takeIf { it in declaredNominalTypes }
+                            if (owner != null) {
+                                for (member in item.items.filterIsInstance<ImplItem.Fn>()) {
+                                    if (!implItemHasDocOnlyCfg(member) && !member.sig.hasSelfReceiver()) {
+                                        inherentStaticMethods += owner to member.sig.cleanFnName()
+                                    }
+                                }
+                            }
+                        }
                         val hasAnyFn =
                             item.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) }
                         val hasAnyConst =
                             item.items.any { m -> m is ImplItem.Const && !implItemHasDocOnlyCfg(m) }
                         if (hasAnyFn || hasAnyConst || rawTrait != null) {
                             val cOwnerKt = resolveImplSelfTargetOwnerKt(item.selfType)
-                            val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }
-                            val selfPathSegs =
-                                selfPath
-                                    ?.path
-                                    ?.segments
-                                    ?.toList()
-                                    .orEmpty()
                             val implGenNames = item.generics.kotlinTypeParamNames().toSet()
-                            fun isNonImplicitBound(bound: TypeParamBound): Boolean {
-                                if (bound !is TypeParamBound.Trait || bound.maybe != null) return false
-                                val rawBound = bound.path.lastCleanIdent() ?: return false
-                                if (rawBound == "Sized") return false
-                                val ktBound = rustTypeIdentToKotlin(rawBound)
-                                return ktBound !in RUST_STD_IMPLICIT_SUPERTRAITS || ktBound in fileLocalOwners
-                            }
-                            val hasExtraWhereBounds =
-                                item.generics.whereClause
-                                    ?.predicates
-                                    ?.toList()
-                                    .orEmpty()
-                                    .any { pred ->
-                                        pred is WherePredicate.TypePredicate && pred.bounds.toList().any(::isNonImplicitBound)
-                                    }
+                            val selfArgs = unwrapSynType(item.selfType).unqualifiedPath()?.singleSegment()?.arguments
+                            val localOwnerGenerics =
+                                if (cOwnerKt != null && selfArgs != null) {
+                                    val ownerKey = if (curSubpkg.isEmpty()) cOwnerKt else "$curSubpkg.$cOwnerKt"
+                                    val onlyReceiverlessFns =
+                                        hasAnyReceiverlessInherentFn && item.items.none { it is ImplItem.Fn && it.sig.hasSelfReceiver() }
+                                    ownersByScopedKey[ownerKey]
+                                        ?.takeIf { it.fileIdx == fileIdx }
+                                        ?.generics
+                                        ?.takeIf { generics ->
+                                            matchesUnspecializedOwnerGenerics(selfArgs, generics, onlyReceiverlessFns) &&
+                                                generics.kotlinTypeParamNames().containsAll(implGenNames)
+                                        }
+                                } else {
+                                    null
+                                }
+                            // Match the emitter's owner-relative bounds so repeated constraints do not register member imports.
                             val hasExtraImplBounds =
-                                hasExtraWhereBounds ||
-                                    item.generics.params.toList().any { gp ->
-                                        gp is GenericParam.TypeParam && gp.bounds.toList().any(::isNonImplicitBound)
-                                    }
-                            val selfAngleOnlyTypeParams =
-                                selfPathSegs.lastOrNull()?.arguments.let { arg ->
-                                    if (arg == null || arg is PathArguments.None) {
-                                        true
-                                    } else {
-                                        val angle = arg as? PathArguments.AngleBracketed
-                                        angle != null &&
-                                            angle.args.toList().all { ga ->
-                                                when (ga) {
-                                                    is GenericArgument.LifetimeArg -> true
-                                                    is GenericArgument.TypeArg -> {
-                                                        val p = (unwrapSynType(ga.type) as? SynType.Path)?.takeIf { it.qself == null && it.path.segments.len() == 1 }
-                                                        val r = p?.path?.lastCleanIdent()
-                                                        r != null && (r in implGenNames || KotlinNamingPolicy.Default.toTypeIdentifier(r, allowRawAbi = rawAbiMode) in implGenNames)
-                                                    }
-                                                    else -> false
-                                                }
-                                            }
-                                    }
+                                declaresExtraNonImplicitImplTraitBounds(item, localOwnerGenerics ?: Generics()) { path ->
+                                    val bound = path.lastKotlinTypeName()
+                                    bound != null && bound in RUST_STD_IMPLICIT_SUPERTRAITS && bound !in fileLocalOwners
                                 }
                             val attachesLocally =
-                                cOwnerKt != null &&
-                                    cOwnerKt in fileLocalOwners &&
-                                    selfPathSegs.size == 1 &&
-                                    selfAngleOnlyTypeParams &&
-                                    (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
+                                localOwnerGenerics != null && (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
+                            if (rawTrait == null && cOwnerKt != null && attachesLocally) {
+                                val owner = if (curSubpkg.isEmpty()) cOwnerKt else "$curSubpkg.$cOwnerKt"
+                                for (method in item.items.filterIsInstance<ImplItem.Fn>()) {
+                                    if (method.vis !is Visibility.Public || !method.sig.hasSelfReceiver() || implItemHasDocOnlyCfg(method)) continue
+                                    val error = resultErrorPath(method.sig, item.generics) ?: continue
+                                    methodResultErrorCandidates.getOrPut(owner to method.sig.cleanFnName(), ::mutableListOf).add(error)
+                                }
+                            }
                             if (rawTrait != null && !attachesLocally) {
                                 val traitKt = rustTypeIdentToKotlin(rawTrait)
                                 val selfDesc = describeScannerImplSelf(item.selfType)
                                 if (traitKt.isNotEmpty() && selfDesc.isNotEmpty()) {
                                     standaloneTraitImplSubpackages.getOrPut(traitKt to selfDesc) { curSubpkg }
+                                    val formatterConstParams =
+                                        if (traitKt in FMT_TRAIT_NAMES) {
+                                            item.generics.params.toList().filterIsInstance<GenericParam.ConstParam>()
+                                                .mapTo(hashSetOf()) { it.ident.cleanIdent() }
+                                        } else {
+                                            emptySet()
+                                        }
+                                    val formatterSelfDesc =
+                                        if (formatterConstParams.isEmpty()) selfDesc else describeFormatterReceiver(
+                                            item.selfType,
+                                            { arg -> unwrapSynType(arg.type).unqualifiedPath()?.singleSegment()?.cleanIdent() in formatterConstParams },
+                                            ::describeScannerImplSelf,
+                                        )
                                     for (memberItem in item.items) {
                                         if (memberItem is ImplItem.Fn && !implItemHasDocOnlyCfg(memberItem)) {
                                             val ktFn = rustFunctionIdentToKotlin(memberItem.sig.ident.toString())
                                             if (memberItem.sig.hasSelfReceiver()) {
                                                 standaloneTraitImplReceiverMethods += Triple(traitKt, selfDesc, ktFn)
+                                                if (ktFn == "fmt" && formatterSelfDesc != selfDesc) {
+                                                    standaloneTraitImplSubpackages.getOrPut(traitKt to formatterSelfDesc) { curSubpkg }
+                                                    standaloneTraitImplReceiverMethods += Triple(traitKt, formatterSelfDesc, ktFn)
+                                                }
                                             } else {
                                                 val baseStandaloneKtName =
                                                     if (traitKt.equals(ktFn, ignoreCase = true)) {
@@ -2092,6 +2540,7 @@ private class CrateAbiSessionScanner(
                                                         baseStandaloneKtName
                                                     }
                                                 registerSymbol(standaloneKtName, curSubpkg)
+                                                recordStandaloneStaticMethod(item, memberItem, standaloneKtName)
                                                 crateStandaloneTraitFnCandidates
                                                     .getOrPut(standaloneKtName) { mutableListOf() }
                                                     .add(
@@ -2101,6 +2550,8 @@ private class CrateAbiSessionScanner(
                                                             implGenerics = item.generics,
                                                             implSelfType = item.selfType,
                                                             sourceSubpkg = curSubpkg,
+                                                            nominalFromEndpoints =
+                                                                if (traitKt == "From" && ktFn == "from") standaloneFromEndpoints(item, memberItem) else null,
                                                         ),
                                                     )
                                             }
@@ -2371,6 +2822,7 @@ private class CrateAbiSessionScanner(
                             if (ownerKt != null && fromSimple != null) {
                                 fromImplPairs += ownerKt to fromSimple
                             }
+                            if (fromTy != null) recordNominalCompanionFrom(item, traitPath, fromTy, items, curSubpkg)
                         }
                         if (traitRawName in IGNORED_TRAIT_BOUNDS) continue
                         val traitKt = traitPath.lastKotlinTypeName() ?: continue
@@ -2601,7 +3053,9 @@ private class CrateAbiSessionScanner(
                     val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
                     val extKey = "${spec.ownerSimpleName}.$ktFn"
                     val list = companionExtensionSubpackages[extKey] ?: continue
-                    list.remove(spec.implSubpkg)
+                    if (list.remove(spec.implSubpkg)) {
+                        bridgedReceiverExtensions.getOrPut(spec) { linkedSetOf() }.add(extKey)
+                    }
                     if (list.isEmpty()) companionExtensionSubpackages.remove(extKey)
                 }
             }
@@ -2628,9 +3082,17 @@ private class CrateAbiSessionScanner(
             curSubpkg: String,
             splitInlineMods: Set<Item.Mod>,
         ) {
+            // A stored signature may be inspected in another module where its use aliases are not bound.
+            val useAliases = SignatureUseAliases(items)
             for (item in items) {
                 if (itemHasDocOnlyCfg(item)) continue
                 when (item) {
+                    is Item.ItemType -> {
+                        val spec = item.projectedTypeAliasSpec() ?: continue
+                        val name = KotlinNamingPolicy.Default.toTypeIdentifier(item.ident.toString(), allowRawAbi = rawAbiMode)
+                        val scopedName = if (curSubpkg.isEmpty()) name else "$curSubpkg.$name"
+                        projectedTypeAliasCandidates.getOrPut(scopedName) { mutableListOf() }.add(spec)
+                    }
                     is Item.Fn -> {
                         val rawIdent = item.sig.ident.toString()
                         val cleanRaw = rawIdent.removePrefix("r#")
@@ -2642,7 +3104,8 @@ private class CrateAbiSessionScanner(
                                     item.sig.inputs.any { it is FnArg.Typed && unwrapSynType(it.patType.ty) is SynType.ImplTrait }
                             )
                         ) {
-                            crateTopFnAstCandidates.getOrPut(cleanRaw) { mutableListOf() }.add(item)
+                            val signature = useAliases.qualify(item.sig)
+                            crateTopFnAstCandidates.getOrPut(cleanRaw) { mutableListOf() }.add(item.copy(sig = signature))
                         }
                         val formalTypeParams =
                             item.sig.generics.params
@@ -2757,6 +3220,10 @@ private class CrateAbiSessionScanner(
                         }
                         val implOwnerKt = extractUnwrappedNominalOwnerName(item.selfType)
                         if (implOwnerKt != null) {
+                            val implTypeParams =
+                                item.generics.params
+                                    .filterIsInstance<GenericParam.TypeParam>()
+                                    .mapTo(hashSetOf()) { it.ident.cleanIdent() }
                             val implTraitKt = item.traitPath?.path?.lastKotlinTypeName()
                             if (implTraitKt != null) {
                                 ownerImplementedTraits.getOrPut(implOwnerKt) { linkedSetOf() }.add(implTraitKt)
@@ -2846,13 +3313,15 @@ private class CrateAbiSessionScanner(
                                             (implItem.sig.hasSelfReceiver() && ownerTps.isNotEmpty())
                                     )
                                 ) {
+                                    val signature = useAliases.qualify(implItem.sig, implTypeParams)
+                                    val method = Triple(signature, implItem.block, item.generics)
                                     crateImplMethodAstCandidates
                                         .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
-                                        .add(Triple(implItem.sig, implItem.block, item.generics))
+                                        .add(method)
                                     if (ktFn != cleanRaw) {
                                         crateImplMethodAstCandidates
                                             .getOrPut(implOwnerKt to ktFn) { mutableListOf() }
-                                            .add(Triple(implItem.sig, implItem.block, item.generics))
+                                            .add(method)
                                     }
                                 }
                                 val prependedOwner = if (!implItem.sig.hasSelfReceiver()) ownerTps else emptyList()
@@ -3215,6 +3684,7 @@ private class CrateAbiSessionScanner(
         private val sameFileTraitNames = linkedSetOf<String>()
         private var currentSubpkg: String = fileSubpkg
         private var collectingNamesOnly: Boolean = true
+        private var currentRustSubpkg = fileSubpkg
 
         fun collect(items: List<Item>) {
             collectingNamesOnly = true
@@ -3248,15 +3718,20 @@ private class CrateAbiSessionScanner(
                         val rawMod = i.ident.cleanIdent()
                         val modKt = rustModuleIdentToKotlin(rawMod.replace('-', '_'))
                         val prevSub = currentSubpkg
+                        val prevRustSubpkg = currentRustSubpkg
+                        currentRustSubpkg = listOf(prevRustSubpkg, modKt).filter(String::isNotEmpty).joinToString(".")
                         if (i in splitInlineMods && modKt.isNotEmpty()) {
                             val childSub = if (prevSub.isEmpty()) modKt else "$prevSub.$modKt"
                             subpkgToRawLeaf.putIfMissing(childSub, rawMod)
                             currentSubpkg = childSub
+                        } else if (modKt.isNotEmpty()) {
+                            flattenedInlineModules.putIfMissing(currentRustSubpkg, currentSubpkg)
                         }
                         try {
                             content.items.forEach(::visitItem)
                         } finally {
                             currentSubpkg = prevSub
+                            currentRustSubpkg = prevRustSubpkg
                         }
                     }
                 }
@@ -3545,6 +4020,7 @@ private val KOTLIN_DECL_KEYWORDS = wordSet("class interface object fun typealias
 internal fun discoverExternalCrateAbiFromDisk(
     anchorPath: String?,
     crateNamespaces: Map<String, String>,
+    cfgTargetProfile: CfgTargetProfile = CfgTargetProfile(),
 ): ExternalCrateAbiMetadata {
     val externalNs =
         crateNamespaces
@@ -3614,8 +4090,17 @@ internal fun discoverExternalCrateAbiFromDisk(
     data class MatchedCrateFiles(
         val crateKey: String,
         val crateNs: String,
+        val kotlinRoots: List<KmPath>,
         val ktFiles: List<KmPath>,
     )
+
+    val mainRoots = cfgTargetProfile.externalKotlinAbiMainRoots()
+    fun kotlinRoots(repo: KmPath, packagePath: String = ""): List<KmPath>? =
+        mainRoots.mapNotNull { mainRoot ->
+            val kotlinRoot = KmPath(repo, "$mainRoot/kotlin")
+            val packageRoot = if (packagePath.isEmpty()) kotlinRoot else KmPath(kotlinRoot, packagePath)
+            packageRoot.takeIf(::isKmDirectory)
+        }.takeIf { it.isNotEmpty() }
 
     val matchedCrates = mutableListOf<MatchedCrateFiles>()
     for ((crateKey, crateNs) in externalNs) {
@@ -3624,35 +4109,26 @@ internal fun discoverExternalCrateAbiFromDisk(
             return rustModuleIdentToKotlin(stem.replace('-', '_')) == crateKey ||
                 stem.replace("-", "").equals(crateKey.replace("_", ""), ignoreCase = true)
         }
-        val exactPropsNsRoot =
+        val exactPropsNsRoots =
             candidateRepos.firstNotNullOfOrNull { dir ->
                 if (readRepoPropsNs(dir) != crateNs) return@firstNotNullOfOrNull null
-                KmPath(dir, "src/common/commonMain/kotlin").takeIf(::isKmDirectory)
+                kotlinRoots(dir)
             }
-        val prefixRoot =
-            if (exactPropsNsRoot != null) {
-                null
-            } else {
-                candidateRepos.firstNotNullOfOrNull { dir ->
-                    val propsNs = readRepoPropsNs(dir) ?: return@firstNotNullOfOrNull null
-                    if (!crateNs.startsWith("$propsNs.")) return@firstNotNullOfOrNull null
-                    KmPath(dir, "src/common/commonMain/kotlin/${crateNs.replace('.', '/')}").takeIf(::isKmDirectory)
-                }
+        val selectedRoots = exactPropsNsRoots
+            ?: candidateRepos.firstNotNullOfOrNull { dir ->
+                val propsNs = readRepoPropsNs(dir) ?: return@firstNotNullOfOrNull null
+                if (!crateNs.startsWith("$propsNs.")) return@firstNotNullOfOrNull null
+                kotlinRoots(dir, crateNs.replace('.', '/'))
             }
-        val fallbackDirRoot =
-            if (exactPropsNsRoot != null || prefixRoot != null) {
-                null
-            } else {
-                candidateRepos.firstNotNullOfOrNull { dir ->
-                    if (readRepoPropsNs(dir) != null || !dirMatchesCrateKey(dir)) return@firstNotNullOfOrNull null
-                    KmPath(dir, "src/common/commonMain/kotlin").takeIf(::isKmDirectory)
-                }
+            ?: candidateRepos.firstNotNullOfOrNull { dir ->
+                if (readRepoPropsNs(dir) != null || !dirMatchesCrateKey(dir)) return@firstNotNullOfOrNull null
+                kotlinRoots(dir)
             }
-        val kotlinRoot = exactPropsNsRoot ?: prefixRoot ?: fallbackDirRoot ?: continue
+            ?: continue
         val ktFiles = mutableListOf<KmPath>()
-        collectKtFilesRecursive(kotlinRoot, ktFiles)
+        selectedRoots.forEach { collectKtFilesRecursive(it, ktFiles) }
         if (ktFiles.isNotEmpty()) {
-            matchedCrates += MatchedCrateFiles(crateKey = crateKey, crateNs = crateNs, ktFiles = ktFiles)
+            matchedCrates += MatchedCrateFiles(crateKey, crateNs, selectedRoots, ktFiles)
         }
     }
 
@@ -3660,7 +4136,9 @@ internal fun discoverExternalCrateAbiFromDisk(
         resolvedWorkspace.toString().replace('\\', '/') + "|" +
             matchedCrates
                 .sortedBy { it.crateKey }
-                .joinToString(",") { "${it.crateKey}=${it.crateNs}:${it.ktFiles.size}" }
+                .joinToString("|") { crate ->
+                    "${crate.crateKey}=${crate.crateNs}:${crate.ktFiles.size}:${crate.kotlinRoots.joinToString(",")}"
+                }
     diskExternalCrateAbiCache[cacheKey]?.let { return it }
 
     val symbolPackages = linkedMapOf<String, Map<String, List<String>>>()

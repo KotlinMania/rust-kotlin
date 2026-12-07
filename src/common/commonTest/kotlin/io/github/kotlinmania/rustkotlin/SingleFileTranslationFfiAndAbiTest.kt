@@ -5,7 +5,98 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+
 class SingleFileTranslationFfiAndAbiTest {
+    @Test
+    fun ffiBridgeStaysInItsKotlinPlatformSourceSet() {
+        val source =
+            """
+            extern "C" {
+                /// Return the current process ID.
+                pub fn getpid() -> i32;
+                pub static mut optind: i32;
+            }
+            """.trimIndent()
+        val pkg = "io.github.kotlinmania.rustlang.std.sys.fs"
+        val pkgDir = pkg.replace('.', '/')
+        val androidProfile = CfgTargetProfile(targetOs = "android", targetArch = "aarch64", targetFamilies = setOf("unix"))
+        val header =
+            FileHeaderContext(
+                portLintSourcePath = "sys/fs/bridge.rs",
+                packageName = pkg,
+                projectNamespace = "io.github.kotlinmania.rustlang",
+                projectFfiName = "kmcore",
+                cfgTargetProfile = androidProfile,
+            )
+        val androidRoot = "/proj/src/android/jvm/androidMain/kotlin/$pkgDir"
+        val androidOutput = "$androidRoot/Bridge.kt"
+        val android = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = androidOutput))
+        val androidCompanions = android.companionFiles.associateBy { it.kind }
+        assertEquals(setOf(CompanionInteropKind.AndroidKotlinActuals, CompanionInteropKind.JniCSource), androidCompanions.keys)
+        assertContains(android.text, "Return the current process ID.")
+        assertContains(android.text, "public fun getpid(): Int = externGetpid()")
+        assertContains(android.text, "public var OPTIND: Int")
+        assertContains(android.text, "set(value) { externOPTIND = value }")
+        assertFalse(android.text.contains("expect "))
+        val androidKotlin = androidCompanions.getValue(CompanionInteropKind.AndroidKotlinActuals)
+        assertEquals("$androidRoot/BridgeAndroidActuals.kt", resolveCompanionOutputPath(androidOutput, androidKotlin))
+        assertContains(androidKotlin.content, "internal fun externGetpid()")
+        assertContains(androidKotlin.content, "System.loadLibrary(\"kmcore_jni\")")
+        assertFalse(androidKotlin.content.contains("actual "))
+        assertFalse(androidKotlin.content.contains("getResourceAsStream"))
+        val androidJni = androidCompanions.getValue(CompanionInteropKind.JniCSource)
+        assertTrue(androidJni.content.startsWith("#if defined(__ANDROID__)\n"))
+        assertContains(androidJni.content, "dlsym(RTLD_DEFAULT, \"getpid\")")
+        assertContains(androidJni.content, "km_res = km_fn_ptr();")
+        assertContains(androidJni.content, "dlsym(RTLD_DEFAULT, \"optind\")")
+        assertContains(androidJni.content, "*km_sym_ptr = (int32_t)value;")
+        assertTrue(resolveCompanionOutputPath(androidOutput, androidJni).startsWith("/proj/src/jvm/jvmMain/c/"))
+
+        val nativeRoot = "/proj/src/android/native/androidNativeMain/kotlin/$pkgDir"
+        val nativeOutput = "$nativeRoot/Bridge.kt"
+        val native = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = nativeOutput))
+        val nativeCompanions = native.companionFiles.associateBy { it.kind }
+        assertEquals(
+            setOf(
+                CompanionInteropKind.CInteropDef,
+                CompanionInteropKind.CHeader,
+                CompanionInteropKind.CSource,
+                CompanionInteropKind.NativeKotlinActuals,
+            ),
+            nativeCompanions.keys,
+        )
+        val nativeKotlin = nativeCompanions.getValue(CompanionInteropKind.NativeKotlinActuals)
+        assertEquals("$nativeRoot/BridgeNativeActuals.kt", resolveCompanionOutputPath(nativeOutput, nativeKotlin))
+        assertContains(nativeKotlin.content, "internal fun externGetpid()")
+        assertFalse(nativeKotlin.content.contains("actual "))
+
+        val jvmRoot = "/proj/src/jvm/jvmMain/kotlin/$pkgDir"
+        val jvmOutput = "$jvmRoot/Bridge.kt"
+        val jvmProfile = androidProfile.copy(targetOs = "linux", targetArch = "x86_64")
+        val jvm = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = jvmOutput, cfgTargetProfile = jvmProfile))
+        val jvmCompanions = jvm.companionFiles.associateBy { it.kind }
+        assertEquals(setOf(CompanionInteropKind.JvmKotlinActuals, CompanionInteropKind.JniCSource), jvmCompanions.keys)
+        val jvmKotlin = jvmCompanions.getValue(CompanionInteropKind.JvmKotlinActuals)
+        assertEquals("$jvmRoot/BridgeJvmActuals.kt", resolveCompanionOutputPath(jvmOutput, jvmKotlin))
+        assertContains(jvmKotlin.content, "getResourceAsStream")
+        val jvmJni = jvmCompanions.getValue(CompanionInteropKind.JniCSource)
+        assertTrue(jvmJni.content.startsWith("#if !defined(__ANDROID__)\n"))
+        assertFalse(jvmJni.relativePath == androidJni.relativePath)
+
+        val wasiRoot = "/proj/src/js/wasm/wasmWasiMain/kotlin/$pkgDir"
+        val wasiOutput = "$wasiRoot/Bridge.kt"
+        val wasiProfile = CfgTargetProfile(targetOs = "wasi", targetArch = "wasm32", pointerWidth = 32)
+        val wasi = renderSingleKotlinFile(source, header.copy(kotlinOutputPath = wasiOutput, cfgTargetProfile = wasiProfile))
+        val wasiInterop = wasi.companionFiles.single()
+        assertEquals(CompanionInteropKind.WasmWasiKotlinActuals, wasiInterop.kind)
+        assertEquals("$wasiRoot/BridgeWasmWasiActuals.kt", resolveCompanionOutputPath(wasiOutput, wasiInterop))
+        assertContains(wasi.text, "public fun getpid(): Int = externGetpid()")
+        assertContains(wasiInterop.content, "@kotlin.wasm.WasmImport(")
+        assertContains(wasiInterop.content, "internal fun externGetpid()")
+        assertFalse("expect " in wasi.text)
+        assertFalse("actual " in wasiInterop.content)
+    }
+
     @Test
     fun rawPointerParametersConsumeAddressableLocalStorage() {
         // Reduced from webbrowser's macOS LaunchServices call, with a supported layout.

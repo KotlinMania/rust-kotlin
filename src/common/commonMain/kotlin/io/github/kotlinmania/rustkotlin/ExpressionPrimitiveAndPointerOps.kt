@@ -414,7 +414,7 @@ internal fun KotlinJ2KEmitter.unwrapTryIntoUnwrapExpr(expr: Expr): Expr? {
     return inner.receiver
 }
 
-internal fun KotlinJ2KEmitter.transparentPointerField(type: String, selfTypeName: String?): Pair<String, String>? {
+internal fun KotlinJ2KEmitter.transparentTransmuteField(type: String, selfTypeName: String?): Pair<String, String>? {
     val owner = type.simpleKotlinTypeName()
     val struct =
         file.items.filterIsInstance<Item.Struct>().singleOrNull {
@@ -431,8 +431,12 @@ internal fun KotlinJ2KEmitter.transparentPointerField(type: String, selfTypeName
     val params = renderTypeArgumentsFromGenerics(struct.generics)
     if (type.substringAfterLast('.') != owner + params) return null
     val field = inspector.structFieldSynTypesByType[owner]?.entries?.singleOrNull() ?: return null
-    if (field.value !is SynType.Ptr) return null
-    return rustFieldIdentToKotlin(field.key) to renderType(field.value, selfTypeName)
+    val fieldType = renderType(field.value, selfTypeName)
+    if (field.value !is SynType.Ptr &&
+        fieldType.removePrefix("kotlin.") !in PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE &&
+        !isRuntimeRustCharType(fieldType)
+    ) return null
+    return rustFieldIdentToKotlin(field.key) to fieldType
 }
 
 internal fun KotlinJ2KEmitter.resolveRawPointerPointeeLayout(ptrExpr: Expr, selfTypeName: String?): String {
@@ -483,6 +487,7 @@ internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
     pointeeKt: String,
     memPkg: String,
 ): String {
+    sameFileFixedWidthEnumLayout(pointeeKt)?.let { return it }
     val structSimple = pointeeKt.simpleKotlinTypeName()
     val structDecl = sameFileUniqueSimpleStruct(structSimple)
     if (structDecl != null) {
@@ -500,21 +505,47 @@ internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
     return "UnresolvedTypeLayout<$pointeeKt>()"
 }
 
+internal fun KotlinJ2KEmitter.sameFileFixedWidthEnumLayout(renderedType: String): String? {
+    val typeName = renderedType.substringAfterLast('.')
+    if (typeName !in inspector.declaredTypeNames) return null
+    if (renderedType != typeName && renderedType.substringBeforeLast('.') != headerContext.packageName) return null
+    val enum = inspector.cLikeReprEnumsByName[typeName] ?: return null
+    if (fixedWidthFieldlessEnumReprType(enum) == null) return null
+    return "$renderedType.typeLayout()"
+}
+
 internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String): String {
     val pointeeKt = targetKtRaw.trim().ifEmpty { "UByte" }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val memPkg = "$coreNs.mem"
     lookupInScopeTypeLayoutLocal(pointeeKt, memPkg, allowUnqualified = true)?.let { return it }
-    PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[pointeeKt]?.let { layoutConst ->
-        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
-        return "PrimitiveLayouts.$layoutConst"
-    }
+    primitiveTypeLayoutExpression(pointeeKt)?.let { return it }
     rawPointerPointeeType(pointeeKt)?.let { innerPointee ->
         CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
         val factory = if (isMutRawPointerRenderedType(pointeeKt)) "mutPtrLayout" else "constPtrLayout"
         return "PrimitiveLayouts.$factory<$innerPointee>(${activeCfgProfile.pointerWidth}L)"
     }
     return resolveStructOrUnresolvedTypeLayoutExpr(pointeeKt, memPkg)
+}
+
+internal fun KotlinJ2KEmitter.isRuntimeRustCharType(renderedType: String): Boolean {
+    val charPackage = "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.char"
+    if (renderedType == "$charPackage.RustChar") return true
+    if (renderedType != "RustChar" || renderedType in inspector.declaredTypeNames) return false
+    return importedSimpleNameToPkg[renderedType]?.let { it == charPackage } ?: headerContext.scalarChar
+}
+
+internal fun KotlinJ2KEmitter.primitiveTypeLayoutExpression(renderedType: String): String? {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    if (isRuntimeRustCharType(renderedType)) {
+        val charType = bindOrQualifyResolvedCrossSymbol("$coreNs.char.RustChar")
+        val transparentLayout = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.TransparentTypeLayout")
+        val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
+        return "$transparentLayout<$charType, UInt>($primitiveLayouts.U32, { $charType(it) }, { it.value })"
+    }
+    val layout = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[renderedType.trim().removePrefix("kotlin.")] ?: return null
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+    return "PrimitiveLayouts.$layout"
 }
 
 internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(

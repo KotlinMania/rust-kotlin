@@ -55,14 +55,19 @@ internal abstract class PlatformActualsKotlinEmitter(
     protected abstract fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String
 
     protected open fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String =
-        collector.renderStaticActualProperty(st)
+        if (collector.emitsExpectDeclarations) {
+            collector.renderStaticActualProperty(st)
+        } else {
+            val unsupported = "throw UnsupportedOperationException(\"Unsupported C ABI static bridge for ${st.kotlinName}\")"
+            renderStaticPropertyDecl(st, unsupported, unsupported)
+        }
 
     protected open fun onBeforeDedupBridgeableCallable(entry: CallableInteropEntry) = Unit
 
     protected abstract fun renderBridgeableCallable(entry: CallableInteropEntry): String
 
     protected open fun renderUnbridgeableCallable(entry: CallableInteropEntry): String =
-        if (unbridgeableThrowsAddonError) {
+        if (unbridgeableThrowsAddonError || !collector.emitsExpectDeclarations) {
             collector.renderUnsupportedActualFunction(
                 visibilityPrefix = entry.visibilityPrefix,
                 kotlinName = entry.kotlinName,
@@ -70,7 +75,9 @@ internal abstract class PlatformActualsKotlinEmitter(
                 kotlinReturnType = entry.kotlinReturnType,
                 returnBridgeKind = entry.returnBridgeKind,
                 isVariadic = entry.isVariadicFallback,
-                message = "Native FFI addon is not available",
+                message =
+                    if (unbridgeableThrowsAddonError) "Native FFI addon is not available"
+                    else "Unsupported C ABI bridge for ${entry.kotlinName}",
             )
         } else {
             collector.renderFallbackActualFunction(
@@ -189,6 +196,7 @@ internal abstract class PlatformActualsKotlinEmitter(
         setCallExpr: String? = null,
     ): String {
         val guard = addonAvailabilityGuard
+        val declarationPrefix = st.visibilityPrefix + collector.kotlinImplementationModifier
         val getExpr =
             if (guard != null) {
                 "if ($guard) $convertedGetExpr else throw UnsupportedOperationException(\"Native FFI addon is not available\")"
@@ -196,12 +204,12 @@ internal abstract class PlatformActualsKotlinEmitter(
                 convertedGetExpr
             }
         if (!st.isMutable) {
-            return "${st.visibilityPrefix}actual val ${st.kotlinName}: ${st.kotlinType}\n" +
+            return "${declarationPrefix}val ${st.kotlinName}: ${st.kotlinType}\n" +
                 "    get() = $getExpr"
         }
         val setterStmt = setCallExpr ?: error("Mutable static ${st.kotlinName} requires setCallExpr")
         return if (guard != null) {
-            "${st.visibilityPrefix}actual var ${st.kotlinName}: ${st.kotlinType}\n" +
+            "${declarationPrefix}var ${st.kotlinName}: ${st.kotlinType}\n" +
                 "    get() = $getExpr\n" +
                 "    set(value) {\n" +
                 "        if ($guard) {\n" +
@@ -211,7 +219,7 @@ internal abstract class PlatformActualsKotlinEmitter(
                 "        }\n" +
                 "    }"
         } else {
-            "${st.visibilityPrefix}actual var ${st.kotlinName}: ${st.kotlinType}\n" +
+            "${declarationPrefix}var ${st.kotlinName}: ${st.kotlinType}\n" +
                 "    get() = $getExpr\n" +
                 "    set(value) {\n" +
                 "        $setterStmt\n" +
@@ -242,6 +250,7 @@ internal abstract class PlatformActualsKotlinEmitter(
             rawCall = rawCall,
             bodyExpr = bodyExpr,
             addonAvailabilityGuard = addonAvailabilityGuard,
+            declarationModifier = collector.kotlinImplementationModifier,
         )
     }
 }

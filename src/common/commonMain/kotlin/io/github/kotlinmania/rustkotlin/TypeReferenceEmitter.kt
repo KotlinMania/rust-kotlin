@@ -15,6 +15,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
+import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.QSelf
 import io.github.kotlinmania.syn.ReturnType
@@ -26,6 +27,7 @@ import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.token.PathSep
 
 private val CORE_OPS_BINARY_TRAITS: Set<String>
     get() = activeRules().words("coreOpsBinaryTraits")
@@ -356,14 +358,15 @@ internal class CastExpressionLowering(
         }
         val unwrappedSource = emitter.unwrapParenOrGroupExpr(emitter.unwrapTransparentCastExpr(sourceExpr))
         val cleanSourceCharTy = sourceInferredForNum?.removeSuffix("?")?.trim()
-        val inferredRustCharSource = emitter.headerContext.scalarChar && cleanSourceCharTy == "RustChar"
-        val inferredKtCharSource = !emitter.headerContext.scalarChar && cleanSourceCharTy == "Char"
-        if ((unwrappedSource as? Expr.Lit)?.lit is Lit.Char || inferredRustCharSource || inferredKtCharSource) {
-            if ((inferredRustCharSource && canonicalNumericTarget == "RustChar") || (inferredKtCharSource && canonicalNumericTarget == "Char")) {
-                return inner
-            }
-            val charCodeKind = if (emitter.headerContext.scalarChar && !inferredKtCharSource) NumericKind.U32 else NumericKind.I32
-            return emitter.convertNumericReceiver("$atomicRecv.code", canonicalNumericTarget, charCodeKind)
+        val charLiteral = (unwrappedSource as? Expr.Lit)?.lit is Lit.Char
+        val rustCharSource =
+            cleanSourceCharTy?.let(emitter::isRuntimeRustCharType) == true || (charLiteral && emitter.headerContext.scalarChar)
+        val kotlinCharSource = cleanSourceCharTy?.removePrefix("kotlin.") == "Char" || (charLiteral && !emitter.headerContext.scalarChar)
+        if (rustCharSource || kotlinCharSource) {
+            if (canonicalNumericTarget == if (rustCharSource) "RustChar" else "Char") return inner
+            val charCode = if (rustCharSource) "$atomicRecv.value" else "$atomicRecv.code"
+            val charCodeKind = if (rustCharSource) NumericKind.U32 else NumericKind.I32
+            return emitter.convertNumericReceiver(charCode, canonicalNumericTarget, charCodeKind)
         }
         val sourceKind = emitter.inferExprNumericKind(sourceExpr, selfTypeName)
         if (sourceKind == null) {
@@ -818,7 +821,7 @@ internal fun KotlinJ2KEmitter.kotlinBuiltinTypeName(simpleType: String): String 
 
 private val STDLIB_EARLY_RULE_OWNED_TYPES: Set<String> =
     wordSet(
-        "Result Option Box Cow ManuallyDrop NoDrop String " +
+        "Result Option Box Cow NoDrop " +
             "HashMap HashSet VecDeque Formatter Write DebugStruct DebugTuple DebugList DebugSet DebugMap",
     )
 
@@ -830,6 +833,7 @@ internal class TypePathLoweringContext(
     val path: Path,
     val rawSegments: List<PathSegment>,
     val selfTypeName: String?,
+    private val projectedAssociatedNames: Set<String> = emptySet(),
 ) {
     val lastSeg: PathSegment = rawSegments.last()
     val rawName: String = lastSeg.ident.toString()
@@ -1084,10 +1088,12 @@ internal class TypePathLoweringContext(
                     ?.takeIf { !it.isModuleImport }
                     ?.importedPath
                     ?.substringBeforeLast('.', missingDelimiterValue = "")
-                    ?.takeIf { it == nsPrefix || it.startsWith("$nsPrefix.") }
+                    ?.takeIf { it.isNotEmpty() }
             } else {
                 null
             }
+        // A lexical import from another crate wins over an unqualified name in this crate's index.
+        if (explicitBoundPkg != null && explicitBoundPkg != nsPrefix && !explicitBoundPkg.startsWith("$nsPrefix.")) return
         val targetPkg =
             explicitBoundPkg ?: run {
                 val bestSubpkg =
@@ -1154,7 +1160,7 @@ internal class TypePathLoweringContext(
                     add("*")
                 }
                 for (assocKt in effectiveLookupAssocs) {
-                    if (bounded != null && (bounded in emitter.currentTraitAssocParamNames || assocKt == bounded)) {
+                    if (shouldStarProjectAssociatedArgument(bounded, assocKt)) {
                         add("*")
                     } else if (assocKt in emitter.currentTraitAssocParamNames) {
                         add(assocKt)
@@ -1214,6 +1220,7 @@ internal class TypePathLoweringContext(
                 effectiveLookupAssocs.mapNotNull { assocKt ->
                     explicitAssocByName[assocKt]
                         ?: when {
+                            shouldStarProjectAssociatedArgument(bounded, assocKt) -> "*"
                             assocKt in emitter.currentTraitAssocParamNames -> assocKt
                             !emitter.suppressTraitAssocPlaceholders && (bounded != null || isExternalCoreOps) -> "Any?"
                             else -> null
@@ -1264,6 +1271,10 @@ internal class TypePathLoweringContext(
         val typeArgs = defaultedArgs + extraAssocs + emitter.sourceAssociatedArguments(path, selfTypeName)
         return if (typeArgs.isEmpty()) mappedBase else "$mappedBase<${typeArgs.joinToString(", ")}>"
     }
+
+    private fun shouldStarProjectAssociatedArgument(bounded: String?, associated: String): Boolean =
+        bounded != null &&
+            (bounded == associated || bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames)
 }
 
 internal abstract class TypePathLoweringRule {
@@ -1749,26 +1760,31 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
             }
         }
         if (crossMatch != null) {
-            val (targetSimple, targetSubpkg) = crossMatch
-            if (targetSimple == "Self") return qselfRenderedFull
-            val resolved =
-                if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
-                    val nsPrefix = currentNamespacePrefix()
-                    if (nsPrefix != null) {
-                        val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
-                        bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
-                    } else {
-                        targetSimple
-                    }
-                } else {
-                    targetSimple
-                }
-            return appendTraitWildcardsIfGenericTrait(resolved, targetSimple, targetSubpkg)
+            return renderAssociatedTypeTarget(crossMatch, qselfRenderedFull)
         }
         assocKt
     } finally {
         activeQSelfAssocResolutions.remove(cycleKey)
     }
+}
+
+private fun KotlinJ2KEmitter.renderAssociatedTypeTarget(
+    target: Pair<String, String?>,
+    selfType: String,
+    providerNamespace: String? = null,
+): String {
+    val (targetSimple, targetSubpkg) = target
+    if (targetSimple == "Self") return selfType
+    val namespace = providerNamespace ?: currentNamespacePrefix()
+    val resolved =
+        if (targetSubpkg != null && namespace != null && (providerNamespace != null || targetSimple !in inspector.declaredTypeNames)) {
+            val targetPkg = if (targetSubpkg.isEmpty()) namespace else "$namespace.$targetSubpkg"
+            bindOrQualifyResolvedCrossSymbol("$targetPkg.$targetSimple")
+        } else {
+            targetSimple
+        }
+    if (providerNamespace != null) return resolved
+    return appendTraitWildcardsIfGenericTrait(resolved, targetSimple, targetSubpkg)
 }
 
 internal fun KotlinJ2KEmitter.appendTraitWildcardsIfGenericTrait(
@@ -1829,16 +1845,181 @@ private fun buildQSelfLookupKeys(
     return keys.toList()
 }
 
-internal fun KotlinJ2KEmitter.renderPathAsType(path: Path, selfTypeName: String?): String {
+internal fun KotlinJ2KEmitter.renderPathAsType(
+    path: Path,
+    selfTypeName: String?,
+    projectedAssociatedNames: Set<String> = emptySet(),
+): String {
     val rawSegments = path.segments.toList()
     if (rawSegments.isEmpty()) return "Any"
-    val ctx = TypePathLoweringContext(this, path, rawSegments, selfTypeName)
+    renderProjectedTypeAlias(path, selfTypeName)?.let { return it }
+    if (rawSegments.all { it.arguments is PathArguments.None }) {
+        val segments = rawSegments.map { it.cleanIdent() }
+        val stringSymbol = resolveRustOwnedStringType(segments) ?: resolveRustToStringTrait(segments)
+        stringSymbol?.let { return bindOrQualifyResolvedCrossSymbol(it) }
+        if (path.isIdent("String") && "String" !in activeTypeParamNames && "String" !in inspector.declaredTypeNames) {
+            val bound = scopeBuilder.resolveModuleBinding("String")?.takeUnless { it.isModuleImport }
+            bound?.importedPath?.let { return bindOrQualifyResolvedCrossSymbol(it) }
+        }
+    }
+    val ctx = TypePathLoweringContext(this, path, rawSegments, selfTypeName, projectedAssociatedNames)
     for (rule in EARLY_TYPE_PATH_RULES) {
         rule.tryRender(ctx)?.let { return it }
     }
     ctx.resolvePrefixAndQualification()
     StdlibContainerAndPrimitiveTypePathRule.tryRender(ctx)?.let { return it }
     return ctx.renderNominalOrTraitTypePath()
+}
+
+internal fun CrateRawAbiMetadata.rustPathDependencyAbi(): RustPathDependencyAbi =
+    RustPathDependencyAbi(
+        fnAstRegistryKey,
+        traitAstRegistryKey,
+        traitImplAssocTypeTargets,
+        symbolSubpackages.filterValues { it.size > 1 }.keys,
+        nominalCompanionFromPairs,
+        declaredUnitVariantOwners,
+        concreteScalarTransparentLayoutOwners,
+        externallyVisibleUseReexports,
+        rootExternalModuleReexports,
+        declaredNominalTypes,
+        pubUseReexports,
+        instanceMethodKeys.filterTo(linkedSetOf()) { it.substringBeforeLast('.') in declaredNominalTypes },
+    )
+
+internal fun KotlinJ2KEmitter.lookupRustPathDependencyAbi(qualifiedName: String): Pair<String, RustPathDependencyAbi>? {
+    val (namespace, resolveAbi) =
+        headerContext.rustPathDependencyAbis.entries
+            .filter { (candidate, _) -> qualifiedName.startsWith("$candidate.") }
+            .maxByOrNull { it.key.length } ?: return null
+    return namespace to resolveAbi()
+}
+
+internal fun KotlinJ2KEmitter.hasSourceProviderInstanceMethod(renderedOwner: String, method: String): Boolean {
+    val owner = dependencyNominalTypePath(renderedOwner.headKotlinTypePath()) ?: return false
+    val (namespace, abi) = lookupRustPathDependencyAbi(owner) ?: run {
+        val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+        if (!owner.startsWith("$std.")) return false
+        std to (headerContext.rustStdStaticTraitAbi?.invoke() ?: return false)
+    }
+    return "${owner.removePrefix("$namespace.")}.$method" in abi.scopedInstanceMethodKeys
+}
+
+private data class ResolvedProjectedTypeAlias(
+    val spec: ProjectedTypeAliasSpec,
+    val providerNamespace: String? = null,
+    val provider: RustPathDependencyAbi? = null,
+)
+
+private fun KotlinJ2KEmitter.lookupProjectedTypeAlias(qualifiedName: String): ResolvedProjectedTypeAlias? {
+    val namespace = currentNamespacePrefix()
+    if (namespace != null && qualifiedName.startsWith("$namespace.")) {
+        CrateFnAstRegistry.lookupProjectedTypeAlias(headerContext.crateFnAstRegistryKey, qualifiedName.removePrefix("$namespace."))?.let {
+            return ResolvedProjectedTypeAlias(it)
+        }
+    }
+
+    val (providerNamespace, provider) = lookupRustPathDependencyAbi(qualifiedName) ?: return null
+    val alias =
+        CrateFnAstRegistry.lookupProjectedTypeAlias(provider.registryKey, qualifiedName.removePrefix("$providerNamespace.")) ?: return null
+    return ResolvedProjectedTypeAlias(alias, providerNamespace, provider)
+}
+
+internal fun KotlinJ2KEmitter.isProjectedTypeAliasImport(qualifiedName: String): Boolean =
+    lookupProjectedTypeAlias(qualifiedName) != null
+
+private fun KotlinJ2KEmitter.findProjectedTypeAlias(path: Path): ResolvedProjectedTypeAlias? {
+    val segments = path.segments.toList()
+    val raw = segments.lastOrNull()?.identText() ?: return null
+    val name = rustTypeIdentToKotlin(raw)
+    val unqualified = segments.size == 1 && path.leadingColon == null
+    if (unqualified) {
+        val declarations = sameFileLayoutIndex().typeAliasesByIdent[raw].orEmpty()
+        if (declarations.isNotEmpty()) {
+            return declarations.singleOrNull()?.projectedTypeAliasSpec()?.let { ResolvedProjectedTypeAlias(it) }
+        }
+        if (name in activeTypeParamNames || name in inspector.declaredTypeNames) return null
+    }
+
+    val qualifiedName =
+        if (unqualified) {
+            scopeBuilder.resolveModuleBinding(raw)?.takeUnless { it.isModuleImport }?.importedPath
+                ?: importedSimpleNameToPkg[name]?.let { "$it.$name" }
+                ?: headerContext.packageName?.let { "$it.$name" }
+        } else {
+            val rawSegments = segments.map { it.identText() }
+            resolveCrossModulePathTarget(rawSegments, inTypePosition = true)?.takeIf { it.second.isEmpty() }?.first
+                ?: resolveKotlinImportPath(rawSegments, forceTypeLeaf = true)
+        } ?: return null
+    return lookupProjectedTypeAlias(qualifiedName)
+}
+
+private fun KotlinJ2KEmitter.instantiateProjectedTypeAlias(path: Path): Pair<SynType.Path, ResolvedProjectedTypeAlias>? {
+    val rawArgs = (path.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args ?: return null
+    val resolved = findProjectedTypeAlias(path) ?: return null
+    val args = rawArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
+    val alias = resolved.spec
+    if (args.size != rawArgs.size || args.size != alias.typeParameters.size) return null
+    val applied = substituteSourceType(alias.projection, alias.typeParameters.zip(args).toMap()) as SynType.Path
+    return applied to resolved
+}
+
+internal fun KotlinJ2KEmitter.genericProjectedTypeAliasName(ty: SynType): String? {
+    val path = unwrapSynType(ty).unqualifiedPath() ?: return null
+    val applied = instantiateProjectedTypeAlias(path)?.first ?: return null
+    val ownerPath = applied.qself?.ty?.let(::unwrapSynType)?.unqualifiedPath() ?: return null
+    return extractAssocProjectionNameFromType(applied).takeIf { ownerPath.firstKotlinTypeName() in activeTypeParamNames }
+}
+
+internal fun KotlinJ2KEmitter.sourceAssociatedProjectionName(ty: SynType): String? =
+    genericProjectedTypeAliasName(ty) ?: extractAssocProjectionNameFromType(ty)
+
+internal fun KotlinJ2KEmitter.renderProjectedTypeAlias(path: Path, selfTypeName: String?): String? {
+    val (applied, resolved) = instantiateProjectedTypeAlias(path) ?: return null
+    val (_, providerNamespace, provider) = resolved
+    val qself = requireNotNull(applied.qself)
+    val segments = applied.path.segments.toList()
+    val trait = segments[qself.position - 1].cleanIdent()
+    val associated = segments[qself.position].cleanIdent()
+    val owner = resolveLayoutType(qself.ty, emptyMap())
+    val renderedOwner = renderType(owner, selfTypeName)
+    val traitKt = rustTypeIdentToKotlin(trait)
+    val hasAmbiguousTrait =
+        provider?.let { traitKt in it.ambiguousSymbols }
+            ?: (headerContext.crateSymbolSubpackages[traitKt].orEmpty().size > 1)
+    if (!hasAmbiguousTrait) {
+        val ownerHead = renderedOwner.headKotlinTypePath()
+        val ownerKeys = buildQSelfLookupKeys(owner, ownerHead) + listOfNotNull(resolveNumericKind(ownerHead)?.let(::numericKindToPureTypeName))
+        val assocKt = rustTypeIdentToKotlin(associated)
+        val assocTargets = provider?.traitImplAssocTypeTargets ?: headerContext.crateTraitImplAssocTypeTargets
+        ownerKeys.firstNotNullOfOrNull { assocTargets["$traitKt::$it::$assocKt"] }?.let {
+            return renderAssociatedTypeTarget(it, renderedOwner, providerNamespace)
+        }
+        if (provider == null) {
+            sourceAssociatedBinding(owner, associated, trait)?.let { return renderType(it, selfTypeName) }
+            val traitSegments = PathSegmentList()
+            for (segment in segments.take(qself.position)) traitSegments.push(segment) { PathSep.default() }
+            val traitPath = Path(applied.path.leadingColon, traitSegments)
+            val ownerPath = unwrapSynType(qself.ty).unqualifiedPath()
+            if (ownerPath?.firstKotlinTypeName() in activeTypeParamNames) {
+                val declaration = lookupDeclaredTraitAst(traitKt, traitPath)
+                val subjectNames = listOfNotNull(ownerHead, extractAssocProjectionNameFromType(qself.ty)).distinct()
+                val bound = subjectNames.flatMap { currentTypeParamBoundTraitPaths[it].orEmpty() }.firstOrNull { candidate ->
+                    declaration != null && candidate.lastKotlinTypeName() == traitKt && lookupDeclaredTraitAst(traitKt, candidate) == declaration
+                }
+                if (bound != null) {
+                    val boundArgs = (bound.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+                    boundArgs.filterIsInstance<GenericArgument.AssocTypeArg>()
+                        .firstOrNull { it.assoc.ident.cleanIdent() == associated }
+                        ?.let { return renderType(it.assoc.ty, selfTypeName) }
+                    if (assocKt in currentTraitAssocParamNames && assocKt in lookupTraitDefaultlessAssocTypes(traitKt, traitPath)) {
+                        return assocKt
+                    }
+                }
+            }
+        }
+    }
+    error("Cannot resolve the Rust associated type <$renderedOwner as $trait>::$associated for ${path.toTokenStream()}")
 }
 
 internal fun KotlinJ2KEmitter.runtimeConstTypeArgument(arg: GenericArgument.TypeArg): String? {
@@ -2021,11 +2202,12 @@ internal class TypeParameterClauseEmitter(
                 implWhere?.predicates?.let { addAll(it.toList()) }
                 fnWhere?.predicates?.let { addAll(it.toList()) }
             }
+        val associatedOwners by lazy(LazyThreadSafetyMode.NONE) { collectAssociatedOwners(params, predicates) }
         for (pred in predicates) {
             if (pred is WherePredicate.TypePredicate) {
                 val assocTarget =
                     if (!emitter.isSimpleTypeParamWhereTarget(pred.boundedTy)) {
-                        extractAssocProjectionNameFromType(pred.boundedTy)
+                        emitter.sourceAssociatedProjectionName(pred.boundedTy)
                     } else {
                         null
                     }
@@ -2036,8 +2218,15 @@ internal class TypeParameterClauseEmitter(
                 val prevBounded = emitter.currentBoundedTypeName
                 emitter.currentBoundedTypeName = boundedTy
                 try {
+                    val projectedAssociatedNames =
+                        if (assocTarget != null) {
+                            val owner = associatedOwnerKey(pred.boundedTy)
+                            associatedOwners.filterValues { it.singleOrNull() == owner }.keys
+                        } else {
+                            emptySet()
+                        }
                     for (bound in pred.bounds.toList()) {
-                        val b = renderTypeParamBound(bound)
+                        val b = renderTypeParamBound(bound, projectedAssociatedNames = projectedAssociatedNames)
                         if (b != null && b != "Any" && b != boundedTy &&
                             !boundMentionsPrunedName(b, prunedBoundArgNames) &&
                             (allowFnTypeBounds || !b.contains("->")) &&
@@ -2055,7 +2244,44 @@ internal class TypeParameterClauseEmitter(
         return if (distinct.isEmpty()) "" else " where ${distinct.joinToString(", ")}"
     }
 
-    fun renderTypeParamBound(bound: TypeParamBound, forImplOrTraitType: Boolean = false): String? {
+    private fun associatedOwnerKey(type: SynType): String {
+        val unwrapped = unwrapSynType(type)
+        return unwrapped.unqualifiedPath()?.singleSegment()?.cleanIdent() ?: unwrapped.toTokenStream().toString()
+    }
+
+    private fun collectAssociatedOwners(
+        params: List<GenericParam>,
+        predicates: List<WherePredicate>,
+    ): Map<String, Set<String>> {
+        // Each unbound trait slot belongs to its Rust subject. A flat Kotlin type parameter name
+        // can stand for a projected subject's slot only if no other subject already owns it.
+        val owners = linkedMapOf<String, MutableSet<String>>()
+        fun record(subject: String, bounds: Iterable<TypeParamBound>) {
+            for (bound in bounds) {
+                if (bound !is TypeParamBound.Trait || bound.maybe != null) continue
+                val trait = bound.path.lastKotlinTypeName() ?: continue
+                val angle = bound.path.segments.last()?.arguments as? PathArguments.AngleBracketed
+                val explicit = angle?.args?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                    ?.mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) }.orEmpty()
+                for (associated in emitter.lookupTraitDefaultlessAssocTypes(trait, bound.path)) {
+                    if (associated !in explicit) owners.getOrPut(associated, ::linkedSetOf).add(subject)
+                }
+            }
+        }
+        for (param in params.filterIsInstance<GenericParam.TypeParam>()) {
+            record(param.ident.cleanIdent(), param.bounds.toList())
+        }
+        for (predicate in predicates.filterIsInstance<WherePredicate.TypePredicate>()) {
+            record(associatedOwnerKey(predicate.boundedTy), predicate.bounds.toList())
+        }
+        return owners
+    }
+
+    fun renderTypeParamBound(
+        bound: TypeParamBound,
+        forImplOrTraitType: Boolean = false,
+        projectedAssociatedNames: Set<String> = emptySet(),
+    ): String? {
         if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
         val segs = bound.path.segments.toList()
         val lastSeg = segs.lastOrNull() ?: return null
@@ -2107,7 +2333,7 @@ internal class TypeParameterClauseEmitter(
             }
         }
         if (emitter.isImplicitStdlibSupertraitPath(bound.path)) return null
-        return emitter.renderPathAsType(bound.path, selfTypeName)
+        return emitter.renderPathAsType(bound.path, selfTypeName, projectedAssociatedNames)
     }
 
     private fun isDocHiddenUnitMarkerTrait(ktTrait: String, boundPath: Path): Boolean {
@@ -2700,7 +2926,10 @@ internal fun KotlinJ2KEmitter.renderBareFnSamInterface(
     }
 }
 
-internal fun KotlinJ2KEmitter.extractEnumReprKotlinType(attrs: List<Attribute>): String? {
+internal fun KotlinJ2KEmitter.extractEnumReprKotlinType(attrs: List<Attribute>): String? =
+    extractEnumReprRustIdent(attrs)?.let(::rustTypeIdentToKotlin)
+
+internal fun extractEnumReprRustIdent(attrs: List<Attribute>): String? {
     for (attr in attrs) {
         val meta = attr.meta
         if (meta is Meta.List && meta.path.isIdent("repr")) {
@@ -2708,7 +2937,7 @@ internal fun KotlinJ2KEmitter.extractEnumReprKotlinType(attrs: List<Attribute>):
             for (idx in 0 until cursor.size) {
                 val ident = cursor.identAt(idx) ?: continue
                 if (ident != "C" && ident != "transparent" && ident != "packed" && ident != "align") {
-                    return rustTypeIdentToKotlin(ident)
+                    return ident
                 }
             }
         }

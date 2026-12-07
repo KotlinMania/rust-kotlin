@@ -61,6 +61,7 @@ internal object TranslationSession {
     var sourceFilePath: String? = null
     var currentRelativeSourceDir: String? = null
     var cfgTargetProfile: CfgTargetProfile = CfgTargetProfile()
+    var crateModuleSources: Map<String, String> = emptyMap()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
     var crateOptionFnTypes: Set<String> = emptySet()
     var crateStructFieldTypes: Map<String, String> = emptyMap()
@@ -84,6 +85,7 @@ internal object TranslationSession {
         sourceFilePath = null
         currentRelativeSourceDir = null
         cfgTargetProfile = CfgTargetProfile()
+        crateModuleSources = emptyMap()
         crateTypeAliasDefaults = emptyMap()
         crateOptionFnTypes = emptySet()
         crateStructFieldTypes = emptyMap()

@@ -596,7 +596,7 @@ class Batch2bgAbGlyphKanbanTest {
         assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/glyph/src/helper/Helper.kt" in written, "${written.keys}")
         assertTrue("/proj/src/common/commonTest/kotlin/io/github/kotlinmania/ws/rasterizer/issues/Issues.kt" in written, "${written.keys}")
         assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/dev/layout/Layout.kt" in written, "${written.keys}")
-        assertTrue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/dev/benches/layout/Layout.kt" in written, "${written.keys}")
+        assertTrue("/proj/src/common/commonBenchmark/kotlin/io/github/kotlinmania/ws/dev/benches/layout/Layout.kt" in written, "${written.keys}")
         assertContains(
             written.getValue("/proj/src/common/commonMain/kotlin/io/github/kotlinmania/ws/glyph/outlined/Outlined.kt"),
             "package io.github.kotlinmania.ws.glyph.outlined",

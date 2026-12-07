@@ -248,9 +248,13 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             val enclosingRet = currentEnclosingReturnRenderedType
             val exprInferredTy = inferExprRenderedType(expr.expr, selfTypeName)
-            val exprBase = exprInferredTy.asKotlinRenderedType()?.simpleName
+            val exprParsed = exprInferredTy.asKotlinRenderedType()
+            val exprBase = exprParsed?.simpleName
             val enclosingParsed = enclosingRet.asKotlinRenderedType()
             val enclosingBase = enclosingParsed?.simpleName
+            val nullableClosureOperand =
+                currentClosureLabel != null && enclosingParsed == null &&
+                    (exprParsed?.isNullable ?: isKnownNullableOptionExpr(expr.expr, inner, selfTypeName))
             val tryFromResidualWitness =
                 enclosingRet?.removeSuffix("?")?.trim()?.let { currentTypeParamWitnessCalls[it to "from_residual"] }
             if (enclosingRet == "Unit" || isFmtWriteOrUnitExpr(expr.expr, selfTypeName)) {
@@ -289,13 +293,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 )
             ) {
                 renderTaggedOptionTry(inner, retKw, exprInferredTy, enclosingRet)
-            } else if (enclosingParsed != null &&
-                enclosingParsed.isNullable &&
-                !enclosingParsed.matchesSimple("Result", "RustResult")
+            } else if (nullableClosureOperand ||
+                (enclosingParsed?.isNullable == true && !enclosingParsed.matchesSimple("Result", "RustResult"))
             ) {
                 "($inner ?: $retKw null)"
             } else {
-                renderSourceResultTry(inner, retKw, exprInferredTy)
+                renderSourceResultTry(inner, retKw, exprInferredTy, expr.expr, selfTypeName)
             }
         }
         is Expr.Await -> renderExpr(expr.base, indent, selfTypeName)
@@ -312,10 +315,13 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     currentExpectedNumericKind = savedKind
                 }
             val baseRenderedTy = inferExprRenderedType(expr.base, selfTypeName)
+            val manuallyDroppedPayload = rustManuallyDropPayload(baseRenderedTy)
             val safeBase =
                 when {
                     mutableReferencePointeeType(baseRenderedTy) != null -> "($base).read()"
+                    mutablePlaceValueType(baseRenderedTy) != null -> "($base).get()"
                     refCellGuardPointeeType(baseRenderedTy) != null -> "($base).value"
+                    manuallyDroppedPayload != null -> "($base).deref()"
                     baseRenderedTy
                         ?.removeSuffix("?")
                         ?.trim()
@@ -335,7 +341,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 is Member.Unnamed -> {
                     val idx = m.index.index.toInt()
                     val effectiveBaseTy =
-                        baseRenderedTy
+                        manuallyDroppedPayload ?: baseRenderedTy
                             ?: if ((expr.base as? Expr.Path)?.path?.isIdent("self") == true) selfTypeName else null
                     val cleanBaseTy = effectiveBaseTy?.removeSuffix("?")?.trim()
                     if (cleanBaseTy == "List<Any?>" ||
@@ -785,7 +791,8 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
         val arity = ownerBase?.let { inspector.tupleStructArityByType[it] } ?: 1
         return tupleFieldPropertyName(index, arity)
     }
-    val baseTy = inferExprRenderedType(baseExpr, selfTypeName).asKotlinRenderedType()?.simpleName
+    val baseRenderedType = inferExprRenderedType(baseExpr, selfTypeName)
+    val baseTy = (rustManuallyDropPayload(baseRenderedType) ?: baseRenderedType).asKotlinRenderedType()?.simpleName
     val effectiveBaseTy =
         baseTy?.let { bt ->
             inspector.typeAliasTargets[bt]

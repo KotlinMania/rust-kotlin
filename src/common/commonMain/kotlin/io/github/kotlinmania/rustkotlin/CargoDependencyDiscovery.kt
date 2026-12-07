@@ -15,12 +15,31 @@ public data class CargoDependencySpec(
     val packageName: String,
     val section: CargoDepSection,
     val isLocalPathDep: Boolean = false,
+    val localPaths: Set<String> = emptySet(),
 )
 
 public data class CargoManifestInfo(
     val packageName: String? = null,
     val dependencies: List<CargoDependencySpec> = emptyList(),
     val workspaceMemberPaths: List<String> = emptyList(),
+    val libraryPath: String? = null,
+    val directMainPathAliases: Set<String> = emptySet(),
+    val libraryName: String? = null,
+    val integrationTestTargets: List<CargoIntegrationTestTarget> = emptyList(),
+)
+
+public data class CargoIntegrationTestTarget(
+    val name: String,
+    val path: String? = null,
+    val harness: Boolean = true,
+    val requiredFeatures: Set<String> = emptySet(),
+)
+
+public data class ResolvedRustPathDependency(
+    val rustAlias: String,
+    val packageName: String,
+    val libInputPath: String,
+    val sourceRoot: String,
 )
 
 public data class DiscoveredKotlinCrateArtifact(
@@ -38,14 +57,35 @@ public data class CargoDependencyDiscoveryResult(
     val missingCargoDeps: List<CargoDependencySpec> = emptyList(),
     val allAvailableByNamespace: Map<String, DiscoveredKotlinCrateArtifact> = emptyMap(),
     val localWorkspaceCrateAliases: Set<String> = emptySet(),
+    val rustPathDependencies: List<ResolvedRustPathDependency> = emptyList(),
 )
 
 public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
     var packageName: String? = null
+    var libraryPath: String? = null
+    var libraryName: String? = null
+    val integrationTestTargets = mutableListOf<CargoIntegrationTestTarget>()
+    var inTestTable = false
+    var testName: String? = null
+    var testPath: String? = null
+    var testHarness = true
+    val testRequiredFeatures = linkedSetOf<String>()
+    var inTestRequiredFeaturesArray = false
     val workspaceMembers = linkedSetOf<String>()
     val depsByAlias = linkedMapOf<String, CargoDependencySpec>()
+    val directMainPathAliases = linkedSetOf<String>()
     var currentSection: List<String> = emptyList()
     var inWorkspaceMembersArray = false
+
+    fun recordTestTarget() {
+        if (!inTestTable) return
+        testName?.let { integrationTestTargets += CargoIntegrationTestTarget(it, testPath, testHarness, testRequiredFeatures.toSet()) }
+        testName = null
+        testPath = null
+        testHarness = true
+        testRequiredFeatures.clear()
+        inTestRequiredFeaturesArray = false
+    }
 
     fun depSectionFor(name: String): CargoDepSection? =
         when (name) {
@@ -60,10 +100,14 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
         rawPkg: String?,
         section: CargoDepSection,
         isPathDep: Boolean,
+        declaredPath: String? = null,
     ) {
         val cleanAlias = rawAlias.trim().replace('-', '_')
         if (cleanAlias.isEmpty()) return
         val pkgName = rawPkg?.trim()?.takeIf { it.isNotEmpty() } ?: rawAlias.trim()
+        if (declaredPath != null && currentSection.firstOrNull() == "dependencies") {
+            directMainPathAliases += cleanAlias
+        }
         val existing = depsByAlias[cleanAlias]
         if (existing == null) {
             depsByAlias[cleanAlias] =
@@ -72,6 +116,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
                     packageName = pkgName,
                     section = section,
                     isLocalPathDep = isPathDep,
+                    localPaths = setOfNotNull(declaredPath),
                 )
         } else {
             val mergedSection =
@@ -86,6 +131,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
                     packageName = mergedPkg,
                     section = mergedSection,
                     isLocalPathDep = existing.isLocalPathDep || isPathDep,
+                    localPaths = existing.localPaths + setOfNotNull(declaredPath),
                 )
         }
     }
@@ -110,11 +156,18 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
         val view = TomlTokenizer.analyzeLine(rawLine)
         val headerSegs = view.sectionHeaderSegments()
         if (headerSegs != null) {
+            recordTestTarget()
+            inTestTable = headerSegs == listOf("test") && view.isArrayOfTablesHeader()
             currentSection = headerSegs
             inWorkspaceMembersArray = false
             resolveSubtableDep(headerSegs)?.let { (sec, alias) ->
                 recordDep(alias, rawPkg = null, section = sec, isPathDep = false)
             }
+            continue
+        }
+        if (inTestRequiredFeaturesArray) {
+            view.tokens.filterIsInstance<TomlLexToken.StringLit>().mapTo(testRequiredFeatures) { it.value }
+            inTestRequiredFeaturesArray = view.lastCloseBracketToken() == null
             continue
         }
         if (inWorkspaceMembersArray) {
@@ -129,9 +182,29 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
             continue
         }
         val key = view.assignmentKey() ?: continue
+        if (inTestTable) {
+            when (key) {
+                "name" -> testName = view.assignedStringValue()
+                "path" -> testPath = view.assignedStringValue()
+                "harness" -> testHarness = view.assignedBooleanValue() ?: true
+                "required-features" -> if (view.hasOpenBracketAfterEquals()) {
+                    view.tokens.dropWhile { it !is TomlLexToken.LBracket }
+                        .filterIsInstance<TomlLexToken.StringLit>().mapTo(testRequiredFeatures) { it.value }
+                    inTestRequiredFeaturesArray = view.lastCloseBracketToken() == null
+                }
+            }
+            continue
+        }
         if (currentSection == listOf("package") && key == "name") {
             val valStr = view.assignedStringValue()
             if (valStr != null) packageName = valStr
+            continue
+        }
+        if (currentSection == listOf("lib")) {
+            when (key) {
+                "path" -> libraryPath = view.assignedStringValue()
+                "name" -> libraryName = view.assignedStringValue()
+            }
             continue
         }
         if (currentSection == listOf("workspace") && key == "members" && view.hasOpenBracketAfterEquals()) {
@@ -158,8 +231,8 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
                 } else {
                     view.inlineStringProperty("package")
                 }
-            val isPathDep = propPart == "path" || view.inlineStringProperty("path") != null
-            recordDep(aliasPart, pkgOverride, directSec, isPathDep)
+            val path = if (propPart == "path") view.assignedStringValue() else view.inlineStringProperty("path")
+            recordDep(aliasPart, pkgOverride, directSec, propPart == "path" || path != null, path)
             continue
         }
         val subtable = resolveSubtableDep(currentSection)
@@ -168,20 +241,64 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
             val pkgOverride = if (key == "package") view.assignedStringValue() else null
             val isPathDep = key == "path"
             if (pkgOverride != null || isPathDep) {
-                recordDep(alias, pkgOverride, sec, isPathDep)
+                val path = if (isPathDep) view.assignedStringValue() else null
+                recordDep(alias, pkgOverride, sec, isPathDep, path)
             }
         }
     }
+    recordTestTarget()
 
     return CargoManifestInfo(
         packageName = packageName,
         dependencies = depsByAlias.values.toList(),
         workspaceMemberPaths = workspaceMembers.toList(),
+        libraryPath = libraryPath,
+        directMainPathAliases = directMainPathAliases,
+        libraryName = libraryName,
+        integrationTestTargets = integrationTestTargets,
     )
 }
 
 public fun parseCargoTomlDependencies(cargoTomlText: String): List<CargoDependencySpec> =
     parseCargoTomlManifest(cargoTomlText).dependencies
+
+private fun resolveRustPathDependencies(
+    consumerManifestPath: KmPath,
+    consumerManifest: CargoManifestInfo,
+): List<ResolvedRustPathDependency> {
+    val consumerRoot = consumerManifestPath.parent ?: return emptyList()
+    return consumerManifest.dependencies.mapNotNull { dependency ->
+        if (dependency.rustAlias !in consumerManifest.directMainPathAliases) return@mapNotNull null
+        val dependencyPath = dependency.localPaths.singleOrNull() ?: return@mapNotNull null
+        val dependencyRoot = KmPath(consumerRoot, dependencyPath)
+        val manifestPath = KmPath(dependencyRoot, "Cargo.toml").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+        val manifest = parseCargoTomlManifest(readKmFileText(manifestPath))
+        if (manifest.packageName != dependency.packageName) return@mapNotNull null
+        val entry = KmPath(dependencyRoot, manifest.libraryPath ?: "src/lib.rs").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+        val canonicalEntry = SystemFileSystem.resolve(entry)
+        val sourceRoot = canonicalEntry.parent ?: return@mapNotNull null
+        ResolvedRustPathDependency(dependency.rustAlias, dependency.packageName, canonicalEntry.toString(), sourceRoot.toString())
+    }
+}
+
+internal fun CargoDependencyDiscoveryResult.resolveWorkspaceRustStdDependency(stdNamespace: String): ResolvedRustPathDependency? {
+    val runtimeNamespace = stdNamespace.removeSuffix(".std")
+    if (runtimeNamespace == stdNamespace) return null
+    val repo = allAvailableByNamespace[runtimeNamespace]?.repoRoot ?: return null
+    val tmp = KmPath(repo, "tmp").takeIf(::isKmDirectory) ?: return null
+    val candidates = SystemFileSystem.list(tmp).mapNotNull { upstream ->
+        val std = KmPath(upstream, "library/std")
+        val manifest = KmPath(std, "Cargo.toml").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+        val info = parseCargoTomlManifest(readKmFileText(manifest))
+        if (info.packageName != "std") return@mapNotNull null
+        val entry = KmPath(std, info.libraryPath ?: "src/lib.rs").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+        upstream.name to SystemFileSystem.resolve(entry)
+    }
+    val entry = candidates.singleOrNull { it.first == "rust" }?.second
+        ?: candidates.map { it.second }.distinct().singleOrNull() ?: return null
+    val sourceRoot = entry.parent ?: return null
+    return ResolvedRustPathDependency("std", "std", entry.toString(), sourceRoot.toString())
+}
 
 private fun extractXmlTagValue(xml: String, tag: String): String? {
     val open = "<$tag>"
@@ -531,6 +648,10 @@ public fun discoverCargoDependenciesFromDisk(
             missingCargoDeps = missingCargoDeps,
             allAvailableByNamespace = availableByNamespace,
             localWorkspaceCrateAliases = localWorkspaceCrateAliases,
+            rustPathDependencies =
+                manifests.firstOrNull { (manifestPath, manifest) -> manifestPath in cargoTomlPaths && manifest.packageName != null }
+                    ?.let { (manifestPath, manifest) -> resolveRustPathDependencies(manifestPath, manifest) }
+                    .orEmpty(),
         )
     cargoDiscoveryCache[cacheKey] = result
     return result

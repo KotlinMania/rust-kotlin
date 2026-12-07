@@ -55,6 +55,29 @@ public data class CompanionInteropFile(
         get() = kind.isFfiChannelArtifact
 }
 
+private enum class FfiKotlinPlatform(val companionKind: CompanionInteropKind) {
+    Jvm(CompanionInteropKind.JvmKotlinActuals),
+    AndroidJvm(CompanionInteropKind.AndroidKotlinActuals),
+    Native(CompanionInteropKind.NativeKotlinActuals),
+    WasmWasi(CompanionInteropKind.WasmWasiKotlinActuals),
+}
+
+private fun ffiPlatformForSourceRoot(root: String): FfiKotlinPlatform? =
+    when {
+        root.startsWith("src/jvm/") -> FfiKotlinPlatform.Jvm
+        root.startsWith("src/android/jvm/") -> FfiKotlinPlatform.AndroidJvm
+        root.startsWith("src/native/") || root.startsWith("src/apple/") || root.startsWith("src/android/native/") -> FfiKotlinPlatform.Native
+        root == "src/js/wasm/wasmWasiMain" || root == "src/js/wasm/wasmWasiTest" -> FfiKotlinPlatform.WasmWasi
+        else -> null
+    }
+
+private fun kotlinOutputSourceRoot(outputPath: String): String? {
+    val normalized = outputPath.replace('\\', '/')
+    val projectRoot = extractProjectRootPrefixFromKotlinPath(normalized) ?: return null
+    val kotlinMarker = normalized.lastIndexOf("/kotlin/")
+    return normalized.substring(projectRoot.length, kotlinMarker)
+}
+
 internal data class ForeignLinkSpec(
     val name: String,
     val kind: String? = null,
@@ -326,9 +349,11 @@ internal fun renderActualFunctionDecl(
     rawCall: String,
     bodyExpr: String,
     addonAvailabilityGuard: String? = null,
+    declarationModifier: String = "actual ",
 ): String {
     val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
     val retSuffix = if (returnBridgeKind == CAbiBridgeKind.VOID) "" else ": $kotlinReturnType"
+    val signature = "$visibilityPrefix${declarationModifier}fun $kotlinName($paramsSig)"
     if (addonAvailabilityGuard != null) {
         val addonCallBlock =
             "    if ($addonAvailabilityGuard) {\n" +
@@ -338,21 +363,21 @@ internal fun renderActualFunctionDecl(
                 "    }"
         return when {
             returnBridgeKind == CAbiBridgeKind.VOID ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig) {\n$addonCallBlock\n}"
+                "$signature {\n$addonCallBlock\n}"
             returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig): Nothing {\n$addonCallBlock\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
+                "$signature: Nothing {\n$addonCallBlock\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
             else ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
+                "$signature$retSuffix =\n" +
                     "    if ($addonAvailabilityGuard) $bodyExpr else throw UnsupportedOperationException(\"Native FFI addon is not available\")"
         }
     }
     return when {
         returnBridgeKind == CAbiBridgeKind.VOID ->
-            "${visibilityPrefix}actual fun $kotlinName($paramsSig) {\n    $bodyExpr\n}"
+            "$signature {\n    $bodyExpr\n}"
         returnBridgeKind == CAbiBridgeKind.NEVER ->
-            "${visibilityPrefix}actual fun $kotlinName($paramsSig): Nothing {\n    $rawCall\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
+            "$signature: Nothing {\n    $rawCall\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
         else ->
-            "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n    $bodyExpr"
+            "$signature$retSuffix =\n    $bodyExpr"
     }
 }
 
@@ -454,7 +479,22 @@ internal class FfiInteropCollector(
         extractHeaderCommentsFromSource(source, explicitHeaders)
     }
 
-    val cSymbolPrefix: String = computeCSymbolPrefix(headerContext)
+    private val kotlinSourceRoot = headerContext.kotlinOutputPath?.let(::kotlinOutputSourceRoot)
+    private val kotlinPlatform = kotlinSourceRoot?.let(::ffiPlatformForSourceRoot)
+    private val sourceSetSuffix =
+        if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
+            ""
+        } else {
+            "_${sanitizeCSymbolPart(kotlinSourceRoot.orEmpty().substringAfterLast('/'))}"
+        }
+
+    internal val emitsExpectDeclarations: Boolean
+        get() = kotlinPlatform == null
+
+    internal val kotlinImplementationModifier: String
+        get() = if (emitsExpectDeclarations) "actual " else ""
+
+    val cSymbolPrefix: String = computeCSymbolPrefix(headerContext) + sourceSetSuffix
     val cSymbolPrefixCamel: String = toCamelCaseIdentifierPart(cSymbolPrefix)
 
     private val activeCfgProfile: CfgTargetProfile
@@ -861,10 +901,11 @@ internal class FfiInteropCollector(
     }
 
     fun recordHoistedExpectDeclaration(declaration: String) {
-        hoistedExpectDeclarations += declaration
+        if (emitsExpectDeclarations) hoistedExpectDeclarations += declaration
     }
 
     fun renderInlineExpectDeclarations(): List<String> {
+        if (!emitsExpectDeclarations) return emptyList()
         val pendingHoisted = hoistedExpectDeclarations.subList(renderedHoistedExpectCount, hoistedExpectDeclarations.size).toList()
         renderedHoistedExpectCount = hoistedExpectDeclarations.size
         val pending = inlineFunctions.subList(renderedInlineExpectCount, inlineFunctions.size)
@@ -883,7 +924,7 @@ internal class FfiInteropCollector(
 
         val localStemSnake = computeStemSnake(headerContext)
         val localStemPascal = KotlinNamingPolicy.Default.toTypeIdentifier(localStemSnake, allowRawAbi = false)
-        val cinteropStemSnake = computeCInteropStemSnake(headerContext)
+        val cinteropStemSnake = computeCInteropStemSnake(headerContext) + sourceSetSuffix
         val cinteropStemPascal = KotlinNamingPolicy.Default.toTypeIdentifier(cinteropStemSnake, allowRawAbi = false)
         val ffiModName = computeFfiModuleNameLower(headerContext)
 
@@ -897,54 +938,61 @@ internal class FfiInteropCollector(
         fun file(path: String, kind: CompanionInteropKind, content: String): CompanionInteropFile =
             CompanionInteropFile(relativePath = path, kind = kind, content = content, ffiModuleName = ffiModName)
 
-        return listOf(
-            file(
-                "$cinteropStemPascal.def",
-                CompanionInteropKind.CInteropDef,
-                buildDefFileContent(cinteropPkg, headerFileName, cinteropStemSnake),
-            ),
-            file(headerFileName, CompanionInteropKind.CHeader, buildCHeaderContent(cinteropStemSnake)),
-            file(
-                "${cinteropStemSnake}_wrapper.$sourceExt",
-                if (usesCppLanguage) CompanionInteropKind.CppSource else CompanionInteropKind.CSource,
-                buildCOrCppSourceContent(headerFileName),
-            ),
-            file(
-                "${localStemPascal}NativeActuals.kt",
-                CompanionInteropKind.NativeKotlinActuals,
-                buildNativeActualsKotlinContent(pkgName, cinteropPkg),
-            ),
-            file(
-                "${localStemPascal}JvmActuals.kt",
-                CompanionInteropKind.JvmKotlinActuals,
-                buildJvmOrAndroidActualsKotlinContent(pkgName, jniObjectName, jniLibName, includeJarResourceLoader = true),
-            ),
-            file(
-                "${localStemPascal}AndroidActuals.kt",
-                CompanionInteropKind.AndroidKotlinActuals,
-                buildJvmOrAndroidActualsKotlinContent(pkgName, jniObjectName, jniLibName, includeJarResourceLoader = false),
-            ),
-            file("${cSymbolPrefix}_jni.c", CompanionInteropKind.JniCSource, buildJniCSourceContent(pkgName, jniObjectName)),
-            file(
-                "${localStemPascal}JsActuals.kt",
-                CompanionInteropKind.JsKotlinActuals,
-                buildJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName),
-            ),
-            file("${cSymbolPrefix}_bindings.cpp", CompanionInteropKind.NapiCppSource, buildNapiCppSourceContent(cinteropStemSnake)),
-            file("package.json", CompanionInteropKind.NapiDistFile, buildNapiPackageJsonContent(ffiModName)),
-            file("binding.gyp", CompanionInteropKind.NapiDistFile, buildNapiBindingGypContent(ffiModName, cSymbolPrefix)),
-            file("index.js", CompanionInteropKind.NapiDistFile, buildNapiIndexJsContent(ffiModName)),
-            file(
-                "${localStemPascal}WasmJsActuals.kt",
-                CompanionInteropKind.WasmJsKotlinActuals,
-                buildWasmJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName),
-            ),
-            file(
-                "${localStemPascal}WasmWasiActuals.kt",
-                CompanionInteropKind.WasmWasiKotlinActuals,
-                buildWasmWasiActualsKotlinContent(pkgName),
-            ),
-        )
+        return buildList {
+            if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.Native) {
+                add(file("$cinteropStemPascal.def", CompanionInteropKind.CInteropDef, buildDefFileContent(cinteropPkg, headerFileName, cinteropStemSnake)))
+                add(file(headerFileName, CompanionInteropKind.CHeader, buildCHeaderContent(cinteropStemSnake)))
+                add(
+                    file(
+                        "${cinteropStemSnake}_wrapper.$sourceExt",
+                        if (usesCppLanguage) CompanionInteropKind.CppSource else CompanionInteropKind.CSource,
+                        buildCOrCppSourceContent(headerFileName),
+                    ),
+                )
+                add(file("${localStemPascal}NativeActuals.kt", CompanionInteropKind.NativeKotlinActuals, buildNativeActualsKotlinContent(pkgName, cinteropPkg)))
+            }
+            if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.Jvm) {
+                add(
+                    file(
+                        "${localStemPascal}JvmActuals.kt",
+                        CompanionInteropKind.JvmKotlinActuals,
+                        buildJvmOrAndroidActualsKotlinContent(pkgName, jniObjectName, jniLibName, includeJarResourceLoader = true),
+                    ),
+                )
+            }
+            if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.AndroidJvm) {
+                add(
+                    file(
+                        "${localStemPascal}AndroidActuals.kt",
+                        CompanionInteropKind.AndroidKotlinActuals,
+                        buildJvmOrAndroidActualsKotlinContent(pkgName, jniObjectName, jniLibName, includeJarResourceLoader = false),
+                    ),
+                )
+            }
+            if (kotlinPlatform == null || kotlinPlatform in setOf(FfiKotlinPlatform.Jvm, FfiKotlinPlatform.AndroidJvm)) {
+                val jniSource = buildJniCSourceContent(pkgName, jniObjectName)
+                // Desktop and Android JNI tasks read the same C source directory.
+                val compilationGuard =
+                    when (kotlinPlatform) {
+                        FfiKotlinPlatform.AndroidJvm -> "defined(__ANDROID__)"
+                        FfiKotlinPlatform.Jvm -> "!defined(__ANDROID__)"
+                        else -> null
+                    }
+                val content = if (compilationGuard == null) jniSource else "#if $compilationGuard\n$jniSource\n#endif\n"
+                add(file("${cSymbolPrefix}_jni.c", CompanionInteropKind.JniCSource, content))
+            }
+            if (kotlinPlatform == null) {
+                add(file("${localStemPascal}JsActuals.kt", CompanionInteropKind.JsKotlinActuals, buildJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName)))
+                add(file("${cSymbolPrefix}_bindings.cpp", CompanionInteropKind.NapiCppSource, buildNapiCppSourceContent(cinteropStemSnake)))
+                add(file("package.json", CompanionInteropKind.NapiDistFile, buildNapiPackageJsonContent(ffiModName)))
+                add(file("binding.gyp", CompanionInteropKind.NapiDistFile, buildNapiBindingGypContent(ffiModName, cSymbolPrefix)))
+                add(file("index.js", CompanionInteropKind.NapiDistFile, buildNapiIndexJsContent(ffiModName)))
+                add(file("${localStemPascal}WasmJsActuals.kt", CompanionInteropKind.WasmJsKotlinActuals, buildWasmJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName)))
+            }
+            if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
+                add(file("${localStemPascal}WasmWasiActuals.kt", CompanionInteropKind.WasmWasiKotlinActuals, buildWasmWasiActualsKotlinContent(pkgName)))
+            }
+        }
     }
 
     internal fun isBridgeableInCWrapper(fn: ForeignFnInteropSpec): Boolean =
@@ -1279,12 +1327,13 @@ internal class FfiInteropCollector(
         message: String = "Native FFI is not available on WasmWasi",
     ): String {
         val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
+        val signature = "$visibilityPrefix${kotlinImplementationModifier}fun $kotlinName($paramsSig)"
         if (returnBridgeKind == CAbiBridgeKind.VOID) {
-            return "${visibilityPrefix}actual fun $kotlinName($paramsSig) {\n" +
+            return "$signature {\n" +
                 "    throw UnsupportedOperationException(\"$message\")\n" +
                 "}"
         }
-        return "${visibilityPrefix}actual fun $kotlinName($paramsSig): $kotlinReturnType =\n" +
+        return "$signature: $kotlinReturnType =\n" +
             "    throw UnsupportedOperationException(\"$message\")"
     }
 
@@ -2240,8 +2289,18 @@ private fun renderStructuredKmpCompanionPath(
     projectRootPrefix: String,
     pkgDir: String,
     companion: CompanionInteropFile,
+    featureSourceRoot: String? = null,
 ): String {
     val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
+    fun kotlinActualPath(baseSourceRoot: String): String {
+        if (featureSourceRoot == null) return "$projectRootPrefix$baseSourceRoot/kotlin/$relKtPath"
+        val featureDir = featureSourceRoot.substringBeforeLast('/')
+        val expectSourceSet = featureSourceRoot.substringAfterLast('/')
+        val actualMainSourceSet = baseSourceRoot.substringAfterLast('/')
+        val actualSourceSet =
+            if (expectSourceSet.endsWith("Test")) actualMainSourceSet.removeSuffix("Main") + "Test" else actualMainSourceSet
+        return "$projectRootPrefix$featureDir/ffi/$expectSourceSet/$actualSourceSet/kotlin/$relKtPath"
+    }
     return when (companion.kind) {
         is CompanionInteropKind.CommonKotlinSupport -> "${projectRootPrefix}src/common/commonMain/kotlin/$relKtPath"
         is CompanionInteropKind.CInteropDef,
@@ -2250,11 +2309,11 @@ private fun renderStructuredKmpCompanionPath(
         is CompanionInteropKind.CppSource,
         is CompanionInteropKind.AsmSource,
         -> "${projectRootPrefix}src/native/interop/cinterop/${companion.relativePath}"
-        is CompanionInteropKind.NativeKotlinActuals -> "${projectRootPrefix}src/native/nativeMain/kotlin/$relKtPath"
-        is CompanionInteropKind.JvmKotlinActuals -> "${projectRootPrefix}src/jvm/jvmMain/kotlin/$relKtPath"
-        is CompanionInteropKind.AndroidKotlinActuals -> "${projectRootPrefix}src/android/jvm/androidMain/kotlin/$relKtPath"
+        is CompanionInteropKind.NativeKotlinActuals -> kotlinActualPath("src/native/nativeMain")
+        is CompanionInteropKind.JvmKotlinActuals -> kotlinActualPath("src/jvm/jvmMain")
+        is CompanionInteropKind.AndroidKotlinActuals -> kotlinActualPath("src/android/jvm/androidMain")
         is CompanionInteropKind.JniCSource -> "${projectRootPrefix}src/jvm/jvmMain/c/${companion.relativePath}"
-        is CompanionInteropKind.JsKotlinActuals -> "${projectRootPrefix}src/js/jsMain/kotlin/$relKtPath"
+        is CompanionInteropKind.JsKotlinActuals -> kotlinActualPath("src/js/jsMain")
         is CompanionInteropKind.NapiCppSource -> {
             val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
             "${projectRootPrefix}src/js/node-$ffiMod/src/${companion.relativePath}"
@@ -2263,8 +2322,8 @@ private fun renderStructuredKmpCompanionPath(
             val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
             "${projectRootPrefix}src/js/node-$ffiMod/dist/${companion.relativePath}"
         }
-        is CompanionInteropKind.WasmJsKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmJsMain/kotlin/$relKtPath"
-        is CompanionInteropKind.WasmWasiKotlinActuals -> "${projectRootPrefix}src/js/wasm/wasmWasiMain/kotlin/$relKtPath"
+        is CompanionInteropKind.WasmJsKotlinActuals -> kotlinActualPath("src/js/wasm/wasmJsMain")
+        is CompanionInteropKind.WasmWasiKotlinActuals -> kotlinActualPath("src/js/wasm/wasmWasiMain")
     }
 }
 
@@ -2285,7 +2344,16 @@ public fun resolveCompanionOutputPath(
                 val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
                 return "$sourceSetKotlinRoot$relKtPath"
             }
-            return renderStructuredKmpCompanionPath(detectedRootPrefix, pkgDir, companion)
+            val companionPkgDir =
+                if (companion.relativePath.endsWith(".kt")) extractDeclaredPackageDirectory(companion.content) else null
+            val kotlinSourceRoot = normalizedTarget.substring(detectedRootPrefix.length, kotlinMarkerIdx)
+            val outputPkgDir = companionPkgDir ?: pkgDir
+            if (ffiPlatformForSourceRoot(kotlinSourceRoot)?.companionKind == companion.kind) {
+                val relativePath = if (outputPkgDir.isEmpty()) companion.relativePath else "$outputPkgDir/${companion.relativePath}"
+                return "$sourceSetKotlinRoot$relativePath"
+            }
+            val featureSourceRoot = kotlinSourceRoot.takeIf { it.startsWith("src/features/") }
+            return renderStructuredKmpCompanionPath(detectedRootPrefix, outputPkgDir, companion, featureSourceRoot)
         }
     }
     if (batchOutputRoot != null) {

@@ -152,8 +152,8 @@ class Batch2atObjc2InlineTestsTest {
 
         assertFalse(inlineKt.contains("assertImplAll"), inlineKt)
         assertFalse(inlineKt.contains("assertNotImplAny"), inlineKt)
-        assertContains(inlineKt, "Result.Ok<Unit, String>(Unit)")
-        assertContains(inlineKt, "Result.Err<Unit, String>(\"nope\")")
+        assertContains(inlineKt, "Result.Ok<Unit, RustAllocString>(Unit)")
+        assertContains(inlineKt, "Result.Err<Unit, RustAllocString>(RustAllocString.from(\"nope\"))")
         assertContains(inlineKt, "MaybeUninit.uninit(UnresolvedTypeLayout<MyClass>())")
         assertContains(inlineKt, "CELL.get().write(MaybeUninit.new(MyClass(7), UnresolvedTypeLayout<MyClass>()), UnresolvedTypeLayout<MaybeUninit<MyClass>>())")
         assertContains(inlineKt, "CELL.get().read(UnresolvedTypeLayout<MaybeUninit<MyClass>>()).assumeInit()")

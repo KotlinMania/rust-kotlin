@@ -29,7 +29,6 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UseTree
-import io.github.kotlinmania.syn.Variant
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 
@@ -213,30 +212,27 @@ internal fun extractStringMetaAttribute(attrs: List<Attribute>, attrIdent: Strin
     return null
 }
 
-internal fun extractActiveModulePathOverrideStem(attrs: List<Attribute>): String? {
-    fun normalizeStem(rawPath: String): String? =
-        rawPath
-            .trim()
-            .substringAfterLast('/')
-            .removeSuffix(".rs")
-            .takeIf { it.isNotEmpty() }
+internal fun extractActiveModulePathOverrideStem(attrs: List<Attribute>): String? =
+    extractActiveModulePathOverride(attrs)
+        ?.trim()
+        ?.substringAfterLast('/')
+        ?.removeSuffix(".rs")
+        ?.takeIf { it.isNotEmpty() }
 
-    extractStringMetaAttribute(attrs, "path")?.let { raw ->
-        return normalizeStem(raw)
-    }
+internal fun extractActiveModulePathOverride(attrs: List<Attribute>): String? {
+    extractStringMetaAttribute(attrs, "path")?.let { return it }
     for (attr in attrs) {
         val meta = attr.meta
         if (meta is Meta.List && meta.path.isIdent("cfg_attr")) {
             val clauses = RustTokenCursor(meta.tokens.clone().toList()).splitByTopLevelPunct(',')
-            if (clauses.size < 2 || !evalCfgExpressionTokens(clauses[0])) continue
+            if (clauses.size < 2 || evalCfgTriState(clauses[0], forRuntimeCfgMacro = false) != true) continue
             for (clause in clauses.drop(1)) {
                 if (clause.size >= 3 &&
                     (clause[0] as? TokenTree.Ident)?.value?.toString() == "path" &&
                     (clause[1] as? TokenTree.Punct)?.value?.asChar() == '='
                 ) {
                     val lit = clause[2] as? TokenTree.Literal ?: continue
-                    val strVal = unquoteCfgStringLiteral(lit) ?: continue
-                    return normalizeStem(strVal)
+                    return unquoteCfgStringLiteral(lit) ?: continue
                 }
             }
         }
@@ -1522,19 +1518,6 @@ internal fun traitReferencesSelfOutsideReceiver(traitItem: Item.Trait): Boolean 
 internal fun synTypeReferencesIdent(ty: SynType?, target: String): Boolean =
     ty != null && synNodeMentionsRawIdent(target) { it.visitType(ty) }
 
-internal fun fieldsReferenceIdent(fields: Fields, target: String): Boolean =
-    when (fields) {
-        is Fields.Named -> {
-            val named = fields.fields.named.toList()
-            named.any { synTypeReferencesIdent(it.ty, target) }
-        }
-        is Fields.Unnamed -> {
-            val unnamed = fields.fields.unnamed.toList()
-            unnamed.any { synTypeReferencesIdent(it.ty, target) }
-        }
-        is Fields.Unit -> false
-    }
-
 /**
  * `core::mem::needs_drop` is an optimization hint: core/src/mem/mod.rs explicitly
  * permits conservative true results. Only prove false for built-in non-owning
@@ -1580,20 +1563,9 @@ internal fun validateSupportedRustSemantics(
     allowStdlibDestructors: Boolean = false,
 ) {
     if (allowStdlibDestructors) return
-    val unsupportedDestructorSymbols = linkedSetOf<String>()
+    var hasUnsupportedNeedsDrop = false
     val symbols = CrateSymbolInspector().also { it.visitFile(file) }
     val localTypes = symbols.declaredTypeNames
-    // A marker impl has no executable destructor-suppression behavior. Core's
-    // cell.rs mentions ManuallyDrop only in such an impl and its import. Keep
-    // rejecting value/type uses rather than mistaking a name import for a drop.
-    val markerTraits =
-        file.items
-            .filterIsInstance<Item.Trait>()
-            .filter { trait ->
-                trait.items.isEmpty() && trait.attrs.any { (it.meta as? Meta.PathMeta)?.path?.isIdent("marker") == true }
-            }.map { it.ident.toString().removePrefix("r#") }
-            .toSet()
-
     val visitor =
         object : Visit() {
             override fun visitItem(i: Item) {
@@ -1605,57 +1577,9 @@ internal fun validateSupportedRustSemantics(
                 super.visitExpr(e)
             }
 
-            override fun visitItemStruct(i: Item.Struct) {
-                if (fieldsReferenceIdent(i.fields, "ManuallyDrop")) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitItemStruct(i)
-            }
-
-            override fun visitVariant(v: Variant) {
-                if (fieldsReferenceIdent(v.fields, "ManuallyDrop")) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitVariant(v)
-            }
-
-            override fun visitItemUnion(i: Item.Union) {
-                val unionFields = i.fields.named.toList()
-                if (unionFields.any { synTypeReferencesIdent(it.ty, "ManuallyDrop") }) {
-                    unsupportedDestructorSymbols += "ManuallyDrop"
-                }
-                super.visitItemUnion(i)
-            }
-
-            override fun visitItemImpl(i: Item.Impl) {
-                val traitName =
-                    i.traitPath
-                        ?.path
-                        ?.segments
-                        ?.last()
-                        ?.ident
-                        ?.toString()
-                        ?.removePrefix("r#")
-                if (i.items.isEmpty() && traitName in markerTraits &&
-                    i.traitPath?.path?.isIdent(traitName.orEmpty()) == true &&
-                    synTypeReferencesIdent(i.selfType, "ManuallyDrop")
-                ) {
-                    // Visit bounds and the trait itself: only the impl target
-                    // is a compile-time assertion, not a stored ManuallyDrop.
-                    visitGenerics(i.generics)
-                    i.traitPath?.path?.let { visitPath(it) }
-                    return
-                }
-                super.visitItemImpl(i)
-            }
-
             override fun visitPath(p: Path) {
                 val segments = p.segments.toList().map { it.ident.toString().removePrefix("r#") }
-                for (name in segments) {
-                    if (name == "needs_drop" || name == "ManuallyDrop") {
-                        unsupportedDestructorSymbols += name
-                    }
-                }
+                if ("needs_drop" in segments) hasUnsupportedNeedsDrop = true
                 if (segments.size >= 3 && segments[0] in setOf("core", "std") &&
                     segments[1] == "cell" && segments[2] == "UnsafeCell" && "UnsafeCell" in localTypes
                 ) {
@@ -1668,10 +1592,9 @@ internal fun validateSupportedRustSemantics(
             }
         }
     visitor.visitFile(file)
-    if (unsupportedDestructorSymbols.isNotEmpty()) {
+    if (hasUnsupportedNeedsDrop) {
         throw IllegalArgumentException(
-            "Unsupported Rust destructor-suppression semantics (${unsupportedDestructorSymbols.joinToString(", ")}): " +
-                "Kotlin has no deterministic Drop or ManuallyDrop/needs_drop runtime equivalent",
+            "Unsupported Rust destructor-suppression semantics (needs_drop): this form of the Rust predicate cannot be resolved to a conservative result",
         )
     }
 }

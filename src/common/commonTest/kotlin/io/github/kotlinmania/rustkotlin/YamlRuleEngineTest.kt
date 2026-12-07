@@ -119,7 +119,7 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.rules")).text
-        assertContains(kt, "MutableMap<String, Vec<UByte, Global>>")
+        assertContains(kt, "MutableMap<RustAllocString, Vec<UByte, Global>>")
         assertContains(kt, "OnceCell<Int>")
         assertContains(kt, "MaybeUninit<ULong>")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.mutptr.isNull")
@@ -351,7 +351,7 @@ class YamlRuleEngineTest {
         assertContains(kt, "2u.toUByte()")
         assertContains(kt, "check(flag) { \"bad \$label\" }")
         assertContains(kt, "val cloned = shared")
-        assertContains(kt, "val owned = \"hello\"")
+        assertContains(kt, "val owned = RustAllocString.from(\"hello\")")
         assertContains(kt, "MutPtr(0L)")
         assertContains(kt, "val idx = s.indexOf(':')")
         assertContains(kt, "label.uppercase()")

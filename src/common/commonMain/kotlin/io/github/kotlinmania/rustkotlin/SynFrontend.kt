@@ -341,7 +341,7 @@ private val COMPOUND_EQ_PREFIX_CHARS = charArrayOf('=', '!', '<', '>', '+', '-',
 /**
  * Extensible [RustTokenCursor] subclass normalizing Rust 2021 unparenthesized `let A | B = ...`
  * OR-patterns, Rust 2015 `try!(...)` macro invocations and anonymous trait method parameters,
- * `final fn`, `super let`, and `[const]` inline bracket modifiers before `syn` parsing.
+ * `final fn`, `super let`, and legacy const trait implementations and bounds before `syn` parsing.
  */
 internal open class SynTokenStreamNormalizer(
     trees: List<TokenTree>,
@@ -350,9 +350,20 @@ internal open class SynTokenStreamNormalizer(
     open fun normalize(): TokenStream {
         val out = ArrayList<TokenTree>(size)
         var i = 0
+        var legacyImplConstIndex = -1
         while (i < size) {
+            if (i == legacyImplConstIndex) {
+                i++
+                continue
+            }
             val tt = trees[i]
             val ident = identAt(i)
+            if (ident == "impl") {
+                val afterImplHeader = if (punctCharAt(i + 1) == '<') skipBalancedAngles(i + 1) else i + 1
+                if (afterImplHeader != null && identAt(afterImplHeader) == "const") {
+                    legacyImplConstIndex = afterImplHeader
+                }
+            }
             val tryMatch = matchRust2015TryMacroAt(i)
             if (tryMatch != null) {
                 val (bangIdx, argGrp, afterTryIdx) = tryMatch

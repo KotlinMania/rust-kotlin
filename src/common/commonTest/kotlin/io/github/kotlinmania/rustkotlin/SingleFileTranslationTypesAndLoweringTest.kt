@@ -585,7 +585,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(loweredKt, "pat: String")
         assertContains(loweredKt, "mat.asBytes()")
         assertContains(loweredKt, ".indexOfFirst({ b -> b == needle }).takeIf { it >= 0 }")
-        assertContains(loweredKt, "('~').toString().repeat(79)")
+        assertContains(loweredKt, "RustAllocString.from(('~').toString().repeat(79))")
     }
 
     @Test
@@ -957,7 +957,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
-        assertContains(kt, "val result = Vec.new<Pair<String, String>>()")
+        assertContains(kt, "val result = Vec.new<Pair<RustAllocString, RustAllocString>>()")
         assertContains(kt, ".subList(1, (input).size)))?.let({")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")

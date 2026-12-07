@@ -7,6 +7,9 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 class SingleFileTranslationSynAndMacrosTest {
+    // The upstream Rust declaration is `Error::Msg(String)`.
+    private val candleErrorPayload = mapOf("Error.Msg" to listOf("io.github.kotlinmania.rustlang.alloc.string.RustAllocString"))
+
     @Test
     fun candleQualifiedExportExpandsToEarlyReturnWithoutImportingPrivateOrBareMacros() {
         val errorRs =
@@ -55,9 +58,10 @@ class SingleFileTranslationSynAndMacrosTest {
                     projectNamespace = "io.github.kotlinmania.candle",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                     crateExportedMacroSources = listOf(errorRs),
+                    crateEnumVariantTupleFieldTypes = candleErrorPayload,
                 ),
             ).text
-        assertContains(result, "return Result.Err(Error.Msg(\"backward not supported for upsample_bilinear2d\".into()).bt())")
+        assertContains(result, "return Result.Err(Error.Msg(RustAllocString.from(\"backward not supported for upsample_bilinear2d\")).bt())")
         assertContains(result, "bail(\"not in lexical scope\")")
         assertFalse(result.contains("9231"))
         assertFalse(result.contains("9232"))
@@ -119,11 +123,12 @@ class SingleFileTranslationSynAndMacrosTest {
                     projectNamespace = "io.github.kotlinmania.candle",
                     crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
                     crateExportedMacroSources = listOf(errorRs),
+                    crateEnumVariantTupleFieldTypes = candleErrorPayload,
                 ),
             )
         val result = translation.text + translation.companionFiles.joinToString("\n") { it.content }
-        assertContains(result, "Err(Error.Msg(\"step cannot be zero\".into()).bt())")
-        assertContains(result, "Err(Error.Msg(\"no cpu implementation\".into()).bt())")
+        assertContains(result, "Err(Error.Msg(RustAllocString.from(\"step cannot be zero\")).bt())")
+        assertContains(result, "Err(Error.Msg(RustAllocString.from(\"no cpu implementation\")).bt())")
         assertContains(result, "return 7231")
         assertContains(result, "bail(\"different crate\")")
         assertContains(result, "abortOp(\"not visible in sibling\")")
@@ -253,7 +258,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "public open class Arm(public var guardFlag: Boolean)")
         assertEquals(1, Regex("class Arm\\b").findAll(kt).count())
         assertFalse(kt.contains("noconstruct"))
-        assertContains(kt, "public override fun toString(): String")
+        assertContains(kt, "public open fun toRustString(): RustAllocString")
         assertEquals(1, Regex("fun members\\(").findAll(kt).count())
         assertContains(kt, "var step = step")
         val helperPos = kt.indexOf("fun helperInc(")
@@ -305,28 +310,15 @@ class SingleFileTranslationSynAndMacrosTest {
 
         val dropsSource =
             """
-            use core::mem::{needs_drop, ManuallyDrop};
-
-            pub struct NoDrop<T: ?Sized>(ManuallyDrop<T>);
-
-            impl<T> NoDrop<T> {
-                pub fn new(value: T) -> Self
-                where
-                    T: TrivialDrop,
-                {
-                    assert!(!needs_drop::<T>());
-                    NoDrop(ManuallyDrop::new(value))
-                }
+            pub fn predicate<T>() -> fn() -> bool {
+                core::mem::needs_drop::<T>
             }
-
-            pub trait TrivialDrop {}
             """.trimIndent()
         val dropsErr =
             assertFailsWith<IllegalArgumentException> {
                 renderSingleKotlinFile(dropsSource)
             }
         assertContains(dropsErr.message.orEmpty(), "Unsupported Rust destructor-suppression semantics")
-        assertContains(dropsErr.message.orEmpty(), "ManuallyDrop")
         assertContains(dropsErr.message.orEmpty(), "needs_drop")
     }
 
@@ -1005,9 +997,9 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "public var sep: DotDotEq")
         assertContains(kt, "val kw = Struct.from(sp)")
         assertContains(kt, "val def = ShrEq.default()")
-        assertContains(kt, "val label = \"raw\\\\n:${'$'}x\"")
+        assertContains(kt, "val label = RustAllocString.from(\"raw\\\\n:${'$'}x\")")
         assertFalse(kt.contains("label1"))
-        assertContains(kt, "return \"A:${'$'}label\"")
+        assertContains(kt, "return RustAllocString.from(\"A:${'$'}label\")")
     }
 
     @Test fun supplementaryCharLiteralsLosslessScalarsAndScopedFnNumericArgs() {
@@ -1121,7 +1113,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertFalse(kt.contains("typealias Unit ="))
         assertContains(kt, "public open class RawColor(public var rgba: UInt? = null)")
         assertFalse(kt.contains("RawColor).finishNonExhaustive"))
-        assertContains(kt, "return \"${'$'}{n}u8\"")
+        assertContains(kt, "return RustAllocString.from(\"${'$'}{n}u8\")")
         assertEquals(1, Regex("is BackendSpan\\.Compiler ->").findAll(kt).count())
         assertContains(kt, "val matched = when {")
         assertContains(kt, "line!()".let { "u, \"wrapper.rs\"" })
@@ -1143,11 +1135,10 @@ class SingleFileTranslationSynAndMacrosTest {
                 }
             }
             """.trimIndent()
-        val dropErr =
-            assertFailsWith<IllegalArgumentException> {
-                renderSingleKotlinFile(manualDropFnSource, header)
-            }
-        assertContains(dropErr.message.orEmpty(), "ManuallyDrop")
+        val manualDropKt = renderSingleKotlinFile(manualDropFnSource, header).text
+        assertContains(manualDropKt, "import io.github.kotlinmania.rustlang.core.mem.manuallydrop.ManuallyDrop")
+        assertContains(manualDropKt, "ManuallyDrop.new(this)")
+        assertContains(manualDropKt, ".deref().inner")
     }
 
     @Test fun kdocExamplesAreAstTransliteratedThroughSynAndTokensWithoutRustResidue() {
@@ -1390,6 +1381,32 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "total += 2 + 3")
         assertContains(kt, "total + 3")
         assertContains(kt, "opt != null && opt > 0")
+    }
+
+    @Test
+    fun legacyPostfixConstImplTranslatesLikeTheCurrentSpelling() {
+        val current =
+            """
+            pub const trait Score {
+                fn score(&self) -> i32;
+            }
+
+            pub struct Plain;
+            const impl Score for Plain {
+                fn score(&self) -> i32 { 1 }
+            }
+
+            pub struct Boxed<T>(pub T);
+            const impl<T: Copy + Default> Score for Boxed<T> {
+                fn score(&self) -> i32 { 2 }
+            }
+            """.trimIndent()
+        val legacy = current.replace("const impl Score", "impl const Score")
+            .replace("const impl<T: Copy + Default> Score", "impl<T: Copy + Default> const Score")
+
+        val expected = renderSingleKotlinFile(current).text
+        assertContains(expected, "override fun score(): Int")
+        assertEquals(expected, renderSingleKotlinFile(legacy).text)
     }
 
     @Test

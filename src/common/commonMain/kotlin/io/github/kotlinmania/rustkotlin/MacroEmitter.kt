@@ -24,6 +24,7 @@ import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.parse2
 import io.github.kotlinmania.syn.token.PathSep
@@ -47,6 +48,38 @@ private val VALUE_POS_INSTANCE_CONV_METHODS: Set<String>
 
 private val SELF_TYPE_TO_RUST_PRIM: Map<String, String>
     get() = activeRules().map("selfTypeToRustPrim")
+
+internal fun KotlinJ2KEmitter.renderSelfReturningTraitFunctionReference(
+    expr: Expr,
+    expectedReturn: String,
+): String? {
+    val sourcePath = unwrapParenOrGroupExpr(expr).unqualifiedPath() ?: return null
+    val segments = sourcePath.segments.toList()
+    if (segments.size < 2) return null
+    val method = segments.last()
+    if (method.arguments !is PathArguments.None) return null
+    val traitSegments = PathSegmentList().apply {
+        segments.dropLast(1).forEach { push(it) { PathSep.default() } }
+    }
+    val traitPath = Path(sourcePath.leadingColon, traitSegments)
+    val traitName = traitPath.lastKotlinTypeName() ?: return null
+    val trait = lookupDeclaredTraitAst(traitName, traitPath) ?: return null
+    val methodName = method.cleanIdent()
+    val signature = trait.items.filterIsInstance<TraitItem.Fn>().singleOrNull { it.sig.cleanFnName() == methodName }?.sig
+        ?: return null
+    if (signature.inputs.toList().singleOrNull() !is FnArg.Typed ||
+        extractReturnSynType(signature.output)?.unqualifiedPath()?.isIdent("Self") != true
+    ) return null
+
+    val owner = expectedReturn.asKotlinRenderedType()?.takeUnless { it.isNullable }?.headPath ?: return null
+    val ownerName = resolveTypeAliasOwnerName(owner.simpleKotlinTypeName())
+    val indexedImplementation = scopedAbiKeysForRenderedType(owner).any { key ->
+        traitName in headerContext.crateOwnerImplementedTraits[key].orEmpty()
+    }
+    val implementationInFile = getMethodLookupIndex().implTraitsByOwner[ownerName]?.contains(traitName) == true
+    if (!indexedImplementation && !implementationInFile) return null
+    return "{ $owner.${rustFunctionIdentToKotlin(methodName)}(it) }"
+}
 
 internal inline fun <T> KotlinJ2KEmitter.withExpectedTargetAndKind(
     targetType: String?,
@@ -113,6 +146,7 @@ internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
             indent = indent,
             selfTypeName = selfTypeName,
         )
+    ctx.tryRenderOwnedStringWrite()?.let { return it }
     ctx.tryRenderDeclarativeMacroRules()?.let { return it }
     val rule = BUILTIN_MACRO_CALL_RULES_BY_NAME[macroName]
     return if (rule != null) rule.render(ctx) else ctx.renderUserOrCrateMacroCall()
@@ -152,6 +186,23 @@ private class MacroInvocationContext(
             joined.addAll(parts[i])
         }
         return TokenStream.fromTokenTrees(joined)
+    }
+
+    fun tryRenderOwnedStringWrite(): String? {
+        if (macroName !in setOf("write", "writeln")) return null
+        val parts = splitArgs()
+        val destination = parts.firstOrNull()?.let {
+            parse2(ExprParse::parse, TokenStream.fromTokenTrees(it)).getOrNull()
+        } ?: return null
+        if (!emitter.isRenderedRustOwnedString(emitter.inferExprRenderedType(destination, selfTypeName))) return null
+        val target = emitter.atomicRecvExpr(destination, emitter.renderExpr(destination, indent, selfTypeName))
+        val text = when {
+            parts.size == 1 && macroName == "writeln" -> "\"\\n\""
+            parts.size == 1 -> "\"\""
+            macroName == "writeln" -> "(${renderFormat(joinCommaSeparatedTail(parts))} + \"\\n\")"
+            else -> renderFormat(joinCommaSeparatedTail(parts))
+        }
+        return "$target.pushStr($text)"
     }
 
     fun renderFormat(stream: TokenStream = tokens): String {
@@ -262,6 +313,10 @@ private class MacroInvocationContext(
                 "expr" -> renderStreamAsExpr(tokens)
                 "tryExpr" -> emitter.renderSourceResultTry(renderStreamAsExpr(tokens), "return")
                 "format" -> renderFormat()
+                "ownedFormat" -> {
+                    val owner = emitter.bindOrQualifyResolvedCrossSymbol(headerCtx.ownedRustStringPath())
+                    "$owner.from(${renderFormat()})"
+                }
                 "tailFormat" -> renderFormat(joinCommaSeparatedTail(argsList()))
                 "arg0" -> renderedArgs.getOrPut(0) { renderTreesAsExpr(argsList()[0]) }
                 "arg1" -> renderedArgs.getOrPut(1) { renderTreesAsExpr(argsList()[1]) }
@@ -2039,6 +2094,14 @@ private class ExprPathResolutionEmitter(
         if (rawSegments.isEmpty()) return "Unit"
 
         val rawSegNames = rawSegments.map { it.ident.toString().removePrefix("r#") }
+        if (rawSegments.size >= 2 && rawSegments.dropLast(1).all { it.arguments is PathArguments.None }) {
+            emitter.resolveRustOwnedStringType(rawSegNames.dropLast(1))?.let { owner ->
+                val type = emitter.bindOrQualifyResolvedCrossSymbol(owner)
+                val method = rustFunctionIdentToKotlin(rawSegNames.last())
+                val typeArgs = renderAngleTypeArgs(rawSegments.last().arguments, requireLowercaseIdent = false)
+                return if (asCallee) "$type.$method$typeArgs" else "$type::$method"
+            }
+        }
         if (emitter.inTraitDefaultMethodBody &&
             rawSegments.size == 2 &&
             rawSegNames[0] == "Self" &&
@@ -2381,6 +2444,20 @@ private class ExprPathResolutionEmitter(
             emitter.resolveStdlibUnitStructValueExpr(rawSegNames)
         }
 
+    private fun bindTopLevelCallableReference(qualifiedName: String): String {
+        if ('.' !in qualifiedName) return qualifiedName
+        val function = qualifiedName.substringAfterLast('.').removeSurrounding("`")
+        val module = qualifiedName.substringBeforeLast('.').substringAfterLast('.')
+        val baseAlias = "${function}From${toPascalCaseIdentifierPart(module)}"
+        var alias = baseAlias
+        var suffix = 2
+        while (true) {
+            val bound = emitter.bindOrQualifyResolvedCrossSymbol("$qualifiedName as $alias")
+            if ('.' !in bound) return bound
+            alias = "$baseAlias${suffix++}"
+        }
+    }
+
     private fun tryRenderCrossModulePath(
         rawSegments: List<PathSegment>,
         rawSegNames: List<String>,
@@ -2410,14 +2487,7 @@ private class ExprPathResolutionEmitter(
                     ktFnIdent !in inspector.declaredTypeNames &&
                     isCrossModuleFn
                 ) {
-                    val fnRef =
-                        if ('.' in boundHead) {
-                            val pkgPart = boundHead.substringBeforeLast('.')
-                            val fnPart = boundHead.substringAfterLast('.')
-                            "$pkgPart::$fnPart"
-                        } else {
-                            "::$boundHead"
-                        }
+                    val fnRef = "::${bindTopLevelCallableReference(boundHead)}"
                     val expectedSamType =
                         (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType.takeIf { emitter.callArgumentNestingDepth == 0 })
                             ?.removeSuffix("?")
@@ -2674,20 +2744,37 @@ private class ExprPathResolutionEmitter(
                 base !in inspector.declaredTypeNames &&
                 headerContext.crateSymbolSubpackages.isNotEmpty()
             ) {
-                val constCandidate =
-                    if (arguments is PathArguments.None && cleanIdent.contains('_') && cleanIdent.any { it.isUpperCase() }) {
-                        rustConstIdentToKotlin(rawIdent)
-                    } else {
-                        null
-                    }
-                val primaryPkg = emitter.resolveCrateSubpackageTargetPkg(base)
-                val altPkg = if (primaryPkg == null && constCandidate != null) emitter.resolveCrateSubpackageTargetPkg(constCandidate) else null
-                val effectiveSym = if (primaryPkg != null) base else (constCandidate ?: base)
-                val targetPkg = primaryPkg ?: altPkg
-                if (targetPkg != null) {
-                    emitter.registerCrateSubpackageSymbolImport(effectiveSym, targetPkg, qualifyOnCollision = true)
+                val platformConstant = if (!asCallee && arguments is PathArguments.None && resolvedBinding == null) {
+                    emitter.resolvePlatformDispatcherExport(listOf(cleanIdent))
                 } else {
-                    base
+                    null
+                }
+                val importedConstant = resolvedBinding?.takeIf {
+                    !asCallee && arguments is PathArguments.None && !it.isModuleImport &&
+                        emitter.isScreamingSnakeIdent(cleanIdent) && it.importedPath?.contains('.') == true
+                }
+                if (platformConstant != null) {
+                    emitter.registerCrateSubpackageSymbolImport(
+                        platformConstant.substringAfterLast('.'), platformConstant.substringBeforeLast('.'), qualifyOnCollision = true,
+                    )
+                } else if (importedConstant != null) {
+                    importedConstant.kotlinName
+                } else {
+                    val constCandidate =
+                        if (arguments is PathArguments.None && cleanIdent.contains('_') && cleanIdent.any { it.isUpperCase() }) {
+                            rustConstIdentToKotlin(rawIdent)
+                        } else {
+                            null
+                        }
+                    val primaryPkg = emitter.resolveCrateSubpackageTargetPkg(base)
+                    val altPkg = if (primaryPkg == null && constCandidate != null) emitter.resolveCrateSubpackageTargetPkg(constCandidate) else null
+                    val effectiveSym = if (primaryPkg != null) base else (constCandidate ?: base)
+                    val targetPkg = primaryPkg ?: altPkg
+                    if (targetPkg != null) {
+                        emitter.registerCrateSubpackageSymbolImport(effectiveSym, targetPkg, qualifyOnCollision = true)
+                    } else {
+                        base
+                    }
                 }
             } else {
                 base

@@ -1,9 +1,58 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Member
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.SynType
+
+internal fun KotlinJ2KEmitter.rustManuallyDropPath(): String =
+    "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.mem.manuallydrop.ManuallyDrop"
+
+internal fun KotlinJ2KEmitter.resolveRustManuallyDropType(segments: List<String>): String? {
+    val first = segments.firstOrNull() ?: return null
+    if (segments.size > 1 && segments.last() != "ManuallyDrop") return null
+    val binding = scopeBuilder.resolveModuleBinding(first)
+    val kotlinPath = rustManuallyDropPath()
+    if (segments.size == 1) {
+        if (binding != null) return kotlinPath.takeIf { !binding.isModuleImport && binding.importedPath == kotlinPath }
+        if (first != "ManuallyDrop" || first in inspector.declaredTypeNames || first in activeTypeParamNames) return null
+        val leaves = buildList {
+            for (use in (file.items.toList() + activeLocalBlockItems).filterIsInstance<Item.Use>()) {
+                if (!itemHasDocOnlyCfg(use)) collectUseLeaves(use.tree, emptyList(), this)
+            }
+        }
+        return kotlinPath.takeIf {
+            leaves.any { it.segments.size > 1 && it.segments.last() == "*" && resolveRustManuallyDropType(it.segments.dropLast(1) + first) == kotlinPath }
+        }
+    }
+    val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+    if (binding?.isModuleImport == true && segments.size == 2 && binding.importedPath in setOf("$core.mem", "$std.mem")) return kotlinPath
+    if (segments.drop(1) != listOf("mem", "ManuallyDrop") || first in inspector.localInlineModuleNames) return null
+    return when (first) {
+        "std", "core" -> kotlinPath
+        "crate" -> kotlinPath.takeIf { currentNamespacePrefix() in setOf(core, std) }
+        else -> null
+    }
+}
+
+internal fun KotlinJ2KEmitter.rustManuallyDropPayload(renderedType: String?): String? {
+    val type = renderedType.asKotlinRenderedType() ?: return null
+    if (type.headPath != rustManuallyDropPath() && dependencyNominalTypePath(type.headPath) != rustManuallyDropPath()) return null
+    return type.singleTypeArg?.takeUnless { it == "*" }
+}
+
+internal fun KotlinJ2KEmitter.resolveRustManuallyDropConstructor(path: Expr.Path?): Pair<String, SynType?>? {
+    val segments = path?.takeIf { it.qself == null }?.path?.segments?.toList() ?: return null
+    if (segments.size < 2 || segments.last().cleanIdent() != "new") return null
+    val owner = resolveRustManuallyDropType(segments.dropLast(1).map { it.cleanIdent() }) ?: return null
+    val explicitArgs = segments[segments.lastIndex - 1].arguments as? PathArguments.AngleBracketed
+    val payload = (explicitArgs?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg)?.type?.takeUnless { it is SynType.Infer }
+    return owner to payload
+}
 
 internal val SIZED_TYPE_PROPERTY_NAMES: Set<String>
     get() = activeRules().words("sizedTypePropertyNames")
@@ -329,7 +378,9 @@ internal fun isStdlibConstPtrCallParam(rawSegs: List<String>, paramSyn: SynType?
     val leaf = rawSegs.lastOrNull() ?: return false
     val qualKey = if (rawSegs.size >= 2) "${rawSegs[rawSegs.lastIndex - 1]}::$leaf" else leaf
     if (qualKey in STDLIB_CONST_PTR_TWO_ARG_CALLS) return argIdx == 0 || argIdx == 1
-    return argIdx == 0 && (qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS || ('<' !in leaf && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS))
+    return argIdx == 0 &&
+        (qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS ||
+            (rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr" && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS))
 }
 
 /** True when a raw pointer method parameter expects `ConstPtr`. */

@@ -50,6 +50,16 @@ class SingleFileTranslationTest {
         assertContains(output, "!flagValue")
     }
 
+    @Test
+    fun cliScalarCharPreservesSupplementaryCodePoints() {
+        val files = TestFilesHarness("""pub fn scalar_max() -> char { '\u{10ffff}' }""")
+        files.run("translate", "--scalar-char", "one.rs", "Scalar.kt")
+        val output = files.writes.getValue("Scalar.kt")
+        assertContains(output, "import io.github.kotlinmania.rustlang.core.char.RustChar")
+        assertContains(output, "fun scalarMax(): RustChar")
+        assertContains(output, "RustChar(0x10ffffu)")
+    }
+
     @Test fun invalidCommandsExtraOptionsAndRootFilesRejectBeforeAnyIo() {
         for (args in listOf(
             listOf("other", "one.rs", "One.kt"),
@@ -140,8 +150,8 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         assertContains(result.text, "public open class Entry")
-        assertContains(result.text, "public open fun describe(): String")
-        assertContains(result.text, "\"value=\${this.code}\"")
+        assertContains(result.text, "public open fun describe(): RustAllocString")
+        assertContains(result.text, "RustAllocString.from(\"value=\${this.code}\")")
     }
 
     @Test fun quoteAndTokenMacrosTranslateToTypedKotlinCalls() {
@@ -1309,7 +1319,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "this.flags.getOrNull(this.idx)")
         assertContains(result.text, "store.get(idx)")
         assertFalse(result.text.contains("store.getOrNull("), "Custom Store.get must not become getOrNull:\n${result.text}")
-        assertContains(result.text, "map.get(k)")
+        assertContains(result.text, "map.get(RustAllocString.from(k))")
         assertFalse(result.text.contains("map.getOrNull("), "HashMap.get must not become getOrNull:\n${result.text}")
     }
 

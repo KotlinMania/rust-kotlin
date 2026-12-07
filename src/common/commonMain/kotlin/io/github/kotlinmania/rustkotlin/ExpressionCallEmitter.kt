@@ -46,10 +46,74 @@ private val PRIMITIVE_BINARY_OP_ARG_METHODS: Set<String> =
         "overflowing_mul",
     )
 
+private val STD_ENV_OS_STR_PARAMETERS = mapOf("variable" to 1, "varOs" to 1, "setVar" to 2, "removeVar" to 1)
+
 private fun isFmtTraitMethodCallee(calleeBase: String): Boolean {
     if (!calleeBase.endsWith(".fmt")) return false
     val owner = calleeBase.removeSuffix(".fmt").substringAfterLast('.')
     return owner in FMT_TRAIT_NAMES
+}
+
+internal fun KotlinJ2KEmitter.sourceFormatterTraitName(sourcePath: List<String>): String? {
+    val first = sourcePath.firstOrNull() ?: return null
+    val importPath = scopeBuilder.resolveModuleBinding(first)?.importedPath
+    val path =
+        if (importPath != null) {
+            importPath.replace("::", ".").split('.') + sourcePath.drop(1)
+        } else {
+            rewriteCrateRootAliasAndReexportSegments(sourcePath)
+        }
+    val trait = path.lastOrNull()?.takeIf { it in FMT_TRAIT_NAMES } ?: return null
+    val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+    val currentPackage = headerContext.packageName.orEmpty()
+    return when (val module = path.dropLast(1).joinToString(".")) {
+        "core.fmt", "std.fmt", "$core.fmt", "$std.fmt" -> trait
+        "crate.fmt" -> trait.takeIf { currentPackage.startsWith("$core.") || currentPackage.startsWith("$std.") }
+        "fmt" -> trait.takeIf {
+            "fmt" !in inspector.localInlineModuleNames && "fmt" !in inspector.localExternalModuleNames &&
+                (currentPackage.startsWith("$core.") || currentPackage.startsWith("$std."))
+        }
+        "" -> trait.takeIf { currentPackage == "$core.fmt" }
+        else -> null
+    }
+}
+
+internal data class SourceFormatterDispatch(
+    val method: String,
+    val providerPackage: String? = null,
+    val receiverGenericArguments: List<GenericArgument> = emptyList(),
+)
+
+internal fun KotlinJ2KEmitter.resolveSourceFormatterDispatch(
+    call: Expr.Call,
+    selfTypeName: String?,
+): SourceFormatterDispatch? {
+    if (!headerContext.scalarChar || call.args.size != 2) return null
+    val func = unwrapParenOrGroupExpr(call.func) as? Expr.Path ?: return null
+    val segments = func.path.cleanIdentStrings()
+    if (segments.lastOrNull() != "fmt") return null
+    val trait = sourceFormatterTraitName(segments.take(func.qself?.position ?: segments.lastIndex)) ?: return null
+    val receiver = call.args[0]
+    val sourceType = func.qself?.ty ?: sourceInitializerType(receiver)
+    val pointee = sourceType?.let(::unwrapSynType)?.let { if (it is SynType.Reference) unwrapSynType(it.elem) else it }
+    val renderedType = pointee?.let { renderType(it, selfTypeName) } ?: inferExprRenderedType(receiver, selfTypeName) ?: return null
+    if (isRuntimeRustCharType(renderedType)) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        return SourceFormatterDispatch(sourceFormatterExtensionName(trait, pointee), "$coreNs.fmt")
+    }
+    val receiverType = pointee ?: renderedKotlinTypeToSynType(renderedType) ?: return null
+    val receiverDesc = describeSourceFormatterReceiver(receiverType)
+    val subpackage = headerContext.crateStandaloneTraitImplSubpackages[trait to receiverDesc]
+    if (subpackage != null && Triple(trait, receiverDesc, "fmt") in headerContext.crateStandaloneTraitImplReceiverMethods) {
+        val root = currentNamespacePrefix() ?: return null
+        val provider = if (subpackage.isEmpty()) root else "$root.$subpackage"
+        val args = (receiverType as? SynType.Path)?.path?.segments?.last()?.arguments as? PathArguments.AngleBracketed
+        return SourceFormatterDispatch(sourceFormatterExtensionName(trait, receiverType), provider, args?.args?.toList().orEmpty())
+    }
+    val owner = renderedType.simpleKotlinTypeName()
+    val localMember = owner in inspector.attachableTypeNames && "fmt" in inspector.instanceMethodsByType[owner].orEmpty()
+    return SourceFormatterDispatch("fmt").takeIf { localMember || hasCrossFileDirectReceiverMethod(owner, "fmt", "fmt", 1) }
 }
 
 /**
@@ -145,6 +209,7 @@ internal class CallLoweringContext(
                     }
                 }
             }
+        resolveStandaloneStaticTraitCall()?.let { callee = emitter.bindOrQualifyResolvedCrossSymbol(it.kotlinFunction) }
         val plainCalleeBase = calleeShape.basePath
         registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
         emitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase)
@@ -459,8 +524,20 @@ internal class CallLoweringContext(
         }
     }
 
-    private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? =
-        resolveCalleeParamList(plainCalleeBase, emitter.currentFunctionParamPointerKinds)
+    private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? {
+        val pointerKinds = emitter.currentFunctionParamPointerKinds
+        val namespace = emitter.currentNamespacePrefix()
+        if (namespace != null && plainCalleeBase.startsWith("$namespace.")) {
+            val qualified = plainCalleeBase.removePrefix("$namespace.")
+            val arityKey = "$qualified#${rawArgs.size}"
+            val parameterTypes = emitter.headerContext.crateFnParamSimpleTypes
+            if (arityKey in parameterTypes || parameterTypes[qualified]?.size == rawArgs.size) {
+                // The qualified function has its own signature. A same-named function must not supply its pointer ABI.
+                return pointerKinds[arityKey] ?: pointerKinds[qualified]?.takeIf { it.size == rawArgs.size }
+            }
+        }
+        return resolveCalleeParamList(plainCalleeBase, pointerKinds)
+    }
 
     private fun resolveCalleeEnumVariantTupleFieldType(
         plainCalleeBase: String,
@@ -615,6 +692,86 @@ internal class CallLoweringContext(
                     ?.joinToString(", ", prefix = "<", postfix = ">") { emitter.renderType(it.type, selfTypeName) }
                     .orEmpty()
         return "$targetCall$explicitArgsSuffix(${renderedArgList.joinToString(", ")})"
+    }
+
+    internal data class ResolvedStaticTraitCall(val kotlinFunction: String, val nominalReturnType: String?)
+
+    fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
+        val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null
+        val segments = path.path.segments.toList()
+        if (segments.isEmpty() || segments.any { it.arguments !is PathArguments.None } || nonUnitArgs.size != rawArgs.size) return null
+        val method = segments.last().cleanIdent()
+        val qself = path.qself
+        val owners = if (qself == null) {
+            segments.dropLast(1).map { it.cleanIdent() }
+        } else {
+            unwrapSynType(qself.ty).unqualifiedPath()?.takeIf { ty -> ty.segments.toList().all { it.arguments is PathArguments.None } }
+                ?.cleanIdentStrings() ?: return null
+        }
+        val owner = resolveStaticCallType(owners) ?: return null
+        val explicitTrait = if (qself != null && qself.position > 0) {
+            if (qself.position != segments.lastIndex) return null
+            resolveStaticCallType(segments.take(qself.position).map { it.cleanIdent() }) ?: return null
+        } else {
+            null
+        }
+        val header = emitter.headerContext
+        val importedTypes by lazy(LazyThreadSafetyMode.NONE) {
+            emitter.scopeBuilder.moduleBindings.keys.mapNotNull { name ->
+                emitter.scopeBuilder.resolveModuleBinding(name)?.takeUnless { it.isModuleImport }?.importedPath
+            }.toSet()
+        }
+        val visibleItems by lazy(LazyThreadSafetyMode.NONE) { emitter.file.items.toList() + emitter.activeLocalBlockItems }
+        val wildcardUses by lazy(LazyThreadSafetyMode.NONE) {
+            buildList {
+                for (item in visibleItems.filterIsInstance<Item.Use>()) {
+                    if (!itemHasDocOnlyCfg(item)) collectUseLeaves(item.tree, emptyList(), this)
+                }
+            }.filter { it.segments.lastOrNull() == "*" }
+        }
+        val current = emitter.currentNamespacePrefix()
+        val std = CoreIntrinsicLowering.resolveStdNamespace(header)
+        val (namespace, registry) = if (current != null && owner.startsWith("$current.")) {
+            current to header.crateFnAstRegistryKey
+        } else {
+            emitter.lookupRustPathDependencyAbi(owner)?.let { (provider, abi) -> provider to abi.registryKey }
+                ?: run {
+                    if (!owner.startsWith("$std.")) return null
+                    if (explicitTrait == null && importedTypes.none { it != owner && it.startsWith("$std.") } && wildcardUses.isEmpty()) return null
+                    val stdAbi = header.rustStdStaticTraitAbi?.invoke() ?: return null
+                    std to stdAbi.registryKey
+                }
+        }
+        val relativeOwner = owner.removePrefix("$namespace.")
+        if (explicitTrait == null && CrateFnAstRegistry.hasInherentStaticMethod(registry, relativeOwner, method)) return null
+        val selected = CrateFnAstRegistry.lookupStandaloneStaticTraitMethods(registry, relativeOwner, method).singleOrNull { candidate ->
+            if (candidate.arity != rawArgs.size) return@singleOrNull false
+            val trait = "$namespace.${candidate.trait}"
+            if (explicitTrait != null) return@singleOrNull explicitTrait == trait
+            val locallyDeclared = trait.substringBeforeLast('.') == header.packageName && visibleItems.any {
+                it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == trait.substringAfterLast('.')
+            }
+            trait in importedTypes || locallyDeclared || wildcardUses.any { use ->
+                val aliasedPath = use.segments.dropLast(1) + trait.substringAfterLast('.')
+                emitter.resolveKotlinImportPath(aliasedPath, forceTypeLeaf = true) == trait
+            }
+        } ?: return null
+        val pkg = if (selected.sourceSubpkg.isEmpty()) namespace else "$namespace.${selected.sourceSubpkg}"
+        return ResolvedStaticTraitCall("$pkg.${selected.kotlinName}", selected.nominalReturnType?.let { "$namespace.$it" })
+    }
+
+    private fun resolveStaticCallType(segments: List<String>): String? {
+        val raw = segments.singleOrNull()
+        if (raw == null) {
+            if (segments.isEmpty()) return null
+            return emitter.resolveCrossModulePathTarget(segments, inTypePosition = true)?.takeIf { it.second.isEmpty() }?.first
+        }
+        val type = rustTypeIdentToKotlin(raw)
+        if (type in emitter.activeTypeParamNames) return null
+        val imported = emitter.scopeBuilder.resolveModuleBinding(raw)?.takeUnless { it.isModuleImport }?.importedPath
+        if (imported != null) return imported
+        val pkg = emitter.headerContext.packageName ?: return null
+        return "$pkg.$type".takeIf { type in emitter.inspector.declaredTypeNames || type in emitter.inspector.declaredTraitsByName }
     }
 
     private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? {
@@ -1092,12 +1249,26 @@ internal class CallLoweringContext(
                 rawDerefTargetTy
             }
         val finalCoerced =
-            if (derefTargetTy != null && effectivePtrKind == null) {
-                emitter.coerceExprViaDerefIfNeeded(argExpr, coerced, derefTargetTy, selfTypeName, requiredTrait = requiredTrait)
+            if (derefTargetTy != null && effectivePtrKind == null && adapterCoerced == renderedArg) {
+                emitter.coerceExprViaDerefIfNeeded(
+                    argExpr,
+                    coerced,
+                    derefTargetTy,
+                    selfTypeName,
+                    requiredTrait = requiredTrait?.traitPath?.lastKotlinTypeName(),
+                )
             } else {
                 coerced
             }
         val argInferredTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim()
+        if (emitter.isRenderedStdOsType(derefTargetTy, "OsStr") || stdEnvExpectsOsStr(rawCallSegs, argIdx)) {
+            emitter.renderStringAsOsStr(argExpr, finalCoerced, argInferredTy)?.let { return it }
+        }
+        if (rawCallSegs.takeLast(2) == listOf("CString", "new") && emitter.isRenderedRustOwnedString(argInferredTy) &&
+            !finalCoerced.endsWith(".asStr()")
+        ) {
+            return "${emitter.atomicRecvExpr(argExpr, finalCoerced)}.asStr()"
+        }
         val expectsStringFromBuilder =
             derefTargetTy in setOf("String", "CharSequence", "List<UByte>") ||
                 rawCallSegs.takeLast(2) == listOf("CString", "new") ||
@@ -1106,6 +1277,23 @@ internal class CallLoweringContext(
             return "$finalCoerced.toString()"
         }
         return coerceUByteArrayArgToCollection(finalCoerced, argInferredTy, derefTargetTy)
+    }
+
+    private fun stdEnvExpectsOsStr(rawPath: List<String>, argIdx: Int): Boolean {
+        if (argIdx > 1 || rawPath.isEmpty()) return false
+        val (sourceName, target) = if (rawPath.size == 1) {
+            val name = rawPath.single()
+            if (emitter.isDeclaredTopLevelFnKotlinName(rustFunctionIdentToKotlin(name))) return false
+            val imported = emitter.scopeBuilder.resolveModuleBinding(name)?.importedPath ?: return false
+            imported.substringAfterLast('.') to imported
+        } else {
+            val name = rustFunctionIdentToKotlin(rawPath.last())
+            if (name !in STD_ENV_OS_STR_PARAMETERS) return false
+            name to emitter.resolveKotlinImportPath(rawPath)
+        }
+        val arity = STD_ENV_OS_STR_PARAMETERS[sourceName] ?: return false
+        val stdPackage = CoreIntrinsicLowering.resolveStdNamespace(emitter.headerContext)
+        return argIdx < arity && target == "$stdPackage.env.$sourceName"
     }
 
     private fun renderAddressableRawPointerArgument(
@@ -1651,18 +1839,20 @@ internal class CallLoweringContext(
             .map { it.value }
             .distinct()
 
+    fun renderExplicitConstValueArgs(genericArgs: List<GenericArgument>): List<String> =
+        genericArgs.mapNotNull { arg ->
+            when (arg) {
+                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, indent, selfTypeName)
+                is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
+                else -> null
+            }
+        }
+
     private fun resolveConstGenericValueArgs(
         plainCalleeBase: String,
         explicitGenericArgs: List<GenericArgument>,
     ): List<String> {
-        val explicitConstValueArgs =
-            explicitGenericArgs.mapNotNull { arg ->
-                when (arg) {
-                    is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, indent, selfTypeName)
-                    is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
-                    else -> null
-                }
-            }
+        val explicitConstValueArgs = renderExplicitConstValueArgs(explicitGenericArgs)
         if (explicitConstValueArgs.isNotEmpty()) {
             return explicitConstValueArgs
         }
@@ -2341,15 +2531,48 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
     }
 }
 
+private object RustStringCallRule : PreCalleeCallRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val path = (ctx.expr.func as? Expr.Path)?.path?.cleanIdentStrings() ?: return null
+        val argument = ctx.nonUnitArgs.singleOrNull() ?: return null
+        val emitter = ctx.emitter
+        val owner = path.dropLast(1)
+        if (path.lastOrNull() == "from_utf8" && emitter.resolveRustOwnedStringType(owner) != null) {
+            val alloc = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            val fromUtf8 = emitter.bindOrQualifyResolvedCrossSymbol("$alloc.string.fromUtf8String")
+            return "$fromUtf8(${ctx.renderNeutralArg(argument)})"
+        }
+        if (path.lastOrNull() != "to_string" || emitter.resolveRustToStringTrait(owner) == null) return null
+        val argumentType = emitter.inferExprRenderedType(argument, ctx.selfTypeName)
+        val rendered = ctx.renderNeutralArg(argument)
+        return emitter.renderRustStringCopy(argument, rendered, argumentType, "to_string")
+            ?: "${emitter.atomicRecvExpr(argument, rendered)}.$RUST_TO_STRING_METHOD()"
+    }
+}
+
 private val PRE_CALLEE_CALL_RULES: List<PreCalleeCallRule> =
     listOf(
         CoreAndPlacePreCallRule,
         DefaultHasherAndCatchUnwindPreCallRule,
         IntoUfcsPreCallRule,
+        SourceFormatterCallRule,
+        RustStringCallRule,
         DeclarativePreCalleeDispatchRule,
         UfcsNominalReceiverPreCallRule,
         BytesAndTransmutePreCallRule,
     )
+
+private object SourceFormatterCallRule : PreCalleeCallRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        val fmt = emitter.resolveSourceFormatterDispatch(ctx.expr, ctx.selfTypeName) ?: return null
+        fmt.providerPackage?.let { CoreIntrinsicLowering.registerCoreImport(emitter, "$it.${fmt.method}") }
+        val receiver = ctx.renderArg(0)
+        val atom = if (emitter.isAtomicPostfixReceiver(ctx.nonUnitArgs[0], receiver)) receiver else "($receiver)"
+        val args = listOf(ctx.renderArg(1)) + ctx.renderExplicitConstValueArgs(fmt.receiverGenericArguments)
+        return "$atom.${fmt.method}(${args.joinToString(", ")})"
+    }
+}
 
 internal abstract class CalleeDispatchRule {
     abstract fun tryRender(ctx: CallLoweringContext): String?
@@ -2567,11 +2790,15 @@ private fun tryRenderDeclarativeCalleeRules(
                     (unwrappedArg as? Expr.Lit)?.lit is Lit.Str ||
                         emitter.inferExprRenderedType(unwrappedArg, ctx.selfTypeName)?.removeSuffix("?")?.trim() == "String" ||
                         (
-                            (unwrappedArg as? Expr.MethodCall)?.method?.toString()?.removePrefix("r#") in setOf("to_string_lossy", "to_string") &&
-                                (unwrappedArg as Expr.MethodCall).args.isEmpty()
+                            (unwrappedArg as? Expr.MethodCall)?.method?.toString()?.removePrefix("r#") == "to_string_lossy" &&
+                                unwrappedArg.args.isEmpty()
                         )
                 }
             }
+            "fmtDisplayOwnedString" ->
+                ctx.rawFuncPathSegs.lastOrNull() == "fmt" &&
+                    emitter.sourceFormatterTraitName(ctx.rawFuncPathSegs.dropLast(1)) == "Display" &&
+                    ctx.nonUnitArgs.firstOrNull()?.let { emitter.isRenderedRustOwnedString(emitter.inferExprRenderedType(it, ctx.selfTypeName)) } == true
             "fmtTraitMethodStrArg0" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("strArg0")
             "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase)
             "notPtrFromRawParts" -> ctx.rawFuncPathSegs.takeLast(2) !in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
@@ -2586,6 +2813,7 @@ private fun tryRenderDeclarativeCalleeRules(
                 declaredTypeNames = emitter.inspector.declaredTypeNames,
                 declaredTopLevelFnRawNames = emitter.inspector.declaredTopLevelFnRawNames,
                 topLevelSignatureCounts = emitter.topLevelSignatureCounts,
+                crateDeclaredTypes = emitter.headerContext.crateSymbolSubpackages.keys,
                 guardPredicate = ::checkGuard,
             )
         ) {
@@ -2839,12 +3067,8 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
                 return when (charMethod) {
                     "fromU32", "fromU32Unchecked" ->
                         "RustChar.$charMethod(${emitter.renderTypedNumericInitializer(arg0, NumericKind.U32, ctx.indent, ctx.selfTypeName)})"
-                    "from" -> {
-                        val isU8 = emitter.inferExprNumericKind(arg0, ctx.selfTypeName) == NumericKind.U8
-                        val targetFn = if (isU8) "fromUByte" else "fromU32Unchecked"
-                        val targetKind = if (isU8) NumericKind.U8 else NumericKind.U32
-                        "RustChar.$targetFn(${emitter.renderTypedNumericInitializer(arg0, targetKind, ctx.indent, ctx.selfTypeName)})"
-                    }
+                    "from" ->
+                        "RustChar.fromU32Unchecked(${emitter.renderTypedNumericInitializer(arg0, NumericKind.U32, ctx.indent, ctx.selfTypeName)})"
                     else -> {
                         val isU8 = emitter.inferExprNumericKind(arg0, ctx.selfTypeName) == NumericKind.U8
                         val targetKind = if (isU8) NumericKind.U8 else NumericKind.U32
@@ -2854,9 +3078,11 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
             }
         }
         val argRenderedTy = emitter.inferExprRenderedType(arg0, ctx.selfTypeName)?.removeSuffix("?")?.trim()
-        if (cb == "UInt.from" && (argRenderedTy == "RustChar" || (emitter.unwrapParenOrGroupExpr(arg0) as? Expr.Lit)?.lit is Lit.Char)) {
+        if (cb == "UInt.from" &&
+            (argRenderedTy?.let(emitter::isRuntimeRustCharType) == true || (emitter.unwrapParenOrGroupExpr(arg0) as? Expr.Lit)?.lit is Lit.Char)
+        ) {
             emitter.usesRustChar = true
-            return "(${ctx.renderArg(0)}).code"
+            return "(${ctx.renderArg(0)}).value"
         }
         if (cb == "UByte.tryFrom" && argRenderedTy == "RustChar") {
             emitter.usesRustChar = true
@@ -2901,11 +3127,22 @@ private object TransparentBoxNewCallRule : CalleeDispatchRule() {
     }
 }
 
+private object RustManuallyDropCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val rawArg = ctx.rawArgs.singleOrNull() ?: return null
+        val (owner, explicitPayload) = ctx.emitter.resolveRustManuallyDropConstructor(ctx.plainFuncPath) ?: return null
+        val name = ctx.emitter.bindOrQualifyResolvedCrossSymbol(owner)
+        val typeArgs = explicitPayload?.let { "<${ctx.emitter.renderType(it, ctx.selfTypeName)}>" }.orEmpty()
+        return "$name.new$typeArgs(${ctx.emitter.renderExpr(rawArg, ctx.indent, ctx.selfTypeName)})"
+    }
+}
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
         MemTakeCallRule,
         TransparentBoxNewCallRule,
+        RustManuallyDropCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
         OptionAndResultCtorCallRule,

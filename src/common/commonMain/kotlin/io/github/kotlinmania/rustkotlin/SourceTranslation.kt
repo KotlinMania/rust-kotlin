@@ -51,7 +51,7 @@ internal fun translateRustSourceToKotlinDetailed(
         }
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
-        val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
+        val macroExpansion = expandFileMacroRules(recognized.file, headerContext)
         val flattenedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile
@@ -124,6 +124,7 @@ internal class KotlinJ2KEmitter(
     internal val itemEmitterRegistry: RustItemEmitterRegistry = RustItemEmitterRegistry.Default,
     internal val outerScopeInspector: CrateSymbolInspector? = null,
     internal val allowScopeObjectHoisting: Boolean = true,
+    internal val cfgModuleEmission: CfgModuleEmission? = null,
 ) {
     internal val inspector =
         CrateSymbolInspector(headerContext.selfCrateAliases).also { sym ->
@@ -294,12 +295,15 @@ internal class KotlinJ2KEmitter(
     internal var inSignatureInspectionDefScope: Boolean = false
     internal var activeConstParamNames: Set<String> = emptySet()
 
-    internal fun effectiveStructKotlinName(baseKtName: String): String =
-        if (baseKtName == "String" && headerContext.packageName?.endsWith(".alloc.string") == true) {
-            "RustAllocString"
-        } else {
-            baseKtName
-        }
+    internal val rustPreludePath by lazy(LazyThreadSafetyMode.NONE) {
+        originalFile.rustPreludePath(headerContext.crateRustPreludePath)
+    }
+
+    internal fun effectiveStructKotlinName(baseKtName: String): String {
+        if (baseKtName != "String") return baseKtName
+        val ownedString = headerContext.ownedRustStringPath()
+        return if (headerContext.packageName == ownedString.substringBeforeLast('.')) ownedString.substringAfterLast('.') else baseKtName
+    }
     internal val computedStructLayoutCache: MutableMap<String, ComputedStructLayout?> = linkedMapOf()
     internal val requiredTypeLayoutParamsCache: MutableMap<String, List<Pair<String, String>>> = linkedMapOf()
     internal val inferExprRenderedTypeCache: MutableMap<InferExprCacheKey, String?> = hashMapOf()
@@ -313,6 +317,9 @@ internal class KotlinJ2KEmitter(
 
     internal fun emitCompanionFiles(): List<CompanionInteropFile> = ffiCollector.emitCompanionFiles()
 
+    internal fun loweredDispatcherImports(): Set<Item.Use> =
+        (cfgModuleEmission as? CfgModuleEmission.Actual)?.dispatcher?.loweredInlineReexportUses(file).orEmpty()
+
     internal fun renderKDocFromAttributes(attrs: List<Attribute>, indent: String): String =
         io.github.kotlinmania.rustkotlin.renderKDocFromAttributes(
             attrs = attrs,
@@ -325,6 +332,9 @@ internal class KotlinJ2KEmitter(
 
     internal fun emitFile(): String {
         val (renderedItems, indexedTopLevelFnKeys, standaloneItems) = emitTopLevelBodyDeclarations(emitTestSuite = true)
+        cfgModuleEmission?.let {
+            renderedItems.addAll(0, renderCfgModuleTypes(it) + renderCfgModuleConstants(it) + renderCfgModuleFunctions(it))
+        }
 
         val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val srcPathNorm = headerContext.portLintSourcePath?.replace('\\', '/')
@@ -1116,8 +1126,10 @@ private class KotlinFileImportSynthesizer(
         bodyTokens: KotlinCodeTokenIndex,
         standaloneMacrosExtraImports: Set<String>,
     ): List<String> {
+        val loweredDispatcherImports = emitter.loweredDispatcherImports()
         val useImportLines =
             inspector.allUseItems
+                .filterNot { it in loweredDispatcherImports }
                 .flatMap { useItem ->
                     val renderedLines = emitter.renderItemUse(useItem, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines()
                     if (useItem in inspector.blockLocalUseItems) {

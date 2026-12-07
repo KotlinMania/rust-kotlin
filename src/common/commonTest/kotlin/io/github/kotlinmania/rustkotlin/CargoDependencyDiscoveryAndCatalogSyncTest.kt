@@ -52,6 +52,10 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             [dependencies.constant_time_eq]
             version = "0.3"
 
+            [dependencies.local-split]
+            path = "../split"
+            package = "split"
+
             [dev-dependencies]
             blake3 = "1.5"
             rand-core = { package = "rand", version = "0.8" }
@@ -61,6 +65,7 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
 
             [target.'cfg(unix)'.dependencies]
             libc = "0.2"
+            platform-helper = { path = "../platform" }
 
             [[bench]]
             name = "layout"
@@ -78,6 +83,11 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
         assertEquals("owned_ttf_parser", byAlias.getValue("ttfp").packageName)
         assertEquals(CargoDepSection.MAIN, byAlias.getValue("ttfp").section)
         assertTrue(byAlias.getValue("local_helper").isLocalPathDep)
+        assertEquals(setOf("../local_helper"), byAlias.getValue("local_helper").localPaths)
+        assertEquals(setOf("../split"), byAlias.getValue("local_split").localPaths)
+        assertEquals("split", byAlias.getValue("local_split").packageName)
+        assertEquals(setOf("../platform"), byAlias.getValue("platform_helper").localPaths)
+        assertEquals(setOf("local_helper", "local_split"), manifest.directMainPathAliases)
         assertEquals("constant_time_eq", byAlias.getValue("constant_time_eq").packageName)
         assertEquals("blake3", byAlias.getValue("blake3").packageName)
         assertEquals(CargoDepSection.DEV, byAlias.getValue("blake3").section)
@@ -88,6 +98,455 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
         assertEquals(CargoDepSection.MAIN, byAlias.getValue("libc").section)
         assertEquals("zeroize", byAlias.getValue("zeroize").packageName)
         assertEquals(CargoDepSection.WORKSPACE, byAlias.getValue("zeroize").section)
+    }
+
+    @Test
+    fun projectsAliasesFromTheDeclaredRustPathProviderWithoutTranslatingItsFiles() {
+        val root = KmPath("build/test-scratch/cargo-projected-alias")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            val providerNamespace = "io.github.kotlinmania.projection.provider"
+            val consumerNamespace = "io.github.kotlinmania.projection.consumer"
+            val provider = KmPath(root, "upstream/provider")
+            val consumer = KmPath(root, "upstream/consumer")
+            writeFile(
+                KmPath(root, "rustkotlin.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.namespace=io.github.kotlinmania.projection
+                crate.descriptor_core=$providerNamespace
+                """.trimIndent(),
+            )
+            writeFile(KmPath(provider, "Cargo.toml"), "[package]\nname = \"descriptor-provider\"\n")
+            writeFile(KmPath(provider, "src/lib.rs"), "pub mod num;\n")
+            writeFile(KmPath(provider, "src/num/mod.rs"), "pub mod niche_types;\n")
+            val nicheSource =
+                """
+                macro_rules! descriptor {
+                    (${ '$' }name:ident, ${ '$' }scalar:ty, ${ '$' }(${ '$' }range:tt)*) => {
+                        #[repr(transparent)]
+                        pub struct ${ '$' }name(pattern_type!(${ '$' }scalar is ${ '$' }(${ '$' }range)*));
+                    };
+                }
+
+                descriptor!(SignedDescriptor, i32, ..-1 | 0..);
+
+                #[repr(transparent)]
+                pub struct UnsignedDescriptor(u64);
+                pub trait Niche { type Type; }
+                pub type Checked<T> = <T as Niche>::Type;
+                impl Niche for i32 { type Type = SignedDescriptor; }
+                impl Niche for u64 { type Type = UnsignedDescriptor; }
+
+                impl SignedDescriptor {
+                    pub fn new(fd: i32) -> Option<Self> {
+                        if fd == -1 { None } else { Some(Self(fd)) }
+                    }
+
+                    pub fn as_inner(self) -> i32 {
+                        unsafe { core::mem::transmute(self) }
+                    }
+                }
+                """.trimIndent()
+            writeFile(KmPath(provider, "src/num/niche_types.rs"), nicheSource)
+            writeFile(
+                KmPath(consumer, "Cargo.toml"),
+                """
+                [package]
+                name = "projection-consumer"
+
+                [dependencies.descriptor_core]
+                package = "descriptor-provider"
+                path = "../provider"
+                """.trimIndent(),
+            )
+            writeFile(KmPath(consumer, "src/lib.rs"), "pub mod raw;\npub mod owned;\n")
+            val raw = KmPath(consumer, "src/raw.rs")
+            writeFile(raw, "pub type CInt = i32;\npub type RawFd = CInt;\npub type RawSocket = u64;\n")
+            val owned = KmPath(consumer, "src/owned.rs")
+            writeFile(
+                owned,
+                """
+                use crate::raw::{RawFd, RawSocket};
+                use descriptor_core::num::niche_types::{Checked as ImportedChecked, SignedDescriptor as DirectDescriptor};
+
+                pub type CheckedFd = descriptor_core::num::niche_types::Checked<RawFd>;
+                pub type CheckedSocket = ImportedChecked<RawSocket>;
+
+                #[repr(transparent)]
+                pub struct OwnedFd { pub fd: CheckedFd }
+
+                #[repr(transparent)]
+                pub struct BorrowedFd {
+                    pub fd: CheckedFd,
+                    pub phantom: core::marker::PhantomData<OwnedFd>,
+                }
+
+                #[repr(C)]
+                pub struct DirectFd { pub fd: DirectDescriptor }
+
+                impl OwnedFd {
+                    pub fn from_raw_fd(fd: RawFd) -> Self {
+                        Self { fd: CheckedFd::new(fd).expect("fd != -1") }
+                    }
+                }
+
+                pub fn borrow(fd: RawFd) -> CheckedFd {
+                    CheckedFd::new(fd).expect("fd != -1")
+                }
+
+                pub fn borrowed_size() -> usize {
+                    core::mem::size_of::<BorrowedFd>()
+                }
+                """.trimIndent(),
+            )
+
+            val discovered = discoverCargoDependenciesFromDisk(owned.toString()).rustPathDependencies.single()
+            val providerEntry = SystemFileSystem.resolve(KmPath(provider, "src/lib.rs"))
+            assertEquals("descriptor_core", discovered.rustAlias)
+            assertEquals("descriptor-provider", discovered.packageName)
+            assertEquals(providerEntry.toString(), discovered.libInputPath)
+            assertEquals(providerEntry.parent.toString(), discovered.sourceRoot)
+
+            val providerKotlin =
+                renderSingleKotlinFile(
+                    nicheSource,
+                    FileHeaderContext(projectNamespace = providerNamespace, packageName = "$providerNamespace.num.nichetypes"),
+                ).text
+            assertContains(providerKotlin, "fun typeLayout(fieldLayout: TypeLayout<Int> = PrimitiveLayouts.I32): TypeLayout<SignedDescriptor>")
+
+            val output = KmPath(root, "out")
+            SystemFileSystem.createDirectories(output, mustCreate = false)
+            val writes = linkedMapOf<String, String>()
+            runSingleFileCommand(
+                args = arrayOf("-r", "--force", "-p", consumerNamespace, "-o", output.toString(), raw.toString(), owned.toString()),
+                writeForce = { path, kotlin -> writes[path] = kotlin },
+                report = {},
+            )
+
+            assertFalse(writes.keys.any { it.endsWith("NicheTypes.kt") }, writes.keys.toString())
+            val translated = writes.entries.single { it.key.endsWith("Owned.kt") }.value
+            assertContains(translated, "import $providerNamespace.num.nichetypes.SignedDescriptor")
+            assertContains(translated, "import $providerNamespace.num.nichetypes.UnsignedDescriptor")
+            assertContains(translated, "typealias CheckedFd = SignedDescriptor")
+            assertContains(translated, "typealias CheckedSocket = UnsignedDescriptor")
+            assertContains(translated, "fieldLayout: TypeLayout<CheckedFd> = SignedDescriptor.typeLayout()")
+            assertContains(translated, "(SignedDescriptor.typeLayout()).readNative(addr")
+            assertContains(translated, "(PhantomData.typeLayout<OwnedFd>()).readNative(addr")
+            assertContains(translated, "(DirectDescriptor.typeLayout()).readNative(addr")
+            assertContains(translated, "BorrowedFd.typeLayout()")
+            assertFalse(translated.contains("$providerNamespace.num.nichetypes.Checked"), translated)
+            assertTrue(Regex("""(?:SignedDescriptor|CheckedFd)\.new\(fd\)""").containsMatchIn(translated), translated)
+            assertContains(translated, "fd != -1")
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
+    }
+
+    @Test
+    fun usesTheDeclaredDependencyCompanionFromForItsExactTypes() {
+        val root = KmPath("build/test-scratch/cargo-nominal-into")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            val providerNamespace = "io.github.kotlinmania.convertprobe.provider"
+            val consumerNamespace = "io.github.kotlinmania.convertprobe.consumer"
+            val provider = KmPath(root, "upstream/provider")
+            val consumer = KmPath(root, "upstream/consumer")
+            writeFile(
+                KmPath(root, "rustkotlin.properties"),
+                "project.namespace=io.github.kotlinmania.convertprobe\ncrate.declared_provider=$providerNamespace\n",
+            )
+            writeFile(KmPath(provider, "Cargo.toml"), "[package]\nname = \"error-provider\"\n")
+            writeFile(KmPath(provider, "src/lib.rs"), "pub mod io; pub mod fmt;\n")
+            writeFile(KmPath(provider, "src/io/mod.rs"), "pub mod error;\n")
+            writeFile(KmPath(provider, "src/fmt/mod.rs"), "pub mod error;\n")
+            writeFile(
+                KmPath(provider, "src/io/error.rs"),
+                """
+                pub enum ErrorKind { OutOfMemory }
+                pub struct Error(pub ErrorKind);
+                impl From<ErrorKind> for Error {
+                    fn from(kind: ErrorKind) -> Self { Self(kind) }
+                }
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(provider, "src/fmt/error.rs"),
+                """
+                pub enum ErrorKind { OutOfMemory }
+                pub struct Error(pub ErrorKind);
+                impl Into<Error> for ErrorKind {
+                    fn into(self) -> Error { Error(self) }
+                }
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(consumer, "Cargo.toml"),
+                """
+                [package]
+                name = "error-consumer"
+                [dependencies.declared_provider]
+                package = "error-provider"
+                path = "../provider"
+                """.trimIndent(),
+            )
+            writeFile(KmPath(consumer, "src/lib.rs"), "pub mod allocation; pub mod formatting;\n")
+            val allocation = KmPath(consumer, "src/allocation.rs")
+            val formatting = KmPath(consumer, "src/formatting.rs")
+            writeFile(
+                allocation,
+                """
+                use declared_provider::io::error::{Error, ErrorKind};
+                pub fn allocation_error() -> Error { ErrorKind::OutOfMemory.into() }
+                pub fn from_input(kind: ErrorKind) -> Error { kind.into() }
+                """.trimIndent(),
+            )
+            writeFile(
+                formatting,
+                """
+                use declared_provider::fmt::error::{Error, ErrorKind};
+                pub fn format_error() -> Error { ErrorKind::OutOfMemory.into() }
+                """.trimIndent(),
+            )
+            val output = KmPath(root, "out")
+            SystemFileSystem.createDirectories(output, mustCreate = false)
+            val writes = linkedMapOf<String, String>()
+            runSingleFileCommand(
+                args = arrayOf("-r", "--force", "-p", consumerNamespace, "-o", output.toString(), allocation.toString(), formatting.toString()),
+                writeForce = { path, kotlin -> writes[path] = kotlin },
+                report = {},
+            )
+
+            val translatedAllocation = writes.entries.single { it.key.endsWith("Allocation.kt") }.value
+            val translatedFormatting = writes.entries.single { it.key.endsWith("Formatting.kt") }.value
+            assertContains(translatedAllocation, "import $providerNamespace.io.error.Error")
+            assertContains(translatedAllocation, "import $providerNamespace.io.error.ErrorKind")
+            assertContains(translatedAllocation, "Error.from(ErrorKind.OutOfMemory)")
+            assertContains(translatedAllocation, "Error.from(kind)")
+            assertContains(translatedFormatting, "import $providerNamespace.fmt.error.Error")
+            assertContains(translatedFormatting, "ErrorKind.OutOfMemory.into()")
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
+    }
+
+    @Test
+    fun convertsQuestionMarkErrorsUsingTheirDeclaringCargoDependencies() {
+        val root = KmPath("build/test-scratch/cargo-standalone-from-residual")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            val namespace = "io.github.kotlinmania.reserveprobe"
+            val core = KmPath(root, "upstream/core")
+            val alloc = KmPath(root, "upstream/alloc")
+            val consumer = KmPath(root, "upstream/std")
+            writeFile(
+                KmPath(root, "rustkotlin.properties"),
+                "project.namespace=$namespace\ncrate.core=$namespace.core\ncrate.alloc=$namespace.alloc\n",
+            )
+            writeFile(KmPath(core, "Cargo.toml"), "[package]\nname = \"core\"\n")
+            writeFile(KmPath(core, "src/lib.rs"), "pub mod io; pub mod fmt; pub mod result;")
+            writeFile(KmPath(core, "src/result.rs"), "pub enum Result<T, E> { Ok(T), Err(E) }")
+            writeFile(KmPath(core, "src/io/mod.rs"), "mod error; pub use self::error::{Error, Result};")
+            writeFile(
+                KmPath(core, "src/io/error.rs"),
+                "pub struct Error; pub type Result<T> = crate::result::Result<T, Error>;",
+            )
+            writeFile(KmPath(core, "src/fmt.rs"), "pub struct Error;")
+
+            writeFile(KmPath(alloc, "Cargo.toml"), "[package]\nname = \"alloc\"\n[dependencies]\ncore = { path = \"../core\" }\n")
+            writeFile(KmPath(alloc, "src/lib.rs"), "pub mod collections; pub mod ffi; pub mod io; pub mod prelude; pub mod vec;")
+            writeFile(KmPath(alloc, "src/collections.rs"), "pub struct TryReserveError;")
+            writeFile(KmPath(alloc, "src/ffi.rs"), "pub struct NulError;")
+            writeFile(KmPath(alloc, "src/io/mod.rs"), "mod error; pub use core::io::Error;")
+            writeFile(KmPath(alloc, "src/prelude.rs"), "pub use crate::vec::Vec;")
+            val conversion = KmPath(alloc, "src/io/error.rs")
+            writeFile(
+                conversion,
+                """
+                use crate::io::Error;
+                impl From<crate::ffi::NulError> for Error {
+                    fn from(_: crate::ffi::NulError) -> Error { Error }
+                }
+                impl From<crate::collections::TryReserveError> for Error {
+                    fn from(_: crate::collections::TryReserveError) -> Error { Error }
+                }
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(alloc, "src/vec.rs"),
+                """
+                use crate::collections::TryReserveError;
+                pub struct Vec<T> { value: T }
+                impl<T> Vec<T> {
+                    pub fn try_reserve(&mut self, additional: usize) -> Result<(), TryReserveError> {
+                        Err(TryReserveError)
+                    }
+                }
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(consumer, "Cargo.toml"),
+                """
+                [package]
+                name = "test-std"
+                [dependencies]
+                core = { path = "../core" }
+                alloc = { path = "../alloc" }
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(consumer, "src/lib.rs"),
+                "#![feature(prelude_import)]\n#[prelude_import]\nuse alloc::prelude::*;\npub mod fs;\npub mod formatting;",
+            )
+            val fs = KmPath(consumer, "src/fs.rs")
+            writeFile(
+                fs,
+                """
+                use core::io;
+                pub fn read_to_end(buf: &mut Vec<u8>, capacity: usize) -> io::Result<()> {
+                    buf.try_reserve(capacity)?;
+                    Ok(())
+                }
+                pub fn explicit(value: Result<(), alloc::collections::TryReserveError>) -> io::Result<()> {
+                    value?;
+                    Ok(())
+                }
+                """.trimIndent(),
+            )
+            val formatting = KmPath(consumer, "src/formatting.rs")
+            writeFile(
+                formatting,
+                """
+                use core::fmt::Error;
+                pub struct TryReserveError;
+                pub fn formatting(value: Result<(), Error>) -> Result<(), Error> {
+                    value?;
+                    Ok(())
+                }
+                """.trimIndent(),
+            )
+
+            val output = KmPath(root, "out")
+            SystemFileSystem.createDirectories(output, mustCreate = false)
+            val writes = linkedMapOf<String, String>()
+            for ((pkg, inputs) in listOf("$namespace.std" to listOf(fs, formatting), "$namespace.alloc" to listOf(conversion))) {
+                runSingleFileCommand(
+                    args = (listOf("-r", "--force", "-p", pkg, "-o", output.toString()) + inputs.map { it.toString() }).toTypedArray(),
+                    writeForce = { path, kotlin -> writes[path] = kotlin },
+                    report = {},
+                )
+            }
+
+            val allocation = writes.entries.single { it.key.endsWith("Fs.kt") }.value
+            assertContains(allocation, "import $namespace.alloc.io.error.fromError")
+            assertEquals(2, Regex("fromError\\(tryResult\\.errValue\\(\\)\\)").findAll(allocation).count(), allocation)
+            val allocConversion = writes.entries.single { it.key.endsWith("Error.kt") }.value
+            assertContains(allocConversion, "fun fromError(arg0: NulError)")
+            assertContains(allocConversion, "fun fromError(arg0: TryReserveError)")
+            val format = writes.entries.single { it.key.endsWith("Formatting.kt") }.value
+            assertContains(format, "import $namespace.core.fmt.Error")
+            assertFalse("fromError(" in format, format)
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
+    }
+
+    @Test
+    fun followsCrateVisibleTypeReexportsToTheDefiningCargoDependency() {
+        val root = KmPath("build/test-scratch/cargo-type-reexports")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            val namespace = "io.github.kotlinmania.reexporttest"
+            val origin = KmPath(root, "upstream/origin")
+            val facade = KmPath(root, "upstream/facade")
+            val consumer = KmPath(root, "upstream/consumer")
+            writeFile(
+                KmPath(root, "rustkotlin.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.namespace=$namespace
+                crate.origin=$namespace.origin
+                crate.facade=$namespace.facade
+                """.trimIndent(),
+            )
+            writeFile(KmPath(origin, "Cargo.toml"), "[package]\nname = \"origin\"\n")
+            writeFile(KmPath(origin, "src/lib.rs"), "pub mod io;\n")
+            writeFile(KmPath(origin, "src/io/mod.rs"), "pub trait DeclaredTrait {}\npub trait SeparateTrait {}\n")
+            writeFile(
+                KmPath(facade, "Cargo.toml"),
+                """
+                [package]
+                name = "facade"
+                [dependencies]
+                origin = { path = "../origin" }
+                """.trimIndent(),
+            )
+            writeFile(KmPath(facade, "src/lib.rs"), "extern crate origin as origin_crate;\npub mod io;\n")
+            writeFile(
+                KmPath(facade, "src/io/mod.rs"),
+                """
+                pub use origin_crate::io::DeclaredTrait as ForwardedTrait;
+                pub(crate) use origin_crate::io::SeparateTrait as RestrictedTrait;
+                """.trimIndent(),
+            )
+            writeFile(
+                KmPath(consumer, "Cargo.toml"),
+                """
+                [package]
+                name = "consumer"
+                [dependencies]
+                origin = { path = "../origin" }
+                facade = { path = "../facade" }
+                """.trimIndent(),
+            )
+            writeFile(KmPath(consumer, "src/lib.rs"), "extern crate facade as facade_crate;\nmod adapter;\npub mod fs;\npub mod io;\n")
+            writeFile(KmPath(consumer, "src/adapter.rs"), "pub(crate) use facade_crate::io::ForwardedTrait as AdapterTrait;\n")
+            writeFile(KmPath(consumer, "src/io/mod.rs"), "pub(crate) use crate::adapter::AdapterTrait as LocalTrait;\n")
+            val filesystem = KmPath(consumer, "src/fs.rs")
+            writeFile(
+                filesystem,
+                """
+                use crate::io as bound_io;
+
+                pub struct ViaExplicit;
+                impl crate::io::LocalTrait for ViaExplicit {}
+
+                pub struct ViaBound;
+                impl bound_io::LocalTrait for ViaBound {}
+                """.trimIndent(),
+            )
+
+            val facadeMetadata = discoverCrateRawAbiMetadataFromDisk(KmPath(facade, "src/lib.rs").toString())
+            assertTrue("io.RestrictedTrait" in facadeMetadata.pubUseReexports)
+            val dependencyReexports = facadeMetadata.rustPathDependencyAbi().publicUseReexports
+            assertEquals(setOf("io.ForwardedTrait"), dependencyReexports.keys)
+
+            val output = KmPath(root, "out")
+            SystemFileSystem.createDirectories(output, mustCreate = false)
+            val writes = linkedMapOf<String, String>()
+            runSingleFileCommand(
+                args = arrayOf("-r", "--force", "-p", "$namespace.consumer", "-o", output.toString(), filesystem.toString()),
+                writeForce = { path, kotlin -> writes[path] = kotlin },
+                report = {},
+            )
+
+            val translated = writes.entries.single { it.key.endsWith("Fs.kt") }.value
+            assertContains(translated, "import $namespace.origin.io.DeclaredTrait")
+            assertTrue(Regex("""\bclass ViaExplicit(?:\(\))?\s*:\s*DeclaredTrait""").containsMatchIn(translated), translated)
+            assertTrue(Regex("""\bclass ViaBound(?:\(\))?\s*:\s*DeclaredTrait""").containsMatchIn(translated), translated)
+            assertFalse(translated.contains("LocalTrait"), translated)
+            assertFalse(translated.contains("ForwardedTrait"), translated)
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
     }
 
     @Test
@@ -276,6 +735,15 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
         try {
             val wsRoot = KmPath(root, "ws")
             writeFile(
+                KmPath(wsRoot, "feature-helper-kotlin/gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=feature-helper-kotlin
+                project.version=0.1.0
+                project.namespace=io.github.kotlinmania.featurehelper
+                """.trimIndent() + "\n",
+            )
+            writeFile(
                 KmPath(wsRoot, "libm-kotlin/gradle.properties"),
                 """
                 project.group=io.github.kotlinmania
@@ -360,10 +828,22 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 [dependencies]
                 libm = "0.2"
                 ttfp = { package = "owned_ttf_parser", version = "0.25" }
+                feature_helper = { version = "0.1", optional = true }
 
                 [dev-dependencies]
                 blake3 = "1.5"
                 hmac = "0.12"
+
+                [features]
+                traits-preview = ["dep:feature_helper"]
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(demoRepo, "tmp/demo/src/lib.rs"),
+                """
+                pub mod calc;
+                #[cfg(feature = "traits-preview")]
+                pub mod traits;
                 """.trimIndent() + "\n",
             )
             writeFile(
@@ -379,8 +859,9 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             writeFile(
                 KmPath(demoRepo, "tmp/demo/src/traits.rs"),
                 """
-                #[cfg(feature = "traits-preview")]
-                pub fn trait_stub() -> usize { 0 }
+                use feature_helper::Engine;
+
+                pub fn new_engine() -> Engine { Engine::new() }
 
                 #[cfg(all(test, feature = "traits-preview"))]
                 mod test {
@@ -418,12 +899,16 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
 
             val calcKt = readKmFileText(KmPath(demoRepo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/calc/Calc.kt"))
             val testKt = readKmFileText(KmPath(demoRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/hashtest/HashTest.kt"))
+            val featureRoot = "src/features/traits-preview"
+            val featureKt = readKmFileText(KmPath(demoRepo, "$featureRoot/traitsPreviewMain/kotlin/io/github/kotlinmania/demo/traits/Traits.kt"))
+            val updatedProps = readKmFileText(KmPath(demoRepo, "gradle.properties"))
             val updatedToml = readKmFileText(KmPath(demoRepo, "gradle/libs.versions.toml"))
 
             assertContains(calcKt, "import io.github.kotlinmania.libm.math.floorf")
             assertContains(calcKt, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
             assertContains(calcKt, "import io.github.kotlinmania.ownedttfparser.Face")
             assertContains(testKt, "import io.github.kotlinmania.blake3.Hasher")
+            assertContains(featureKt, "import io.github.kotlinmania.featurehelper.Engine")
 
             assertContains(updatedToml, """libm = "0.2.16"""")
             assertContains(updatedToml, """blake3 = "0.1.2"""")
@@ -436,7 +921,15 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             assertContains(mainBundle, "\"rust-lang-kotlin\"")
             assertFalse(mainBundle.contains("\"hmac-kotlin\""), "Feature test-only dep must not pollute commonMain:\n$updatedToml")
             assertContains(testBundle, "\"blake3-kotlin\"")
-            assertContains(testBundle, "\"hmac-kotlin\"")
+            assertFalse(testBundle.contains("\"hmac-kotlin\""))
+            assertFalse(mainBundle.contains("\"feature-helper-kotlin\""))
+            assertContains(updatedProps, "project.feature.traits-preview.bundle=demo-kotlin-traits-preview-featureMain")
+            assertContains(updatedProps, "project.feature.traits-preview.testBundle=demo-kotlin-traits-preview-featureTest")
+            val featureMainBundle = updatedToml.substringAfter("demo-kotlin-traits-preview-featureMain = [").substringBefore("]")
+            val featureTestBundle = updatedToml.substringAfter("demo-kotlin-traits-preview-featureTest = [").substringBefore("]")
+            assertContains(featureMainBundle, "\"feature-helper-kotlin\"")
+            assertFalse(featureMainBundle.contains("\"hmac-kotlin\""))
+            assertContains(featureTestBundle, "\"hmac-kotlin\"")
             val depsReport = reports.firstOrNull { it.startsWith("deps [") }.orEmpty()
             assertFalse(
                 depsReport.substringBefore(" -> ").contains("demo-kotlin"),

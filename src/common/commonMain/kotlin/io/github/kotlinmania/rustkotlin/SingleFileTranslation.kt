@@ -67,7 +67,7 @@ public fun computeTargetKotlinFileName(rustFileName: String): String {
     require(stem.isNotEmpty() && !isRustModuleRootFileName(rustFileName)) {
         "crate/module root files ($rustFileName) must never be emitted as Lib.kt or Mod.kt"
     }
-    return "${KotlinNamingPolicy.Default.toTypeIdentifier(stem, allowRawAbi = false)}.kt"
+    return "${KotlinNamingPolicy.Default.toTypeIdentifier(stem.replace('-', '_'), allowRawAbi = false)}.kt"
 }
 
 public fun collectTranspilableRustFilePaths(roots: List<String>): List<String> {

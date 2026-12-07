@@ -231,7 +231,7 @@ class Batch2axObjc2BatchFTest {
             pub struct Base;
             impl ClassType for Base {
                 type Super = Base;
-                type ThreadKind = ();
+                type ThreadKind = bool;
                 fn cls() -> usize { 10 }
             }
 
@@ -337,6 +337,7 @@ class Batch2axObjc2BatchFTest {
 
         val callerKt = outputs["/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/caller/Caller.kt"]
         assertNotNull(callerKt)
+        assertContains(callerKt, "ClassType<Base, Boolean>")
         // F1: concat! expanded inner __define_class_name!
         assertContains(callerKt, "Sample::Child\\u0000")
         assertFalse(callerKt.contains("defineClassName(Child)"), callerKt)

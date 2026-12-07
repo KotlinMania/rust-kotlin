@@ -404,11 +404,11 @@ class Batch2asObjc2AndStdlibTest {
         assertContains(warningsKt, "val (size, _) = h")
         assertFalse(warningsKt.contains("val (size, _) = h as Helper.BitField<E>"), warningsKt)
         // 3. No redundant conversions
-        assertContains(warningsKt, "val msg = \"a \" + x + \" b \" + \"CFRelease\" + \" c \" + ((opt ?: \"\"))")
+        assertContains(warningsKt, "val msg = RustAllocString.from(\"a \" + x + \" b \" + \"CFRelease\" + \" c \" + ((opt ?: \"\")))")
         assertFalse(warningsKt.contains("(\"CFRelease\").toString()"), warningsKt)
         assertFalse(warningsKt.contains("(opt ?: \"\").toString()"), warningsKt)
         assertFalse(warningsKt.contains("val s = name.toString()"), warningsKt)
-        assertContains(warningsKt, "f.append(s)")
+        assertContains(warningsKt, "f.append(s.asStr())")
         assertFalse(warningsKt.contains("Long.MAX_VALUE.toLong()"), warningsKt)
         assertFalse(warningsKt.contains("?: 0).toInt()"), warningsKt)
         // 4. Side-effect-free ManuallyDrop::new discarded locals omitted

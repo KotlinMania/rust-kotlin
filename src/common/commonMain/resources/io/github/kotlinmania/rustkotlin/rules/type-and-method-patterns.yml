@@ -51,7 +51,7 @@ stdlibGenericTypeRules:
     imports: ["{coreNs}.cell.once.OnceCell"]
     replace: "OnceCell<{0}>"
 
-  # Stdlib containers, smart pointers, cows, and integer ranges.
+  # Stdlib containers, smart pointers, and cows.
   - match: "Vec"
     arity: 1
     unlessDeclared: true
@@ -69,13 +69,7 @@ stdlibGenericTypeRules:
     unlessDeclared: true
     replace: "{last}"
 
-  - match: "Range RangeInclusive"
-    arity: 1
-    arg0Equals: "Int"
-    unlessDeclared: true
-    replace: "IntRange"
-
-  - match: "Box Rc Arc NoDrop ManuallyDrop"
+  - match: "Box Rc Arc NoDrop"
     minArity: 1
     unlessDeclared: true
     replace: "{0}"
@@ -100,13 +94,13 @@ stdlibGenericTypeRules:
 
   - match: "BTreeMap"
     minArity: 2
-    unlessDeclared: true
+    unlessDeclaredInCrate: true
     imports: ["io.github.kotlinmania.btree.BTreeMap"]
     replace: "BTreeMap<{0}, {1}>"
 
   - match: "BTreeSet"
     minArity: 1
-    unlessDeclared: true
+    unlessDeclaredInCrate: true
     imports: ["io.github.kotlinmania.btree.BTreeSet"]
     replace: "BTreeSet<{0}>"
 
@@ -682,7 +676,6 @@ calleePatternRules:
   - { match: "Rc.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Rc", replace: "{arg0}" }
   - { match: "Arc.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "Arc", replace: "{arg0}" }
   - { match: "NoDrop.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "NoDrop", replace: "{arg0}" }
-  - { match: "ManuallyDrop.new", matchOnBase: false, arity: 1, unlessDeclaredTypes: "ManuallyDrop", replace: "{arg0}" }
   - { matchSuffix: "Arc.clone", arity: 1, unlessDeclaredTypes: "Arc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
   - { matchSuffix: "Rc.clone", arity: 1, unlessDeclaredTypes: "Rc", calleeGuard: noCalleeTypeArgs, replace: "{derefRefArg0}" }
   - match: "Vec.new"
@@ -714,14 +707,8 @@ calleePatternRules:
     imports: ["{allocNs}.vec.Vec"]
     replace: "Vec.from({arg0})"
   - { match: "VecDeque.from", matchOnBase: false, arity: 1, unlessDeclaredTypes: "VecDeque", replace: "ArrayDeque({arg0})" }
-  - { match: "String.new String.withCapacity", matchSuffix: "String.new String.withCapacity", maxArity: 1, unlessDeclaredTypes: "String", replace: "\"\"" }
-  - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", calleeGuard: strArg0, replace: "{arg0}" }
-  - { match: "String.from", arity: 1, unlessDeclaredTypes: "String", replace: "({arg0}).toString()" }
-  - { match: "String.fromUtf8 String.from_utf8", matchSuffix: "String.fromUtf8 String.from_utf8", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8"], replace: "fromUtf8({arg0})" }
-  - { match: "String.fromUtf8Unchecked String.from_utf8_unchecked", matchSuffix: "String.fromUtf8Unchecked String.from_utf8_unchecked", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Unchecked"], replace: "fromUtf8Unchecked({arg0})" }
-  - { match: "String.fromUtf8Lossy String.from_utf8_lossy", matchSuffix: "String.fromUtf8Lossy String.from_utf8_lossy", arity: 1, unlessDeclaredTypes: "String", imports: ["{coreNs}.str.fromUtf8Lossy"], replace: "fromUtf8Lossy({arg0})" }
-  - { match: "BTreeMap.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "BTreeMap", imports: ["io.github.kotlinmania.btree.BTreeMap"], replace: "BTreeMap.new{turbofish}()" }
-  - { match: "BTreeSet.new", matchOnBase: false, arity: 0, unlessDeclaredTypes: "BTreeSet", imports: ["io.github.kotlinmania.btree.BTreeSet"], replace: "BTreeSet.new{turbofish}()" }
+  - { match: "BTreeMap.new", matchOnBase: false, arity: 0, unlessCrateTypes: "BTreeMap", imports: ["io.github.kotlinmania.btree.BTreeMap"], replace: "BTreeMap.new{turbofish}()" }
+  - { match: "BTreeSet.new", matchOnBase: false, arity: 0, unlessCrateTypes: "BTreeSet", imports: ["io.github.kotlinmania.btree.BTreeSet"], replace: "BTreeSet.new{turbofish}()" }
   - { match: "HashMap.new HashMap.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashMap", replace: "mutableMapOf{turbofish}()" }
   - { match: "HashSet.new HashSet.withCapacity", maxArity: 1, unlessDeclaredTypes: "HashSet", replace: "mutableSetOf{turbofish}()" }
   - { match: "empty iter.empty", matchOnBase: false, arity: 0, unlessTopSignatures: "empty", replace: "ArrayDeque()" }
@@ -780,6 +767,7 @@ calleePatternRules:
     replace: "{quotedSelfType}"
 
   # Formatting trait UFCS (`Display::fmt`, `Debug::fmt`, etc.) and integer companion `min`/`max`
+  - { arity: 2, calleeGuard: fmtDisplayOwnedString, replace: "{arg1}.append({neutralAtom0}.asStr())" }
   - { arity: 2, calleeGuard: fmtTraitMethodStrArg0, replace: "{arg1}.append({arg0})" }
   - { arity: 2, calleeGuard: fmtTraitMethod, replace: "{arg1}.append(({arg0}).toString())" }
 
@@ -999,8 +987,8 @@ boxedIntFromSuffixByKind:
 
 zeroOrNullPointerLiterals: "0 0L 0u 0uL null"
 kotlinBuiltinValueTypeNames: "Byte Short Int Long UByte UShort UInt ULong Float Double Boolean Char String Unit Any"
-cPointerWidthUnsignedTypeNames: "size_t SizeT uintptr_t UintptrT rsize_t RsizeT __size_t"
-cPointerWidthSignedTypeNames: "ssize_t SsizeT ptrdiff_t PtrdiffT intptr_t IntptrT __ssize_t"
+cPointerWidthUnsignedTypeNames: "size_t SizeT c_size_t CSizeT uintptr_t UintptrT rsize_t RsizeT __size_t"
+cPointerWidthSignedTypeNames: "ssize_t SsizeT c_ssize_t CSsizeT ptrdiff_t PtrdiffT c_ptrdiff_t CPtrdiffT intptr_t IntptrT __ssize_t"
 
 companionCapableValueTypes:
   - "Byte Short Int Long UByte UShort UInt ULong Float Double Boolean Char String"

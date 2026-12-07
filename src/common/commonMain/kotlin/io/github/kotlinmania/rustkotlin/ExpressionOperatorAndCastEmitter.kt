@@ -11,49 +11,92 @@ import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
 
-private data class RawPointerFieldChainPlace(
-    val ptrExpr: Expr,
+private data class AddressBackedFieldPlace(
+    val receiver: Expr,
+    val kind: DerefPlaceKind?,
+    val localStorage: String?,
     val targetAccessOnCurrentValue: String,
     val leafFieldTy: String?,
 )
 
-private fun KotlinJ2KEmitter.extractRawPointerFieldChain(
+private fun KotlinJ2KEmitter.extractAddressBackedFieldPlace(
     expr: Expr,
+    indent: String,
     selfTypeName: String?,
-): RawPointerFieldChainPlace? {
-    val stepsReversed = mutableListOf<Expr.Field>()
+): AddressBackedFieldPlace? {
+    val stepsReversed = mutableListOf<Expr>()
     var cur = unwrapParenOrGroupExpr(expr)
-    while (cur is Expr.Field) {
+    while (cur is Expr.Field || cur is Expr.Index) {
         stepsReversed += cur
-        cur = unwrapParenOrGroupExpr(cur.base)
+        cur = when (cur) {
+            is Expr.Field -> unwrapParenOrGroupExpr(cur.base)
+            is Expr.Index -> {
+                if (cur.index is Expr.Range) return null
+                unwrapParenOrGroupExpr(cur.expr)
+            }
+        }
     }
     if (stepsReversed.isEmpty()) return null
-    val deref = cur as? Expr.Unary ?: return null
-    if (deref.op !is UnOp.Deref) return null
-    if (classifyDerefPlaceKind(deref.expr, selfTypeName, includeRefCellGuard = false) != DerefPlaceKind.RAW_POINTER) {
-        return null
+    val explicitDeref = (cur as? Expr.Unary)?.takeIf { it.op is UnOp.Deref }
+    val receiver = explicitDeref?.expr ?: cur
+    val localStorage = if (explicitDeref == null && stepsReversed.last() is Expr.Field) {
+        extractSingleSegmentLocalKotlinName(receiver)?.let(currentAddressableLocals::get)
+    } else {
+        null
     }
+    val kind = if (localStorage == null) {
+        classifyDerefPlaceKind(receiver, selfTypeName, includeRefCellGuard = false)
+    } else {
+        null
+    }
+    if (localStorage == null && kind != DerefPlaceKind.MUTABLE_REFERENCE &&
+        (kind != DerefPlaceKind.RAW_POINTER || explicitDeref == null)
+    ) return null
     val steps = stepsReversed.asReversed()
     var acc = "currentValue"
     for ((idx, step) in steps.withIndex()) {
-        val memberName =
-            when (val m = step.member) {
-                is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
-                is Member.Unnamed -> tupleAccessMemberName(step.base, m.index.index.toInt(), selfTypeName)
+        acc += when (step) {
+            is Expr.Field -> {
+                val name = when (val member = step.member) {
+                    is Member.Named -> rustFieldIdentToKotlin(member.ident.toString())
+                    is Member.Unnamed -> tupleAccessMemberName(step.base, member.index.index.toInt(), selfTypeName)
+                }
+                ".$name"
             }
-        acc =
-            if (idx < steps.lastIndex && resolveFieldRenderedType(step, selfTypeName)?.endsWith("?") == true) {
-                "$acc.$memberName!!"
-            } else {
-                "$acc.$memberName"
+            is Expr.Index -> {
+                val index = renderExpr(step.index, indent, selfTypeName)
+                "[${normalizeArrayLengthToIntExpr(index, step.index, selfTypeName)}]"
             }
+            else -> error("unreachable")
+        }
+        if (idx < steps.lastIndex && inferExprRenderedType(step, selfTypeName)?.endsWith("?") == true) acc += "!!"
     }
-    val leafFieldTy = resolveFieldRenderedType(steps.last(), selfTypeName)
-    return RawPointerFieldChainPlace(
-        ptrExpr = deref.expr,
+    val leafFieldTy = inferExprRenderedType(steps.last(), selfTypeName)
+    return AddressBackedFieldPlace(
+        receiver = receiver,
+        kind = kind,
+        localStorage = localStorage,
         targetAccessOnCurrentValue = acc,
         leafFieldTy = leafFieldTy,
     )
+}
+
+private fun KotlinJ2KEmitter.renderAddressBackedFieldUpdate(
+    place: AddressBackedFieldPlace,
+    update: String,
+    indent: String,
+    selfTypeName: String?,
+): String {
+    place.localStorage?.let { storage ->
+        return "$storage.let { targetPlace -> val currentValue = targetPlace.layout.readNative(targetPlace.rawAddress); " +
+            "$update; targetPlace.layout.writeNative(targetPlace.rawAddress, currentValue) }"
+    }
+    val receiver = renderExpr(place.receiver, indent, selfTypeName)
+    if (place.kind == DerefPlaceKind.MUTABLE_REFERENCE) {
+        return "($receiver).let { targetPlace -> val currentValue = targetPlace.read(); $update; targetPlace.write(currentValue) }"
+    }
+    val layout = resolveRawPointerPointeeLayout(place.receiver, selfTypeName)
+    return "($receiver).let { targetPtr -> val targetLayout = $layout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); $update; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
 }
 
 private fun KotlinJ2KEmitter.unwrapNullableScalarFieldOperand(
@@ -247,6 +290,16 @@ private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
 
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
     tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
+    if (expr.op is BinOp.AddAssign && isRenderedRustOwnedString(inferExprRenderedType(expr.left, selfTypeName))) {
+        val receiver = atomicRecvExpr(expr.left, renderExpr(expr.left, indent, selfTypeName))
+        val rhs = renderExpr(expr.right, indent, selfTypeName)
+        val text = if (isRenderedRustOwnedString(inferExprRenderedType(expr.right, selfTypeName))) {
+            "${atomicRecvExpr(expr.right, rhs)}.asStr()"
+        } else {
+            rhs
+        }
+        return "$receiver.pushStr($text)"
+    }
     if ((expr.op is BinOp.Eq || expr.op is BinOp.Ne) &&
         (
             isSourceResultConstructor(expr.left) || isSourceResultConstructor(expr.right) ||
@@ -303,16 +356,14 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             else -> false
         }
     val rawLeftOperand = expr.left
-    val rawPtrFieldChain =
+    val storedField =
         if (isCompoundAssignOp(expr.op)) {
-            extractRawPointerFieldChain(rawLeftOperand, selfTypeName)
+            extractAddressBackedFieldPlace(rawLeftOperand, indent, selfTypeName)
         } else {
             null
         }
-    if (rawPtrFieldChain != null) {
-        val place = renderExpr(rawPtrFieldChain.ptrExpr, indent, selfTypeName)
-        val pointeeLayout = resolveRawPointerPointeeLayout(rawPtrFieldChain.ptrExpr, selfTypeName)
-        val leafKind = rawPtrFieldChain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
+    if (storedField != null) {
+        val leafKind = storedField.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
         val rhs =
             if (isShiftOp) {
                 val saved = currentExpectedNumericKind
@@ -338,8 +389,8 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             } else {
                 renderExpr(expr.right, indent, selfTypeName)
             }
-        val targetAccess = rawPtrFieldChain.targetAccessOnCurrentValue
-        val isLeafNullable = rawPtrFieldChain.leafFieldTy?.endsWith("?") == true
+        val targetAccess = storedField.targetAccessOnCurrentValue
+        val isLeafNullable = storedField.leafFieldTy?.endsWith("?") == true
         val readAccess = if (isLeafNullable) "($targetAccess!!)" else targetAccess
         val bitOp = compoundBitwiseKotlinOp(expr.op)
         val update =
@@ -363,7 +414,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             } else {
                 "$targetAccess ${renderBinOp(expr.op)} ($rhs)"
             }
-        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); $update; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
+        return renderAddressBackedFieldUpdate(storedField, update, indent, selfTypeName)
     }
     val derefCompoundKind =
         if (isCompoundAssignOp(expr.op) && rawLeftOperand is Expr.Unary && rawLeftOperand.op is UnOp.Deref) {
@@ -924,6 +975,11 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
     }
 }
 
+internal fun KotlinJ2KEmitter.readsRawPointerBorrowAsValue(): Boolean {
+    val expected = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim() ?: return false
+    return expected in PRIMITIVE_ARRAY_TYPES || expected in activeTypeParamNames
+}
+
 internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: String, selfTypeName: String?): String {
     return if (expr.mutability == null || headerContext.rawAbiMode) {
         renderExpr(expr.expr, indent, selfTypeName)
@@ -1000,12 +1056,7 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                 mutableReferencePointeeType(sourceType) != null -> "($source).reborrow()"
                 rawPointerPointeeType(sourceType) != null -> {
                     val pointeeLayout = resolveRawPointerPointeeLayout(deref.expr, selfTypeName)
-                    val expectedTarget = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
-                    if (expectedTarget != null &&
-                        expectedTarget != "Unit" &&
-                        mutableReferencePointeeType(expectedTarget) == null &&
-                        (expectedTarget in PRIMITIVE_ARRAY_TYPES || expectedTarget in activeTypeParamNames)
-                    ) {
+                    if (readsRawPointerBorrowAsValue()) {
                         "($pointeeLayout).readNative(($source).rawAddress)"
                     } else {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
@@ -1169,9 +1220,7 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             }
         }
     }
-    extractRawPointerFieldChain(leftExpr, selfTypeName)?.let { chain ->
-        val place = renderExpr(chain.ptrExpr, indent, selfTypeName)
-        val pointeeLayout = resolveRawPointerPointeeLayout(chain.ptrExpr, selfTypeName)
+    extractAddressBackedFieldPlace(leftExpr, indent, selfTypeName)?.let { chain ->
         val prevParseTarget = currentExpectedParseTargetType
         currentExpectedParseTargetType = chain.leafFieldTy
         val leafKind = chain.leafFieldTy?.removeSuffix("?")?.let(this::resolveNumericKind)
@@ -1185,7 +1234,11 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             } finally {
                 currentExpectedParseTargetType = prevParseTarget
             }
-        return "($place).let { targetPtr -> val targetLayout = $pointeeLayout; val currentValue = targetLayout.readNative(targetPtr.rawAddress); ${chain.targetAccessOnCurrentValue} = $rhs; targetLayout.writeNative(targetPtr.rawAddress, currentValue) }"
+        if (unwrapParenOrGroupExpr(expr.right) is Expr.Lit) {
+            return renderAddressBackedFieldUpdate(chain, "${chain.targetAccessOnCurrentValue} = $rhs", indent, selfTypeName)
+        }
+        val update = renderAddressBackedFieldUpdate(chain, "${chain.targetAccessOnCurrentValue} = __rustFieldValue", indent, selfTypeName)
+        return "($rhs).let { __rustFieldValue -> $update }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
         when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = false)) {

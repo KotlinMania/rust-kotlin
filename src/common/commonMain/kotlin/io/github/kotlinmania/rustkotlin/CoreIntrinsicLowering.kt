@@ -1293,9 +1293,9 @@ public object CoreIntrinsicLowering {
             if (srcSyn != null && dstSyn != null) {
                 renderFastScalarTransmute(srcSyn, dstSyn, renderedArg, "$coreNs.ptr", emitter)?.let { return it }
             }
-            val fromField = emitter.transparentPointerField(srcRendered, selfTypeName)
+            val fromField = emitter.transparentTransmuteField(srcRendered, selfTypeName)
             if (fromField != null && fromField.second == dstRendered) return "($renderedArg).${fromField.first}"
-            val toField = emitter.transparentPointerField(dstRendered, selfTypeName)
+            val toField = emitter.transparentTransmuteField(dstRendered, selfTypeName)
             if (toField != null && toField.second == srcRendered) return "$dstRendered($renderedArg)"
             val srcLayout = srcSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(srcRendered, emitter)
             val dstLayout = dstSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(dstRendered, emitter)
