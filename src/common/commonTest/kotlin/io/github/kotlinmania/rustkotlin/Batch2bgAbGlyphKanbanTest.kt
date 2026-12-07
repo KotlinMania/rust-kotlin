@@ -383,6 +383,34 @@ class Batch2bgAbGlyphKanbanTest {
         assertContains(singleOutlined.text, "import io.github.kotlinmania.abglyphrasterizer.geometry.Point")
         assertContains(singleOutlined.text, "import io.github.kotlinmania.abglyphrasterizer.geometry.point")
 
+        // Verify `use core::hash;` stays suppressed as a stdlib submodule even when `core.ptr.hash` exists
+        val coreHashHeader =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.sample.hashuser",
+                projectNamespace = "io.github.kotlinmania.sample",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                externalCrateSymbolPackages =
+                    mapOf(
+                        "core" to
+                            mapOf(
+                                "Hash" to listOf("io.github.kotlinmania.rustlang.core.hash"),
+                                "hash" to listOf("io.github.kotlinmania.rustlang.core.ptr"),
+                            ),
+                    ),
+            )
+        val coreHashOut =
+            renderSingleKotlinFile(
+                """
+                use core::hash::{self, Hash};
+                pub struct Foo;
+                """.trimIndent(),
+                coreHashHeader,
+            )
+        assertFalse(
+            coreHashOut.text.contains("import io.github.kotlinmania.rustlang.core.ptr.hash"),
+            "use core::hash submodule must not resolve to core.ptr.hash:\n${coreHashOut.text}",
+        )
+
         // Verify unavailable external Rust crate diagnostic
         val unmappedResult =
             renderSingleKotlinFile(

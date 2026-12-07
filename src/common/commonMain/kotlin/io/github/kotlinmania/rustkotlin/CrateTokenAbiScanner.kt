@@ -2128,7 +2128,13 @@ private class CrateAbiSessionScanner(
                                 if (rawTrait != null) {
                                     val traitKt = rustTypeIdentToKotlin(rawTrait)
                                     val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
-                                    if (traitDecl != null) {
+                                    val registersDefaultForwardersForLocalOwner =
+                                        traitDecl != null &&
+                                            traitKt !in selfParameterizedTraits &&
+                                            traitDecl.generics.params
+                                                .toList()
+                                                .none { it is GenericParam.ConstParam }
+                                    if (traitDecl != null && (cOwnerKt !in fileLocalOwners || registersDefaultForwardersForLocalOwner)) {
                                         for (tItem in traitDecl.items) {
                                             if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
                                             val blk = tItem.default ?: continue

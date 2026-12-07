@@ -1862,13 +1862,14 @@ private class KotlinImportPathResolver(
         val midPath = mapped.drop(1).dropLast(1).joinToString(".")
         for (searchCrate in candidateCrates) {
             val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+            val exactPkg = if (midPath.isEmpty()) searchNs else "$searchNs.$midPath"
             val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf).orEmpty()
-            if (candidates.isNotEmpty()) {
-                matchExternalSymbolPackage(searchCrate, searchNs, midPath, candidates)?.let { return "$it.$mappedLeaf" }
+            if (exactPkg in candidates) {
+                return "$exactPkg.$mappedLeaf"
             }
         }
         val cleanLastRaw = lastRaw.removePrefix("r#")
-        if (cleanLastRaw.firstOrNull()?.isLowerCase() == true && !emitter.isKnownFunctionLeafIdent(cleanLastRaw)) {
+        if (cleanLastRaw.firstOrNull()?.isLowerCase() == true) {
             val subTail = mapped.drop(1).joinToString(".")
             for (searchCrate in candidateCrates) {
                 val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
@@ -1877,6 +1878,13 @@ private class KotlinImportPathResolver(
                 if (searchExtPkgs.values.any { pkgs -> pkgs.any { it == candidateSubPkg || it.startsWith("$candidateSubPkg.") } }) {
                     return candidateSubPkg
                 }
+            }
+        }
+        for (searchCrate in candidateCrates) {
+            val searchNs = cleanConfiguredCrateNamespace(searchCrate) ?: continue
+            val candidates = headerContext.externalCrateSymbolPackages[searchCrate]?.get(mappedLeaf).orEmpty()
+            if (candidates.isNotEmpty()) {
+                matchExternalSymbolPackage(searchCrate, searchNs, midPath, candidates)?.let { return "$it.$mappedLeaf" }
             }
         }
         for (searchCrate in candidateCrates) {
@@ -2182,9 +2190,14 @@ private class UseItemImportEmitter(
             if (leaf.isSelfImport && isStdOrSelf) continue
             if (isMappedOrSelf &&
                 leaf.segments.size == 2 &&
-                leaf.segments[1].firstOrNull()?.isLowerCase() == true &&
-                !isKnownFunctionLeafIdent(leaf.segments[1]) &&
-                emitter.resolveBestSubpackageForSymbol(rustTypeIdentToKotlin(leaf.segments[1])) == null
+                (
+                    leaf.segments[1].removePrefix("r#") in STDLIB_UNIMPORTED_SUBMODULES ||
+                        (
+                            leaf.segments[1].firstOrNull()?.isLowerCase() == true &&
+                                !isKnownFunctionLeafIdent(leaf.segments[1]) &&
+                                emitter.resolveBestSubpackageForSymbol(rustTypeIdentToKotlin(leaf.segments[1])) == null
+                        )
+                )
             ) {
                 continue
             }
