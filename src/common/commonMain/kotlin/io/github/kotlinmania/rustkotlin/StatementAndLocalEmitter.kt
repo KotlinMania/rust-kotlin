@@ -1137,10 +1137,13 @@ internal fun KotlinJ2KEmitter.renderStmt(
                     if (externMac != null) {
                         currentExpectedParseTargetType = "Unit"
                     }
+                    val prevDirectStmtExpr = currentDirectStmtExpr
+                    currentDirectStmtExpr = expr
                     val rawRendered =
                         try {
                             renderExpr(expr, indent, selfTypeName)
                         } finally {
+                            currentDirectStmtExpr = prevDirectStmtExpr
                             currentExpectedParseTargetType = savedExpectedTarget
                         }
                     val rendered =

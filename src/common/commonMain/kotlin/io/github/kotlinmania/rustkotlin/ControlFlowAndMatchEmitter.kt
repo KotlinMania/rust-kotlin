@@ -1337,6 +1337,7 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         tryRenderAndLetChainIf(expr, indent, selfTypeName)?.let { return it }
     }
     if (cond is Expr.Let) {
+        tryRenderMutableSliceGetMutIfLet(expr, cond, indent, selfTypeName)?.let { return it }
         if ((!isSideEffectFreeExpr(cond.expr) || unwrapTransparentCastExpr(cond.expr) is Expr.Field) && armReferencesSubject(cond.pat)) {
             tryRenderSingleEvalIfLet(expr, cond, indent, selfTypeName)?.let { return it }
         }
@@ -2388,6 +2389,7 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
     if (arms.isEmpty()) {
         return "when ($subject) {}"
     }
+    tryRenderMutableSliceGetMutMatch(expr, arms, indent, selfTypeName)?.let { return it }
     val isSimpleSubject = subject.all { it.isLetterOrDigit() || it == '_' }
     tryRenderStdlibResultMatch(expr, subject, isSimpleSubject, indent, selfTypeName)?.let { return it }
     val hasNestedOptionArmPat =
@@ -2559,6 +2561,304 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
         } else {
             ifText
         }
+    }
+}
+
+internal fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutMatch(
+    expr: Expr.Match,
+    arms: List<Arm>,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    if ("Some" in inspector.declaredTypeNames || "None" in inspector.declaredTypeNames) return null
+    if (arms.size != 2 || arms.any { armGuardExpr(it) != null }) return null
+    val p0 = unwrapTransparentPat(armPattern(arms[0]))
+    val p1 = unwrapTransparentPat(armPattern(arms[1]))
+    val (someArm, noneArm) =
+        when {
+            (p0 as? Pat.TupleStruct)?.let(::isOptionSomeTupleStructPat) == true &&
+                (isOptionNonePat(p1) || p1 is Pat.Wild) -> arms[0] to arms[1]
+            (p1 as? Pat.TupleStruct)?.let(::isOptionSomeTupleStructPat) == true &&
+                (isOptionNonePat(p0) || p0 is Pat.Wild) -> arms[1] to arms[0]
+            else -> return null
+        }
+    val somePat = unwrapTransparentPat(armPattern(someArm)) as? Pat.TupleStruct ?: return null
+    val elemIdentPat = unwrapTransparentPat(somePat.elems.toList().singleOrNull() ?: return null) as? Pat.Ident ?: return null
+    val rawV =
+        elemIdentPat.ident
+            .toString()
+            .removePrefix("r#")
+            .takeIf { it != "_" } ?: return null
+    return tryRenderMutableSliceGetMutBranch(
+        rootExpr = expr,
+        scrutineeExpr = expr.expr,
+        rawV = rawV,
+        vSpan = elemIdentPat.ident.span(),
+        someBodyExpr = someArm.body,
+        noneBodyExpr = noneArm.body,
+        indent = indent,
+        selfTypeName = selfTypeName,
+    )
+}
+
+internal fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutIfLet(
+    expr: Expr.If,
+    cond: Expr.Let,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    if ("Some" in inspector.declaredTypeNames) return null
+    val unwrappedPat = unwrapTransparentPat(cond.pat) as? Pat.TupleStruct ?: return null
+    if (!isOptionSomeTupleStructPat(unwrappedPat)) return null
+    val elemIdentPat = unwrapTransparentPat(unwrappedPat.elems.toList().singleOrNull() ?: return null) as? Pat.Ident ?: return null
+    val rawV =
+        elemIdentPat.ident
+            .toString()
+            .removePrefix("r#")
+            .takeIf { it != "_" } ?: return null
+    val thenBlockExpr =
+        Expr.BlockExpr(
+            attrs = emptyList(),
+            label = null,
+            block = expr.thenBranch,
+        )
+    return tryRenderMutableSliceGetMutBranch(
+        rootExpr = expr,
+        scrutineeExpr = cond.expr,
+        rawV = rawV,
+        vSpan = elemIdentPat.ident.span(),
+        someBodyExpr = thenBlockExpr,
+        noneBodyExpr = expr.elseBranch?.expr,
+        indent = indent,
+        selfTypeName = selfTypeName,
+    )
+}
+
+private fun KotlinJ2KEmitter.unwrapSingleGetMutStmtExpr(expr: Expr): Expr {
+    var cur = unwrapParenOrGroupExpr(expr)
+    while (cur is Expr.BlockExpr && cur.label == null) {
+        val stmts = cur.block.stmts.filterNot { it is Stmt.ItemStmt }
+        val onlyStmt = stmts.singleOrNull() as? Stmt.ExprStmt ?: break
+        cur = unwrapParenOrGroupExpr(onlyStmt.expr)
+    }
+    return cur
+}
+
+private fun directCompoundAssignOperator(op: BinOp): String? =
+    when (op) {
+        is BinOp.AddAssign -> "+="
+        is BinOp.SubAssign -> "-="
+        is BinOp.MulAssign -> "*="
+        is BinOp.DivAssign -> "/="
+        is BinOp.RemAssign -> "%="
+        else -> null
+    }
+
+private fun KotlinJ2KEmitter.isDerefRawIdentExpr(
+    lhs: Expr,
+    rawV: String,
+): Boolean {
+    val u = unwrapParenOrGroupExpr(lhs) as? Expr.Unary ?: return false
+    if (u.op !is UnOp.Deref) return false
+    val inner = unwrapParenOrGroupExpr(u.expr) as? Expr.Path ?: return false
+    return inner.qself == null && inner.path.segments.len() == 1 && inner.path.firstCleanIdent() == rawV
+}
+
+private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
+    rootExpr: Expr,
+    scrutineeExpr: Expr,
+    rawV: String,
+    vSpan: io.github.kotlinmania.procmacro2.Span,
+    someBodyExpr: Expr,
+    noneBodyExpr: Expr?,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val uScrut = unwrapParenOrGroupExpr(scrutineeExpr) as? Expr.MethodCall ?: return null
+    if (uScrut.method.toString().removePrefix("r#") != "get_mut" ||
+        uScrut.turbofish != null ||
+        uScrut.args.len() != 1
+    ) {
+        return null
+    }
+    val idxExpr = uScrut.args.toList().single()
+    val unwrappedIdxExpr = unwrapParenOrGroupExpr(idxExpr)
+    if (unwrappedIdxExpr is Expr.Range) return null
+
+    val recvTy = inferExprRenderedType(uScrut.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+    val recvHead = recvTy?.headKotlinTypePath()?.substringAfterLast('.')
+    if (recvHead != null &&
+        recvHead !in
+        setOf(
+            "MutableList",
+            "ArrayList",
+            "List",
+            "Array",
+            "Vec",
+            "ByteArray",
+            "ShortArray",
+            "IntArray",
+            "LongArray",
+            "FloatArray",
+            "DoubleArray",
+            "BooleanArray",
+            "CharArray",
+            "UByteArray",
+            "UShortArray",
+            "UIntArray",
+            "ULongArray",
+        )
+    ) {
+        return null
+    }
+    if (!armBodyMutatesBinding(someBodyExpr, rawV)) return null
+
+    val elemTy = recvTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+    val elemKind = elemTy?.let(::resolveNumericKind)
+    val recvStr = renderExpr(uScrut.receiver, indent, selfTypeName)
+    val recvAtom = if (isAtomicPostfixReceiver(uScrut.receiver, recvStr)) recvStr else "($recvStr)"
+
+    val renderedRawIdx = renderExpr(idxExpr, indent, selfTypeName)
+    val idxKind = inferExprNumericKind(idxExpr, selfTypeName)
+    val normalizedIdx =
+        if (idxKind != null && idxKind != NumericKind.I32) {
+            normalizeArrayLengthToIntExpr(renderedRawIdx, idxExpr, selfTypeName)
+        } else {
+            renderedRawIdx
+        }
+    val isSimpleLocalIdx =
+        unwrappedIdxExpr is Expr.Path &&
+            unwrappedIdxExpr.qself == null &&
+            unwrappedIdxExpr.path.segments.len() == 1 &&
+            isAtomicPostfixReceiver(idxExpr, normalizedIdx)
+
+    val isDirectStmt = rootExpr === currentDirectStmtExpr
+    val hoistIdx = !isSimpleLocalIdx
+    val idxSlot =
+        if (hoistIdx) {
+            scopeBuilder.bindLocal("_mutIdx", "mutIdx", uScrut.span()).kotlinName
+        } else {
+            normalizedIdx
+        }
+    val needsRunWrap = hoistIdx && !isDirectStmt
+    val ifIndent = if (needsRunWrap) "$indent    " else indent
+    val branchIndent = "$ifIndent    "
+
+    val directSingleStmt = unwrapSingleGetMutStmtExpr(someBodyExpr)
+    val directAssignParts: Triple<String, Expr, Boolean>? =
+        when (directSingleStmt) {
+            is Expr.Binary -> {
+                val assignOp = directCompoundAssignOperator(directSingleStmt.op)
+                if (assignOp != null &&
+                    isDerefRawIdentExpr(directSingleStmt.left, rawV) &&
+                    rawV !in collectUsedRawIdentsInExpr(directSingleStmt.right)
+                ) {
+                    Triple(assignOp, directSingleStmt.right, false)
+                } else {
+                    null
+                }
+            }
+            is Expr.Assign -> {
+                if (isDerefRawIdentExpr(directSingleStmt.left, rawV) &&
+                    rawV !in collectUsedRawIdentsInExpr(directSingleStmt.right)
+                ) {
+                    Triple("=", directSingleStmt.right, true)
+                } else {
+                    null
+                }
+            }
+            else -> null
+        }
+
+    val thenBlockText =
+        if (directAssignParts != null) {
+            val (opStr, rhsExpr, _) = directAssignParts
+            val renderedRhs =
+                if (elemKind != null) {
+                    renderTypedNumericInitializer(rhsExpr, elemKind, branchIndent, selfTypeName)
+                } else {
+                    renderExpr(rhsExpr, branchIndent, selfTypeName)
+                }
+            "{\n$branchIndent$recvAtom[$idxSlot] $opStr $renderedRhs\n$ifIndent}"
+        } else {
+            withComprehensionTypedScope {
+                val vKt =
+                    scopeBuilder
+                        .bindLocal(
+                            rawV,
+                            rustValueIdentToKotlin(rawV),
+                            vSpan,
+                            assignCount = AssignCount.Any,
+                        ).kotlinName
+                val prevTyped = currentTypedLocals
+                if (elemTy != null) {
+                    currentTypedLocals = currentTypedLocals + (vKt to elemTy)
+                }
+                try {
+                    val tryIndent = "$branchIndent    "
+                    val innerLines = mutableListOf<String>()
+                    if (someBodyExpr is Expr.BlockExpr) {
+                        val localSigs = linkedMapOf<String, Int>()
+                        for (s in someBodyExpr.block.stmts) {
+                            val rendered = renderStmt(s, tryIndent, selfTypeName, isTailReturn = false, localSignatures = localSigs)
+                            if (rendered.isNotBlank()) innerLines += rendered
+                        }
+                    } else {
+                        innerLines += "$tryIndent${renderExpr(someBodyExpr, tryIndent, selfTypeName)}"
+                    }
+                    val tryBody =
+                        if (innerLines.isEmpty()) {
+                            "{}"
+                        } else {
+                            "{\n${innerLines.joinToString("\n")}\n$branchIndent}"
+                        }
+                    buildString {
+                        append("{\n")
+                        append(branchIndent)
+                            .append("var ")
+                            .append(vKt)
+                            .append(" = ")
+                            .append(recvAtom)
+                            .append('[')
+                            .append(idxSlot)
+                            .append("]\n")
+                        append(branchIndent).append("try ").append(tryBody).append(" finally {\n")
+                        append(tryIndent)
+                            .append(recvAtom)
+                            .append('[')
+                            .append(idxSlot)
+                            .append("] = ")
+                            .append(vKt)
+                            .append('\n')
+                        append(branchIndent).append("}\n")
+                        append(ifIndent).append("}")
+                    }
+                } finally {
+                    currentTypedLocals = prevTyped
+                }
+            }
+        }
+
+    val noneIsEmpty =
+        noneBodyExpr == null ||
+            (noneBodyExpr is Expr.BlockExpr && noneBodyExpr.block.stmts.isEmpty()) ||
+            (unwrapParenOrGroupExpr(noneBodyExpr) is Expr.Tuple && (unwrapParenOrGroupExpr(noneBodyExpr) as Expr.Tuple).elems.isEmpty())
+    val elseSuffix =
+        if (noneIsEmpty) {
+            ""
+        } else {
+            val elseBlock =
+                withComprehensionTypedScope {
+                    renderResultBranchBlock(noneBodyExpr, emptyList(), ifIndent, selfTypeName)
+                }
+            " else $elseBlock"
+        }
+
+    val ifText = "if ($idxSlot in $recvAtom.indices) $thenBlockText$elseSuffix"
+    return when {
+        !hoistIdx -> ifText
+        isDirectStmt -> "val $idxSlot = $normalizedIdx\n$indent$ifText"
+        else -> "run {\n${ifIndent}val $idxSlot = $normalizedIdx\n$ifIndent$ifText\n$indent}"
     }
 }
 

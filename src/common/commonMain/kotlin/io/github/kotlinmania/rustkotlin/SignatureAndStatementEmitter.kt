@@ -5530,6 +5530,11 @@ internal fun KotlinJ2KEmitter.matchArmMutatesTupleVariantBinding(arm: Arm): Bool
     return BindingSetMutationScanner(this, rawBindings).also { it.visitExpr(arm.body) }.mutated
 }
 
+internal fun KotlinJ2KEmitter.armBodyMutatesBinding(
+    body: Expr,
+    rawBinding: String,
+): Boolean = BindingSetMutationScanner(this, setOf(rawBinding)).also { it.visitExpr(body) }.mutated
+
 internal fun KotlinJ2KEmitter.extractAssignedRootIdent(lhs: Expr): String? =
     when (lhs) {
         is Expr.Path -> if (lhs.qself == null && lhs.path.segments.len() == 1) lhs.path.firstCleanIdent() else null

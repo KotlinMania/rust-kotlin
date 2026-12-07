@@ -2567,7 +2567,9 @@ internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
     val traitKt = traitPath.lastKotlinTypeName() ?: return null
     if (traitKt !in inspector.declaredTraitsByName) return null
     val traitDecl = inspector.declaredTraitsByName[traitKt] ?: return null
-    if (!traitDecl.generics.params.isEmpty() ||
+    if (traitDecl.generics.params
+            .toList()
+            .any { it is GenericParam.ConstParam } ||
         isSelfParameterizedTraitName(traitKt) ||
         lookupTraitDefaultlessAssocTypes(traitKt, traitPath).isEmpty().not()
     ) {
@@ -2630,7 +2632,13 @@ internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
             if (isImplicitStdlibSupertraitPath(bPath)) continue
             val superKt = bPath.lastKotlinTypeName() ?: return false
             val superDecl = inspector.declaredTraitsByName[superKt] ?: return false
-            if (!superDecl.generics.params.isEmpty() || isSelfParameterizedTraitName(superKt)) return false
+            if (superDecl.generics.params
+                    .toList()
+                    .any { it is GenericParam.ConstParam } ||
+                isSelfParameterizedTraitName(superKt)
+            ) {
+                return false
+            }
             if (!checkTraitHierarchy(superDecl, superKt)) return false
         }
         return true
@@ -2789,7 +2797,8 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
 
     val out = mutableListOf<String>()
     out += defaultForwarders
-    val adapterHeader = "${indent}${adapterVis}class $adapterName$typeParams(\n$indent    ${adapterVis}val value: $selfTypeRendered,\n$indent) : $traitKt$whereClause"
+    val traitTargetRendered = renderPathAsType(traitPath, selfTypeRendered)
+    val adapterHeader = "${indent}${adapterVis}class $adapterName$typeParams(\n$indent    ${adapterVis}val value: $selfTypeRendered,\n$indent) : $traitTargetRendered$whereClause"
     out +=
         if (adapterMethods.isEmpty()) {
             adapterHeader
@@ -2799,7 +2808,7 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
     val asMethodName = "as$traitKt"
     val recvKey = computeReceiverSignatureKey("$selfTypeRendered.")
     if (reserveUniqueSignature(scopeSignatures, "$recvKey$asMethodName()")) {
-        out += "${indent}${adapterVis}fun $extTypePrefix$selfTypeRendered.$asMethodName(): $traitKt$whereClause = $adapterName$typeArgs(this)"
+        out += "${indent}${adapterVis}fun $extTypePrefix$selfTypeRendered.$asMethodName(): $traitTargetRendered$whereClause = $adapterName$typeArgs(this)"
     }
     return out
 }

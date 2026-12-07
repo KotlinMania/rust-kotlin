@@ -2125,7 +2125,7 @@ private class CrateAbiSessionScanner(
                                         else -> Unit
                                     }
                                 }
-                                if (rawTrait != null && cOwnerKt !in fileLocalOwners) {
+                                if (rawTrait != null) {
                                     val traitKt = rustTypeIdentToKotlin(rawTrait)
                                     val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
                                     if (traitDecl != null) {

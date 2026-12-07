@@ -2195,6 +2195,21 @@ private class ExprTypeInferenceEngine(
                 return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
             }
         }
+        val enclosingTrait = emitter.currentEnclosingTraitDecl
+        if (enclosingTrait != null &&
+            (
+                emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.qself == null && it.path.isIdent("self") } ||
+                    ownerKt == rustTypeIdentToKotlin(enclosingTrait.ident.toString())
+            )
+        ) {
+            enclosingTrait.items
+                .filterIsInstance<TraitItem.Fn>()
+                .firstOrNull { rustFunctionIdentToKotlin(it.sig.ident.toString()) == methodKt }
+                ?.let { tFn -> extractReturnSynType(tFn.sig.output) }
+                ?.let { retSyn ->
+                    return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
+                }
+        }
         emitter.sameFileUniqueMethodWitnessTarget(ownerKt, rawMethod)?.let { (sig, _, ownerGen) ->
             emitter
                 .substituteCallReturnType(

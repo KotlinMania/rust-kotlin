@@ -1763,6 +1763,13 @@ private class KotlinImportPathResolver(
                 else -> null
             }
         }
+        if (root !in STDLIB_CRATE_ROOTS &&
+            root !in headerContext.crateNamespaces &&
+            crateKey !in headerContext.crateNamespaces &&
+            headerContext.externalCrateSymbolPackages[crateKey] == null
+        ) {
+            emitter.unavailableExternalCrates += root
+        }
         if ((
                 headerContext.isBatchCrateOutput ||
                     headerContext.portLintDirective == "tests" ||
@@ -2011,8 +2018,12 @@ private class UseItemImportEmitter(
         if (cleaned in inspector.declaredTopLevelFnRawNames) return true
         if (cleaned in inspector.declaredConstNames || cleaned in inspector.declaredTypeNames) return false
         val fnKt = rustFunctionIdentToKotlin(cleaned)
-        if (fnKt in headerContext.crateSymbolSubpackages && cleaned !in headerContext.crateSymbolSubpackages) return true
-        return headerContext.externalCrateSymbolPackages.values.any { symMap -> fnKt in symMap && cleaned !in symMap }
+        if (fnKt in headerContext.crateSymbolSubpackages &&
+            (fnKt != cleaned || cleaned !in headerContext.crateSubpackageRawLeafNames.values)
+        ) {
+            return true
+        }
+        return headerContext.externalCrateSymbolPackages.values.any { symMap -> fnKt in symMap }
     }
 
     fun isImportedScreamingConstLeaf(lastSeg: String, boundRawAlias: String?, isSelfImport: Boolean): Boolean {

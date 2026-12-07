@@ -1062,7 +1062,12 @@ internal fun KotlinJ2KEmitter.renderExprCast(expr: Expr.Cast, indent: String, se
         } else {
             resolveInferredFnPtrCastType(expr, selfTypeName)?.let { renderType(it, selfTypeName) } ?: renderType(expr.ty, selfTypeName)
         }
-    return renderCastExpression(inner, target, expr.expr, selfTypeName)
+    val rawRustTargetName =
+        (unwrapSynType(expr.ty) as? SynType.Path)
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.lastCleanIdent()
+    return renderCastExpression(inner, target, expr.expr, selfTypeName, rawRustTargetName = rawRustTargetName)
 }
 
 internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String, selfTypeName: String?): String {

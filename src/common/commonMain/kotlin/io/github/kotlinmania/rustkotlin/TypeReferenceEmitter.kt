@@ -76,6 +76,7 @@ internal class CastExpressionLowering(
     private val targetType: String,
     private val sourceExpr: Expr,
     private val selfTypeName: String?,
+    private val rawRustTargetName: String? = null,
 ) {
     private val atomicRecv: String by lazy {
         if (emitter.isAtomicPostfixReceiver(sourceExpr, inner)) inner else "($inner)"
@@ -359,6 +360,21 @@ internal class CastExpressionLowering(
         if (sourceKind == null) {
             tryRenderEnumDiscriminantCast(unwrappedSource, canonicalNumericTarget)?.let { return it }
         }
+        val effectiveFloatSourceKind =
+            (sourceKind ?: sourceInferredForNum?.removeSuffix("?")?.trim()?.let(emitter::resolveNumericKind))
+                ?.takeIf { it == NumericKind.F32 || it == NumericKind.F64 }
+        if (effectiveFloatSourceKind != null &&
+            rawRustTargetName in setOf("usize", "u8", "u16", "u32", "u64", "u128")
+        ) {
+            val isDoubleSrc = effectiveFloatSourceKind == NumericKind.F64
+            val clampedRecv =
+                when (rawRustTargetName) {
+                    "u8" -> "$atomicRecv.coerceIn(${if (isDoubleSrc) "0.0, 255.0" else "0.0f, 255.0f"})"
+                    "u16" -> "$atomicRecv.coerceIn(${if (isDoubleSrc) "0.0, 65535.0" else "0.0f, 65535.0f"})"
+                    else -> "$atomicRecv.coerceAtLeast(${if (isDoubleSrc) "0.0" else "0.0f"})"
+                }
+            return emitter.convertNumericReceiver(clampedRecv, canonicalNumericTarget, effectiveFloatSourceKind)
+        }
         if ((sourceKind != null && emitter.numericKindToPureTypeName(sourceKind) == canonicalNumericTarget) ||
             emitter.isAlreadyRenderedAsNumericKind(inner, emitter.resolveNumericKind(canonicalNumericTarget))
         ) {
@@ -452,7 +468,7 @@ internal class CastExpressionLowering(
         val isNumericSource = emitter.isKnownBooleanCastSource(sourceExpr) || isIntegerOrNumericSource(includeBitwiseNot = false)
         if (!isNumericSource) return null
         if (emitter.resolveNumericKind(nonNullTarget) != null) {
-            return emitter.renderCastExpression(inner, nonNullTarget, sourceExpr, selfTypeName)
+            return emitter.renderCastExpression(inner, nonNullTarget, sourceExpr, selfTypeName, rawRustTargetName = rawRustTargetName)
         }
         return if (nonNullTarget == "String") "\"\\uFFFF\"" else "null"
     }
@@ -463,8 +479,9 @@ internal fun KotlinJ2KEmitter.renderCastExpression(
     targetType: String,
     sourceExpr: Expr,
     selfTypeName: String? = null,
+    rawRustTargetName: String? = null,
 ): String =
-    CastExpressionLowering(this, inner, targetType, sourceExpr, selfTypeName).render()
+    CastExpressionLowering(this, inner, targetType, sourceExpr, selfTypeName, rawRustTargetName).render()
 
 private fun hasTopLevelOperatorOutsidePostfix(s: String): Boolean =
     KotlinTokenWalker.hasTopLevelBinaryOperator(s)
@@ -2144,9 +2161,11 @@ internal class TypeParameterClauseEmitter(
                         null
                     }
                 }
+            val iterTypeHead =
+                if (forImplOrTraitType && boundedTp == null && last != "IntoIterator") "Iterator" else "Iterable"
             return when {
-                itemTy != null -> "Iterable<$itemTy>"
-                last != "IntoIterator" && "Item" in emitter.activeTypeParamNames -> "Iterable<Item>"
+                itemTy != null -> "$iterTypeHead<$itemTy>"
+                last != "IntoIterator" && "Item" in emitter.activeTypeParamNames -> "$iterTypeHead<Item>"
                 else -> null
             }
         }

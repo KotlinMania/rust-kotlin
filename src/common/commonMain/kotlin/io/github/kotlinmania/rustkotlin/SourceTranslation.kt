@@ -29,12 +29,26 @@ internal fun translateRustSourceToKotlin(
     headerContext: FileHeaderContext = FileHeaderContext(),
 ): String = translateRustSourceToKotlinArtifacts(recognized, headerContext).first
 
+internal data class DetailedTranslationResult(
+    val text: String,
+    val companionFiles: List<CompanionInteropFile>,
+    val diagnostics: List<String>,
+)
+
 internal fun translateRustSourceToKotlinArtifacts(
     recognized: RecognizedRust,
     headerContext: FileHeaderContext = FileHeaderContext(),
 ): Pair<String, List<CompanionInteropFile>> =
+    translateRustSourceToKotlinDetailed(recognized, headerContext).let { it.text to it.companionFiles }
+
+internal fun translateRustSourceToKotlinDetailed(
+    recognized: RecognizedRust,
+    headerContext: FileHeaderContext = FileHeaderContext(),
+): DetailedTranslationResult =
     TranslationSessionGuard.withHeaderContext(headerContext) { allowStdlibDestructors ->
-        if (isDocOnlyCfgAttribute(recognized.file.attrs)) return@withHeaderContext "" to emptyList()
+        if (isDocOnlyCfgAttribute(recognized.file.attrs)) {
+            return@withHeaderContext DetailedTranslationResult("", emptyList(), emptyList())
+        }
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
         val macroExpansion = expandFileMacroRules(recognized.file, headerContext.crateMacroSources, headerContext.crateExportedMacroSources)
@@ -64,7 +78,16 @@ internal fun translateRustSourceToKotlinArtifacts(
                 macroWrapperSpansByTargetOffset = macroExpansion.macroWrapperSpansByTargetOffset,
                 headerContext = headerContext,
             )
-        parentText to (emitter.emitCompanionFiles() + splitModCompanions)
+        val srcLabel = headerContext.sourceFilePath ?: "<input>"
+        val diagnostics =
+            emitter.unavailableExternalCrates.map { crateName ->
+                "WARN [$srcLabel]: unavailable external Rust crate '$crateName' (no Kotlin port or crate.$crateName mapping configured)"
+            }
+        DetailedTranslationResult(
+            text = parentText,
+            companionFiles = emitter.emitCompanionFiles() + splitModCompanions,
+            diagnostics = diagnostics,
+        )
     }
 
 private val UNSIGNED_ARRAY_IDENTS: Set<String>
@@ -172,6 +195,8 @@ internal class KotlinJ2KEmitter(
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
     internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
+    internal val unavailableExternalCrates = linkedSetOf<String>()
+    internal var currentDirectStmtExpr: Expr? = null
     internal val standaloneTraitImplKeys = linkedSetOf<Pair<String, String>>()
     internal val witnessedSuppressedTraitNames = linkedSetOf<String>()
     internal var callArgumentNestingDepth: Int = 0

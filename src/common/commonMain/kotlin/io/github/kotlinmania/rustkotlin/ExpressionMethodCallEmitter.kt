@@ -1307,6 +1307,23 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
         if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val emitter = ctx.emitter
         val receiver = ctx.receiver
+        if (ctx.rawMethod == "next") {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            if (recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator")) {
+                val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+                val recvAtom = ctx.recvAtom
+                return if (unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field) {
+                    "if ($recvAtom.hasNext()) $recvAtom.next() else null"
+                } else {
+                    "$recvAtom.let { if (it.hasNext()) it.next() else null }"
+                }
+            }
+        }
         if (ctx.rawMethod == "into_iter") {
             if (receiver in emitter.currentIterableLocals) return "$receiver.iterator()"
             if (!emitter.isKnownNullableOptionExpr(ctx.expr.receiver, receiver, ctx.selfTypeName) &&

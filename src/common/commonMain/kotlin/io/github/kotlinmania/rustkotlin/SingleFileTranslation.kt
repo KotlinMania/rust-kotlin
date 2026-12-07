@@ -42,12 +42,13 @@ public fun renderSingleKotlinFile(
     val recognized = recognizeRust(source)
     val emitted =
         TranslationSession.measure("emit:${source.length}") {
-            translateRustSourceToKotlinArtifacts(recognized, headerContext)
+            translateRustSourceToKotlinDetailed(recognized, headerContext)
         }
     return SingleFileTranslation(
-        text = emitted.first,
+        text = emitted.text,
         summary = "${recognized.file.items.size} items translated",
-        companionFiles = emitted.second,
+        diagnostics = emitted.diagnostics,
+        companionFiles = emitted.companionFiles,
     )
 }
 

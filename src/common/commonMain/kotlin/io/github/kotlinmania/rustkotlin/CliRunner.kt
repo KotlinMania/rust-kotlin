@@ -646,6 +646,56 @@ private fun computeEffectiveKotlinOutRoot(
     }
 }
 
+private fun stripTrailingRustContainerSegments(rootPath: String): List<String> {
+    val segs =
+        rootPath
+            .replace('\\', '/')
+            .trimEnd('/')
+            .split('/')
+            .filter { it.isNotEmpty() && it != "." }
+    val stripped = segs.toMutableList()
+    while (stripped.size > 1 && stripped.last().lowercase() in setOf("src", "tests", "test", "benches", "bench", "examples", "example", "lib")) {
+        stripped.removeAt(stripped.lastIndex)
+    }
+    return stripped
+}
+
+private fun computeDistinguishingRootSegments(
+    conflictingRoots: Set<String>,
+): Map<String, String> {
+    for (includeContainerSegs in listOf(false, true)) {
+        val partsByRoot =
+            conflictingRoots.associateWith { root ->
+                if (includeContainerSegs) {
+                    root
+                        .replace('\\', '/')
+                        .trimEnd('/')
+                        .split('/')
+                        .filter { it.isNotEmpty() && it != "." }
+                } else {
+                    stripTrailingRustContainerSegments(root)
+                }
+            }
+        val maxLen = partsByRoot.values.maxOfOrNull { it.size } ?: 0
+        for (tailLen in 1..maxLen) {
+            val candidateByRoot =
+                partsByRoot.mapValues { (_, parts) ->
+                    parts
+                        .takeLast(minOf(tailLen, parts.size))
+                        .map { rustModuleIdentToKotlin(it.replace('-', '_')) }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("/")
+                }
+            if (candidateByRoot.values.all { it.isNotEmpty() } &&
+                candidateByRoot.values.toSet().size == conflictingRoots.size
+            ) {
+                return candidateByRoot
+            }
+        }
+    }
+    return emptyMap()
+}
+
 private fun computeModuleRootOutputDirectory(
     entry: DiscoveredRustInput,
     parsed: ParsedCliOptions,
@@ -1121,7 +1171,22 @@ private fun executeTranslate(
         return resolved
     }
 
-    fun translateDiscoveredEntry(entry: DiscoveredRustInput) {
+    data class PlannedEntryOutput(
+        val entry: DiscoveredRustInput,
+        val outputPath: String?,
+        val modRootOutDir: String?,
+        val effectiveKotlinOutRoot: String?,
+        val sharedInlineFiles: Set<String>,
+        val crateMetadata: CrateRawAbiMetadata,
+        val probeProps: RustKotlinProperties?,
+        val rawAbiMode: Boolean,
+        val finalStructs: Boolean,
+        val entryDirective: String,
+        val entryPartition: CfgSourcePartition,
+        val entryCfgProfile: CfgTargetProfile,
+    )
+
+    fun planDiscoveredEntry(entry: DiscoveredRustInput): PlannedEntryOutput {
         val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
         val isModRoot = isRustModuleRootFileName(rustFileName)
         val isCfgTestOnlyEntry = entry.inputPath in cfgTestOnlyEntryPaths
@@ -1201,6 +1266,94 @@ private fun executeTranslate(
             } else {
                 computeBatchOutputPath(entry, parsed, effectiveKotlinOutRoot, appendLeafStemSubpackage, sharedInlineFiles)
             }
+        return PlannedEntryOutput(
+            entry = entry,
+            outputPath = outputPath,
+            modRootOutDir = modRootOutDir,
+            effectiveKotlinOutRoot = effectiveKotlinOutRoot,
+            sharedInlineFiles = sharedInlineFiles,
+            crateMetadata = crateMetadata,
+            probeProps = probeProps,
+            rawAbiMode = rawAbiMode,
+            finalStructs = finalStructs,
+            entryDirective = entryDirective,
+            entryPartition = entryPartition,
+            entryCfgProfile = entryCfgProfile,
+        )
+    }
+
+    val initialPlans = filteredDiscovered.map(::planDiscoveredEntry)
+    val plannedEntries =
+        if (!parsed.toStdout && initialPlans.size > 1) {
+            fun PlannedEntryOutput.isModuleRootEntry(): Boolean =
+                isRustModuleRootFileName(entry.inputPath.replace('\\', '/').substringAfterLast('/'))
+
+            val nonModPlans = initialPlans.filterNot { it.isModuleRootEntry() }
+            val collidingRoots =
+                nonModPlans
+                    .mapNotNull { plan -> plan.outputPath?.let { path -> path.replace('\\', '/') to plan.entry.discoveryRoot } }
+                    .groupBy { it.first }
+                    .values
+                    .filter { it.size > 1 }
+                    .flatMap { group -> group.mapNotNull { it.second } }
+                    .toSet()
+            val disambiguated =
+                if (collidingRoots.size > 1) {
+                    val segByRoot = computeDistinguishingRootSegments(collidingRoots)
+                    initialPlans.map { plan ->
+                        val extraPrefix = plan.entry.discoveryRoot?.let { segByRoot[it] }
+                        if (extraPrefix.isNullOrEmpty()) {
+                            plan
+                        } else {
+                            val updatedRel =
+                                if (plan.entry.relativeDir.isEmpty()) extraPrefix else "$extraPrefix/${plan.entry.relativeDir}"
+                            val updatedEntry = plan.entry.copy(relativeDir = updatedRel)
+                            val updatedShared =
+                                plan.sharedInlineFiles
+                                    .mapTo(linkedSetOf()) { rel -> if (rel.isEmpty()) extraPrefix else "$extraPrefix/$rel" }
+                            planDiscoveredEntry(updatedEntry).copy(
+                                sharedInlineFiles = updatedShared,
+                                crateMetadata = plan.crateMetadata,
+                            )
+                        }
+                    }
+                } else {
+                    initialPlans
+                }
+            val dupes =
+                disambiguated
+                    .filterNot { it.isModuleRootEntry() }
+                    .mapNotNull { plan -> plan.outputPath?.let { it.replace('\\', '/') to plan.entry.inputPath } }
+                    .groupBy { it.first }
+                    .filterValues { it.size > 1 }
+            if (dupes.isNotEmpty()) {
+                val desc =
+                    dupes.entries.joinToString("\n") { (dest, sources) ->
+                        "  $dest <- ${sources.joinToString(", ") { it.second }}"
+                    }
+                throw IllegalStateException("Duplicate output destination(s) in batch translation:\n$desc")
+            }
+            disambiguated
+        } else {
+            initialPlans
+        }
+
+    fun translateDiscoveredEntry(plan: PlannedEntryOutput) {
+        val entry = plan.entry
+        val rustFileName = entry.inputPath.replace('\\', '/').substringAfterLast('/')
+        val isModRoot = isRustModuleRootFileName(rustFileName)
+        val isCfgTestOnlyEntry = entry.inputPath in cfgTestOnlyEntryPaths
+        val probeProps = plan.probeProps
+        val rawAbiMode = plan.rawAbiMode
+        val finalStructs = plan.finalStructs
+        val entryDirective = plan.entryDirective
+        val entryPartition = plan.entryPartition
+        val entryCfgProfile = plan.entryCfgProfile
+        val metadataRoot = entry.discoveryRoot
+        val crateMetadata = plan.crateMetadata
+        val sharedInlineFiles = plan.sharedInlineFiles
+        val modRootOutDir = plan.modRootOutDir
+        val outputPath = plan.outputPath
 
         val source = read(entry.inputPath)
         val inferredHeader =
@@ -1499,17 +1652,17 @@ private fun executeTranslate(
         TranslationSession.collectBatchPhantomFnStats = true
     }
     try {
-        for (entry in filteredDiscovered) {
-            if (isBatchOutput && filteredDiscovered.size > 1) {
+        for (plan in plannedEntries) {
+            if (isBatchOutput && plannedEntries.size > 1) {
                 try {
-                    translateDiscoveredEntry(entry)
+                    translateDiscoveredEntry(plan)
                 } catch (e: Exception) {
                     val msg = e.message ?: e::class.simpleName ?: "translation error"
-                    batchFailures += "${entry.inputPath}: $msg"
-                    report("FAIL ${entry.inputPath}: $msg")
+                    batchFailures += "${plan.entry.inputPath}: $msg"
+                    report("FAIL ${plan.entry.inputPath}: $msg")
                 }
             } else {
-                translateDiscoveredEntry(entry)
+                translateDiscoveredEntry(plan)
             }
         }
         if (trackBatchPhantomFns) {

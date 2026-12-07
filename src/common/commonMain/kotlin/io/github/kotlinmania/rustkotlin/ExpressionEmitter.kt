@@ -22,6 +22,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.span
 
 internal fun KotlinJ2KEmitter.atomicRecvExpr(
     expr: Expr,
@@ -1488,6 +1489,76 @@ internal fun KotlinJ2KEmitter.renderClosureParam(
             } else {
                 hoistedDestructurings.addAll(childDestructurings)
                 destructuredPattern
+            }
+        }
+        is Pat.Struct -> {
+            val paramBaseName = if (nestedTuple) allocateTupleTemp() else "param$idx"
+            val boundParam =
+                scopeBuilder
+                    .bindLocal("_$paramBaseName", paramBaseName, pat.span(), assignCount = AssignCount.AtMostOnce)
+                    .kotlinName
+            val structTy = renderPathAsType(pat.path, selfTypeName)
+            val structSimple = structTy.simpleKotlinTypeName()
+            if (structTy.isNotEmpty() && !nestedTuple) {
+                currentTypedLocals = currentTypedLocals + (boundParam to structTy)
+            }
+            for (fp in pat.fields.toList()) {
+                val rawMember =
+                    when (val m = fp.member) {
+                        is Member.Named -> m.ident.toString().removePrefix("r#")
+                        is Member.Unnamed -> m.index.toString()
+                    }
+                val propKt = rustValueIdentToKotlin(rawMember)
+                val subPat = unwrapTransparentPat(fp.pat)
+                val fieldTy =
+                    if (structSimple.isNotEmpty()) {
+                        scopedAbiKeysForRenderedType(structSimple)
+                            .firstNotNullOfOrNull { headerContext.crateStructFieldTypes["$it.$propKt"] }
+                            ?: headerContext.crateStructFieldTypes["$structSimple.$propKt"]
+                    } else {
+                        null
+                    }
+                when (subPat) {
+                    is Pat.Wild -> Unit
+                    is Pat.Ident -> {
+                        val rawIdent = subPat.ident.toString().removePrefix("r#")
+                        if (rawIdent != "_") {
+                            val assignCnt = if (subPat.mutability != null) AssignCount.Any else AssignCount.AtMostOnce
+                            val ktLocal =
+                                scopeBuilder
+                                    .bindLocal(rawIdent, rustValueIdentToKotlin(rawIdent), subPat.ident.span(), assignCount = assignCnt)
+                                    .kotlinName
+                            if (fieldTy != null) {
+                                currentTypedLocals = currentTypedLocals + (ktLocal to fieldTy)
+                            }
+                            val kw = if (subPat.mutability != null) "var" else "val"
+                            hoistedDestructurings += "$kw $ktLocal = $boundParam.$propKt"
+                        }
+                    }
+                    else -> {
+                        val subHoisted = mutableListOf<String>()
+                        val subTarget =
+                            renderClosureParam(
+                                pat = fp.pat,
+                                idx = idx,
+                                selfTypeName = selfTypeName,
+                                nestedTuple = true,
+                                hoistedDestructurings = subHoisted,
+                                allocateTupleTemp = allocateTupleTemp,
+                            )
+                        if (subTarget.isNotEmpty()) {
+                            hoistedDestructurings += "val $subTarget = $boundParam.$propKt"
+                            hoistedDestructurings.addAll(subHoisted)
+                        }
+                    }
+                }
+            }
+            if (nestedTuple) {
+                boundParam
+            } else if (structTy.isNotEmpty()) {
+                "$boundParam: $structTy"
+            } else {
+                boundParam
             }
         }
         is Pat.Reference -> renderClosureParam(pat.pat, idx, selfTypeName, nestedTuple, hoistedDestructurings, allocateTupleTemp)
