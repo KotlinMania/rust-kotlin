@@ -350,6 +350,12 @@ internal fun KotlinJ2KEmitter.bindOrQualifyResolvedCrossSymbol(resolvedFullImpor
     val resolvedPkg = rawTarget.substringBeforeLast('.', missingDelimiterValue = "")
     val simpleName = explicitAlias ?: rawTarget.substringAfterLast('.')
     val collidedPkg = importedSimpleNameToPkg[simpleName]
+    val scopedBinding = scopeBuilder.resolveModuleBinding(simpleName)
+    val scopedBindingPkg =
+        scopedBinding
+            ?.takeIf { !it.isModuleImport && it.importedPath != null && '.' in it.importedPath }
+            ?.importedPath
+            ?.substringBeforeLast('.')
     val isDiffNonEmptyPkg = resolvedPkg.isNotEmpty() && resolvedPkg != headerContext.packageName
     return when {
         simpleName in KOTLIN_BUILTIN_QUALIFY_SIMPLE_TYPE_NAMES ->
@@ -359,6 +365,7 @@ internal fun KotlinJ2KEmitter.bindOrQualifyResolvedCrossSymbol(resolvedFullImpor
             isDeclaredTopLevelFnKotlinName(simpleName) ->
             if (isDiffNonEmptyPkg) rawTarget else simpleName
         collidedPkg != null && collidedPkg != resolvedPkg -> rawTarget
+        scopedBindingPkg != null && scopedBindingPkg != resolvedPkg -> rawTarget
         explicitAlias == null &&
             isDiffNonEmptyPkg &&
             !rawTarget.endsWith(".Result.$simpleName") &&
@@ -1135,10 +1142,18 @@ private class CrossModulePathTargetResolver(
                 (
                     firstRaw in inspector.localExternalModuleNames ||
                         (
-                            headerContext.isModuleRootSource &&
-                                nsPrefix != null &&
+                            nsPrefix != null &&
                                 firstModKt.isNotEmpty() &&
-                                headerContext.crateSubpackageRawLeafNames[childSubpkg] == firstRaw
+                                (
+                                    (headerContext.isModuleRootSource && headerContext.crateSubpackageRawLeafNames[childSubpkg] == firstRaw) ||
+                                        (
+                                            curSub.isEmpty() &&
+                                                (
+                                                    firstRaw in headerContext.crateFlatFileModules ||
+                                                        headerContext.crateSubpackageRawLeafNames[childSubpkg] == firstRaw
+                                                )
+                                        )
+                                )
                         )
                 )
         val isSelfOrRelNav =

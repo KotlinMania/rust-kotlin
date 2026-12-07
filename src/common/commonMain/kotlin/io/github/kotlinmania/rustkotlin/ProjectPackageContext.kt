@@ -1055,7 +1055,7 @@ internal fun inferKotlinPackageName(outputPath: String): String? {
     return dirPart.split('/').filter { it.isNotEmpty() }.joinToString(".")
 }
 
-public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.3.0"
+public const val DEFAULT_RUST_LANG_KOTLIN_VERSION: String = "0.3.4"
 
 public fun emittedKotlinImportsRustLang(kotlinSource: String): Boolean =
     kotlinSource.lineSequence().any { it.trimStart().startsWith("import io.github.kotlinmania.rustlang.") }
@@ -1399,21 +1399,31 @@ internal class TomlTokenLineView(
     private val significant: List<TomlLexToken> =
         tokens.filterNot { it is TomlLexToken.Whitespace || it is TomlLexToken.Newline || it is TomlLexToken.Comment }
 
-    fun sectionHeaderName(): String? {
+    fun sectionHeaderSegments(): List<String>? {
         if (significant.size < 3) return null
         if (significant.first() !is TomlLexToken.LBracket || significant.last() !is TomlLexToken.RBracket) return null
         val middle = significant.subList(1, significant.size - 1)
-        val sb = StringBuilder()
+        val out = mutableListOf<String>()
         for ((idx, tok) in middle.withIndex()) {
             if (idx % 2 == 0) {
-                val key = tok as? TomlLexToken.BareKey ?: return null
-                sb.append(key.rawText)
+                when (tok) {
+                    is TomlLexToken.BareKey -> out += tok.rawText
+                    is TomlLexToken.StringLit -> out += tok.value
+                    else -> return null
+                }
             } else {
                 if (tok !is TomlLexToken.Dot) return null
-                sb.append('.')
             }
         }
-        return sb.toString().takeIf { it.isNotEmpty() && !it.endsWith('.') }
+        return out.takeIf { it.isNotEmpty() && middle.size % 2 == 1 }
+    }
+
+    fun sectionHeaderName(): String? = sectionHeaderSegments()?.joinToString(".")
+
+    fun assignedStringValue(): String? {
+        val eqIdx = significant.indexOfFirst { it is TomlLexToken.Equals }
+        if (eqIdx < 0 || eqIdx + 1 >= significant.size) return null
+        return (significant[eqIdx + 1] as? TomlLexToken.StringLit)?.value
     }
 
     fun assignmentKey(): String? {
@@ -1552,7 +1562,7 @@ internal class TomlManifestEditor(
     }
 }
 
-private fun parseSemverComparisonKey(ver: String): List<Int>? {
+internal fun parseSemverComparisonKey(ver: String): List<Int>? {
     val clean = ver.trim()
     if (clean.isEmpty()) return null
     val core = clean.substringBefore('-')
@@ -1568,7 +1578,7 @@ private fun parseSemverComparisonKey(ver: String): List<Int>? {
     )
 }
 
-private fun isSemverOlderThan(existing: String, target: String): Boolean {
+internal fun isSemverOlderThan(existing: String, target: String): Boolean {
     if (existing == target) return false
     val existingKey = parseSemverComparisonKey(existing) ?: return false
     val targetKey = parseSemverComparisonKey(target) ?: return false
@@ -1578,12 +1588,37 @@ private fun isSemverOlderThan(existing: String, target: String): Boolean {
     return false
 }
 
-public fun ensureRustLangInLibsVersionsToml(
+public fun artifactToCatalogVersionKey(artifact: String): String {
+    val stem = artifact.trim().removeSuffix("-kotlin")
+    val parts = stem.split('-', '_').filter { it.isNotEmpty() }
+    if (parts.isEmpty()) return "dep"
+    return buildString {
+        parts.forEachIndexed { idx, part ->
+            if (idx == 0) {
+                append(part.lowercase())
+            } else {
+                append(part.lowercase().replaceFirstChar { it.uppercaseChar() })
+            }
+        }
+    }
+}
+
+public fun ensureExternalLibraryInLibsVersionsToml(
     tomlText: String,
-    commonMainBundleName: String? = null,
-    version: String = DEFAULT_RUST_LANG_KOTLIN_VERSION,
+    group: String,
+    artifact: String,
+    version: String,
+    targetBundles: List<String> = emptyList(),
+    preferredVersionKey: String? = null,
+    preferredLibKey: String? = null,
+    createMissingBundles: Set<String> = emptySet(),
 ): String {
+    val moduleCoord = "$group:$artifact"
+    val defaultVerKey = preferredVersionKey?.trim()?.takeIf { it.isNotEmpty() } ?: artifactToCatalogVersionKey(artifact)
+    val altVerKey = "${defaultVerKey}Kotlin"
+    val defaultLibKey = preferredLibKey?.trim()?.takeIf { it.isNotEmpty() } ?: artifact
     val editor = TomlManifestEditor(tomlText)
+
     var existingLibKey: String? = null
     var existingVerRef: String? = null
     editor.findSectionBounds("libraries")?.let { libBounds ->
@@ -1591,14 +1626,13 @@ public fun ensureRustLangInLibsVersionsToml(
             val view = editor.analyze(i)
             val key = view.assignmentKey() ?: continue
             val moduleVal = view.inlineStringProperty("module")
-            val containsRustLang =
-                moduleVal == "io.github.kotlinmania:rust-lang-kotlin" ||
-                    view.containsStringValue("io.github.kotlinmania:rust-lang-kotlin") ||
+            val matchesModule =
+                moduleVal == moduleCoord ||
+                    view.containsStringValue(moduleCoord) ||
                     view.tokens.any {
-                        it is TomlLexToken.StringLit &&
-                            it.value.startsWith("io.github.kotlinmania:rust-lang-kotlin:")
+                        it is TomlLexToken.StringLit && it.value.startsWith("$moduleCoord:")
                     }
-            if (containsRustLang) {
+            if (matchesModule) {
                 existingLibKey = key
                 existingVerRef = view.inlineStringProperty("version.ref")
                 break
@@ -1616,7 +1650,7 @@ public fun ensureRustLangInLibsVersionsToml(
                     versionLineIdx = i
                     break
                 }
-            } else if (k == "rustLang" || k == "rustLangKotlin") {
+            } else if (k == defaultVerKey || k == altVerKey) {
                 versionKey = k
                 versionLineIdx = i
                 break
@@ -1624,7 +1658,7 @@ public fun ensureRustLangInLibsVersionsToml(
         }
     }
     if (versionKey == null) {
-        versionKey = "rustLang"
+        versionKey = defaultVerKey
         editor.appendLineToSection("versions", """$versionKey = "$version"""")
     } else if (versionLineIdx < 0) {
         editor.appendLineToSection("versions", """$versionKey = "$version"""")
@@ -1648,37 +1682,87 @@ public fun ensureRustLangInLibsVersionsToml(
         }
     }
 
-    val libKey = existingLibKey ?: "rust-lang-kotlin"
+    val libKey = existingLibKey ?: defaultLibKey
     if (existingLibKey == null) {
         editor.appendLineToSection(
             "libraries",
-            """$libKey = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "$versionKey" }""",
+            """$libKey = { module = "$moduleCoord", version.ref = "$versionKey" }""",
         )
     }
 
-    val bundleBounds = editor.ensureSection("bundles")
-    val preferredBundle =
-        commonMainBundleName?.trim()?.takeIf { it.isNotEmpty() }
-            ?: ((bundleBounds.first + 1)..bundleBounds.last).firstNotNullOfOrNull { i ->
-                val view = editor.analyze(i)
-                if (!view.hasOpenBracketAfterEquals()) {
-                    null
-                } else {
-                    view.assignmentKey()?.takeIf { it.endsWith("-commonMain") && it != "rust-lang-commonMain" }
-                }
+    val normalizedBundles =
+        targetBundles
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    if (normalizedBundles.isNotEmpty() || createMissingBundles.isNotEmpty()) {
+        editor.ensureSection("bundles")
+        for (bundleName in normalizedBundles) {
+            val added = editor.addLibToExistingBundle(bundleName, libKey)
+            if (!added && bundleName in createMissingBundles) {
+                val curBounds = editor.findSectionBounds("bundles")!!
+                editor.lines.addAll(
+                    editor.sectionInsertIndex(curBounds),
+                    listOf("$bundleName = [", """  "$libKey",""", "]"),
+                )
             }
-
-    if (preferredBundle != null && preferredBundle != "rust-lang-commonMain") {
-        editor.addLibToExistingBundle(preferredBundle, libKey)
-    }
-    if (!editor.addLibToExistingBundle("rust-lang-commonMain", libKey)) {
-        val curBounds = editor.findSectionBounds("bundles")!!
-        editor.lines.addAll(
-            editor.sectionInsertIndex(curBounds),
-            listOf("rust-lang-commonMain = [", """  "$libKey",""", "]"),
-        )
+        }
     }
     return editor.render()
+}
+
+public fun ensureRustLangInLibsVersionsToml(
+    tomlText: String,
+    commonMainBundleName: String? = null,
+    version: String = DEFAULT_RUST_LANG_KOTLIN_VERSION,
+): String {
+    val editor = TomlManifestEditor(tomlText)
+    val preferredBundle =
+        commonMainBundleName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: editor.findSectionBounds("bundles")?.let { bundleBounds ->
+                ((bundleBounds.first + 1)..bundleBounds.last).firstNotNullOfOrNull { i ->
+                    val view = editor.analyze(i)
+                    if (!view.hasOpenBracketAfterEquals()) {
+                        null
+                    } else {
+                        view.assignmentKey()?.takeIf { it.endsWith("-commonMain") && it != "rust-lang-commonMain" }
+                    }
+                }
+            }
+    val targetBundles =
+        buildList {
+            if (preferredBundle != null && preferredBundle != "rust-lang-commonMain") {
+                add(preferredBundle)
+            }
+            add("rust-lang-commonMain")
+        }
+    return ensureExternalLibraryInLibsVersionsToml(
+        tomlText = tomlText,
+        group = "io.github.kotlinmania",
+        artifact = "rust-lang-kotlin",
+        version = version,
+        targetBundles = targetBundles,
+        preferredVersionKey = "rustLang",
+        preferredLibKey = "rust-lang-kotlin",
+        createMissingBundles = setOf("rust-lang-commonMain"),
+    )
+}
+
+internal fun readGradleBundleConfig(propsText: String?): Pair<String?, String?> {
+    if (propsText == null) return null to null
+    var mainBundle: String? = null
+    var testBundle: String? = null
+    for (rawLine in propsText.lineSequence()) {
+        val trimmed = rawLine.trim()
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || '=' !in trimmed) continue
+        val key = trimmed.substringBefore('=').trim()
+        val value = trimmed.substringAfter('=').trim().takeIf { it.isNotEmpty() }
+        when (key) {
+            "project.dependencies.commonMainBundle" -> mainBundle = value
+            "project.dependencies.commonTestBundle" -> testBundle = value
+        }
+    }
+    return mainBundle to testBundle
 }
 
 public fun isManualProtectedContent(content: String): Boolean =
@@ -1711,6 +1795,118 @@ public fun synchronizeRustLangProjectCatalog(
     val updatedToml = ensureRustLangInLibsVersionsToml(existingToml, commonMainBundleName = targetBundle)
     if (updatedToml == existingToml) return false
     writeToml(updatedToml)
+    return true
+}
+
+public fun synchronizeProjectExternalCatalog(
+    projectNamespace: String?,
+    existingToml: String,
+    existingProps: String?,
+    mainArtifacts: List<DiscoveredKotlinCrateArtifact>,
+    testArtifacts: List<DiscoveredKotlinCrateArtifact>,
+    canUpdateProps: Boolean = true,
+    writeProps: (String) -> Unit,
+    writeToml: (String) -> Unit,
+): Boolean {
+    val cleanProjNs = projectNamespace?.trim()?.removeSuffix(".")
+    var propsText = existingProps
+    val importsRustLang =
+        (mainArtifacts + testArtifacts).any { it.artifact == "rust-lang-kotlin" } &&
+            !isRustLangSelfProject(projectNamespace, existingProps)
+    var mainBundleFromProps: String? = null
+    if (importsRustLang && canUpdateProps && propsText != null && !isManualProtectedContent(propsText)) {
+        val (updatedProps, bundleName) = ensureRustLangInGradleProperties(propsText)
+        mainBundleFromProps = bundleName
+        if (updatedProps != propsText) {
+            propsText = updatedProps
+            writeProps(updatedProps)
+        }
+    }
+    if (isManualProtectedContent(existingToml)) return false
+
+    val (configuredMainBundle, configuredTestBundle) = readGradleBundleConfig(propsText)
+    val initialEditor = TomlManifestEditor(existingToml)
+    val detectedMainBundle =
+        mainBundleFromProps
+            ?: configuredMainBundle
+            ?: initialEditor.findSectionBounds("bundles")?.let { bounds ->
+                ((bounds.first + 1)..bounds.last).firstNotNullOfOrNull { i ->
+                    val view = initialEditor.analyze(i)
+                    if (!view.hasOpenBracketAfterEquals()) {
+                        null
+                    } else {
+                        view.assignmentKey()?.takeIf { it.endsWith("-commonMain") && it != "rust-lang-commonMain" }
+                    }
+                }
+            }
+    val detectedTestBundle =
+        configuredTestBundle
+            ?: initialEditor.findSectionBounds("bundles")?.let { bounds ->
+                ((bounds.first + 1)..bounds.last).firstNotNullOfOrNull { i ->
+                    val view = initialEditor.analyze(i)
+                    if (!view.hasOpenBracketAfterEquals()) {
+                        null
+                    } else {
+                        view.assignmentKey()?.takeIf { it.endsWith("-commonTest") }
+                    }
+                }
+            }
+
+    var currentToml = existingToml
+    val orderedMain = mainArtifacts.distinctBy { "${it.group}:${it.artifact}" }.sortedBy { it.artifact }
+    val orderedTest = testArtifacts.distinctBy { "${it.group}:${it.artifact}" }.sortedBy { it.artifact }
+    val mainCoords = orderedMain.mapTo(hashSetOf()) { "${it.group}:${it.artifact}" }
+
+    fun isSelfArtifact(art: DiscoveredKotlinCrateArtifact): Boolean =
+        (cleanProjNs != null && (art.namespace == cleanProjNs || cleanProjNs.startsWith("${art.namespace}."))) ||
+            (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, propsText))
+
+    for (art in orderedMain) {
+        if (isSelfArtifact(art)) continue
+        currentToml =
+            if (art.artifact == "rust-lang-kotlin") {
+                ensureRustLangInLibsVersionsToml(
+                    tomlText = currentToml,
+                    commonMainBundleName = detectedMainBundle,
+                    version = art.version,
+                )
+            } else {
+                val bundles = listOfNotNull(detectedMainBundle)
+                ensureExternalLibraryInLibsVersionsToml(
+                    tomlText = currentToml,
+                    group = art.group,
+                    artifact = art.artifact,
+                    version = art.version,
+                    targetBundles = bundles,
+                    createMissingBundles = bundles.toSet(),
+                )
+            }
+    }
+    for (art in orderedTest) {
+        if (isSelfArtifact(art)) continue
+        val coord = "${art.group}:${art.artifact}"
+        if (coord in mainCoords) continue
+        val bundles = listOfNotNull(detectedTestBundle)
+        currentToml =
+            if (art.artifact == "rust-lang-kotlin" && bundles.isEmpty()) {
+                ensureRustLangInLibsVersionsToml(
+                    tomlText = currentToml,
+                    commonMainBundleName = detectedMainBundle,
+                    version = art.version,
+                )
+            } else {
+                ensureExternalLibraryInLibsVersionsToml(
+                    tomlText = currentToml,
+                    group = art.group,
+                    artifact = art.artifact,
+                    version = art.version,
+                    targetBundles = bundles,
+                    createMissingBundles = bundles.toSet(),
+                )
+            }
+    }
+    if (currentToml == existingToml) return false
+    writeToml(currentToml)
     return true
 }
 

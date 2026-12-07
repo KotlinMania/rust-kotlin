@@ -193,6 +193,7 @@ internal class KotlinJ2KEmitter(
     internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
+    internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
     internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
     internal val unavailableExternalCrates = linkedSetOf<String>()
@@ -466,6 +467,7 @@ internal class KotlinJ2KEmitter(
         child.samePackageUseRenames.putAll(samePackageUseRenames)
         val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
         extraTypePathImports.addAll(child.extraTypePathImports)
+        hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
         for ((k, v) in child.importedSimpleNameToPkg) {
             if (k !in importedSimpleNameToPkg) importedSimpleNameToPkg[k] = v
         }
@@ -1238,7 +1240,7 @@ private class KotlinFileImportSynthesizer(
 
         val seenImportedSimpleNames = hashSetOf<String>()
         val importLines =
-            (useImportLines + extraImports)
+            (useImportLines + emitter.hoistedLocalUseImports + extraImports)
                 .map(String::trim)
                 .filter(String::isNotEmpty)
                 .distinct()
@@ -1358,6 +1360,7 @@ private class KotlinFileImportSynthesizer(
                                 bodyTokens.hasIdent("nullMut")
                         "constPtrIdent" -> bodyTokens.hasIdent("ConstPtr") || bodyTokens.hasIdent("asPtr")
                         "asciiCharIdent" -> bodyTokens.hasIdent("AsciiChar")
+                        "formatterIdent" -> bodyTokens.hasIdent("StringBuilder") || bodyTokens.hasIdent("Formatter")
                         else -> false
                     }
                 if (active) {

@@ -750,9 +750,9 @@ class CoreIntrinsicLoweringTest {
               "km-io",
             ]
             """.trimIndent() + "\n"
-        assertEquals("0.3.0", DEFAULT_RUST_LANG_KOTLIN_VERSION)
+        assertEquals("0.3.4", DEFAULT_RUST_LANG_KOTLIN_VERSION)
         val updated = ensureRustLangInLibsVersionsToml(initialToml, commonMainBundleName = "demo-commonMain")
-        assertContains(updated, """rustLang = "0.3.0"""")
+        assertContains(updated, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
         assertContains(updated, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updated, "demo-commonMain = [\n  \"km-io\",\n  \"rust-lang-kotlin\",\n]")
         assertContains(updated, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
@@ -772,13 +772,13 @@ class CoreIntrinsicLoweringTest {
             rust-lang-commonMain = ["rust-lang-kotlin"]
             """.trimIndent() + "\n"
         val upgradedFrom020 = ensureRustLangInLibsVersionsToml(staleToml, commonMainBundleName = "demo-commonMain")
-        assertContains(upgradedFrom020, """rustLang = "0.3.0" # pin comment""")
+        assertContains(upgradedFrom020, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION" # pin comment""")
         assertFalse(upgradedFrom020.contains("0.2.0"))
         assertEquals(upgradedFrom020, ensureRustLangInLibsVersionsToml(upgradedFrom020, commonMainBundleName = "demo-commonMain"))
 
         val veryOldToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.1.4"""")
         val upgradedFrom014 = ensureRustLangInLibsVersionsToml(veryOldToml, commonMainBundleName = "demo-commonMain")
-        assertContains(upgradedFrom014, """rustLang = "0.3.0" # pin comment""")
+        assertContains(upgradedFrom014, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION" # pin comment""")
 
         val newerToml = staleToml.replace("""rustLang = "0.2.0"""", """rustLang = "0.4.0"""")
         assertEquals(newerToml, ensureRustLangInLibsVersionsToml(newerToml, commonMainBundleName = "demo-commonMain"))

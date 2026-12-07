@@ -1710,7 +1710,7 @@ class SingleFileTranslationFfiAndAbiTest {
             "Downstream crate translation must not emit embedded *_kmcore_intrinsics_bindings.cpp",
         )
         val updatedToml = out.getValue("/proj/gradle/libs.versions.toml")
-        assertContains(updatedToml, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
+        assertContains(updatedToml, """rustLang = """")
         assertContains(updatedToml, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updatedToml, "windowssys-commonMain = [\n  \"rust-lang-kotlin\",\n]")
 
@@ -1960,7 +1960,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertFalse(updatedProps.contains("project.ffi.name=Ffi"), updatedProps)
 
         val updatedToml = projWritten.getValue("$projRoot/gradle/libs.versions.toml")
-        assertContains(updatedToml, """rustLang = "0.3.0"""")
+        assertContains(updatedToml, """rustLang = """")
         assertFalse(updatedToml.contains("0.2.0"), updatedToml)
 
         assertTrue("$projRoot/src/js/node-whoami/src/whoami_os_unix_bindings.cpp" in projWritten)

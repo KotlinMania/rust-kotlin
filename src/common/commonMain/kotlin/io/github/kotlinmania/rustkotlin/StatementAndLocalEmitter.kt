@@ -378,6 +378,16 @@ private class BlockEmissionScope(
                         }
                     if (localEnumOwners.isNotEmpty()) {
                         emitter.activeBlockEnumGlobOwners = emitter.activeBlockEnumGlobOwners + localEnumOwners
+                    } else {
+                        val renderedLocalUse = emitter.renderItemUse(stmtItem, indent = "")
+                        if (renderedLocalUse.isNotBlank()) {
+                            for (impLine in renderedLocalUse.lines()) {
+                                val trimmed = impLine.trim()
+                                if (trimmed.isNotEmpty()) {
+                                    emitter.hoistedLocalUseImports += trimmed
+                                }
+                            }
+                        }
                     }
                 }
                 is Item.ItemType -> {

@@ -774,7 +774,10 @@ private class CliArtifactWriter(
     private val exists: (String) -> Boolean,
     private val report: (String) -> Unit,
 ) {
-    private val rustLangImportingProjectRoots = linkedSetOf<String>()
+    private val availableExternalArtifactsByNamespace = linkedMapOf<String, DiscoveredKotlinCrateArtifact>()
+    private val importedExternalMainByProjectRoot = linkedMapOf<String, LinkedHashMap<String, DiscoveredKotlinCrateArtifact>>()
+    private val importedExternalTestByProjectRoot = linkedMapOf<String, LinkedHashMap<String, DiscoveredKotlinCrateArtifact>>()
+    private val discoveredMissingCargoDeps = linkedMapOf<String, CargoDependencySpec>()
     private val ffiEmittingProjectRoots = linkedMapOf<String, String?>()
     private val preExistingNapiDistPaths = linkedMapOf<String, Boolean>()
     private val writtenBatchNapiDistPaths = hashSetOf<String>()
@@ -787,6 +790,77 @@ private class CliArtifactWriter(
         val moduleEntryPath: String,
         val moduleEntryRelSource: String,
     )
+
+    fun registerCargoDiscovery(discovery: CargoDependencyDiscoveryResult) {
+        for ((ns, art) in discovery.allAvailableByNamespace) {
+            availableExternalArtifactsByNamespace[ns] = art
+        }
+        for (art in discovery.resolvedCrates.values) {
+            availableExternalArtifactsByNamespace[art.namespace] = art
+        }
+        for (missing in discovery.missingCargoDeps) {
+            discoveredMissingCargoDeps.putIfAbsentCompat(missing.packageName, missing)
+        }
+    }
+
+    private fun isTestSourceKotlinPath(path: String): Boolean {
+        val norm = path.replace('\\', '/')
+        return "/commonTest/" in norm ||
+            "/jvmTest/" in norm ||
+            "/macosTest/" in norm ||
+            "/androidTest/" in norm ||
+            "/jsTest/" in norm ||
+            "/nativeTest/" in norm ||
+            "/posixTest/" in norm ||
+            norm.startsWith("src/common/commonTest/") ||
+            norm.startsWith("src/commonTest/")
+    }
+
+    private fun resolveRustLangArtifact(): DiscoveredKotlinCrateArtifact {
+        val discovered =
+            availableExternalArtifactsByNamespace.values.firstOrNull { it.artifact == "rust-lang-kotlin" }
+        return discovered
+            ?: DiscoveredKotlinCrateArtifact(
+                crateKey = "rust_lang",
+                group = "io.github.kotlinmania",
+                artifact = "rust-lang-kotlin",
+                version = DEFAULT_RUST_LANG_KOTLIN_VERSION,
+                namespace = "io.github.kotlinmania.rustlang",
+            )
+    }
+
+    private fun recordImportedExternalArtifacts(
+        projRoot: String,
+        isTestSource: Boolean,
+        kotlinSource: String,
+    ) {
+        val targetMap =
+            if (isTestSource) {
+                importedExternalTestByProjectRoot.getOrPut(projRoot) { linkedMapOf() }
+            } else {
+                importedExternalMainByProjectRoot.getOrPut(projRoot) { linkedMapOf() }
+            }
+        val sortedNamespaces =
+            availableExternalArtifactsByNamespace.entries.sortedByDescending { it.key.length }
+        for (rawLine in kotlinSource.lineSequence()) {
+            val trimmed = rawLine.trimStart()
+            if (!trimmed.startsWith("import ")) continue
+            val importedTarget = trimmed.removePrefix("import ").substringBefore(" as ").trim()
+            if (importedTarget.startsWith("io.github.kotlinmania.rustlang.")) {
+                val rustLang = resolveRustLangArtifact()
+                targetMap["${rustLang.group}:${rustLang.artifact}"] = rustLang
+                continue
+            }
+            val matched =
+                sortedNamespaces
+                    .firstOrNull { (ns, _) ->
+                        importedTarget == ns || importedTarget.startsWith("$ns.")
+                    }?.value
+            if (matched != null) {
+                targetMap["${matched.group}:${matched.artifact}"] = matched
+            }
+        }
+    }
 
     fun isManualProtected(path: String): Boolean {
         val existing = readExistingOrNull(path) ?: return false
@@ -837,13 +911,16 @@ private class CliArtifactWriter(
                 val projRoot =
                     extractProjectRootPrefixFromKotlinPath(targetOut)
                         ?: resolveAncestorKmpProjectRootPrefix(parsed.outputTarget ?: targetOut, readExistingOrNull)
-                val importsRustLang =
-                    (wrote && emittedKotlinImportsRustLang(text)) ||
-                        companionFiles.any {
-                            it.kind is CompanionInteropKind.CommonKotlinSupport && emittedKotlinImportsRustLang(it.content)
+                if (projRoot != null) {
+                    val isTestTarget = isTestSourceKotlinPath(targetOut)
+                    if (wrote) {
+                        recordImportedExternalArtifacts(projRoot, isTestTarget, text)
+                    }
+                    for (companion in companionFiles) {
+                        if (companion.kind is CompanionInteropKind.CommonKotlinSupport) {
+                            recordImportedExternalArtifacts(projRoot, isTestTarget, companion.content)
                         }
-                if (importsRustLang && projRoot != null) {
-                    rustLangImportingProjectRoots += projRoot
+                    }
                 }
                 if (companionFiles.any(CompanionInteropFile::isFfiChannelArtifact) &&
                     projRoot != null &&
@@ -957,22 +1034,49 @@ private class CliArtifactWriter(
                 report("ffi -> $propsPath")
             }
         }
-        for (projRootPrefix in rustLangImportingProjectRoots) {
+        val allSyncedProjectRoots =
+            (importedExternalMainByProjectRoot.keys + importedExternalTestByProjectRoot.keys).distinct()
+        for (projRootPrefix in allSyncedProjectRoots) {
             val catalogPath = "${projRootPrefix}gradle/libs.versions.toml"
             val existingToml = readExistingOrNull(catalogPath) ?: continue
             val propsPath = "${projRootPrefix}gradle.properties"
+            val mainArts = importedExternalMainByProjectRoot[projRootPrefix]?.values?.toList().orEmpty()
+            val testArts = importedExternalTestByProjectRoot[projRootPrefix]?.values?.toList().orEmpty()
             val updated =
-                synchronizeRustLangProjectCatalog(
+                synchronizeProjectExternalCatalog(
                     projectNamespace = projectNamespace,
                     existingToml = existingToml,
                     existingProps = readExistingOrNull(propsPath),
+                    mainArtifacts = mainArts,
+                    testArtifacts = testArts,
                     writeProps = { writeForce(propsPath, it) },
                     writeToml = { writeForce(catalogPath, it) },
                 )
             if (updated && !parsed.quiet) {
-                report("rust-lang-kotlin -> $catalogPath")
+                val syncedNames =
+                    (mainArts + testArts)
+                        .map { it.artifact }
+                        .distinct()
+                        .sorted()
+                        .joinToString(", ")
+                report("deps [$syncedNames] -> $catalogPath")
             }
         }
+        if (!parsed.quiet && discoveredMissingCargoDeps.isNotEmpty()) {
+            for (missing in discoveredMissingCargoDeps.values.sortedBy { it.packageName }) {
+                val flatKey = rustModuleIdentToKotlin(missing.rustAlias)
+                report(
+                    "note: unseeded Cargo dependency '${missing.packageName}' " +
+                        "(emitted io.github.kotlinmania.$flatKey.* imports; seed ${missing.packageName}-kotlin to sync libs.versions.toml)",
+                )
+            }
+        }
+    }
+}
+
+private fun <K, V> MutableMap<K, V>.putIfAbsentCompat(key: K, value: V) {
+    if (key !in this) {
+        this[key] = value
     }
 }
 
@@ -1454,10 +1558,17 @@ private fun executeTranslate(
                 else -> null
             }
 
+        val cargoDiscovery =
+            discoverCargoDependenciesFromDisk(
+                anchorPath = metadataRoot ?: entry.inputPath,
+            )
+        artifactWriter.registerCargoDiscovery(cargoDiscovery)
+        val mergedCrateNamespaces = cargoDiscovery.crateNamespaces + inferredHeader.crateNamespaces
+
         val externalCrateMeta =
             discoverExternalCrateAbiFromDisk(
                 anchorPath = metadataRoot ?: entry.inputPath,
-                crateNamespaces = inferredHeader.crateNamespaces,
+                crateNamespaces = mergedCrateNamespaces,
             )
 
         val headerContext =
@@ -1467,7 +1578,7 @@ private fun executeTranslate(
                 packageName = finalPackage,
                 projectGroup = finalGroup,
                 projectNamespace = finalNamespace,
-                crateNamespaces = inferredHeader.crateNamespaces,
+                crateNamespaces = mergedCrateNamespaces,
                 projectFfiName = inferredHeader.projectFfiName,
                 portLintDirective = entryDirective,
                 crateMacroSources = inferredHeader.crateMacroSources,

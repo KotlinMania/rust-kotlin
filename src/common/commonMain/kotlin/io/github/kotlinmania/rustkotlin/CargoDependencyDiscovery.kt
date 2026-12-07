@@ -1,0 +1,507 @@
+package io.github.kotlinmania.rustkotlin
+
+import io.github.kotlinmania.io.files.SystemFileSystem
+import io.github.kotlinmania.io.files.Path as KmPath
+
+public enum class CargoDepSection {
+    MAIN,
+    DEV,
+    BUILD,
+    WORKSPACE,
+}
+
+public data class CargoDependencySpec(
+    val rustAlias: String,
+    val packageName: String,
+    val section: CargoDepSection,
+    val isLocalPathDep: Boolean = false,
+)
+
+public data class CargoManifestInfo(
+    val packageName: String? = null,
+    val dependencies: List<CargoDependencySpec> = emptyList(),
+    val workspaceMemberPaths: List<String> = emptyList(),
+)
+
+public data class DiscoveredKotlinCrateArtifact(
+    val crateKey: String,
+    val group: String,
+    val artifact: String,
+    val version: String,
+    val namespace: String,
+    val repoRoot: String? = null,
+)
+
+public data class CargoDependencyDiscoveryResult(
+    val resolvedCrates: Map<String, DiscoveredKotlinCrateArtifact> = emptyMap(),
+    val crateNamespaces: Map<String, String> = emptyMap(),
+    val missingCargoDeps: List<CargoDependencySpec> = emptyList(),
+    val allAvailableByNamespace: Map<String, DiscoveredKotlinCrateArtifact> = emptyMap(),
+)
+
+public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
+    var packageName: String? = null
+    val workspaceMembers = linkedSetOf<String>()
+    val depsByAlias = linkedMapOf<String, CargoDependencySpec>()
+    var currentSection: List<String> = emptyList()
+    var inWorkspaceMembersArray = false
+
+    fun depSectionFor(name: String): CargoDepSection? =
+        when (name) {
+            "dependencies" -> CargoDepSection.MAIN
+            "dev-dependencies" -> CargoDepSection.DEV
+            "build-dependencies" -> CargoDepSection.BUILD
+            else -> null
+        }
+
+    fun recordDep(
+        rawAlias: String,
+        rawPkg: String?,
+        section: CargoDepSection,
+        isPathDep: Boolean,
+    ) {
+        val cleanAlias = rawAlias.trim().replace('-', '_')
+        if (cleanAlias.isEmpty()) return
+        val pkgName = rawPkg?.trim()?.takeIf { it.isNotEmpty() } ?: rawAlias.trim()
+        val existing = depsByAlias[cleanAlias]
+        if (existing == null) {
+            depsByAlias[cleanAlias] =
+                CargoDependencySpec(
+                    rustAlias = cleanAlias,
+                    packageName = pkgName,
+                    section = section,
+                    isLocalPathDep = isPathDep,
+                )
+        } else {
+            val mergedSection =
+                if (existing.section == CargoDepSection.MAIN || section == CargoDepSection.MAIN) {
+                    CargoDepSection.MAIN
+                } else {
+                    existing.section
+                }
+            val mergedPkg = if (rawPkg != null) pkgName else existing.packageName
+            depsByAlias[cleanAlias] =
+                existing.copy(
+                    packageName = mergedPkg,
+                    section = mergedSection,
+                    isLocalPathDep = existing.isLocalPathDep || isPathDep,
+                )
+        }
+    }
+
+    fun resolveDirectSection(segs: List<String>): CargoDepSection? =
+        when {
+            segs.size == 1 -> depSectionFor(segs[0])
+            segs == listOf("workspace", "dependencies") -> CargoDepSection.WORKSPACE
+            segs.size == 3 && segs[0] == "target" -> depSectionFor(segs[2])
+            else -> null
+        }
+
+    fun resolveSubtableDep(segs: List<String>): Pair<CargoDepSection, String>? =
+        when {
+            segs.size == 2 && depSectionFor(segs[0]) != null -> depSectionFor(segs[0])!! to segs[1]
+            segs.size == 3 && segs[0] == "workspace" && segs[1] == "dependencies" -> CargoDepSection.WORKSPACE to segs[2]
+            segs.size == 4 && segs[0] == "target" && depSectionFor(segs[2]) != null -> depSectionFor(segs[2])!! to segs[3]
+            else -> null
+        }
+
+    for (rawLine in cargoTomlText.lineSequence()) {
+        val view = TomlTokenizer.analyzeLine(rawLine)
+        val headerSegs = view.sectionHeaderSegments()
+        if (headerSegs != null) {
+            currentSection = headerSegs
+            inWorkspaceMembersArray = false
+            resolveSubtableDep(headerSegs)?.let { (sec, alias) ->
+                recordDep(alias, rawPkg = null, section = sec, isPathDep = false)
+            }
+            continue
+        }
+        if (inWorkspaceMembersArray) {
+            for (tok in view.tokens) {
+                if (tok is TomlLexToken.StringLit && tok.value.isNotBlank()) {
+                    workspaceMembers += tok.value
+                }
+            }
+            if (view.lastCloseBracketToken() != null) {
+                inWorkspaceMembersArray = false
+            }
+            continue
+        }
+        val key = view.assignmentKey() ?: continue
+        if (currentSection == listOf("package") && key == "name") {
+            val valStr = view.assignedStringValue()
+            if (valStr != null) packageName = valStr
+            continue
+        }
+        if (currentSection == listOf("workspace") && key == "members" && view.hasOpenBracketAfterEquals()) {
+            val eqIdx = view.tokens.indexOfFirst { it is TomlLexToken.Equals }
+            if (eqIdx >= 0) {
+                for (tok in view.tokens.drop(eqIdx + 1)) {
+                    if (tok is TomlLexToken.StringLit && tok.value.isNotBlank()) {
+                        workspaceMembers += tok.value
+                    }
+                }
+            }
+            if (view.lastCloseBracketToken() == null) {
+                inWorkspaceMembersArray = true
+            }
+            continue
+        }
+        val directSec = resolveDirectSection(currentSection)
+        if (directSec != null) {
+            val aliasPart = key.substringBefore('.')
+            val propPart = if ('.' in key) key.substringAfter('.') else null
+            val pkgOverride =
+                if (propPart == "package") {
+                    view.assignedStringValue()
+                } else {
+                    view.inlineStringProperty("package")
+                }
+            val isPathDep = propPart == "path" || view.inlineStringProperty("path") != null
+            recordDep(aliasPart, pkgOverride, directSec, isPathDep)
+            continue
+        }
+        val subtable = resolveSubtableDep(currentSection)
+        if (subtable != null) {
+            val (sec, alias) = subtable
+            val pkgOverride = if (key == "package") view.assignedStringValue() else null
+            val isPathDep = key == "path"
+            if (pkgOverride != null || isPathDep) {
+                recordDep(alias, pkgOverride, sec, isPathDep)
+            }
+        }
+    }
+
+    return CargoManifestInfo(
+        packageName = packageName,
+        dependencies = depsByAlias.values.toList(),
+        workspaceMemberPaths = workspaceMembers.toList(),
+    )
+}
+
+public fun parseCargoTomlDependencies(cargoTomlText: String): List<CargoDependencySpec> =
+    parseCargoTomlManifest(cargoTomlText).dependencies
+
+private fun extractXmlTagValue(xml: String, tag: String): String? {
+    val open = "<$tag>"
+    val close = "</$tag>"
+    val start = xml.indexOf(open)
+    if (start < 0) return null
+    val end = xml.indexOf(close, start + open.length)
+    if (end < 0) return null
+    return xml.substring(start + open.length, end).trim().takeIf { it.isNotEmpty() }
+}
+
+private fun extractAllXmlTagValues(xml: String, tag: String): List<String> {
+    val open = "<$tag>"
+    val close = "</$tag>"
+    val out = mutableListOf<String>()
+    var idx = 0
+    while (idx < xml.length) {
+        val start = xml.indexOf(open, idx)
+        if (start < 0) break
+        val end = xml.indexOf(close, start + open.length)
+        if (end < 0) break
+        xml
+            .substring(start + open.length, end)
+            .trim()
+            .takeIf { it.isNotEmpty() }
+            ?.let { out += it }
+        idx = end + close.length
+    }
+    return out
+}
+
+internal fun parseMavenMetadataLocalVersion(xmlText: String): String? {
+    extractXmlTagValue(xmlText, "release")?.let { return it }
+    extractXmlTagValue(xmlText, "latest")?.let { return it }
+    val versions = extractAllXmlTagValues(xmlText, "version")
+    if (versions.isEmpty()) return null
+    return versions.reduce { best, cand ->
+        if (isSemverOlderThan(best, cand)) cand else best
+    }
+}
+
+private fun parseGradlePropertyValue(propsText: String, targetKey: String): String? {
+    for (rawLine in propsText.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#") || '=' !in line) continue
+        if (line.substringBefore('=').trim() == targetKey) {
+            return line.substringAfter('=').trim().takeIf { it.isNotEmpty() }
+        }
+    }
+    return null
+}
+
+private fun candidateLookupKeysForStem(rawStem: String): List<String> {
+    val clean = rawStem.trim().removeSuffix("-kotlin").removeSuffix("_kotlin")
+    if (clean.isEmpty()) return emptyList()
+    val snake = clean.replace('-', '_').lowercase()
+    val flat = rustModuleIdentToKotlin(snake)
+    return listOf(snake, flat, clean.lowercase()).distinct()
+}
+
+internal fun resolveDefaultMavenKotlinmaniaDir(explicitDir: String? = null): KmPath? {
+    if (!explicitDir.isNullOrBlank()) {
+        val p = KmPath(explicitDir)
+        return p.takeIf(::isKmDirectory)
+    }
+    val home =
+        readPlatformEnvironmentVariable("HOME")
+            ?: readPlatformEnvironmentVariable("USERPROFILE")
+            ?: return null
+    val candidate = KmPath(home, ".m2/repository/io/github/kotlinmania")
+    return candidate.takeIf(::isKmDirectory)
+}
+
+private val cargoDiscoveryCache = linkedMapOf<String, CargoDependencyDiscoveryResult>()
+
+internal fun clearCargoDiscoveryCache() {
+    cargoDiscoveryCache.clear()
+}
+
+internal fun discoverWorkspaceAndMavenKotlinCrates(
+    workspaceRoot: KmPath?,
+    mavenKotlinmaniaDir: KmPath?,
+): Pair<Map<String, DiscoveredKotlinCrateArtifact>, Map<String, DiscoveredKotlinCrateArtifact>> {
+    val byKey = linkedMapOf<String, DiscoveredKotlinCrateArtifact>()
+    val byNamespace = linkedMapOf<String, DiscoveredKotlinCrateArtifact>()
+
+    fun register(artifact: DiscoveredKotlinCrateArtifact, extraStems: List<String> = emptyList()) {
+        val existingNs = byNamespace[artifact.namespace]
+        val merged =
+            if (existingNs != null) {
+                val chosenVersion =
+                    if (isSemverOlderThan(existingNs.version, artifact.version)) artifact.version else existingNs.version
+                existingNs.copy(
+                    version = chosenVersion,
+                    repoRoot = existingNs.repoRoot ?: artifact.repoRoot,
+                )
+            } else {
+                artifact
+            }
+        byNamespace[merged.namespace] = merged
+        val stems =
+            buildList {
+                add(merged.crateKey)
+                add(merged.artifact)
+                add(merged.namespace.substringAfterLast('.'))
+                addAll(extraStems)
+            }
+        for (stem in stems) {
+            for (k in candidateLookupKeysForStem(stem)) {
+                val prev = byKey[k]
+                if (prev == null || (prev.repoRoot == null && merged.repoRoot != null) || isSemverOlderThan(prev.version, merged.version)) {
+                    byKey[k] = merged
+                }
+            }
+        }
+    }
+
+    if (workspaceRoot != null && isKmDirectory(workspaceRoot)) {
+        for (dir in SystemFileSystem.list(workspaceRoot).sortedBy { it.name }) {
+            if (!isKmDirectory(dir) || !dir.name.endsWith("-kotlin")) continue
+            val gradlePropsPath = KmPath(dir, "gradle.properties").takeIf(::isKmRegularFile)
+            val rkPropsPath = KmPath(dir, "rustkotlin.properties").takeIf(::isKmRegularFile)
+            val gradlePropsText = gradlePropsPath?.let(::readKmFileText)
+            val rkPropsText = rkPropsPath?.let(::readKmFileText)
+            val parsedProps =
+                when {
+                    rkPropsText != null && gradlePropsText != null -> {
+                        val base = parseRustKotlinProperties(gradlePropsText)
+                        val over = parseRustKotlinProperties(rkPropsText)
+                        base.copy(
+                            projectGroup = over.projectGroup ?: base.projectGroup,
+                            projectName = over.projectName ?: base.projectName,
+                            projectNamespace = over.projectNamespace ?: base.projectNamespace,
+                        )
+                    }
+                    rkPropsText != null -> parseRustKotlinProperties(rkPropsText)
+                    gradlePropsText != null -> parseRustKotlinProperties(gradlePropsText)
+                    else -> null
+                }
+            val group = parsedProps?.projectGroup?.trim()?.takeIf { it.isNotEmpty() } ?: "io.github.kotlinmania"
+            val artifactName = parsedProps?.projectName?.trim()?.takeIf { it.isNotEmpty() } ?: dir.name
+            val stem = artifactName.removeSuffix("-kotlin")
+            val crateKey = stem.replace('-', '_').lowercase()
+            val namespace =
+                parsedProps
+                    ?.projectNamespace
+                    ?.trim()
+                    ?.removeSuffix(".")
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: "$group.${rustModuleIdentToKotlin(crateKey)}"
+            val version =
+                gradlePropsText?.let { parseGradlePropertyValue(it, "project.version") }
+                    ?: rkPropsText?.let { parseGradlePropertyValue(it, "project.version") }
+                    ?: "0.1.0"
+            register(
+                DiscoveredKotlinCrateArtifact(
+                    crateKey = crateKey,
+                    group = group,
+                    artifact = artifactName,
+                    version = version,
+                    namespace = namespace,
+                    repoRoot = dir.toString().replace('\\', '/'),
+                ),
+                extraStems = listOf(dir.name),
+            )
+        }
+    }
+
+    if (mavenKotlinmaniaDir != null && isKmDirectory(mavenKotlinmaniaDir)) {
+        for (entry in SystemFileSystem.list(mavenKotlinmaniaDir).sortedBy { it.name }) {
+            if (!isKmDirectory(entry) || !entry.name.endsWith("-kotlin")) continue
+            val artifactName = entry.name
+            val metaFile = KmPath(entry, "maven-metadata-local.xml").takeIf(::isKmRegularFile)
+            val version =
+                metaFile?.let { parseMavenMetadataLocalVersion(readKmFileText(it)) }
+                    ?: SystemFileSystem
+                        .list(entry)
+                        .filter(::isKmDirectory)
+                        .map { it.name }
+                        .filter { parseSemverComparisonKey(it) != null }
+                        .reduceOrNull { best, cand -> if (isSemverOlderThan(best, cand)) cand else best }
+                    ?: continue
+            val stem = artifactName.removeSuffix("-kotlin")
+            val crateKey = stem.replace('-', '_').lowercase()
+            val existingForKey = byKey[crateKey] ?: byKey[rustModuleIdentToKotlin(crateKey)]
+            val namespace = existingForKey?.namespace ?: "io.github.kotlinmania.${rustModuleIdentToKotlin(crateKey)}"
+            register(
+                DiscoveredKotlinCrateArtifact(
+                    crateKey = crateKey,
+                    group = existingForKey?.group ?: "io.github.kotlinmania",
+                    artifact = artifactName,
+                    version = version,
+                    namespace = namespace,
+                    repoRoot = existingForKey?.repoRoot,
+                ),
+            )
+        }
+    }
+
+    return byKey to byNamespace
+}
+
+public fun discoverCargoDependenciesFromDisk(
+    anchorPath: String?,
+    extraWorkspaceRoot: String? = null,
+    mavenLocalRepoDir: String? = null,
+): CargoDependencyDiscoveryResult {
+    if (anchorPath.isNullOrBlank()) return CargoDependencyDiscoveryResult()
+    val startDir = KmPathFileTreeNavigator.startingDirectory(KmPath(anchorPath)) ?: return CargoDependencyDiscoveryResult()
+
+    var currentAnchorRepo: KmPath? = null
+    var workspaceRoot: KmPath? = extraWorkspaceRoot?.takeIf { it.isNotBlank() }?.let(::KmPath)?.takeIf(::isKmDirectory)
+    val cargoTomlPaths = linkedSetOf<KmPath>()
+    var cur: KmPath? = startDir
+    var depth = 0
+    while (cur != null && depth < 24) {
+        KmPath(cur, "Cargo.toml").takeIf(::isKmRegularFile)?.let { cargoTomlPaths += it }
+        val hasRepoMarker =
+            isKmRegularFile(KmPath(cur, "rustkotlin.properties")) ||
+                isKmRegularFile(KmPath(cur, "gradle.properties")) ||
+                isKmRegularFile(KmPath(cur, "build.gradle.kts"))
+        if (hasRepoMarker) {
+            currentAnchorRepo = cur
+            if (workspaceRoot == null) {
+                workspaceRoot = cur.parent?.takeIf(::isKmDirectory)
+            }
+            break
+        }
+        cur = cur.parent
+        depth++
+    }
+    if (workspaceRoot == null && currentAnchorRepo != null) {
+        workspaceRoot = currentAnchorRepo.parent?.takeIf(::isKmDirectory)
+    }
+
+    val mavenDir = resolveDefaultMavenKotlinmaniaDir(mavenLocalRepoDir)
+    val cacheKey =
+        listOf(
+            startDir.toString().replace('\\', '/'),
+            workspaceRoot?.toString()?.replace('\\', '/').orEmpty(),
+            mavenDir?.toString()?.replace('\\', '/').orEmpty(),
+        ).joinToString("|")
+    cargoDiscoveryCache[cacheKey]?.let { return it }
+
+    val manifests = mutableListOf<Pair<KmPath, CargoManifestInfo>>()
+    val visitedTomls = hashSetOf<String>()
+    val queue = ArrayDeque<KmPath>()
+    cargoTomlPaths.forEach { queue.addLast(it) }
+    while (queue.isNotEmpty()) {
+        val tomlPath = queue.removeFirst()
+        val norm = tomlPath.toString().replace('\\', '/')
+        if (!visitedTomls.add(norm)) continue
+        val info = parseCargoTomlManifest(readKmFileText(tomlPath))
+        manifests += tomlPath to info
+        val baseDir = tomlPath.parent
+        if (baseDir != null) {
+            for (memberRel in info.workspaceMemberPaths) {
+                if ('*' in memberRel) continue
+                val memberToml = KmPath(baseDir, "$memberRel/Cargo.toml").takeIf(::isKmRegularFile)
+                if (memberToml != null) {
+                    queue.addLast(memberToml)
+                }
+            }
+        }
+    }
+
+    val localWorkspaceCrates = linkedSetOf<String>()
+    val allDeps = linkedMapOf<String, CargoDependencySpec>()
+    for ((_, info) in manifests) {
+        info.packageName?.let { localWorkspaceCrates += candidateLookupKeysForStem(it) }
+        for (dep in info.dependencies) {
+            if (dep.isLocalPathDep) {
+                localWorkspaceCrates += candidateLookupKeysForStem(dep.rustAlias)
+                localWorkspaceCrates += candidateLookupKeysForStem(dep.packageName)
+            }
+            val prev = allDeps[dep.rustAlias]
+            if (prev == null || (prev.section != CargoDepSection.MAIN && dep.section == CargoDepSection.MAIN)) {
+                allDeps[dep.rustAlias] = dep
+            } else if (dep.isLocalPathDep && !prev.isLocalPathDep) {
+                allDeps[dep.rustAlias] = prev.copy(isLocalPathDep = true)
+            }
+        }
+    }
+
+    val (availableByKey, availableByNamespace) = discoverWorkspaceAndMavenKotlinCrates(workspaceRoot, mavenDir)
+    val resolvedCrates = linkedMapOf<String, DiscoveredKotlinCrateArtifact>()
+    val crateNamespaces = linkedMapOf<String, String>()
+    val missingCargoDeps = mutableListOf<CargoDependencySpec>()
+
+    for (dep in allDeps.values) {
+        val lookupKeys =
+            (candidateLookupKeysForStem(dep.packageName) + candidateLookupKeysForStem(dep.rustAlias)).distinct()
+        if (dep.isLocalPathDep || lookupKeys.any { it in localWorkspaceCrates }) continue
+        val matched = lookupKeys.firstNotNullOfOrNull { availableByKey[it] }
+        if (matched != null) {
+            val aliasKey = dep.rustAlias.replace('-', '_')
+            val flatAliasKey = rustModuleIdentToKotlin(aliasKey)
+            resolvedCrates[aliasKey] = matched
+            resolvedCrates[flatAliasKey] = matched
+            crateNamespaces[aliasKey] = matched.namespace
+            crateNamespaces[flatAliasKey] = matched.namespace
+        } else {
+            missingCargoDeps += dep
+            val pkgKey = rustModuleIdentToKotlin(dep.packageName.replace('-', '_'))
+            val aliasKey = dep.rustAlias.replace('-', '_')
+            val flatAliasKey = rustModuleIdentToKotlin(aliasKey)
+            if (pkgKey.isNotEmpty() && pkgKey != flatAliasKey) {
+                val canonicalNs = "io.github.kotlinmania.$pkgKey"
+                crateNamespaces[aliasKey] = canonicalNs
+                crateNamespaces[flatAliasKey] = canonicalNs
+            }
+        }
+    }
+
+    val result =
+        CargoDependencyDiscoveryResult(
+            resolvedCrates = resolvedCrates,
+            crateNamespaces = crateNamespaces,
+            missingCargoDeps = missingCargoDeps,
+            allAvailableByNamespace = availableByNamespace,
+        )
+    cargoDiscoveryCache[cacheKey] = result
+    return result
+}
