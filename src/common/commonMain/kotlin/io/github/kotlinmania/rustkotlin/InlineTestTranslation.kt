@@ -24,9 +24,10 @@ internal fun planInlineRustTests(
     val productProfile = baseProfile.withInlineTestCfg(enabled = false)
     val testProfile = baseProfile.withInlineTestCfg(enabled = true)
     val profiles = mutableMapOf<CfgSourcePartition, CfgTargetProfile>()
-    fun profileFor(partition: CfgSourcePartition): CfgTargetProfile = profiles.getOrPut(partition) {
-        testProfile.forPartition(partition, allPartitionedFeatures)
-    }
+    fun profileFor(partition: CfgSourcePartition): CfgTargetProfile =
+        profiles.getOrPut(partition) {
+            testProfile.forPartition(partition, allPartitionedFeatures)
+        }
 
     fun collect(
         items: List<Item>,
@@ -51,7 +52,11 @@ internal fun planInlineRustTests(
                 }
             } else if (testOnly && item !is Item.Mod) {
                 for (partition in inlineTestCfgPartitions(
-                    attributes, item.inlineTestBodyCfgAttributes(), sourcePartition, testProfile, partitionDirOverrides,
+                    attributes,
+                    item.inlineTestBodyCfgAttributes(),
+                    sourcePartition,
+                    testProfile,
+                    partitionDirOverrides,
                 )) {
                     if (!excludedInlineTestCfg(attributes, profileFor(partition))) record(partition, item)
                 }

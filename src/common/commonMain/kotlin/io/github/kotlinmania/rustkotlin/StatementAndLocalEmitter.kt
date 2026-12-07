@@ -836,12 +836,13 @@ private class BlockEmissionScope(
         val isStringMut = isMut && innerTy == "String"
         val borrowFn = if (isMut) "borrowMut" else "borrow"
         val useFn = if (isStringMut) "useMut" else "use"
-        val guardVarTy = if (isStringMut || emitter.isRenderedRustOwnedString(innerTy)) {
-            val carrier = if (isMut) "RefMut" else "Ref"
-            "$carrier<$innerTy>"
-        } else {
-            innerTy
-        }
+        val guardVarTy =
+            if (isStringMut || emitter.isRenderedRustOwnedString(innerTy)) {
+                val carrier = if (isMut) "RefMut" else "Ref"
+                "$carrier<$innerTy>"
+            } else {
+                innerTy
+            }
         val triviaPrefix = emitter.renderLeadingTriviaForSpan(stmt.nonDrainingSpan(), innerIndent)
         val guardCapturesTail = returnsValue && scopeEnd == endIdx && effectiveLastExecIdx in (idx + 1) until scopeEnd
 
@@ -1276,9 +1277,11 @@ internal fun KotlinJ2KEmitter.shouldPropagateEnclosingReturnAsParseTarget(
             }
     return unwrapped is Expr.Macro ||
         unwrapped is Expr.Cast ||
-        (unwrapped is Expr.MethodCall &&
-            unwrapped.method.cleanIdent() in setOf("map", "map_err") &&
-            rustResultOkPayloadType(enclosingReturn) != null) ||
+        (
+            unwrapped is Expr.MethodCall &&
+                unwrapped.method.cleanIdent() in setOf("map", "map_err") &&
+                rustResultOkPayloadType(enclosingReturn) != null
+        ) ||
         (hasNullablePairOrTripleElem && (unwrapped is Expr.Tuple || unwrapped is Expr.If || unwrapped is Expr.Match || unwrapped is Expr.BlockExpr)) ||
         containsTaggedCoreOptionType(enclosingReturn)
 }
@@ -1920,9 +1923,10 @@ private class UntypedLocalNumericKindInferrer(
                 visitExpr(expr)
             } else {
                 visitClosureWithParameterTypes(closure) {
-                    method?.let { (owner, signature) ->
-                        emitter.extractClosureExpectedParamAndReturnTypes(signature, index, owner)?.first
-                    }.orEmpty()
+                    method
+                        ?.let { (owner, signature) ->
+                            emitter.extractClosureExpectedParamAndReturnTypes(signature, index, owner)?.first
+                        }.orEmpty()
                 }
             }
         }
@@ -1933,18 +1937,20 @@ private class UntypedLocalNumericKindInferrer(
         val params = e.inputs.toList()
         if (params.any { patBindsRawIdent(it, rawLocalIdent) }) return
         val body = emitter.unwrapParenOrGroupExpr(e.body)
-        val assignment = when (body) {
-            is Expr.BlockExpr -> (body.block.stmts.singleOrNull() as? Stmt.ExprStmt)?.expr as? Expr.Assign
-            is Expr.Assign -> body
-            else -> null
-        }
+        val assignment =
+            when (body) {
+                is Expr.BlockExpr -> (body.block.stmts.singleOrNull() as? Stmt.ExprStmt)?.expr as? Expr.Assign
+                is Expr.Assign -> body
+                else -> null
+            }
         if (assignment != null && emitter.singlePlainPathCleanIdent(assignment.left) == rawLocalIdent) {
             val names = params.mapNotNull(emitter::extractRawParamIdent)
             if (names.size == params.size && names.isNotEmpty()) {
                 val expected = expectedTypes()
-                val types = params.mapIndexed { index, pat ->
-                    (pat as? Pat.TypeAscription)?.ty?.let { emitter.renderType(it, selfTypeName) } ?: expected[index]
-                }
+                val types =
+                    params.mapIndexed { index, pat ->
+                        (pat as? Pat.TypeAscription)?.ty?.let { emitter.renderType(it, selfTypeName) } ?: expected[index]
+                    }
                 if (types.any { it != null }) {
                     emitter.withSignatureInspectionDefScope {
                         // A separate comprehension frame keeps provisional names out of the containing block.
@@ -2103,6 +2109,51 @@ private inline fun <R> KotlinJ2KEmitter.withLocalInitRenderScope(
     }
 }
 
+private fun KotlinJ2KEmitter.inferUninitializedLocalTypeFromRemainingStmts(
+    rawIdent: String,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    var inferred: String? = null
+    val visitor =
+        object : Visit() {
+            override fun visitExpr(e: Expr) {
+                if (inferred != null) return
+                if (e is Expr.Assign) {
+                    val lhs = unwrapParenOrGroupExpr(e.left) as? Expr.Path
+                    if (lhs != null && lhs.qself == null && lhs.path.isIdent(rawIdent)) {
+                        inferred =
+                            inferExprRenderedType(e.right, selfTypeName)
+                                ?.takeIf { it.isNotEmpty() && it != "Any" && it != "Any?" }
+                                ?: inferExprNumericKind(e.right, selfTypeName)?.let { kind ->
+                                    when (kind) {
+                                        NumericKind.I8 -> "Byte"
+                                        NumericKind.I16 -> "Short"
+                                        NumericKind.I32 -> "Int"
+                                        NumericKind.I64 -> "Long"
+                                        NumericKind.I128 -> "Int128"
+                                        NumericKind.U8 -> "UByte"
+                                        NumericKind.U16 -> "UShort"
+                                        NumericKind.U32 -> "UInt"
+                                        NumericKind.U64 -> "ULong"
+                                        NumericKind.U128 -> "UInt128"
+                                        NumericKind.F16, NumericKind.F32 -> "Float"
+                                        NumericKind.F64, NumericKind.F128 -> "Double"
+                                    }
+                                }
+                        if (inferred != null) return
+                    }
+                }
+                super.visitExpr(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (inferred != null) break
+        visitor.visitStmt(stmt)
+    }
+    return inferred
+}
+
 internal fun KotlinJ2KEmitter.renderStmtLocal(
     local: Stmt.Local,
     indent: String,
@@ -2113,6 +2164,44 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val keyword = if (isMutablePattern(pat)) "var" else "val"
     val init = local.init
     if (init == null) {
+        val unwrappedUninitPat = unwrapTransparentPat(pat)
+        val explicitTupleTypes: List<SynType>? =
+            ((unwrappedUninitPat as? Pat.TypeAscription)?.ty?.let(::unwrapSynType) as? SynType.Tuple)
+                ?.elems
+                ?.toList()
+        val tuplePat: Pat.Tuple? =
+            when (unwrappedUninitPat) {
+                is Pat.Tuple -> unwrappedUninitPat
+                is Pat.TypeAscription -> unwrapTransparentPat(unwrappedUninitPat.pat) as? Pat.Tuple
+                else -> null
+            }
+        if (tuplePat != null) {
+            val tupleDecls =
+                tuplePat.elems.toList().mapIndexedNotNull { idx, elemPat ->
+                    val leaf = unwrapTransparentPat(elemPat) as? Pat.Ident ?: return@mapIndexedNotNull null
+                    val rawIdent = leaf.ident.toString().removePrefix("r#")
+                    if (rawIdent == "_") return@mapIndexedNotNull null
+                    val elemKeyword = if (leaf.mutability != null) "var" else "val"
+                    val ktName =
+                        scopeBuilder
+                            .bindLocal(
+                                rawIdent,
+                                rustValueIdentToKotlin(leaf.ident.toString()),
+                                leaf.ident.span(),
+                            ).kotlinName
+                    val explicitElemTy = explicitTupleTypes?.getOrNull(idx)?.let { renderType(it, selfTypeName) }
+                    val inferredElemTy =
+                        explicitElemTy
+                            ?: inferUninitializedLocalTypeFromRemainingStmts(rawIdent, remainingStmts, selfTypeName)
+                            ?: "Any?"
+                    currentTypedLocals = currentTypedLocals + (ktName to inferredElemTy)
+                    if (inferredElemTy.endsWith("?")) currentNullableLocals = currentNullableLocals + ktName
+                    "$indent$elemKeyword $ktName: $inferredElemTy"
+                }
+            if (tupleDecls.isNotEmpty()) {
+                return tupleDecls.joinToString("\n")
+            }
+        }
         val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
         if (typeAnnotation != null && !patText.startsWith("(")) {
             currentTypedLocals = currentTypedLocals + (patText to typeAnnotation)
@@ -2370,11 +2459,12 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             val owner = rhs.removeSuffix(".new()").substringAfterLast('.')
             val ownerType = scopeBuilder.resolveModuleBinding(owner)?.importedPath?.substringAfterLast('.') ?: owner
             val mapType = preBindInitType?.asKotlinRenderedType()
-            val args = if (ownerType == "BTreeMap" && mapType?.simpleName == "BTreeMap") {
-                inferEmptyMapLocalTypeArguments(pat, remainingStmts, selfTypeName)
-            } else {
-                null
-            }
+            val args =
+                if (ownerType == "BTreeMap" && mapType?.simpleName == "BTreeMap") {
+                    inferEmptyMapLocalTypeArguments(pat, remainingStmts, selfTypeName)
+                } else {
+                    null
+                }
             if (mapType != null && args != null) {
                 rhs = "${rhs.removeSuffix("()")}<${args.joinToString(", ")}>()"
                 // The factory supplies the default allocator on BTreeMap versions that expose it.
@@ -3003,18 +3093,20 @@ private fun KotlinJ2KEmitter.inferEmptyMapLocalTypeArguments(
                     val binding = unwrapTransparentPat(stmt.pat) as? Pat.Ident
                     if (binding != null) {
                         val key = kotlinLocalName(binding.ident.cleanIdent())
-                        val type = (stmt.pat as? Pat.TypeAscription)?.ty?.let { renderType(it, selfTypeName) }
-                            ?: stmt.init?.expr?.let { inferExprRenderedType(it, selfTypeName) ?: inferExprNumericKind(it, selfTypeName)?.let(::numericKindToPureTypeName) }
+                        val type =
+                            (stmt.pat as? Pat.TypeAscription)?.ty?.let { renderType(it, selfTypeName) }
+                                ?: stmt.init?.expr?.let { inferExprRenderedType(it, selfTypeName) ?: inferExprNumericKind(it, selfTypeName)?.let(::numericKindToPureTypeName) }
                         currentTypedLocals = if (type == null) currentTypedLocals - key else currentTypedLocals + (key to type)
                     }
                 }
                 when (val expr = (stmt as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr)) {
                     is Expr.MethodCall -> {
                         if (expr.method.cleanIdent() != "insert" || expr.args.size != 2 || singlePlainPathCleanIdent(expr.receiver) != name) continue
-                        val types = expr.args.toList().mapNotNull { arg ->
-                            (inferExprRenderedType(arg, selfTypeName) ?: inferExprNumericKind(arg, selfTypeName)?.let(::numericKindToPureTypeName))
-                                ?.takeIf(::isUsableExplicitResultTypeArg)
-                        }
+                        val types =
+                            expr.args.toList().mapNotNull { arg ->
+                                (inferExprRenderedType(arg, selfTypeName) ?: inferExprNumericKind(arg, selfTypeName)?.let(::numericKindToPureTypeName))
+                                    ?.takeIf(::isUsableExplicitResultTypeArg)
+                            }
                         if (types.size == 2) return types
                     }
                     is Expr.ForLoop -> {

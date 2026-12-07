@@ -7,66 +7,67 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 
 class TopLevelRustTestTranslationTest {
-    private val nonWindowsTestRoots = mapOf(
-        "src/native/posix/posixTest" to "Posix",
-        "src/jvm/jvmTest" to "Jvm",
-        "src/android/jvm/androidHostTest" to "AndroidHost",
-        "src/android/jvm/androidDeviceTest" to "AndroidDevice",
-        "src/js/jsTest" to "Js",
-        "src/js/wasm/wasmJsTest" to "WasmJs",
-        "src/js/wasm/wasmWasiTest" to "WasmWasi",
-    )
+    private val nonWindowsTestRoots =
+        mapOf(
+            "src/native/posix/posixTest" to "Posix",
+            "src/jvm/jvmTest" to "Jvm",
+            "src/android/jvm/androidHostTest" to "AndroidHost",
+            "src/android/jvm/androidDeviceTest" to "AndroidDevice",
+            "src/js/jsTest" to "Js",
+            "src/js/wasm/wasmJsTest" to "WasmJs",
+            "src/js/wasm/wasmWasiTest" to "WasmWasi",
+        )
 
     private val scopedTestsSource =
-            """
-            pub fn product_helper() -> i32 { 3 }
+        """
+        pub fn product_helper() -> i32 { 3 }
 
-            #[cfg(test)]
-            mod tests {
-                use super::product_helper;
+        #[cfg(test)]
+        mod tests {
+            use super::product_helper;
 
-                fn common_helper() -> i32 { product_helper() }
+            fn common_helper() -> i32 { product_helper() }
 
-                #[test]
-                fn common_case() { assert_eq!(common_helper(), 3); }
+            #[test]
+            fn common_case() { assert_eq!(common_helper(), 3); }
 
+            #[cfg(windows)]
+            fn windows_helper() -> i32 { 47 }
+
+            #[test]
+            fn windows_statement_case() {
+                assert_eq!(common_helper(), 3);
                 #[cfg(windows)]
-                fn windows_helper() -> i32 { 47 }
-
-                #[test]
-                fn windows_statement_case() {
-                    assert_eq!(common_helper(), 3);
-                    #[cfg(windows)]
-                    assert_eq!(windows_helper(), 47);
-                }
-
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                fn architecture_helper() -> i32 { common_helper() }
-
-                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-                #[test]
-                fn architecture_case() {
-                    assert_eq!(architecture_helper(), 3);
-                    #[cfg(windows)]
-                    assert_eq!(77, 77);
-                }
-
-                #[cfg(target_os = "linux")]
-                fn linux_helper() -> i32 { 91 }
-
-                #[cfg(target_os = "linux")]
-                #[test]
-                fn linux_case() { assert_eq!(linux_helper(), 91); }
-
-                #[cfg(unix)]
-                #[test]
-                fn posix_case() {
-                    assert_eq!(common_helper(), 3);
-                    #[cfg(target_os = "linux")]
-                    assert_eq!(linux_helper(), 91);
-                }
+                assert_eq!(windows_helper(), 47);
             }
-            """.trimIndent()
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            fn architecture_helper() -> i32 { common_helper() }
+
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[test]
+            fn architecture_case() {
+                assert_eq!(architecture_helper(), 3);
+                #[cfg(windows)]
+                assert_eq!(77, 77);
+            }
+
+            #[cfg(target_os = "linux")]
+            fn linux_helper() -> i32 { 91 }
+
+            #[cfg(target_os = "linux")]
+            #[test]
+            fn linux_case() { assert_eq!(linux_helper(), 91); }
+
+            #[cfg(unix)]
+            #[test]
+            fn posix_case() {
+                assert_eq!(common_helper(), 3);
+                #[cfg(target_os = "linux")]
+                assert_eq!(linux_helper(), 91);
+            }
+        }
+        """.trimIndent()
 
     @Test
     fun cfgTestsFollowConcreteNativeSourceSetsAndKeepTheirHelpers() {
@@ -85,11 +86,12 @@ class TopLevelRustTestTranslationTest {
         assertFalse(common.contains("fun linuxCase()"), common)
         assertFalse(common.contains("fun windowsStatementCase()"), common)
 
-        val architectureRoots = mapOf(
-            "src/native/linux/linuxX64Test" to "linux",
-            "src/native/mingw/mingwX64Test" to "windows",
-            "src/android/native/androidNativeX64Test" to "android",
-        )
+        val architectureRoots =
+            mapOf(
+                "src/native/linux/linuxX64Test" to "linux",
+                "src/native/mingw/mingwX64Test" to "windows",
+                "src/android/native/androidNativeX64Test" to "android",
+            )
         for ((root, os) in architectureRoots) {
             val profile = byRoot.getValue(root).profile
             assertEquals("x86_64", profile.targetArch)

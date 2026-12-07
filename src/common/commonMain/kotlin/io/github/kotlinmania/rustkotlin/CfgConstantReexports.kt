@@ -45,31 +45,45 @@ internal fun renderCfgConstantReexports(
     actualPartition: CfgSourcePartition.TargetSourceSet? = null,
 ): ModuleRootChunkTranslation {
     val byLeaf = declarations.associateBy { UseLeaf(listOf(it.name), alias = null, isSelfImport = false) }
-    val providers = if (actualPartition == null) emptyMap() else {
-        byLeaf.mapValues { (_, export) ->
-            val provider = export.actuals.single { it.partition == actualPartition }.provider
-            qualifyInModule(header.projectNamespace.orEmpty(), provider)
+    val providers =
+        if (actualPartition == null) {
+            emptyMap()
+        } else {
+            byLeaf.mapValues { (_, export) ->
+                val provider = export.actuals.single { it.partition == actualPartition }.provider
+                qualifyInModule(header.projectNamespace.orEmpty(), provider)
+            }
         }
-    }
-    val dispatcher = CfgModuleDispatcher(
-        alias = "",
-        types = emptyList(),
-        functions = emptySet(),
-        constants = byLeaf.mapValues { (_, export) -> export.type },
-        constantActualPaths = providers,
-    )
+    val dispatcher =
+        CfgModuleDispatcher(
+            alias = "",
+            types = emptyList(),
+            functions = emptySet(),
+            constants = byLeaf.mapValues { (_, export) -> export.type },
+            constantActualPaths = providers,
+        )
     val emission = if (actualPartition == null) CfgModuleEmission.Common(dispatcher) else CfgModuleEmission.Actual(dispatcher)
     return translateModuleRootIntoFocusedChunks("", "TargetConstantReexports", header, emission).single()
 }
 
-private data class ScopedConstantName(val subpackage: String, val rawName: String) {
+private data class ScopedConstantName(
+    val subpackage: String,
+    val rawName: String,
+) {
     val key: String get() = qualifyInModule(subpackage, rawName)
     val kotlinPath: String get() = qualifyInModule(subpackage, rustConstIdentToKotlin(rawName))
 }
 
-private data class ConstantDeclaration(val module: CfgConstantModule, val name: ScopedConstantName, val type: SynType)
+private data class ConstantDeclaration(
+    val module: CfgConstantModule,
+    val name: ScopedConstantName,
+    val type: SynType,
+)
 
-private data class ResolvedConstant(val declaration: ConstantDeclaration, val usePath: List<ScopedConstantName>)
+private data class ResolvedConstant(
+    val declaration: ConstantDeclaration,
+    val usePath: List<ScopedConstantName>,
+)
 
 private class CfgConstantReexportPlanner(
     private val modules: List<CfgConstantModule>,
@@ -87,29 +101,46 @@ private class CfgConstantReexportPlanner(
             val shared = consumer.partition as? CfgSourcePartition.TargetSourceSet ?: continue
             val partitions = shared.retainedRoutes()
             if (partitions.size < 2 || partitions.any { it.mainRoot !in sourceSets }) continue
-            val routes = partitions.map { partition ->
-                val profile = consumer.profile.forPartition(partition, emptySet())
-                ConstantRoute(partition, profile, crateMetadata(consumer, profile), shared.mainRoot)
-            }
+            val routes =
+                partitions.map { partition ->
+                    val profile = consumer.profile.forPartition(partition, emptySet())
+                    ConstantRoute(partition, profile, crateMetadata(consumer, profile), shared.mainRoot)
+                }
             val items = activeItems(consumer, consumer.profile)
             for (path in constantReferences(items, consumer.subpackage, routes.first().abi.selfCrateAliases)) {
                 val bindings = routes.mapNotNull { it.resolve(path) }
                 if (bindings.size != routes.size || bindings.map { it.declaration.module }.distinct().size < 2) continue
                 val type = bindings.first().declaration.type
-                if (bindings.any { it.declaration.type.toTokenStream().toString() != type.toTokenStream().toString() }) continue
-                val commonPath = bindings.first().usePath.dropLast(1).withIndex().takeWhile { (index, key) ->
-                    bindings.all { it.usePath.getOrNull(index) == key }
-                }.map { it.value }
-                val (owner, exportedName) = commonPath.asReversed().firstNotNullOfOrNull { key ->
-                    modulesByPackage[key.subpackage].orEmpty().singleOrNull { it.partition == shared }?.let { it to key }
-                } ?: continue
-                val reexport = CfgConstantReexport(
-                    name = exportedName.rawName,
-                    type = type,
-                    actuals = routes.zip(bindings).map { (route, binding) ->
-                        CfgConstantActual(route.partition, route.profile, binding.declaration.name.kotlinPath)
-                    },
-                )
+                if (bindings.any {
+                        it.declaration.type
+                            .toTokenStream()
+                            .toString() != type.toTokenStream().toString()
+                    }
+                ) {
+                    continue
+                }
+                val commonPath =
+                    bindings
+                        .first()
+                        .usePath
+                        .dropLast(1)
+                        .withIndex()
+                        .takeWhile { (index, key) ->
+                            bindings.all { it.usePath.getOrNull(index) == key }
+                        }.map { it.value }
+                val (owner, exportedName) =
+                    commonPath.asReversed().firstNotNullOfOrNull { key ->
+                        modulesByPackage[key.subpackage].orEmpty().singleOrNull { it.partition == shared }?.let { it to key }
+                    } ?: continue
+                val reexport =
+                    CfgConstantReexport(
+                        name = exportedName.rawName,
+                        type = type,
+                        actuals =
+                            routes.zip(bindings).map { (route, binding) ->
+                                CfgConstantActual(route.partition, route.profile, binding.declaration.name.kotlinPath)
+                            },
+                    )
                 declarations.getOrPut(owner) { linkedMapOf() }.getOrPut(exportedName.rawName) { reexport }
                 for (key in commonPath) aliases.getOrPut(key.key) { exportedName.kotlinPath }
             }
@@ -148,57 +179,69 @@ private class CfgConstantReexportPlanner(
                 val target = scopedConstantName(name.subpackage, explicit, abi.selfCrateAliases) ?: return null
                 return resolve(target, nextSeen)?.let { it.copy(usePath = listOf(name) + it.usePath) }
             }
-            val available = abi.pubUseGlobs[name.subpackage].orEmpty().mapNotNull { prefix ->
-                val target = scopedConstantName(name.subpackage, prefix + name.rawName, abi.selfCrateAliases)
-                target?.let { resolve(it, nextSeen) }
-            }.distinctBy { it.declaration.module to it.declaration.name }
+            val available =
+                abi.pubUseGlobs[name.subpackage]
+                    .orEmpty()
+                    .mapNotNull { prefix ->
+                        val target = scopedConstantName(name.subpackage, prefix + name.rawName, abi.selfCrateAliases)
+                        target?.let { resolve(it, nextSeen) }
+                    }.distinctBy { it.declaration.module to it.declaration.name }
             return available.singleOrNull()?.let { it.copy(usePath = listOf(name) + it.usePath) }
         }
 
         private fun sourceDeclaration(name: ScopedConstantName): ConstantDeclaration? =
-            modulesByPackage[name.subpackage].orEmpty().filter { it.partition.mainRoot in visibleRoots }.mapNotNull { module ->
-                val items = activeItems(module, profile)
-                val constant = items.filterIsInstance<Item.Const>().singleOrNull { it.ident.cleanIdent() == name.rawName && it.vis is Visibility.Public }
-                    ?: return@mapNotNull null
-                val aliases = explicitUsePaths(items).mapValues { (_, path) ->
-                    val target = scopedConstantName(module.subpackage, path, abi.selfCrateAliases)
-                    if (target != null && path.first() in setOf("self", "super")) {
-                        listOf("crate") + target.subpackage.split('.').filter(String::isNotEmpty) + target.rawName
-                    } else {
-                        path
-                    }
-                }
-                ConstantDeclaration(module, name, SignatureUseAliases(aliases).qualifyType(constant.ty))
-            }.singleOrNull()
+            modulesByPackage[name.subpackage]
+                .orEmpty()
+                .filter { it.partition.mainRoot in visibleRoots }
+                .mapNotNull { module ->
+                    val items = activeItems(module, profile)
+                    val constant =
+                        items.filterIsInstance<Item.Const>().singleOrNull { it.ident.cleanIdent() == name.rawName && it.vis is Visibility.Public }
+                            ?: return@mapNotNull null
+                    val aliases =
+                        explicitUsePaths(items).mapValues { (_, path) ->
+                            val target = scopedConstantName(module.subpackage, path, abi.selfCrateAliases)
+                            if (target != null && path.first() in setOf("self", "super")) {
+                                listOf("crate") + target.subpackage.split('.').filter(String::isNotEmpty) + target.rawName
+                            } else {
+                                path
+                            }
+                        }
+                    ConstantDeclaration(module, name, SignatureUseAliases(aliases).qualifyType(constant.ty))
+                }.singleOrNull()
     }
 }
 
 private fun constantReferences(items: List<Item>, subpackage: String, aliases: Set<String>): Set<ScopedConstantName> {
     val usePaths = explicitUsePaths(items)
     return buildSet {
-        val visitor = object : Visit() {
-            override fun visitExprPath(e: Expr.Path) {
-                val segments = e.path.segments.toList()
-                if (e.qself == null && e.path.leadingColon == null && segments.all { it.arguments is PathArguments.None }) {
-                    val path = segments.map { it.cleanIdent() }
-                    val imported = path.firstOrNull()?.let(usePaths::get)
-                    val target = if (imported != null) imported + path.drop(1) else path
-                    scopedConstantName(subpackage, target, aliases)?.let(::add)
+        val visitor =
+            object : Visit() {
+                override fun visitExprPath(e: Expr.Path) {
+                    val segments = e.path.segments.toList()
+                    if (e.qself == null && e.path.leadingColon == null && segments.all { it.arguments is PathArguments.None }) {
+                        val path = segments.map { it.cleanIdent() }
+                        val imported = path.firstOrNull()?.let(usePaths::get)
+                        val target = if (imported != null) imported + path.drop(1) else path
+                        scopedConstantName(subpackage, target, aliases)?.let(::add)
+                    }
+                    super.visitExprPath(e)
                 }
-                super.visitExprPath(e)
-            }
 
-            override fun visitItemMod(i: Item.Mod) = Unit
-        }
+                override fun visitItemMod(i: Item.Mod) = Unit
+            }
         items.forEach(visitor::visitItem)
     }
 }
 
 private fun explicitUsePaths(items: List<Item>): Map<String, List<String>> =
-    items.filterIsInstance<Item.Use>().flatMap(::moduleUseLeaves)
+    items
+        .filterIsInstance<Item.Use>()
+        .flatMap(::moduleUseLeaves)
         .filter { it.segments.lastOrNull() !in setOf(null, "*") && it.alias != "_" }
         .groupBy({ (it.alias ?: it.segments.last()).removePrefix("r#") }, { it.segments })
-        .mapNotNull { (alias, paths) -> paths.distinct().singleOrNull()?.let { alias to it } }.toMap()
+        .mapNotNull { (alias, paths) -> paths.distinct().singleOrNull()?.let { alias to it } }
+        .toMap()
 
 private fun scopedConstantName(subpackage: String, path: List<String>, aliases: Set<String>): ScopedConstantName? {
     val tokens = path.map { it.removePrefix("r#") }
@@ -206,12 +249,13 @@ private fun scopedConstantName(subpackage: String, path: List<String>, aliases: 
     val local = subpackage.split('.').filter(String::isNotEmpty)
     val superCount = tokens.takeWhile { it == "super" }.size
     if (superCount > local.size) return null
-    val (prefix, tail) = when {
-        first == "crate" || first in aliases -> emptyList<String>() to tokens.drop(1)
-        first == "self" -> local to tokens.drop(1)
-        superCount > 0 -> local.dropLast(superCount) to tokens.drop(superCount)
-        else -> local to tokens
-    }
+    val (prefix, tail) =
+        when {
+            first == "crate" || first in aliases -> emptyList<String>() to tokens.drop(1)
+            first == "self" -> local to tokens.drop(1)
+            superCount > 0 -> local.dropLast(superCount) to tokens.drop(superCount)
+            else -> local to tokens
+        }
     val name = tail.lastOrNull() ?: return null
     val module = (prefix + tail.dropLast(1).map { rustModuleIdentToKotlin(it.replace('-', '_')) }).joinToString(".")
     return ScopedConstantName(module, name)

@@ -62,7 +62,10 @@ internal fun cfgModuleDispatcherTargets(base: CfgTargetProfile): List<CfgModuleT
             "Mingw",
             "src/native/mingw/mingwMain",
             base.copy(
-                targetOs = "windows", targetArch = "x86_64", targetVendor = "pc", targetEnv = "gnu",
+                targetOs = "windows",
+                targetArch = "x86_64",
+                targetVendor = "pc",
+                targetEnv = "gnu",
                 targetFamilies = setOf("windows"),
             ),
         ),
@@ -75,8 +78,12 @@ internal fun cfgModuleDispatcherTargets(base: CfgTargetProfile): List<CfgModuleT
             "Web",
             "src/js/webMain",
             base.copy(
-                targetOs = "unknown", targetArch = "wasm32", targetVendor = "unknown", targetEnv = "",
-                targetFamilies = setOf("wasm"), pointerWidth = 32,
+                targetOs = "unknown",
+                targetArch = "wasm32",
+                targetVendor = "unknown",
+                targetEnv = "",
+                targetFamilies = setOf("wasm"),
+                pointerWidth = 32,
             ),
         ),
     )
@@ -91,9 +98,13 @@ internal fun vendorSpecificPosixTargets(posix: CfgTargetProfile): List<CfgModule
 internal sealed interface CfgModuleEmission {
     val dispatcher: CfgModuleDispatcher
 
-    data class Common(override val dispatcher: CfgModuleDispatcher) : CfgModuleEmission
+    data class Common(
+        override val dispatcher: CfgModuleDispatcher,
+    ) : CfgModuleEmission
 
-    data class Actual(override val dispatcher: CfgModuleDispatcher) : CfgModuleEmission
+    data class Actual(
+        override val dispatcher: CfgModuleDispatcher,
+    ) : CfgModuleEmission
 }
 
 private data class DispatcherBackend(
@@ -111,19 +122,27 @@ internal fun findCfgModuleDispatcher(
     readModuleSource: (String) -> String? = { null },
     canRefineBackend: (String) -> Boolean = { false },
 ): CfgModuleDispatcher? {
-    val selector = file.items.filterIsInstance<Item.Macro>().singleOrNull { it.mac.path.isIdent("cfg_select") }
-        ?: return null
-    if (file.items.any { it !== selector && it !is Item.Use && it !is Item.Fn &&
-            (it !is Item.Mod || it.content is ModContent.Inline)
+    val selector =
+        file.items.filterIsInstance<Item.Macro>().singleOrNull { it.mac.path.isIdent("cfg_select") }
+            ?: return null
+    if (file.items.any {
+            it !== selector && it !is Item.Use && it !is Item.Fn &&
+                (it !is Item.Mod || it.content is ModContent.Inline)
         }
-    ) return null
+    ) {
+        return null
+    }
     val selectorTokens = selector.mac.tokens.toList()
     val arms = parseCfgSelectArms(selectorTokens) ?: return null
     if (arms.size < 2 || arms.last().predicateTokens != null) return null
     if (arms.dropLast(1).any { arm -> !isPlatformCfgPredicate(arm.predicateTokens.orEmpty()) }) return null
 
-    val modulePath = moduleRelativePath?.substringBeforeLast('/', missingDelimiterValue = "")
-        ?.split('/')?.filter(String::isNotEmpty).orEmpty()
+    val modulePath =
+        moduleRelativePath
+            ?.substringBeforeLast('/', missingDelimiterValue = "")
+            ?.split('/')
+            ?.filter(String::isNotEmpty)
+            .orEmpty()
     val explicitUses = file.items.filterIsInstance<Item.Use>().filter { it.vis is Visibility.Public }
     val explicitUseRoots = explicitUses.flatMap(::moduleUseLeaves).mapTo(hashSetOf()) { it.segments.first() }
     fun selectBackend(target: CfgModuleTarget): DispatcherBackend? =
@@ -132,58 +151,75 @@ internal fun findCfgModuleDispatcher(
             dispatcherArmBackend(body, explicitUseRoots)
         }
 
-    val backends = cfgModuleDispatcherTargets(baseProfile).map { target ->
-        target to (selectBackend(target) ?: return null)
-    }
+    val backends =
+        cfgModuleDispatcherTargets(baseProfile).map { target ->
+            target to (selectBackend(target) ?: return null)
+        }
     val (posix, posixBackend) = backends.first { it.first.name == "Posix" }
     val backendStem = (modulePath + posixBackend.module).joinToString("/")
-    val vendorSpecificBackend = listOf("$backendStem.rs", "$backendStem/mod.rs").firstOrNull { path ->
-        canRefineBackend(path) && readModuleSource(path)?.let(::hasAppleVendorCfg) == true
-    }
-    val vendorBackends = vendorSpecificBackend?.let {
-        val candidates = vendorSpecificPosixTargets(posix.profile).map { it to selectBackend(it) }
-        candidates.takeIf { lanes -> lanes.all { (_, selected) -> selected == posixBackend } }
-            ?.map { (target, selected) -> target to requireNotNull(selected) }
-    }
-    val selectedBackends = if (vendorBackends == null) backends else {
-        backends.flatMap { pair -> if (pair.first == posix) vendorBackends else listOf(pair) }
-    }
+    val vendorSpecificBackend =
+        listOf("$backendStem.rs", "$backendStem/mod.rs").firstOrNull { path ->
+            canRefineBackend(path) && readModuleSource(path)?.let(::hasAppleVendorCfg) == true
+        }
+    val vendorBackends =
+        vendorSpecificBackend?.let {
+            val candidates = vendorSpecificPosixTargets(posix.profile).map { it to selectBackend(it) }
+            candidates
+                .takeIf { lanes -> lanes.all { (_, selected) -> selected == posixBackend } }
+                ?.map { (target, selected) -> target to requireNotNull(selected) }
+        }
+    val selectedBackends =
+        if (vendorBackends == null) {
+            backends
+        } else {
+            backends.flatMap { pair -> if (pair.first == posix) vendorBackends else listOf(pair) }
+        }
     val aliases = selectedBackends.map { it.second }
     val bindingNames = aliases.map { it.alias }.distinct()
     if (bindingNames.size != 1 || aliases.map { it.module }.distinct().size < 2) return null
     val alias = bindingNames.single()
-    val sourceFunctions = file.items.filterIsInstance<Item.Fn>().filter { it.vis !is Visibility.Inherited }
-        .groupBy { it.sig.cleanFnName() }
-    val sourcesByTarget = selectedBackends.associate { (target, backend) ->
-        val path = modulePath + backend.module
-        val inlineModules = backend.inlineItems?.let { mapOf(path to it) }.orEmpty()
-        target.profile to (DispatcherTypeSources(readModuleSource, target.profile, inlineModules) to path)
-    }
+    val sourceFunctions =
+        file.items
+            .filterIsInstance<Item.Fn>()
+            .filter { it.vis !is Visibility.Inherited }
+            .groupBy { it.sig.cleanFnName() }
+    val sourcesByTarget =
+        selectedBackends.associate { (target, backend) ->
+            val path = modulePath + backend.module
+            val inlineModules = backend.inlineItems?.let { mapOf(path to it) }.orEmpty()
+            target.profile to (DispatcherTypeSources(readModuleSource, target.profile, inlineModules) to path)
+        }
     val backendsByProfile = selectedBackends.associate { (target, backend) -> target.profile to backend }
-    val exportsByTarget = sourcesByTarget.mapValues { (profile, provider) ->
-        withDispatcherProfile(profile, modulePath) {
-            if (alias == null) {
-                val (sources, path) = provider
-                backendsByProfile.getValue(profile).exports.flatMap { leaf ->
-                    if (leaf.segments.last() == "*") {
-                        sources.exportedNames(path).map { UseLeaf(listOf(it), alias = null, isSelfImport = false) }
-                    } else {
-                        listOf(leaf.copy(segments = leaf.segments.drop(1)))
+    val exportsByTarget =
+        sourcesByTarget.mapValues { (profile, provider) ->
+            withDispatcherProfile(profile, modulePath) {
+                if (alias == null) {
+                    val (sources, path) = provider
+                    backendsByProfile.getValue(profile).exports.flatMap { leaf ->
+                        if (leaf.segments.last() == "*") {
+                            sources.exportedNames(path).map { UseLeaf(listOf(it), alias = null, isSelfImport = false) }
+                        } else {
+                            listOf(leaf.copy(segments = leaf.segments.drop(1)))
+                        }
                     }
+                } else {
+                    explicitUses
+                        .filterNot(::itemHasDocOnlyCfg)
+                        .flatMap(::moduleUseLeaves)
+                        .filter { it.segments.size == 2 && it.segments.first() == alias && it.segments.last() != "*" }
                 }
-            } else {
-                explicitUses.filterNot(::itemHasDocOnlyCfg).flatMap(::moduleUseLeaves)
-                    .filter { it.segments.size == 2 && it.segments.first() == alias && it.segments.last() != "*" }
             }
         }
-    }
     val exports = exportsByTarget.values.flatten().distinct()
     val shadowed = exports.mapTo(hashSetOf()) { it.segments.last() }
-    val functions = sourceFunctions.filterValues { declarations ->
-        sourcesByTarget.keys.all { profile ->
-            withDispatcherProfile(profile, modulePath) { declarations.count { !itemHasDocOnlyCfg(it) } == 1 }
-        }
-    }.keys.toMutableSet()
+    val functions =
+        sourceFunctions
+            .filterValues { declarations ->
+                sourcesByTarget.keys.all { profile ->
+                    withDispatcherProfile(profile, modulePath) { declarations.count { !itemHasDocOnlyCfg(it) } == 1 }
+                }
+            }.keys
+            .toMutableSet()
     val constants = linkedMapOf<UseLeaf, SynType>()
     val constantBackendPaths = linkedMapOf<CfgTargetProfile, MutableMap<UseLeaf, List<String>>>()
     val types = mutableListOf<UseLeaf>()
@@ -193,15 +229,21 @@ internal fun findCfgModuleDispatcher(
         val exposed = exportsByTarget.filterValues { leaf in it }.keys
         val localName = leaf.alias ?: name
         val localDeclarations = sourceFunctions[localName].orEmpty()
-        val functionSources = sourcesByTarget.mapValues { (profile, provider) ->
-            val (sources, path) = provider
-            val local = withDispatcherProfile(profile, modulePath) {
-                localDeclarations.singleOrNull { !itemHasDocOnlyCfg(it) }
+        val functionSources =
+            sourcesByTarget.mapValues { (profile, provider) ->
+                val (sources, path) = provider
+                val local =
+                    withDispatcherProfile(profile, modulePath) {
+                        localDeclarations.singleOrNull { !itemHasDocOnlyCfg(it) }
+                    }
+                if (local != null) {
+                    CfgDispatcherFunctionSource(local, null)
+                } else if (profile in exposed) {
+                    sources.findFunction(path, name, shadowed)
+                } else {
+                    null
+                }
             }
-            if (local != null) CfgDispatcherFunctionSource(local, null)
-            else if (profile in exposed) sources.findFunction(path, name, shadowed)
-            else null
-        }
         val prototype = functionSources.values.first()?.declaration
         if (prototype != null && functionSources.values.all { it?.declaration?.sig?.dispatcherSignatureKey() == prototype.sig.dispatcherSignatureKey() }) {
             val actuals = functionSources.mapNotNull { (profile, source) -> source?.path?.let { profile to it } }.toMap()
@@ -212,10 +254,11 @@ internal fun findCfgModuleDispatcher(
             }
         }
         if (exposed.size != sourcesByTarget.size || functionSources.values.any { it != null }) continue
-        val declarations = sourcesByTarget.mapValues { (_, provider) ->
-            val (sources, path) = provider
-            sources.findConstant(path, name, shadowed)
-        }
+        val declarations =
+            sourcesByTarget.mapValues { (_, provider) ->
+                val (sources, path) = provider
+                sources.findConstant(path, name, shadowed)
+            }
         val commonType = declarations.values.first()?.type
         if (commonType != null && declarations.values.all { it?.type?.toTokenStream()?.toString() == commonType.toTokenStream().toString() }) {
             constants[leaf] = commonType
@@ -223,27 +266,39 @@ internal fun findCfgModuleDispatcher(
                 constantBackendPaths.getOrPut(profile) { linkedMapOf() }[leaf] = requireNotNull(source).path
             }
         } else if (declarations.values.all { it == null } &&
-            (alias != null && name.firstOrNull()?.isUpperCase() == true ||
-                sourcesByTarget.values.all { (sources, path) -> sources.findTypePath(path, name) != null })
+            (
+                (alias != null && name.firstOrNull()?.isUpperCase() == true) ||
+                    sourcesByTarget.values.all { (sources, path) -> sources.findTypePath(path, name) != null }
+            )
         ) {
             types += leaf
         }
     }
     if (types.isEmpty() && functions.isEmpty() && constants.isEmpty() && forwardedFunctions.isEmpty()) return null
-    val typeApis = types.associate { leaf ->
-        val name = leaf.segments.last()
-        name to matchingDispatcherTypeApis(sourcesByTarget.values.map { (sources, path) ->
-            sources.findTypeApi(path, name, dispatcherTypeNames = shadowed)
-        })
-    }
-    val typeActualPaths = sourcesByTarget.mapValues { (_, provider) ->
-        val (sources, path) = provider
-        types.mapNotNull { leaf ->
-            sources.findTypePath(path, leaf.segments.last())?.let { leaf to it }
-        }.toMap()
-    }
+    val typeApis =
+        types.associate { leaf ->
+            val name = leaf.segments.last()
+            name to
+                matchingDispatcherTypeApis(
+                    sourcesByTarget.values.map { (sources, path) ->
+                        sources.findTypeApi(path, name, dispatcherTypeNames = shadowed)
+                    },
+                )
+        }
+    val typeActualPaths =
+        sourcesByTarget.mapValues { (_, provider) ->
+            val (sources, path) = provider
+            types
+                .mapNotNull { leaf ->
+                    sources.findTypePath(path, leaf.segments.last())?.let { leaf to it }
+                }.toMap()
+        }
     return CfgModuleDispatcher(
-        alias, types, functions, typeApis, constants,
+        alias,
+        types,
+        functions,
+        typeApis,
+        constants,
         targets = selectedBackends.map { it.first },
         refinedPosixBackendPath = vendorSpecificBackend.takeIf { vendorBackends != null },
         forwardedFunctions = forwardedFunctions,
@@ -256,19 +311,25 @@ private fun dispatcherArmBackend(tokens: List<TokenTree>, explicitUseRoots: Set<
     val parsed = SynAstFragmentParser.parseNormalizedFile(TokenStream.fromTokenTrees(tokens)) ?: return null
     val modules = parsed.items.filterIsInstance<Item.Mod>().associateBy { it.ident.cleanIdent() }
     val uses = parsed.items.filterIsInstance<Item.Use>()
-    val alias = uses.flatMap(::moduleUseLeaves).singleOrNull { leaf ->
-        leaf.alias != null && leaf.segments.size == 1 && leaf.segments.single() in modules
-    }
+    val alias =
+        uses.flatMap(::moduleUseLeaves).singleOrNull { leaf ->
+            leaf.alias != null && leaf.segments.size == 1 && leaf.segments.single() in modules
+        }
     if (alias != null) return DispatcherBackend(alias.segments.single(), alias.alias)
-    val inline = modules.entries.singleOrNull { (name, module) ->
-        name in explicitUseRoots && (module.content as? ModContent.Inline)?.items?.all { it is Item.Use } == true
-    }
+    val inline =
+        modules.entries.singleOrNull { (name, module) ->
+            name in explicitUseRoots && (module.content as? ModContent.Inline)?.items?.all { it is Item.Use } == true
+        }
     if (inline != null) {
         val content = inline.value.content as ModContent.Inline
         return DispatcherBackend(inline.key, inline.key, inlineItems = content.items)
     }
-    val forwards = uses.filter { it.vis is Visibility.Public }.flatMap(::moduleUseLeaves)
-        .filter { it.segments.size == 2 && it.segments.first() in modules }.groupBy { it.segments.first() }
+    val forwards =
+        uses
+            .filter { it.vis is Visibility.Public }
+            .flatMap(::moduleUseLeaves)
+            .filter { it.segments.size == 2 && it.segments.first() in modules }
+            .groupBy { it.segments.first() }
     return forwards.entries.singleOrNull()?.let { (module, exports) ->
         DispatcherBackend(module, alias = null, exports = exports)
     }
@@ -287,8 +348,14 @@ private inline fun <T> withDispatcherProfile(profile: CfgTargetProfile, modulePa
     }
 }
 
-private data class CfgDispatcherFunctionSource(val declaration: Item.Fn, val path: List<String>?)
-private data class CfgDispatcherConstantSource(val type: SynType, val path: List<String>)
+private data class CfgDispatcherFunctionSource(
+    val declaration: Item.Fn,
+    val path: List<String>?,
+)
+private data class CfgDispatcherConstantSource(
+    val type: SynType,
+    val path: List<String>,
+)
 
 private class DispatcherTypeSources(
     private val readModuleSource: (String) -> String?,
@@ -317,12 +384,14 @@ private class DispatcherTypeSources(
 
     fun findFunction(path: List<String>, name: String, shadowed: Set<String>): CfgDispatcherFunctionSource? =
         findExport(path, name) { items, owner, symbol ->
-            items.filterIsInstance<Item.Fn>().firstOrNull {
-                it.sig.cleanFnName() == symbol && it.vis !is Visibility.Inherited
-            }?.let { item ->
-                val sig = signatureImports(owner, items).qualify(item.sig, shadowed, qualifyImportedTypes = true)
-                CfgDispatcherFunctionSource(item.copy(sig = sig), owner + symbol)
-            }
+            items
+                .filterIsInstance<Item.Fn>()
+                .firstOrNull {
+                    it.sig.cleanFnName() == symbol && it.vis !is Visibility.Inherited
+                }?.let { item ->
+                    val sig = signatureImports(owner, items).qualify(item.sig, shadowed, qualifyImportedTypes = true)
+                    CfgDispatcherFunctionSource(item.copy(sig = sig), owner + symbol)
+                }
         }
 
     fun findTypePath(path: List<String>, name: String): List<String>? =
@@ -346,51 +415,63 @@ private class DispatcherTypeSources(
         if ((path to name) in visited) return null
         val items = activeItems(path)
         declaration(items, path, name)?.let { return it }
-        return reexportTargets(items, path, name).mapNotNull { (target, symbol) ->
-            findExport(target, symbol, visited + (path to name), declaration)
-        }.distinct().singleOrNull()
+        return reexportTargets(items, path, name)
+            .mapNotNull { (target, symbol) ->
+                findExport(target, symbol, visited + (path to name), declaration)
+            }.distinct()
+            .singleOrNull()
     }
 
-    private fun activeItems(path: List<String>): List<Item> = withDispatcherProfile(profile, path) {
-        val items = inlineModules[path] ?: modules.getOrPut(path) { loadModule(path) }?.items.orEmpty()
-        items.filterNot(::itemHasDocOnlyCfg)
-    }
+    private fun activeItems(path: List<String>): List<Item> =
+        withDispatcherProfile(profile, path) {
+            val items = inlineModules[path] ?: modules.getOrPut(path) { loadModule(path) }?.items.orEmpty()
+            items.filterNot(::itemHasDocOnlyCfg)
+        }
 
     private fun signatureImports(path: List<String>, items: List<Item>): SignatureUseAliases =
         importsByModule.getOrPut(path) {
-            val imports = items.filterIsInstance<Item.Use>().flatMap(::moduleUseLeaves)
-                .filter { it.segments.last() != "*" && it.alias != "_" }
-                .groupBy({ (it.alias ?: it.segments.last()).removePrefix("r#") }) { leaf ->
-                    if (leaf.segments.first() in setOf("self", "super")) {
-                        resolveDispatcherTypePath(path, leaf.segments)?.let { listOf("crate") + it }
-                    } else {
-                        leaf.segments
-                    }
-                }.mapNotNull { (name, paths) ->
-                    paths.filterNotNull().distinct().singleOrNull()?.let { name to it }
-                }.toMap()
+            val imports =
+                items
+                    .filterIsInstance<Item.Use>()
+                    .flatMap(::moduleUseLeaves)
+                    .filter { it.segments.last() != "*" && it.alias != "_" }
+                    .groupBy({ (it.alias ?: it.segments.last()).removePrefix("r#") }) { leaf ->
+                        if (leaf.segments.first() in setOf("self", "super")) {
+                            resolveDispatcherTypePath(path, leaf.segments)?.let { listOf("crate") + it }
+                        } else {
+                            leaf.segments
+                        }
+                    }.mapNotNull { (name, paths) ->
+                        paths
+                            .filterNotNull()
+                            .distinct()
+                            .singleOrNull()
+                            ?.let { name to it }
+                    }.toMap()
             SignatureUseAliases(imports)
         }
 
     private fun reexportTargets(items: List<Item>, path: List<String>, name: String): List<Pair<List<String>, String>> {
         val imports = items.filterIsInstance<Item.Use>().flatMap(::moduleUseLeaves)
-        return publishedUseLeaves(items).mapNotNull { leaf ->
-            val symbol = leaf.segments.last()
-            if (leaf.segments.size < 2 || (symbol != "*" && (leaf.alias ?: symbol) != name)) return@mapNotNull null
-            val module = leaf.segments.dropLast(1)
-            val alias = imports.singleOrNull { it.alias == module.first() }
-            val target = if (alias == null) module else alias.segments + module.drop(1)
-            resolveDispatcherTypePath(path, target)?.let { it to if (symbol == "*") name else symbol }
-        }.distinct()
+        return publishedUseLeaves(items)
+            .mapNotNull { leaf ->
+                val symbol = leaf.segments.last()
+                if (leaf.segments.size < 2 || (symbol != "*" && (leaf.alias ?: symbol) != name)) return@mapNotNull null
+                val module = leaf.segments.dropLast(1)
+                val alias = imports.singleOrNull { it.alias == module.first() }
+                val target = if (alias == null) module else alias.segments + module.drop(1)
+                resolveDispatcherTypePath(path, target)?.let { it to if (symbol == "*") name else symbol }
+            }.distinct()
     }
 
     private fun publishedUseLeaves(items: List<Item>): List<UseLeaf> =
         items.filterIsInstance<Item.Use>().filter { it.vis !is Visibility.Inherited }.flatMap(::moduleUseLeaves)
 
-    private fun Item.isDispatcherType(name: String): Boolean = when (this) {
-        is Item.Struct, is Item.Enum, is Item.ItemType -> dispatcherSymbolName(this) == name
-        else -> false
-    }
+    private fun Item.isDispatcherType(name: String): Boolean =
+        when (this) {
+            is Item.Struct, is Item.Enum, is Item.ItemType -> dispatcherSymbolName(this) == name
+            else -> false
+        }
 
     fun findTypeApi(
         path: List<String>,
@@ -401,46 +482,62 @@ private class DispatcherTypeSources(
         withDispatcherProfile(profile, path) {
             if ((path to type) in visited) return@withDispatcherProfile CfgDispatcherTypeApi()
             val activeItems = activeItems(path)
-            val declaresType = activeItems.any { it is Item.Struct && it.ident.cleanIdent() == type ||
-                it is Item.Enum && it.ident.cleanIdent() == type }
+            val declaresType =
+                activeItems.any {
+                    (it is Item.Struct && it.ident.cleanIdent() == type) ||
+                        (it is Item.Enum && it.ident.cleanIdent() == type)
+                }
             if (declaresType) {
                 val signatureImports = signatureImports(path, activeItems)
-                val owners = activeItems.filterIsInstance<Item.Impl>().filter { impl ->
-                    (unwrapSynType(impl.selfType) as? SynType.Path)?.path?.lastCleanIdent() == type
-                }
-                val methods = owners.flatMap { impl ->
-                    val iteratorImpl = impl.usesStdlibIterator(activeItems)
-                    val shadowed = dispatcherTypeNames + impl.generics.typeParamIdentNames()
-                    impl.items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg).mapNotNull { member ->
-                        val isPublic = when {
-                            impl.traitPath == null && member.vis !is Visibility.Inherited -> member.vis is Visibility.Public
-                            iteratorImpl && member.sig.cleanFnName() == "next" -> true
-                            else -> return@mapNotNull null
-                        }
-                        val method = member.copy(sig = signatureImports.qualify(member.sig, shadowed, qualifyImportedTypes = true))
-                        CfgDispatcherMember(method, impl.generics, isPublic)
+                val owners =
+                    activeItems.filterIsInstance<Item.Impl>().filter { impl ->
+                        (unwrapSynType(impl.selfType) as? SynType.Path)?.path?.lastCleanIdent() == type
                     }
-                }
-                val constants = owners.filter { it.traitPath == null }.flatMap { impl ->
-                    impl.items.filterIsInstance<ImplItem.Const>().filter { constant ->
-                        constant.vis !is Visibility.Inherited && !implItemHasDocOnlyCfg(constant)
-                    }.map { constant ->
+                val methods =
+                    owners.flatMap { impl ->
+                        val iteratorImpl = impl.usesStdlibIterator(activeItems)
                         val shadowed = dispatcherTypeNames + impl.generics.typeParamIdentNames()
-                        constant.copy(ty = signatureImports.qualifyType(constant.ty, shadowed))
+                        impl.items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg).mapNotNull { member ->
+                            val isPublic =
+                                when {
+                                    impl.traitPath == null && member.vis !is Visibility.Inherited -> member.vis is Visibility.Public
+                                    iteratorImpl && member.sig.cleanFnName() == "next" -> true
+                                    else -> return@mapNotNull null
+                                }
+                            val method = member.copy(sig = signatureImports.qualify(member.sig, shadowed, qualifyImportedTypes = true))
+                            CfgDispatcherMember(method, impl.generics, isPublic)
+                        }
                     }
-                }
+                val constants =
+                    owners.filter { it.traitPath == null }.flatMap { impl ->
+                        impl.items
+                            .filterIsInstance<ImplItem.Const>()
+                            .filter { constant ->
+                                constant.vis !is Visibility.Inherited && !implItemHasDocOnlyCfg(constant)
+                            }.map { constant ->
+                                val shadowed = dispatcherTypeNames + impl.generics.typeParamIdentNames()
+                                constant.copy(ty = signatureImports.qualifyType(constant.ty, shadowed))
+                            }
+                    }
                 return@withDispatcherProfile CfgDispatcherTypeApi(methods, constants)
             }
             val typeAlias = activeItems.filterIsInstance<Item.ItemType>().firstOrNull { it.ident.cleanIdent() == type }
             val aliasedType = typeAlias?.let { signatureImports(path, activeItems).qualifyType(it.ty) } as? SynType.Path
             val aliasSegments = aliasedType?.path?.cleanIdentStrings().orEmpty()
-            val aliasTarget = if (aliasSegments.isEmpty()) null
-            else if (aliasSegments.size == 1) path to aliasSegments.single()
-            else resolveDispatcherTypePath(path, aliasSegments.dropLast(1))?.let { it to aliasSegments.last() }
+            val aliasTarget =
+                if (aliasSegments.isEmpty()) {
+                    null
+                } else if (aliasSegments.size == 1) {
+                    path to aliasSegments.single()
+                } else {
+                    resolveDispatcherTypePath(path, aliasSegments.dropLast(1))?.let { it to aliasSegments.last() }
+                }
             val next = listOfNotNull(aliasTarget) + reexportTargets(activeItems, path, type)
-            matchingDispatcherTypeApis(next.distinct().map { (nextPath, rawType) ->
-                findTypeApi(nextPath, rawType, dispatcherTypeNames, visited + (path to type))
-            })
+            matchingDispatcherTypeApis(
+                next.distinct().map { (nextPath, rawType) ->
+                    findTypeApi(nextPath, rawType, dispatcherTypeNames, visited + (path to type))
+                },
+            )
         }
 
     private fun loadModule(path: List<String>): File? {
@@ -450,30 +547,44 @@ private class DispatcherTypeSources(
     }
 }
 
-private fun dispatcherSymbolName(item: Item): String? = when (item) {
-    is Item.Fn -> item.sig.cleanFnName().takeIf { item.vis !is Visibility.Inherited }
-    is Item.Struct -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
-    is Item.Enum -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
-    is Item.ItemType -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
-    is Item.Const -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
-    else -> null
-}
+private fun dispatcherSymbolName(item: Item): String? =
+    when (item) {
+        is Item.Fn -> item.sig.cleanFnName().takeIf { item.vis !is Visibility.Inherited }
+        is Item.Struct -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
+        is Item.Enum -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
+        is Item.ItemType -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
+        is Item.Const -> item.ident.cleanIdent().takeIf { item.vis !is Visibility.Inherited }
+        else -> null
+    }
 
-private data class DispatcherSignatureKey(val parameters: List<String>, val result: String?, val generics: String, val where: String?)
-
-private fun Signature.dispatcherSignatureKey(): DispatcherSignatureKey = DispatcherSignatureKey(
-    inputs.filterIsInstance<FnArg.Typed>().map { it.patType.ty.toTokenStream().toString() },
-    extractReturnSynType(output)?.toTokenStream()?.toString(),
-    generics.toTokenStream().toString(),
-    generics.whereClause?.toTokenStream()?.toString(),
+private data class DispatcherSignatureKey(
+    val parameters: List<String>,
+    val result: String?,
+    val generics: String,
+    val where: String?,
 )
+
+private fun Signature.dispatcherSignatureKey(): DispatcherSignatureKey =
+    DispatcherSignatureKey(
+        inputs.filterIsInstance<FnArg.Typed>().map {
+            it.patType.ty
+                .toTokenStream()
+                .toString()
+        },
+        extractReturnSynType(output)?.toTokenStream()?.toString(),
+        generics.toTokenStream().toString(),
+        generics.whereClause?.toTokenStream()?.toString(),
+    )
 
 private fun Item.Impl.usesStdlibIterator(activeItems: List<Item>): Boolean {
     val trait = traitPath?.path?.cleanIdentStrings() ?: return false
     if (trait == listOf("core", "iter", "Iterator") || trait == listOf("std", "iter", "Iterator")) return true
     if (trait != listOf("Iterator") || activeItems.filterIsInstance<Item.Trait>().any { it.ident.cleanIdent() == "Iterator" }) return false
-    val imported = activeItems.filterIsInstance<Item.Use>().flatMap(::moduleUseLeaves)
-        .filter { (it.alias ?: it.segments.last()) == "Iterator" }
+    val imported =
+        activeItems
+            .filterIsInstance<Item.Use>()
+            .flatMap(::moduleUseLeaves)
+            .filter { (it.alias ?: it.segments.last()) == "Iterator" }
     return imported.all { it.segments == listOf("core", "iter", "Iterator") || it.segments == listOf("std", "iter", "Iterator") }
 }
 
@@ -499,9 +610,19 @@ private fun CfgDispatcherMember.key(): DispatcherMemberKey =
     DispatcherMemberKey(
         name = method.sig.cleanFnName(),
         hasReceiver = method.sig.hasSelfReceiver(),
-        parameters = method.sig.inputs.filterIsInstance<FnArg.Typed>().map { it.patType.ty.toTokenStream().toString() },
+        parameters =
+            method.sig.inputs
+                .filterIsInstance<FnArg.Typed>()
+                .map {
+                    it.patType.ty
+                        .toTokenStream()
+                        .toString()
+                },
         returnType = extractReturnSynType(method.sig.output)?.toTokenStream()?.toString(),
-        generics = method.sig.generics.toTokenStream().toString(),
+        generics =
+            method.sig.generics
+                .toTokenStream()
+                .toString(),
         implGenerics = implGenerics.toTokenStream().toString(),
         isPublic = isPublic,
     )
@@ -521,9 +642,10 @@ private fun matchingDispatcherTypeApis(platforms: List<CfgDispatcherTypeApi>): C
     val remainingConstants = platforms.drop(1).map { api -> api.constants.map { it.key() }.toSet() }
     return CfgDispatcherTypeApi(
         methods = matchingDispatcherMembers(platforms.map { it.methods }),
-        constants = first.constants.distinctBy { it.key() }.filter { constant ->
-            remainingConstants.all { constant.key() in it }
-        },
+        constants =
+            first.constants.distinctBy { it.key() }.filter { constant ->
+                remainingConstants.all { constant.key() in it }
+            },
     )
 }
 
@@ -535,7 +657,9 @@ private fun isPlatformCfgPredicate(tokens: List<TokenTree>): Boolean {
             cursor.identAt(0) in setOf("target_os", "target_family", "target_arch", "target_vendor", "target_env")
         cursor.size == 2 && cursor.identAt(0) in setOf("all", "any", "not") ->
             cursor.groupAt(1)?.let { group ->
-                RustTokenCursor(group.stream().toList()).splitByTopLevelPunct(',').filter { it.isNotEmpty() }
+                RustTokenCursor(group.stream().toList())
+                    .splitByTopLevelPunct(',')
+                    .filter { it.isNotEmpty() }
                     .all(::isPlatformCfgPredicate)
             } == true
         else -> false
@@ -574,15 +698,17 @@ internal fun KotlinJ2KEmitter.renderCfgModuleTypes(emission: CfgModuleEmission):
             is CfgModuleEmission.Common -> renderDispatcherExpectClass(name, emission.dispatcher.typeApis[rawType] ?: CfgDispatcherTypeApi())
             is CfgModuleEmission.Actual -> {
                 val owner = emission.dispatcher.typeActualPaths[activeCfgProfile]?.get(leaf)
-                val type = if (owner != null) {
-                    resolveStdOsTypeTarget(listOf("crate") + owner)?.first
-                        ?: dispatcherBackendSymbol(owner, ::rustTypeIdentToKotlin)
-                } else {
-                    val target = requireNotNull(resolveCrossModulePathTarget(leaf.segments, inTypePosition = true)) {
-                        "Cannot resolve ${leaf.segments.joinToString("::")} for the selected Rust target"
+                val type =
+                    if (owner != null) {
+                        resolveStdOsTypeTarget(listOf("crate") + owner)?.first
+                            ?: dispatcherBackendSymbol(owner, ::rustTypeIdentToKotlin)
+                    } else {
+                        val target =
+                            requireNotNull(resolveCrossModulePathTarget(leaf.segments, inTypePosition = true)) {
+                                "Cannot resolve ${leaf.segments.joinToString("::")} for the selected Rust target"
+                            }
+                        (listOf(target.first) + target.second.map(::rustTypeIdentToKotlin)).joinToString(".")
                     }
-                    (listOf(target.first) + target.second.map(::rustTypeIdentToKotlin)).joinToString(".")
-                }
                 "public actual typealias $name = $type"
             }
         }
@@ -591,32 +717,42 @@ internal fun KotlinJ2KEmitter.renderCfgModuleTypes(emission: CfgModuleEmission):
 internal fun KotlinJ2KEmitter.renderCfgModuleFunctions(emission: CfgModuleEmission): List<String> {
     val signatures = linkedMapOf<String, Int>()
     return emission.dispatcher.forwardedFunctions.mapNotNull { (leaf, function) ->
-        val actualPath = when (emission) {
-            is CfgModuleEmission.Common -> null
-            is CfgModuleEmission.Actual -> function.actualPaths[activeCfgProfile] ?: return@mapNotNull null
-        }
+        val actualPath =
+            when (emission) {
+                is CfgModuleEmission.Common -> null
+                is CfgModuleEmission.Actual -> function.actualPaths[activeCfgProfile] ?: return@mapNotNull null
+            }
         val declaration = function.declaration
         val name = leaf.alias ?: leaf.segments.last()
-        val sig = if (name == declaration.sig.cleanFnName()) declaration.sig
-        else declaration.sig.copy(ident = Ident.new(name, declaration.sig.ident.span()))
+        val sig =
+            if (name == declaration.sig.cleanFnName()) {
+                declaration.sig
+            } else {
+                declaration.sig.copy(ident = Ident.new(name, declaration.sig.ident.span()))
+            }
         val modifier = if (actualPath == null) "expect " else "actual "
         withFunctionRenderScope(sig, selfTypeName = null) {
-            val signature = renderFunctionSignatureParts(
-                sig = sig,
-                visPrefix = renderVisibility(declaration.vis) + modifier,
-                openPrefix = "",
-                selfTypeName = null,
-                ownerGenerics = null,
-                scopeSignatures = signatures,
-                isInterfaceMethod = false,
-                fnBlock = declaration.block,
-            ) ?: return@withFunctionRenderScope null
+            val signature =
+                renderFunctionSignatureParts(
+                    sig = sig,
+                    visPrefix = renderVisibility(declaration.vis) + modifier,
+                    openPrefix = "",
+                    selfTypeName = null,
+                    ownerGenerics = null,
+                    scopeSignatures = signatures,
+                    isInterfaceMethod = false,
+                    fnBlock = declaration.block,
+                ) ?: return@withFunctionRenderScope null
             val docs = renderKDocFromAttributes(declaration.attrs, "")
             if (actualPath == null) {
                 docs + signature.header
             } else {
                 val callee = dispatcherBackendSymbol(actualPath, ::rustFunctionIdentToKotlin)
-                val typeArguments = signature.typeParamNames.takeIf { it.isNotEmpty() }?.joinToString(", ", "<", ">").orEmpty()
+                val typeArguments =
+                    signature.typeParamNames
+                        .takeIf { it.isNotEmpty() }
+                        ?.joinToString(", ", "<", ">")
+                        .orEmpty()
                 "$docs${signature.header} = $callee$typeArguments(${signature.paramForwardArgs.joinToString(", ")})"
             }
         }
@@ -634,15 +770,19 @@ internal fun KotlinJ2KEmitter.renderCfgModuleConstants(emission: CfgModuleEmissi
             is CfgModuleEmission.Common -> "public expect val $name: $renderedType"
             is CfgModuleEmission.Actual -> {
                 val backend = emission.dispatcher.constantBackendPaths[activeCfgProfile]?.get(leaf)
-                val value = backend?.let { dispatcherBackendSymbol(it, ::rustConstIdentToKotlin) }
-                    ?: emission.dispatcher.constantActualPaths[leaf] ?: run {
-                    val (prefix, suffix) = requireNotNull(resolveCrossModulePathTarget(leaf.segments)) {
-                        "Cannot resolve ${leaf.segments.joinToString("::")} for the selected Rust target"
+                val value =
+                    backend?.let { dispatcherBackendSymbol(it, ::rustConstIdentToKotlin) }
+                        ?: emission.dispatcher.constantActualPaths[leaf] ?: run {
+                        val (prefix, suffix) =
+                            requireNotNull(resolveCrossModulePathTarget(leaf.segments)) {
+                                "Cannot resolve ${leaf.segments.joinToString("::")} for the selected Rust target"
+                            }
+                        if (suffix.isEmpty()) {
+                            prefix
+                        } else {
+                            (listOf(prefix) + suffix.dropLast(1) + rustConstIdentToKotlin(suffix.last())).joinToString(".")
+                        }
                     }
-                    if (suffix.isEmpty()) prefix else {
-                        (listOf(prefix) + suffix.dropLast(1) + rustConstIdentToKotlin(suffix.last())).joinToString(".")
-                    }
-                }
                 "public actual val $name: $renderedType get() = $value"
             }
         }
@@ -652,10 +792,11 @@ private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgD
     if (api.methods.isEmpty() && api.constants.isEmpty()) return "public expect class $name"
     val (instanceMembers, associatedMembers) = api.methods.partition { it.method.sig.hasSelfReceiver() }
     val instance = renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
-    val associatedConstants = api.constants.map { constant ->
-        val visibility = if (constant.vis is Visibility.Public) "public" else "internal"
-        "$visibility val ${rustConstIdentToKotlin(constant.ident.cleanIdent())}: ${renderType(constant.ty, name)}"
-    }
+    val associatedConstants =
+        api.constants.map { constant ->
+            val visibility = if (constant.vis is Visibility.Public) "public" else "internal"
+            "$visibility val ${rustConstIdentToKotlin(constant.ident.cleanIdent())}: ${renderType(constant.ty, name)}"
+        }
     val associated = associatedConstants + renderDispatcherMemberSignatures(name, associatedMembers, isCompanionMember = true)
     return buildString {
         appendLine("public expect class $name {")

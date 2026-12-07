@@ -11,33 +11,38 @@ class CfgPartitionPlannerTest {
     fun sharedPalTimeKeepsTheWasiPathAliasAndEachNativeCfgProfile() {
         val namespace = "io.github.kotlinmania.palpathfixture"
         val packagePath = namespace.replace('.', '/')
-        val sources = linkedMapOf(
-            "lib.rs" to "pub mod sys;",
-            "sys/mod.rs" to "pub mod pal; #[cfg(target_os = \"wasi\")] pub mod consumer;",
-            "sys/pal/mod.rs" to """
-                cfg_select! {
-                    unix => { mod unix; pub use self::unix::*; }
-                    target_os = "wasi" => { mod wasi; pub use self::wasi::*; }
-                    _ => {}
-                }
-            """.trimIndent(),
-            "sys/pal/unix/mod.rs" to "pub mod time;",
-            "sys/pal/wasi/mod.rs" to """
-                #[path = "../unix/time.rs"]
-                pub mod time;
-            """.trimIndent(),
-            "sys/pal/unix/time.rs" to """
-                pub struct Timespec { pub tv_sec: i64 }
-                impl Timespec {
-                    #[cfg(target_vendor = "apple")]
-                    pub fn apple_normalization(&self) -> i64 { self.tv_sec + 1 }
-                }
-            """.trimIndent(),
-            "sys/consumer.rs" to """
-                use crate::sys::pal::time::Timespec;
-                pub fn seconds(value: Timespec) -> i64 { value.tv_sec }
-            """.trimIndent(),
-        )
+        val sources =
+            linkedMapOf(
+                "lib.rs" to "pub mod sys;",
+                "sys/mod.rs" to "pub mod pal; #[cfg(target_os = \"wasi\")] pub mod consumer;",
+                "sys/pal/mod.rs" to
+                    """
+                    cfg_select! {
+                        unix => { mod unix; pub use self::unix::*; }
+                        target_os = "wasi" => { mod wasi; pub use self::wasi::*; }
+                        _ => {}
+                    }
+                    """.trimIndent(),
+                "sys/pal/unix/mod.rs" to "pub mod time;",
+                "sys/pal/wasi/mod.rs" to
+                    """
+                    #[path = "../unix/time.rs"]
+                    pub mod time;
+                    """.trimIndent(),
+                "sys/pal/unix/time.rs" to
+                    """
+                    pub struct Timespec { pub tv_sec: i64 }
+                    impl Timespec {
+                        #[cfg(target_vendor = "apple")]
+                        pub fn apple_normalization(&self) -> i64 { self.tv_sec + 1 }
+                    }
+                    """.trimIndent(),
+                "sys/consumer.rs" to
+                    """
+                    use crate::sys::pal::time::Timespec;
+                    pub fn seconds(value: Timespec) -> i64 { value.tv_sec }
+                    """.trimIndent(),
+            )
         val absoluteSources = sources.mapKeys { (path, _) -> "/fixture/src/$path" }
         val written = linkedMapOf<String, String>()
         runSingleFileCommand(
@@ -88,13 +93,14 @@ class CfgPartitionPlannerTest {
             use crate::os::platform;
             pub fn call_platform() -> i32 { platform() }
             """.trimIndent()
-        val sources = mapOf(
-            "lib.rs" to moduleRoot,
-            "unix.rs" to "pub fn platform() -> i32 { 11 }",
-            "windows.rs" to "pub fn platform() -> i32 { 22 }",
-            "stub.rs" to "pub fn platform() -> i32 { 33 }",
-            "os.rs" to "pub fn unreachable_default() -> i32 { 44 }",
-        )
+        val sources =
+            mapOf(
+                "lib.rs" to moduleRoot,
+                "unix.rs" to "pub fn platform() -> i32 { 11 }",
+                "windows.rs" to "pub fn platform() -> i32 { 22 }",
+                "stub.rs" to "pub fn platform() -> i32 { 33 }",
+                "os.rs" to "pub fn unreachable_default() -> i32 { 44 }",
+            )
         val plan = collectModuleCfgPartitions(sources)
         val unix = plan.partitionsForRelPath("unix.rs").single()
         val windows = plan.partitionsForRelPath("windows.rs").single()
@@ -105,7 +111,11 @@ class CfgPartitionPlannerTest {
         assertEquals(setOf("src/js/webMain", "src/js/wasm/wasmWasiMain"), stubs.map { it.mainRoot }.toSet())
         assertEquals(CfgSourcePartition.UnsupportedTarget, plan.partitionsForRelPath("os.rs").single())
 
-        val os = recognizeRust(moduleRoot).file.items.filterIsInstance<io.github.kotlinmania.syn.Item.Mod>().single()
+        val os =
+            recognizeRust(moduleRoot)
+                .file.items
+                .filterIsInstance<io.github.kotlinmania.syn.Item.Mod>()
+                .single()
         val previousProfile = TranslationSession.cfgTargetProfile
         try {
             TranslationSession.cfgTargetProfile = CfgTargetProfile()
@@ -147,33 +157,35 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun routesPlatformModulesDeclaredInsideInlineModules() {
-        val plan = collectModuleCfgPartitions(
-            mapOf(
-                "lib.rs" to "mod sys;",
-                "sys/mod.rs" to "mod io;",
-                "sys/io/mod.rs" to """
-                    mod is_terminal {
-                        cfg_select! {
-                            any(target_family = "unix", target_os = "wasi") => { mod isatty; }
-                            target_os = "windows" => { mod windows; }
-                            target_os = "hermit" => { mod hermit; }
-                            target_os = "motor" => { mod motor; }
-                            _ => { mod unsupported; }
+        val plan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "lib.rs" to "mod sys;",
+                    "sys/mod.rs" to "mod io;",
+                    "sys/io/mod.rs" to
+                        """
+                        mod is_terminal {
+                            cfg_select! {
+                                any(target_family = "unix", target_os = "wasi") => { mod isatty; }
+                                target_os = "windows" => { mod windows; }
+                                target_os = "hermit" => { mod hermit; }
+                                target_os = "motor" => { mod motor; }
+                                _ => { mod unsupported; }
+                            }
                         }
-                    }
 
-                    #[cfg(target_os = "linux")]
-                    pub(crate) mod ancillary {
-                        #![cfg(target_arch = "x86_64")]
-                        mod socket;
-                    }
-                """.trimIndent(),
-                "sys/io/is_terminal/isatty.rs" to "pub fn is_terminal() -> bool { true }",
-                "sys/io/is_terminal/windows.rs" to "pub fn is_terminal() -> bool { true }",
-                "sys/io/is_terminal/unsupported.rs" to "pub fn is_terminal() -> bool { false }",
-                "sys/io/ancillary/socket.rs" to "pub fn socket() -> i32 { 0 }",
-            ),
-        )
+                        #[cfg(target_os = "linux")]
+                        pub(crate) mod ancillary {
+                            #![cfg(target_arch = "x86_64")]
+                            mod socket;
+                        }
+                        """.trimIndent(),
+                    "sys/io/is_terminal/isatty.rs" to "pub fn is_terminal() -> bool { true }",
+                    "sys/io/is_terminal/windows.rs" to "pub fn is_terminal() -> bool { true }",
+                    "sys/io/is_terminal/unsupported.rs" to "pub fn is_terminal() -> bool { false }",
+                    "sys/io/ancillary/socket.rs" to "pub fn socket() -> i32 { 0 }",
+                ),
+            )
         assertEquals(
             setOf("src/native/posix/posixMain", "src/js/wasm/wasmWasiMain"),
             plan.partitionsForRelPath("sys/io/is_terminal/isatty.rs").map { it.mainRoot }.toSet(),
@@ -185,15 +197,17 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun docAlternativesDoNotWidenPlatformModulesToCommon() {
-        val sources = mapOf(
-            "os/net/mod.rs" to """
-                #[cfg(not(all(doc, target_os = "wasi")))]
-                #[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
-                pub(super) mod linux_ext;
-            """.trimIndent(),
-            "os/net/linux_ext/mod.rs" to "mod socket;",
-            "os/net/linux_ext/socket.rs" to "pub fn socket() -> i32 { 1 }",
-        )
+        val sources =
+            mapOf(
+                "os/net/mod.rs" to
+                    """
+                    #[cfg(not(all(doc, target_os = "wasi")))]
+                    #[cfg(any(target_os = "linux", target_os = "android", target_os = "cygwin", doc))]
+                    pub(super) mod linux_ext;
+                    """.trimIndent(),
+                "os/net/linux_ext/mod.rs" to "mod socket;",
+                "os/net/linux_ext/socket.rs" to "pub fn socket() -> i32 { 1 }",
+            )
 
         val plan = collectModuleCfgPartitions(sources)
         assertEquals(
@@ -204,39 +218,44 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun nestedAndroidArchitectureModulesFollowTheirNativeTargets() {
-        val sources = mapOf(
-            "lib.rs" to "#[cfg(unix)] mod unix; #[cfg(windows)] mod windows;",
-            "unix/mod.rs" to """
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                mod linux_like;
-            """.trimIndent(),
-            "unix/linux_like/mod.rs" to """
-                cfg_if! {
-                    if #[cfg(target_os = "linux")] { mod linux; }
-                    else if #[cfg(target_os = "android")] { mod android; }
-                }
-            """.trimIndent(),
-            "unix/linux_like/android/mod.rs" to "#[cfg(target_pointer_width = \"64\")] mod b64;",
-            "unix/linux_like/android/b64/mod.rs" to """
-                cfg_if! {
-                    if #[cfg(target_arch = "x86_64")] { mod x86_64; }
-                    else if #[cfg(target_arch = "aarch64")] { mod aarch64; }
-                }
-                #[cfg(all(feature = "stat-extra", target_arch = "x86_64"))]
-                mod stat_extra;
-            """.trimIndent(),
-            "unix/linux_like/android/b64/x86_64.rs" to "pub type Dev = u64;",
-            "unix/linux_like/android/b64/aarch64.rs" to "pub type Dev = u64;",
-            "unix/linux_like/android/b64/stat_extra.rs" to "pub type Extra = i32;",
-            "unix/linux_like/linux/mod.rs" to """
-                #[cfg(all(target_env = "gnu", target_arch = "aarch64"))] mod aarch64;
-                #[cfg(all(target_env = "musl", target_arch = "aarch64"))] mod musl;
-            """.trimIndent(),
-            "unix/linux_like/linux/aarch64.rs" to "pub type Dev = u64;",
-            "unix/linux_like/linux/musl.rs" to "pub type Dev = u64;",
-            "windows/mod.rs" to "pub type Dev = u32;",
-            "arch_only.rs" to "#![cfg(target_arch = \"x86_64\")] pub type Dev = u32;",
-        )
+        val sources =
+            mapOf(
+                "lib.rs" to "#[cfg(unix)] mod unix; #[cfg(windows)] mod windows;",
+                "unix/mod.rs" to
+                    """
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    mod linux_like;
+                    """.trimIndent(),
+                "unix/linux_like/mod.rs" to
+                    """
+                    cfg_if! {
+                        if #[cfg(target_os = "linux")] { mod linux; }
+                        else if #[cfg(target_os = "android")] { mod android; }
+                    }
+                    """.trimIndent(),
+                "unix/linux_like/android/mod.rs" to "#[cfg(target_pointer_width = \"64\")] mod b64;",
+                "unix/linux_like/android/b64/mod.rs" to
+                    """
+                    cfg_if! {
+                        if #[cfg(target_arch = "x86_64")] { mod x86_64; }
+                        else if #[cfg(target_arch = "aarch64")] { mod aarch64; }
+                    }
+                    #[cfg(all(feature = "stat-extra", target_arch = "x86_64"))]
+                    mod stat_extra;
+                    """.trimIndent(),
+                "unix/linux_like/android/b64/x86_64.rs" to "pub type Dev = u64;",
+                "unix/linux_like/android/b64/aarch64.rs" to "pub type Dev = u64;",
+                "unix/linux_like/android/b64/stat_extra.rs" to "pub type Extra = i32;",
+                "unix/linux_like/linux/mod.rs" to
+                    """
+                    #[cfg(all(target_env = "gnu", target_arch = "aarch64"))] mod aarch64;
+                    #[cfg(all(target_env = "musl", target_arch = "aarch64"))] mod musl;
+                    """.trimIndent(),
+                "unix/linux_like/linux/aarch64.rs" to "pub type Dev = u64;",
+                "unix/linux_like/linux/musl.rs" to "pub type Dev = u64;",
+                "windows/mod.rs" to "pub type Dev = u32;",
+                "arch_only.rs" to "#![cfg(target_arch = \"x86_64\")] pub type Dev = u32;",
+            )
         val plan = collectModuleCfgPartitions(sources)
         for ((rustArch, kotlinTarget) in mapOf("x86_64" to "androidNativeX64", "aarch64" to "androidNativeArm64")) {
             val partition = plan.partitionsForRelPath("unix/linux_like/android/b64/$rustArch.rs").single()
@@ -260,25 +279,31 @@ class CfgPartitionPlannerTest {
         )
         assertEquals(
             "src/android/native/androidNativeX64Main",
-            plan.applyExplicitEnabledFeatures(setOf("stat-extra")).partitionsForRelPath(featureModule).single().mainRoot,
+            plan
+                .applyExplicitEnabledFeatures(setOf("stat-extra"))
+                .partitionsForRelPath(featureModule)
+                .single()
+                .mainRoot,
         )
     }
 
     @Test
     fun preservesInheritedAppleVendorAndArchitecture() {
-        val plan = collectModuleCfgPartitions(
-            mapOf(
-                "lib.rs" to "#[cfg(target_vendor = \"apple\")] mod apple;",
-                "apple/mod.rs" to """
-                    #[cfg(target_arch = "aarch64")] mod arm;
-                    #[cfg(target_arch = "x86_64")] mod x64;
-                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))] mod macos_arm;
-                """.trimIndent(),
-                "apple/arm.rs" to "pub struct NativeArm;",
-                "apple/x64.rs" to "pub struct NativeX64;",
-                "apple/macos_arm.rs" to "pub struct MacosArm;",
-            ),
-        )
+        val plan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "lib.rs" to "#[cfg(target_vendor = \"apple\")] mod apple;",
+                    "apple/mod.rs" to
+                        """
+                        #[cfg(target_arch = "aarch64")] mod arm;
+                        #[cfg(target_arch = "x86_64")] mod x64;
+                        #[cfg(all(target_os = "macos", target_arch = "aarch64"))] mod macos_arm;
+                        """.trimIndent(),
+                    "apple/arm.rs" to "pub struct NativeArm;",
+                    "apple/x64.rs" to "pub struct NativeX64;",
+                    "apple/macos_arm.rs" to "pub struct MacosArm;",
+                ),
+            )
         val arm = plan.partitionsForRelPath("apple/arm.rs").single()
         assertEquals("src/apple/appleMain", arm.mainRoot)
         assertEquals("src/apple/appleTest", arm.testRoot)
@@ -360,41 +385,45 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun orderedPlatformBackendsKeepFeatureVariantsAndSharedModulesOnTheRightTargets() {
-        val plan = collectModuleCfgPartitions(
-            mapOf("lib.rs" to """
-                cfg_if! {
-                    if #[cfg(any(target_os = "macos", target_os = "openbsd"))] {
-                        mod util_libc;
-                        #[path = "getentropy.rs"] mod imp;
-                    } else if #[cfg(all(
-                        not(feature = "linux_disable_fallback"),
-                        any(
-                            all(target_os = "android", any(target_arch = "aarch64", target_arch = "x86_64")),
-                            all(target_os = "linux", any(
-                                target_arch = "aarch64", target_arch = "x86_64", target_arch = "powerpc64",
-                                target_arch = "s390x", target_env = "musl"
-                            ))
-                        )
-                    ))] {
-                        mod util_libc;
-                        #[path = "linux_android_with_fallback.rs"] mod imp;
-                    } else if #[cfg(any(target_os = "android", target_os = "linux"))] {
-                        mod util_libc;
-                        #[path = "linux_android.rs"] mod imp;
-                    } else if #[cfg(any(target_os = "ios", target_os = "visionos", target_os = "tvos", target_os = "watchos"))] {
-                        #[path = "apple-other.rs"] mod imp;
-                    } else if #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] {
-                        #[path = "wasi.rs"] mod imp;
-                    } else if #[cfg(windows)] {
-                        #[path = "windows.rs"] mod imp;
-                    } else if #[cfg(all(feature = "rdrand", any(target_arch = "x86_64", target_arch = "x86")))] {
-                        #[path = "rdrand.rs"] mod imp;
-                    } else if #[cfg(all(feature = "js", any(target_arch = "wasm32", target_arch = "wasm64"), target_os = "unknown"))] {
-                        #[path = "js.rs"] mod imp;
-                    }
-                }
-            """.trimIndent()),
-        )
+        val plan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "lib.rs" to
+                        """
+                        cfg_if! {
+                            if #[cfg(any(target_os = "macos", target_os = "openbsd"))] {
+                                mod util_libc;
+                                #[path = "getentropy.rs"] mod imp;
+                            } else if #[cfg(all(
+                                not(feature = "linux_disable_fallback"),
+                                any(
+                                    all(target_os = "android", any(target_arch = "aarch64", target_arch = "x86_64")),
+                                    all(target_os = "linux", any(
+                                        target_arch = "aarch64", target_arch = "x86_64", target_arch = "powerpc64",
+                                        target_arch = "s390x", target_env = "musl"
+                                    ))
+                                )
+                            ))] {
+                                mod util_libc;
+                                #[path = "linux_android_with_fallback.rs"] mod imp;
+                            } else if #[cfg(any(target_os = "android", target_os = "linux"))] {
+                                mod util_libc;
+                                #[path = "linux_android.rs"] mod imp;
+                            } else if #[cfg(any(target_os = "ios", target_os = "visionos", target_os = "tvos", target_os = "watchos"))] {
+                                #[path = "apple-other.rs"] mod imp;
+                            } else if #[cfg(all(target_arch = "wasm32", target_os = "wasi"))] {
+                                #[path = "wasi.rs"] mod imp;
+                            } else if #[cfg(windows)] {
+                                #[path = "windows.rs"] mod imp;
+                            } else if #[cfg(all(feature = "rdrand", any(target_arch = "x86_64", target_arch = "x86")))] {
+                                #[path = "rdrand.rs"] mod imp;
+                            } else if #[cfg(all(feature = "js", any(target_arch = "wasm32", target_arch = "wasm64"), target_os = "unknown"))] {
+                                #[path = "js.rs"] mod imp;
+                            }
+                        }
+                        """.trimIndent(),
+                ),
+            )
         fun roots(file: String) = plan.partitionsForRelPath(file).map { it.mainRoot }.toSet()
         val fallbackLeafs = setOf("androidNativeArm64Main", "androidNativeX64Main", "linuxArm64Main", "linuxX64Main")
         assertEquals(
@@ -408,8 +437,10 @@ class CfgPartitionPlannerTest {
         assertEquals(
             setOf(
                 "src/apple/macos/macosMain",
-                "src/android/native/androidNativeArm64Main", "src/android/native/androidNativeX64Main",
-                "src/native/linux/linuxArm64Main", "src/native/linux/linuxX64Main",
+                "src/android/native/androidNativeArm64Main",
+                "src/android/native/androidNativeX64Main",
+                "src/native/linux/linuxArm64Main",
+                "src/native/linux/linuxX64Main",
             ),
             roots("util_libc.rs"),
         )
@@ -422,24 +453,27 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun integrationHarnessPathsDoNotOverrideTheLibraryTarget() {
-        val plan = collectModuleCfgPartitions(
-            mapOf(
-                "src/lib.rs" to """
-                    mod util;
-                    #[cfg(feature = "alternate")]
-                    mod alternate;
-                """.trimIndent(),
-                "src/util.rs" to "fn shared() {}",
-                "src/alternate.rs" to "fn alternate() {}",
-                "tests/x86.rs" to """
-                    #![cfg(target_arch = "x86_64")]
-                    #[path = "../src/util.rs"] mod util;
-                    #[path = "../src/alternate.rs"] mod alternate;
-                    mod helper;
-                """.trimIndent(),
-                "tests/x86/helper.rs" to "fn test_only() {}",
-            ),
-        )
+        val plan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "src/lib.rs" to
+                        """
+                        mod util;
+                        #[cfg(feature = "alternate")]
+                        mod alternate;
+                        """.trimIndent(),
+                    "src/util.rs" to "fn shared() {}",
+                    "src/alternate.rs" to "fn alternate() {}",
+                    "tests/x86.rs" to
+                        """
+                        #![cfg(target_arch = "x86_64")]
+                        #[path = "../src/util.rs"] mod util;
+                        #[path = "../src/alternate.rs"] mod alternate;
+                        mod helper;
+                        """.trimIndent(),
+                    "tests/x86/helper.rs" to "fn test_only() {}",
+                ),
+            )
         assertEquals(listOf(CfgSourcePartition.Core), plan.partitionsForRelPath("src/util.rs"))
         assertEquals("src/features/alternate/alternateMain", plan.partitionsForRelPath("src/alternate.rs").single().mainRoot)
         assertEquals("src/targets/x86_64/x86_64Test", plan.partitionsForRelPath("tests/x86.rs").single().testRoot)
@@ -448,40 +482,46 @@ class CfgPartitionPlannerTest {
 
     @Test
     fun nativePointerWidthAndAppleArchitectureRemainWithinTheirCompileTargets() {
-        val plan = collectModuleCfgPartitions(
-            mapOf(
-                "lib.rs" to """
-                    cfg_if! {
-                        if #[cfg(unix)] { mod unix; }
-                        else if #[cfg(any(target_env = "wasi", target_os = "wasi"))] { mod wasi; }
-                    }
-                    #[cfg(any(target_env = "musl", target_env = "ohos"))] mod musl;
-                """.trimIndent(),
-                "unix/mod.rs" to """
-                    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos", target_os = "netbsd"))]
-                    mod bsd;
-                    #[cfg(target_os = "android")] mod android;
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mod linux;
-                """.trimIndent(),
-                "unix/bsd/mod.rs" to """
-                    #[cfg(target_vendor = "apple")] mod apple;
-                """.trimIndent(),
-                "unix/bsd/apple/mod.rs" to """
-                    cfg_if! {
-                        if #[cfg(target_pointer_width = "32")] { mod b32; }
-                        else if #[cfg(target_pointer_width = "64")] { mod b64; }
-                    }
-                """.trimIndent(),
-                "unix/bsd/apple/b64/mod.rs" to """#[cfg(target_arch = "aarch64")] mod aarch64;""",
-                "unix/android/mod.rs" to """#[cfg(target_pointer_width = "32")] mod b32;""",
-                "unix/linux/mod.rs" to """
-                    cfg_if! {
-                        if #[cfg(target_pointer_width = "32")] { mod x32; }
-                        else { mod lp64; }
-                    }
-                """.trimIndent(),
-            ),
-        )
+        val plan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "lib.rs" to
+                        """
+                        cfg_if! {
+                            if #[cfg(unix)] { mod unix; }
+                            else if #[cfg(any(target_env = "wasi", target_os = "wasi"))] { mod wasi; }
+                        }
+                        #[cfg(any(target_env = "musl", target_env = "ohos"))] mod musl;
+                        """.trimIndent(),
+                    "unix/mod.rs" to
+                        """
+                        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos", target_os = "watchos", target_os = "netbsd"))]
+                        mod bsd;
+                        #[cfg(target_os = "android")] mod android;
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mod linux;
+                        """.trimIndent(),
+                    "unix/bsd/mod.rs" to
+                        """
+                        #[cfg(target_vendor = "apple")] mod apple;
+                        """.trimIndent(),
+                    "unix/bsd/apple/mod.rs" to
+                        """
+                        cfg_if! {
+                            if #[cfg(target_pointer_width = "32")] { mod b32; }
+                            else if #[cfg(target_pointer_width = "64")] { mod b64; }
+                        }
+                        """.trimIndent(),
+                    "unix/bsd/apple/b64/mod.rs" to """#[cfg(target_arch = "aarch64")] mod aarch64;""",
+                    "unix/android/mod.rs" to """#[cfg(target_pointer_width = "32")] mod b32;""",
+                    "unix/linux/mod.rs" to
+                        """
+                        cfg_if! {
+                            if #[cfg(target_pointer_width = "32")] { mod x32; }
+                            else { mod lp64; }
+                        }
+                        """.trimIndent(),
+                ),
+            )
         val unsupported = listOf(CfgSourcePartition.UnsupportedTarget)
         assertEquals(unsupported, plan.partitionsForRelPath("musl/mod.rs"))
         assertEquals(unsupported, plan.partitionsForRelPath("unix/bsd/apple/b32/mod.rs"))
@@ -792,24 +832,25 @@ class CfgPartitionPlannerTest {
         val namespace = "io.github.kotlinmania.rustlang.std"
         val properties = "project.namespace=$namespace\n"
         val source = "/crate/src/os/windows/fs.rs"
-        val sources = mapOf(
-            "/crate/src/lib.rs" to "pub mod os;",
-            "/crate/src/os/mod.rs" to
-                """
-                #[cfg(doc)]
-                cfg_select! { _ => { pub mod windows; } }
-                #[cfg(not(doc))]
-                cfg_select! { target_family = "windows" => { pub mod windows; } }
-                """.trimIndent(),
-            "/crate/src/os/windows/mod.rs" to "pub mod fs;",
-            source to
-                """
-                #[cfg(windows)]
-                pub fn backend() -> i32 { 1 }
-                #[cfg(not(windows))]
-                pub fn backend() -> i32 { 0 }
-                """.trimIndent(),
-        )
+        val sources =
+            mapOf(
+                "/crate/src/lib.rs" to "pub mod os;",
+                "/crate/src/os/mod.rs" to
+                    """
+                    #[cfg(doc)]
+                    cfg_select! { _ => { pub mod windows; } }
+                    #[cfg(not(doc))]
+                    cfg_select! { target_family = "windows" => { pub mod windows; } }
+                    """.trimIndent(),
+                "/crate/src/os/windows/mod.rs" to "pub mod fs;",
+                source to
+                    """
+                    #[cfg(windows)]
+                    pub fn backend() -> i32 { 1 }
+                    #[cfg(not(windows))]
+                    pub fn backend() -> i32 { 0 }
+                    """.trimIndent(),
+            )
         val written = linkedMapOf<String, String>()
         runSingleFileCommand(
             args = arrayOf("translate", "-r", "-f", "-o", "/proj", source),

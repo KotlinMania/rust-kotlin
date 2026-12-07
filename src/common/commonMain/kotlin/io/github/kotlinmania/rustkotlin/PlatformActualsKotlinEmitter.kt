@@ -76,8 +76,11 @@ internal abstract class PlatformActualsKotlinEmitter(
                 returnBridgeKind = entry.returnBridgeKind,
                 isVariadic = entry.isVariadicFallback,
                 message =
-                    if (unbridgeableThrowsAddonError) "Native FFI addon is not available"
-                    else "Unsupported C ABI bridge for ${entry.kotlinName}",
+                    if (unbridgeableThrowsAddonError) {
+                        "Native FFI addon is not available"
+                    } else {
+                        "Unsupported C ABI bridge for ${entry.kotlinName}"
+                    },
             )
         } else {
             collector.renderFallbackActualFunction(

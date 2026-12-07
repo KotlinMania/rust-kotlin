@@ -1274,7 +1274,7 @@ internal class TypePathLoweringContext(
 
     private fun shouldStarProjectAssociatedArgument(bounded: String?, associated: String): Boolean =
         bounded != null &&
-            (bounded == associated || bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames)
+            (bounded == associated || (bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames))
 }
 
 internal abstract class TypePathLoweringRule {
@@ -1897,11 +1897,12 @@ internal fun KotlinJ2KEmitter.lookupRustPathDependencyAbi(qualifiedName: String)
 
 internal fun KotlinJ2KEmitter.hasSourceProviderInstanceMethod(renderedOwner: String, method: String): Boolean {
     val owner = dependencyNominalTypePath(renderedOwner.headKotlinTypePath()) ?: return false
-    val (namespace, abi) = lookupRustPathDependencyAbi(owner) ?: run {
-        val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
-        if (!owner.startsWith("$std.")) return false
-        std to (headerContext.rustStdStaticTraitAbi?.invoke() ?: return false)
-    }
+    val (namespace, abi) =
+        lookupRustPathDependencyAbi(owner) ?: run {
+            val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+            if (!owner.startsWith("$std.")) return false
+            std to (headerContext.rustStdStaticTraitAbi?.invoke() ?: return false)
+        }
     return "${owner.removePrefix("$namespace.")}.$method" in abi.scopedInstanceMethodKeys
 }
 
@@ -1967,7 +1968,11 @@ private fun KotlinJ2KEmitter.instantiateProjectedTypeAlias(path: Path): Pair<Syn
 internal fun KotlinJ2KEmitter.genericProjectedTypeAliasName(ty: SynType): String? {
     val path = unwrapSynType(ty).unqualifiedPath() ?: return null
     val applied = instantiateProjectedTypeAlias(path)?.first ?: return null
-    val ownerPath = applied.qself?.ty?.let(::unwrapSynType)?.unqualifiedPath() ?: return null
+    val ownerPath =
+        applied.qself
+            ?.ty
+            ?.let(::unwrapSynType)
+            ?.unqualifiedPath() ?: return null
     return extractAssocProjectionNameFromType(applied).takeIf { ownerPath.firstKotlinTypeName() in activeTypeParamNames }
 }
 
@@ -2004,12 +2009,14 @@ internal fun KotlinJ2KEmitter.renderProjectedTypeAlias(path: Path, selfTypeName:
             if (ownerPath?.firstKotlinTypeName() in activeTypeParamNames) {
                 val declaration = lookupDeclaredTraitAst(traitKt, traitPath)
                 val subjectNames = listOfNotNull(ownerHead, extractAssocProjectionNameFromType(qself.ty)).distinct()
-                val bound = subjectNames.flatMap { currentTypeParamBoundTraitPaths[it].orEmpty() }.firstOrNull { candidate ->
-                    declaration != null && candidate.lastKotlinTypeName() == traitKt && lookupDeclaredTraitAst(traitKt, candidate) == declaration
-                }
+                val bound =
+                    subjectNames.flatMap { currentTypeParamBoundTraitPaths[it].orEmpty() }.firstOrNull { candidate ->
+                        declaration != null && candidate.lastKotlinTypeName() == traitKt && lookupDeclaredTraitAst(traitKt, candidate) == declaration
+                    }
                 if (bound != null) {
                     val boundArgs = (bound.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
-                    boundArgs.filterIsInstance<GenericArgument.AssocTypeArg>()
+                    boundArgs
+                        .filterIsInstance<GenericArgument.AssocTypeArg>()
                         .firstOrNull { it.assoc.ident.cleanIdent() == associated }
                         ?.let { return renderType(it.assoc.ty, selfTypeName) }
                     if (assocKt in currentTraitAssocParamNames && assocKt in lookupTraitDefaultlessAssocTypes(traitKt, traitPath)) {
@@ -2260,9 +2267,16 @@ internal class TypeParameterClauseEmitter(
             for (bound in bounds) {
                 if (bound !is TypeParamBound.Trait || bound.maybe != null) continue
                 val trait = bound.path.lastKotlinTypeName() ?: continue
-                val angle = bound.path.segments.last()?.arguments as? PathArguments.AngleBracketed
-                val explicit = angle?.args?.filterIsInstance<GenericArgument.AssocTypeArg>()
-                    ?.mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) }.orEmpty()
+                val angle =
+                    bound.path.segments
+                        .last()
+                        ?.arguments as? PathArguments.AngleBracketed
+                val explicit =
+                    angle
+                        ?.args
+                        ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                        ?.mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) }
+                        .orEmpty()
                 for (associated in emitter.lookupTraitDefaultlessAssocTypes(trait, bound.path)) {
                     if (associated !in explicit) owners.getOrPut(associated, ::linkedSetOf).add(subject)
                 }

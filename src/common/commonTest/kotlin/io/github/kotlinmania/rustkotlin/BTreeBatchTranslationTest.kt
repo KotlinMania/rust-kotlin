@@ -6,17 +6,19 @@ import kotlin.test.assertFalse
 
 class BTreeBatchTranslationTest {
     private val namespace = "io.github.kotlinmania.btree"
-    private val header = FileHeaderContext(
-        packageName = "$namespace.map.tests",
-        projectGroup = "io.github.kotlinmania",
-        projectNamespace = namespace,
-        isBatchCrateOutput = true,
-        portLintDirective = "none",
-    )
+    private val header =
+        FileHeaderContext(
+            packageName = "$namespace.map.tests",
+            projectGroup = "io.github.kotlinmania",
+            projectNamespace = namespace,
+            isBatchCrateOutput = true,
+            portLintDirective = "none",
+        )
 
     @Test
     fun infersKeysAndValuesFromInsertionLoopsAfterExpandingTestMacros() {
-        val source = """
+        val source =
+            """
             use std::collections::BTreeMap;
             macro_rules! append_case {
                 (${'$'}name:ident, ${'$'}len:expr) => {
@@ -32,7 +34,7 @@ class BTreeBatchTranslationTest {
                 };
             }
             append_case!(test_append_9, 9);
-        """.trimIndent()
+            """.trimIndent()
 
         val kotlin = renderSingleKotlinFile(source, header).text
         assertContains(kotlin, "import $namespace.BTreeMap")
@@ -44,7 +46,8 @@ class BTreeBatchTranslationTest {
 
     @Test
     fun usesTheTypesOfTheOuterMapInsertAfterAnInnerShadow() {
-        val source = """
+        val source =
+            """
             use std::collections::BTreeMap;
             pub fn build() {
                 let mut map = BTreeMap::new();
@@ -54,7 +57,7 @@ class BTreeBatchTranslationTest {
                 }
                 for key in 0u32..8 { map.insert(key, 8i64); }
             }
-        """.trimIndent()
+            """.trimIndent()
 
         val kotlin = renderSingleKotlinFile(source, header).text
         assertContains(kotlin, "map = BTreeMap.new<UInt, Long>()")
@@ -63,24 +66,28 @@ class BTreeBatchTranslationTest {
 
     @Test
     fun sameCrateImportsUseTheIndexedSiblingAndFlattenedInlineModule() {
-        val node = """
+        val node =
+            """
             pub struct NodeRef;
             pub(crate) mod marker {
                 pub(crate) struct Mut { pub value: i32 }
             }
-        """.trimIndent()
-        val source = """
+            """.trimIndent()
+        val source =
+            """
             use super::node::{self, marker, NodeRef};
             pub fn f(node: NodeRef, value: marker::Mut) -> node::NodeRef { node }
-        """.trimIndent()
-        val metadata = buildCrateRawAbiMetadataFromSources(
-            listOf("node.rs" to node, "fix.rs" to source),
-            splitModuleRoots = true,
-        )
-        val fixHeader = header.withCrateMetadata(metadata).copy(
-            packageName = "$namespace.fix",
-            crateFlatFileModules = listOf("node", "fix"),
-        )
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("node.rs" to node, "fix.rs" to source),
+                splitModuleRoots = true,
+            )
+        val fixHeader =
+            header.withCrateMetadata(metadata).copy(
+                packageName = "$namespace.fix",
+                crateFlatFileModules = listOf("node", "fix"),
+            )
         val kotlin = renderSingleKotlinFile(source, fixHeader).text
         assertContains(kotlin, "import $namespace.node.NodeRef")
         assertContains(kotlin, "import $namespace.node.Mut")
@@ -91,7 +98,8 @@ class BTreeBatchTranslationTest {
     @Test
     fun parentGlobResolvesLocalBTreeAndItsImportedMarkerModule() {
         val node = "pub(crate) mod marker { pub(crate) struct Mut { pub value: i32 } }"
-        val map = """
+        val map =
+            """
             use super::node::marker;
             pub struct BTreeMap<K, V> { pub key: K, pub value: V }
             impl<K, V> BTreeMap<K, V> {
@@ -99,24 +107,156 @@ class BTreeBatchTranslationTest {
                 pub fn insert(&mut self, key: K, value: V) {}
             }
             mod tests;
-        """.trimIndent()
-        val source = """
+            """.trimIndent()
+        val source =
+            """
             use super::*;
             pub fn f(marker: marker::Mut) -> BTreeMap<i32, i32> {
                 let mut map = BTreeMap::new();
                 for i in 0..8 { map.insert(i, i); }
                 map
             }
-        """.trimIndent()
-        val metadata = buildCrateRawAbiMetadataFromSources(
-            listOf("node.rs" to node, "map.rs" to map, "map/tests.rs" to source),
-            splitModuleRoots = true,
-        )
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("node.rs" to node, "map.rs" to map, "map/tests.rs" to source),
+                splitModuleRoots = true,
+            )
         val kotlin = renderSingleKotlinFile(source, header.withCrateMetadata(metadata)).text
         assertContains(kotlin, "import $namespace.map.BTreeMap")
         assertContains(kotlin, "import $namespace.node.Mut")
         assertContains(kotlin, "map = BTreeMap.new<Int, Int>()")
         assertFalse(kotlin.contains("import $namespace.BTreeMap"), kotlin)
         assertFalse(kotlin.contains("io.github.kotlinmania.marker"), kotlin)
+    }
+
+    @Test
+    fun dormantMutRefAndPtrReadWriteLowerWithoutTypeMismatchOrIoReadHijack() {
+        val borrowSource =
+            """
+            use core::marker::PhantomData;
+            use core::ptr::NonNull;
+            pub struct DormantMutRef<'a, T> {
+                ptr: NonNull<T>,
+                _marker: PhantomData<&'a mut T>,
+            }
+            impl<'a, T> DormantMutRef<'a, T> {
+                pub fn new(t: &'a mut T) -> (&'a mut T, Self) {
+                    let ptr = NonNull::from(t);
+                    let new_ref = unsafe { &mut *ptr.as_ptr() };
+                    (new_ref, Self { ptr, _marker: PhantomData })
+                }
+            }
+            """.trimIndent()
+        val coreHeader =
+            header.copy(
+                packageName = "$namespace.borrow",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                externalCrateSymbolPackages =
+                    mapOf(
+                        "core" to
+                            mapOf(
+                                "read" to listOf("io.github.kotlinmania.rustlang.core.ptr"),
+                                "write" to listOf("io.github.kotlinmania.rustlang.core.ptr"),
+                                "Read" to listOf("io.github.kotlinmania.rustlang.core.io.read"),
+                                "NonNull" to listOf("io.github.kotlinmania.rustlang.core.ptr.nonnull"),
+                            ),
+                    ),
+            )
+        val borrowKt = renderSingleKotlinFile(borrowSource, coreHeader).text
+        assertContains(borrowKt, "val newRef = rustDerefPtr<T>(ptr.asPtr())")
+
+        val memSource =
+            """
+            use core::ptr;
+            pub fn replace_val<T, R>(v: &mut T, change: impl FnOnce(T) -> (T, R)) -> R {
+                let value = unsafe { ptr::read(v) };
+                let (new_value, ret) = change(value);
+                unsafe { ptr::write(v, new_value); }
+                ret
+            }
+            """.trimIndent()
+        val memKt = renderSingleKotlinFile(memSource, coreHeader.copy(packageName = "$namespace.mem")).text
+        assertContains(memKt, "import io.github.kotlinmania.rustlang.core.ptr.read")
+        assertContains(memKt, "import io.github.kotlinmania.rustlang.core.ptr.write")
+        assertFalse(memKt.contains("io.github.kotlinmania.rustlang.core.io.read.Read"), memKt)
+        assertContains(memKt, "NonNull.from(v).asPtr()")
+    }
+
+    @Test
+    fun crossFileTypeAliasOwnerAndSealedMatchAndUninitializedTupleAndDefaultedTraitConstsLowerCleanly() {
+        val node =
+            """
+            use core::marker::PhantomData;
+            pub struct NodeRef<BorrowType, K, V, Type> {
+                height: usize,
+                _m: PhantomData<(BorrowType, K, V, Type)>,
+            }
+            pub enum Owned {}
+            pub struct Mut<'a>(PhantomData<&'a mut ()>);
+            pub enum LeafOrInternal {}
+            pub type Root<K, V> = NodeRef<Owned, K, V, LeafOrInternal>;
+            pub trait BorrowType {
+                const TRAVERSAL_PERMIT: bool = true;
+            }
+            impl BorrowType for Owned {
+                const TRAVERSAL_PERMIT: bool = false;
+            }
+            impl<'a> BorrowType for Mut<'a> {}
+            impl<K, V> Root<K, V> {
+                pub fn new() -> Self { panic!("fixture") }
+                pub fn borrow_mut(&mut self) -> NodeRef<Mut<'_>, K, V, LeafOrInternal> { panic!("fixture") }
+            }
+            impl<B, K, V, T> NodeRef<B, K, V, T> {
+                pub fn height(&self) -> usize { self.height }
+                pub fn calc_length(&self) -> usize { 0 }
+            }
+            """.trimIndent()
+        val split =
+            """
+            use super::node::Root;
+            impl<K, V> Root<K, V> {
+                pub fn calc_split_length(total_num: usize, root_a: &Root<K, V>, root_b: &Root<K, V>) -> (usize, usize) {
+                    let (length_a, length_b);
+                    if root_a.height() < root_b.height() {
+                        length_a = root_a.calc_length();
+                        length_b = total_num - length_a;
+                    } else {
+                        length_b = root_b.calc_length();
+                        length_a = total_num - length_b;
+                    }
+                    (length_a, length_b)
+                }
+                pub fn make_root() -> Root<K, V> {
+                    let mut r = Root::new();
+                    let _m = r.borrow_mut();
+                    r
+                }
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("node.rs" to node, "split.rs" to split),
+                splitModuleRoots = true,
+            )
+        val nodeKt =
+            renderSingleKotlinFile(
+                node,
+                header.withCrateMetadata(metadata).copy(packageName = "$namespace.node"),
+            ).text
+        assertContains(nodeKt, "public override val TRAVERSAL_PERMIT: Boolean = false")
+        assertContains(nodeKt, "public val TRAVERSAL_PERMIT: Boolean = true")
+
+        val splitKt =
+            renderSingleKotlinFile(
+                split,
+                header.withCrateMetadata(metadata).copy(packageName = "$namespace.split"),
+            ).text
+        assertContains(splitKt, "NodeRef.Companion.calcSplitLength")
+        assertContains(splitKt, "NodeRef.new")
+        assertContains(splitKt, "import $namespace.node.borrowMut")
+        assertContains(splitKt, "val lengthA: Int")
+        assertContains(splitKt, "val lengthB: Int")
+        assertFalse(splitKt.contains("val (lengthA, lengthB)"), splitKt)
     }
 }

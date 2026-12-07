@@ -196,8 +196,8 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
         val recvAtom = if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"
         return if (ptrKind == "CONST_PTR") "$recvAtom.fieldStorage.asConstPtr()" else "$recvAtom.fieldStorage"
     }
-    if (ptrKind == "CONST_PTR") {
-        val mutCoerced = coerceMutPtrArgToConstPtr(rendered, inferredArgTy)
+    if (ptrKind == "CONST_PTR" || ptrKind == "MUT_PTR") {
+        val mutCoerced = if (ptrKind == "CONST_PTR") coerceMutPtrArgToConstPtr(rendered, inferredArgTy) else rendered
         if (mutCoerced != rendered) return mutCoerced
         val headTy = inferredArgTy?.trim()?.removeSuffix("?")?.headKotlinTypePath()
         val trimmed = rendered.trim()
@@ -247,7 +247,11 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                     ?.firstOrNull()
                     ?: "$coreNs.ptr.nonnull"
             CoreIntrinsicLowering.registerCoreImport(this, "$nonNullPkg.NonNull")
-            return "NonNull.from($trimmed).asPtr().asConstPtr()"
+            return if (ptrKind == "CONST_PTR") {
+                "NonNull.from($trimmed).asPtr().asConstPtr()"
+            } else {
+                "NonNull.from($trimmed).asPtr()"
+            }
         }
         return mutCoerced
     }
@@ -902,17 +906,27 @@ private fun genericProjectionPredicates(generics: Generics): List<Pair<String, W
     return generics.wherePredicatesList().filterIsInstance<WherePredicate.TypePredicate>().mapNotNull { predicate ->
         val path = unwrapSynType(predicate.boundedTy) as? SynType.Path ?: return@mapNotNull null
         if (path.qself == null && path.path.segments.size < 2) return@mapNotNull null
-        val owner = path.qself?.let { singleUnqualifiedPathIdent(unwrapSynType(it.ty)) } ?: path.path.segments.first()?.identText()
+        val owner =
+            path.qself?.let { singleUnqualifiedPathIdent(unwrapSynType(it.ty)) } ?: path.path.segments
+                .first()
+                ?.identText()
         owner?.takeIf { it in parameters }?.let { it to predicate }
     }
 }
 
 internal fun projectedWhereTraitPaths(generics: Generics): Map<String, List<Path>> =
-    genericProjectionPredicates(generics).mapNotNull { (_, predicate) ->
-        val name = extractAssocProjectionNameFromType(predicate.boundedTy) ?: return@mapNotNull null
-        val paths = predicate.bounds.toList().filterIsInstance<TypeParamBound.Trait>().filter { it.maybe == null }.map { it.path }
-        if (paths.isEmpty()) null else name to paths
-    }.groupBy({ it.first }, { it.second }).mapValues { (_, paths) -> paths.flatten() }
+    genericProjectionPredicates(generics)
+        .mapNotNull { (_, predicate) ->
+            val name = extractAssocProjectionNameFromType(predicate.boundedTy) ?: return@mapNotNull null
+            val paths =
+                predicate.bounds
+                    .toList()
+                    .filterIsInstance<TypeParamBound.Trait>()
+                    .filter { it.maybe == null }
+                    .map { it.path }
+            if (paths.isEmpty()) null else name to paths
+        }.groupBy({ it.first }, { it.second })
+        .mapValues { (_, paths) -> paths.flatten() }
 
 internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
     generics: Generics,
@@ -939,40 +953,51 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
     val ownerSimple = ownerTypeSimpleName ?: currentBoundedTypeName?.headKotlinTypePath()
     fun boundParameters(rawParamIdent: String, bounds: List<TypeParamBound>, projectedOwner: SynType? = null): List<SourceAssociatedParameter> =
         bounds
-                .filterIsInstance<TypeParamBound.Trait>()
-                .filter { bound ->
-                    val bIdent = bound.path.lastIdentText()
-                    val lastSegArgs =
-                        bound.path.segments
-                            .last()
-                            ?.arguments
-                    bIdent != "SimdElement" &&
-                        bIdent != "MaskElement" &&
-                        !(bIdent in setOf("Fn", "FnMut", "FnOnce") && lastSegArgs is PathArguments.Parenthesized)
-                }.flatMap { bound ->
-                    val trait = bound.path.lastIdentText().orEmpty()
-                    val sameFileAssocs =
-                        sameFileLayoutIndex()
-                            .traitsByIdent[trait]
-                            ?.singleOrNull()
-                            ?.items
-                            ?.filterIsInstance<TraitItem.AssocType>()
+            .filterIsInstance<TypeParamBound.Trait>()
+            .filter { bound ->
+                val bIdent = bound.path.lastIdentText()
+                val lastSegArgs =
+                    bound.path.segments
+                        .last()
+                        ?.arguments
+                bIdent != "SimdElement" &&
+                    bIdent != "MaskElement" &&
+                    !(bIdent in setOf("Fn", "FnMut", "FnOnce") && lastSegArgs is PathArguments.Parenthesized)
+            }.flatMap { bound ->
+                val trait = bound.path.lastIdentText().orEmpty()
+                val sameFileAssocs =
+                    sameFileLayoutIndex()
+                        .traitsByIdent[trait]
+                        ?.singleOrNull()
+                        ?.items
+                        ?.filterIsInstance<TraitItem.AssocType>()
+                        .orEmpty()
+                        .mapNotNull { if (it.default == null) rustTypeIdentToKotlin(it.ident.toString()) else null }
+                val assocNames = sameFileAssocs.ifEmpty { lookupTraitDefaultlessAssocTypes(rustTypeIdentToKotlin(trait), bound.path) }
+                val explicit =
+                    if (projectedOwner == null) {
+                        emptySet()
+                    } else {
+                        val arguments =
+                            bound.path.segments
+                                .last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        arguments
+                            ?.args
+                            ?.toList()
                             .orEmpty()
-                            .mapNotNull { if (it.default == null) rustTypeIdentToKotlin(it.ident.toString()) else null }
-                    val assocNames = sameFileAssocs.ifEmpty { lookupTraitDefaultlessAssocTypes(rustTypeIdentToKotlin(trait), bound.path) }
-                    val explicit = if (projectedOwner == null) emptySet() else {
-                        val arguments = bound.path.segments.last()?.arguments as? PathArguments.AngleBracketed
-                        arguments?.args?.toList().orEmpty().filterIsInstance<GenericArgument.AssocTypeArg>()
+                            .filterIsInstance<GenericArgument.AssocTypeArg>()
                             .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.toString()) }
                     }
-                    assocNames.mapNotNull {
-                        if (it != ownerSimple && it !in explicit) SourceAssociatedParameter(rawParamIdent, trait, it, projectedOwner) else null
-                    }
+                assocNames.mapNotNull {
+                    if (it != ownerSimple && it !in explicit) SourceAssociatedParameter(rawParamIdent, trait, it, projectedOwner) else null
                 }
+            }
     val direct = declaredTypeParams.flatMap { name -> boundParameters(name, boundsByParam[name].orEmpty()) }
-    val projected = genericProjectionPredicates(generics).flatMap { (owner, predicate) ->
-        boundParameters(owner, predicate.bounds.toList(), predicate.boundedTy)
-    }
+    val projected =
+        genericProjectionPredicates(generics).flatMap { (owner, predicate) ->
+            boundParameters(owner, predicate.bounds.toList(), predicate.boundedTy)
+        }
     return (direct + projected).distinct()
 }
 
@@ -1149,7 +1174,8 @@ internal fun KotlinJ2KEmitter.rustPathDependencyScalarLayout(type: SynType, rend
             if (owner in inspector.declaredTypeNames || owner in activeTypeParamNames) return null
             val raw = path.takeIf { it.segments.size == 1 }?.lastCleanIdent()
             val sourceBinding =
-                raw?.takeIf { rustTypeIdentToKotlin(it) == owner }
+                raw
+                    ?.takeIf { rustTypeIdentToKotlin(it) == owner }
                     ?.let(scopeBuilder::resolveModuleBinding)
                     ?.takeUnless { it.isModuleImport }
                     ?.importedPath
@@ -1171,9 +1197,10 @@ internal fun KotlinJ2KEmitter.sourcePointerLayout(
 
 internal fun KotlinJ2KEmitter.localReprCStruct(type: SynType): Item.Struct? {
     val name = type.unqualifiedPath()?.singleSegment()?.cleanIdent() ?: return null
-    val declaration = activeLocalBlockItems.filterIsInstance<Item.Struct>().firstOrNull {
-        it.ident.cleanIdent() == name && !itemHasDocOnlyCfg(it)
-    } ?: return null
+    val declaration =
+        activeLocalBlockItems.filterIsInstance<Item.Struct>().firstOrNull {
+            it.ident.cleanIdent() == name && !itemHasDocOnlyCfg(it)
+        } ?: return null
     return declaration.takeIf { StructLayoutComputer.parseStructRepr(it.attrs).isReprC }
 }
 
@@ -1633,6 +1660,7 @@ private class SourceAstTypeInferrer(
         val u = ty?.let(::unwrapSynType) ?: return null
         return when (u) {
             is SynType.Reference -> unwrapPointerContainerElem(u.elem, preserveSliceForNonNull) ?: u.elem
+            is SynType.Ptr -> u.elem
             is SynType.Slice -> u.elem
             is SynType.Array -> u.elem
             is SynType.Path -> {
@@ -1661,6 +1689,25 @@ private class SourceAstTypeInferrer(
         if ((lastIdent == "null_mut" || lastIdent == "null") && lastIdent !in emitter.inspector.declaredTopLevelFnRawNames) {
             val element = last.arguments.angleTypeArgs().singleOrNull()
             if (element != null) return synPtrType(element, isMut = lastIdent == "null_mut")
+        }
+        if (path.size >= 2 &&
+            path[path.size - 2].cleanIdent() == "NonNull" &&
+            lastIdent in setOf("from", "new", "new_unchecked") &&
+            call.args.size == 1
+        ) {
+            val rawArgTy =
+                call.args
+                    .toList()
+                    .firstOrNull()
+                    ?.let(::inferInitializer)
+                    ?.let(::unwrapSynType)
+            val pointee =
+                when (rawArgTy) {
+                    is SynType.Reference -> rawArgTy.elem
+                    is SynType.Ptr -> rawArgTy.elem
+                    else -> rawArgTy
+                }
+            if (pointee != null) return synPtrType(pointee, isMut = true)
         }
         if (path.size == 1) {
             val declaration = emitter.transparentDeclaration(path.single().identText())

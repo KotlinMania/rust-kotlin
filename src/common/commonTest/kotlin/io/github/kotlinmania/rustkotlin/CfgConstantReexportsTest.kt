@@ -8,49 +8,55 @@ import kotlin.test.assertFalse
 internal fun renderAndroidConstantReexportFixture(): Map<String, String> {
     val root = "/crate/src"
     val namespace = "io.github.kotlinmania.androidconstantprobe"
-    val sources = mapOf(
-        "$root/lib.rs" to """
-            #[cfg(target_os = "android")]
-            pub mod android;
-        """.trimIndent(),
-        "$root/android/mod.rs" to """
-            cfg_if! {
-                if #[cfg(target_pointer_width = "64")] {
-                    mod b64;
-                    pub use self::b64::*;
+    val sources =
+        mapOf(
+            "$root/lib.rs" to
+                """
+                #[cfg(target_os = "android")]
+                pub mod android;
+                """.trimIndent(),
+            "$root/android/mod.rs" to
+                """
+                cfg_if! {
+                    if #[cfg(target_pointer_width = "64")] {
+                        mod b64;
+                        pub use self::b64::*;
+                    }
                 }
-            }
 
-            pub const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
-            pub fn directory_flag() -> i32 { self::b64::O_DIRECTORY }
-            pub fn syscall(number: i64) -> i64 { number }
-        """.trimIndent(),
-        "$root/android/b64/mod.rs" to """
-            macro_rules! f { (${'$'}item:item) => { ${'$'}item }; }
+                pub const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
+                pub fn directory_flag() -> i32 { self::b64::O_DIRECTORY }
+                pub fn syscall(number: i64) -> i64 { number }
+                """.trimIndent(),
+            "$root/android/b64/mod.rs" to
+                """
+                macro_rules! f { (${'$'}item:item) => { ${'$'}item }; }
 
-            f! { pub fn accept4() -> i64 { super::syscall(SYS_accept4) } }
+                f! { pub fn accept4() -> i64 { super::syscall(SYS_accept4) } }
 
-            cfg_if! {
-                if #[cfg(target_arch = "x86_64")] {
-                    mod x86_64;
-                    pub use self::x86_64::*;
-                } else if #[cfg(target_arch = "aarch64")] {
-                    mod aarch64;
-                    pub use self::aarch64::*;
+                cfg_if! {
+                    if #[cfg(target_arch = "x86_64")] {
+                        mod x86_64;
+                        pub use self::x86_64::*;
+                    } else if #[cfg(target_arch = "aarch64")] {
+                        mod aarch64;
+                        pub use self::aarch64::*;
+                    }
                 }
-            }
-        """.trimIndent(),
-        "$root/android/b64/aarch64/mod.rs" to """
-            pub const O_DIRECTORY: i32 = 0x4000;
-            pub const SYS_accept4: i64 = 242;
-            pub const UNUSED: i32 = 1;
-        """.trimIndent(),
-        "$root/android/b64/x86_64/mod.rs" to """
-            pub const O_DIRECTORY: i32 = 0x10000;
-            pub const SYS_accept4: i64 = 288;
-            pub const UNUSED: i32 = 2;
-        """.trimIndent(),
-    )
+                """.trimIndent(),
+            "$root/android/b64/aarch64/mod.rs" to
+                """
+                pub const O_DIRECTORY: i32 = 0x4000;
+                pub const SYS_accept4: i64 = 242;
+                pub const UNUSED: i32 = 1;
+                """.trimIndent(),
+            "$root/android/b64/x86_64/mod.rs" to
+                """
+                pub const O_DIRECTORY: i32 = 0x10000;
+                pub const SYS_accept4: i64 = 288;
+                pub const UNUSED: i32 = 2;
+                """.trimIndent(),
+        )
     val written = linkedMapOf<String, String>()
     runSingleFileCommand(
         args = arrayOf("translate", "--recursive", "--force", "--output", "/proj", root),

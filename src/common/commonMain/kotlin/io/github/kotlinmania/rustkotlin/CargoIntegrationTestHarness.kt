@@ -49,8 +49,9 @@ internal fun discoverCargoIntegrationTestHarnesses(
     return selected.flatMap { (directory, packageInputs) ->
         val manifest = requireNotNull(manifestByDirectory[directory])
         val libraryAlias = (manifest.libraryName ?: requireNotNull(manifest.packageName)).replace('-', '_')
-        val libraryEntryPath = cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
-            .takeIf { it in inputs || readExistingOrNull(it) != null }
+        val libraryEntryPath =
+            cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
+                .takeIf { it in inputs || readExistingOrNull(it) != null }
         manifest.integrationTestTargets.filter { it.harness }.mapNotNull { target ->
             val candidates = target.path?.let(::listOf) ?: listOf("tests/${target.name}.rs", "tests/${target.name}/main.rs")
             val entry = candidates.map { cargoHarnessJoinPath(directory, it) }.singleOrNull { it in packageInputs } ?: return@mapNotNull null
@@ -67,15 +68,17 @@ internal fun planCargoIntegrationTestHarness(
     readExistingOrNull: (String) -> String?,
 ): CargoIntegrationTestHarnessPlan {
     val requiredFeatures = harness.target.requiredFeatures
-    val testProfile = baseProfile.copy(
-        enabledCfgFlags = baseProfile.enabledCfgFlags + "test",
-        disabledCfgFlags = baseProfile.disabledCfgFlags - "test",
-        enabledFeatures = if (!partitionTargets && baseProfile.enabledFeatures == null && requiredFeatures.isNotEmpty()) {
-            requiredFeatures
-        } else {
-            baseProfile.enabledFeatures
-        },
-    )
+    val testProfile =
+        baseProfile.copy(
+            enabledCfgFlags = baseProfile.enabledCfgFlags + "test",
+            disabledCfgFlags = baseProfile.disabledCfgFlags - "test",
+            enabledFeatures =
+                if (!partitionTargets && baseProfile.enabledFeatures == null && requiredFeatures.isNotEmpty()) {
+                    requiredFeatures
+                } else {
+                    baseProfile.enabledFeatures
+                },
+        )
     val ownedPaths = linkedSetOf(harness.entryPath)
     if (testProfile.enabledFeatures?.containsAll(requiredFeatures) == false) {
         return CargoIntegrationTestHarnessPlan(ownedPaths, emptyList())
@@ -83,22 +86,26 @@ internal fun planCargoIntegrationTestHarness(
     val testsDirectory = cargoHarnessJoinPath(harness.manifestRoot, "tests")
     val byProfile = mutableMapOf<CfgTargetProfile, CargoHarnessModuleAssembly>()
     val entry = recognizeRust(requireNotNull(readExistingOrNull(harness.entryPath)) { "Cargo test entry ${harness.entryPath} is missing" })
-    fun assemble(profile: CfgTargetProfile): RecognizedRust? = byProfile.getOrPut(profile) {
-        CargoHarnessModuleGraph(readExistingOrNull).assemble(harness.entryPath, entry, profile).also { assembly ->
-            ownedPaths += assembly.modulePaths.filter { it.startsWith("$testsDirectory/") }
-        }
-    }.recognized
+    fun assemble(profile: CfgTargetProfile): RecognizedRust? =
+        byProfile
+            .getOrPut(profile) {
+                CargoHarnessModuleGraph(readExistingOrNull).assemble(harness.entryPath, entry, profile).also { assembly ->
+                    ownedPaths += assembly.modulePaths.filter { it.startsWith("$testsDirectory/") }
+                }
+            }.recognized
 
-    val harnessPartition = if (requiredFeatures.isNotEmpty() && testProfile.enabledFeatures == null && partitionTargets) {
-        CfgSourcePartition.Feature(requiredFeatures.last().lowercase().replace('_', '-'), requiredFeatures)
-    } else {
-        CfgSourcePartition.Core
-    }
-    val rootPartitions = if (partitionTargets) {
-        cargoHarnessTestCfgPartitions(entry.file.attrs, emptyList(), harnessPartition, testProfile, partitionDirOverrides)
-    } else {
-        listOf(harnessPartition)
-    }
+    val harnessPartition =
+        if (requiredFeatures.isNotEmpty() && testProfile.enabledFeatures == null && partitionTargets) {
+            CfgSourcePartition.Feature(requiredFeatures.last().lowercase().replace('_', '-'), requiredFeatures)
+        } else {
+            CfgSourcePartition.Core
+        }
+    val rootPartitions =
+        if (partitionTargets) {
+            cargoHarnessTestCfgPartitions(entry.file.attrs, emptyList(), harnessPartition, testProfile, partitionDirOverrides)
+        } else {
+            listOf(harnessPartition)
+        }
     val testsByPartition = linkedMapOf<CfgSourcePartition, MutableSet<List<String>>>()
     val featureNames = linkedSetOf<String>()
     for (rootPartition in rootPartitions) {
@@ -112,17 +119,25 @@ internal fun planCargoIntegrationTestHarness(
                 if (item is Item.Mod && inline != null) {
                     scan(inline.items, path + item.ident.toString().removePrefix("r#"), itemAttributes)
                 } else if (item is Item.Fn && item.isCargoHarnessTest()) {
-                    val partitions = if (partitionTargets) {
-                        cargoHarnessTestCfgPartitions(
-                            itemAttributes, item.inlineTestBodyCfgAttributes(), rootPartition, moduleProfile, partitionDirOverrides,
-                        )
-                    } else {
-                        listOf(rootPartition)
-                    }
+                    val partitions =
+                        if (partitionTargets) {
+                            cargoHarnessTestCfgPartitions(
+                                itemAttributes,
+                                item.inlineTestBodyCfgAttributes(),
+                                rootPartition,
+                                moduleProfile,
+                                partitionDirOverrides,
+                            )
+                        } else {
+                            listOf(rootPartition)
+                        }
                     for (partition in partitions) {
                         if (partition is CfgSourcePartition.Feature) featureNames += partition.requiredFeatures
                         if (partition is CfgSourcePartition.FeatureFallback) featureNames += partition.disabledFeatures
-                        testsByPartition.getOrPut(partition) { linkedSetOf() } += path + item.sig.ident.toString().removePrefix("r#")
+                        testsByPartition.getOrPut(partition) { linkedSetOf() } += path +
+                            item.sig.ident
+                                .toString()
+                                .removePrefix("r#")
                     }
                 }
             }
@@ -135,12 +150,13 @@ internal fun planCargoIntegrationTestHarness(
             TranslationSession.cfgTargetProfile = previous
         }
     }
-    val variants = testsByPartition.mapNotNull { (partition, tests) ->
-        val profile = testProfile.forPartition(partition, featureNames)
-        val unit = assemble(profile) ?: return@mapNotNull null
-        val items = selectCargoHarnessTests(unit.file.items, emptyList(), tests)
-        CargoIntegrationTestVariant(partition, profile, unit.copy(file = unit.file.copy(items = items)))
-    }
+    val variants =
+        testsByPartition.mapNotNull { (partition, tests) ->
+            val profile = testProfile.forPartition(partition, featureNames)
+            val unit = assemble(profile) ?: return@mapNotNull null
+            val items = selectCargoHarnessTests(unit.file.items, emptyList(), tests)
+            CargoIntegrationTestVariant(partition, profile, unit.copy(file = unit.file.copy(items = items)))
+        }
     return CargoIntegrationTestHarnessPlan(ownedPaths, variants)
 }
 
@@ -154,7 +170,10 @@ private fun selectCargoHarnessTests(items: List<Item>, path: List<String>, tests
                 val children = selectCargoHarnessTests(inline.items, path + item.ident.toString().removePrefix("r#"), tests)
                 item.copy(content = inline.copy(items = children))
             }
-            item is Item.Fn && item.isCargoHarnessTest() && path + item.sig.ident.toString().removePrefix("r#") !in tests -> null
+            item is Item.Fn && item.isCargoHarnessTest() && path +
+                item.sig.ident
+                    .toString()
+                    .removePrefix("r#") !in tests -> null
             else -> item
         }
     }
@@ -163,10 +182,11 @@ internal fun renderCargoIntegrationTestVariant(
     variant: CargoIntegrationTestVariant,
     headerContext: FileHeaderContext,
 ): SingleFileTranslation {
-    val emitted = translateRustSourceToKotlinDetailed(
-        variant.recognized,
-        headerContext.copy(cfgTargetProfile = variant.profile, hasInlineCargoTestModules = true),
-    )
+    val emitted =
+        translateRustSourceToKotlinDetailed(
+            variant.recognized,
+            headerContext.copy(cfgTargetProfile = variant.profile, hasInlineCargoTestModules = true),
+        )
     return SingleFileTranslation(
         text = emitted.text,
         summary = "Cargo integration test harness translated",
@@ -182,11 +202,12 @@ internal fun KotlinJ2KEmitter.resolveInlineCargoTestModulePath(rawSegments: List
     val scope = currentModPathPrefix
     val superCount = segments.takeWhile { it == "super" }.size
     if (superCount > scope.size) return null
-    val navigationCount = when (segments.first()) {
-        "crate", "self" -> 1
-        "super" -> superCount
-        else -> 0
-    }
+    val navigationCount =
+        when (segments.first()) {
+            "crate", "self" -> 1
+            "super" -> superCount
+            else -> 0
+        }
     val moduleDepth = if (segments.first() == "crate") 0 else scope.size - superCount
     val remainder = segments.drop(navigationCount)
     val name = remainder.lastOrNull() ?: return null
@@ -195,26 +216,69 @@ internal fun KotlinJ2KEmitter.resolveInlineCargoTestModulePath(rawSegments: List
         binding?.importedPath?.let { return it }
     }
     val modulePath = scope.take(moduleDepth) + remainder.dropLast(1)
-    val moduleItems = modulePath.fold(file.items) { items, module ->
-        val declaration = items.filterIsInstance<Item.Mod>().singleOrNull {
-            it.ident.toString().removePrefix("r#") == module && !itemHasDocOnlyCfg(it)
+    val moduleItems =
+        modulePath.fold(file.items) { items, module ->
+            val declaration =
+                items.filterIsInstance<Item.Mod>().singleOrNull {
+                    it.ident.toString().removePrefix("r#") == module && !itemHasDocOnlyCfg(it)
+                }
+            (declaration?.content as? ModContent.Inline)?.items ?: return null
         }
-        (declaration?.content as? ModContent.Inline)?.items ?: return null
-    }
-    val kotlinName = moduleItems.firstNotNullOfOrNull { item ->
-        if (itemHasDocOnlyCfg(item)) return@firstNotNullOfOrNull null
-        when (item) {
-            is Item.Fn -> item.sig.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustFunctionIdentToKotlin)
-            is Item.Const -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustConstIdentToKotlin)
-            is Item.Static -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustConstIdentToKotlin)
-            is Item.Struct -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustTypeIdentToKotlin)
-            is Item.Enum -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustTypeIdentToKotlin)
-            is Item.Union -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustTypeIdentToKotlin)
-            is Item.ItemType -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustTypeIdentToKotlin)
-            is Item.Trait -> item.ident.toString().removePrefix("r#").takeIf { it == name }?.let(::rustTypeIdentToKotlin)
-            else -> null
-        }
-    } ?: return null
+    val kotlinName =
+        moduleItems.firstNotNullOfOrNull { item ->
+            if (itemHasDocOnlyCfg(item)) return@firstNotNullOfOrNull null
+            when (item) {
+                is Item.Fn ->
+                    item.sig.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustFunctionIdentToKotlin)
+                is Item.Const ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustConstIdentToKotlin)
+                is Item.Static ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustConstIdentToKotlin)
+                is Item.Struct ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustTypeIdentToKotlin)
+                is Item.Enum ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustTypeIdentToKotlin)
+                is Item.Union ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustTypeIdentToKotlin)
+                is Item.ItemType ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustTypeIdentToKotlin)
+                is Item.Trait ->
+                    item.ident
+                        .toString()
+                        .removePrefix("r#")
+                        .takeIf { it == name }
+                        ?.let(::rustTypeIdentToKotlin)
+                else -> null
+            }
+        } ?: return null
     return headerContext.packageName?.let { "$it.$kotlinName" }
 }
 
@@ -224,10 +288,19 @@ private data class CargoHarnessModuleAssembly(
 )
 
 /** Mount each Syn module declaration in its own crate, including private modules outside tests/. */
-private class CargoHarnessModuleGraph(private val readExistingOrNull: (String) -> String?) {
-    private data class ModuleDirectory(val normal: String, val pathAttribute: String)
+private class CargoHarnessModuleGraph(
+    private val readExistingOrNull: (String) -> String?,
+) {
+    private data class ModuleDirectory(
+        val normal: String,
+        val pathAttribute: String,
+    )
 
-    private data class ModuleSplice(val start: Int, val end: Int, val source: String)
+    private data class ModuleSplice(
+        val start: Int,
+        val end: Int,
+        val source: String,
+    )
 
     private val activeFiles = linkedSetOf<String>()
     private val modulePaths = linkedSetOf<String>()
@@ -237,9 +310,12 @@ private class CargoHarnessModuleGraph(private val readExistingOrNull: (String) -
         TranslationSession.cfgTargetProfile = profile
         return try {
             val entryParent = cargoHarnessParentPath(entryPath)
-            val assembled = if (isDocOnlyCfgAttribute(entry.file.attrs)) null else {
-                readModule(entryPath, entry, ModuleDirectory(entryParent, entryParent)).let(::recognizeRust)
-            }
+            val assembled =
+                if (isDocOnlyCfgAttribute(entry.file.attrs)) {
+                    null
+                } else {
+                    readModule(entryPath, entry, ModuleDirectory(entryParent, entryParent)).let(::recognizeRust)
+                }
             CargoHarnessModuleAssembly(assembled, modulePaths.toSet())
         } finally {
             TranslationSession.cfgTargetProfile = previous
@@ -282,16 +358,21 @@ private class CargoHarnessModuleGraph(private val readExistingOrNull: (String) -
             val override = extractActiveModulePathOverride(item.attrs)
             when (val content = item.content) {
                 is ModContent.Inline -> {
-                    val next = if (override == null) cargoHarnessJoinPath(directory.normal, name)
-                        else cargoHarnessJoinPath(directory.pathAttribute, override)
+                    val next =
+                        if (override == null) {
+                            cargoHarnessJoinPath(directory.normal, name)
+                        } else {
+                            cargoHarnessJoinPath(directory.pathAttribute, override)
+                        }
                     collectExternalModuleSplices(container, content.items, ModuleDirectory(next, next), replacements)
                 }
                 is ModContent.Unnamed -> {
-                    val candidates = if (override == null) {
-                        listOf(cargoHarnessJoinPath(directory.normal, "$name.rs"), cargoHarnessJoinPath(directory.normal, "$name/mod.rs"))
-                    } else {
-                        listOf(cargoHarnessJoinPath(directory.pathAttribute, override))
-                    }
+                    val candidates =
+                        if (override == null) {
+                            listOf(cargoHarnessJoinPath(directory.normal, "$name.rs"), cargoHarnessJoinPath(directory.normal, "$name/mod.rs"))
+                        } else {
+                            listOf(cargoHarnessJoinPath(directory.pathAttribute, override))
+                        }
                     val sources = candidates.mapNotNull { path -> readExistingOrNull(path)?.let { path to it } }
                     // An undecided cfg may select a different #[path] after target partitioning.
                     if (sources.isEmpty() && cfgAttrPreferenceScore(item.attrs) < 3 && item.attrs.any { it.path().isIdent("cfg_attr") }) continue
@@ -319,7 +400,9 @@ private fun cargoHarnessParentPath(path: String): String {
 }
 
 private fun cargoHarnessJoinPath(directory: String, child: String): String =
-    normalizeLexicalPath(when {
-        child.startsWith('/') || child.getOrNull(1) == ':' || directory.isEmpty() -> child
-        else -> "$directory/$child"
-    })
+    normalizeLexicalPath(
+        when {
+            child.startsWith('/') || child.getOrNull(1) == ':' || directory.isEmpty() -> child
+            else -> "$directory/$child"
+        },
+    )

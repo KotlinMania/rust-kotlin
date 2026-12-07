@@ -697,11 +697,13 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         val sigHeader =
             renderFunctionSignature(
                 sig = item.sig,
-                visPrefix = vis + when (platform) {
-                    is CfgModuleEmission.Common -> "expect "
-                    is CfgModuleEmission.Actual -> "actual "
-                    null -> ""
-                },
+                visPrefix =
+                    vis +
+                        when (platform) {
+                            is CfgModuleEmission.Common -> "expect "
+                            is CfgModuleEmission.Actual -> "actual "
+                            null -> ""
+                        },
                 openPrefix = "",
                 selfTypeName = null,
                 ownerGenerics = null,
@@ -1605,18 +1607,19 @@ private class StructDeclarationEmitter(
                 (!isLocalItem || StructLayoutComputer.parseStructRepr(item.attrs).isReprC)
             ) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
-                    val layoutFunction = StructLayoutComputer.renderStructTypeLayoutMethod(
-                        layout = computedStructLayout,
-                        genericTypeParamsRendered = typeParams,
-                        selfTypeWithGenerics = selfTypeWithGenerics,
-                        coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext),
-                        indent = if (isLocalItem) indent else "$indent    ",
-                        emittedFieldTypesByName = fieldNameAndTypes.toMap(),
-                        useBodyPropertiesCtor = useBodyPropertiesForLargeStruct,
-                        emitter = emitter,
-                        localFunctionName = if (isLocalItem) item.localTypeLayoutName() else null,
-                        whereClause = if (isLocalItem) whereClause else "",
-                    )
+                    val layoutFunction =
+                        StructLayoutComputer.renderStructTypeLayoutMethod(
+                            layout = computedStructLayout,
+                            genericTypeParamsRendered = typeParams,
+                            selfTypeWithGenerics = selfTypeWithGenerics,
+                            coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext),
+                            indent = if (isLocalItem) indent else "$indent    ",
+                            emittedFieldTypesByName = fieldNameAndTypes.toMap(),
+                            useBodyPropertiesCtor = useBodyPropertiesForLargeStruct,
+                            emitter = emitter,
+                            localFunctionName = if (isLocalItem) item.localTypeLayoutName() else null,
+                            whereClause = if (isLocalItem) whereClause else "",
+                        )
                     if (isLocalItem) localLayoutFunction = layoutFunction else extraCompanionMembers += layoutFunction
                 }
             }
@@ -2424,14 +2427,25 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
         val hasVariantCollidingWithTypeName = isSimpleEnum && variants.any { rustTypeIdentToKotlin(it.ident.toString()) == typeName }
         if ((useFinalAbiLayout || hasVariantCollidingWithTypeName) && isSimpleEnum && typeParams.isEmpty() && superTraits.isEmpty()) {
             return renderReprKotlinEnumClass(
-                sb, item, variants, attachedImpls, typeName, selfTypeWithGenerics, vis, indent, isLocalItem, multilineHeader, fixedWidthReprType,
+                sb,
+                item,
+                variants,
+                attachedImpls,
+                typeName,
+                selfTypeWithGenerics,
+                vis,
+                indent,
+                isLocalItem,
+                multilineHeader,
+                fixedWidthReprType,
             )
         }
 
         val enumLayoutMembers =
-            fixedWidthReprType?.let { reprType ->
-                listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, variantKotlinNames.toList(), "$indent        "))
-            }.orEmpty()
+            fixedWidthReprType
+                ?.let { reprType ->
+                    listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, variantKotlinNames.toList(), "$indent        "))
+                }.orEmpty()
         val enumAssocTypeParamNames = sourceAssociatedParameters(item.generics).map { it.associated }
         val attachedMembers =
             withOwnerSupertraitScope(superTraits, ownerIsPublic = (vis == "public ")) {
@@ -2545,10 +2559,11 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
     val reprKotlinType = fixedWidthReprType ?: extractEnumReprKotlinType(item.attrs) ?: "UInt"
     val reprNumKind = resolveNumericKind(reprKotlinType) ?: NumericKind.U32
     val enumLayoutMembers =
-        fixedWidthReprType?.let { reprType ->
-            val entries = variants.map { reprKotlinEnumEntryName(it, typeName) }.distinct()
-            listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, entries, "$indent        "))
-        }.orEmpty()
+        fixedWidthReprType
+            ?.let { reprType ->
+                val entries = variants.map { reprKotlinEnumEntryName(it, typeName) }.distinct()
+                listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, entries, "$indent        "))
+            }.orEmpty()
     val enumFilteredImpls =
         attachedImpls.filterNot { it.traitPath?.path?.lastIdentText() in setOf("Clone", "Default") }
     val attachedMembers =

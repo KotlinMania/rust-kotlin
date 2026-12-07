@@ -317,8 +317,9 @@ internal fun renderTaggedTwoArmTry(
         } else {
             ""
         }
-    val arms = "is $sumTypeName.$continueArmSimple<*, *> -> tryResult.$continueAccessor; " +
-        "is $sumTypeName.$earlyReturnArmSimple<*, *> -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
+    val arms =
+        "is $sumTypeName.$continueArmSimple<*, *> -> tryResult.$continueAccessor; " +
+            "is $sumTypeName.$earlyReturnArmSimple<*, *> -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
     // A when subject declaration cannot contain the writable property used for some Rust borrows.
     return if ("var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }) {
         "kotlin.run { val tryResult = $scrutineeExpr; when (tryResult) { $arms } }"
@@ -730,9 +731,11 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
     if (core is Expr.MethodCall) {
         val rawMethod = core.method.toString().removePrefix("r#")
         if (rawMethod in setOf("write_str", "write_char", "pad") && core.args.size == 1 && core.turbofish == null &&
-            (!headerContext.scalarChar ||
-                isFmtStringBuilderReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName) ||
-                isAppendableTypeParamReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName))
+            (
+                !headerContext.scalarChar ||
+                    isFmtStringBuilderReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName) ||
+                    isAppendableTypeParamReceiver(core.receiver, singleUnqualifiedCleanIdent(core.receiver), selfTypeName)
+            )
         ) {
             return true
         }

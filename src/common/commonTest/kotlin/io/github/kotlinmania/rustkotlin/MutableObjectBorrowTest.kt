@@ -31,22 +31,23 @@ class MutableObjectBorrowTest {
 
     @Test
     fun methodAndFieldAccessReadThroughAMutablePlace() {
-        val kotlin = renderSingleKotlinFile(
-            """
-            pub struct Payload { pub count: i32 }
-            impl Payload {
-                pub fn bump(&mut self) { self.count += 1; }
-            }
-            pub struct Slot<T> { pub inner: T }
-            impl<T> Slot<T> {
-                pub fn slot_mut(&mut self) -> &mut T { &mut self.inner }
-            }
-            pub fn update(slot: &mut Slot<Payload>) -> i32 {
-                slot.slot_mut().bump();
-                slot.slot_mut().count
-            }
-            """.trimIndent(),
-        ).text
+        val kotlin =
+            renderSingleKotlinFile(
+                """
+                pub struct Payload { pub count: i32 }
+                impl Payload {
+                    pub fn bump(&mut self) { self.count += 1; }
+                }
+                pub struct Slot<T> { pub inner: T }
+                impl<T> Slot<T> {
+                    pub fn slot_mut(&mut self) -> &mut T { &mut self.inner }
+                }
+                pub fn update(slot: &mut Slot<Payload>) -> i32 {
+                    slot.slot_mut().bump();
+                    slot.slot_mut().count
+                }
+                """.trimIndent(),
+            ).text
 
         assertContains(kotlin, "fun slotMut(): kotlin.reflect.KMutableProperty0<T>")
         assertContains(kotlin, ".get().bump()")

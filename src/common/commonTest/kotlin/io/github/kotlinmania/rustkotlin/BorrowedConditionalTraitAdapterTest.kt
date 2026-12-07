@@ -31,76 +31,79 @@ internal fun renderBorrowedConditionalReaderFixture(includeUnprovenUses: Boolean
         }
     val unforwardedDefault =
         if (includeUnprovenUses) "fn default_size(&self) -> usize { std::mem::size_of_val(self) }" else ""
-    val sources = mapOf(
-        "$sourceRoot/lib.rs" to "pub mod io; pub mod buffered;",
-        "$sourceRoot/io.rs" to """
-            pub trait Reader {
-                fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8>;
-                fn single_byte(&mut self) -> u8;
-                fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
-                    default_read_exact(self, buf)
-                }
-                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
-                $unforwardedDefault
-            }
-
-            pub fn default_read_exact<R: Reader + ?Sized>(r: &mut R, buf: &mut [u8]) -> Result<usize, u8> {
-                r.read(buf)
-            }
-
-            pub fn borrow_identity<R: Reader + ?Sized>(r: &mut R) -> &mut R { r }
-
-            pub trait SpecializedByte {
-                fn special_byte(&mut self) -> u8;
-            }
-
-            pub fn delegated_single_byte<R: Reader>(reader: &mut R) -> u8 { read_single_byte(reader) }
-            fn read_single_byte<R: Reader>(reader: &mut R) -> u8 { reader.single_byte() }
-
-            pub struct Device { pub byte: u8 }
-
-            impl Reader for Device {
-                fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
-                    if self.byte == 0 { return Err(9); }
-                    buf[0] = self.byte;
-                    self.byte = 0;
-                    Ok(1)
-                }
-
-                fn single_byte(&mut self) -> u8 {
-                    let byte = self.byte;
-                    self.byte = 0;
-                    byte
-                }
-            }
-        """.trimIndent() + "\n$unprovenHelpers",
-        "$sourceRoot/buffered.rs" to """
-            use crate::io::{Reader, SpecializedByte};
-
-            pub struct Buffered<R: ?Sized> { pub buffered: u8, pub inner: R }
-
-            impl<R: Reader + ?Sized> Reader for Buffered<R> {
-                fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
-                    if self.buffered != 0 {
-                        buf[0] = self.buffered;
-                        self.buffered = 0;
-                        return Ok(1);
+    val sources =
+        mapOf(
+            "$sourceRoot/lib.rs" to "pub mod io; pub mod buffered;",
+            "$sourceRoot/io.rs" to
+                """
+                pub trait Reader {
+                    fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8>;
+                    fn single_byte(&mut self) -> u8;
+                    fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
+                        default_read_exact(self, buf)
                     }
-                    self.inner.read(buf)
+                    fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                    $unforwardedDefault
                 }
 
-                fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
-                    crate::io::default_read_exact(self, buf)
+                pub fn default_read_exact<R: Reader + ?Sized>(r: &mut R, buf: &mut [u8]) -> Result<usize, u8> {
+                    r.read(buf)
                 }
 
-                fn single_byte(&mut self) -> u8 { self.inner.single_byte() }
-            }
+                pub fn borrow_identity<R: Reader + ?Sized>(r: &mut R) -> &mut R { r }
 
-            impl<S> SpecializedByte for Buffered<S> where Self: Reader {
-                fn special_byte(&mut self) -> u8 { crate::io::delegated_single_byte(self) }
-            }
-        """.trimIndent() + "\n$unprovenCalls",
-    )
+                pub trait SpecializedByte {
+                    fn special_byte(&mut self) -> u8;
+                }
+
+                pub fn delegated_single_byte<R: Reader>(reader: &mut R) -> u8 { read_single_byte(reader) }
+                fn read_single_byte<R: Reader>(reader: &mut R) -> u8 { reader.single_byte() }
+
+                pub struct Device { pub byte: u8 }
+
+                impl Reader for Device {
+                    fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
+                        if self.byte == 0 { return Err(9); }
+                        buf[0] = self.byte;
+                        self.byte = 0;
+                        Ok(1)
+                    }
+
+                    fn single_byte(&mut self) -> u8 {
+                        let byte = self.byte;
+                        self.byte = 0;
+                        byte
+                    }
+                }
+                """.trimIndent() + "\n$unprovenHelpers",
+            "$sourceRoot/buffered.rs" to
+                """
+                use crate::io::{Reader, SpecializedByte};
+
+                pub struct Buffered<R: ?Sized> { pub buffered: u8, pub inner: R }
+
+                impl<R: Reader + ?Sized> Reader for Buffered<R> {
+                    fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
+                        if self.buffered != 0 {
+                            buf[0] = self.buffered;
+                            self.buffered = 0;
+                            return Ok(1);
+                        }
+                        self.inner.read(buf)
+                    }
+
+                    fn read_exact(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
+                        crate::io::default_read_exact(self, buf)
+                    }
+
+                    fn single_byte(&mut self) -> u8 { self.inner.single_byte() }
+                }
+
+                impl<S> SpecializedByte for Buffered<S> where Self: Reader {
+                    fn special_byte(&mut self) -> u8 { crate::io::delegated_single_byte(self) }
+                }
+                """.trimIndent() + "\n$unprovenCalls",
+        )
     return runSplitCrateCommand(
         args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.readprobe", "-o", "/crate/out", sourceRoot),
         sources = sources,

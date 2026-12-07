@@ -75,11 +75,16 @@ class LibcTargetBackendSelectionTest {
     @Test fun sharedUnixSourceResolvesTheSharedLibcDeclaration() {
         val profile = CfgTargetProfile(targetFamilies = setOf("unix"))
         assertEquals("unix", cfgTargetPlatformAffinitySubpackage(profile))
-        val header = syntheticLibcHeader(profile).copy(
-            externalCrateSymbolPackages = mapOf("libc" to mapOf(
-                "dup2" to listOf(pkg("fuchsia"), pkg("unix"), pkg("windows")),
-            )),
-        )
+        val header =
+            syntheticLibcHeader(profile).copy(
+                externalCrateSymbolPackages =
+                    mapOf(
+                        "libc" to
+                            mapOf(
+                                "dup2" to listOf(pkg("fuchsia"), pkg("unix"), pkg("windows")),
+                            ),
+                    ),
+            )
         val source = "use libc::dup2; pub fn duplicate(src: i32, dst: i32) -> i32 { unsafe { dup2(src, dst) } }"
         val output = translateRustSourceToKotlin(recognizeRust(source), header)
         assertTrue(output.contains("import $libcNs.unix.dup2"), output)

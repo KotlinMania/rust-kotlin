@@ -497,7 +497,10 @@ public object StructLayoutComputer {
         val leaf = path.lastCleanIdent() ?: return null
         val binding =
             if (path.segments.size == 1) {
-                emitter.scopeBuilder.resolveModuleBinding(leaf)?.takeUnless { it.isModuleImport }?.importedPath
+                emitter.scopeBuilder
+                    .resolveModuleBinding(leaf)
+                    ?.takeUnless { it.isModuleImport }
+                    ?.importedPath
             } else {
                 null
             }

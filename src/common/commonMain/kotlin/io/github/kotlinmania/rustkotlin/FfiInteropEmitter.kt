@@ -55,7 +55,9 @@ public data class CompanionInteropFile(
         get() = kind.isFfiChannelArtifact
 }
 
-private enum class FfiKotlinPlatform(val companionKind: CompanionInteropKind) {
+private enum class FfiKotlinPlatform(
+    val companionKind: CompanionInteropKind,
+) {
     Jvm(CompanionInteropKind.JvmKotlinActuals),
     AndroidJvm(CompanionInteropKind.AndroidKotlinActuals),
     Native(CompanionInteropKind.NativeKotlinActuals),

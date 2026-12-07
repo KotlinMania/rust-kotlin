@@ -594,17 +594,18 @@ private class CfgPredicateTokenEvaluator(
     companion object {
         private val ALWAYS_FALSE_CFG_FLAGS = setOf("miri", "doc", "rustdoc", "doctest", "bootstrap")
         private val APPLE_TARGET_OS = setOf("ios", "macos", "tvos", "visionos", "watchos")
-        private val OS_TARGET_FAMILIES = mapOf(
-            "android" to "unix",
-            "ios" to "unix",
-            "linux" to "unix",
-            "macos" to "unix",
-            "tvos" to "unix",
-            "visionos" to "unix",
-            "watchos" to "unix",
-            "wasi" to "wasm",
-            "windows" to "windows",
-        )
+        private val OS_TARGET_FAMILIES =
+            mapOf(
+                "android" to "unix",
+                "ios" to "unix",
+                "linux" to "unix",
+                "macos" to "unix",
+                "tvos" to "unix",
+                "visionos" to "unix",
+                "watchos" to "unix",
+                "wasi" to "wasm",
+                "windows" to "windows",
+            )
         private val POINTER_WIDTHS_16_OR_32 = setOf(16, 32)
         private val ATOMIC_WIDTHS_64 = setOf("8", "16", "32", "64", "ptr")
         private val ATOMIC_WIDTHS_32 = setOf("8", "16", "32", "ptr")
@@ -962,11 +963,12 @@ internal class MacroRulesFileExpander(
             if (providerExports.isNotEmpty() && itemHasDocOnlyCfg(item)) continue
             val unconditional = item.attrs.none { it.path().isIdent("cfg") || it.path().isIdent("cfg_attr") }
             collectExplicitImports(item.tree, emptyList()) { binding, target ->
-                val directExport = when {
-                    target.size != 2 -> null
-                    target.first() == "crate" && unconditional && item.leadingColon == null -> qualifiedExports[target.last()]
-                    else -> providerExports[target.first()]?.get(target.last())
-                }
+                val directExport =
+                    when {
+                        target.size != 2 -> null
+                        target.first() == "crate" && unconditional && item.leadingColon == null -> qualifiedExports[target.last()]
+                        else -> providerExports[target.first()]?.get(target.last())
+                    }
                 candidates.getOrPut(binding) { mutableListOf() }.add(directExport)
             }
         }
@@ -2748,10 +2750,11 @@ internal fun expandFileMacroRules(
     crateExportedMacroSources: List<String> = emptyList(),
 ): ExpandedFileMacroRules = expandFileMacroRules(file, collectCrateMacroDefinitions(crateMacroSources, crateExportedMacroSources))
 
-internal fun expandFileMacroRules(file: File, headerContext: FileHeaderContext): ExpandedFileMacroRules = expandFileMacroRules(
-    file,
-    collectCrateMacroDefinitions(headerContext.crateMacroSources, headerContext.crateExportedMacroSources, headerContext.crateMacroProviderSources),
-)
+internal fun expandFileMacroRules(file: File, headerContext: FileHeaderContext): ExpandedFileMacroRules =
+    expandFileMacroRules(
+        file,
+        collectCrateMacroDefinitions(headerContext.crateMacroSources, headerContext.crateExportedMacroSources, headerContext.crateMacroProviderSources),
+    )
 
 internal class CrateMacroDefinitions(
     val inScope: Map<String, MacroRulesDef>,
@@ -2765,21 +2768,24 @@ internal fun collectCrateMacroDefinitions(
     crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
 ): CrateMacroDefinitions =
     CrateMacroDefinitions(
-        inScope = buildMap {
-            for (source in crateMacroSources) putAll(collectExternalMacroDefs(source))
-        },
-        qualifiedExports = buildMap {
-            for (source in crateExportedMacroSources) putAll(collectExternalMacroDefs(source, exportedOnly = true))
-        },
-        providerExports = crateMacroProviderSources.mapValues { (alias, sources) ->
+        inScope =
             buildMap {
-                for (source in sources) {
-                    for ((name, definition) in collectExternalMacroDefs(source, exportedOnly = true)) {
-                        put(name, definition.copy(definingCrate = alias))
+                for (source in crateMacroSources) putAll(collectExternalMacroDefs(source))
+            },
+        qualifiedExports =
+            buildMap {
+                for (source in crateExportedMacroSources) putAll(collectExternalMacroDefs(source, exportedOnly = true))
+            },
+        providerExports =
+            crateMacroProviderSources.mapValues { (alias, sources) ->
+                buildMap {
+                    for (source in sources) {
+                        for ((name, definition) in collectExternalMacroDefs(source, exportedOnly = true)) {
+                            put(name, definition.copy(definingCrate = alias))
+                        }
                     }
                 }
-            }
-        },
+            },
     )
 
 internal fun expandFileMacroRules(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules {

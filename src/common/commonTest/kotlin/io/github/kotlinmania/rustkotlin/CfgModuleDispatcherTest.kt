@@ -47,40 +47,41 @@ internal fun renderCfgModuleDispatcherFixture(
             pub fn windows_impl(&self) -> bool { self.readable }
         }
         """.trimIndent()
-    val sources = mutableMapOf(
-        "$root/lib.rs" to "pub mod fs; pub mod io; pub mod consumer;",
-        "$root/io.rs" to "pub struct Cursor { pub offset: i32 }",
-        "$root/fs/mod.rs" to
-            """
-            cfg_select! {
-                any(target_family = "unix", target_os = "wasi") => { mod unix; use unix as imp; use unix::stat as read_native_attr; }
-                target_os = "windows" => { mod windows; use windows as imp; use windows::stat as read_native_attr; }
-                target_os = "hermit" => { mod hermit; use hermit as imp; use hermit::stat as read_native_attr; }
-                target_os = "motor" => { mod motor; use motor as imp; use motor::stat as read_native_attr; }
-                target_os = "solid_asp3" => { mod solid; use solid as imp; use solid::stat as read_native_attr; }
-                target_os = "uefi" => { mod uefi; use uefi as imp; use uefi::stat as read_native_attr; }
-                target_os = "vexos" => { mod vexos; use vexos as imp; use vexos::stat as read_native_attr; }
-                _ => { mod unsupported; use unsupported as imp; use unsupported::stat as read_native_attr; }
-            }
-            pub use imp::{File, FileAttr, OpenOptions};
-            pub fn metadata() -> FileAttr { read_native_attr() }
-            pub fn canonicalize() -> FileAttr { imp::call_stat(&imp::canonicalize) }
-            """.trimIndent(),
-        "$root/fs/unix.rs" to backend(1),
-        "$root/fs/windows.rs" to (backend(2) + "\n#[cfg(test)] mod tests;"),
-        "$root/fs/windows/tests.rs" to "fn helper() -> i32 { 2 } #[test] fn uses_windows() { assert_eq!(helper(), 2); }",
-        "$root/fs/unsupported.rs" to backend(3),
-        "$root/consumer.rs" to
-            """
-            use crate::fs as fs_imp;
-            pub fn get_attr() -> fs_imp::FileAttr { fs_imp::metadata() }
-            pub fn sync_file() -> bool {
-                let mut options = fs_imp::OpenOptions::new();
-                options.read(true);
-                fs_imp::File::open(&options).fsync()
-            }
-            """.trimIndent(),
-    )
+    val sources =
+        mutableMapOf(
+            "$root/lib.rs" to "pub mod fs; pub mod io; pub mod consumer;",
+            "$root/io.rs" to "pub struct Cursor { pub offset: i32 }",
+            "$root/fs/mod.rs" to
+                """
+                cfg_select! {
+                    any(target_family = "unix", target_os = "wasi") => { mod unix; use unix as imp; use unix::stat as read_native_attr; }
+                    target_os = "windows" => { mod windows; use windows as imp; use windows::stat as read_native_attr; }
+                    target_os = "hermit" => { mod hermit; use hermit as imp; use hermit::stat as read_native_attr; }
+                    target_os = "motor" => { mod motor; use motor as imp; use motor::stat as read_native_attr; }
+                    target_os = "solid_asp3" => { mod solid; use solid as imp; use solid::stat as read_native_attr; }
+                    target_os = "uefi" => { mod uefi; use uefi as imp; use uefi::stat as read_native_attr; }
+                    target_os = "vexos" => { mod vexos; use vexos as imp; use vexos::stat as read_native_attr; }
+                    _ => { mod unsupported; use unsupported as imp; use unsupported::stat as read_native_attr; }
+                }
+                pub use imp::{File, FileAttr, OpenOptions};
+                pub fn metadata() -> FileAttr { read_native_attr() }
+                pub fn canonicalize() -> FileAttr { imp::call_stat(&imp::canonicalize) }
+                """.trimIndent(),
+            "$root/fs/unix.rs" to backend(1),
+            "$root/fs/windows.rs" to (backend(2) + "\n#[cfg(test)] mod tests;"),
+            "$root/fs/windows/tests.rs" to "fn helper() -> i32 { 2 } #[test] fn uses_windows() { assert_eq!(helper(), 2); }",
+            "$root/fs/unsupported.rs" to backend(3),
+            "$root/consumer.rs" to
+                """
+                use crate::fs as fs_imp;
+                pub fn get_attr() -> fs_imp::FileAttr { fs_imp::metadata() }
+                pub fn sync_file() -> bool {
+                    let mut options = fs_imp::OpenOptions::new();
+                    options.read(true);
+                    fs_imp::File::open(&options).fsync()
+                }
+                """.trimIndent(),
+        )
     if (includeConditionalReexport) {
         val commonReexport = "pub use crate::fs::common::ExtraHomeDirs;"
         sources["$root/fs/mod.rs"] = sources.getValue("$root/fs/mod.rs") +
@@ -97,7 +98,8 @@ internal fun renderCfgModuleDispatcherFixture(
     }
     if (includeTimeExports || includeAppleTimeBackend) {
         sources["$root/lib.rs"] = sources.getValue("$root/lib.rs") + " pub mod time;"
-        sources["$root/time/mod.rs"] = """
+        sources["$root/time/mod.rs"] =
+            """
             cfg_select! {
                 target_os = "motor" => { use moto_rt::time as imp; }
                 all(target_vendor = "fortanix", target_env = "sgx") => { mod sgx; use sgx as imp; }
@@ -106,9 +108,10 @@ internal fun renderCfgModuleDispatcherFixture(
                 _ => { mod unsupported; use unsupported as imp; }
             }
             pub use imp::{SystemTime, UNIX_EPOCH};
-        """.trimIndent()
+            """.trimIndent()
         for ((backend, epoch) in mapOf("unix" to 0, "windows" to 42, "unsupported" to 1)) {
-            sources["$root/time/$backend.rs"] = """
+            sources["$root/time/$backend.rs"] =
+                """
                 pub struct SystemTime { pub seconds: i32 }
                 pub const UNIX_EPOCH: SystemTime = SystemTime { seconds: $epoch };
                 impl SystemTime {
@@ -116,10 +119,11 @@ internal fun renderCfgModuleDispatcherFixture(
                     pub const MAX: SystemTime = SystemTime { seconds: 60 };
                     pub fn seconds(&self) -> i32 { self.seconds }
                 }
-            """.trimIndent()
+                """.trimIndent()
         }
         if (includeAppleTimeBackend) {
-            sources["$root/time/unix.rs"] = sources.getValue("$root/time/unix.rs") + """
+            sources["$root/time/unix.rs"] = sources.getValue("$root/time/unix.rs") +
+                """
 
                 #[cfg(target_vendor = "apple")]
                 pub const CLOCK: i32 = 8;
@@ -129,18 +133,20 @@ internal fun renderCfgModuleDispatcherFixture(
                     #[cfg(target_vendor = "apple")]
                     pub fn mach_ticks(&self) -> i32 { self.seconds * CLOCK }
                 }
-            """.trimIndent()
+                """.trimIndent()
         }
-        sources["$root/consumer.rs"] = sources.getValue("$root/consumer.rs") + """
+        sources["$root/consumer.rs"] = sources.getValue("$root/consumer.rs") +
+            """
 
             use crate::time::{SystemTime, UNIX_EPOCH};
             pub fn read_epoch() -> SystemTime { UNIX_EPOCH }
-        """.trimIndent()
+            """.trimIndent()
     }
     if (includeEnvironmentAndProcess) {
         sources["$root/lib.rs"] = sources.getValue("$root/lib.rs") + " pub mod env; pub mod process; pub mod os;"
         sources["$root/os/mod.rs"] = "pub use crate::env::*;"
-        sources["$root/env/mod.rs"] = """
+        sources["$root/env/mod.rs"] =
+            """
             mod shared;
             cfg_select! {
                 unix => { mod unix; pub use unix::*; }
@@ -148,16 +154,18 @@ internal fun renderCfgModuleDispatcherFixture(
                 all(target_os = "wasi", target_env = "p1") => { mod wasi; pub use wasi::*; }
                 _ => { mod unsupported; pub use unsupported::*; }
             }
-        """.trimIndent()
+            """.trimIndent()
         sources["$root/env/shared.rs"] = "pub struct Entry { pub value: i32 }"
         for ((backend, value) in mapOf("unix" to 1, "windows" to 2, "wasi" to 3, "unsupported" to 4)) {
-            sources["$root/env/$backend.rs"] = """
+            sources["$root/env/$backend.rs"] =
+                """
                 pub use super::shared::Entry;
                 pub fn get_env(key: i32) -> Entry { Entry { value: key + $value } }
                 ${if (backend == "unix") "pub fn unix_only() -> i32 { 0 }" else ""}
-            """.trimIndent()
+                """.trimIndent()
         }
-        sources["$root/process/mod.rs"] = """
+        sources["$root/process/mod.rs"] =
+            """
             cfg_select! {
                 unix => { mod unix; use unix as imp; }
                 windows => { mod windows; use windows as imp; }
@@ -172,20 +180,22 @@ internal fun renderCfgModuleDispatcherFixture(
             pub fn output() -> i32 { 10 }
             #[cfg(not(unix))]
             pub use imp::output;
-        """.trimIndent()
+            """.trimIndent()
         for (backend in listOf("unix", "windows", "unsupported")) {
-            sources["$root/process/$backend.rs"] = """
+            sources["$root/process/$backend.rs"] =
+                """
                 pub struct ChildPipe { pub fd: i32 }
                 pub fn read_output(pipe: ChildPipe) -> i32 { pipe.fd }
                 pub fn output() -> i32 { 20 }
-            """.trimIndent()
+                """.trimIndent()
         }
-        sources["$root/consumer.rs"] = sources.getValue("$root/consumer.rs") + """
+        sources["$root/consumer.rs"] = sources.getValue("$root/consumer.rs") +
+            """
 
             use crate::{os as env_imp, process as process_imp};
             pub fn read_env() -> env_imp::Entry { env_imp::get_env(5) }
             pub fn cap_output(pipe: process_imp::ChildPipe) -> i32 { process_imp::read_pipe(pipe) }
-        """.trimIndent()
+            """.trimIndent()
     }
     val written = linkedMapOf<String, String>()
     val props = "project.namespace=$namespace\n"
@@ -253,12 +263,13 @@ class CfgModuleDispatcherTest {
     fun appleScopedBackendAndActualsShareTheirTargetPartitions() {
         val written = renderCfgModuleDispatcherFixture(includeAppleTimeBackend = true)
         val pkg = "kotlin/io/github/kotlinmania/osdemo/time"
-        val partitions = mapOf(
-            "apple/appleMain" to "Apple",
-            "native/linux/linuxMain" to "Linux",
-            "android/native/androidNativeMain" to "AndroidNative",
-            "js/wasm/wasmWasiMain" to "WasmWasi",
-        )
+        val partitions =
+            mapOf(
+                "apple/appleMain" to "Apple",
+                "native/linux/linuxMain" to "Linux",
+                "android/native/androidNativeMain" to "AndroidNative",
+                "js/wasm/wasmWasiMain" to "WasmWasi",
+            )
         for ((partition, suffix) in partitions) {
             val backend = written.getValue("/proj/src/$partition/$pkg/unix/Unix.kt")
             assertContains(backend, if (suffix == "Apple") "CLOCK: Int = 8" else "CLOCK: Int = 1")
@@ -324,12 +335,13 @@ class CfgModuleDispatcherTest {
         assertContains(written.getValue(webFallback), "fun stat()")
         assertFalse(written.keys.any { "/commonMain/" in it && it.endsWith("/unsupported/Unsupported.kt") })
 
-        val expected = mapOf(
-            "native/posix/posixMain/kotlin/$packagePath/FsPosixActuals.kt" to "unix",
-            "native/mingw/mingwMain/kotlin/$packagePath/FsMingwActuals.kt" to "windows",
-            "js/wasm/wasmWasiMain/kotlin/$packagePath/FsWasmWasiActuals.kt" to "unix",
-            "js/webMain/kotlin/$packagePath/FsWebActuals.kt" to "unsupported",
-        )
+        val expected =
+            mapOf(
+                "native/posix/posixMain/kotlin/$packagePath/FsPosixActuals.kt" to "unix",
+                "native/mingw/mingwMain/kotlin/$packagePath/FsMingwActuals.kt" to "windows",
+                "js/wasm/wasmWasiMain/kotlin/$packagePath/FsWasmWasiActuals.kt" to "unix",
+                "js/webMain/kotlin/$packagePath/FsWebActuals.kt" to "unsupported",
+            )
         assertEquals(expected.size, written.keys.count { it.endsWith("Actuals.kt") })
         for ((file, backend) in expected) {
             val actual = written.getValue("/proj/src/$file")
@@ -381,20 +393,21 @@ class CfgModuleDispatcherTest {
     @Test
     fun qualifiedBackendCallUsesItsOwnParameterTypes() {
         val namespace = "io.github.kotlinmania.osdemo"
-        val output = renderSingleKotlinFile(
-            """
-            pub struct Entry { pub code: i32 }
-            pub fn copy(from: &Entry, to: &Entry) -> i32 { crate::fs::unix::copy(from, to) }
-            """.trimIndent(),
-            FileHeaderContext(
-                packageName = "$namespace.fs",
-                projectNamespace = namespace,
-                crateSubpackageRawLeafNames = mapOf("fs" to "fs", "fs.unix" to "unix"),
-                crateSymbolSubpackages = mapOf("copy" to listOf("fs.unix")),
-                crateFnParamSimpleTypes = mapOf("fs.unix.copy#2" to listOf("Entry", "Entry")),
-                crateFnParamPointerKinds = mapOf("copy#2" to listOf("CONST_PTR", "")),
-            ),
-        ).text
+        val output =
+            renderSingleKotlinFile(
+                """
+                pub struct Entry { pub code: i32 }
+                pub fn copy(from: &Entry, to: &Entry) -> i32 { crate::fs::unix::copy(from, to) }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "$namespace.fs",
+                    projectNamespace = namespace,
+                    crateSubpackageRawLeafNames = mapOf("fs" to "fs", "fs.unix" to "unix"),
+                    crateSymbolSubpackages = mapOf("copy" to listOf("fs.unix")),
+                    crateFnParamSimpleTypes = mapOf("fs.unix.copy#2" to listOf("Entry", "Entry")),
+                    crateFnParamPointerKinds = mapOf("copy#2" to listOf("CONST_PTR", "")),
+                ),
+            ).text
         assertContains(output, "$namespace.fs.unix.copy(from, to)")
         assertFalse("NonNull.from(from)" in output)
     }

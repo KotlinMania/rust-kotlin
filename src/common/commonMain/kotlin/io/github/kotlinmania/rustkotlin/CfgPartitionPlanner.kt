@@ -77,13 +77,14 @@ internal data class CrateCfgPartitionPlan(
 ) {
     fun modulePathsForSource(relPath: String): List<String> = sharedModulePathsBySource[relPath] ?: listOf(relPath)
 
-    fun moduleSourcesForProfile(profile: CfgTargetProfile): Map<String, String> = buildMap {
-        for ((source, modules) in sharedModulePathsBySource) {
-            for (module in modules) {
-                if (partitionsForRelPath(module).any { it.isSelectedBy(profile) }) put(module, source)
+    fun moduleSourcesForProfile(profile: CfgTargetProfile): Map<String, String> =
+        buildMap {
+            for ((source, modules) in sharedModulePathsBySource) {
+                for (module in modules) {
+                    if (partitionsForRelPath(module).any { it.isSelectedBy(profile) }) put(module, source)
+                }
             }
         }
-    }
 
     fun partitionsForRelPath(relPath: String): List<CfgSourcePartition> {
         if (partitionsByPrefix.isEmpty()) return corePartitions
@@ -105,19 +106,20 @@ internal data class CrateCfgPartitionPlan(
     }
 
     fun refinePosixBackend(relPath: String, targets: List<CfgModuleTarget>): CrateCfgPartitionPlan {
-        val partitions = partitionsForRelPath(relPath).flatMap { partition ->
-            if (partition is CfgSourcePartition.TargetSourceSet && partition.mainRoot == "src/native/posix/posixMain") {
-                targets.filter { it.profile.targetFamilies?.contains("unix") == true }.map { target ->
-                    CfgSourcePartition.TargetSourceSet(
-                        target.sourceRoot,
-                        target.sourceRoot.removeSuffix("Main") + "Test",
-                        target.profile,
-                    )
+        val partitions =
+            partitionsForRelPath(relPath).flatMap { partition ->
+                if (partition is CfgSourcePartition.TargetSourceSet && partition.mainRoot == "src/native/posix/posixMain") {
+                    targets.filter { it.profile.targetFamilies?.contains("unix") == true }.map { target ->
+                        CfgSourcePartition.TargetSourceSet(
+                            target.sourceRoot,
+                            target.sourceRoot.removeSuffix("Main") + "Test",
+                            target.profile,
+                        )
+                    }
+                } else {
+                    listOf(partition)
                 }
-            } else {
-                listOf(partition)
             }
-        }
         return copy(partitionsByPrefix = partitionsByPrefix + (modulePrefixForRelFile(relPath) to partitions))
     }
 
@@ -237,8 +239,10 @@ internal fun collectModuleCfgPartitions(
         if ("mod" !in sourceText && "cfg_if" !in sourceText && "cfg_select" !in sourceText) continue
         val relDir = relFile.substringBeforeLast('/', missingDelimiterValue = "")
         val childBaseDir = childModuleBaseDir(relFile, relDir)
-        val cargoHarnessRoot = relFile.substringBefore('/', missingDelimiterValue = "")
-            .takeIf { it in cargoHarnessRoots }
+        val cargoHarnessRoot =
+            relFile
+                .substringBefore('/', missingDelimiterValue = "")
+                .takeIf { it in cargoHarnessRoots }
         ModulePartitionDeclScanner(tokens, cargoHarnessRoot).scan(
             parentPrefix = ownPrefix,
             relDir = relDir,
@@ -253,9 +257,10 @@ internal fun collectModuleCfgPartitions(
     val sharedModulePaths = linkedMapOf<String, List<String>>()
     for ((sourcePath, sourceDeclarations) in declarationsBySource) {
         val logicalPrefixes = sourceDeclarations.map { it.logicalPrefix }.distinct()
-        val sharedSource = sourcePath?.takeIf {
-            it in sourcePaths && logicalPrefixes.size > 1 && sourceDeclarations.any { declaration -> declaration.explicitSourcePath != null }
-        }
+        val sharedSource =
+            sourcePath?.takeIf {
+                it in sourcePaths && logicalPrefixes.size > 1 && sourceDeclarations.any { declaration -> declaration.explicitSourcePath != null }
+            }
         if (sharedSource != null) {
             val suffix = if (sharedSource.endsWith("/mod.rs", ignoreCase = true)) "/mod.rs" else ".rs"
             sharedModulePaths[sharedSource] = logicalPrefixes.map { "$it$suffix" }
@@ -343,10 +348,15 @@ internal fun inlineTestCfgPartitions(
     sourcePartition: CfgSourcePartition,
     profile: CfgTargetProfile,
     partitionDirOverrides: Map<String, Pair<String, String>>,
-): List<CfgSourcePartition> = planTestCfgPartitions(
-    attributes.mapNotNull(::inlineTestCfgPredicate), bodyAttributes.mapNotNull(::inlineTestCfgPredicate),
-    sourcePartition, profile, partitionDirOverrides, cargoHarness = false,
-)
+): List<CfgSourcePartition> =
+    planTestCfgPartitions(
+        attributes.mapNotNull(::inlineTestCfgPredicate),
+        bodyAttributes.mapNotNull(::inlineTestCfgPredicate),
+        sourcePartition,
+        profile,
+        partitionDirOverrides,
+        cargoHarness = false,
+    )
 
 internal fun cargoHarnessTestCfgPartitions(
     attributes: List<Attribute>,
@@ -357,9 +367,10 @@ internal fun cargoHarnessTestCfgPartitions(
 ): List<CfgSourcePartition> {
     val predicates = attributes.mapNotNull(::inlineTestCfgPredicate).map { it.restrictToSelectedFeatures(profile) }
     val bodyPredicates = bodyAttributes.mapNotNull(::inlineTestCfgPredicate)
-    return expandCargoHarnessCfgConditions(predicates).flatMap { guards ->
-        planTestCfgPartitions(guards, bodyPredicates, sourcePartition, profile, partitionDirOverrides, cargoHarness = true)
-    }.distinct()
+    return expandCargoHarnessCfgConditions(predicates)
+        .flatMap { guards ->
+            planTestCfgPartitions(guards, bodyPredicates, sourcePartition, profile, partitionDirOverrides, cargoHarness = true)
+        }.distinct()
 }
 
 private fun planTestCfgPartitions(
@@ -372,51 +383,56 @@ private fun planTestCfgPartitions(
 ): List<CfgSourcePartition> {
     val features = linkedSetOf<String>()
     val classified = classifySinglePredicateChain(predicates, features)
-    val declared = CrateCfgPartitionPlan(mapOf("" to classified), features)
-        .applyExplicitEnabledFeatures(profile.enabledFeatures.orEmpty()).partitionsForRelPath("")
+    val declared =
+        CrateCfgPartitionPlan(mapOf("" to classified), features)
+            .applyExplicitEnabledFeatures(profile.enabledFeatures.orEmpty())
+            .partitionsForRelPath("")
     val candidates = if (cargoHarness) declared.flatMap { narrowCargoHarnessHostPartition(it, sourcePartition) } else declared
-    return candidates.flatMap { candidate ->
-        val merged = mergeParentAndChildPartition(sourcePartition, candidate, features)
-        val overridden = applyPartitionDirOverrides(merged, partitionDirOverrides)
-        val target = overridden.targetSourceSet()
-        if (overridden == CfgSourcePartition.Core && bodyPredicates.any { it.mentionsWindows() && it.matchesTarget(profile) == null }) {
-            windowsConditionalInlineTestTargets().flatMap { runner -> refineInlineTestTarget(runner, bodyPredicates) }
-        } else if (target == null || overridden != merged) {
-            listOf(overridden)
-        } else {
-            refineInlineTestTarget(target, bodyPredicates).map { refined ->
-                when (merged) {
-                    is CfgSourcePartition.Feature -> merged.copy(target = refined, cfgHints = refined.cfgHints)
-                    is CfgSourcePartition.FeatureFallback -> merged.copy(target = refined, cfgHints = refined.cfgHints)
-                    else -> refined
+    return candidates
+        .flatMap { candidate ->
+            val merged = mergeParentAndChildPartition(sourcePartition, candidate, features)
+            val overridden = applyPartitionDirOverrides(merged, partitionDirOverrides)
+            val target = overridden.targetSourceSet()
+            if (overridden == CfgSourcePartition.Core && bodyPredicates.any { it.mentionsWindows() && it.matchesTarget(profile) == null }) {
+                windowsConditionalInlineTestTargets().flatMap { runner -> refineInlineTestTarget(runner, bodyPredicates) }
+            } else if (target == null || overridden != merged) {
+                listOf(overridden)
+            } else {
+                refineInlineTestTarget(target, bodyPredicates).map { refined ->
+                    when (merged) {
+                        is CfgSourcePartition.Feature -> merged.copy(target = refined, cfgHints = refined.cfgHints)
+                        is CfgSourcePartition.FeatureFallback -> merged.copy(target = refined, cfgHints = refined.cfgHints)
+                        else -> refined
+                    }
                 }
             }
-        }
-    }.filter { partition ->
-        partition !is CfgSourcePartition.UnsupportedTarget &&
-            partition.targetSourceSet()?.cfgHints?.excludes(profile) != true &&
-            predicates.none { it.matchesTarget(profile.forPartition(partition, emptySet())) == false }
-    }.distinct()
+        }.filter { partition ->
+            partition !is CfgSourcePartition.UnsupportedTarget &&
+                partition.targetSourceSet()?.cfgHints?.excludes(profile) != true &&
+                predicates.none { it.matchesTarget(profile.forPartition(partition, emptySet())) == false }
+        }.distinct()
 }
 
 /** A non-Wasm Rust test cannot be shared with the template's Web tests through hostSystemTest. */
 private fun narrowCargoHarnessHostPartition(partition: CfgSourcePartition, parent: CfgSourcePartition): List<CfgSourcePartition> {
     if (partition.targetSourceSet()?.testRoot != "src/common/hostSystemTest") return listOf(partition)
     val portable = CfgTargetProfile(targetFamilies = setOf("jvm"))
-    val hostTestTargets = listOf(
-        CfgSourcePartition.TargetSourceSet("src/native/nativeMain", "src/native/nativeTest", CfgTargetProfile()),
-        CfgSourcePartition.TargetSourceSet("src/jvm/jvmMain", "src/jvm/jvmTest", portable),
-        CfgSourcePartition.TargetSourceSet("src/android/jvm/androidMain", "src/android/jvm/androidHostTest", portable),
-        CfgSourcePartition.TargetSourceSet("src/android/jvm/androidMain", "src/android/jvm/androidDeviceTest", portable),
-    )
+    val hostTestTargets =
+        listOf(
+            CfgSourcePartition.TargetSourceSet("src/native/nativeMain", "src/native/nativeTest", CfgTargetProfile()),
+            CfgSourcePartition.TargetSourceSet("src/jvm/jvmMain", "src/jvm/jvmTest", portable),
+            CfgSourcePartition.TargetSourceSet("src/android/jvm/androidMain", "src/android/jvm/androidHostTest", portable),
+            CfgSourcePartition.TargetSourceSet("src/android/jvm/androidMain", "src/android/jvm/androidDeviceTest", portable),
+        )
     val parentTarget = parent.targetSourceSet()
     val parentRoot = parentTarget?.testRoot.orEmpty()
-    val targets = when {
-        parentRoot.startsWith("src/jvm/") || parentRoot.startsWith("src/android/jvm/") -> listOf(requireNotNull(parentTarget))
-        parentRoot.startsWith("src/native/") || parentRoot.startsWith("src/apple/") ||
-            parentRoot.startsWith("src/android/native/") -> listOf(hostTestTargets.first())
-        else -> hostTestTargets
-    }
+    val targets =
+        when {
+            parentRoot.startsWith("src/jvm/") || parentRoot.startsWith("src/android/jvm/") -> listOf(requireNotNull(parentTarget))
+            parentRoot.startsWith("src/native/") || parentRoot.startsWith("src/apple/") ||
+                parentRoot.startsWith("src/android/native/") -> listOf(hostTestTargets.first())
+            else -> hostTestTargets
+        }
     return targets.map { target ->
         when (partition) {
             is CfgSourcePartition.Feature -> partition.copy(target = target, cfgHints = target.cfgHints)
@@ -436,13 +452,15 @@ private fun expandCargoHarnessCfgConditions(predicates: List<CfgNode>): List<Lis
             continue
         }
         val conjunction = (predicate as? CfgNode.Not)?.inner as? CfgNode.All
-        val mixed = conjunction != null && conjunction.mentionsKey("feature") &&
-            listOf("target_arch", "target_family", "target_os", "target_env", "target_vendor").any(conjunction::mentionsKey)
+        val mixed =
+            conjunction != null && conjunction.mentionsKey("feature") &&
+                listOf("target_arch", "target_family", "target_os", "target_env", "target_vendor").any(conjunction::mentionsKey)
         if (mixed) {
             val branches = requireNotNull(conjunction).children
-            alternatives = alternatives.flatMap { prefix ->
-                branches.indices.map { index -> prefix + branches.take(index) + branches[index].negated() }
-            }
+            alternatives =
+                alternatives.flatMap { prefix ->
+                    branches.indices.map { index -> prefix + branches.take(index) + branches[index].negated() }
+                }
         } else {
             alternatives = alternatives.map { it + predicate }
         }
@@ -450,27 +468,31 @@ private fun expandCargoHarnessCfgConditions(predicates: List<CfgNode>): List<Lis
     return alternatives
 }
 
-private fun CfgNode.restrictToSelectedFeatures(profile: CfgTargetProfile): CfgNode = when (this) {
-    is CfgNode.KeyValue -> if (key != "feature") this else {
-        val flags = setOf("feature=$value", "feature=\"$value\"")
-        when {
-            flags.any { it in profile.disabledCfgFlags } -> cfgFalse
-            flags.any { it in profile.enabledCfgFlags } || profile.enabledFeatures?.contains(value) == true -> cfgTrue
-            profile.enabledFeatures != null -> cfgFalse
-            else -> this
+private fun CfgNode.restrictToSelectedFeatures(profile: CfgTargetProfile): CfgNode =
+    when (this) {
+        is CfgNode.KeyValue ->
+            if (key != "feature") {
+                this
+            } else {
+                val flags = setOf("feature=$value", "feature=\"$value\"")
+                when {
+                    flags.any { it in profile.disabledCfgFlags } -> cfgFalse
+                    flags.any { it in profile.enabledCfgFlags } || profile.enabledFeatures?.contains(value) == true -> cfgTrue
+                    profile.enabledFeatures != null -> cfgFalse
+                    else -> this
+                }
+            }
+        is CfgNode.All -> {
+            val restricted = children.map { it.restrictToSelectedFeatures(profile) }
+            if (cfgFalse in restricted) cfgFalse else CfgNode.All(restricted.filterNot { it == cfgTrue })
         }
+        is CfgNode.Any -> {
+            val restricted = children.map { it.restrictToSelectedFeatures(profile) }
+            if (cfgTrue in restricted) cfgTrue else CfgNode.Any(restricted.filterNot { it == cfgFalse })
+        }
+        is CfgNode.Not -> inner.restrictToSelectedFeatures(profile).negated()
+        is CfgNode.BareFlag -> this
     }
-    is CfgNode.All -> {
-        val restricted = children.map { it.restrictToSelectedFeatures(profile) }
-        if (cfgFalse in restricted) cfgFalse else CfgNode.All(restricted.filterNot { it == cfgTrue })
-    }
-    is CfgNode.Any -> {
-        val restricted = children.map { it.restrictToSelectedFeatures(profile) }
-        if (cfgTrue in restricted) cfgTrue else CfgNode.Any(restricted.filterNot { it == cfgFalse })
-    }
-    is CfgNode.Not -> inner.restrictToSelectedFeatures(profile).negated()
-    is CfgNode.BareFlag -> this
-}
 
 /** Detect a vendor selection in the backend's Rust items, including nested impl items. */
 internal fun hasAppleVendorCfg(source: String): Boolean {
@@ -551,26 +573,28 @@ private fun refineInlineTestTarget(
 
     val supportedOses = listOf("linux", "android", "windows", "macos", "ios", "tvos", "watchos")
     val candidateOses = profile.targetOs?.let(::listOf) ?: supportedOses
-    val concrete = candidateOses.flatMap { os ->
-        if (profile.targetVendor == "apple" && os !in APPLE_OS_NAMES) return@flatMap emptyList()
-        val osTarget = classifyKeyValueTarget("target_os", os) as? CfgSourcePartition.TargetSourceSet ?: return@flatMap emptyList()
-        val osArches = when {
-            os in APPLE_OS_NAMES -> listOf("aarch64")
-            os == "windows" -> listOf("x86_64")
-            profile.targetArch != null -> listOf(profile.targetArch)
-            needsArch -> listOf("x86_64", "aarch64")
-            else -> listOf(null)
-        }
-        osArches.mapNotNull { arch ->
-            val leaf = osTarget.copy(cfgHints = osTarget.cfgHints.copy(targetArch = arch))
-            val merged = intersectTargetSourceSets(target, leaf) ?: return@mapNotNull null
-            if (os == "windows") {
-                merged.forMingwX64InlineTests()
-            } else {
-                merged
+    val concrete =
+        candidateOses.flatMap { os ->
+            if (profile.targetVendor == "apple" && os !in APPLE_OS_NAMES) return@flatMap emptyList()
+            val osTarget = classifyKeyValueTarget("target_os", os) as? CfgSourcePartition.TargetSourceSet ?: return@flatMap emptyList()
+            val osArches =
+                when {
+                    os in APPLE_OS_NAMES -> listOf("aarch64")
+                    os == "windows" -> listOf("x86_64")
+                    profile.targetArch != null -> listOf(profile.targetArch)
+                    needsArch -> listOf("x86_64", "aarch64")
+                    else -> listOf(null)
+                }
+            osArches.mapNotNull { arch ->
+                val leaf = osTarget.copy(cfgHints = osTarget.cfgHints.copy(targetArch = arch))
+                val merged = intersectTargetSourceSets(target, leaf) ?: return@mapNotNull null
+                if (os == "windows") {
+                    merged.forMingwX64InlineTests()
+                } else {
+                    merged
+                }
             }
         }
-    }
     return concrete.distinct()
 }
 
@@ -653,21 +677,24 @@ private class ModulePartitionDeclScanner(
                 for ((pathOverride, pathPreds) in modulePathAlternatives(attrs)) {
                     val combinedPreds = inheritedPreds + ownPreds + pathPreds
                     if (combinedPreds.any(CfgNode::isDocOnly)) continue
-                    val explicitSource = pathOverride?.let {
-                        normalizeLexicalPath(listOf(relDir, it).filter(String::isNotEmpty).joinToString("/"))
-                    }
-                    val targetPrefix = explicitSource?.let(::modulePrefixForRelFile)
-                        ?: listOf(childBaseDir, rawMod).filter(String::isNotEmpty).joinToString("/")
+                    val explicitSource =
+                        pathOverride?.let {
+                            normalizeLexicalPath(listOf(relDir, it).filter(String::isNotEmpty).joinToString("/"))
+                        }
+                    val targetPrefix =
+                        explicitSource?.let(::modulePrefixForRelFile)
+                            ?: listOf(childBaseDir, rawMod).filter(String::isNotEmpty).joinToString("/")
                     // An integration crate can compile a private copy of a library file via
                     // #[path]. Its edge must not change where the library's own module compiles.
                     if (cargoHarnessRoot != null && !targetPrefix.startsWith("$cargoHarnessRoot/")) continue
-                    declarationsOut += CfgModuleSourceDeclaration(
-                        physicalPrefix = targetPrefix,
-                        explicitSourcePath = explicitSource,
-                        logicalPrefix = listOf(logicalChildBaseDir, rawMod).filter(String::isNotEmpty).joinToString("/"),
-                        parentPrefix = parentPrefix,
-                        cfg = CfgModDeclRecord(combinedPreds, precedingArms),
-                    )
+                    declarationsOut +=
+                        CfgModuleSourceDeclaration(
+                            physicalPrefix = targetPrefix,
+                            explicitSourcePath = explicitSource,
+                            logicalPrefix = listOf(logicalChildBaseDir, rawMod).filter(String::isNotEmpty).joinToString("/"),
+                            parentPrefix = parentPrefix,
+                            cfg = CfgModDeclRecord(combinedPreds, precedingArms),
+                        )
                 }
                 return@walkItemStream modDecl.third
             }
@@ -677,11 +704,12 @@ private class ModulePartitionDeclScanner(
                 val body = groupAt(modIndex + 2, Delimiter.Brace)
                 if (name != null && body != null) {
                     val pathOverride = extractPathOverrideFromAttrGroups(attrs)
-                    val moduleDir = if (pathOverride == null) {
-                        listOf(childBaseDir, name).filter(String::isNotEmpty).joinToString("/")
-                    } else {
-                        listOf(relDir, pathOverride).filter(String::isNotEmpty).joinToString("/")
-                    }
+                    val moduleDir =
+                        if (pathOverride == null) {
+                            listOf(childBaseDir, name).filter(String::isNotEmpty).joinToString("/")
+                        } else {
+                            listOf(relDir, pathOverride).filter(String::isNotEmpty).joinToString("/")
+                        }
                     val bodyTokens = body.stream().toList()
                     val predicates = inheritedPreds + attrs.mapNotNull(::parseCfgAttrNode) + extractInnerCfgPredicates(bodyTokens)
                     if (predicates.none(CfgNode::isDocOnly)) {
@@ -771,15 +799,19 @@ private fun hasCfgTestAttributeGroups(
     return false
 }
 
-private data class ModulePathAlternative(val path: String?, val predicates: List<CfgNode>)
+private data class ModulePathAlternative(
+    val path: String?,
+    val predicates: List<CfgNode>,
+)
 
 private fun modulePathAlternatives(attrs: List<List<TokenTree>>): List<ModulePathAlternative> {
     extractPathOverrideFromAttrGroups(attrs)?.let { return listOf(ModulePathAlternative(it, emptyList())) }
     val alternatives = attrs.flatMap { conditionalModulePaths(it, emptyList()) }
     if (alternatives.isEmpty()) return listOf(ModulePathAlternative(null, emptyList()))
-    val selectedPaths = alternatives.map { alternative ->
-        alternative.predicates.singleOrNull() ?: CfgNode.All(alternative.predicates)
-    }
+    val selectedPaths =
+        alternatives.map { alternative ->
+            alternative.predicates.singleOrNull() ?: CfgNode.All(alternative.predicates)
+        }
     return alternatives + ModulePathAlternative(null, listOf(CfgNode.Not(CfgNode.Any(selectedPaths))))
 }
 
@@ -798,7 +830,11 @@ private fun extractPathOverrideFromAttrGroups(attrs: List<List<TokenTree>>): Str
 private fun pathOverrideFromAttr(tokens: List<TokenTree>): String? {
     val cursor = RustTokenCursor(tokens)
     if (cursor.size != 3 || cursor.identAt(0) != "path" || cursor.punctCharAt(1) != '=') return null
-    return cursor.stringLiteralAt(2)?.takeIf { it.isNotBlank() }?.replace('\\', '/')?.trimStart('/')
+    return cursor
+        .stringLiteralAt(2)
+        ?.takeIf { it.isNotBlank() }
+        ?.replace('\\', '/')
+        ?.trimStart('/')
 }
 
 private sealed interface CfgNode {
@@ -977,26 +1013,30 @@ private fun CfgSourcePartition.targetSourceSet(): CfgSourcePartition.TargetSourc
 
 private fun CfgSourcePartition.isSelectedBy(profile: CfgTargetProfile): Boolean {
     val requiredFeatures = (this as? CfgSourcePartition.Feature)?.requiredFeatures.orEmpty()
-    val disabledFeatures = when (this) {
-        is CfgSourcePartition.Feature -> disabledFeatures
-        is CfgSourcePartition.FeatureFallback -> disabledFeatures
-        else -> emptySet()
-    }
+    val disabledFeatures =
+        when (this) {
+            is CfgSourcePartition.Feature -> disabledFeatures
+            is CfgSourcePartition.FeatureFallback -> disabledFeatures
+            else -> emptySet()
+        }
     fun feature(name: String): CfgNode = CfgNode.KeyValue("feature", name).restrictToSelectedFeatures(profile)
     if (requiredFeatures.any { feature(it) != cfgTrue } || disabledFeatures.any { feature(it) != cfgFalse }) return false
-    val hints = when (this) {
-        is CfgSourcePartition.Core -> return true
-        is CfgSourcePartition.UnsupportedTarget -> return false
-        is CfgSourcePartition.TargetSourceSet -> cfgHints
-        is CfgSourcePartition.Feature -> cfgHints
-        is CfgSourcePartition.FeatureFallback -> cfgHints
-    }
+    val hints =
+        when (this) {
+            is CfgSourcePartition.Core -> return true
+            is CfgSourcePartition.UnsupportedTarget -> return false
+            is CfgSourcePartition.TargetSourceSet -> cfgHints
+            is CfgSourcePartition.Feature -> cfgHints
+            is CfgSourcePartition.FeatureFallback -> cfgHints
+        }
     return !hints.excludes(profile) &&
         (hints.targetOs == null || hints.targetOs == profile.targetOs) &&
         (hints.targetArch == null || hints.targetArch == profile.targetArch) &&
         (hints.targetEnv == null || hints.targetEnv == profile.targetEnv) &&
-        (hints.targetVendor == null || hints.targetVendor == profile.targetVendor ||
-            (hints.targetVendor == "apple" && profile.targetOs in APPLE_OS_NAMES)) &&
+        (
+            hints.targetVendor == null || hints.targetVendor == profile.targetVendor ||
+                (hints.targetVendor == "apple" && profile.targetOs in APPLE_OS_NAMES)
+        ) &&
         (hints.targetFamilies == null || profile.targetFamilies?.all { it in hints.targetFamilies } == true)
 }
 
@@ -1014,10 +1054,13 @@ private fun CfgSourcePartition.admitsModule(
 ): Boolean {
     val profile = targetSourceSet()?.cfgHints ?: return true
     return innerPredicates.none { it.matchesTarget(profile) == false } &&
-        (declarations.isEmpty() || declarations.any { record ->
-            record.predicates.none { it.matchesTarget(profile) == false } &&
-                record.precedingArms.none { it.matchesTarget(profile) == true }
-        })
+        (
+            declarations.isEmpty() ||
+                declarations.any { record ->
+                    record.predicates.none { it.matchesTarget(profile) == false } &&
+                        record.precedingArms.none { it.matchesTarget(profile) == true }
+                }
+        )
 }
 
 // Intermediate source sets still leave selectors such as a specific POSIX OS open.
@@ -1080,9 +1123,10 @@ private fun classifyModulePredicates(
     if (declRecords.any { it.predicates.isEmpty() && it.precedingArms.isEmpty() } && ownInnerPreds.isEmpty()) {
         return corePartitions
     }
-    val candidates = declRecords.ifEmpty { listOf(CfgModDeclRecord(emptyList())) }.map { record ->
-        classifyModuleDeclaration(record.predicates + ownInnerPreds, record.precedingArms, allPartitionedFeaturesOut)
-    }
+    val candidates =
+        declRecords.ifEmpty { listOf(CfgModDeclRecord(emptyList())) }.map { record ->
+            classifyModuleDeclaration(record.predicates + ownInnerPreds, record.precedingArms, allPartitionedFeaturesOut)
+        }
     val active = candidates.filter { it != unsupportedPartitions }
     if (active.isEmpty()) return unsupportedPartitions
     if (corePartitions in active) return corePartitions
@@ -1090,7 +1134,9 @@ private fun classifyModulePredicates(
     if (alternativeTargets.map { it.targetSourceSet() }.filterNotNull().let { targets ->
             targets.size == alternativeTargets.size && targets.areDisjointTargetRoutes()
         }
-    ) return alternativeTargets
+    ) {
+        return alternativeTargets
+    }
     return active.first()
 }
 
@@ -1101,22 +1147,24 @@ private fun classifyModuleDeclaration(
 ): List<CfgSourcePartition> {
     val declared = classifySinglePredicateChain(predicates, allFeaturesOut)
     if (precedingArms.isEmpty() || declared == unsupportedPartitions) return declared
-    return declared.flatMap { partition ->
-        val target = partition.targetSourceSet()
-        if (target == null) {
-            classifySinglePredicateChain(predicates + CfgNode.Not(CfgNode.Any(precedingArms)), allFeaturesOut)
-        } else {
-            val exclusions = target.retainedRoutes().associateWith { route ->
-                precedingArms.map { it.restrictToTarget(route.cfgHints).negated() }
-            }
-            val sharedExclusions = exclusions.values.distinct().singleOrNull()
-            if (sharedExclusions != null) {
-                classifyModuleRoute(predicates, sharedExclusions, target, allFeaturesOut)
+    return declared
+        .flatMap { partition ->
+            val target = partition.targetSourceSet()
+            if (target == null) {
+                classifySinglePredicateChain(predicates + CfgNode.Not(CfgNode.Any(precedingArms)), allFeaturesOut)
             } else {
-                exclusions.flatMap { (route, guards) -> classifyModuleRoute(predicates, guards, route, allFeaturesOut) }
+                val exclusions =
+                    target.retainedRoutes().associateWith { route ->
+                        precedingArms.map { it.restrictToTarget(route.cfgHints).negated() }
+                    }
+                val sharedExclusions = exclusions.values.distinct().singleOrNull()
+                if (sharedExclusions != null) {
+                    classifyModuleRoute(predicates, sharedExclusions, target, allFeaturesOut)
+                } else {
+                    exclusions.flatMap { (route, guards) -> classifyModuleRoute(predicates, guards, route, allFeaturesOut) }
+                }
             }
-        }
-    }.supportedPartitions()
+        }.supportedPartitions()
 }
 
 private fun classifyModuleRoute(
@@ -1133,51 +1181,61 @@ private fun classifyModuleRoute(
 private val cfgTrue = CfgNode.All(emptyList())
 private val cfgFalse = CfgNode.Any(emptyList())
 
-private fun CfgNode.negated(): CfgNode = when (this) {
-    cfgTrue -> cfgFalse
-    cfgFalse -> cfgTrue
-    is CfgNode.Not -> inner
-    else -> CfgNode.Not(this)
-}
+private fun CfgNode.negated(): CfgNode =
+    when (this) {
+        cfgTrue -> cfgFalse
+        cfgFalse -> cfgTrue
+        is CfgNode.Not -> inner
+        else -> CfgNode.Not(this)
+    }
 
 private fun CfgNode.restrictToTarget(profile: CfgTargetProfile): CfgNode {
     if (isDefinitelyUnsupportedPredicate(this)) return cfgFalse
     return when (matchesTarget(profile)) {
         true -> cfgTrue
         false -> cfgFalse
-        null -> when (this) {
-            is CfgNode.All -> children.map { it.restrictToTarget(profile) }.let { children ->
-                if (cfgFalse in children) cfgFalse else {
-                    val remaining = children.filterNot { it == cfgTrue }
-                    remaining.singleOrNull() ?: CfgNode.All(remaining)
-                }
+        null ->
+            when (this) {
+                is CfgNode.All ->
+                    children.map { it.restrictToTarget(profile) }.let { children ->
+                        if (cfgFalse in children) {
+                            cfgFalse
+                        } else {
+                            val remaining = children.filterNot { it == cfgTrue }
+                            remaining.singleOrNull() ?: CfgNode.All(remaining)
+                        }
+                    }
+                is CfgNode.Any ->
+                    children.map { it.restrictToTarget(profile) }.let { children ->
+                        if (cfgTrue in children) {
+                            cfgTrue
+                        } else {
+                            val remaining = children.filterNot { it == cfgFalse }
+                            remaining.singleOrNull() ?: CfgNode.Any(remaining)
+                        }
+                    }
+                is CfgNode.Not -> inner.restrictToTarget(profile).negated()
+                is CfgNode.BareFlag, is CfgNode.KeyValue -> this
             }
-            is CfgNode.Any -> children.map { it.restrictToTarget(profile) }.let { children ->
-                if (cfgTrue in children) cfgTrue else {
-                    val remaining = children.filterNot { it == cfgFalse }
-                    remaining.singleOrNull() ?: CfgNode.Any(remaining)
-                }
-            }
-            is CfgNode.Not -> inner.restrictToTarget(profile).negated()
-            is CfgNode.BareFlag, is CfgNode.KeyValue -> this
-        }
     }
 }
 
 internal fun CfgSourcePartition.TargetSourceSet.retainedRoutes(): List<CfgSourcePartition.TargetSourceSet> {
-    val (operatingSystems, architectures) = when {
-        cfgHints.targetOs in setOf("linux", "android") ->
-            listOf(requireNotNull(cfgHints.targetOs)) to listOf("aarch64", "x86_64")
-        cfgHints.targetArch == "x86_64" && cfgHints.targetOs == null ->
-            listOf("linux", "android", "windows") to listOf("x86_64")
-        else -> return listOf(this)
-    }
-    return operatingSystems.flatMap { os ->
-        val osRoute = classifyKeyValueTarget("target_os", os) as CfgSourcePartition.TargetSourceSet
-        architectures.mapNotNull { arch ->
-            intersectTargetSourceSets(this, osRoute.copy(cfgHints = osRoute.cfgHints.copy(targetArch = arch)))
+    val (operatingSystems, architectures) =
+        when {
+            cfgHints.targetOs in setOf("linux", "android") ->
+                listOf(requireNotNull(cfgHints.targetOs)) to listOf("aarch64", "x86_64")
+            cfgHints.targetArch == "x86_64" && cfgHints.targetOs == null ->
+                listOf("linux", "android", "windows") to listOf("x86_64")
+            else -> return listOf(this)
         }
-    }.ifEmpty { listOf(this) }
+    return operatingSystems
+        .flatMap { os ->
+            val osRoute = classifyKeyValueTarget("target_os", os) as CfgSourcePartition.TargetSourceSet
+            architectures.mapNotNull { arch ->
+                intersectTargetSourceSets(this, osRoute.copy(cfgHints = osRoute.cfgHints.copy(targetArch = arch)))
+            }
+        }.ifEmpty { listOf(this) }
 }
 
 private fun combineComplementaryFeatureRoutes(partitions: List<CfgSourcePartition>): List<CfgSourcePartition> {
@@ -1187,9 +1245,11 @@ private fun combineComplementaryFeatureRoutes(partitions: List<CfgSourcePartitio
         if (feature.disabledFeatures.isNotEmpty()) continue
         val target = feature.target ?: continue
         val required = feature.requiredFeatures.singleOrNull() ?: continue
-        val matching = fallbacks.filter { fallback ->
-            fallback.disabledFeatures == setOf(required) && fallback.fallbackName == sanitizePartitionSlug(required)
-        }.associateBy { it.target }
+        val matching =
+            fallbacks
+                .filter { fallback ->
+                    fallback.disabledFeatures == setOf(required) && fallback.fallbackName == sanitizePartitionSlug(required)
+                }.associateBy { it.target }
         val routes = if (target in matching) listOf(target) else target.retainedRoutes()
         if (routes.all { it in matching }) {
             combined[feature] = routes
@@ -1223,12 +1283,14 @@ private fun classifySinglePredicateChain(
     if (targetPartitions == unsupportedPartitions) return unsupportedPartitions
 
     if (positiveFeatures.isNotEmpty()) {
-        val disabledFeatures = negatedFeatureNodes.flatMap { node ->
-            when (node) {
-                is CfgNode.Any -> node.children.mapNotNull(::singlePositiveFeature)
-                else -> listOfNotNull(singlePositiveFeature(node))
-            }
-        }.toSet()
+        val disabledFeatures =
+            negatedFeatureNodes
+                .flatMap { node ->
+                    when (node) {
+                        is CfgNode.Any -> node.children.mapNotNull(::singlePositiveFeature)
+                        else -> listOfNotNull(singlePositiveFeature(node))
+                    }
+                }.toSet()
         if (positiveFeatures.any { it in disabledFeatures }) return unsupportedPartitions
         allFeaturesOut += positiveFeatures
         allFeaturesOut += disabledFeatures
@@ -1358,18 +1420,21 @@ private fun isDefinitelyUnsupportedPredicate(node: CfgNode): Boolean =
 private fun classifyTargetNodes(nodes: List<CfgNode>): List<CfgSourcePartition> {
     var selected: List<CfgSourcePartition> = corePartitions
     for (node in nodes) {
-        selected = selected.flatMap { first ->
-            val predicate = first.targetSourceSet()?.cfgHints?.let(node::restrictToTarget) ?: node
-            if (predicate == cfgFalse) return@flatMap emptyList()
-            val next = classifySingleTargetNode(predicate)
-            if (next == corePartitions) listOf(first) else next.map { second -> intersectTargetRoutes(first, second) }
-        }.supportedPartitions()
+        selected =
+            selected
+                .flatMap { first ->
+                    val predicate = first.targetSourceSet()?.cfgHints?.let(node::restrictToTarget) ?: node
+                    if (predicate == cfgFalse) return@flatMap emptyList()
+                    val next = classifySingleTargetNode(predicate)
+                    if (next == corePartitions) listOf(first) else next.map { second -> intersectTargetRoutes(first, second) }
+                }.supportedPartitions()
         if (selected == unsupportedPartitions) return selected
     }
-    return selected.filter { partition ->
-        val target = partition.targetSourceSet()
-        target == null || nodes.none { it.matchesTarget(target.cfgHints) == false }
-    }.supportedPartitions()
+    return selected
+        .filter { partition ->
+            val target = partition.targetSourceSet()
+            target == null || nodes.none { it.matchesTarget(target.cfgHints) == false }
+        }.supportedPartitions()
 }
 
 private fun intersectTargetRoutes(first: CfgSourcePartition, second: CfgSourcePartition): CfgSourcePartition {
@@ -1383,16 +1448,18 @@ private fun intersectTargetSourceSets(
 ): CfgSourcePartition.TargetSourceSet? {
     if (first.cfgHints.excludes(second.cfgHints)) return null
     val cfg = mergeCfgHints(first.cfgHints, second.cfgHints)
-    val archSuffix = when (cfg.targetArch) {
-        "aarch64" -> "Arm64"
-        "x86_64" -> "X64"
-        else -> null
-    }
-    val base = when (cfg.targetOs) {
-        "android" -> "src/android/native/androidNative"
-        "linux" -> "src/native/linux/linux"
-        else -> null
-    }
+    val archSuffix =
+        when (cfg.targetArch) {
+            "aarch64" -> "Arm64"
+            "x86_64" -> "X64"
+            else -> null
+        }
+    val base =
+        when (cfg.targetOs) {
+            "android" -> "src/android/native/androidNative"
+            "linux" -> "src/native/linux/linux"
+            else -> null
+        }
     if (base != null && archSuffix != null) {
         return CfgSourcePartition.TargetSourceSet("$base${archSuffix}Main", "$base${archSuffix}Test", cfg)
     }
@@ -1404,11 +1471,12 @@ private fun intersectTargetSourceSets(
             return CfgSourcePartition.TargetSourceSet("src/apple/macos/macosArm64Main", "src/apple/macos/macosArm64Test", cfg)
         }
     }
-    val route = when {
-        first.cfgHints.targetOs != null && second.cfgHints.targetOs == null -> first
-        first.cfgHints.targetVendor == "apple" && second.cfgHints.targetOs == null && second.cfgHints.targetVendor == null -> first
-        else -> second
-    }
+    val route =
+        when {
+            first.cfgHints.targetOs != null && second.cfgHints.targetOs == null -> first
+            first.cfgHints.targetVendor == "apple" && second.cfgHints.targetOs == null && second.cfgHints.targetVendor == null -> first
+            else -> second
+        }
     return route.copy(cfgHints = cfg)
 }
 
@@ -1442,9 +1510,10 @@ private fun knownPlatformComplement(node: CfgNode.Not): List<CfgSourcePartition>
     if (matches.any { it.second == null }) return null
     val selected = matches.filter { it.second == true }.map { it.first }
     if (selected.size == targets.size) return null
-    return selected.map { target ->
-        CfgSourcePartition.TargetSourceSet(target.sourceRoot, target.sourceRoot.removeSuffix("Main") + "Test", target.profile)
-    }.supportedPartitions()
+    return selected
+        .map { target ->
+            CfgSourcePartition.TargetSourceSet(target.sourceRoot, target.sourceRoot.removeSuffix("Main") + "Test", target.profile)
+        }.supportedPartitions()
 }
 
 private fun classifyKeyValueTarget(key: String, value: String): CfgSourcePartition =
@@ -1559,22 +1628,24 @@ internal fun CfgTargetProfile.externalKotlinAbiMainRoots(): List<String> {
     val web = targetOs == "unknown" && (targetArch == "wasm32" || "wasm" in families)
     val windows = targetOs == "windows" || "windows" in families
     val unix = !wasi && (apple || targetOs == "linux" || targetOs == "android" || "unix" in families)
-    val osTarget = when {
-        wasi -> sourceSet("target_os", "wasi")
-        web -> sourceSet("target_os", "unknown")
-        windows -> sourceSet("target_os", "windows")
-        unix && targetOs != null -> sourceSet("target_os", targetOs)
-        else -> null
-    }
+    val osTarget =
+        when {
+            wasi -> sourceSet("target_os", "wasi")
+            web -> sourceSet("target_os", "unknown")
+            windows -> sourceSet("target_os", "windows")
+            unix && targetOs != null -> sourceSet("target_os", targetOs)
+            else -> null
+        }
     val archTarget = targetArch?.let { sourceSet("target_arch", it) }
     val archOnly = targetOs == null && targetVendor == null && !unix && !windows
     val native = unix || windows || (archOnly && archTarget != null && targetArch != "wasm32")
-    val nativeLeaf = if (unix && osTarget != null && archTarget != null) {
-        intersectTargetSourceSets(osTarget, archTarget)
-            ?.takeIf { it.mainRoot != osTarget.mainRoot && it.mainRoot != archTarget.mainRoot }
-    } else {
-        null
-    }
+    val nativeLeaf =
+        if (unix && osTarget != null && archTarget != null) {
+            intersectTargetSourceSets(osTarget, archTarget)
+                ?.takeIf { it.mainRoot != osTarget.mainRoot && it.mainRoot != archTarget.mainRoot }
+        } else {
+            null
+        }
 
     return buildList {
         add(CfgSourcePartition.Core.mainRoot)

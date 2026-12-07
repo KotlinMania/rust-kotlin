@@ -58,24 +58,32 @@ internal fun KotlinJ2KEmitter.renderSelfReturningTraitFunctionReference(
     if (segments.size < 2) return null
     val method = segments.last()
     if (method.arguments !is PathArguments.None) return null
-    val traitSegments = PathSegmentList().apply {
-        segments.dropLast(1).forEach { push(it) { PathSep.default() } }
-    }
+    val traitSegments =
+        PathSegmentList().apply {
+            segments.dropLast(1).forEach { push(it) { PathSep.default() } }
+        }
     val traitPath = Path(sourcePath.leadingColon, traitSegments)
     val traitName = traitPath.lastKotlinTypeName() ?: return null
     val trait = lookupDeclaredTraitAst(traitName, traitPath) ?: return null
     val methodName = method.cleanIdent()
-    val signature = trait.items.filterIsInstance<TraitItem.Fn>().singleOrNull { it.sig.cleanFnName() == methodName }?.sig
-        ?: return null
+    val signature =
+        trait.items
+            .filterIsInstance<TraitItem.Fn>()
+            .singleOrNull { it.sig.cleanFnName() == methodName }
+            ?.sig
+            ?: return null
     if (signature.inputs.toList().singleOrNull() !is FnArg.Typed ||
         extractReturnSynType(signature.output)?.unqualifiedPath()?.isIdent("Self") != true
-    ) return null
+    ) {
+        return null
+    }
 
     val owner = expectedReturn.asKotlinRenderedType()?.takeUnless { it.isNullable }?.headPath ?: return null
     val ownerName = resolveTypeAliasOwnerName(owner.simpleKotlinTypeName())
-    val indexedImplementation = scopedAbiKeysForRenderedType(owner).any { key ->
-        traitName in headerContext.crateOwnerImplementedTraits[key].orEmpty()
-    }
+    val indexedImplementation =
+        scopedAbiKeysForRenderedType(owner).any { key ->
+            traitName in headerContext.crateOwnerImplementedTraits[key].orEmpty()
+        }
     val implementationInFile = getMethodLookupIndex().implTraitsByOwner[ownerName]?.contains(traitName) == true
     if (!indexedImplementation && !implementationInFile) return null
     return "{ $owner.${rustFunctionIdentToKotlin(methodName)}(it) }"
@@ -191,17 +199,19 @@ private class MacroInvocationContext(
     fun tryRenderOwnedStringWrite(): String? {
         if (macroName !in setOf("write", "writeln")) return null
         val parts = splitArgs()
-        val destination = parts.firstOrNull()?.let {
-            parse2(ExprParse::parse, TokenStream.fromTokenTrees(it)).getOrNull()
-        } ?: return null
+        val destination =
+            parts.firstOrNull()?.let {
+                parse2(ExprParse::parse, TokenStream.fromTokenTrees(it)).getOrNull()
+            } ?: return null
         if (!emitter.isRenderedRustOwnedString(emitter.inferExprRenderedType(destination, selfTypeName))) return null
         val target = emitter.atomicRecvExpr(destination, emitter.renderExpr(destination, indent, selfTypeName))
-        val text = when {
-            parts.size == 1 && macroName == "writeln" -> "\"\\n\""
-            parts.size == 1 -> "\"\""
-            macroName == "writeln" -> "(${renderFormat(joinCommaSeparatedTail(parts))} + \"\\n\")"
-            else -> renderFormat(joinCommaSeparatedTail(parts))
-        }
+        val text =
+            when {
+                parts.size == 1 && macroName == "writeln" -> "\"\\n\""
+                parts.size == 1 -> "\"\""
+                macroName == "writeln" -> "(${renderFormat(joinCommaSeparatedTail(parts))} + \"\\n\")"
+                else -> renderFormat(joinCommaSeparatedTail(parts))
+            }
         return "$target.pushStr($text)"
     }
 
@@ -2311,7 +2321,7 @@ private class ExprPathResolutionEmitter(
             val ownerRaw = filtered[ownerIdx].ident.toString().removePrefix("r#")
             if (ownerRaw != "Self" && ownerRaw !in PRIMITIVE_TYPE_NAMES) {
                 val ownerKt = rustTypeIdentToKotlin(ownerRaw)
-                if (ownerKt in inspector.typeAliasTargets) {
+                if (ownerKt in inspector.typeAliasTargets || ownerKt in headerContext.crateTypeAliasTargetOwners) {
                     val resolvedOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
                     if (resolvedOwner != ownerKt &&
                         (
@@ -2744,18 +2754,22 @@ private class ExprPathResolutionEmitter(
                 base !in inspector.declaredTypeNames &&
                 headerContext.crateSymbolSubpackages.isNotEmpty()
             ) {
-                val platformConstant = if (!asCallee && arguments is PathArguments.None && resolvedBinding == null) {
-                    emitter.resolvePlatformDispatcherExport(listOf(cleanIdent))
-                } else {
-                    null
-                }
-                val importedConstant = resolvedBinding?.takeIf {
-                    !asCallee && arguments is PathArguments.None && !it.isModuleImport &&
-                        emitter.isScreamingSnakeIdent(cleanIdent) && it.importedPath?.contains('.') == true
-                }
+                val platformConstant =
+                    if (!asCallee && arguments is PathArguments.None && resolvedBinding == null) {
+                        emitter.resolvePlatformDispatcherExport(listOf(cleanIdent))
+                    } else {
+                        null
+                    }
+                val importedConstant =
+                    resolvedBinding?.takeIf {
+                        !asCallee && arguments is PathArguments.None && !it.isModuleImport &&
+                            emitter.isScreamingSnakeIdent(cleanIdent) && it.importedPath?.contains('.') == true
+                    }
                 if (platformConstant != null) {
                     emitter.registerCrateSubpackageSymbolImport(
-                        platformConstant.substringAfterLast('.'), platformConstant.substringBeforeLast('.'), qualifyOnCollision = true,
+                        platformConstant.substringAfterLast('.'),
+                        platformConstant.substringBeforeLast('.'),
+                        qualifyOnCollision = true,
                     )
                 } else if (importedConstant != null) {
                     importedConstant.kotlinName

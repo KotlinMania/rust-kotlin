@@ -19,11 +19,12 @@ internal fun KotlinJ2KEmitter.resolveRustManuallyDropType(segments: List<String>
     if (segments.size == 1) {
         if (binding != null) return kotlinPath.takeIf { !binding.isModuleImport && binding.importedPath == kotlinPath }
         if (first != "ManuallyDrop" || first in inspector.declaredTypeNames || first in activeTypeParamNames) return null
-        val leaves = buildList {
-            for (use in (file.items.toList() + activeLocalBlockItems).filterIsInstance<Item.Use>()) {
-                if (!itemHasDocOnlyCfg(use)) collectUseLeaves(use.tree, emptyList(), this)
+        val leaves =
+            buildList {
+                for (use in (file.items.toList() + activeLocalBlockItems).filterIsInstance<Item.Use>()) {
+                    if (!itemHasDocOnlyCfg(use)) collectUseLeaves(use.tree, emptyList(), this)
+                }
             }
-        }
         return kotlinPath.takeIf {
             leaves.any { it.segments.size > 1 && it.segments.last() == "*" && resolveRustManuallyDropType(it.segments.dropLast(1) + first) == kotlinPath }
         }
@@ -46,7 +47,12 @@ internal fun KotlinJ2KEmitter.rustManuallyDropPayload(renderedType: String?): St
 }
 
 internal fun KotlinJ2KEmitter.resolveRustManuallyDropConstructor(path: Expr.Path?): Pair<String, SynType?>? {
-    val segments = path?.takeIf { it.qself == null }?.path?.segments?.toList() ?: return null
+    val segments =
+        path
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.segments
+            ?.toList() ?: return null
     if (segments.size < 2 || segments.last().cleanIdent() != "new") return null
     val owner = resolveRustManuallyDropType(segments.dropLast(1).map { it.cleanIdent() }) ?: return null
     val explicitArgs = segments[segments.lastIndex - 1].arguments as? PathArguments.AngleBracketed
@@ -379,8 +385,10 @@ internal fun isStdlibConstPtrCallParam(rawSegs: List<String>, paramSyn: SynType?
     val qualKey = if (rawSegs.size >= 2) "${rawSegs[rawSegs.lastIndex - 1]}::$leaf" else leaf
     if (qualKey in STDLIB_CONST_PTR_TWO_ARG_CALLS) return argIdx == 0 || argIdx == 1
     return argIdx == 0 &&
-        (qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS ||
-            (rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr" && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS))
+        (
+            qualKey in STDLIB_CONST_PTR_FIRST_ARG_CALLS ||
+                (rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr" && leaf in STDLIB_CONST_PTR_FIRST_ARG_CALLS)
+        )
 }
 
 /** True when a raw pointer method parameter expects `ConstPtr`. */

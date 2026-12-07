@@ -70,10 +70,11 @@ internal fun KotlinJ2KEmitter.sourceFormatterTraitName(sourcePath: List<String>)
     return when (val module = path.dropLast(1).joinToString(".")) {
         "core.fmt", "std.fmt", "$core.fmt", "$std.fmt" -> trait
         "crate.fmt" -> trait.takeIf { currentPackage.startsWith("$core.") || currentPackage.startsWith("$std.") }
-        "fmt" -> trait.takeIf {
-            "fmt" !in inspector.localInlineModuleNames && "fmt" !in inspector.localExternalModuleNames &&
-                (currentPackage.startsWith("$core.") || currentPackage.startsWith("$std."))
-        }
+        "fmt" ->
+            trait.takeIf {
+                "fmt" !in inspector.localInlineModuleNames && "fmt" !in inspector.localExternalModuleNames &&
+                    (currentPackage.startsWith("$core.") || currentPackage.startsWith("$std."))
+            }
         "" -> trait.takeIf { currentPackage == "$core.fmt" }
         else -> null
     }
@@ -108,7 +109,12 @@ internal fun KotlinJ2KEmitter.resolveSourceFormatterDispatch(
     if (subpackage != null && Triple(trait, receiverDesc, "fmt") in headerContext.crateStandaloneTraitImplReceiverMethods) {
         val root = currentNamespacePrefix() ?: return null
         val provider = if (subpackage.isEmpty()) root else "$root.$subpackage"
-        val args = (receiverType as? SynType.Path)?.path?.segments?.last()?.arguments as? PathArguments.AngleBracketed
+        val args =
+            (receiverType as? SynType.Path)
+                ?.path
+                ?.segments
+                ?.last()
+                ?.arguments as? PathArguments.AngleBracketed
         return SourceFormatterDispatch(sourceFormatterExtensionName(trait, receiverType), provider, args?.args?.toList().orEmpty())
     }
     val owner = renderedType.simpleKotlinTypeName()
@@ -694,7 +700,10 @@ internal class CallLoweringContext(
         return "$targetCall$explicitArgsSuffix(${renderedArgList.joinToString(", ")})"
     }
 
-    internal data class ResolvedStaticTraitCall(val kotlinFunction: String, val nominalReturnType: String?)
+    internal data class ResolvedStaticTraitCall(
+        val kotlinFunction: String,
+        val nominalReturnType: String?,
+    )
 
     fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
         val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null
@@ -702,24 +711,32 @@ internal class CallLoweringContext(
         if (segments.isEmpty() || segments.any { it.arguments !is PathArguments.None } || nonUnitArgs.size != rawArgs.size) return null
         val method = segments.last().cleanIdent()
         val qself = path.qself
-        val owners = if (qself == null) {
-            segments.dropLast(1).map { it.cleanIdent() }
-        } else {
-            unwrapSynType(qself.ty).unqualifiedPath()?.takeIf { ty -> ty.segments.toList().all { it.arguments is PathArguments.None } }
-                ?.cleanIdentStrings() ?: return null
-        }
+        val owners =
+            if (qself == null) {
+                segments.dropLast(1).map { it.cleanIdent() }
+            } else {
+                unwrapSynType(qself.ty)
+                    .unqualifiedPath()
+                    ?.takeIf { ty -> ty.segments.toList().all { it.arguments is PathArguments.None } }
+                    ?.cleanIdentStrings() ?: return null
+            }
         val owner = resolveStaticCallType(owners) ?: return null
-        val explicitTrait = if (qself != null && qself.position > 0) {
-            if (qself.position != segments.lastIndex) return null
-            resolveStaticCallType(segments.take(qself.position).map { it.cleanIdent() }) ?: return null
-        } else {
-            null
-        }
+        val explicitTrait =
+            if (qself != null && qself.position > 0) {
+                if (qself.position != segments.lastIndex) return null
+                resolveStaticCallType(segments.take(qself.position).map { it.cleanIdent() }) ?: return null
+            } else {
+                null
+            }
         val header = emitter.headerContext
         val importedTypes by lazy(LazyThreadSafetyMode.NONE) {
-            emitter.scopeBuilder.moduleBindings.keys.mapNotNull { name ->
-                emitter.scopeBuilder.resolveModuleBinding(name)?.takeUnless { it.isModuleImport }?.importedPath
-            }.toSet()
+            emitter.scopeBuilder.moduleBindings.keys
+                .mapNotNull { name ->
+                    emitter.scopeBuilder
+                        .resolveModuleBinding(name)
+                        ?.takeUnless { it.isModuleImport }
+                        ?.importedPath
+                }.toSet()
         }
         val visibleItems by lazy(LazyThreadSafetyMode.NONE) { emitter.file.items.toList() + emitter.activeLocalBlockItems }
         val wildcardUses by lazy(LazyThreadSafetyMode.NONE) {
@@ -731,31 +748,36 @@ internal class CallLoweringContext(
         }
         val current = emitter.currentNamespacePrefix()
         val std = CoreIntrinsicLowering.resolveStdNamespace(header)
-        val (namespace, registry) = if (current != null && owner.startsWith("$current.")) {
-            current to header.crateFnAstRegistryKey
-        } else {
-            emitter.lookupRustPathDependencyAbi(owner)?.let { (provider, abi) -> provider to abi.registryKey }
-                ?: run {
-                    if (!owner.startsWith("$std.")) return null
-                    if (explicitTrait == null && importedTypes.none { it != owner && it.startsWith("$std.") } && wildcardUses.isEmpty()) return null
-                    val stdAbi = header.rustStdStaticTraitAbi?.invoke() ?: return null
-                    std to stdAbi.registryKey
-                }
-        }
+        val (namespace, registry) =
+            if (current != null && owner.startsWith("$current.")) {
+                current to header.crateFnAstRegistryKey
+            } else {
+                emitter.lookupRustPathDependencyAbi(owner)?.let { (provider, abi) -> provider to abi.registryKey }
+                    ?: run {
+                        if (!owner.startsWith("$std.")) return null
+                        if (explicitTrait == null && importedTypes.none { it != owner && it.startsWith("$std.") } && wildcardUses.isEmpty()) return null
+                        val stdAbi = header.rustStdStaticTraitAbi?.invoke() ?: return null
+                        std to stdAbi.registryKey
+                    }
+            }
         val relativeOwner = owner.removePrefix("$namespace.")
         if (explicitTrait == null && CrateFnAstRegistry.hasInherentStaticMethod(registry, relativeOwner, method)) return null
-        val selected = CrateFnAstRegistry.lookupStandaloneStaticTraitMethods(registry, relativeOwner, method).singleOrNull { candidate ->
-            if (candidate.arity != rawArgs.size) return@singleOrNull false
-            val trait = "$namespace.${candidate.trait}"
-            if (explicitTrait != null) return@singleOrNull explicitTrait == trait
-            val locallyDeclared = trait.substringBeforeLast('.') == header.packageName && visibleItems.any {
-                it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == trait.substringAfterLast('.')
-            }
-            trait in importedTypes || locallyDeclared || wildcardUses.any { use ->
-                val aliasedPath = use.segments.dropLast(1) + trait.substringAfterLast('.')
-                emitter.resolveKotlinImportPath(aliasedPath, forceTypeLeaf = true) == trait
-            }
-        } ?: return null
+        val selected =
+            CrateFnAstRegistry.lookupStandaloneStaticTraitMethods(registry, relativeOwner, method).singleOrNull { candidate ->
+                if (candidate.arity != rawArgs.size) return@singleOrNull false
+                val trait = "$namespace.${candidate.trait}"
+                if (explicitTrait != null) return@singleOrNull explicitTrait == trait
+                val locallyDeclared =
+                    trait.substringBeforeLast('.') == header.packageName &&
+                        visibleItems.any {
+                            it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == trait.substringAfterLast('.')
+                        }
+                trait in importedTypes || locallyDeclared ||
+                    wildcardUses.any { use ->
+                        val aliasedPath = use.segments.dropLast(1) + trait.substringAfterLast('.')
+                        emitter.resolveKotlinImportPath(aliasedPath, forceTypeLeaf = true) == trait
+                    }
+            } ?: return null
         val pkg = if (selected.sourceSubpkg.isEmpty()) namespace else "$namespace.${selected.sourceSubpkg}"
         return ResolvedStaticTraitCall("$pkg.${selected.kotlinName}", selected.nominalReturnType?.let { "$namespace.$it" })
     }
@@ -768,7 +790,11 @@ internal class CallLoweringContext(
         }
         val type = rustTypeIdentToKotlin(raw)
         if (type in emitter.activeTypeParamNames) return null
-        val imported = emitter.scopeBuilder.resolveModuleBinding(raw)?.takeUnless { it.isModuleImport }?.importedPath
+        val imported =
+            emitter.scopeBuilder
+                .resolveModuleBinding(raw)
+                ?.takeUnless { it.isModuleImport }
+                ?.importedPath
         if (imported != null) return imported
         val pkg = emitter.headerContext.packageName ?: return null
         return "$pkg.$type".takeIf { type in emitter.inspector.declaredTypeNames || type in emitter.inspector.declaredTraitsByName }
@@ -1281,16 +1307,17 @@ internal class CallLoweringContext(
 
     private fun stdEnvExpectsOsStr(rawPath: List<String>, argIdx: Int): Boolean {
         if (argIdx > 1 || rawPath.isEmpty()) return false
-        val (sourceName, target) = if (rawPath.size == 1) {
-            val name = rawPath.single()
-            if (emitter.isDeclaredTopLevelFnKotlinName(rustFunctionIdentToKotlin(name))) return false
-            val imported = emitter.scopeBuilder.resolveModuleBinding(name)?.importedPath ?: return false
-            imported.substringAfterLast('.') to imported
-        } else {
-            val name = rustFunctionIdentToKotlin(rawPath.last())
-            if (name !in STD_ENV_OS_STR_PARAMETERS) return false
-            name to emitter.resolveKotlinImportPath(rawPath)
-        }
+        val (sourceName, target) =
+            if (rawPath.size == 1) {
+                val name = rawPath.single()
+                if (emitter.isDeclaredTopLevelFnKotlinName(rustFunctionIdentToKotlin(name))) return false
+                val imported = emitter.scopeBuilder.resolveModuleBinding(name)?.importedPath ?: return false
+                imported.substringAfterLast('.') to imported
+            } else {
+                val name = rustFunctionIdentToKotlin(rawPath.last())
+                if (name !in STD_ENV_OS_STR_PARAMETERS) return false
+                name to emitter.resolveKotlinImportPath(rawPath)
+            }
         val arity = STD_ENV_OS_STR_PARAMETERS[sourceName] ?: return false
         val stdPackage = CoreIntrinsicLowering.resolveStdNamespace(emitter.headerContext)
         return argIdx < arity && target == "$stdPackage.env.$sourceName"
@@ -2155,16 +2182,26 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return
     if (ownerSimple in inspector.declaredTraitsByName) return
+    val resolvedOwnerSimple = resolveTypeAliasOwnerName(ownerSimple)
     val extKey = "$ownerSimple.$methodPart"
-    val extSubpkgs = headerContext.crateCompanionExtensionSubpackages[extKey]
+    val resolvedExtKey = "$resolvedOwnerSimple.$methodPart"
+    val effectiveOwnerSimple =
+        if (extKey in headerContext.crateCompanionExtensionSubpackages) {
+            ownerSimple
+        } else if (resolvedOwnerSimple != ownerSimple && resolvedExtKey in headerContext.crateCompanionExtensionSubpackages) {
+            resolvedOwnerSimple
+        } else {
+            ownerSimple
+        }
+    val extSubpkgs = headerContext.crateCompanionExtensionSubpackages["$effectiveOwnerSimple.$methodPart"]
     if (extSubpkgs != null) {
         val nsPrefix = currentNamespacePrefix() ?: return
         val curSub = currentSubpackageString()
         val ownerPkg =
-            if ('.' in ownerPart) {
+            if ('.' in ownerPart && effectiveOwnerSimple == ownerSimple) {
                 ownerPart.substringBeforeLast('.')
             } else {
-                importedSimpleNameToPkg[ownerSimple]
+                importedSimpleNameToPkg[effectiveOwnerSimple] ?: importedSimpleNameToPkg[ownerSimple]
             }
         val targetSubpkg: String? =
             if (ownerPkg != null) {
@@ -2176,12 +2213,12 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
                     }
                 if (ownerSub != null && ownerSub in extSubpkgs) {
                     ownerSub
-                } else if (ownerSub != null && "$ownerSub.$ownerSimple.$methodPart" in headerContext.crateInstanceMethodKeys) {
+                } else if (ownerSub != null && "$ownerSub.$effectiveOwnerSimple.$methodPart" in headerContext.crateInstanceMethodKeys) {
                     return
                 } else {
                     extSubpkgs.singleOrNull()
                 }
-            } else if (ownerSimple in inspector.declaredTypeNames) {
+            } else if (effectiveOwnerSimple in inspector.declaredTypeNames) {
                 if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
             } else {
                 extSubpkgs.singleOrNull()
@@ -2201,12 +2238,15 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
         }
         return
     }
-    val externalPkgs = headerContext.externalCompanionExtensionPackages[extKey] ?: return
+    val externalPkgs =
+        headerContext.externalCompanionExtensionPackages[extKey]
+            ?: (if (resolvedOwnerSimple != ownerSimple) headerContext.externalCompanionExtensionPackages[resolvedExtKey] else null)
+            ?: return
     val ownerPkg =
         if ('.' in ownerPart) {
             ownerPart.substringBeforeLast('.')
         } else {
-            importedSimpleNameToPkg[ownerSimple]
+            importedSimpleNameToPkg[ownerSimple] ?: importedSimpleNameToPkg[resolvedOwnerSimple]
         }
     val targetExtPkg =
         if (ownerPkg != null && ownerPkg in externalPkgs) {
@@ -2216,6 +2256,128 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
         } ?: return
     if (targetExtPkg == headerContext.packageName) return
     CoreIntrinsicLowering.registerCoreImport(this, "$targetExtPkg.$methodPart")
+}
+
+private val COMMON_UNINFERRED_EXTENSION_SKIP_NAMES =
+    setOf(
+        "clone",
+        "copy",
+        "toString",
+        "equals",
+        "hashCode",
+        "get",
+        "set",
+        "len",
+        "isEmpty",
+        "iter",
+        "iterMut",
+        "intoIter",
+        "next",
+        "nextBack",
+        "unwrap",
+        "expect",
+        "ok",
+        "err",
+        "isSome",
+        "isNone",
+        "isOk",
+        "isErr",
+        "map",
+        "filter",
+        "flatMap",
+        "fold",
+        "collect",
+        "asRef",
+        "asMut",
+        "deref",
+        "derefMut",
+        "from",
+        "into",
+        "tryFrom",
+        "tryInto",
+        "default",
+        "drop",
+        "cmp",
+        "partialCmp",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "hash",
+        "fmt",
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "rem",
+        "neg",
+        "not",
+        "bitand",
+        "bitor",
+        "bitxor",
+        "shl",
+        "shr",
+        "index",
+        "indexMut",
+        "push",
+        "pop",
+        "clear",
+        "contains",
+        "insert",
+        "remove",
+        "take",
+        "replace",
+        "swap",
+        "first",
+        "last",
+        "split",
+        "extend",
+        "write",
+        "read",
+        "flush",
+        "new",
+        "size",
+        "count",
+        "min",
+        "max",
+        "sum",
+        "any",
+        "all",
+        "find",
+        "position",
+        "zip",
+        "chain",
+        "enumerate",
+        "rev",
+        "skip",
+        "stepBy",
+        "cloned",
+        "copied",
+        "peek",
+        "peekable",
+    )
+
+internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(methodPart: String) {
+    if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
+    if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES) return
+    if (methodPart in importedSimpleNameToPkg) return
+    if (inspector.declaredTopLevelFnRawNames.any { rustFunctionIdentToKotlin(it) == methodPart }) return
+    val nsPrefix = currentNamespacePrefix() ?: return
+    val curSub = currentSubpackageString()
+    val suffix = ".$methodPart"
+    val matchingSubpkgs = linkedSetOf<String>()
+    for ((extKey, subpkgs) in headerContext.crateCompanionExtensionSubpackages) {
+        if (!extKey.endsWith(suffix)) continue
+        if (extKey !in headerContext.crateInstanceMethodKeys) continue
+        matchingSubpkgs.addAll(subpkgs)
+        if (matchingSubpkgs.size > 1) return
+    }
+    val targetSubpkg = matchingSubpkgs.singleOrNull() ?: return
+    if (targetSubpkg == curSub) return
+    val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
+    CoreIntrinsicLowering.registerCoreImport(this, fq)
 }
 
 internal abstract class PreCalleeCallRule {

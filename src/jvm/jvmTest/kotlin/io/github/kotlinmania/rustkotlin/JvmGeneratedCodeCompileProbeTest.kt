@@ -93,7 +93,8 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "local-repr-c-$suffix").absoluteFile
         val namespace = "io.github.kotlinmania.localreprcprobe"
         val ffiName = "localreprcprobe"
-        val probeRust = """
+        val probeRust =
+            """
             pub fn read_back() -> u32 {
                 #[repr(C)]
                 struct Aggregate {
@@ -113,11 +114,16 @@ class JvmGeneratedCodeCompileProbeTest {
                 unsafe { fill_bytes(&mut value, 2, 4); }
                 value.first + value.second
             }
-        """.trimIndent()
+            """.trimIndent()
 
         fun runProbe(command: List<String>, label: String) {
             val log = File(root, "$label.log")
-            val process = ProcessBuilder(command).directory(root).redirectErrorStream(true).redirectOutput(log).start()
+            val process =
+                ProcessBuilder(command)
+                    .directory(root)
+                    .redirectErrorStream(true)
+                    .redirectOutput(log)
+                    .start()
             if (!process.waitFor(30, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 fail("The $label process timed out:\n${log.readText()}")
@@ -128,19 +134,23 @@ class JvmGeneratedCodeCompileProbeTest {
         try {
             root.mkdirs()
             val kotlinOutputPath = "$root/src/jvm/jvmMain/kotlin/${namespace.replace('.', '/')}/Aggregate.kt"
-            val translated = renderSingleKotlinFile(
-                probeRust,
-                FileHeaderContext(
-                    packageName = namespace,
-                    projectNamespace = namespace,
-                    projectFfiName = ffiName,
-                    portLintSourcePath = "aggregate.rs",
-                    kotlinOutputPath = kotlinOutputPath,
-                ),
-            )
+            val translated =
+                renderSingleKotlinFile(
+                    probeRust,
+                    FileHeaderContext(
+                        packageName = namespace,
+                        projectNamespace = namespace,
+                        projectFfiName = ffiName,
+                        portLintSourcePath = "aggregate.rs",
+                        kotlinOutputPath = kotlinOutputPath,
+                    ),
+                )
             assertContains(translated.text, "AddressableLocal(")
-            val nativeCallStorage = Regex("""\bfillBytes\((localStorage\w+)\.asMutPtr\(\),""")
-                .findAll(translated.text).map { it.groupValues[1] }.toList()
+            val nativeCallStorage =
+                Regex("""\bfillBytes\((localStorage\w+)\.asMutPtr\(\),""")
+                    .findAll(translated.text)
+                    .map { it.groupValues[1] }
+                    .toList()
             assertEquals(2, nativeCallStorage.size, translated.text)
             assertEquals(1, nativeCallStorage.distinct().size, translated.text)
             assertContains(translated.text, "finally {")
@@ -152,12 +162,13 @@ class JvmGeneratedCodeCompileProbeTest {
             val nativeSource = File(root, native.relativePath.substringAfterLast('/')).apply { writeText(native.content) }
             val jniInclude = File(System.getProperty("java.home"), "include")
             val os = System.getProperty("os.name")
-            val jniPlatform = when {
-                os.startsWith("Mac") -> "darwin"
-                os.startsWith("Linux") -> "linux"
-                os.startsWith("Windows") -> "win32"
-                else -> fail("No JNI include directory mapping for $os")
-            }
+            val jniPlatform =
+                when {
+                    os.startsWith("Mac") -> "darwin"
+                    os.startsWith("Linux") -> "linux"
+                    os.startsWith("Windows") -> "win32"
+                    else -> fail("No JNI include directory mapping for $os")
+                }
             val library = File(root, System.mapLibraryName("${ffiName}_jni"))
             runProbe(
                 buildList {
@@ -169,12 +180,18 @@ class JvmGeneratedCodeCompileProbeTest {
                 "jni-compile",
             )
 
-            val probe = File(root, "Probe.kt").apply {
-                writeText("package $namespace\nfun main() { check(readBack() == 0x02020202u + 18u) }\n")
-            }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText("package $namespace\nfun main() { check(readBack() == 0x02020202u + 18u) }\n")
+                }
             val compiled = File(root, "classes")
             compileGeneratedKotlinFiles(listOf(main, bridgeSource, probe), compiled)
-            val javaCommand = ProcessHandle.current().info().command().orElseThrow()
+            val javaCommand =
+                ProcessHandle
+                    .current()
+                    .info()
+                    .command()
+                    .orElseThrow()
             val classpath = compiled.path + File.pathSeparator + System.getProperty("java.class.path")
             val libraries = root.path + File.pathSeparator + System.getProperty("java.library.path")
             runProbe(listOf(javaCommand, "-Djava.library.path=$libraries", "-classpath", classpath, "$namespace.ProbeKt"), "writeback")
@@ -187,73 +204,80 @@ class JvmGeneratedCodeCompileProbeTest {
     fun readingFromSharedSliceAdvancesTheCallersMutableBorrow() {
         val sourceRoot = "/slice-reader/src"
         val namespace = "io.github.kotlinmania.slicereaderprobe"
-        val sources = mapOf(
-            "$sourceRoot/lib.rs" to "pub mod traits; pub mod impls; pub mod caller;",
-            "$sourceRoot/traits.rs" to """
-                pub trait Read {
-                    fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8>;
-                }
-            """.trimIndent(),
-            "$sourceRoot/impls.rs" to """
-                use core::cmp;
-                use crate::traits::Read;
-
-                impl Read for &[u8] {
-                    fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
-                        let amt = cmp::min(buf.len(), self.len());
-                        let (a, b) = self.split_at(amt);
-                        if amt == 1 {
-                            buf[0] = a[0];
-                        } else {
-                            buf[..amt].copy_from_slice(a);
-                        }
-                        *self = b;
-                        Ok(amt)
-                    }
-                }
-            """.trimIndent(),
-            "$sourceRoot/caller.rs" to """
-                use crate::traits::Read;
-
-                pub fn read_twice(input: &[u8], first: &mut [u8], second: &mut [u8]) -> Result<(usize, usize, usize), u8> {
-                    let mut remaining = input;
-                    let first_count = remaining.read(first)?;
-                    let second_count = remaining.read(second)?;
-                    Ok((first_count, second_count, remaining.len()))
-                }
-            """.trimIndent(),
-        )
-        val generated = runSplitCrateCommand(
-            args = arrayOf("-r", "--force", "-p", namespace, "-o", "/slice-reader/out", sourceRoot),
-            sources = sources,
-            dirRoot = sourceRoot,
-            metadataStripPrefix = "$sourceRoot/",
-        )
-        val root = File(scratchBase.toString(), "slice-reader-${randomLong()}").apply { mkdirs() }
-        try {
-            val files = generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
-                File(root, path.substringAfterLast('/')).apply { writeText(text) }
-            }
-            val probe = File(root, "SliceReaderProbe.kt").apply {
-                writeText(
+        val sources =
+            mapOf(
+                "$sourceRoot/lib.rs" to "pub mod traits; pub mod impls; pub mod caller;",
+                "$sourceRoot/traits.rs" to
                     """
-                    package $namespace.verify
-
-                    import $namespace.caller.readTwice
-
-                    fun verify() {
-                        val bytes = listOf<UByte>(4u, 7u, 11u, 16u)
-                        val first = mutableListOf<UByte>(0u)
-                        val second = mutableListOf<UByte>(0u, 0u)
-                        val result = readTwice(bytes, first, second)
-                        check(result.okValue() == Triple(1, 2, 1))
-                        check(first == listOf<UByte>(4u))
-                        check(second == listOf<UByte>(7u, 11u))
-                        check(bytes == listOf<UByte>(4u, 7u, 11u, 16u))
+                    pub trait Read {
+                        fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8>;
                     }
                     """.trimIndent(),
-                )
-            }
+                "$sourceRoot/impls.rs" to
+                    """
+                    use core::cmp;
+                    use crate::traits::Read;
+
+                    impl Read for &[u8] {
+                        fn read(&mut self, buf: &mut [u8]) -> Result<usize, u8> {
+                            let amt = cmp::min(buf.len(), self.len());
+                            let (a, b) = self.split_at(amt);
+                            if amt == 1 {
+                                buf[0] = a[0];
+                            } else {
+                                buf[..amt].copy_from_slice(a);
+                            }
+                            *self = b;
+                            Ok(amt)
+                        }
+                    }
+                    """.trimIndent(),
+                "$sourceRoot/caller.rs" to
+                    """
+                    use crate::traits::Read;
+
+                    pub fn read_twice(input: &[u8], first: &mut [u8], second: &mut [u8]) -> Result<(usize, usize, usize), u8> {
+                        let mut remaining = input;
+                        let first_count = remaining.read(first)?;
+                        let second_count = remaining.read(second)?;
+                        Ok((first_count, second_count, remaining.len()))
+                    }
+                    """.trimIndent(),
+            )
+        val generated =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", namespace, "-o", "/slice-reader/out", sourceRoot),
+                sources = sources,
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        val root = File(scratchBase.toString(), "slice-reader-${randomLong()}").apply { mkdirs() }
+        try {
+            val files =
+                generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
+                    File(root, path.substringAfterLast('/')).apply { writeText(text) }
+                }
+            val probe =
+                File(root, "SliceReaderProbe.kt").apply {
+                    writeText(
+                        """
+                        package $namespace.verify
+
+                        import $namespace.caller.readTwice
+
+                        fun verify() {
+                            val bytes = listOf<UByte>(4u, 7u, 11u, 16u)
+                            val first = mutableListOf<UByte>(0u)
+                            val second = mutableListOf<UByte>(0u, 0u)
+                            val result = readTwice(bytes, first, second)
+                            check(result.okValue() == Triple(1, 2, 1))
+                            check(first == listOf<UByte>(4u))
+                            check(second == listOf<UByte>(7u, 11u))
+                            check(bytes == listOf<UByte>(4u, 7u, 11u, 16u))
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val compiled = File(root, "out")
             compileGeneratedKotlinFiles(files + probe, compiled)
             URLClassLoader(arrayOf(compiled.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -268,60 +292,66 @@ class JvmGeneratedCodeCompileProbeTest {
     fun resultCallbacksSelectTheTraitImplementationByExpectedPayload() {
         val sourceRoot = "/result-conversion/src"
         val namespace = "io.github.kotlinmania.resultconversionprobe"
-        val sources = mapOf(
-            "$sourceRoot/lib.rs" to "pub mod timestamp; pub mod conversion;",
-            "$sourceRoot/timestamp.rs" to """
-                pub trait Decode { fn decode(value: i32) -> Self; }
-
-                pub struct Timestamp(i32);
-                impl Decode for Timestamp {
-                    fn decode(value: i32) -> Self { Self(value) }
-                }
-                impl Timestamp {
-                    pub fn stamp(&self) -> i32 { self.0 }
-                }
-            """.trimIndent(),
-            "$sourceRoot/conversion.rs" to """
-                use crate::timestamp::{Decode, Timestamp};
-
-                pub fn decode_value(value: Result<i32, u8>) -> Result<Timestamp, u8> {
-                    value.map(Decode::decode)
-                }
-
-                pub fn decode_error(value: Result<u8, i32>) -> Result<u8, Timestamp> {
-                    return value.map_err(Decode::decode);
-                }
-            """.trimIndent(),
-        )
-        val generated = runSplitCrateCommand(
-            args = arrayOf("-r", "--force", "-p", namespace, "-o", "/result-conversion/out", sourceRoot),
-            sources = sources,
-            dirRoot = sourceRoot,
-            metadataStripPrefix = "$sourceRoot/",
-        )
-        val root = File(scratchBase.toString(), "result-conversion-${randomLong()}").apply { mkdirs() }
-        try {
-            val files = generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
-                File(root, path.substringAfterLast('/')).apply { writeText(text) }
-            }
-            val probe = File(root, "ResultConversionProbe.kt").apply {
-                writeText(
+        val sources =
+            mapOf(
+                "$sourceRoot/lib.rs" to "pub mod timestamp; pub mod conversion;",
+                "$sourceRoot/timestamp.rs" to
                     """
-                    package $namespace.verify
+                    pub trait Decode { fn decode(value: i32) -> Self; }
 
-                    import $namespace.conversion.decodeError
-                    import $namespace.conversion.decodeValue
-                    import io.github.kotlinmania.rustlang.core.result.Result
-
-                    fun verify() {
-                        check(decodeValue(Result.Ok(42)).okValue().stamp() == 42)
-                        check(decodeValue(Result.Err(9u)).errValue() == 9.toUByte())
-                        check(decodeError(Result.Err(17)).errValue().stamp() == 17)
-                        check(decodeError(Result.Ok(4u)).okValue() == 4.toUByte())
+                    pub struct Timestamp(i32);
+                    impl Decode for Timestamp {
+                        fn decode(value: i32) -> Self { Self(value) }
+                    }
+                    impl Timestamp {
+                        pub fn stamp(&self) -> i32 { self.0 }
                     }
                     """.trimIndent(),
-                )
-            }
+                "$sourceRoot/conversion.rs" to
+                    """
+                    use crate::timestamp::{Decode, Timestamp};
+
+                    pub fn decode_value(value: Result<i32, u8>) -> Result<Timestamp, u8> {
+                        value.map(Decode::decode)
+                    }
+
+                    pub fn decode_error(value: Result<u8, i32>) -> Result<u8, Timestamp> {
+                        return value.map_err(Decode::decode);
+                    }
+                    """.trimIndent(),
+            )
+        val generated =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", namespace, "-o", "/result-conversion/out", sourceRoot),
+                sources = sources,
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        val root = File(scratchBase.toString(), "result-conversion-${randomLong()}").apply { mkdirs() }
+        try {
+            val files =
+                generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
+                    File(root, path.substringAfterLast('/')).apply { writeText(text) }
+                }
+            val probe =
+                File(root, "ResultConversionProbe.kt").apply {
+                    writeText(
+                        """
+                        package $namespace.verify
+
+                        import $namespace.conversion.decodeError
+                        import $namespace.conversion.decodeValue
+                        import io.github.kotlinmania.rustlang.core.result.Result
+
+                        fun verify() {
+                            check(decodeValue(Result.Ok(42)).okValue().stamp() == 42)
+                            check(decodeValue(Result.Err(9u)).errValue() == 9.toUByte())
+                            check(decodeError(Result.Err(17)).errValue().stamp() == 17)
+                            check(decodeError(Result.Ok(4u)).okValue() == 4.toUByte())
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val compiled = File(root, "out")
             compileGeneratedKotlinFiles(files + probe, compiled)
             URLClassLoader(arrayOf(compiled.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -337,36 +367,40 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "mutable-native-reborrow")
         root.mkdirs()
         try {
-            val source = File(root, "Descriptors.kt").apply {
-                writeText(renderSingleKotlinFile(
-                    MUTABLE_DESCRIPTOR_SET_SOURCE,
-                    FileHeaderContext(packageName = "io.github.kotlinmania.descriptorprobe"),
-                ).text)
-            }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package io.github.kotlinmania.descriptorprobe
+            val source =
+                File(root, "Descriptors.kt").apply {
+                    writeText(
+                        renderSingleKotlinFile(
+                            MUTABLE_DESCRIPTOR_SET_SOURCE,
+                            FileHeaderContext(packageName = "io.github.kotlinmania.descriptorprobe"),
+                        ).text,
+                    )
+                }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package io.github.kotlinmania.descriptorprobe
 
-                    import io.github.kotlinmania.rustlang.core.intrinsics.kmDealloc
-                    import io.github.kotlinmania.rustlang.core.mem.allocateNativeCell
+                        import io.github.kotlinmania.rustlang.core.intrinsics.kmDealloc
+                        import io.github.kotlinmania.rustlang.core.mem.allocateNativeCell
 
-                    fun verify() {
-                        val layout = DescriptorSet.typeLayout()
-                        val raw = allocateNativeCell(DescriptorSet(0, intArrayOf(-1, -1, -1, -1)), layout)
-                        try {
-                            check(insert(raw, 12) == 2)
-                            check(insert(raw, 21) == 4)
-                            val stored = layout.readNative(raw.rawAddress)
-                            check(stored.count == 4)
-                            check(stored.descriptors.contentEquals(intArrayOf(12, -1, 21, -1)))
-                        } finally {
-                            kmDealloc(raw.rawAddress, layout.sizeBytes, layout.alignBytes)
+                        fun verify() {
+                            val layout = DescriptorSet.typeLayout()
+                            val raw = allocateNativeCell(DescriptorSet(0, intArrayOf(-1, -1, -1, -1)), layout)
+                            try {
+                                check(insert(raw, 12) == 2)
+                                check(insert(raw, 21) == 4)
+                                val stored = layout.readNative(raw.rawAddress)
+                                check(stored.count == 4)
+                                check(stored.descriptors.contentEquals(intArrayOf(12, -1, 21, -1)))
+                            } finally {
+                                kmDealloc(raw.rawAddress, layout.sizeBytes, layout.alignBytes)
+                            }
                         }
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(listOf(source, probe), out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -382,32 +416,36 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "rust-range-bounds")
         root.mkdirs()
         try {
-            val source = File(root, "Ranges.kt").apply {
-                writeText(renderSingleKotlinFile(
-                    """
-                    use core::ops::{Range, RangeInclusive};
+            val source =
+                File(root, "Ranges.kt").apply {
+                    writeText(
+                        renderSingleKotlinFile(
+                            """
+                            use core::ops::{Range, RangeInclusive};
 
-                    pub fn exclusive(start: usize, end: usize) -> Range<usize> { start..end }
-                    pub fn inclusive(start: usize, end: usize) -> RangeInclusive<usize> { start..=end }
-                    pub fn read_bounds(range: Range<usize>) -> (usize, usize) { (range.start, range.end) }
-                    """.trimIndent(),
-                    FileHeaderContext(packageName = "io.github.kotlinmania.rangeprobe"),
-                ).text)
-            }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package io.github.kotlinmania.rangeprobe
+                            pub fn exclusive(start: usize, end: usize) -> Range<usize> { start..end }
+                            pub fn inclusive(start: usize, end: usize) -> RangeInclusive<usize> { start..=end }
+                            pub fn read_bounds(range: Range<usize>) -> (usize, usize) { (range.start, range.end) }
+                            """.trimIndent(),
+                            FileHeaderContext(packageName = "io.github.kotlinmania.rangeprobe"),
+                        ).text,
+                    )
+                }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package io.github.kotlinmania.rangeprobe
 
-                    fun verify() {
-                        check(readBounds(exclusive(5, 3)) == Pair(5, 3))
-                        check(readBounds(exclusive(6, 6)) == Pair(6, 6))
-                        check(exclusive(2, 5).toList() == listOf(2, 3, 4))
-                        check(inclusive(2, 5).toList() == listOf(2, 3, 4, 5))
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        fun verify() {
+                            check(readBounds(exclusive(5, 3)) == Pair(5, 3))
+                            check(readBounds(exclusive(6, 6)) == Pair(6, 6))
+                            check(exclusive(2, 5).toList() == listOf(2, 3, 4))
+                            check(inclusive(2, 5).toList() == listOf(2, 3, 4, 5))
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(listOf(source, probe), out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -458,28 +496,30 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "kernel-copy-tuple-pattern")
         root.mkdirs()
         try {
-            val source = File(root, "KernelCopy.kt").apply {
-                writeText(renderSingleKotlinFile(rust, FileHeaderContext(packageName = "io.github.kotlinmania.kernelcopyprobe")).text)
-            }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package io.github.kotlinmania.kernelcopyprobe
+            val source =
+                File(root, "KernelCopy.kt").apply {
+                    writeText(renderSingleKotlinFile(rust, FileHeaderContext(packageName = "io.github.kotlinmania.kernelcopyprobe")).text)
+                }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package io.github.kotlinmania.kernelcopyprobe
 
-                    fun verify() {
-                        val dispatcher = Dispatcher(0)
-                        check(dispatcher.select(7, 8) == 40)
-                        check(dispatcher.evaluations == 1)
-                        check(dispatcher.select(null, 8) == -1)
-                        check(dispatcher.evaluations == 2)
-                        check(dispatcher.select(7, null) == -1)
-                        check(dispatcher.evaluations == 3)
-                        check(trailingFd(dispatcher.prepare(9, 10).first) == 9)
-                        check(trailingFd(dispatcher.prepare(null, 10).first) == -1)
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        fun verify() {
+                            val dispatcher = Dispatcher(0)
+                            check(dispatcher.select(7, 8) == 40)
+                            check(dispatcher.evaluations == 1)
+                            check(dispatcher.select(null, 8) == -1)
+                            check(dispatcher.evaluations == 2)
+                            check(dispatcher.select(7, null) == -1)
+                            check(dispatcher.evaluations == 3)
+                            check(trailingFd(dispatcher.prepare(9, 10).first) == 9)
+                            check(trailingFd(dispatcher.prepare(null, 10).first) == -1)
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(listOf(source, probe), out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -495,62 +535,68 @@ class JvmGeneratedCodeCompileProbeTest {
         val sourceRoot = "/file-type-rust/src"
         val outputRoot = "/file-type-kotlin"
         val namespace = "io.github.kotlinmania.filetypeprobe"
-        val sources = mapOf(
-            "$sourceRoot/lib.rs" to """
-                pub mod fs;
-                #[cfg(unix)]
-                pub mod unix_file_type;
-                #[cfg(target_os = "linux")]
-                pub mod kernel_copy;
-            """.trimIndent(),
-            "$sourceRoot/fs.rs" to """
-                pub struct FileType(pub i32);
-                pub struct Metadata(pub i32);
+        val sources =
+            mapOf(
+                "$sourceRoot/lib.rs" to
+                    """
+                    pub mod fs;
+                    #[cfg(unix)]
+                    pub mod unix_file_type;
+                    #[cfg(target_os = "linux")]
+                    pub mod kernel_copy;
+                    """.trimIndent(),
+                "$sourceRoot/fs.rs" to
+                    """
+                    pub struct FileType(pub i32);
+                    pub struct Metadata(pub i32);
 
-                impl Metadata {
-                    pub fn file_type(&self) -> FileType { FileType(self.0) }
-                }
-            """.trimIndent(),
-            "$sourceRoot/unix_file_type.rs" to """
-                use crate::fs::FileType;
-
-                pub trait FileTypeExt {
-                    fn is_fifo(&self) -> bool;
-                    fn is_block_device(&self) -> bool;
-                    fn is_socket(&self) -> bool;
-                }
-
-                impl FileTypeExt for FileType {
-                    fn is_fifo(&self) -> bool { self.0 == 2 }
-                    fn is_block_device(&self) -> bool { self.0 == 6 }
-                    fn is_socket(&self) -> bool { self.0 == 9 }
-                }
-            """.trimIndent(),
-            "$sourceRoot/kernel_copy.rs" to """
-                use crate::fs::Metadata;
-                use crate::unix_file_type::FileTypeExt as _;
-
-                pub enum Origin { Details(Metadata), Other }
-
-                pub fn fifo(metadata: Metadata) -> bool {
-                    metadata.file_type().is_fifo()
-                }
-
-                pub fn supports_sendfile(origin: Origin) -> bool {
-                    match origin {
-                        Origin::Details(metadata) if metadata.file_type().is_block_device() || metadata.file_type().is_socket() => true,
-                        _ => false,
+                    impl Metadata {
+                        pub fn file_type(&self) -> FileType { FileType(self.0) }
                     }
-                }
-            """.trimIndent(),
-        )
-        val files = runSplitCrateCommand(
-            args = arrayOf("translate", "-r", "-p", namespace, "-o", outputRoot, sourceRoot),
-            sources = sources,
-            dirRoot = sourceRoot,
-            metadataStripPrefix = "$sourceRoot/",
-            initialExistingFiles = mapOf("$outputRoot/build.gradle.kts" to ""),
-        )
+                    """.trimIndent(),
+                "$sourceRoot/unix_file_type.rs" to
+                    """
+                    use crate::fs::FileType;
+
+                    pub trait FileTypeExt {
+                        fn is_fifo(&self) -> bool;
+                        fn is_block_device(&self) -> bool;
+                        fn is_socket(&self) -> bool;
+                    }
+
+                    impl FileTypeExt for FileType {
+                        fn is_fifo(&self) -> bool { self.0 == 2 }
+                        fn is_block_device(&self) -> bool { self.0 == 6 }
+                        fn is_socket(&self) -> bool { self.0 == 9 }
+                    }
+                    """.trimIndent(),
+                "$sourceRoot/kernel_copy.rs" to
+                    """
+                    use crate::fs::Metadata;
+                    use crate::unix_file_type::FileTypeExt as _;
+
+                    pub enum Origin { Details(Metadata), Other }
+
+                    pub fn fifo(metadata: Metadata) -> bool {
+                        metadata.file_type().is_fifo()
+                    }
+
+                    pub fn supports_sendfile(origin: Origin) -> bool {
+                        match origin {
+                            Origin::Details(metadata) if metadata.file_type().is_block_device() || metadata.file_type().is_socket() => true,
+                            _ => false,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val files =
+            runSplitCrateCommand(
+                args = arrayOf("translate", "-r", "-p", namespace, "-o", outputRoot, sourceRoot),
+                sources = sources,
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+                initialExistingFiles = mapOf("$outputRoot/build.gradle.kts" to ""),
+            )
         val packagePath = namespace.replace('.', '/')
         val metadata = files.getValue("$outputRoot/src/common/commonMain/kotlin/$packagePath/fs/Fs.kt")
         val extensions = files.getValue("$outputRoot/src/native/posix/posixMain/kotlin/$packagePath/unixfiletype/UnixFileType.kt")
@@ -561,29 +607,31 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "posix-file-type-guard")
         root.mkdirs()
         try {
-            val kotlinSources = listOf("Fs.kt" to metadata, "UnixFileType.kt" to extensions, "KernelCopy.kt" to consumer)
-                .map { (name, content) -> File(root, name).apply { writeText(content) } }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package $namespace.verify
+            val kotlinSources =
+                listOf("Fs.kt" to metadata, "UnixFileType.kt" to extensions, "KernelCopy.kt" to consumer)
+                    .map { (name, content) -> File(root, name).apply { writeText(content) } }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $namespace.verify
 
-                    import $namespace.fs.Metadata
-                    import $namespace.kernelcopy.Origin
-                    import $namespace.kernelcopy.fifo
-                    import $namespace.kernelcopy.supportsSendfile
+                        import $namespace.fs.Metadata
+                        import $namespace.kernelcopy.Origin
+                        import $namespace.kernelcopy.fifo
+                        import $namespace.kernelcopy.supportsSendfile
 
-                    fun verify() {
-                        check(fifo(Metadata(2)))
-                        check(!fifo(Metadata(6)))
-                        check(supportsSendfile(Origin.Details(Metadata(6))))
-                        check(supportsSendfile(Origin.Details(Metadata(9))))
-                        check(!supportsSendfile(Origin.Details(Metadata(2))))
-                        check(!supportsSendfile(Origin.Other))
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        fun verify() {
+                            check(fifo(Metadata(2)))
+                            check(!fifo(Metadata(6)))
+                            check(supportsSendfile(Origin.Details(Metadata(6))))
+                            check(supportsSendfile(Origin.Details(Metadata(9))))
+                            check(!supportsSendfile(Origin.Details(Metadata(2))))
+                            check(!supportsSendfile(Origin.Other))
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(kotlinSources + probe, out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -598,115 +646,120 @@ class JvmGeneratedCodeCompileProbeTest {
     fun ownedRustStringUsesTheStandardPreludeAndMutatesTheCaller() {
         val namespace = "io.github.kotlinmania.ownedstringprobe"
         val sourceRoot = "/owned-string/src"
-        val sources = mapOf(
-            "$sourceRoot/lib.rs" to """
-                #![no_std]
-                #![feature(prelude_import)]
-                extern crate alloc;
-                extern crate std;
-                #[prelude_import]
-                use std::prelude::rust_2024::*;
-                pub mod buffer;
-                pub mod shadow;
-            """.trimIndent(),
-            "$sourceRoot/buffer.rs" to """
-                use alloc::string::{String as Owned, ToString};
-                use core::cell::RefCell;
-                use core::fmt::Write;
-                use std::ffi::{OsStr, OsString};
+        val sources =
+            mapOf(
+                "$sourceRoot/lib.rs" to
+                    """
+                    #![no_std]
+                    #![feature(prelude_import)]
+                    extern crate alloc;
+                    extern crate std;
+                    #[prelude_import]
+                    use std::prelude::rust_2024::*;
+                    pub mod buffer;
+                    pub mod shadow;
+                    """.trimIndent(),
+                "$sourceRoot/buffer.rs" to
+                    """
+                    use alloc::string::{String as Owned, ToString};
+                    use core::cell::RefCell;
+                    use core::fmt::Write;
+                    use std::ffi::{OsStr, OsString};
 
-                pub fn fresh() -> String {
-                    let mut text = String::new();
-                    text.try_reserve_exact(24).unwrap();
-                    text.push_str("é");
-                    text
-                }
+                    pub fn fresh() -> String {
+                        let mut text = String::new();
+                        text.try_reserve_exact(24).unwrap();
+                        text.push_str("é");
+                        text
+                    }
 
-                pub fn append(text: &mut Owned, suffix: &str) -> usize {
-                    text.try_reserve(8).unwrap();
-                    *text += suffix;
-                    unsafe { text.as_mut_vec().push(b'!'); }
-                    text.len()
-                }
+                    pub fn append(text: &mut Owned, suffix: &str) -> usize {
+                        text.try_reserve(8).unwrap();
+                        *text += suffix;
+                        unsafe { text.as_mut_vec().push(b'!'); }
+                        text.len()
+                    }
 
-                pub fn extend_from_rust(text: &mut Owned) -> usize {
-                    append(text, "🦀")
-                }
+                    pub fn extend_from_rust(text: &mut Owned) -> usize {
+                        append(text, "🦀")
+                    }
 
-                pub fn borrowed(text: &Owned) -> &str { text.as_str() }
+                    pub fn borrowed(text: &Owned) -> &str { text.as_str() }
 
-                pub fn from_borrowed(text: &str) -> std::string::String { std::string::String::from(text) }
+                    pub fn from_borrowed(text: &str) -> std::string::String { std::string::String::from(text) }
 
-                pub fn reserve_only(capacity: usize) -> alloc::string::String {
-                    alloc::string::String::with_capacity(capacity)
-                }
+                    pub fn reserve_only(capacity: usize) -> alloc::string::String {
+                        alloc::string::String::with_capacity(capacity)
+                    }
 
-                pub fn from_trait(text: &str) -> String { ToString::to_string(text) }
+                    pub fn from_trait(text: &str) -> String { ToString::to_string(text) }
 
-                pub fn copy_owned(text: &Owned) -> String { text.to_string() }
+                    pub fn copy_owned(text: &Owned) -> String { text.to_string() }
 
-                pub fn lowercase_owned(text: &Owned) -> String { text.to_lowercase() }
+                    pub fn lowercase_owned(text: &Owned) -> String { text.to_lowercase() }
 
-                pub fn parse_owned(text: &Owned) -> Result<i32, String> {
-                    text.parse::<i32>().map_err(|error| error.to_string())
-                }
+                    pub fn parse_owned(text: &Owned) -> Result<i32, String> {
+                        text.parse::<i32>().map_err(|error| error.to_string())
+                    }
 
-                pub fn from_os(text: OsString) -> Result<String, OsString> { text.into_string() }
+                    pub fn from_os(text: OsString) -> Result<String, OsString> { text.into_string() }
 
-                pub fn own_os(text: &OsStr) -> OsString { text.to_owned() }
+                    pub fn own_os(text: &OsStr) -> OsString { text.to_owned() }
 
-                pub fn clone_os(text: &OsString) -> OsString { text.clone() }
+                    pub fn clone_os(text: &OsString) -> OsString { text.clone() }
 
-                pub fn borrow_os<T: AsRef<OsStr> + ?Sized>(value: &T) -> &OsStr { value.as_ref() }
+                    pub fn borrow_os<T: AsRef<OsStr> + ?Sized>(value: &T) -> &OsStr { value.as_ref() }
 
-                pub struct Label { pub marker: u8 }
-                impl ToString for Label {
-                    fn to_string(&self) -> String { "東京".to_owned() }
-                }
+                    pub struct Label { pub marker: u8 }
+                    impl ToString for Label {
+                        fn to_string(&self) -> String { "東京".to_owned() }
+                    }
 
-                pub fn display_label<T: ToString>(label: &T) -> String { label.to_string() }
+                    pub fn display_label<T: ToString>(label: &T) -> String { label.to_string() }
 
-                pub fn formatted_and_written(text: &str) -> String {
-                    let mut output = format!("[{}]", text);
-                    write!(&mut output, "✓").unwrap();
-                    output
-                }
+                    pub fn formatted_and_written(text: &str) -> String {
+                        let mut output = format!("[{}]", text);
+                        write!(&mut output, "✓").unwrap();
+                        output
+                    }
 
-                pub fn collect_repeated() -> String {
-                    core::iter::repeat('🦀').take(2).collect::<String>()
-                }
+                    pub fn collect_repeated() -> String {
+                        core::iter::repeat('🦀').take(2).collect::<String>()
+                    }
 
-                pub fn append_through_guard(text: &RefCell<Owned>) {
-                    let mut guard = text.borrow_mut();
-                    guard.push('🦀');
-                }
+                    pub fn append_through_guard(text: &RefCell<Owned>) {
+                        let mut guard = text.borrow_mut();
+                        guard.push('🦀');
+                    }
 
-                pub fn decode(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
-                    String::from_utf8(bytes)
-                }
+                    pub fn decode(bytes: Vec<u8>) -> Result<String, std::string::FromUtf8Error> {
+                        String::from_utf8(bytes)
+                    }
 
-                pub enum Message { Msg(String) }
+                    pub enum Message { Msg(String) }
 
-                pub fn make_message(text: &str) -> Message {
-                    Message::Msg(format!("[{}]", text).into())
-                }
-            """.trimIndent(),
-            "$sourceRoot/shadow.rs" to """
-                #![no_implicit_prelude]
-                pub struct String { pub len: u32 }
-                impl String {
-                    pub fn new() -> String { String { len: 17 } }
-                }
-                pub fn shadowed() -> String { String::new() }
-                pub fn local_borrowed(text: &str) -> &str { text }
-            """.trimIndent(),
-        )
-        val generated = runSplitCrateCommand(
-            args = arrayOf("-r", "--force", "--scalar-char", "-p", namespace, "-o", "/owned-string/out", sourceRoot),
-            sources = sources,
-            dirRoot = sourceRoot,
-            metadataStripPrefix = "$sourceRoot/",
-        )
+                    pub fn make_message(text: &str) -> Message {
+                        Message::Msg(format!("[{}]", text).into())
+                    }
+                    """.trimIndent(),
+                "$sourceRoot/shadow.rs" to
+                    """
+                    #![no_implicit_prelude]
+                    pub struct String { pub len: u32 }
+                    impl String {
+                        pub fn new() -> String { String { len: 17 } }
+                    }
+                    pub fn shadowed() -> String { String::new() }
+                    pub fn local_borrowed(text: &str) -> &str { text }
+                    """.trimIndent(),
+            )
+        val generated =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "--scalar-char", "-p", namespace, "-o", "/owned-string/out", sourceRoot),
+                sources = sources,
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
         val buffer = generated.entries.single { it.key.endsWith("/buffer/Buffer.kt") }.value
         assertContains(buffer, "import io.github.kotlinmania.rustlang.alloc.string.RustAllocString as Owned")
         assertContains(buffer, "fun fresh(): RustAllocString")
@@ -715,98 +768,100 @@ class JvmGeneratedCodeCompileProbeTest {
 
         val root = File(scratchBase.toString(), "owned-rust-string-${randomLong()}").apply { mkdirs() }
         try {
-            val kotlinSources = generated.entries.filter { it.key.endsWith(".kt") }.map { (path, source) ->
-                File(root, path.substringAfterLast('/')).apply { writeText(source) }
-            }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package $namespace.verify
+            val kotlinSources =
+                generated.entries.filter { it.key.endsWith(".kt") }.map { (path, source) ->
+                    File(root, path.substringAfterLast('/')).apply { writeText(source) }
+                }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $namespace.verify
 
-                    import $namespace.buffer.Label
-                    import $namespace.buffer.Message
-                    import $namespace.buffer.appendThroughGuard
-                    import $namespace.buffer.borrowOs
-                    import $namespace.buffer.borrowed
-                    import $namespace.buffer.cloneOs
-                    import $namespace.buffer.collectRepeated
-                    import $namespace.buffer.copyOwned
-                    import $namespace.buffer.decode
-                    import $namespace.buffer.displayLabel
-                    import $namespace.buffer.extendFromRust
-                    import $namespace.buffer.formattedAndWritten
-                    import $namespace.buffer.fresh
-                    import $namespace.buffer.fromBorrowed
-                    import $namespace.buffer.fromOs
-                    import $namespace.buffer.fromTrait
-                    import $namespace.buffer.lowercaseOwned
-                    import $namespace.buffer.makeMessage
-                    import $namespace.buffer.ownOs
-                    import $namespace.buffer.parseOwned
-                    import $namespace.buffer.reserveOnly
-                    import $namespace.shadow.localBorrowed
-                    import $namespace.shadow.shadowed
-                    import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
-                    import io.github.kotlinmania.rustlang.alloc.vec.Vec
-                    import io.github.kotlinmania.rustlang.core.cell.RefCell
-                    import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
-                    import io.github.kotlinmania.rustlang.std.ffi.OsStr
-                    import io.github.kotlinmania.rustlang.std.ffi.OsString
+                        import $namespace.buffer.Label
+                        import $namespace.buffer.Message
+                        import $namespace.buffer.appendThroughGuard
+                        import $namespace.buffer.borrowOs
+                        import $namespace.buffer.borrowed
+                        import $namespace.buffer.cloneOs
+                        import $namespace.buffer.collectRepeated
+                        import $namespace.buffer.copyOwned
+                        import $namespace.buffer.decode
+                        import $namespace.buffer.displayLabel
+                        import $namespace.buffer.extendFromRust
+                        import $namespace.buffer.formattedAndWritten
+                        import $namespace.buffer.fresh
+                        import $namespace.buffer.fromBorrowed
+                        import $namespace.buffer.fromOs
+                        import $namespace.buffer.fromTrait
+                        import $namespace.buffer.lowercaseOwned
+                        import $namespace.buffer.makeMessage
+                        import $namespace.buffer.ownOs
+                        import $namespace.buffer.parseOwned
+                        import $namespace.buffer.reserveOnly
+                        import $namespace.shadow.localBorrowed
+                        import $namespace.shadow.shadowed
+                        import io.github.kotlinmania.rustlang.alloc.string.RustAllocString
+                        import io.github.kotlinmania.rustlang.alloc.vec.Vec
+                        import io.github.kotlinmania.rustlang.core.cell.RefCell
+                        import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts
+                        import io.github.kotlinmania.rustlang.std.ffi.OsStr
+                        import io.github.kotlinmania.rustlang.std.ffi.OsString
 
-                    fun verify() {
-                        fresh().use { original ->
-                            val callerAlias: RustAllocString = original
-                            check(original.capacity() >= 24)
-                            copyOwned(original).use { copy ->
-                                check(extendFromRust(original) == 7)
-                                check(copy.asStr() == "é")
-                                check(borrowed(callerAlias) == "é🦀!")
-                                check(callerAlias.asBytes() == "é🦀!".encodeToByteArray().map { it.toUByte() })
+                        fun verify() {
+                            fresh().use { original ->
+                                val callerAlias: RustAllocString = original
+                                check(original.capacity() >= 24)
+                                copyOwned(original).use { copy ->
+                                    check(extendFromRust(original) == 7)
+                                    check(copy.asStr() == "é")
+                                    check(borrowed(callerAlias) == "é🦀!")
+                                    check(callerAlias.asBytes() == "é🦀!".encodeToByteArray().map { it.toUByte() })
+                                }
                             }
+                            fromBorrowed("東京").use { check(it.asStr() == "東京") }
+                            fromBorrowed("ὈΔΥΣΣΕΎΣ").use { upper ->
+                                lowercaseOwned(upper).use { check(it.asStr() == "ὀδυσσεύς") }
+                                check(upper.asStr() == "ὈΔΥΣΣΕΎΣ")
+                            }
+                            fromBorrowed("+42").use { check(parseOwned(it).unwrap() == 42) }
+                            fromBorrowed("2147483648").use { invalid ->
+                                parseOwned(invalid).unwrapErr().use { check(it.asStr() == "number too large to fit in target type") }
+                            }
+                            fromOs(OsString.from("東京")).unwrap().use { check(it.asStr() == "東京") }
+                            val invalidOs = OsString.fromVec(listOf(0xffu.toUByte()))
+                            check(fromOs(invalidOs).unwrapErr() === invalidOs)
+                            val ownedOs = ownOs(invalidOs)
+                            val clonedOs = cloneOs(invalidOs)
+                            invalidOs.clear()
+                            check(ownedOs.asEncodedBytes() == listOf(0xffu.toUByte()))
+                            check(clonedOs.asEncodedBytes() == listOf(0xffu.toUByte()))
+                            val osBorrow = OsStr.new("PATH")
+                            check(borrowOs(osBorrow) === osBorrow)
+                            fromTrait("🦀").use { check(it.asStr() == "🦀") }
+                            displayLabel(Label(0u.toUByte())).use { check(it.asStr() == "東京") }
+                            reserveOnly(16).use { check(it.capacity() >= 16 && it.isEmpty()) }
+                            formattedAndWritten("é").use { check(it.asStr() == "[é]✓") }
+                            (makeMessage("é") as Message.Msg).value.use { check(it.asStr() == "[é]") }
+                            collectRepeated().use { check(it.asStr() == "🦀🦀") }
+                            fresh().use { value ->
+                                val cell = RefCell.new(value)
+                                appendThroughGuard(cell)
+                                cell.borrow().use { check(it.value.asStr() == "é🦀") }
+                            }
+                            val utf8 = "🦀".encodeToByteArray().map { it.toUByte() }
+                            Vec.fromList(utf8, PrimitiveLayouts.U8).use { bytes ->
+                                decode(bytes).unwrap().use { check(it.asStr() == "🦀") }
+                            }
+                            Vec.fromList(listOf(0xffu.toUByte()), PrimitiveLayouts.U8).use { bytes ->
+                                check(decode(bytes).unwrapErr().asBytes() == listOf(0xffu.toUByte()))
+                            }
+                            check(shadowed().len == 17u)
+                            check(localBorrowed("local") == "local")
                         }
-                        fromBorrowed("東京").use { check(it.asStr() == "東京") }
-                        fromBorrowed("ὈΔΥΣΣΕΎΣ").use { upper ->
-                            lowercaseOwned(upper).use { check(it.asStr() == "ὀδυσσεύς") }
-                            check(upper.asStr() == "ὈΔΥΣΣΕΎΣ")
-                        }
-                        fromBorrowed("+42").use { check(parseOwned(it).unwrap() == 42) }
-                        fromBorrowed("2147483648").use { invalid ->
-                            parseOwned(invalid).unwrapErr().use { check(it.asStr() == "number too large to fit in target type") }
-                        }
-                        fromOs(OsString.from("東京")).unwrap().use { check(it.asStr() == "東京") }
-                        val invalidOs = OsString.fromVec(listOf(0xffu.toUByte()))
-                        check(fromOs(invalidOs).unwrapErr() === invalidOs)
-                        val ownedOs = ownOs(invalidOs)
-                        val clonedOs = cloneOs(invalidOs)
-                        invalidOs.clear()
-                        check(ownedOs.asEncodedBytes() == listOf(0xffu.toUByte()))
-                        check(clonedOs.asEncodedBytes() == listOf(0xffu.toUByte()))
-                        val osBorrow = OsStr.new("PATH")
-                        check(borrowOs(osBorrow) === osBorrow)
-                        fromTrait("🦀").use { check(it.asStr() == "🦀") }
-                        displayLabel(Label(0u.toUByte())).use { check(it.asStr() == "東京") }
-                        reserveOnly(16).use { check(it.capacity() >= 16 && it.isEmpty()) }
-                        formattedAndWritten("é").use { check(it.asStr() == "[é]✓") }
-                        (makeMessage("é") as Message.Msg).value.use { check(it.asStr() == "[é]") }
-                        collectRepeated().use { check(it.asStr() == "🦀🦀") }
-                        fresh().use { value ->
-                            val cell = RefCell.new(value)
-                            appendThroughGuard(cell)
-                            cell.borrow().use { check(it.value.asStr() == "é🦀") }
-                        }
-                        val utf8 = "🦀".encodeToByteArray().map { it.toUByte() }
-                        Vec.fromList(utf8, PrimitiveLayouts.U8).use { bytes ->
-                            decode(bytes).unwrap().use { check(it.asStr() == "🦀") }
-                        }
-                        Vec.fromList(listOf(0xffu.toUByte()), PrimitiveLayouts.U8).use { bytes ->
-                            check(decode(bytes).unwrapErr().asBytes() == listOf(0xffu.toUByte()))
-                        }
-                        check(shadowed().len == 17u)
-                        check(localBorrowed("local") == "local")
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(kotlinSources + probe, out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -830,138 +885,153 @@ class JvmGeneratedCodeCompileProbeTest {
                     projectNamespace = coreNamespace,
                     crateNamespaces = mapOf("core" to coreNamespace),
                     selfCrateAliases = setOf("core"),
-                    cratePubUseReexports = mapOf(
-                        "ascii.Char" to listOf("crate", "ascii", "ascii_char", "AsciiChar"),
-                        "ops.Range" to listOf("crate", "ops", "range", "Range"),
-                    ),
+                    cratePubUseReexports =
+                        mapOf(
+                            "ascii.Char" to listOf("crate", "ascii", "ascii_char", "AsciiChar"),
+                            "ops.Range" to listOf("crate", "ops", "range", "Range"),
+                        ),
                     crateSymbolSubpackages = mapOf("AsciiChar" to listOf("ascii.asciichar"), "Range" to listOf("ops.range")),
                     scalarChar = true,
                 )
-            val asciiSource = File(root, "AsciiChar.kt").apply {
-                val asciiSliceView =
-                    """
-                    impl [AsciiChar] {
-                        pub const fn as_str(&self) -> &str {
-                            let ascii_ptr: *const Self = self;
-                            let str_ptr = ascii_ptr as *const str;
-                            // SAFETY: Each ASCII codepoint in UTF-8 is encoded as one single-byte
-                            // code unit having the same value as the ASCII byte.
-                            unsafe { &*str_ptr }
+            val asciiSource =
+                File(root, "AsciiChar.kt").apply {
+                    val asciiSliceView =
+                        """
+                        impl [AsciiChar] {
+                            pub const fn as_str(&self) -> &str {
+                                let ascii_ptr: *const Self = self;
+                                let str_ptr = ascii_ptr as *const str;
+                                // SAFETY: Each ASCII codepoint in UTF-8 is encoded as one single-byte
+                                // code unit having the same value as the ASCII byte.
+                                unsafe { &*str_ptr }
+                            }
                         }
-                    }
-                    """.trimIndent()
-                writeText(renderSingleKotlinFile(asciiByteEnumSource() + "\n\n" + asciiSliceView, header.copy(packageName = asciiPackage)).text)
-            }
+                        """.trimIndent()
+                    writeText(renderSingleKotlinFile(asciiByteEnumSource() + "\n\n" + asciiSliceView, header.copy(packageName = asciiPackage)).text)
+                }
             assertContains(asciiSource.readText(), "return fromUtf8Unchecked(this.map { it.toU8() })")
-            val escapeSource = File(root, "EscapeUnicode.kt").apply {
-                writeText(renderSingleKotlinFile(
-                    """
-                    use core::ascii;
-                    use core::ops::Range;
+            val escapeSource =
+                File(root, "EscapeUnicode.kt").apply {
+                    writeText(
+                        renderSingleKotlinFile(
+                            """
+                            use core::ascii;
+                            use core::ops::Range;
 
-                    const HEX_DIGITS: [ascii::Char; 16] = *b"0123456789abcdef".as_ascii().unwrap();
+                            const HEX_DIGITS: [ascii::Char; 16] = *b"0123456789abcdef".as_ascii().unwrap();
 
-                    // From core/escape.rs.
-                    pub const fn escape_unicode<const N: usize>(c: char) -> ([ascii::Char; N], Range<u8>) {
-                        const { assert!(N >= 10 && N < u8::MAX as usize) };
-                        let c = c as u32;
-                        let start = (c | 1).leading_zeros() as usize / 4 - 2;
-                        let mut output = [ascii::Char::Null; N];
-                        output[3] = HEX_DIGITS[((c >> 20) & 15) as usize];
-                        output[4] = HEX_DIGITS[((c >> 16) & 15) as usize];
-                        output[5] = HEX_DIGITS[((c >> 12) & 15) as usize];
-                        output[6] = HEX_DIGITS[((c >> 8) & 15) as usize];
-                        output[7] = HEX_DIGITS[((c >> 4) & 15) as usize];
-                        output[8] = HEX_DIGITS[((c >> 0) & 15) as usize];
-                        output[9] = ascii::Char::RightCurlyBracket;
-                        output[start + 0] = ascii::Char::ReverseSolidus;
-                        output[start + 1] = ascii::Char::SmallU;
-                        output[start + 2] = ascii::Char::LeftCurlyBracket;
-                        (output, (start as u8)..(N as u8))
-                    }
-                    """.trimIndent(),
-                    header,
-                ).text)
-            }
+                            // From core/escape.rs.
+                            pub const fn escape_unicode<const N: usize>(c: char) -> ([ascii::Char; N], Range<u8>) {
+                                const { assert!(N >= 10 && N < u8::MAX as usize) };
+                                let c = c as u32;
+                                let start = (c | 1).leading_zeros() as usize / 4 - 2;
+                                let mut output = [ascii::Char::Null; N];
+                                output[3] = HEX_DIGITS[((c >> 20) & 15) as usize];
+                                output[4] = HEX_DIGITS[((c >> 16) & 15) as usize];
+                                output[5] = HEX_DIGITS[((c >> 12) & 15) as usize];
+                                output[6] = HEX_DIGITS[((c >> 8) & 15) as usize];
+                                output[7] = HEX_DIGITS[((c >> 4) & 15) as usize];
+                                output[8] = HEX_DIGITS[((c >> 0) & 15) as usize];
+                                output[9] = ascii::Char::RightCurlyBracket;
+                                output[start + 0] = ascii::Char::ReverseSolidus;
+                                output[start + 1] = ascii::Char::SmallU;
+                                output[start + 2] = ascii::Char::LeftCurlyBracket;
+                                (output, (start as u8)..(N as u8))
+                            }
+                            """.trimIndent(),
+                            header,
+                        ).text,
+                    )
+                }
             assertContains(escapeSource.readText(), "c.value")
-            val formatSource = File(root, "CharFormatting.kt").apply {
-                writeText(renderSingleKotlinFile(
-                    """
-                    use core::fmt;
+            val formatSource =
+                File(root, "CharFormatting.kt").apply {
+                    writeText(
+                        renderSingleKotlinFile(
+                            """
+                            use core::fmt;
 
-                    pub fn write_scalar(c: char, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        f.write_char(c)
-                    }
+                            pub fn write_scalar(c: char, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                f.write_char(c)
+                            }
 
-                    pub struct FailingValue { pub failure: fmt::Error }
+                            pub struct FailingValue { pub failure: fmt::Error }
 
-                    impl fmt::Display for FailingValue {
-                        fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result { Err(self.failure) }
-                    }
+                            impl fmt::Display for FailingValue {
+                                fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result { Err(self.failure) }
+                            }
 
-                    pub fn write_after_provider(value: &FailingValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        fmt::Display::fmt(value, f)?;
-                        f.write_char('\u{1f980}')
-                    }
-                    """.trimIndent(),
-                    header,
-                ).text)
-            }
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package $namespace
+                            pub fn write_after_provider(value: &FailingValue, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                                fmt::Display::fmt(value, f)?;
+                                f.write_char('\u{1f980}')
+                            }
+                            """.trimIndent(),
+                            header,
+                        ).text,
+                    )
+                }
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package $namespace
 
-                    import $asciiPackage.AsciiChar
-                    import $asciiPackage.asStr
-                    import io.github.kotlinmania.rustlang.core.char.RustChar
-                    import io.github.kotlinmania.rustlang.core.fmt.Error
-                    import io.github.kotlinmania.rustlang.core.result.Result
+                        import $asciiPackage.AsciiChar
+                        import $asciiPackage.asStr
+                        import io.github.kotlinmania.rustlang.core.char.RustChar
+                        import io.github.kotlinmania.rustlang.core.fmt.Error
+                        import io.github.kotlinmania.rustlang.core.result.Result
 
-                    fun main() {
-                        val allAscii = (0..127).map { checkNotNull(AsciiChar.fromU8(it.toUByte())) }
-                        check(allAscii.asStr() == CharArray(128) { it.toChar() }.concatToString())
-                        check(emptyList<AsciiChar>().asStr().isEmpty())
+                        fun main() {
+                            val allAscii = (0..127).map { checkNotNull(AsciiChar.fromU8(it.toUByte())) }
+                            check(allAscii.asStr() == CharArray(128) { it.toChar() }.concatToString())
+                            check(emptyList<AsciiChar>().asStr().isEmpty())
 
-                        val expectedEscapes = mapOf(
-                            0u to "\\u{0}",
-                            0x1fu to "\\u{1f}",
-                            0xe0041u to "\\u{e0041}",
-                            0xf0000u to "\\u{f0000}",
-                            0x10ffffu to "\\u{10ffff}",
-                        )
-                        for ((point, expected) in expectedEscapes) {
-                            val (chars, range) = escapeUnicode(RustChar(point), 10)
-                            check(chars.subList(range.start.toInt(), range.end.toInt()).asStr() == expected)
+                            val expectedEscapes = mapOf(
+                                0u to "\\u{0}",
+                                0x1fu to "\\u{1f}",
+                                0xe0041u to "\\u{e0041}",
+                                0xf0000u to "\\u{f0000}",
+                                0x10ffffu to "\\u{10ffff}",
+                            )
+                            for ((point, expected) in expectedEscapes) {
+                                val (chars, range) = escapeUnicode(RustChar(point), 10)
+                                check(chars.subList(range.start.toInt(), range.end.toInt()).asStr() == expected)
+                            }
+
+                            val printable = StringBuilder()
+                            check(writeScalar(RustChar(0x1f980u), printable) is Result.Ok<*, *>)
+                            check(printable.toString() == "🦀")
+
+                            val failed = StringBuilder()
+                            val originalError = Error()
+                            val result = writeAfterProvider(FailingValue(originalError), failed)
+                            check(result is Result.Err<*, *>)
+                            check(result.errValue() === originalError)
+                            check(failed.isEmpty())
                         }
-
-                        val printable = StringBuilder()
-                        check(writeScalar(RustChar(0x1f980u), printable) is Result.Ok<*, *>)
-                        check(printable.toString() == "🦀")
-
-                        val failed = StringBuilder()
-                        val originalError = Error()
-                        val result = writeAfterProvider(FailingValue(originalError), failed)
-                        check(result is Result.Err<*, *>)
-                        check(result.errValue() === originalError)
-                        check(failed.isEmpty())
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(listOf(asciiSource, escapeSource, formatSource, probe), out)
             val classPath = out.absolutePath + File.pathSeparator + System.getProperty("java.class.path")
-            val javaCommand = ProcessHandle.current().info().command().orElseThrow()
+            val javaCommand =
+                ProcessHandle
+                    .current()
+                    .info()
+                    .command()
+                    .orElseThrow()
             val log = File(root, "probe.log")
             // The provider links to the emitted ASCII enum and loads its JNI dependency in the same JVM.
-            val process = ProcessBuilder(
-                javaCommand,
-                "-Djava.library.path=${System.getProperty("java.library.path")}",
-                "-classpath",
-                classPath,
-                "$namespace.ProbeKt",
-            ).redirectErrorStream(true).redirectOutput(log).start()
+            val process =
+                ProcessBuilder(
+                    javaCommand,
+                    "-Djava.library.path=${System.getProperty("java.library.path")}",
+                    "-classpath",
+                    classPath,
+                    "$namespace.ProbeKt",
+                ).redirectErrorStream(true).redirectOutput(log).start()
             if (!process.waitFor(30, TimeUnit.SECONDS)) {
                 process.destroyForcibly()
                 fail("The generated escape probe did not finish within 30 seconds:\n${log.readText()}")
@@ -973,13 +1043,14 @@ class JvmGeneratedCodeCompileProbeTest {
     }
 
     private fun asciiByteEnumSource(): String {
-        val escapeVariants = mapOf(
-            0x00 to "Null",
-            0x5c to "ReverseSolidus",
-            0x75 to "SmallU",
-            0x7b to "LeftCurlyBracket",
-            0x7d to "RightCurlyBracket",
-        )
+        val escapeVariants =
+            mapOf(
+                0x00 to "Null",
+                0x5c to "ReverseSolidus",
+                0x75 to "SmallU",
+                0x7b to "LeftCurlyBracket",
+                0x7d to "RightCurlyBracket",
+            )
         val asciiVariants = (0..127).joinToString(",\n") { "    ${escapeVariants[it] ?: "Byte$it"} = $it" }
         return """
             use core::mem::transmute;
@@ -1009,18 +1080,18 @@ class JvmGeneratedCodeCompileProbeTest {
         val rust =
             asciiByteEnumSource() + "\n\n" +
                 """
-            use core::mem::{align_of, size_of};
+                use core::mem::{align_of, size_of};
 
-            pub fn ascii_size() -> usize { size_of::<AsciiChar>() }
-            pub fn ascii_alignment() -> usize { align_of::<AsciiChar>() }
+                pub fn ascii_size() -> usize { size_of::<AsciiChar>() }
+                pub fn ascii_alignment() -> usize { align_of::<AsciiChar>() }
 
-            #[repr(i16)]
-            pub enum SparseCode { Before = -7, After, Far = 259 }
+                #[repr(i16)]
+                pub enum SparseCode { Before = -7, After, Far = 259 }
 
-            impl SparseCode {
-                pub unsafe fn from_repr(value: i16) -> Self { unsafe { transmute(value) } }
-            }
-            """.trimIndent()
+                impl SparseCode {
+                    pub unsafe fn from_repr(value: i16) -> Self { unsafe { transmute(value) } }
+                }
+                """.trimIndent()
         try {
             for (finalClasses in listOf(false, true)) {
                 val namespace = "io.github.kotlinmania.enumlayoutprobe.${if (finalClasses) "enumclass" else "sealedclass"}"
@@ -1029,43 +1100,44 @@ class JvmGeneratedCodeCompileProbeTest {
                 assertContains(source, "AsciiChar.typeLayout()")
                 assertContains(source, "SparseCode.typeLayout()")
                 val generatedFile = File(root, "EnumLayouts.kt").apply { writeText(source) }
-                val probe = File(root, "Probe.kt").apply {
-                    writeText(
-                        """
-                        package $namespace
+                val probe =
+                    File(root, "Probe.kt").apply {
+                        writeText(
+                            """
+                            package $namespace
 
-                        fun verify() {
-                            val ascii = AsciiChar.typeLayout()
-                            check(asciiSize() == 1 && asciiAlignment() == 1)
-                            check(ascii.sizeBytes == 1L && ascii.alignBytes == 1L)
-                            val buffer = byteArrayOf(17, 0, 34)
-                            for (code in 0..127) {
-                                val byte = code.toUByte()
-                                val decoded = checkNotNull(AsciiChar.fromU8(byte))
-                                check(decoded.value == byte)
-                                check(decoded.toU8() == byte)
-                                check(AsciiChar.fromU8Unchecked(byte) === decoded)
-                                check(ascii.fromBitsU64(code.toULong()) === decoded)
-                                check(ascii.toBitsU64(decoded) == code.toULong())
-                                ascii.writeBytes(buffer, 1, decoded)
-                                check(buffer.contentEquals(byteArrayOf(17, code.toByte(), 34)))
-                                check(ascii.readBytes(buffer, 1) === decoded)
+                            fun verify() {
+                                val ascii = AsciiChar.typeLayout()
+                                check(asciiSize() == 1 && asciiAlignment() == 1)
+                                check(ascii.sizeBytes == 1L && ascii.alignBytes == 1L)
+                                val buffer = byteArrayOf(17, 0, 34)
+                                for (code in 0..127) {
+                                    val byte = code.toUByte()
+                                    val decoded = checkNotNull(AsciiChar.fromU8(byte))
+                                    check(decoded.value == byte)
+                                    check(decoded.toU8() == byte)
+                                    check(AsciiChar.fromU8Unchecked(byte) === decoded)
+                                    check(ascii.fromBitsU64(code.toULong()) === decoded)
+                                    check(ascii.toBitsU64(decoded) == code.toULong())
+                                    ascii.writeBytes(buffer, 1, decoded)
+                                    check(buffer.contentEquals(byteArrayOf(17, code.toByte(), 34)))
+                                    check(ascii.readBytes(buffer, 1) === decoded)
+                                }
+                                for (code in 128..255) check(AsciiChar.fromU8(code.toUByte()) == null)
+                                check(runCatching { ascii.fromBitsU64(128uL) }.exceptionOrNull() is IllegalArgumentException)
+
+                                val sparse = SparseCode.typeLayout()
+                                check(sparse.sizeBytes == 2L && sparse.alignBytes == 2L && sparse.isSigned)
+                                check(SparseCode.fromRepr((-7).toShort()) === SparseCode.Before)
+                                check(SparseCode.fromRepr((-6).toShort()) === SparseCode.After)
+                                check(SparseCode.fromRepr(259.toShort()) === SparseCode.Far)
+                                check(sparse.fromBitsU64(0xfff9uL) === SparseCode.Before)
+                                check(sparse.fromBitsU64(0x0103uL) === SparseCode.Far)
+                                check(runCatching { sparse.fromBitsU64(1uL) }.exceptionOrNull() is IllegalArgumentException)
                             }
-                            for (code in 128..255) check(AsciiChar.fromU8(code.toUByte()) == null)
-                            check(runCatching { ascii.fromBitsU64(128uL) }.exceptionOrNull() is IllegalArgumentException)
-
-                            val sparse = SparseCode.typeLayout()
-                            check(sparse.sizeBytes == 2L && sparse.alignBytes == 2L && sparse.isSigned)
-                            check(SparseCode.fromRepr((-7).toShort()) === SparseCode.Before)
-                            check(SparseCode.fromRepr((-6).toShort()) === SparseCode.After)
-                            check(SparseCode.fromRepr(259.toShort()) === SparseCode.Far)
-                            check(sparse.fromBitsU64(0xfff9uL) === SparseCode.Before)
-                            check(sparse.fromBitsU64(0x0103uL) === SparseCode.Far)
-                            check(runCatching { sparse.fromBitsU64(1uL) }.exceptionOrNull() is IllegalArgumentException)
-                        }
-                        """.trimIndent(),
-                    )
-                }
+                            """.trimIndent(),
+                        )
+                    }
                 val out = File(root, "out-$finalClasses")
                 compileGeneratedKotlinFiles(listOf(generatedFile, probe), out)
                 URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -1082,39 +1154,43 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "shared-borrow-default")
         root.mkdirs()
         try {
-            val source = File(root, "SharedBorrow.kt").apply {
-                writeText(renderSingleKotlinFile(
-                    """
-                    pub trait Input {
-                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
-                    }
-                    pub trait Output {
-                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
-                    }
-                    pub struct Device { pub count: i32 }
-                    impl Input for Device {}
-                    impl Output for Device {}
-                    """.trimIndent(),
-                    FileHeaderContext(packageName = "io.github.kotlinmania.borrowprobe"),
-                ).text)
-            }
+            val source =
+                File(root, "SharedBorrow.kt").apply {
+                    writeText(
+                        renderSingleKotlinFile(
+                            """
+                            pub trait Input {
+                                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                            }
+                            pub trait Output {
+                                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                            }
+                            pub struct Device { pub count: i32 }
+                            impl Input for Device {}
+                            impl Output for Device {}
+                            """.trimIndent(),
+                            FileHeaderContext(packageName = "io.github.kotlinmania.borrowprobe"),
+                        ).text,
+                    )
+                }
             assertContains(source.readText(), "override fun byRef(): Device = this")
-            val probe = File(root, "Probe.kt").apply {
-                writeText(
-                    """
-                    package io.github.kotlinmania.borrowprobe
+            val probe =
+                File(root, "Probe.kt").apply {
+                    writeText(
+                        """
+                        package io.github.kotlinmania.borrowprobe
 
-                    fun verify() {
-                        val device = Device(1)
-                        val input: Input<Device> = device
-                        val output: Output<Device> = device
-                        check(input.byRef() === device)
-                        output.byRef().count = 3
-                        check(input.byRef().count == 3)
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        fun verify() {
+                            val device = Device(1)
+                            val input: Input<Device> = device
+                            val output: Output<Device> = device
+                            check(input.byRef() === device)
+                            output.byRef().count = 3
+                            check(input.byRef().count == 3)
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(listOf(source, probe), out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -1130,37 +1206,39 @@ class JvmGeneratedCodeCompileProbeTest {
         val generated = renderBorrowedConditionalReaderFixture()
         val root = File(scratchBase.toString(), "borrowed-conditional-reader-${randomLong()}").apply { mkdirs() }
         try {
-            val sources = generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
-                File(root, path.substringAfterLast('/')).apply { writeText(text) }
-            }
-            val probe = File(root, "BorrowedReaderProbe.kt").apply {
-                writeText(
-                    """
-                    package io.github.kotlinmania.readprobe.verify
+            val sources =
+                generated.entries.filter { it.key.endsWith(".kt") }.map { (path, text) ->
+                    File(root, path.substringAfterLast('/')).apply { writeText(text) }
+                }
+            val probe =
+                File(root, "BorrowedReaderProbe.kt").apply {
+                    writeText(
+                        """
+                        package io.github.kotlinmania.readprobe.verify
 
-                    import io.github.kotlinmania.readprobe.buffered.Buffered
-                    import io.github.kotlinmania.readprobe.buffered.readExact
-                    import io.github.kotlinmania.readprobe.buffered.specialByte
-                    import io.github.kotlinmania.readprobe.io.Device
+                        import io.github.kotlinmania.readprobe.buffered.Buffered
+                        import io.github.kotlinmania.readprobe.buffered.readExact
+                        import io.github.kotlinmania.readprobe.buffered.specialByte
+                        import io.github.kotlinmania.readprobe.io.Device
 
-                    fun verify() {
-                        val reader = Buffered(buffered = 3u.toUByte(), inner = Device(byte = 7u.toUByte()))
-                        val destination = mutableListOf(0u.toUByte())
-                        check(reader.readExact(destination).okValue() == 1)
-                        check(destination.single() == 3u.toUByte())
-                        check(reader.buffered == 0u.toUByte())
-                        check(reader.inner.byte == 7u.toUByte())
-                        check(reader.readExact(destination).okValue() == 1)
-                        check(destination.single() == 7u.toUByte())
-                        check(reader.inner.byte == 0u.toUByte())
-                        check(reader.readExact(destination).errValue() == 9u.toUByte())
-                        reader.inner.byte = 5u.toUByte()
-                        check(reader.specialByte() == 5u.toUByte())
-                        check(reader.inner.byte == 0u.toUByte())
-                    }
-                    """.trimIndent(),
-                )
-            }
+                        fun verify() {
+                            val reader = Buffered(buffered = 3u.toUByte(), inner = Device(byte = 7u.toUByte()))
+                            val destination = mutableListOf(0u.toUByte())
+                            check(reader.readExact(destination).okValue() == 1)
+                            check(destination.single() == 3u.toUByte())
+                            check(reader.buffered == 0u.toUByte())
+                            check(reader.inner.byte == 7u.toUByte())
+                            check(reader.readExact(destination).okValue() == 1)
+                            check(destination.single() == 7u.toUByte())
+                            check(reader.inner.byte == 0u.toUByte())
+                            check(reader.readExact(destination).errValue() == 9u.toUByte())
+                            reader.inner.byte = 5u.toUByte()
+                            check(reader.specialByte() == 5u.toUByte())
+                            check(reader.inner.byte == 0u.toUByte())
+                        }
+                        """.trimIndent(),
+                    )
+                }
             val out = File(root, "out")
             compileGeneratedKotlinFiles(sources + probe, out)
             URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -1176,11 +1254,12 @@ class JvmGeneratedCodeCompileProbeTest {
         val files = renderCfgModuleDispatcherFixture(includeEnvironmentAndProcess = true)
         val root = File(scratchBase.toString(), "cfg-dispatcher-${randomLong()}")
         val namespace = "io.github.kotlinmania.osdemo.fs"
-        val routes = mapOf(
-            "Posix" to Triple("native/posix/posixMain", 1, 1),
-            "Mingw" to Triple("native/mingw/mingwMain", 2, 2),
-            "WasmWasi" to Triple("js/wasm/wasmWasiMain", 1, 3),
-        )
+        val routes =
+            mapOf(
+                "Posix" to Triple("native/posix/posixMain", 1, 1),
+                "Mingw" to Triple("native/mingw/mingwMain", 2, 2),
+                "WasmWasi" to Triple("js/wasm/wasmWasiMain", 1, 3),
+            )
         try {
             for ((platform, route) in routes) {
                 val (sourceSet, fsCode, envCode) = route
@@ -1224,39 +1303,42 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = File(scratchBase.toString(), "android-constant-reexports-${randomLong().toULong()}")
         val namespace = "io.github.kotlinmania.androidconstantprobe"
         val shared = files.filterKeys { "/androidNativeMain/" in it }
-        val routes = mapOf(
-            "androidNativeArm64Main" to (0x4000 to 242L),
-            "androidNativeX64Main" to (0x10000 to 288L),
-        )
+        val routes =
+            mapOf(
+                "androidNativeArm64Main" to (0x4000 to 242L),
+                "androidNativeX64Main" to (0x10000 to 288L),
+            )
         try {
             for ((sourceSet, values) in routes) {
                 val (directoryFlag, syscallNumber) = values
                 val dir = File(root, sourceSet).apply { mkdirs() }
-                fun writeSources(sources: Map<String, String>): List<File> = sources.map { (path, text) ->
-                    File(dir, path.substringAfter("/src/")).apply {
-                        parentFile.mkdirs()
-                        writeText(text)
+                fun writeSources(sources: Map<String, String>): List<File> =
+                    sources.map { (path, text) ->
+                        File(dir, path.substringAfter("/src/")).apply {
+                            parentFile.mkdirs()
+                            writeText(text)
+                        }
                     }
-                }
                 val common = writeSources(shared)
                 val actuals = writeSources(files.filterKeys { "/$sourceSet/" in it })
-                val probe = File(dir, "ConstantReexportsProbe.kt").apply {
-                    writeText(
-                        """
-                        package $namespace
+                val probe =
+                    File(dir, "ConstantReexportsProbe.kt").apply {
+                        writeText(
+                            """
+                            package $namespace
 
-                        import $namespace.android.O_TMPFILE
-                        import $namespace.android.directoryFlag
-                        import $namespace.android.b64.accept4
+                            import $namespace.android.O_TMPFILE
+                            import $namespace.android.directoryFlag
+                            import $namespace.android.b64.accept4
 
-                        fun verify() {
-                            check(directoryFlag() == $directoryFlag)
-                            check(O_TMPFILE == ${0x400000 or directoryFlag})
-                            check(accept4() == ${syscallNumber}L)
-                        }
-                        """.trimIndent(),
-                    )
-                }
+                            fun verify() {
+                                check(directoryFlag() == $directoryFlag)
+                                check(O_TMPFILE == ${0x400000 or directoryFlag})
+                                check(accept4() == ${syscallNumber}L)
+                            }
+                            """.trimIndent(),
+                        )
+                    }
                 val classes = File(dir, "classes")
                 compileGeneratedKotlinFiles(common + actuals + probe, classes, commonSources = common)
                 URLClassLoader(arrayOf(classes.toURI().toURL()), javaClass.classLoader).use { loader ->
@@ -1390,7 +1472,8 @@ class JvmGeneratedCodeCompileProbeTest {
     @Test
     fun manuallyDropBorrowsPayloadAndSuppressesItsDestructor() {
         val namespace = "io.github.kotlinmania.probe.manuallydrop"
-        val rust = """
+        val rust =
+            """
             use std::mem::{drop, ManuallyDrop};
 
             pub trait Inspect {
@@ -1413,10 +1496,11 @@ class JvmGeneratedCodeCompileProbeTest {
                 }
             }
             """.trimIndent()
-        val kotlin = translateRustSourceToKotlin(
-            recognizeRust(rust),
-            FileHeaderContext(packageName = namespace, projectNamespace = namespace, portLintDirective = "none"),
-        )
+        val kotlin =
+            translateRustSourceToKotlin(
+                recognizeRust(rust),
+                FileHeaderContext(packageName = namespace, projectNamespace = namespace, portLintDirective = "none"),
+            )
         assertContains(kotlin, "import io.github.kotlinmania.rustlang.core.mem.manuallydrop.ManuallyDrop")
         assertContains(kotlin, "ManuallyDrop.new(payload)")
         assertContains(kotlin, "wrapped.deref().metadata()")
@@ -1467,59 +1551,66 @@ class JvmGeneratedCodeCompileProbeTest {
     fun cargoHarnessesCompileAndRunTheSameModuleWithDifferentParents() {
         val namespace = "io.github.kotlinmania.probe.cargotest"
         val libraryNamespace = "$namespace.product"
-        val sources = mapOf(
-            "/crate/Cargo.toml" to """
-                [package]
-                name = "rng-port"
-                autotests = false
+        val sources =
+            mapOf(
+                "/crate/Cargo.toml" to
+                    """
+                    [package]
+                    name = "rng-port"
+                    autotests = false
 
-                [lib]
-                name = "rng_source"
-                path = "src/library.rs"
+                    [lib]
+                    name = "rng_source"
+                    path = "src/library.rs"
 
-                [[test]]
-                name = "imports"
-                path = "tests/imports.rs"
+                    [[test]]
+                    name = "imports"
+                    path = "tests/imports.rs"
 
-                [[test]]
-                name = "mounted"
-                path = "tests/mounted.rs"
-                """.trimIndent(),
-            "/crate/src/library.rs" to """
-                pub fn read_number() -> i32 { 7 }
+                    [[test]]
+                    name = "mounted"
+                    path = "tests/mounted.rs"
+                    """.trimIndent(),
+                "/crate/src/library.rs" to
+                    """
+                    pub fn read_number() -> i32 { 7 }
 
-                #[macro_export]
-                macro_rules! read_definition {
-                    () => {{ ${'$'}crate::read_number() }};
-                }
-                """.trimIndent(),
-            "/crate/tests/imports.rs" to """
-                use rng_source::read_number as getrandom_impl;
-                use rng_source::read_definition as defined_number;
+                    #[macro_export]
+                    macro_rules! read_definition {
+                        () => {{ ${'$'}crate::read_number() }};
+                    }
+                    """.trimIndent(),
+                "/crate/tests/imports.rs" to
+                    """
+                    use rng_source::read_number as getrandom_impl;
+                    use rng_source::read_definition as defined_number;
 
-                fn read_number() -> i32 { 1000 }
-                fn expected() -> i32 { defined_number!() + rng_source::read_definition!() - 7 }
-                mod common;
-                """.trimIndent(),
-            "/crate/tests/mounted.rs" to """
-                #[path = "../src/backend.rs"] mod backend;
-                #[path = "../src/helper.rs"] mod helper;
-                fn getrandom_impl() -> i32 { backend::backend_number() }
-                fn expected() -> i32 { 19 }
-                mod common;
-                """.trimIndent(),
-            "/crate/tests/common/mod.rs" to """
-                use super::{getrandom_impl, expected};
+                    fn read_number() -> i32 { 1000 }
+                    fn expected() -> i32 { defined_number!() + rng_source::read_definition!() - 7 }
+                    mod common;
+                    """.trimIndent(),
+                "/crate/tests/mounted.rs" to
+                    """
+                    #[path = "../src/backend.rs"] mod backend;
+                    #[path = "../src/helper.rs"] mod helper;
+                    fn getrandom_impl() -> i32 { backend::backend_number() }
+                    fn expected() -> i32 { 19 }
+                    mod common;
+                    """.trimIndent(),
+                "/crate/tests/common/mod.rs" to
+                    """
+                    use super::{getrandom_impl, expected};
 
-                #[test]
-                fn scoped_number() { assert_eq!(getrandom_impl(), expected()); }
-                """.trimIndent(),
-            "/crate/src/backend.rs" to """
-                use crate::helper::helper_number;
-                pub fn backend_number() -> i32 { helper_number() }
-                """.trimIndent(),
-            "/crate/src/helper.rs" to "pub fn helper_number() -> i32 { 19 }",
-        )
+                    #[test]
+                    fn scoped_number() { assert_eq!(getrandom_impl(), expected()); }
+                    """.trimIndent(),
+                "/crate/src/backend.rs" to
+                    """
+                    use crate::helper::helper_number;
+                    pub fn backend_number() -> i32 { helper_number() }
+                    """.trimIndent(),
+                "/crate/src/helper.rs" to "pub fn helper_number() -> i32 { 19 }",
+            )
         val inputs = sources.keys.filter { it.endsWith(".rs") }
         val harnesses = discoverCargoIntegrationTestHarnesses(inputs, sources::get)
         assertEquals(listOf("imports", "mounted"), harnesses.map { it.target.name })
@@ -1527,25 +1618,27 @@ class JvmGeneratedCodeCompileProbeTest {
             assertEquals("rng_source", harness.libraryCrateAlias)
             assertEquals("/crate/src/library.rs", harness.libraryEntryPath)
         }
-        val generated = harnesses.associate { harness ->
-            val plan = planCargoIntegrationTestHarness(harness, CfgTargetProfile(), emptyMap(), true, sources::get)
-            assertEquals(setOf(harness.entryPath, "/crate/tests/common/mod.rs"), plan.ownedInputPaths)
-            val harnessPackage = "$namespace.${harness.target.name}"
-            val aliases = listOf(harness.libraryCrateAlias, rustModuleIdentToKotlin(harness.libraryCrateAlias))
-            val output = renderCargoIntegrationTestVariant(
-                plan.variants.single(),
-                FileHeaderContext(
-                    packageName = harnessPackage,
-                    projectNamespace = harnessPackage,
-                    portLintDirective = "none",
-                    crateNamespaces = aliases.associateWith { libraryNamespace },
-                    externalCrateSymbolPackages = aliases.associateWith { mapOf("readNumber" to listOf(libraryNamespace)) },
-                    crateMacroProviderSources = mapOf(harness.libraryCrateAlias to listOf(sources.getValue(requireNotNull(harness.libraryEntryPath)))),
-                ),
-            )
-            assertEquals(emptyList(), output.diagnostics)
-            harness.target.name to output.text
-        }
+        val generated =
+            harnesses.associate { harness ->
+                val plan = planCargoIntegrationTestHarness(harness, CfgTargetProfile(), emptyMap(), true, sources::get)
+                assertEquals(setOf(harness.entryPath, "/crate/tests/common/mod.rs"), plan.ownedInputPaths)
+                val harnessPackage = "$namespace.${harness.target.name}"
+                val aliases = listOf(harness.libraryCrateAlias, rustModuleIdentToKotlin(harness.libraryCrateAlias))
+                val output =
+                    renderCargoIntegrationTestVariant(
+                        plan.variants.single(),
+                        FileHeaderContext(
+                            packageName = harnessPackage,
+                            projectNamespace = harnessPackage,
+                            portLintDirective = "none",
+                            crateNamespaces = aliases.associateWith { libraryNamespace },
+                            externalCrateSymbolPackages = aliases.associateWith { mapOf("readNumber" to listOf(libraryNamespace)) },
+                            crateMacroProviderSources = mapOf(harness.libraryCrateAlias to listOf(sources.getValue(requireNotNull(harness.libraryEntryPath)))),
+                        ),
+                    )
+                assertEquals(emptyList(), output.diagnostics)
+                harness.target.name to output.text
+            }
         assertContains(generated.getValue("imports"), "import $libraryNamespace.readNumber as getrandomImpl")
         assertContains(generated.getValue("mounted"), "return backendNumber()")
         assertContains(generated.getValue("mounted"), "return helperNumber()")
@@ -1554,15 +1647,17 @@ class JvmGeneratedCodeCompileProbeTest {
         val root = SystemFileSystem.resolve(scratchBase).resolve("cargo-harness-${randomLong().toULong()}")
         try {
             SystemFileSystem.createDirectories(root, mustCreate = false)
-            val product = renderSingleKotlinFile(
-                sources.getValue("/crate/src/library.rs"),
-                FileHeaderContext(packageName = libraryNamespace, portLintDirective = "none"),
-            ).text
-            val files = (generated + ("product" to product)).map { (name, source) ->
-                val path = root.resolve("${rustTypeIdentToKotlin(name)}.kt")
-                SystemFileSystem.writeString(path, source)
-                File(path.toString())
-            }
+            val product =
+                renderSingleKotlinFile(
+                    sources.getValue("/crate/src/library.rs"),
+                    FileHeaderContext(packageName = libraryNamespace, portLintDirective = "none"),
+                ).text
+            val files =
+                (generated + ("product" to product)).map { (name, source) ->
+                    val path = root.resolve("${rustTypeIdentToKotlin(name)}.kt")
+                    SystemFileSystem.writeString(path, source)
+                    File(path.toString())
+                }
             val classes = File(root.resolve("classes").toString())
             compileGeneratedKotlinFiles(files, classes)
             URLClassLoader(arrayOf(classes.toURI().toURL()), javaClass.classLoader).use { loader ->

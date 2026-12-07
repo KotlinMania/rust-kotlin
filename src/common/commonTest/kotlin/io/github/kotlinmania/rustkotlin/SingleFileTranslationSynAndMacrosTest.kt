@@ -1401,8 +1401,10 @@ class SingleFileTranslationSynAndMacrosTest {
                 fn score(&self) -> i32 { 2 }
             }
             """.trimIndent()
-        val legacy = current.replace("const impl Score", "impl const Score")
-            .replace("const impl<T: Copy + Default> Score", "impl<T: Copy + Default> const Score")
+        val legacy =
+            current
+                .replace("const impl Score", "impl const Score")
+                .replace("const impl<T: Copy + Default> Score", "impl<T: Copy + Default> const Score")
 
         val expected = renderSingleKotlinFile(current).text
         assertContains(expected, "override fun score(): Int")

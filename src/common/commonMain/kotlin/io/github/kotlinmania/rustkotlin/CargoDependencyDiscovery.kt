@@ -187,11 +187,14 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
                 "name" -> testName = view.assignedStringValue()
                 "path" -> testPath = view.assignedStringValue()
                 "harness" -> testHarness = view.assignedBooleanValue() ?: true
-                "required-features" -> if (view.hasOpenBracketAfterEquals()) {
-                    view.tokens.dropWhile { it !is TomlLexToken.LBracket }
-                        .filterIsInstance<TomlLexToken.StringLit>().mapTo(testRequiredFeatures) { it.value }
-                    inTestRequiredFeaturesArray = view.lastCloseBracketToken() == null
-                }
+                "required-features" ->
+                    if (view.hasOpenBracketAfterEquals()) {
+                        view.tokens
+                            .dropWhile { it !is TomlLexToken.LBracket }
+                            .filterIsInstance<TomlLexToken.StringLit>()
+                            .mapTo(testRequiredFeatures) { it.value }
+                        inTestRequiredFeaturesArray = view.lastCloseBracketToken() == null
+                    }
             }
             continue
         }
@@ -286,16 +289,18 @@ internal fun CargoDependencyDiscoveryResult.resolveWorkspaceRustStdDependency(st
     if (runtimeNamespace == stdNamespace) return null
     val repo = allAvailableByNamespace[runtimeNamespace]?.repoRoot ?: return null
     val tmp = KmPath(repo, "tmp").takeIf(::isKmDirectory) ?: return null
-    val candidates = SystemFileSystem.list(tmp).mapNotNull { upstream ->
-        val std = KmPath(upstream, "library/std")
-        val manifest = KmPath(std, "Cargo.toml").takeIf(::isKmRegularFile) ?: return@mapNotNull null
-        val info = parseCargoTomlManifest(readKmFileText(manifest))
-        if (info.packageName != "std") return@mapNotNull null
-        val entry = KmPath(std, info.libraryPath ?: "src/lib.rs").takeIf(::isKmRegularFile) ?: return@mapNotNull null
-        upstream.name to SystemFileSystem.resolve(entry)
-    }
-    val entry = candidates.singleOrNull { it.first == "rust" }?.second
-        ?: candidates.map { it.second }.distinct().singleOrNull() ?: return null
+    val candidates =
+        SystemFileSystem.list(tmp).mapNotNull { upstream ->
+            val std = KmPath(upstream, "library/std")
+            val manifest = KmPath(std, "Cargo.toml").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+            val info = parseCargoTomlManifest(readKmFileText(manifest))
+            if (info.packageName != "std") return@mapNotNull null
+            val entry = KmPath(std, info.libraryPath ?: "src/lib.rs").takeIf(::isKmRegularFile) ?: return@mapNotNull null
+            upstream.name to SystemFileSystem.resolve(entry)
+        }
+    val entry =
+        candidates.singleOrNull { it.first == "rust" }?.second
+            ?: candidates.map { it.second }.distinct().singleOrNull() ?: return null
     val sourceRoot = entry.parent ?: return null
     return ResolvedRustPathDependency("std", "std", entry.toString(), sourceRoot.toString())
 }
@@ -649,7 +654,8 @@ public fun discoverCargoDependenciesFromDisk(
             allAvailableByNamespace = availableByNamespace,
             localWorkspaceCrateAliases = localWorkspaceCrateAliases,
             rustPathDependencies =
-                manifests.firstOrNull { (manifestPath, manifest) -> manifestPath in cargoTomlPaths && manifest.packageName != null }
+                manifests
+                    .firstOrNull { (manifestPath, manifest) -> manifestPath in cargoTomlPaths && manifest.packageName != null }
                     ?.let { (manifestPath, manifest) -> resolveRustPathDependencies(manifestPath, manifest) }
                     .orEmpty(),
         )

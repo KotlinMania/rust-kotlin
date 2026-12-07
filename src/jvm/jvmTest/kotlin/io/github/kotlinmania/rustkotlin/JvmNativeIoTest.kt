@@ -232,28 +232,30 @@ class JvmNativeIoTest {
         val linux = "$libc.unix.linuxlike"
         val wasi = "$libc.wasi"
         val anchor = "consumer-kotlin/src/lib.rs"
-        val files = mapOf(
-            "consumer-kotlin/rustkotlin.properties" to "project.namespace=sample.consumer\n",
-            anchor to "pub fn platform_clock() {}\n",
-            "libc-kotlin/rustkotlin.properties" to "project.namespace=$libc\n",
-            "libc-kotlin/src/common/commonMain/kotlin/Common.kt" to
-                "package $libc\npublic const val EXIT_SUCCESS: Int = 0\n",
-            "libc-kotlin/src/common/commonMain/kotlin/WasiConstants.kt" to
-                "package $wasi\npublic const val CLOCK_MONOTONIC: Int = 1\n",
-            "libc-kotlin/src/native/posix/posixMain/kotlin/Posix.kt" to
-                "package $libc.unix\npublic const val POSIX_CLOCK: Int = 0\n",
-            "libc-kotlin/src/apple/appleMain/kotlin/Apple.kt" to
-                "package $apple\npublic const val CLOCK_UPTIME_RAW: Int = 8\n" +
-                "public const val KERN_SUCCESS: Int = 0\npublic typealias KernReturnT = Int\n",
-            "libc-kotlin/src/native/linux/linuxMain/kotlin/Linux.kt" to
-                "package $linux\npublic const val CLOCK_MONOTONIC: Int = 1\n",
-            "libc-kotlin/src/js/wasm/wasmWasiMain/kotlin/Wasi.kt" to
-                "package $wasi\npublic const val WASI_ONLY: Int = 0\n",
-        )
+        val files =
+            mapOf(
+                "consumer-kotlin/rustkotlin.properties" to "project.namespace=sample.consumer\n",
+                anchor to "pub fn platform_clock() {}\n",
+                "libc-kotlin/rustkotlin.properties" to "project.namespace=$libc\n",
+                "libc-kotlin/src/common/commonMain/kotlin/Common.kt" to
+                    "package $libc\npublic const val EXIT_SUCCESS: Int = 0\n",
+                "libc-kotlin/src/common/commonMain/kotlin/WasiConstants.kt" to
+                    "package $wasi\npublic const val CLOCK_MONOTONIC: Int = 1\n",
+                "libc-kotlin/src/native/posix/posixMain/kotlin/Posix.kt" to
+                    "package $libc.unix\npublic const val POSIX_CLOCK: Int = 0\n",
+                "libc-kotlin/src/apple/appleMain/kotlin/Apple.kt" to
+                    "package $apple\npublic const val CLOCK_UPTIME_RAW: Int = 8\n" +
+                    "public const val KERN_SUCCESS: Int = 0\npublic typealias KernReturnT = Int\n",
+                "libc-kotlin/src/native/linux/linuxMain/kotlin/Linux.kt" to
+                    "package $linux\npublic const val CLOCK_MONOTONIC: Int = 1\n",
+                "libc-kotlin/src/js/wasm/wasmWasiMain/kotlin/Wasi.kt" to
+                    "package $wasi\npublic const val WASI_ONLY: Int = 0\n",
+            )
         val namespaces = mapOf("libc" to libc)
         fun symbols(profile: CfgTargetProfile = CfgTargetProfile()): Map<String, List<String>> =
             discoverExternalCrateAbiFromDisk(workspace.resolve(anchor).toString(), namespaces, profile)
-                .symbolPackages.getValue("libc")
+                .symbolPackages
+                .getValue("libc")
 
         try {
             for ((relativePath, content) in files) {
@@ -291,29 +293,31 @@ class JvmNativeIoTest {
             assertNull(wasiSymbols["POSIX_CLOCK"])
             assertEquals(common, symbols())
 
-            val source = recognizeRust(
-                """
-                #[cfg(target_vendor = "apple")]
-                pub fn platform_clock() -> i32 { libc::CLOCK_UPTIME_RAW }
-                #[cfg(not(target_vendor = "apple"))]
-                pub fn platform_clock() -> i32 { libc::CLOCK_MONOTONIC }
-                """.trimIndent(),
-            )
+            val source =
+                recognizeRust(
+                    """
+                    #[cfg(target_vendor = "apple")]
+                    pub fn platform_clock() -> i32 { libc::CLOCK_UPTIME_RAW }
+                    #[cfg(not(target_vendor = "apple"))]
+                    pub fn platform_clock() -> i32 { libc::CLOCK_MONOTONIC }
+                    """.trimIndent(),
+                )
             for ((profile, expectedImport) in listOf(
                 appleProfile to "$apple.CLOCK_UPTIME_RAW",
                 linuxProfile to "$linux.CLOCK_MONOTONIC",
                 wasiProfile to "$wasi.CLOCK_MONOTONIC",
             )) {
-                val output = translateRustSourceToKotlin(
-                    source,
-                    FileHeaderContext(
-                        packageName = "sample.consumer",
-                        projectNamespace = "sample.consumer",
-                        crateNamespaces = namespaces,
-                        externalCrateSymbolPackages = mapOf("libc" to symbols(profile)),
-                        cfgTargetProfile = profile,
-                    ),
-                )
+                val output =
+                    translateRustSourceToKotlin(
+                        source,
+                        FileHeaderContext(
+                            packageName = "sample.consumer",
+                            projectNamespace = "sample.consumer",
+                            crateNamespaces = namespaces,
+                            externalCrateSymbolPackages = mapOf("libc" to symbols(profile)),
+                            cfgTargetProfile = profile,
+                        ),
+                    )
                 assertContains(output, "import $expectedImport")
                 if (profile != appleProfile) assertFalse(output.contains("CLOCK_UPTIME_RAW"), output)
             }

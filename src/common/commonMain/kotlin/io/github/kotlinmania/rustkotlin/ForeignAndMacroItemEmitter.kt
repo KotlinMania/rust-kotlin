@@ -132,12 +132,14 @@ internal fun KotlinJ2KEmitter.renderItemMod(
 internal fun isRustCompilerSymbolRegistrationModule(item: Item.Mod): Boolean {
     val content = item.content as? ModContent.Inline ?: return false
     val declarations = content.items.filterNot { it is Item.Use }
-    return declarations.isNotEmpty() && declarations.all { declaration ->
-        declaration is Item.ForeignMod && declaration.items.isNotEmpty() && declaration.items.all { foreign ->
-            foreign is ForeignItem.Fn && foreign.vis is Visibility.Inherited &&
-                foreign.attrs.any { it.path().isIdent("rustc_canonical_symbol") }
+    return declarations.isNotEmpty() &&
+        declarations.all { declaration ->
+            declaration is Item.ForeignMod && declaration.items.isNotEmpty() &&
+                declaration.items.all { foreign ->
+                    foreign is ForeignItem.Fn && foreign.vis is Visibility.Inherited &&
+                        foreign.attrs.any { it.path().isIdent("rustc_canonical_symbol") }
+                }
         }
-    }
 }
 
 internal fun KotlinJ2KEmitter.renderItemMacro(

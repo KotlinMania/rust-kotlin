@@ -11,34 +11,38 @@ class ResultResidualAndLetChainTest {
     fun resultQuestionMarkCallsTheOverloadedStandaloneFromImplementation() {
         val sourceRoot = "/crate/src"
         val namespace = "io.github.kotlinmania.sample"
-        val sources = mapOf(
-            "$sourceRoot/lib.rs" to "mod types; mod conversions; mod caller;",
-            "$sourceRoot/types.rs" to "pub struct AllocationError; pub struct ParseError; pub struct OutputError;",
-            "$sourceRoot/conversions.rs" to """
-                use crate::types::{AllocationError, OutputError, ParseError};
+        val sources =
+            mapOf(
+                "$sourceRoot/lib.rs" to "mod types; mod conversions; mod caller;",
+                "$sourceRoot/types.rs" to "pub struct AllocationError; pub struct ParseError; pub struct OutputError;",
+                "$sourceRoot/conversions.rs" to
+                    """
+                    use crate::types::{AllocationError, OutputError, ParseError};
 
-                impl From<ParseError> for OutputError {
-                    fn from(_: ParseError) -> Self { OutputError }
-                }
+                    impl From<ParseError> for OutputError {
+                        fn from(_: ParseError) -> Self { OutputError }
+                    }
 
-                impl From<AllocationError> for OutputError {
-                    fn from(_: AllocationError) -> Self { OutputError }
-                }
-            """.trimIndent(),
-            "$sourceRoot/caller.rs" to """
-                use crate::types::{AllocationError, OutputError};
+                    impl From<AllocationError> for OutputError {
+                        fn from(_: AllocationError) -> Self { OutputError }
+                    }
+                    """.trimIndent(),
+                "$sourceRoot/caller.rs" to
+                    """
+                    use crate::types::{AllocationError, OutputError};
 
-                pub fn forward(value: Result<u8, AllocationError>) -> Result<u8, OutputError> {
-                    Ok(value?)
-                }
-            """.trimIndent(),
-        )
-        val output = runSplitCrateCommand(
-            args = arrayOf("-r", "--force", "-p", namespace, "-o", "/crate/out", sourceRoot),
-            sources = sources,
-            dirRoot = sourceRoot,
-            metadataStripPrefix = "$sourceRoot/",
-        )
+                    pub fn forward(value: Result<u8, AllocationError>) -> Result<u8, OutputError> {
+                        Ok(value?)
+                    }
+                    """.trimIndent(),
+            )
+        val output =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", namespace, "-o", "/crate/out", sourceRoot),
+                sources = sources,
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
         val caller = output.entries.single { it.key.endsWith("Caller.kt") }.value
         val conversions = output.entries.single { it.key.endsWith("Conversions.kt") }.value
         val conversionPackage = conversions.lineSequence().single { it.startsWith("package ") }.removePrefix("package ")
@@ -53,7 +57,8 @@ class ResultResidualAndLetChainTest {
 
     @Test
     fun letChainBindsEachPatternBeforeTheNextCondition() {
-        val source = """
+        val source =
+            """
             fn initial(value: Option<i32>) -> Option<i32> { value }
             fn next(value: i32) -> Result<i32, bool> { Ok(value + 1) }
 
@@ -68,17 +73,18 @@ class ResultResidualAndLetChainTest {
                     -1
                 }
             }
-        """.trimIndent()
+            """.trimIndent()
         val output = translateRustSourceToKotlin(recognizeRust(source)).substringAfter("fun inspect(")
-        val pieces = listOf(
-            "if (allow)",
-            "initial(input)",
-            "val firstValue =",
-            "firstValue > 0",
-            "next(firstValue)",
-            "val secondValue =",
-            "secondValue > 1",
-        )
+        val pieces =
+            listOf(
+                "if (allow)",
+                "initial(input)",
+                "val firstValue =",
+                "firstValue > 0",
+                "next(firstValue)",
+                "val secondValue =",
+                "secondValue > 1",
+            )
         pieces.forEach { assertContains(output, it) }
         val positions = pieces.map { output.indexOf(it) }
         assertEquals(positions.sorted(), positions, output)

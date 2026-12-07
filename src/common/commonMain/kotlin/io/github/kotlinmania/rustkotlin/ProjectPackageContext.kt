@@ -688,6 +688,7 @@ public data class FileHeaderContext(
     public val rustStdStaticTraitAbi: (() -> RustPathDependencyAbi)? = null,
     public val hasInlineCargoTestModules: Boolean = false,
     public val crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
+    public val crateTypeAliasTargetOwners: Map<String, String> = emptyMap(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -748,6 +749,7 @@ public data class FileHeaderContext(
             cratePubUseReexports = crateMetadata.pubUseReexports,
             cratePubUseGlobs = crateMetadata.pubUseGlobs,
             crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
+            crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
             crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
             crateFromImplPairs = crateMetadata.fromImplPairs,
             cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,
@@ -1982,23 +1984,30 @@ internal fun synchronizeProjectBenchmarkCatalog(
     artifacts: Collection<DiscoveredKotlinCrateArtifact>,
 ): String {
     if (isManualProtectedContent(existingToml)) return existingToml
-    val bundle = existingProps?.lineSequence()
-        ?.filter { it.substringBefore('=').trim() == "project.dependencies.commonBenchmarkBundle" }
-        ?.lastOrNull()?.substringAfter('=', "")?.trim()?.takeIf(String::isNotEmpty)
+    val bundle =
+        existingProps
+            ?.lineSequence()
+            ?.filter { it.substringBefore('=').trim() == "project.dependencies.commonBenchmarkBundle" }
+            ?.lastOrNull()
+            ?.substringAfter('=', "")
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
     val namespace = projectNamespace?.trim()?.removeSuffix(".")
-    return artifacts.filterNot { artifact ->
-        (namespace != null && (artifact.namespace == namespace || namespace.startsWith("${artifact.namespace}."))) ||
-            (artifact.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
-    }.sortedBy { it.artifact }.fold(existingToml) { toml, artifact ->
-        ensureExternalLibraryInLibsVersionsToml(
-            tomlText = toml,
-            group = artifact.group,
-            artifact = artifact.artifact,
-            version = artifact.version,
-            targetBundles = listOfNotNull(bundle),
-            createMissingBundles = setOfNotNull(bundle),
-        )
-    }
+    return artifacts
+        .filterNot { artifact ->
+            (namespace != null && (artifact.namespace == namespace || namespace.startsWith("${artifact.namespace}."))) ||
+                (artifact.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+        }.sortedBy { it.artifact }
+        .fold(existingToml) { toml, artifact ->
+            ensureExternalLibraryInLibsVersionsToml(
+                tomlText = toml,
+                group = artifact.group,
+                artifact = artifact.artifact,
+                version = artifact.version,
+                targetBundles = listOfNotNull(bundle),
+                createMissingBundles = setOfNotNull(bundle),
+            )
+        }
 }
 
 internal fun synchronizeProjectFeatureCatalog(
@@ -2011,46 +2020,57 @@ internal fun synchronizeProjectFeatureCatalog(
 ): Pair<String, String?> {
     if (isManualProtectedContent(existingToml)) return existingToml to existingProps
     val namespace = projectNamespace?.trim()?.removeSuffix(".")
-    val external = artifacts.filterNot { art ->
-        (namespace != null && (namespace == art.namespace || namespace.startsWith("${art.namespace}."))) ||
-            (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
-    }.distinctBy { "${it.group}:${it.artifact}" }.sortedBy { it.artifact }
+    val external =
+        artifacts
+            .filterNot { art ->
+                (namespace != null && (namespace == art.namespace || namespace.startsWith("${art.namespace}."))) ||
+                    (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+            }.distinctBy { "${it.group}:${it.artifact}" }
+            .sortedBy { it.artifact }
     if (external.isEmpty()) return existingToml to existingProps
 
-    val props = existingProps?.lineSequence()?.mapNotNull { line ->
-        val trimmed = line.trim()
-        val key = trimmed.substringBefore('=').trim()
-        if (key.startsWith('#') || '=' !in trimmed) null else key to trimmed.substringAfter('=').trim()
-    }?.toMap().orEmpty()
+    val props =
+        existingProps
+            ?.lineSequence()
+            ?.mapNotNull { line ->
+                val trimmed = line.trim()
+                val key = trimmed.substringBefore('=').trim()
+                if (key.startsWith('#') || '=' !in trimmed) null else key to trimmed.substringAfter('=').trim()
+            }?.toMap()
+            .orEmpty()
     val propName = "project.feature.$feature.${if (tests) "testBundle" else "bundle"}"
     val configuredBundle = props[propName]?.takeIf(String::isNotBlank)
     val canWriteProps = existingProps != null && !isManualProtectedContent(existingProps)
-    val bundle = configuredBundle ?: if (canWriteProps) {
-        val project = props["project.name"]?.takeIf(String::isNotBlank) ?: "crate"
-        "$project-$feature-${if (tests) "featureTest" else "featureMain"}".replace(Regex("[^a-zA-Z0-9_-]"), "-")
-    } else {
-        null
-    }
-    val updatedToml = external.fold(existingToml) { catalog, art ->
-        ensureExternalLibraryInLibsVersionsToml(
-            tomlText = catalog,
-            group = art.group,
-            artifact = art.artifact,
-            version = art.version,
-            targetBundles = listOfNotNull(bundle),
-            createMissingBundles = setOfNotNull(bundle),
-        )
-    }
-    val updatedProps = if (bundle != null && configuredBundle == null && canWriteProps) {
-        val lines = requireNotNull(existingProps).trimEnd('\n').split('\n').toMutableList()
-        val blankAssignment = lines.indexOfLast { line ->
-            '=' in line && line.substringBefore('=').trim() == propName
+    val bundle =
+        configuredBundle ?: if (canWriteProps) {
+            val project = props["project.name"]?.takeIf(String::isNotBlank) ?: "crate"
+            "$project-$feature-${if (tests) "featureTest" else "featureMain"}".replace(Regex("[^a-zA-Z0-9_-]"), "-")
+        } else {
+            null
         }
-        if (blankAssignment < 0) lines += "$propName=$bundle" else lines[blankAssignment] = "$propName=$bundle"
-        lines.joinToString("\n", postfix = "\n")
-    } else {
-        existingProps
-    }
+    val updatedToml =
+        external.fold(existingToml) { catalog, art ->
+            ensureExternalLibraryInLibsVersionsToml(
+                tomlText = catalog,
+                group = art.group,
+                artifact = art.artifact,
+                version = art.version,
+                targetBundles = listOfNotNull(bundle),
+                createMissingBundles = setOfNotNull(bundle),
+            )
+        }
+    val updatedProps =
+        if (bundle != null && configuredBundle == null && canWriteProps) {
+            val lines = requireNotNull(existingProps).trimEnd('\n').split('\n').toMutableList()
+            val blankAssignment =
+                lines.indexOfLast { line ->
+                    '=' in line && line.substringBefore('=').trim() == propName
+                }
+            if (blankAssignment < 0) lines += "$propName=$bundle" else lines[blankAssignment] = "$propName=$bundle"
+            lines.joinToString("\n", postfix = "\n")
+        } else {
+            existingProps
+        }
     return updatedToml to updatedProps
 }
 

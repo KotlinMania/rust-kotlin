@@ -583,6 +583,7 @@ internal class CrateSymbolInspector(
     val enumVariantsByOwner: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val fieldlessEnumWithoutDiscriminantsByName: MutableSet<String> = linkedSetOf()
     val importedEnumVariantSimpleNames: MutableSet<String> = linkedSetOf()
+    val importedEnumGlobOwners: MutableSet<String> = linkedSetOf()
     val cLikeReprEnumsByName: MutableMap<String, Item.Enum> = linkedMapOf()
     var hasImportedEnumGlob: Boolean = false
     var hasLocalNoneVariant: Boolean = false
@@ -620,6 +621,7 @@ internal class CrateSymbolInspector(
         }
         fieldlessEnumWithoutDiscriminantsByName.addAll(other.fieldlessEnumWithoutDiscriminantsByName)
         importedEnumVariantSimpleNames.addAll(other.importedEnumVariantSimpleNames)
+        importedEnumGlobOwners.addAll(other.importedEnumGlobOwners)
         cLikeReprEnumsByName.putAll(other.cLikeReprEnumsByName)
         ffiReferencedTypeNames.addAll(other.ffiReferencedTypeNames)
         referencedUnqualifiedTypeIdents.addAll(other.referencedUnqualifiedTypeIdents)
@@ -977,6 +979,7 @@ internal class CrateSymbolInspector(
                 val parent = prefix.lastOrNull()
                 if (parent != null && parent.firstOrNull()?.isUpperCase() == true) {
                     hasImportedEnumGlob = true
+                    importedEnumGlobOwners += rustTypeIdentToKotlin(parent.removePrefix("r#"))
                 }
             }
             is UseTree.Group -> tree.items.toList().forEach { collectImportedEnumVariants(it, prefix) }

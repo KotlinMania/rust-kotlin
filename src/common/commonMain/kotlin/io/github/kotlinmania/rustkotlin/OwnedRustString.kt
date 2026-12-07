@@ -24,9 +24,19 @@ internal const val RUST_TO_STRING_METHOD = "toRustString"
 internal val RUST_STR_BORROWED_TRIM_METHODS = setOf("trim", "trim_start", "trim_end")
 internal val RUST_STR_OWNED_CASE_METHODS = mapOf("to_lowercase" to "lowercase", "to_uppercase" to "uppercase")
 
-private val RUST_INTEGER_PARSE_TYPES = setOf(
-    "Byte", "Short", "Int", "Long", "I128", "UByte", "UShort", "UInt", "ULong", "U128",
-)
+private val RUST_INTEGER_PARSE_TYPES =
+    setOf(
+        "Byte",
+        "Short",
+        "Int",
+        "Long",
+        "I128",
+        "UByte",
+        "UShort",
+        "UInt",
+        "ULong",
+        "U128",
+    )
 
 internal fun FileHeaderContext.rustIntParseProvider(type: String): String? {
     val name = type.removePrefix("kotlin.")
@@ -39,24 +49,31 @@ internal fun FileHeaderContext.rustParseIntErrorPath(): String =
 
 internal fun File.rustPreludePath(inherited: List<String>? = null): List<String> {
     if (attrs.hasActivePreludeAttribute("no_implicit_prelude")) return emptyList()
-    val imports = items.filterIsInstance<Item.Use>().filter {
-        !itemHasDocOnlyCfg(it) && it.attrs.hasActivePreludeAttribute("prelude_import")
-    }
+    val imports =
+        items.filterIsInstance<Item.Use>().filter {
+            !itemHasDocOnlyCfg(it) && it.attrs.hasActivePreludeAttribute("prelude_import")
+        }
     if (imports.isNotEmpty()) {
         val leaves = mutableListOf<UseLeaf>()
         for (item in imports) collectUseLeaves(item.tree, emptyList(), leaves)
-        return leaves.singleOrNull()?.segments?.takeIf { it.lastOrNull() == "*" }?.dropLast(1).orEmpty()
+        return leaves
+            .singleOrNull()
+            ?.segments
+            ?.takeIf { it.lastOrNull() == "*" }
+            ?.dropLast(1)
+            .orEmpty()
     }
     if (attrs.hasActivePreludeAttribute("no_std")) return listOf("core", "prelude")
     return inherited ?: listOf("std", "prelude")
 }
 
-private fun List<Attribute>.hasActivePreludeAttribute(name: String): Boolean = any { attr ->
-    attr.path().isIdent(name) ||
-        (attr.meta as? Meta.List)?.takeIf { it.path.isIdent("cfg_attr") }?.let {
-            activeConditionalAttribute(it.tokens.toList(), name)
-        } == true
-}
+private fun List<Attribute>.hasActivePreludeAttribute(name: String): Boolean =
+    any { attr ->
+        attr.path().isIdent(name) ||
+            (attr.meta as? Meta.List)?.takeIf { it.path.isIdent("cfg_attr") }?.let {
+                activeConditionalAttribute(it.tokens.toList(), name)
+            } == true
+    }
 
 private fun activeConditionalAttribute(tokens: List<TokenTree>, name: String): Boolean {
     val clauses = RustTokenCursor(tokens).splitByTopLevelPunct(',')
@@ -77,8 +94,9 @@ private fun KotlinJ2KEmitter.ownsRustStdNamespace(): Boolean =
 
 private fun KotlinJ2KEmitter.hasStdStringPrelude(): Boolean {
     val path = rustPreludePath
-    val atStdRoot = path.firstOrNull() == "std" ||
-        (path.firstOrNull() in setOf("crate", "self", "prelude") && ownsRustStdNamespace())
+    val atStdRoot =
+        path.firstOrNull() == "std" ||
+            (path.firstOrNull() in setOf("crate", "self", "prelude") && ownsRustStdNamespace())
     if (!atStdRoot) return false
     val modules = if (path.first() == "prelude") path else path.drop(1)
     if (modules.firstOrNull() != "prelude" || modules.size > 2 || modules.getOrNull(1)?.let { it !in stdPreludeModules } == true) {
@@ -97,12 +115,13 @@ private fun KotlinJ2KEmitter.hasStdStringPrelude(): Boolean {
 internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: List<String>): String? {
     if (segments.size < 2) return null
     val rawName = segments.last()
-    val symbolPath = when (rawName) {
-        "String" -> headerContext.ownedRustStringPath()
-        "ToString" -> headerContext.rustToStringTraitPath()
-        "FromUtf8Error", "FromUtf16Error" -> "${CoreIntrinsicLowering.resolveAllocNamespace(headerContext)}.string.$rawName"
-        else -> return null
-    }
+    val symbolPath =
+        when (rawName) {
+            "String" -> headerContext.ownedRustStringPath()
+            "ToString" -> headerContext.rustToStringTraitPath()
+            "FromUtf8Error", "FromUtf16Error" -> "${CoreIntrinsicLowering.resolveAllocNamespace(headerContext)}.string.$rawName"
+            else -> return null
+        }
     val root = segments.first()
     val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
     val stdNs = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
@@ -133,8 +152,10 @@ internal fun KotlinJ2KEmitter.resolveRustToStringTrait(segments: List<String>): 
 
 private fun KotlinJ2KEmitter.resolveRustStringLibraryType(segments: List<String>, rawName: String, symbolPath: String): String? {
     if (segments.size != 1) {
-        return (resolveQualifiedRustStringLibrarySymbol(segments)
-            ?: resolveQualifiedRustStringLibrarySymbol(rewriteCrateRootAliasAndReexportSegments(segments)))?.takeIf { it == symbolPath }
+        return (
+            resolveQualifiedRustStringLibrarySymbol(segments)
+                ?: resolveQualifiedRustStringLibrarySymbol(rewriteCrateRootAliasAndReexportSegments(segments))
+        )?.takeIf { it == symbolPath }
     }
     val raw = segments.single()
     val kotlinName = rustTypeIdentToKotlin(raw)
@@ -162,7 +183,11 @@ internal fun KotlinJ2KEmitter.isRenderedRustOwnedString(type: String?): Boolean 
 }
 
 internal fun KotlinJ2KEmitter.isRustOwnedStringType(ty: SynType?): Boolean =
-    ty?.let(::unwrapSynType)?.unqualifiedPath()?.cleanIdentStrings()?.let(::resolveRustOwnedStringType) != null
+    ty
+        ?.let(::unwrapSynType)
+        ?.unqualifiedPath()
+        ?.cleanIdentStrings()
+        ?.let(::resolveRustOwnedStringType) != null
 
 internal fun KotlinJ2KEmitter.isRenderedRustStr(type: String?): Boolean =
     type == "kotlin.String" || (type == "String" && kotlinBuiltinTypeName("String") == "String")
@@ -186,11 +211,12 @@ internal fun KotlinJ2KEmitter.isStdOsStringCopy(type: String?, rustMethod: Strin
     }
 
 internal fun KotlinJ2KEmitter.renderStringAsOsStr(arg: Expr, rendered: String, type: String?): String? {
-    val text = when {
-        isRenderedRustStr(type) -> rendered
-        isRenderedRustOwnedString(type) -> "${atomicRecvExpr(arg, rendered)}.asStr()"
-        else -> return null
-    }
+    val text =
+        when {
+            isRenderedRustStr(type) -> rendered
+            isRenderedRustOwnedString(type) -> "${atomicRecvExpr(arg, rendered)}.asStr()"
+            else -> return null
+        }
     val osStr = bindOrQualifyResolvedCrossSymbol(headerContext.stdOsTypePath("OsStr"))
     return "$osStr.new($text)"
 }

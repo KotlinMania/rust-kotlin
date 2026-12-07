@@ -169,7 +169,11 @@ internal fun describeFormatterReceiver(
     val segment = (receiver?.let(::unwrapSynType) as? SynType.Path)?.path?.segments?.last()
     val args = segment?.arguments as? PathArguments.AngleBracketed ?: return describeType(receiver)
     val owner = describeType(SynType.Path(null, Path.from(segment.ident)))
-    val typeArguments = args.args.toList().filterIsInstance<GenericArgument.TypeArg>().filterNot(isNamedConst)
+    val typeArguments =
+        args.args
+            .toList()
+            .filterIsInstance<GenericArgument.TypeArg>()
+            .filterNot(isNamedConst)
     return owner + typeArguments.joinToString("") { describeFormatterReceiver(it.type, isNamedConst, describeType) }
 }
 
@@ -179,7 +183,12 @@ internal fun KotlinJ2KEmitter.describeSourceFormatterReceiver(receiver: SynType?
 internal fun KotlinJ2KEmitter.sourceFormatterExtensionName(traitName: String, receiver: SynType?): String {
     val base = crossFileTraitImplMethodBridgeName(traitName, "fmt")
     val receiverPath = receiver?.let(::unwrapSynType) as? SynType.Path
-    val receiverArgs = receiverPath?.path?.segments?.last()?.arguments as? PathArguments.AngleBracketed
+    val receiverArgs =
+        receiverPath
+            ?.path
+            ?.segments
+            ?.last()
+            ?.arguments as? PathArguments.AngleBracketed
     return if (receiverArgs?.args?.any { it is GenericArgument.TypeArg && runtimeConstTypeArgument(it) == null } == true) {
         base + describeSourceFormatterReceiver(receiver)
     } else {
@@ -4280,8 +4289,9 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     extensionReceiverType: String? = null,
 ): RenderedFunctionSignature? {
     val rawFnName = sig.ident.toString()
-    val explicitlyConvertsToOwnedString = sig.cleanFnName() == "to_string" && sig.hasSelfReceiver() &&
-        isRustOwnedStringType(extractReturnSynType(sig.output))
+    val explicitlyConvertsToOwnedString =
+        sig.cleanFnName() == "to_string" && sig.hasSelfReceiver() &&
+            isRustOwnedStringType(extractReturnSynType(sig.output))
     val fnName = if (explicitlyConvertsToOwnedString) RUST_TO_STRING_METHOD else rustFunctionIdentToKotlin(rawFnName)
     val ownerParamsList = ownerGenerics?.params?.toList().orEmpty()
     val ownerTypeParams = ownerParamsList.mapNotNull(GenericParam::asKotlinTypeParamName).toSet()
@@ -4590,11 +4600,12 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             attachedTraitPath == null &&
             standaloneTraitPath == null &&
             (currentAttachedImplSelfSynType != null || standaloneSelfSynType != null)
-    var effectiveFnName = if (isInherentReceiver && !explicitlyConvertsToOwnedString) {
-        resolveLocalInherentMethod(selfTypeName, rawFnName)?.kotlinName ?: fnName
-    } else {
-        fnName
-    }
+    var effectiveFnName =
+        if (isInherentReceiver && !explicitlyConvertsToOwnedString) {
+            resolveLocalInherentMethod(selfTypeName, rawFnName)?.kotlinName ?: fnName
+        } else {
+            fnName
+        }
     val isArraySelf = standaloneSelfSynType?.let(::unwrapSynType) is SynType.Array
     val receiverPrefix =
         if (asTopLevelExtension && !selfTypeName.isNullOrBlank()) {
@@ -4659,7 +4670,11 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     ""
                 }
             } else {
-                val baseType = selfTypeName.headKotlinTypePath()
+                val rawBaseType = selfTypeName.headKotlinTypePath()
+                val baseType = resolveTypeAliasOwnerName(rawBaseType)
+                if (baseType != rawBaseType) {
+                    ensureCrateSubpackageTypeImport(baseType)
+                }
                 if (baseType.isNotEmpty() &&
                     baseType !in activeTypeParamNames &&
                     baseType !in KOTLIN_COLLECTION_INTERFACES &&
@@ -4976,8 +4991,10 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                                 else -> true
                             }
                     ) ||
-                    (effectiveFnName == RUST_TO_STRING_METHOD &&
-                        currentAttachedImplTraitPath?.cleanIdentStrings()?.let(::resolveRustToStringTrait) != null) ||
+                    (
+                        effectiveFnName == RUST_TO_STRING_METHOD &&
+                            currentAttachedImplTraitPath?.cleanIdentStrings()?.let(::resolveRustToStringTrait) != null
+                    ) ||
                     (effectiveFnName == "toString" && params.isEmpty()) ||
                     (effectiveFnName == "hashCode" && params.isEmpty()) ||
                     (effectiveFnName == "equals" && params.size == 1 && params[0].endsWith(": Any?"))

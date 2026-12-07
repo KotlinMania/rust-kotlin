@@ -134,7 +134,7 @@ internal abstract class MatchPatternTraversal(
             if ('.' in rawVariantType) {
                 val ownerPart = rawVariantType.substringBeforeLast('.')
                 val variantPart = rawVariantType.substringAfterLast('.')
-                if (ownerPart in emitter.inspector.typeAliasTargets) {
+                if (ownerPart in emitter.inspector.typeAliasTargets || ownerPart in emitter.headerContext.crateTypeAliasTargetOwners) {
                     val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerPart)
                     if (canonicalOwner != ownerPart) "$canonicalOwner.$variantPart" else rawVariantType
                 } else {
@@ -171,7 +171,8 @@ internal abstract class MatchPatternTraversal(
             emitter.inspector.enumVariantFieldTypes[variantType]
                 ?: emitter.inspector.enumVariantFieldTypes[variantType.substringAfterLast('.')]
         )?.map { emitter.renderType(it, selfTypeName) }
-            ?: emitter.scopedAbiKeysForRenderedType(variantType)
+            ?: emitter
+                .scopedAbiKeysForRenderedType(variantType)
                 .firstNotNullOfOrNull { emitter.headerContext.crateEnumVariantTupleFieldTypes[it] }
 
     protected fun isScrutineeEnumNoneVariant(subjectText: String): Boolean {
@@ -295,9 +296,10 @@ internal abstract class MatchPatternTraversal(
         }
         emitter.activeGuardBindingSubstitutions = prevSubstitutions + guardAccess.mapValues { (_, binding) -> binding.access }
         for ((rawName, binding) in guardAccess) {
-            val subjectType = binding.renderedType
-                ?: emitter.resolveScrutineeRenderedType(binding.access.removeSuffix("!!"), selfTypeName, fallbackToSelf = false)
-                ?: continue
+            val subjectType =
+                binding.renderedType
+                    ?: emitter.resolveScrutineeRenderedType(binding.access.removeSuffix("!!"), selfTypeName, fallbackToSelf = false)
+                    ?: continue
             val accessType = if (binding.access.endsWith("!!")) subjectType.removeSuffix("?") else subjectType
             val kotlinName = emitter.scopeBuilder.resolveLocalKotlinName(rawName) ?: rustValueIdentToKotlin(rawName)
             emitter.currentTypedLocals =
@@ -847,7 +849,8 @@ internal class PatternBooleanConditionEmitter(
         }
         if (emitter.isOptionSomeTupleStructPat(pat)) {
             val payloadKind =
-                emitter.resolveScrutineeRenderedType(subjectExpr, selfTypeName, fallbackToSelf = false)
+                emitter
+                    .resolveScrutineeRenderedType(subjectExpr, selfTypeName, fallbackToSelf = false)
                     ?.removeSuffix("?")
                     ?.trim()
                     ?.let(emitter::resolveNumericKind)
@@ -1039,7 +1042,9 @@ private class PatternGuardAccessCollector(
         if (visitPlainTupleStructPattern(variantType, elems, subjectText, allowSmartCast) { sub, access ->
                 collect(sub, access, out, allowSmartCast)
             }
-        ) return
+        ) {
+            return
+        }
         val isVariantType = emitter.starProjectedVariantIsType(variantType)
         val recv =
             projectedVariantReceiver(
@@ -1056,7 +1061,10 @@ private class PatternGuardAccessCollector(
     }
 }
 
-private data class PatternGuardBinding(val access: String, val renderedType: String?)
+private data class PatternGuardBinding(
+    val access: String,
+    val renderedType: String?,
+)
 
 /**
  * Emits local `val` / `var` binding declarations (and optional `&mut` enum-variant writeback
@@ -1068,6 +1076,7 @@ internal class MatchArmBindingExtractor(
     private val bindToScope: Boolean,
     private val usedBodyIdents: Set<String>?,
     private val armBody: Expr? = null,
+    private val checkedBooleanCond: String? = null,
 ) : MatchPatternTraversal(emitter, selfTypeName) {
     fun extract(
         pat: Pat,
@@ -1259,12 +1268,37 @@ internal class MatchArmBindingExtractor(
                 }
             }
         val nonWild = names.filter { it != "_" }
-        val castTargetExpr = if (subjectAlreadySmartCast) subjectText else "$subjectText as $castVariantType"
-        val nestedSubjectExpr = projectedVariantReceiver(variantType, subjectText, bypassCast = subjectAlreadySmartCast)
+        val isVariantType = emitter.starProjectedVariantIsType(variantType)
+        val effectiveSmartCast =
+            subjectAlreadySmartCast ||
+                (
+                    "<*" in castVariantType &&
+                        checkedBooleanCond != null &&
+                        !checkedBooleanCond.contains(" || ") &&
+                        emitter.isSmartCastableMatchSubject(subjectText) &&
+                        checkedBooleanCond.contains("$subjectText is $isVariantType")
+                )
+        val useCheckSmartCast =
+            !effectiveSmartCast &&
+                nonWild.isNotEmpty() &&
+                "<*" in castVariantType &&
+                emitter.isSmartCastableMatchSubject(subjectText)
+        val castTargetExpr =
+            if (effectiveSmartCast || useCheckSmartCast) {
+                subjectText
+            } else {
+                "$subjectText as $castVariantType"
+            }
+        val nestedSubjectExpr = projectedVariantReceiver(variantType, subjectText, bypassCast = effectiveSmartCast || useCheckSmartCast)
         val bindingKeyword = if (mutableVariantWriteback) "var" else "val"
         val directDestructure =
             if (nonWild.isNotEmpty()) {
-                listOf("${indent}$bindingKeyword (${names.joinToString(", ")}) = $castTargetExpr")
+                buildList {
+                    if (useCheckSmartCast) {
+                        add("${indent}check($subjectText is $castVariantType)")
+                    }
+                    add("${indent}$bindingKeyword (${names.joinToString(", ")}) = $castTargetExpr")
+                }
             } else {
                 emptyList()
             }
@@ -1652,14 +1686,18 @@ private fun KotlinJ2KEmitter.renderAndLetChainIf(
     return try {
         // Each failure exits the whole chain. Render its branch outside all pattern scopes.
         var placement = indent
-        val failureBranches = chain.map { part ->
-            if (part is Expr.Let) placement += "    "
-            renderElseBranchSuffix(ifExpr, placement, selfTypeName).ifEmpty { " else {}" }.also { placement += "    " }
-        }
+        val failureBranches =
+            chain.map { part ->
+                if (part is Expr.Let) placement += "    "
+                renderElseBranchSuffix(ifExpr, placement, selfTypeName).ifEmpty { " else {}" }.also { placement += "    " }
+            }
         var usedAfter = collectUsedRawIdentsInBlock(ifExpr.thenBranch)
-        val subsequentUses = chain.asReversed().map { part ->
-            usedAfter.also { usedAfter = it + collectUsedRawIdentsInExpr(part) }
-        }.asReversed()
+        val subsequentUses =
+            chain
+                .asReversed()
+                .map { part ->
+                    usedAfter.also { usedAfter = it + collectUsedRawIdentsInExpr(part) }
+                }.asReversed()
 
         fun renderStep(index: Int, stepIndent: String): String {
             val part = chain[index]
@@ -1693,15 +1731,16 @@ private fun KotlinJ2KEmitter.renderAndLetChainIf(
                 val check = withNeutralConditionContext { renderPatternBooleanCondition(part.pat, subject, branchIndent, selfTypeName) }
                 val checkType = check.removePrefix("$subject is ").substringBefore(" && ")
                 val smartCast = check.startsWith("$subject is ") && " || " !in check && isStarProjectedOrPlainCheckType(checkType)
-                val bindings = extractMatchArmBindings(
-                    part.pat,
-                    subject,
-                    bodyIndent,
-                    selfTypeName,
-                    bindToScope = true,
-                    subjectAlreadySmartCast = smartCast,
-                    usedBodyIdents = subsequentUses[index],
-                )
+                val bindings =
+                    extractMatchArmBindings(
+                        part.pat,
+                        subject,
+                        bodyIndent,
+                        selfTypeName,
+                        bindToScope = true,
+                        subjectAlreadySmartCast = smartCast,
+                        usedBodyIdents = subsequentUses[index],
+                    )
                 recordOptionLetPatternLocalTypes(part.pat, part.expr, selfTypeName)
                 "run {\n${branchIndent}val $subject = $rhs\n${branchIndent}if ($check) ${renderSuccess(bindings)}$failure\n$stepIndent}"
             }
@@ -1778,7 +1817,19 @@ private fun KotlinJ2KEmitter.tryRenderLetCondIf(
         val typeCheckTarget =
             when {
                 isPlainSome -> null
-                taggedOptionInfo == null && unwrappedPat is Pat.TupleStruct && isOptionSomeTupleStructPat(unwrappedPat) -> null
+                taggedOptionInfo == null && unwrappedPat is Pat.TupleStruct && isOptionSomeTupleStructPat(unwrappedPat) -> {
+                    when (val inner = firstTupleSub?.let(::unwrapTransparentPat)) {
+                        is Pat.TupleStruct -> {
+                            val innerVt = qualifyShadowedPatternVariantType(renderPathAsType(inner.path, selfTypeName), subjectVar, selfTypeName)
+                            if (plainTupleStructPatternArity(innerVt) == null) starProjectedVariantIsType(innerVt) else null
+                        }
+                        is Pat.Struct -> {
+                            val innerVt = qualifyShadowedPatternVariantType(renderPathAsType(inner.path, selfTypeName), subjectVar, selfTypeName)
+                            if (isPlainStructPattern(inner, innerVt)) null else starProjectedVariantIsType(innerVt)
+                        }
+                        else -> null
+                    }
+                }
                 taggedOptionInfo != null -> taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectVar, selfTypeName, cond.expr)
                 coreResultInfo != null -> "${coreResultInfo.first}<*, *>"
                 unwrappedPat is Pat.TupleStruct -> {
@@ -3131,6 +3182,20 @@ internal fun KotlinJ2KEmitter.lookupEnumVariantTypeArity(variantType: String): I
         val parts = variantType.split('.')
         val enumSimple = parts[parts.size - 2]
         val lastTwo = "$enumSimple.$simple"
+        if (parts.size >= 3) {
+            val explicitPkg = parts.dropLast(2).joinToString(".")
+            val ns = currentNamespacePrefix()
+            val explicitSub =
+                when {
+                    ns != null && explicitPkg == ns -> ""
+                    ns != null && explicitPkg.startsWith("$ns.") -> explicitPkg.removePrefix("$ns.")
+                    else -> explicitPkg
+                }
+            if (explicitSub.isNotEmpty()) {
+                headerContext.crateEnumVariantTypeArity["$explicitSub.$lastTwo"]?.takeIf { it >= 0 }?.let { return it }
+            }
+            headerContext.externalEnumVariantTypeArity["$explicitPkg.$lastTwo"]?.takeIf { it >= 0 }?.let { return it }
+        }
         inspector.enumTypeParamsByVariant[lastTwo]?.let { return it.size }
         importedSimpleNameToPkg[enumSimple]?.let { pkg ->
             val ns = currentNamespacePrefix()
@@ -3187,7 +3252,14 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
 ): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
-    val tps = inspector.enumTypeParamsByVariant[variantType] ?: inspector.enumTypeParamsByVariant[parsed.simpleName]
+    val tps =
+        inspector.enumTypeParamsByVariant[variantType]
+            ?: if ('.' in variantType) {
+                val parts = variantType.split('.')
+                inspector.enumTypeParamsByVariant["${parts[parts.size - 2]}.${parts.last()}"]
+            } else {
+                inspector.enumTypeParamsByVariant[parsed.simpleName]
+            }
     val effectiveArity =
         if (!tps.isNullOrEmpty()) {
             tps.size
@@ -3215,7 +3287,8 @@ internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
         val scrutineeParsed = resolvedScrutinee?.asKotlinRenderedType()
         if (scrutineeParsed != null &&
             scrutineeParsed.typeArgs.size == effectiveArity &&
-            scrutineeParsed.typeArgs.none { it == "*" }
+            scrutineeParsed.typeArgs.none { it == "*" } &&
+            !hasOutOfScopeTypeNames(resolvedScrutinee)
         ) {
             return "${parsed.headPath}<${scrutineeParsed.typeArgs.joinToString(", ")}>"
         }
@@ -3347,6 +3420,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 subjectAlreadySmartCast = isSingleSmartCast,
                 usedBodyIdents = usedIdents,
                 armBody = arm.body,
+                checkedBooleanCond = if (isLastArm && guardText == null) null else patCond,
             )
         val renderedBody = renderMatchArmBody(arm.body, bindings, indent, selfTypeName, wrapBodyBeforeInArm = false)
 
@@ -3474,7 +3548,9 @@ private fun KotlinJ2KEmitter.plainTupleStructPatternArity(variantType: String): 
     if (variantType in inspector.enumVariantFieldTypes ||
         variantType in headerContext.crateEnumVariantTupleFieldTypes ||
         variantType in headerContext.externalEnumVariantTypeArity
-    ) return null
+    ) {
+        return null
+    }
     val fields = headerContext.crateStructFieldTypes
     for (key in scopedAbiKeysForRenderedType(variantType)) {
         if ("$key.value" in fields && "$key.field0" !in fields) return 1
@@ -3509,6 +3585,27 @@ internal fun KotlinJ2KEmitter.combineAndConditions(parts: List<String>): String 
     return active.joinToString(" && ") { if (it.contains(" || ")) "($it)" else it }
 }
 
+internal fun KotlinJ2KEmitter.isSmartCastableMatchSubject(subjectText: String): Boolean {
+    if (subjectText.isEmpty()) return false
+    if (subjectText == "this") return false
+    if (subjectText.all { it.isLetterOrDigit() || it == '_' }) {
+        return scopeBuilder.isSmartCastableLocalKotlinName(subjectText) ||
+            subjectText.startsWith("matchVal") ||
+            subjectText.startsWith("okValueVal") ||
+            subjectText.startsWith("errValueVal") ||
+            subjectText.startsWith("someVal")
+    }
+    val dotIdx = subjectText.lastIndexOf('.')
+    if (dotIdx > 0) {
+        val base = subjectText.substring(0, dotIdx)
+        val prop = subjectText.substring(dotIdx + 1)
+        if (prop in setOf("first", "second", "third")) {
+            return isSmartCastableMatchSubject(base)
+        }
+    }
+    return false
+}
+
 internal fun KotlinJ2KEmitter.extractMatchArmBindings(
     pat: Pat,
     subjectText: String,
@@ -3520,6 +3617,7 @@ internal fun KotlinJ2KEmitter.extractMatchArmBindings(
     mutRefWritebackTarget: String? = null,
     writebackLinesOut: MutableList<String>? = null,
     armBody: Expr? = null,
+    checkedBooleanCond: String? = null,
 ): List<String> =
     MatchArmBindingExtractor(
         emitter = this,
@@ -3527,6 +3625,7 @@ internal fun KotlinJ2KEmitter.extractMatchArmBindings(
         bindToScope = bindToScope,
         usedBodyIdents = usedBodyIdents,
         armBody = armBody,
+        checkedBooleanCond = checkedBooleanCond,
     ).extract(
         pat = pat,
         subjectText = subjectText,
@@ -3651,7 +3750,8 @@ internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
                 scrutineeBase !in inspector.enumTypeNames ||
                     inTopLevelExtensionImpl ||
                     scrutineeBase != selfTypeName?.headKotlinTypePath() ||
-                    variantType in inspector.declaredTypeNames
+                    variantType in inspector.declaredTypeNames ||
+                    variantType in importedSimpleNameToPkg
             )
     if (shouldQualifyOwner && enumOwnerContainsVariant(scrutineeBase, variantType)) {
         val resolvedOwner =
@@ -3673,6 +3773,32 @@ internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
                 if (pkg != null) bindOrQualifyResolvedCrossSymbol("$pkg.$scrutineeBase") else scrutineeBase
             }
         return "$resolvedOwner.$variantType"
+    }
+    if ((variantType in importedSimpleNameToPkg || variantType in inspector.declaredTypeNames) &&
+        inspector.importedEnumGlobOwners.isNotEmpty()
+    ) {
+        val globOwner = inspector.importedEnumGlobOwners.firstOrNull { enumOwnerContainsVariant(it, variantType) }
+        if (globOwner != null) {
+            val resolvedOwner =
+                if (globOwner in inspector.declaredTypeNames ||
+                    globOwner in inspector.enumTypeNames ||
+                    globOwner in importedSimpleNameToPkg
+                ) {
+                    globOwner
+                } else {
+                    val sub = resolveBestSubpackageForSymbol(globOwner)
+                    val ns = currentNamespacePrefix()
+                    val pkg =
+                        if (sub != null && ns != null) {
+                            if (sub.isEmpty()) ns else "$ns.$sub"
+                        } else {
+                            headerContext.externalCrateSymbolPackages.values
+                                .firstNotNullOfOrNull { it[globOwner]?.firstOrNull() }
+                        }
+                    if (pkg != null) bindOrQualifyResolvedCrossSymbol("$pkg.$globOwner") else globOwner
+                }
+            return "$resolvedOwner.$variantType"
+        }
     }
     return variantType
 }

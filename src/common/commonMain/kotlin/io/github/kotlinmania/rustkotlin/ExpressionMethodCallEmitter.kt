@@ -104,9 +104,13 @@ private fun KotlinJ2KEmitter.unwrapRepeatSourceArg(expr: Expr): Expr? {
     val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
     val isCoreRepeat = path in setOf("core.iter.repeat", "std.iter.repeat", "$core.iter.repeat", "$std.iter.repeat")
-    val implicitRepeat = binding == null && path == "repeat" &&
-        "repeat" !in inspector.declaredTopLevelFnRawNames && scopeBuilder.resolveLocalKotlinName("repeat") == null
-    return call.args.toList().singleOrNull()?.takeIf { isCoreRepeat || implicitRepeat }
+    val implicitRepeat =
+        binding == null && path == "repeat" &&
+            "repeat" !in inspector.declaredTopLevelFnRawNames && scopeBuilder.resolveLocalKotlinName("repeat") == null
+    return call.args
+        .toList()
+        .singleOrNull()
+        ?.takeIf { isCoreRepeat || implicitRepeat }
 }
 
 private fun KotlinJ2KEmitter.tryRenderRepeatedOwnedStringCollect(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String? {
@@ -317,13 +321,14 @@ internal fun KotlinJ2KEmitter.resolveBorrowedSliceMethod(rawMethod: String, rece
     if (receiver.isNullable || receiver.simpleName != "List") return null
     val element = receiver.typeArgs.singleOrNull()?.trim() ?: return null
     val crateMethods = CrateFnAstRegistry.lookupBorrowedSliceMethods(headerContext.crateFnAstRegistryKey, rawMethod)
-    val candidates = crateMethods.ifEmpty {
-        file.items.filterIsInstance<Item.Impl>().mapNotNull { impl ->
-            val elementType = borrowedSliceImplElement(impl) ?: return@mapNotNull null
-            val replaces = borrowedSliceReceiverMethods(impl)[rawMethod] ?: return@mapNotNull null
-            BorrowedSliceMethodSpec(elementType, currentSubpackageString(), replaces)
+    val candidates =
+        crateMethods.ifEmpty {
+            file.items.filterIsInstance<Item.Impl>().mapNotNull { impl ->
+                val elementType = borrowedSliceImplElement(impl) ?: return@mapNotNull null
+                val replaces = borrowedSliceReceiverMethods(impl)[rawMethod] ?: return@mapNotNull null
+                BorrowedSliceMethodSpec(elementType, currentSubpackageString(), replaces)
+            }
         }
-    }
     return candidates.singleOrNull { renderType(it.elementType, selfTypeName = null) == element }
 }
 
@@ -446,9 +451,10 @@ private class MethodCallLoweringContext(
         (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName))?.trim()
     private val mutablePlacePointee = mutablePlaceValueType(initialReceiverType)
     private val initialRecvTyForAsRef = mutablePlacePointee ?: initialReceiverType
-    private val ownedStringGuardPointee = refCellGuardPointeeType(initialRecvTyForAsRef)?.takeIf {
-        rawMethod !in setOf("deref", "deref_mut") && emitter.isRenderedRustOwnedString(it)
-    }
+    private val ownedStringGuardPointee =
+        refCellGuardPointeeType(initialRecvTyForAsRef)?.takeIf {
+            rawMethod !in setOf("deref", "deref_mut") && emitter.isRenderedRustOwnedString(it)
+        }
     private val dereferencedReceiver =
         if (mutablePlacePointee != null) {
             "${emitter.atomicRecvExpr(effectiveReceiverExpr, initialReceiver)}.get()"
@@ -469,11 +475,12 @@ private class MethodCallLoweringContext(
             null
         }
 
-    var receiver: String = when {
-        ownedStringGuardPointee != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.value"
-        asRefForwardingTargetTy != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.asRef()"
-        else -> dereferencedReceiver
-    }
+    var receiver: String =
+        when {
+            ownedStringGuardPointee != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.value"
+            asRefForwardingTargetTy != null -> "${emitter.atomicRecvExpr(effectiveReceiverExpr, dereferencedReceiver)}.asRef()"
+            else -> dereferencedReceiver
+        }
 
     val coreNs: String
         get() = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
@@ -489,8 +496,9 @@ private class MethodCallLoweringContext(
                 ?: (emitter.currentTypedLocals[receiver] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))?.removeSuffix("?")?.trim()
 
     val inferredRecvTy: String?
-        get() = ownedStringGuardPointee ?: asRefForwardingTargetTy ?: mutablePlacePointee
-            ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+        get() =
+            ownedStringGuardPointee ?: asRefForwardingTargetTy ?: mutablePlacePointee
+                ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
 
     val isDequeIterReceiver: Boolean =
         emitter.isDequeIterFieldExpr(expr.receiver, selfTypeName) ||
@@ -700,6 +708,8 @@ private class MethodCallLoweringContext(
                 recvOwnerSimple in emitter.headerContext.crateDerefTargetSpecs
         if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
             emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
+        } else if (recvOwnerSimple == null && method.isNotEmpty()) {
+            emitter.registerUniqueCrateExtensionImportIfNeeded(method)
         }
         val methodLookupKeys: List<String> =
             if (recvOwnerSimple != null && method.isNotEmpty()) {
@@ -756,18 +766,21 @@ private class MethodCallLoweringContext(
             }
         renderedValueArgs =
             try {
-                val hasSourceResultCallback = allMethodArgs.size == 1 && !emitter.hasDeclaredResultEnum() &&
-                    rustResultOkPayloadType(rawRecvTyForNull) != null
-                val sourceResultPayloads = if (hasSourceResultCallback) {
-                    emitter.resolveEnclosingResultTypeArguments(rawRecvTyForNull)
-                } else {
-                    null
-                }
-                val resultCallbackParam = when (cleanMethod) {
-                    "map", "and_then" -> sourceResultPayloads?.first
-                    "map_err", "or_else", "unwrap_or_else" -> sourceResultPayloads?.second
-                    else -> null
-                }?.takeIf { isUsableExplicitResultTypeArg(it) }
+                val hasSourceResultCallback =
+                    allMethodArgs.size == 1 && !emitter.hasDeclaredResultEnum() &&
+                        rustResultOkPayloadType(rawRecvTyForNull) != null
+                val sourceResultPayloads =
+                    if (hasSourceResultCallback) {
+                        emitter.resolveEnclosingResultTypeArguments(rawRecvTyForNull)
+                    } else {
+                        null
+                    }
+                val resultCallbackParam =
+                    when (cleanMethod) {
+                        "map", "and_then" -> sourceResultPayloads?.first
+                        "map_err", "or_else", "unwrap_or_else" -> sourceResultPayloads?.second
+                        else -> null
+                    }?.takeIf { isUsableExplicitResultTypeArg(it) }
                 val resultCallbackReturn =
                     if (hasSourceResultCallback && cleanMethod in setOf("map", "map_err")) {
                         if (cleanMethod == "map") {
@@ -802,20 +815,22 @@ private class MethodCallLoweringContext(
                                     (rawMethod in ATOMIC_SINGLE_VALUE_METHODS && argIdx == 0) ||
                                         ((rawMethod == "compare_exchange" || rawMethod == "compare_exchange_weak") && argIdx in 0..1)
                                 )
-                        val closureExpectation = if (!expectsAtomicArg && emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure) {
-                            when {
-                                resultCallbackParam != null -> mapOf(0 to resultCallbackParam) to resultCallbackReturn
-                                methodSig != null -> emitter.extractClosureExpectedParamAndReturnTypes(
-                                    methodSig,
-                                    argIdx,
-                                    recvOwnerSimple ?: selfTypeName,
-                                    callExpectedResultTy = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType,
-                                )
-                                else -> null
+                        val closureExpectation =
+                            if (!expectsAtomicArg && emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure) {
+                                when {
+                                    resultCallbackParam != null -> mapOf(0 to resultCallbackParam) to resultCallbackReturn
+                                    methodSig != null ->
+                                        emitter.extractClosureExpectedParamAndReturnTypes(
+                                            methodSig,
+                                            argIdx,
+                                            recvOwnerSimple ?: selfTypeName,
+                                            callExpectedResultTy = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType,
+                                        )
+                                    else -> null
+                                }
+                            } else {
+                                null
                             }
-                        } else {
-                            null
-                        }
                         val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                         val sigSimpleTy = methodParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                         val isLiteralArg =
@@ -1819,8 +1834,10 @@ private object StringProviderMethodRule : MethodLoweringRule() {
                 return "$owner.from(buildString { ${ctx.recvAtom}.fmt(this) })"
             }
             if (ctx.cleanMethod == "to_string" &&
-                (emitter.hasRustToStringReceiver(receiverType) ||
-                    emitter.isRustOwnedStringType(emitter.sourceReceiverMethodReturn(ctx.expr.receiver, ctx.cleanMethod)))
+                (
+                    emitter.hasRustToStringReceiver(receiverType) ||
+                        emitter.isRustOwnedStringType(emitter.sourceReceiverMethodReturn(ctx.expr.receiver, ctx.cleanMethod))
+                )
             ) {
                 return "${ctx.recvAtom}.$RUST_TO_STRING_METHOD()"
             }
@@ -3309,7 +3326,8 @@ internal fun KotlinJ2KEmitter.dependencyNominalTypePath(renderedType: String): S
     if (importPackage != null) return "$importPackage.${bindingPath?.substringAfterLast('.') ?: head}"
     if (bindingPath != null) return bindingPath
     if (head in inspector.declaredTypeNames || head in activeTypeParamNames) return null
-    return extraTypePathImports.asSequence()
+    return extraTypePathImports
+        .asSequence()
         .map { it.removePrefix("import ").trim() }
         .filter { it.substringAfterLast('.') == head }
         .distinct()
@@ -3327,22 +3345,24 @@ private fun KotlinJ2KEmitter.tryResolveRustPathDependencyFromIntoCall(
     if (provider.nominalCompanionFromPairs.isEmpty()) return null
 
     val sourceType = currentTypedLocals[receiver] ?: inferExprRenderedType(sourceExpr, selfTypeName)
-    val source = sourceType?.let(::dependencyNominalTypePath) ?: run {
-        val path = unwrapParenOrGroupExpr(sourceExpr).unqualifiedPath() ?: return null
-        val parts = path.segments.toList()
-        if (parts.size < 2 || parts.any { it.arguments !is PathArguments.None }) return null
-        val ownerParts = parts.dropLast(1).map { it.cleanIdent() }
-        val owner = if (ownerParts.size == 1) {
-            dependencyNominalTypePath(rustTypeIdentToKotlin(ownerParts.single()))
-        } else {
-            resolveCrossModulePathTarget(ownerParts, inTypePosition = true)?.takeIf { it.second.isEmpty() }?.first
-                ?: resolveKotlinImportPath(ownerParts, forceTypeLeaf = true)
-        } ?: return null
-        if (!owner.startsWith("$namespace.")) return null
-        val variant = rustTypeIdentToKotlin(parts.last().cleanIdent())
-        val variantOwner = provider.declaredUnitVariantOwners["${owner.removePrefix("$namespace.")}.$variant"] ?: return null
-        "$namespace.$variantOwner"
-    }
+    val source =
+        sourceType?.let(::dependencyNominalTypePath) ?: run {
+            val path = unwrapParenOrGroupExpr(sourceExpr).unqualifiedPath() ?: return null
+            val parts = path.segments.toList()
+            if (parts.size < 2 || parts.any { it.arguments !is PathArguments.None }) return null
+            val ownerParts = parts.dropLast(1).map { it.cleanIdent() }
+            val owner =
+                if (ownerParts.size == 1) {
+                    dependencyNominalTypePath(rustTypeIdentToKotlin(ownerParts.single()))
+                } else {
+                    resolveCrossModulePathTarget(ownerParts, inTypePosition = true)?.takeIf { it.second.isEmpty() }?.first
+                        ?: resolveKotlinImportPath(ownerParts, forceTypeLeaf = true)
+                } ?: return null
+            if (!owner.startsWith("$namespace.")) return null
+            val variant = rustTypeIdentToKotlin(parts.last().cleanIdent())
+            val variantOwner = provider.declaredUnitVariantOwners["${owner.removePrefix("$namespace.")}.$variant"] ?: return null
+            "$namespace.$variantOwner"
+        }
     if (!source.startsWith("$namespace.")) return null
     val pair = target.removePrefix("$namespace.") to source.removePrefix("$namespace.")
     if (pair !in provider.nominalCompanionFromPairs) return null
@@ -3470,9 +3490,10 @@ private fun KotlinJ2KEmitter.standaloneFromOverloadName(
     if (registryName == overloadName) return overloadName
     // The scanner indexes overloads separately even when the emitted Kotlin names coincide.
     val erasedInput = inputSignature(selected)
-    val collides = candidates.any { (name, spec) ->
-        name == overloadName && spec.sourceSubpkg == selected.sourceSubpkg && inputSignature(spec) == erasedInput
-    }
+    val collides =
+        candidates.any { (name, spec) ->
+            name == overloadName && spec.sourceSubpkg == selected.sourceSubpkg && inputSignature(spec) == erasedInput
+        }
     return if (collides) registryName else overloadName
 }
 
@@ -3480,23 +3501,27 @@ internal fun KotlinJ2KEmitter.tryResolvePathDependencyStandaloneFromCall(sourceT
     val source = dependencyNominalTypePath(sourceType) ?: return null
     val target = dependencyNominalTypePath(targetType) ?: return null
     val providers = listOfNotNull(lookupRustPathDependencyAbi(source), lookupRustPathDependencyAbi(target)).distinctBy { it.first }
-    val matches = buildList {
-        for ((namespace, provider) in providers) {
-            val candidates = CrateFnAstRegistry.lookupScopedStandaloneFromFns(provider.registryKey)
-            for ((registryName, spec) in candidates) {
-                val (sourcePath, targetPath) = spec.nominalFromEndpoints ?: continue
-                if (resolveRustPathDependencyNominalType(namespace, sourcePath) != source ||
-                    resolveRustPathDependencyNominalType(namespace, targetPath) != target
-                ) continue
-                val fnName = standaloneFromOverloadName(registryName, spec, candidates) { overload ->
-                    overload.nominalFromEndpoints?.first?.let { resolveRustPathDependencyNominalType(namespace, it) }
-                        ?: standaloneFromInputSignature(overload)
+    val matches =
+        buildList {
+            for ((namespace, provider) in providers) {
+                val candidates = CrateFnAstRegistry.lookupScopedStandaloneFromFns(provider.registryKey)
+                for ((registryName, spec) in candidates) {
+                    val (sourcePath, targetPath) = spec.nominalFromEndpoints ?: continue
+                    if (resolveRustPathDependencyNominalType(namespace, sourcePath) != source ||
+                        resolveRustPathDependencyNominalType(namespace, targetPath) != target
+                    ) {
+                        continue
+                    }
+                    val fnName =
+                        standaloneFromOverloadName(registryName, spec, candidates) { overload ->
+                            overload.nominalFromEndpoints?.first?.let { resolveRustPathDependencyNominalType(namespace, it) }
+                                ?: standaloneFromInputSignature(overload)
+                        }
+                    val pkg = if (spec.sourceSubpkg.isEmpty()) namespace else "$namespace.${spec.sourceSubpkg}"
+                    add("$pkg.$fnName")
                 }
-                val pkg = if (spec.sourceSubpkg.isEmpty()) namespace else "$namespace.${spec.sourceSubpkg}"
-                add("$pkg.$fnName")
             }
         }
-    }
     val call = matches.singleOrNull()?.let(::bindOrQualifyResolvedCrossSymbol) ?: return null
     return "$call($payload)"
 }

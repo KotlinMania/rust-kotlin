@@ -120,21 +120,24 @@ private fun includeModuleDeclarationSources(
 private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(plan: CrateCfgPartitionPlan): CrateRawAbiMetadata {
     if (crossFileTraitImpls.isEmpty()) return this
     val commonBySubpackage = mutableMapOf<String, Boolean>()
-    fun hasCommonRoute(subpackage: String): Boolean = commonBySubpackage.getOrPut(subpackage) {
-        var prefix = ""
-        val rustSegments =
-            subpackage.split('.').filter(String::isNotEmpty).map { segment ->
-                prefix = if (prefix.isEmpty()) segment else "$prefix.$segment"
-                subpackageRawLeafNames[prefix] ?: segment
-            }
-        val path = if (rustSegments.isEmpty()) "lib.rs" else rustSegments.joinToString("/", postfix = ".rs")
-        CfgSourcePartition.Core in plan.partitionsForRelPath(path)
-    }
-    val visible = crossFileTraitImpls.mapValues { (_, specs) ->
-        specs.filter { spec ->
-            !hasCommonRoute(spec.ownerSubpkg) || (hasCommonRoute(spec.implSubpkg) && hasCommonRoute(spec.traitSubpkg))
+    fun hasCommonRoute(subpackage: String): Boolean =
+        commonBySubpackage.getOrPut(subpackage) {
+            var prefix = ""
+            val rustSegments =
+                subpackage.split('.').filter(String::isNotEmpty).map { segment ->
+                    prefix = if (prefix.isEmpty()) segment else "$prefix.$segment"
+                    subpackageRawLeafNames[prefix] ?: segment
+                }
+            val path = if (rustSegments.isEmpty()) "lib.rs" else rustSegments.joinToString("/", postfix = ".rs")
+            CfgSourcePartition.Core in plan.partitionsForRelPath(path)
         }
-    }.filterValues { it.isNotEmpty() }
+    val visible =
+        crossFileTraitImpls
+            .mapValues { (_, specs) ->
+                specs.filter { spec ->
+                    !hasCommonRoute(spec.ownerSubpkg) || (hasCommonRoute(spec.implSubpkg) && hasCommonRoute(spec.traitSubpkg))
+                }
+            }.filterValues { it.isNotEmpty() }
     val visibleSpecs = visible.values.flatten().toSet()
     val standaloneExtensions = bridgedReceiverExtensions.filterKeys { it !in visibleSpecs }
     if (standaloneExtensions.isEmpty()) return copy(crossFileTraitImpls = visible)
@@ -753,11 +756,12 @@ private fun computeEffectiveKotlinOutRoot(
     val outTarget = parsed.outputTarget ?: return null
     val normOut = outTarget.replace('\\', '/').trimEnd('/')
     if (!isProjectRootTarget) return normOut
-    val sourceSetDir = when {
-        isBenchmark -> "src/common/commonBenchmark"
-        portLintDirective == "tests" -> partition.testRoot
-        else -> partition.mainRoot
-    }
+    val sourceSetDir =
+        when {
+            isBenchmark -> "src/common/commonBenchmark"
+            portLintDirective == "tests" -> partition.testRoot
+            else -> partition.mainRoot
+        }
     val nsPath = normalizePackageOption(resolvedBaseNamespace)?.replace('.', '/').orEmpty()
     return if (nsPath.isEmpty()) {
         "$normOut/$sourceSetDir/kotlin"
@@ -897,7 +901,11 @@ private class CliArtifactWriter(
     private val managedNapiBindingGyps = linkedMapOf<String, ManagedNapiBindingGyp>()
     private val writtenKotlinPaths = linkedSetOf<String>()
 
-    private data class CatalogImportScope(val feature: String?, val tests: Boolean, val benchmarks: Boolean = false)
+    private data class CatalogImportScope(
+        val feature: String?,
+        val tests: Boolean,
+        val benchmarks: Boolean = false,
+    )
 
     private data class ManagedNapiBindingGyp(
         val ffiModuleName: String,
@@ -945,8 +953,10 @@ private class CliArtifactWriter(
         scope: CatalogImportScope,
         kotlinSource: String,
     ) {
-        val targetMap = importedExternalByProjectRoot.getOrPut(projRoot) { linkedMapOf() }
-            .getOrPut(scope) { linkedMapOf() }
+        val targetMap =
+            importedExternalByProjectRoot
+                .getOrPut(projRoot) { linkedMapOf() }
+                .getOrPut(scope) { linkedMapOf() }
         val sortedNamespaces =
             availableExternalArtifactsByNamespace.entries.sortedByDescending { it.key.length }
         for (rawLine in kotlinSource.lineSequence()) {
@@ -1056,17 +1066,19 @@ private class CliArtifactWriter(
                     extractProjectRootPrefixFromKotlinPath(targetOut)
                         ?: resolveAncestorKmpProjectRootPrefix(parsed.outputTarget ?: targetOut, readExistingOrNull)
                 if (projRoot != null) {
-                    val feature = when (partition) {
-                        is CfgSourcePartition.Feature -> partition.name
-                        is CfgSourcePartition.FeatureFallback -> "without-${partition.fallbackName}"
-                        else -> null
-                    }
+                    val feature =
+                        when (partition) {
+                            is CfgSourcePartition.Feature -> partition.name
+                            is CfgSourcePartition.FeatureFallback -> "without-${partition.fallbackName}"
+                            else -> null
+                        }
                     val benchmarks = "src/common/commonBenchmark/kotlin/" in targetOut.replace('\\', '/')
-                    val scope = CatalogImportScope(
-                        feature = feature.takeUnless { benchmarks },
-                        tests = isTestSourceKotlinPath(targetOut),
-                        benchmarks = benchmarks,
-                    )
+                    val scope =
+                        CatalogImportScope(
+                            feature = feature.takeUnless { benchmarks },
+                            tests = isTestSourceKotlinPath(targetOut),
+                            benchmarks = benchmarks,
+                        )
                     if (wrote) {
                         recordImportedExternalArtifacts(projRoot, scope, text)
                     }
@@ -1210,9 +1222,15 @@ private class CliArtifactWriter(
                     continue
                 }
                 val feature = scope.feature ?: continue
-                val (catalog, props) = synchronizeProjectFeatureCatalog(
-                    projectNamespace, updatedToml, updatedProps, feature, scope.tests, artifacts.values,
-                )
+                val (catalog, props) =
+                    synchronizeProjectFeatureCatalog(
+                        projectNamespace,
+                        updatedToml,
+                        updatedProps,
+                        feature,
+                        scope.tests,
+                        artifacts.values,
+                    )
                 updatedToml = catalog
                 updatedProps = props
             }
@@ -1221,7 +1239,8 @@ private class CliArtifactWriter(
             if (updatedToml != existingToml && !parsed.quiet) {
                 val cleanProjNs = projectNamespace?.trim()?.removeSuffix(".")
                 val syncedNames =
-                    imports.values.flatMap { it.values }
+                    imports.values
+                        .flatMap { it.values }
                         .filterNot { art ->
                             (cleanProjNs != null && (art.namespace == cleanProjNs || cleanProjNs.startsWith("${art.namespace}."))) ||
                                 (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
@@ -1295,8 +1314,9 @@ private fun resolveSiblingTestDir(
     val prefix = norm.substring(0, idx)
     val afterKotlin = norm.substring(idx + marker.length)
     val pkgDir = afterKotlin.substringBeforeLast('/', missingDelimiterValue = "")
-    val testRoot = testPartition?.testRoot
-        ?: if (marker == mainMarker) sourcePartition.testRoot else CfgSourcePartition.Core.testRoot
+    val testRoot =
+        testPartition?.testRoot
+            ?: if (marker == mainMarker) sourcePartition.testRoot else CfgSourcePartition.Core.testRoot
     return if (pkgDir.isEmpty()) {
         "$prefix$testRoot/kotlin"
     } else {
@@ -1349,23 +1369,26 @@ private fun executeTranslate(
         } else {
             testEnabledBaseProfile
         }
-    val cargoHarnessPlans = if (isProjectRootTarget && parsed.recursive) {
-        val props = resolveRustKotlinProperties(parsed.outputTarget)
-        discoverCargoIntegrationTestHarnesses(rawDiscovered.map { it.inputPath }, readExistingOrNull).map { harness ->
-            harness to planCargoIntegrationTestHarness(
-                harness = harness,
-                baseProfile = testEnabledBaseProfile,
-                partitionDirOverrides = (props ?: resolveRustKotlinProperties(harness.entryPath))?.partitionDirs.orEmpty(),
-                partitionTargets = enableCfgPartitioning,
-                readExistingOrNull = readExistingOrNull,
-            )
+    val cargoHarnessPlans =
+        if (isProjectRootTarget && parsed.recursive) {
+            val props = resolveRustKotlinProperties(parsed.outputTarget)
+            discoverCargoIntegrationTestHarnesses(rawDiscovered.map { it.inputPath }, readExistingOrNull).map { harness ->
+                harness to
+                    planCargoIntegrationTestHarness(
+                        harness = harness,
+                        baseProfile = testEnabledBaseProfile,
+                        partitionDirOverrides = (props ?: resolveRustKotlinProperties(harness.entryPath))?.partitionDirs.orEmpty(),
+                        partitionTargets = enableCfgPartitioning,
+                        readExistingOrNull = readExistingOrNull,
+                    )
+            }
+        } else {
+            emptyList()
         }
-    } else {
-        emptyList()
-    }
-    val cargoOwnedTests = cargoHarnessPlans.flatMapTo(hashSetOf()) { (_, plan) ->
-        plan.ownedInputPaths.map(::normalizeLexicalPath)
-    }
+    val cargoOwnedTests =
+        cargoHarnessPlans.flatMapTo(hashSetOf()) { (_, plan) ->
+            plan.ownedInputPaths.map(::normalizeLexicalPath)
+        }
     val discovered = rawDiscovered.filterNot { normalizeLexicalPath(it.inputPath) in cargoOwnedTests }
     val partitionPlansByRoot = linkedMapOf<String, CrateCfgPartitionPlan>()
     val cfgDispatchersByInputPath = linkedMapOf<String, CfgModuleDispatcher>()
@@ -1401,21 +1424,25 @@ private fun executeTranslate(
                     if (!isRustModuleRootFileName(relativePath.substringAfterLast('/')) ||
                         plan.partitionsForRelPath(relativePath) != listOf(CfgSourcePartition.Core) ||
                         isTestSourcePath(entry.inputPath, parsed.outputTarget)
-                    ) continue
+                    ) {
+                        continue
+                    }
                     val source = relTextMap.getValue(relativePath)
                     if ("cfg_select" !in source) continue
-                    val dispatcher = findCfgModuleDispatcher(
-                        file = recognizeRust(source).file,
-                        moduleRelativePath = relativePath,
-                        baseProfile = baseCfgProfile.forPartition(CfgSourcePartition.Core, plan.allPartitionedFeatures),
-                        readModuleSource = { path -> relTextMap[path] ?: readExistingOrNull("$discRoot/$path") },
-                        canRefineBackend = { path ->
-                            path in inputRelPaths && plan.partitionsForRelPath(path).any { partition ->
-                                partition is CfgSourcePartition.TargetSourceSet &&
-                                    partition.mainRoot == "src/native/posix/posixMain"
-                            }
-                        },
-                    ) ?: continue
+                    val dispatcher =
+                        findCfgModuleDispatcher(
+                            file = recognizeRust(source).file,
+                            moduleRelativePath = relativePath,
+                            baseProfile = baseCfgProfile.forPartition(CfgSourcePartition.Core, plan.allPartitionedFeatures),
+                            readModuleSource = { path -> relTextMap[path] ?: readExistingOrNull("$discRoot/$path") },
+                            canRefineBackend = { path ->
+                                path in inputRelPaths &&
+                                    plan.partitionsForRelPath(path).any { partition ->
+                                        partition is CfgSourcePartition.TargetSourceSet &&
+                                            partition.mainRoot == "src/native/posix/posixMain"
+                                    }
+                            },
+                        ) ?: continue
                     cfgDispatchersByInputPath[entry.inputPath] = dispatcher
                     dispatcher.refinedPosixBackendPath?.let { path ->
                         plan = plan.refinePosixBackend(path, dispatcher.targets)
@@ -1448,10 +1475,15 @@ private fun executeTranslate(
         val plan = entry.discoveryRoot?.let(partitionPlansByRoot::get) ?: return listOf(entry to CfgSourcePartition.Core)
         val sourcePath = entry.relativePathFromDiscoveryRoot()
         return plan.modulePathsForSource(sourcePath).flatMap { modulePath ->
-            val moduleEntry = if (modulePath == sourcePath) entry else entry.copy(
-                relativeDir = modulePath.substringBeforeLast('/', missingDelimiterValue = ""),
-                logicalModulePath = modulePath,
-            )
+            val moduleEntry =
+                if (modulePath == sourcePath) {
+                    entry
+                } else {
+                    entry.copy(
+                        relativeDir = modulePath.substringBeforeLast('/', missingDelimiterValue = ""),
+                        logicalModulePath = modulePath,
+                    )
+                }
             plan.partitionsForRelPath(modulePath).map { moduleEntry to it }
         }
     }
@@ -1562,8 +1594,9 @@ private fun executeTranslate(
     fun planDiscoveredEntry(entry: DiscoveredRustInput, entryPartition: CfgSourcePartition): PlannedEntryOutput {
         val rustFileName = entry.moduleFileName
         val isModRoot = isRustModuleRootFileName(rustFileName)
-        val isTestEntry = entry.inputPath in cfgTestOnlyEntryPaths ||
-            isTestSourcePath(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
+        val isTestEntry =
+            entry.inputPath in cfgTestOnlyEntryPaths ||
+                isTestSourcePath(entry.inputPath, parsed.classicOutputPath ?: parsed.outputTarget)
         val probeProps =
             resolveRustKotlinProperties(parsed.classicOutputPath ?: parsed.outputTarget)
                 ?: resolveRustKotlinProperties(entry.inputPath)
@@ -1649,11 +1682,12 @@ private fun executeTranslate(
         )
     }
 
-    val initialPlans = filteredDiscovered.flatMap { entry ->
-        moduleRoutesForEntry(entry).mapNotNull { (moduleEntry, partition) ->
-            if (partition is CfgSourcePartition.UnsupportedTarget) null else planDiscoveredEntry(moduleEntry, partition)
+    val initialPlans =
+        filteredDiscovered.flatMap { entry ->
+            moduleRoutesForEntry(entry).mapNotNull { (moduleEntry, partition) ->
+                if (partition is CfgSourcePartition.UnsupportedTarget) null else planDiscoveredEntry(moduleEntry, partition)
+            }
         }
-    }
     val plannedEntries =
         if (!parsed.toStdout && initialPlans.size > 1) {
             fun PlannedEntryOutput.isModuleRootEntry(): Boolean =
@@ -1709,40 +1743,46 @@ private fun executeTranslate(
             initialPlans
         }
 
-    fun constantModule(plan: PlannedEntryOutput) = CfgConstantModule(
-        path = plan.entry.inputPath,
-        subpackage = computeEffectiveRelativePackageSegments(plan.entry, appendLeafStemSubpackage, plan.sharedInlineFiles).joinToString("."),
-        partition = plan.entryPartition,
-        profile = plan.entryCfgProfile,
-    )
+    fun constantModule(plan: PlannedEntryOutput) =
+        CfgConstantModule(
+            path = plan.entry.inputPath,
+            subpackage = computeEffectiveRelativePackageSegments(plan.entry, appendLeafStemSubpackage, plan.sharedInlineFiles).joinToString("."),
+            partition = plan.entryPartition,
+            profile = plan.entryCfgProfile,
+        )
 
-    val constantReexportsByRoot = if (enableCfgPartitioning) {
-        plannedEntries.filter { it.entryDirective != "tests" && !it.entry.isCargoBenchmark() }
-            .groupBy { it.entry.discoveryRoot }.mapNotNull { (root, entries) ->
-                if (root == null) return@mapNotNull null
-                val plansByModule = entries.associateBy(::constantModule)
-                val reexports = planCfgConstantReexports(
-                    modules = plansByModule.keys.toList(),
-                    readModule = { module, _ ->
-                        recognizeRustOrNull(read(module.path))?.let { recognized ->
-                            val expanded = expandFileMacroRules(
-                                recognized.file,
-                                resolveCrateMacroSources(module.path),
-                                resolveCrateExportSources(module.path),
-                            ).file
-                            flattenPrivateDefinitionInlineMods(expanded)
-                        }
-                    },
-                    crateMetadata = { module, profile ->
-                        val entry = plansByModule.getValue(module)
-                        obtainCrateMetadata(entry.entry, root, entry.rawAbiMode, entry.finalStructs, profile)
-                    },
-                )
-                (root to reexports).takeIf { reexports.declarations.isNotEmpty() }
-            }.toMap()
-    } else {
-        emptyMap()
-    }
+    val constantReexportsByRoot =
+        if (enableCfgPartitioning) {
+            plannedEntries
+                .filter { it.entryDirective != "tests" && !it.entry.isCargoBenchmark() }
+                .groupBy { it.entry.discoveryRoot }
+                .mapNotNull { (root, entries) ->
+                    if (root == null) return@mapNotNull null
+                    val plansByModule = entries.associateBy(::constantModule)
+                    val reexports =
+                        planCfgConstantReexports(
+                            modules = plansByModule.keys.toList(),
+                            readModule = { module, _ ->
+                                recognizeRustOrNull(read(module.path))?.let { recognized ->
+                                    val expanded =
+                                        expandFileMacroRules(
+                                            recognized.file,
+                                            resolveCrateMacroSources(module.path),
+                                            resolveCrateExportSources(module.path),
+                                        ).file
+                                    flattenPrivateDefinitionInlineMods(expanded)
+                                }
+                            },
+                            crateMetadata = { module, profile ->
+                                val entry = plansByModule.getValue(module)
+                                obtainCrateMetadata(entry.entry, root, entry.rawAbiMode, entry.finalStructs, profile)
+                            },
+                        )
+                    (root to reexports).takeIf { reexports.declarations.isNotEmpty() }
+                }.toMap()
+        } else {
+            emptyMap()
+        }
 
     val batchSiblingSubpkgLeavesByRoot = linkedMapOf<String, MutableMap<String, String>>()
     val batchSiblingFlatModulesByRoot = linkedMapOf<String, MutableSet<String>>()
@@ -1882,35 +1922,39 @@ private fun executeTranslate(
         artifactWriter.registerCargoDiscovery(cargoDiscovery)
         val mergedCrateNamespaces = cargoDiscovery.crateNamespaces + inferredHeader.crateNamespaces
         val pathDependenciesByNamespace =
-            cargoDiscovery.rustPathDependencies.mapNotNull { dependency ->
-                val namespace =
-                    listOf(dependency.rustAlias, dependency.packageName)
-                        .firstNotNullOfOrNull { name ->
-                            mergedCrateNamespaces[name] ?: mergedCrateNamespaces[rustModuleIdentToKotlin(name.replace('-', '_'))]
-                        }
-                namespace?.let { it to dependency }
-            }.groupBy({ it.first }, { it.second }).mapNotNull { (namespace, dependencies) ->
-                dependencies.distinctBy { it.sourceRoot }.singleOrNull()?.let { namespace to it }
-            }.toMap()
+            cargoDiscovery.rustPathDependencies
+                .mapNotNull { dependency ->
+                    val namespace =
+                        listOf(dependency.rustAlias, dependency.packageName)
+                            .firstNotNullOfOrNull { name ->
+                                mergedCrateNamespaces[name] ?: mergedCrateNamespaces[rustModuleIdentToKotlin(name.replace('-', '_'))]
+                            }
+                    namespace?.let { it to dependency }
+                }.groupBy({ it.first }, { it.second })
+                .mapNotNull { (namespace, dependencies) ->
+                    dependencies.distinctBy { it.sourceRoot }.singleOrNull()?.let { namespace to it }
+                }.toMap()
 
         fun rustDependencyAbi(dependency: ResolvedRustPathDependency, profile: CfgTargetProfile): () -> RustPathDependencyAbi {
             // Cargo compiles a test target's dependencies as normal library targets.
-            val dependencyProfile = profile.copy(
-                enabledCfgFlags = profile.enabledCfgFlags - "test",
-                disabledCfgFlags = profile.disabledCfgFlags + "test",
-            )
+            val dependencyProfile =
+                profile.copy(
+                    enabledCfgFlags = profile.enabledCfgFlags - "test",
+                    disabledCfgFlags = profile.disabledCfgFlags + "test",
+                )
             val key = "${dependency.sourceRoot}|$rawAbiMode|$finalStructs|$dependencyProfile"
-            val provider = cachedPathDependencyAbisByKey.getOrPut(key) {
-                lazy {
-                    obtainCrateMetadata(
-                        entry.copy(inputPath = dependency.libInputPath),
-                        dependency.sourceRoot,
-                        rawAbiMode,
-                        finalStructs,
-                        dependencyProfile,
-                    ).rustPathDependencyAbi()
+            val provider =
+                cachedPathDependencyAbisByKey.getOrPut(key) {
+                    lazy {
+                        obtainCrateMetadata(
+                            entry.copy(inputPath = dependency.libInputPath),
+                            dependency.sourceRoot,
+                            rawAbiMode,
+                            finalStructs,
+                            dependencyProfile,
+                        ).rustPathDependencyAbi()
+                    }
                 }
-            }
             return { provider.value }
         }
 
@@ -1918,11 +1962,12 @@ private fun executeTranslate(
             pathDependenciesByNamespace.mapValues { (_, dependency) -> rustDependencyAbi(dependency, profile) }
 
         val stdNamespace = CoreIntrinsicLowering.resolveStdNamespace(inferredHeader.copy(crateNamespaces = mergedCrateNamespaces))
-        val workspaceRustStd = if (finalNamespace == stdNamespace || stdNamespace in pathDependenciesByNamespace) {
-            null
-        } else {
-            cargoDiscovery.resolveWorkspaceRustStdDependency(stdNamespace)
-        }
+        val workspaceRustStd =
+            if (finalNamespace == stdNamespace || stdNamespace in pathDependenciesByNamespace) {
+                null
+            } else {
+                cargoDiscovery.resolveWorkspaceRustStdDependency(stdNamespace)
+            }
         fun rustStdStaticTraitAbi(profile: CfgTargetProfile): (() -> RustPathDependencyAbi)? =
             workspaceRustStd?.let { rustDependencyAbi(it, profile) }
 
@@ -1939,6 +1984,7 @@ private fun executeTranslate(
             (inferredHeader.crateFlatFileModules + metadataRoot?.let { batchSiblingFlatModulesByRoot[it] }.orEmpty()).distinct()
         val mergedSelfCrateAliases = crateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases
         val dispatcherExports = metadataRoot?.let(dispatcherExportsByRoot::get).orEmpty()
+
         // A dispatcher export is a declaration in its own package in common code.
         // Expanding the Rust reexport here would bind callers to one platform's representation.
         fun dispatcherSymbolSubpackages(metadata: CrateRawAbiMetadata): Map<String, List<String>> =
@@ -1951,12 +1997,14 @@ private fun executeTranslate(
                     }
                 }
             }
-        val dispatcherReexports = dispatcherExports.mapTo(hashSetOf()) { (subpkg, name, _) ->
-            if (subpkg.isEmpty()) name else "$subpkg.$name"
-        }
-        val dispatcherKotlinPaths = dispatcherExports.associate { (subpkg, name, kotlinName) ->
-            if (subpkg.isEmpty()) name to kotlinName else "$subpkg.$name" to "$subpkg.$kotlinName"
-        }
+        val dispatcherReexports =
+            dispatcherExports.mapTo(hashSetOf()) { (subpkg, name, _) ->
+                if (subpkg.isEmpty()) name else "$subpkg.$name"
+            }
+        val dispatcherKotlinPaths =
+            dispatcherExports.associate { (subpkg, name, kotlinName) ->
+                if (subpkg.isEmpty()) name to kotlinName else "$subpkg.$name" to "$subpkg.$kotlinName"
+            }
         val constantReexports = metadataRoot?.let(constantReexportsByRoot::get)
 
         val headerContext =
@@ -2011,6 +2059,7 @@ private fun executeTranslate(
                 cratePlatformDispatcherExports = dispatcherKotlinPaths + constantReexports?.visiblePaths.orEmpty(),
                 cratePubUseGlobs = crateMetadata.pubUseGlobs,
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
+                crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateFromImplPairs = crateMetadata.fromImplPairs,
                 cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,
@@ -2065,24 +2114,28 @@ private fun executeTranslate(
         fun emitConstantReexports() {
             val declarations = constantReexports?.declarations?.get(constantModule(plan)).orEmpty()
             if (declarations.isEmpty()) return
-            val stem = if (isModRoot) computeModuleRootPascalName(entry, finalNamespace, isTestRoot = false) else {
-                computeTargetKotlinFileName(rustFileName).removeSuffix(".kt")
-            }
+            val stem =
+                if (isModRoot) {
+                    computeModuleRootPascalName(entry, finalNamespace, isTestRoot = false)
+                } else {
+                    computeTargetKotlinFileName(rustFileName).removeSuffix(".kt")
+                }
             val fileName = "${stem}ConstantReexports.kt"
             val actuals = declarations.flatMap { it.actuals }.distinctBy { it.partition }
             for (actual in listOf(null) + actuals) {
                 val partition = actual?.partition ?: entryPartition
                 val outRoot = requireNotNull(computeEffectiveKotlinOutRoot(parsed, true, finalPackage, "source", partition))
                 val path = "$outRoot/$fileName"
-                val renderHeader = if (actual == null) {
-                    headerContext.copy(kotlinOutputPath = path)
-                } else {
-                    val metadata = obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, actual.profile)
-                    headerContext.withCrateMetadata(metadata).withExternalCrateAbi(externalCrateAbi(actual.profile)).copy(
-                        cfgTargetProfile = actual.profile,
-                        kotlinOutputPath = path,
-                    )
-                }
+                val renderHeader =
+                    if (actual == null) {
+                        headerContext.copy(kotlinOutputPath = path)
+                    } else {
+                        val metadata = obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, actual.profile)
+                        headerContext.withCrateMetadata(metadata).withExternalCrateAbi(externalCrateAbi(actual.profile)).copy(
+                            cfgTargetProfile = actual.profile,
+                            kotlinOutputPath = path,
+                        )
+                    }
                 val unit = renderCfgConstantReexports(declarations, renderHeader, actual?.partition)
                 artifactWriter.emitRenderedUnit(
                     targetPath = path,
@@ -2108,47 +2161,53 @@ private fun executeTranslate(
                 }
             fun emitSuite(planned: InlineRustTestPartition? = null) {
                 val partition = planned?.partition
-                val suiteName = if (partition == null || partition.testRoot == entryPartition.testRoot) {
-                    baseSuiteName
-                } else {
-                    val sourceSet = partition.testRoot.substringAfterLast('/').removeSuffix("Test")
-                    val suffix = KotlinNamingPolicy.Default.toTypeIdentifier(sourceSet, allowRawAbi = false)
-                    baseSuiteName.removeSuffix("InlineTests") + suffix + "InlineTests"
-                }
+                val suiteName =
+                    if (partition == null || partition.testRoot == entryPartition.testRoot) {
+                        baseSuiteName
+                    } else {
+                        val sourceSet = partition.testRoot.substringAfterLast('/').removeSuffix("Test")
+                        val suffix = KotlinNamingPolicy.Default.toTypeIdentifier(sourceSet, allowRawAbi = false)
+                        baseSuiteName.removeSuffix("InlineTests") + suffix + "InlineTests"
+                    }
                 val testDir = resolveSiblingTestDir(outputPath, entryPartition, partition) ?: siblingTestDir
                 val testPath = "$testDir/$suiteName.kt"
                 if (testPath == outputPath) return
-                val testProfile = planned?.profile
-                    ?: entryCfgProfile.copy(
-                        enabledCfgFlags = entryCfgProfile.enabledCfgFlags + "test",
-                        disabledCfgFlags = entryCfgProfile.disabledCfgFlags - "test",
-                    )
+                val testProfile =
+                    planned?.profile
+                        ?: entryCfgProfile.copy(
+                            enabledCfgFlags = entryCfgProfile.enabledCfgFlags + "test",
+                            disabledCfgFlags = entryCfgProfile.disabledCfgFlags - "test",
+                        )
                 val testCrateMetadata =
                     if (metadataRoot != null || rawAbiMode || finalStructs || dirOutputMode) {
                         obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, testProfile)
                     } else {
                         crateMetadata
                     }
-                val inlineHeader = headerContext.withCrateMetadata(testCrateMetadata)
-                    .withExternalCrateAbi(externalCrateAbi(testProfile)).copy(
-                    rustPathDependencyAbis = rustPathDependencyAbis(testProfile),
-                    rustStdStaticTraitAbi = rustStdStaticTraitAbi(testProfile),
-                    selfCrateAliases = testCrateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
-                    crateSymbolSubpackages = dispatcherSymbolSubpackages(testCrateMetadata),
-                    crateFlattenedInlineModules = testCrateMetadata.flattenedInlineModules,
-                    crateModuleUseAliases = testCrateMetadata.moduleUseAliases,
-                    crateSubpackageRawLeafNames =
-                        metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + testCrateMetadata.subpackageRawLeafNames,
-                    cratePubUseReexports = testCrateMetadata.pubUseReexports - dispatcherReexports,
-                    kotlinOutputPath = testPath,
-                    cfgTargetProfile = testProfile,
-                    testClassName = suiteName,
-                )
-                val inlineTests = if (planned != null) {
-                    renderInlineRustTestPartition(planned, inlineHeader)
-                } else {
-                    renderInlineRustTests(source, inlineHeader) ?: return
-                }
+                val inlineHeader =
+                    headerContext
+                        .withCrateMetadata(testCrateMetadata)
+                        .withExternalCrateAbi(externalCrateAbi(testProfile))
+                        .copy(
+                            rustPathDependencyAbis = rustPathDependencyAbis(testProfile),
+                            rustStdStaticTraitAbi = rustStdStaticTraitAbi(testProfile),
+                            selfCrateAliases = testCrateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
+                            crateSymbolSubpackages = dispatcherSymbolSubpackages(testCrateMetadata),
+                            crateFlattenedInlineModules = testCrateMetadata.flattenedInlineModules,
+                            crateModuleUseAliases = testCrateMetadata.moduleUseAliases,
+                            crateSubpackageRawLeafNames =
+                                metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + testCrateMetadata.subpackageRawLeafNames,
+                            cratePubUseReexports = testCrateMetadata.pubUseReexports - dispatcherReexports,
+                            kotlinOutputPath = testPath,
+                            cfgTargetProfile = testProfile,
+                            testClassName = suiteName,
+                        )
+                val inlineTests =
+                    if (planned != null) {
+                        renderInlineRustTestPartition(planned, inlineHeader)
+                    } else {
+                        renderInlineRustTests(source, inlineHeader) ?: return
+                    }
                 artifactWriter.emitRenderedUnit(
                     targetPath = testPath,
                     text = inlineTests.text,
@@ -2163,7 +2222,11 @@ private fun executeTranslate(
             if (enableCfgPartitioning) {
                 val partitionedFeatures = metadataRoot?.let(partitionPlansByRoot::get)?.allPartitionedFeatures.orEmpty()
                 planInlineRustTests(
-                    source, headerContext, entryPartition, partitionedFeatures, probeProps?.partitionDirs.orEmpty(),
+                    source,
+                    headerContext,
+                    entryPartition,
+                    partitionedFeatures,
+                    probeProps?.partitionDirs.orEmpty(),
                 ).forEach { emitSuite(it) }
             } else {
                 emitSuite()
@@ -2180,37 +2243,46 @@ private fun executeTranslate(
                 val isTestRoot = entryDirective == "tests"
                 val modulePascalName = computeModuleRootPascalName(entry, finalNamespace, isTestRoot = isTestRoot)
                 val dispatcher = plan.cfgDispatcher
-                val chunks = translateModuleRootIntoFocusedChunks(
-                    source,
-                    modulePascalName,
-                    headerContext,
-                    dispatcher?.let { CfgModuleEmission.Common(it) },
-                )
+                val chunks =
+                    translateModuleRootIntoFocusedChunks(
+                        source,
+                        modulePascalName,
+                        headerContext,
+                        dispatcher?.let { CfgModuleEmission.Common(it) },
+                    )
                 val actuals =
                     if (dispatcher != null) {
                         val root = requireNotNull(extractProjectRootPrefixFromKotlinPath(requireNotNull(outputPath)))
-                        val packagePath = headerContext.packageName?.replace('.', '/')?.let { "$it/" }.orEmpty()
+                        val packagePath =
+                            headerContext.packageName
+                                ?.replace('.', '/')
+                                ?.let { "$it/" }
+                                .orEmpty()
                         dispatcher.targets.map { target ->
                             val path = "$root${target.sourceRoot}/kotlin/$packagePath$modulePascalName${target.name}Actuals.kt"
                             val actualMetadata = obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, target.profile)
-                            val actualHeader = headerContext.withCrateMetadata(actualMetadata)
-                                .withExternalCrateAbi(externalCrateAbi(target.profile)).copy(
-                                cfgTargetProfile = target.profile,
-                                kotlinOutputPath = path,
-                                rustPathDependencyAbis = rustPathDependencyAbis(target.profile),
-                                rustStdStaticTraitAbi = rustStdStaticTraitAbi(target.profile),
-                                selfCrateAliases = actualMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
-                                crateSymbolSubpackages = dispatcherSymbolSubpackages(actualMetadata),
-                                crateSubpackageRawLeafNames =
-                                    metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + actualMetadata.subpackageRawLeafNames,
-                                cratePubUseReexports = actualMetadata.pubUseReexports - dispatcherReexports,
-                            )
-                            val actual = translateModuleRootIntoFocusedChunks(
-                                source,
-                                modulePascalName,
-                                actualHeader,
-                                CfgModuleEmission.Actual(dispatcher),
-                            ).single()
+                            val actualHeader =
+                                headerContext
+                                    .withCrateMetadata(actualMetadata)
+                                    .withExternalCrateAbi(externalCrateAbi(target.profile))
+                                    .copy(
+                                        cfgTargetProfile = target.profile,
+                                        kotlinOutputPath = path,
+                                        rustPathDependencyAbis = rustPathDependencyAbis(target.profile),
+                                        rustStdStaticTraitAbi = rustStdStaticTraitAbi(target.profile),
+                                        selfCrateAliases = actualMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
+                                        crateSymbolSubpackages = dispatcherSymbolSubpackages(actualMetadata),
+                                        crateSubpackageRawLeafNames =
+                                            metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + actualMetadata.subpackageRawLeafNames,
+                                        cratePubUseReexports = actualMetadata.pubUseReexports - dispatcherReexports,
+                                    )
+                            val actual =
+                                translateModuleRootIntoFocusedChunks(
+                                    source,
+                                    modulePascalName,
+                                    actualHeader,
+                                    CfgModuleEmission.Actual(dispatcher),
+                                ).single()
                             path to actual
                         }
                     } else {
@@ -2295,18 +2367,19 @@ private fun executeTranslate(
         }
         for ((harness, plan) in cargoHarnessPlans) {
             try {
-                val inferred = inferFileHeaderContextWithResolvers(
-                    inputPath = harness.entryPath,
-                    outputPath = null,
-                    rustKotlinProperties = resolveRustKotlinProperties(parsed.outputTarget),
-                    fallbackSourceRoot = harness.manifestRoot,
-                    portLintDirective = "tests",
-                    resolveRustKotlinProperties = resolveRustKotlinProperties,
-                    resolvePackageProperties = resolvePackageProperties,
-                    resolveCrateMacroSources = resolveCrateMacroSources,
-                    resolveCrateFlatFileModules = resolveCrateFlatFileModules,
-                    resolveCrateExportSources = resolveCrateExportSources,
-                )
+                val inferred =
+                    inferFileHeaderContextWithResolvers(
+                        inputPath = harness.entryPath,
+                        outputPath = null,
+                        rustKotlinProperties = resolveRustKotlinProperties(parsed.outputTarget),
+                        fallbackSourceRoot = harness.manifestRoot,
+                        portLintDirective = "tests",
+                        resolveRustKotlinProperties = resolveRustKotlinProperties,
+                        resolvePackageProperties = resolvePackageProperties,
+                        resolveCrateMacroSources = resolveCrateMacroSources,
+                        resolveCrateFlatFileModules = resolveCrateFlatFileModules,
+                        resolveCrateExportSources = resolveCrateExportSources,
+                    )
                 val libraryNamespace = normalizePackageOption(parsed.packageOverride) ?: inferred.projectNamespace
                 val targetName = harness.target.name.replace('-', '_')
                 val suiteBaseName = KotlinNamingPolicy.Default.toTypeIdentifier(targetName, allowRawAbi = false)
@@ -2315,56 +2388,79 @@ private fun executeTranslate(
                 val libraryAliases = setOf(harness.libraryCrateAlias, rustModuleIdentToKotlin(harness.libraryCrateAlias))
                 val libraryNamespaces = libraryNamespace?.let { namespace -> libraryAliases.associateWith { namespace } }.orEmpty()
                 val crateNamespaces = cargoDiscovery.crateNamespaces + inferred.crateNamespaces + libraryNamespaces
-                val libraryMacroSources = harness.libraryEntryPath?.let { entry ->
-                    listOfNotNull(readExistingOrNull(entry)) + resolveCrateExportSources(entry)
-                }.orEmpty()
-                val macroProviderSources = if (libraryMacroSources.isEmpty()) inferred.crateMacroProviderSources else {
-                    inferred.crateMacroProviderSources + (harness.libraryCrateAlias to libraryMacroSources)
-                }
+                val libraryMacroSources =
+                    harness.libraryEntryPath
+                        ?.let { entry ->
+                            listOfNotNull(readExistingOrNull(entry)) + resolveCrateExportSources(entry)
+                        }.orEmpty()
+                val macroProviderSources =
+                    if (libraryMacroSources.isEmpty()) {
+                        inferred.crateMacroProviderSources
+                    } else {
+                        inferred.crateMacroProviderSources + (harness.libraryCrateAlias to libraryMacroSources)
+                    }
                 if (resolvedProjectNamespaceForCatalog == null) {
                     resolvedProjectNamespaceForCatalog = inferred.rootProjectNamespace ?: libraryNamespace
                 }
                 for (variant in plan.variants) {
-                    val suffix = if (plan.variants.size == 1) "" else {
-                        val sourceSet = variant.partition.testRoot.substringAfterLast('/').removeSuffix("Test")
-                        KotlinNamingPolicy.Default.toTypeIdentifier(sourceSet, allowRawAbi = false)
-                    }
+                    val suffix =
+                        if (plan.variants.size == 1) {
+                            ""
+                        } else {
+                            val sourceSet =
+                                variant.partition.testRoot
+                                    .substringAfterLast('/')
+                                    .removeSuffix("Test")
+                            KotlinNamingPolicy.Default.toTypeIdentifier(sourceSet, allowRawAbi = false)
+                        }
                     val suiteName = "${suiteBaseName}${suffix}Tests"
                     val variantPackage = suffix.takeIf(String::isNotEmpty)?.let(::rustModuleIdentToKotlin)
-                    val packageName = listOfNotNull(libraryNamespace, "tests", rustModuleIdentToKotlin(targetName), variantPackage)
-                        .joinToString(".")
-                    val outputRoot = requireNotNull(
-                        computeEffectiveKotlinOutRoot(parsed, true, packageName, "tests", variant.partition),
-                    )
+                    val packageName =
+                        listOfNotNull(libraryNamespace, "tests", rustModuleIdentToKotlin(targetName), variantPackage)
+                            .joinToString(".")
+                    val outputRoot =
+                        requireNotNull(
+                            computeEffectiveKotlinOutRoot(parsed, true, packageName, "tests", variant.partition),
+                        )
                     val targetPath = "$outputRoot/$suiteName.kt"
                     val externalAbi = discoverExternalCrateAbiFromDisk(harness.entryPath, crateNamespaces, variant.profile)
-                    val librarySymbols = if (libraryNamespace == null) null else {
-                        harness.libraryEntryPath?.let { libEntry ->
-                            val libRoot = libEntry.substringBeforeLast('/', missingDelimiterValue = harness.manifestRoot)
-                            val libraryProfile = variant.profile.copy(
-                                enabledCfgFlags = variant.profile.enabledCfgFlags - "test",
-                                disabledCfgFlags = variant.profile.disabledCfgFlags + "test",
-                            )
-                            val libraryInput = DiscoveredRustInput(libEntry, "", libRoot)
-                            obtainCrateMetadata(libraryInput, libRoot, inferred.rawAbiMode, inferred.finalClasses, libraryProfile)
-                                .symbolSubpackages.mapValues { (_, packages) ->
-                                    packages.map { path -> if (path.isEmpty()) libraryNamespace else "$libraryNamespace.$path" }
-                                }
+                    val librarySymbols =
+                        if (libraryNamespace == null) {
+                            null
+                        } else {
+                            harness.libraryEntryPath?.let { libEntry ->
+                                val libRoot = libEntry.substringBeforeLast('/', missingDelimiterValue = harness.manifestRoot)
+                                val libraryProfile =
+                                    variant.profile.copy(
+                                        enabledCfgFlags = variant.profile.enabledCfgFlags - "test",
+                                        disabledCfgFlags = variant.profile.disabledCfgFlags + "test",
+                                    )
+                                val libraryInput = DiscoveredRustInput(libEntry, "", libRoot)
+                                obtainCrateMetadata(libraryInput, libRoot, inferred.rawAbiMode, inferred.finalClasses, libraryProfile)
+                                    .symbolSubpackages
+                                    .mapValues { (_, packages) ->
+                                        packages.map { path -> if (path.isEmpty()) libraryNamespace else "$libraryNamespace.$path" }
+                                    }
+                            }
                         }
-                    }
-                    val targetAbi = if (librarySymbols == null) externalAbi else {
-                        externalAbi.copy(symbolPackages = externalAbi.symbolPackages + libraryAliases.associateWith { librarySymbols })
-                    }
-                    val header = inferred.copy(
-                        packageName = packageName,
-                        kotlinOutputPath = targetPath,
-                        projectNamespace = packageName,
-                        crateNamespaces = crateNamespaces,
-                        crateMacroProviderSources = macroProviderSources,
-                        selfCrateAliases = inferred.selfCrateAliases - libraryAliases,
-                        cfgTargetProfile = variant.profile,
-                        testClassName = suiteName,
-                    ).withExternalCrateAbi(targetAbi)
+                    val targetAbi =
+                        if (librarySymbols == null) {
+                            externalAbi
+                        } else {
+                            externalAbi.copy(symbolPackages = externalAbi.symbolPackages + libraryAliases.associateWith { librarySymbols })
+                        }
+                    val header =
+                        inferred
+                            .copy(
+                                packageName = packageName,
+                                kotlinOutputPath = targetPath,
+                                projectNamespace = packageName,
+                                crateNamespaces = crateNamespaces,
+                                crateMacroProviderSources = macroProviderSources,
+                                selfCrateAliases = inferred.selfCrateAliases - libraryAliases,
+                                cfgTargetProfile = variant.profile,
+                                testClassName = suiteName,
+                            ).withExternalCrateAbi(targetAbi)
                     val result = renderCargoIntegrationTestVariant(variant, header)
                     artifactWriter.emitRenderedUnit(
                         targetPath = targetPath,

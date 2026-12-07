@@ -435,7 +435,9 @@ internal fun KotlinJ2KEmitter.transparentTransmuteField(type: String, selfTypeNa
     if (field.value !is SynType.Ptr &&
         fieldType.removePrefix("kotlin.") !in PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE &&
         !isRuntimeRustCharType(fieldType)
-    ) return null
+    ) {
+        return null
+    }
     return rustFieldIdentToKotlin(field.key) to fieldType
 }
 
