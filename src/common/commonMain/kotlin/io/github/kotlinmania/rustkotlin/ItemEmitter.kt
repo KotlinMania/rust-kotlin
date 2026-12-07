@@ -701,17 +701,24 @@ internal fun KotlinJ2KEmitter.renderItemFn(
             allowScopeObjectHoisting &&
                 !headerContext.isDocExample &&
                 !isLocalItem &&
-                indent.isEmpty() &&
                 item.sig.generics.params
                     .none { it is GenericParam.TypeParam } &&
                 item.sig.inputs.none { it is FnArg.Receiver } &&
-                blockHasHoistableTypeOrImplDecls(fnBlock) &&
                 (
-                    isTest ||
-                        headerContext.portLintDirective == "tests" ||
-                        fnBlock.stmts.any { s ->
-                            s is Stmt.ItemStmt && !itemHasDocOnlyCfg(s.item) && (s.item is Item.Enum || s.item is Item.Trait)
-                        }
+                    (
+                        indent.isEmpty() &&
+                            blockHasHoistableTypeOrImplDecls(fnBlock) &&
+                            (
+                                isTest ||
+                                    headerContext.portLintDirective == "tests" ||
+                                    fnBlock.stmts.any { s ->
+                                        s is Stmt.ItemStmt &&
+                                            !itemHasDocOnlyCfg(s.item) &&
+                                            (s.item is Item.Enum || s.item is Item.Trait)
+                                    }
+                            )
+                    ) ||
+                        blockHasLocalReifiedInlineFn(fnBlock, collectSignatureRawParamNames(item.sig))
                 )
         val memHookParam =
             if (!isLocalItem &&
@@ -819,6 +826,26 @@ private fun KotlinJ2KEmitter.blockHasHoistableTypeOrImplDecls(block: Block): Boo
                     stmt.item is Item.Trait ||
                     stmt.item is Item.Impl
             )
+    }
+
+private fun KotlinJ2KEmitter.blockHasLocalReifiedInlineFn(
+    block: Block,
+    outerParamRaws: Set<String>,
+): Boolean =
+    block.stmts.any { stmt ->
+        val innerFn = (stmt as? Stmt.ItemStmt)?.item as? Item.Fn ?: return@any false
+        if (itemHasDocOnlyCfg(innerFn) || blockReferencesAnyRawIdent(innerFn.block, outerParamRaws)) {
+            return@any false
+        }
+        val tpNames =
+            innerFn.sig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.toString()) }
+        if (tpNames.isEmpty()) return@any false
+        if (collectBodyReifiedTypeParams(innerFn.block, tpNames).isNotEmpty()) return@any true
+        val retKt = extractReturnSynType(innerFn.sig.output)?.let { renderType(it, null).removeSuffix("?").trim() }
+        tpNames.size == 1 && retKt in tpNames
     }
 
 private fun collectSignatureRawParamNames(sig: Signature): Set<String> {
@@ -960,8 +987,34 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.maybeuninit.MaybeUninit")
             return "MaybeUninit.uninit(${resolveRenderedTypeLayoutExpr(maybeInner)})"
         }
+        for (wrapperName in listOf("Cell", "RefCell", "UnsafeCell", "ManuallyDrop")) {
+            val inner = parsed.singleArgOf(wrapperName) ?: continue
+            val innerDefault = renderFallbackDefaultForRenderedType(inner)
+            if (!innerDefault.startsWith("null as ")) {
+                return "$wrapperName.new($innerDefault)"
+            }
+        }
+        val retainedInner = parsed.singleArgOf("Retained")
+        if (retainedInner != null && supportsDefaultRetained(retainedInner)) {
+            return "$retainedInner.defaultRetained()"
+        }
     }
     return registerPtrDefaultImportIfNeeded(defaultInitializerForType(clean))
+}
+
+private fun KotlinJ2KEmitter.supportsDefaultRetained(retainedInner: String): Boolean {
+    val cleanInner = retainedInner.trim().removeSuffix("?")
+    val simpleInner = cleanInner.simpleKotlinTypeName()
+    if (simpleInner in inspector.declaredTypeNames &&
+        inspector.companionMethodAritiesByType[simpleInner]?.contains("defaultRetained" to 0) == true
+    ) {
+        return true
+    }
+    val candidateKeys = scopedAbiKeysForRenderedType(cleanInner) + listOfNotNull(simpleInner.takeIf { it.isNotEmpty() })
+    return candidateKeys.any { key ->
+        headerContext.crateOwnerImplementedTraits[key]?.contains("DefaultRetained") == true ||
+            headerContext.crateCompanionFnArities["$key.defaultRetained"]?.contains(0) == true
+    }
 }
 
 internal fun KotlinJ2KEmitter.normalizeArrayLengthToIntExpr(

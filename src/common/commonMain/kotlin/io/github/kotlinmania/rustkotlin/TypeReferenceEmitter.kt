@@ -66,6 +66,15 @@ internal fun isDecimalOrHexLiteralDigits(text: String): Boolean {
     return false
 }
 
+private val DECIMAL_FLOAT_LITERAL_REGEX = Regex("""^(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$""")
+
+private fun isDecimalFloatLiteral(text: String): Boolean {
+    if (text.isEmpty()) return false
+    val clean = text.replace("_", "")
+    if (clean.isEmpty()) return false
+    return ('.' in clean || 'e' in clean || 'E' in clean) && DECIMAL_FLOAT_LITERAL_REGEX.matches(clean)
+}
+
 /**
  * Lowers Rust `as` cast expressions across `RustAny`, `ConstPtr`/`MutPtr` raw pointers,
  * integer/float/128-bit/char scalar conversions, C-ABI callback pointers, and nullable targets.
@@ -526,6 +535,13 @@ internal fun KotlinJ2KEmitter.isAlreadyRenderedAsNumericKind(rendered: String, k
         !withoutSign.endsWith("uL") && !withoutSign.endsWith("UL")
     ) {
         return isDecimalOrHexLiteralDigits(withoutSign.dropLast(1))
+    }
+    if (kind == NumericKind.F32 && (withoutSign.endsWith("f") || withoutSign.endsWith("F"))) {
+        val body = withoutSign.dropLast(1)
+        return isDecimalFloatLiteral(body) || isDecimalOrHexLiteralDigits(body)
+    }
+    if (kind == NumericKind.F64 && !withoutSign.endsWith("f") && !withoutSign.endsWith("F")) {
+        return isDecimalFloatLiteral(withoutSign)
     }
     return false
 }
@@ -1736,8 +1752,9 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
             ?.ident
             ?.toString()
             ?.removePrefix("r#")
-    val qselfRendered = renderType(qself.ty, selfTypeName).removeSuffix("?").trim()
-    if (lastRaw == null || lastRaw == "Self") return qselfRendered
+    val qselfRenderedFull = renderType(qself.ty, selfTypeName).trim()
+    val qselfRendered = qselfRenderedFull.removeSuffix("?").trim()
+    if (lastRaw == null || lastRaw == "Self") return qselfRenderedFull
     val assocKt = rustTypeIdentToKotlin(lastRaw)
     val qselfHead = qselfRendered.headKotlinTypePath()
     val traitKt =
@@ -1797,7 +1814,7 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
             }
         }
         if (crossMatch == null && traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
-            return qselfRendered
+            return qselfRenderedFull
         }
         if (crossMatch == null) {
             for (selfKey in rawSelfKeys) {
@@ -1813,7 +1830,7 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
         }
         if (crossMatch != null) {
             val (targetSimple, targetSubpkg) = crossMatch
-            if (targetSimple == "Self") return qselfRendered
+            if (targetSimple == "Self") return qselfRenderedFull
             val resolved =
                 if (targetSubpkg != null && targetSimple !in inspector.declaredTypeNames) {
                     val nsPrefix = currentNamespacePrefix()

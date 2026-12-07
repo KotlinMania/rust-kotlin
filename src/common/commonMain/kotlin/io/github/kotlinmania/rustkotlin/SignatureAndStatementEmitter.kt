@@ -5067,7 +5067,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     )
 }
 
-private fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(
+internal fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(
     fnBlock: Block,
     candidateTypeParams: Set<String>,
 ): Set<String> {

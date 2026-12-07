@@ -430,4 +430,104 @@ class Batch2bgAbGlyphKanbanTest {
             "Expected explicit owned_ttf_parser diagnostic, got: ${unmappedResult.diagnostics}",
         )
     }
+
+    @Test
+    fun batchObjc2CommonTestLowersLocalReifiedCellDefaultQSelfNullabilityAndFloatLiterals() {
+        // 1) Local `fn assert_types_eq<T: 'static, U: 'static>()` inside #[test] fn hoists into a scope object
+        val localReifiedOut =
+            renderSingleKotlinFile(
+                """
+                #[cfg(test)]
+                mod tests {
+                    struct AllocFamily;
+                    struct MethodFamily;
+
+                    #[test]
+                    fn test_method_family() {
+                        fn assert_types_eq<T: 'static, U: 'static>() {
+                            assert_eq!(std::any::TypeId::of::<T>(), std::any::TypeId::of::<U>());
+                        }
+                        assert_types_eq::<AllocFamily, MethodFamily>();
+                    }
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.objc2.macrohelpers.methodfamily",
+                    projectNamespace = "io.github.kotlinmania.objc2",
+                ),
+            ).text
+        assertContains(localReifiedOut, "private object TestMethodFamilyScope {")
+        assertContains(localReifiedOut, "inline fun <reified T, reified U> assertTypesEq()")
+        assertContains(localReifiedOut, "TestMethodFamilyScope.run()")
+
+        // 2) Derive Default on Cell<i32> + Cell<Retained<RcTestObject>>
+        val cellDefaultOut =
+            renderSingleKotlinFile(
+                """
+                pub trait DefaultRetained {
+                    fn default_retained() -> Retained<Self>;
+                }
+                pub struct Retained<T>(*mut T);
+                pub struct RcTestObject;
+                impl DefaultRetained for RcTestObject {
+                    fn default_retained() -> Retained<Self> {
+                        unsafe { core::mem::zeroed() }
+                    }
+                }
+                #[derive(Default)]
+                struct RcIvarSubclassIvars {
+                    int: core::cell::Cell<i32>,
+                    obj: core::cell::Cell<Retained<RcTestObject>>,
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.objc2.macrohelpers.definedivars",
+                    projectNamespace = "io.github.kotlinmania.objc2",
+                ),
+            ).text
+        assertContains(cellDefaultOut, "Cell.new(0)")
+        assertContains(cellDefaultOut, "Cell.new(RcTestObject.defaultRetained())")
+        assertFalse(cellDefaultOut.contains("null as Cell"), "Unexpected `null as Cell`:\n$cellDefaultOut")
+
+        // 3) Preserve Option<...> nullability in blanket Self assoc type resolution
+        val qselfHeader =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.objc2.rc.testobject",
+                projectNamespace = "io.github.kotlinmania.objc2",
+                crateBlanketSelfAssocTraits = setOf("ConvertArgument" to "Inner"),
+            )
+        val qselfOut =
+            renderSingleKotlinFile(
+                """
+                pub fn take_err(
+                    err: <Option<&mut *mut RcTestObject> as ConvertArgument>::__Inner,
+                ) {
+                    if let Some(p) = err {
+                        let _ = p;
+                    }
+                }
+                pub struct RcTestObject;
+                """.trimIndent(),
+                qselfHeader,
+            ).text
+        assertContains(qselfOut, "err: RustMutableReference<MutPtr>?")
+
+        // 4) No redundant .toDouble() on decimal f64 literals
+        val floatLitOut =
+            renderSingleKotlinFile(
+                """
+                #[test]
+                fn test_send_message_nil() {
+                    let result: f64 = 0.0;
+                    assert_eq!(result, 0.0);
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.objc2.runtime.messagereceiver",
+                    projectNamespace = "io.github.kotlinmania.objc2",
+                ),
+            ).text
+        assertContains(floatLitOut, "check(result == 0.0)")
+        assertFalse(floatLitOut.contains("0.0.toDouble()"), "Unexpected redundant `.toDouble()`:\n$floatLitOut")
+    }
 }
