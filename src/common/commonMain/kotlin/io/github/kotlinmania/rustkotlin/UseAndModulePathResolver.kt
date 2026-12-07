@@ -2344,7 +2344,7 @@ private class UseItemImportEmitter(
             if (isPubGlob && !shouldKeepPubWildcard(root, importPkg, bodyTokensForPubUseFilter)) {
                 continue
             }
-            if (shouldFilterUnusedLeaf(item, localBoundIdent) &&
+            if (shouldFilterUnusedLeaf(item, root, localBoundIdent) &&
                 bodyTokensForPubUseFilter != null &&
                 localBoundIdent != "*" &&
                 !bodyTokensForPubUseFilter.hasIdent(localBoundIdent)
@@ -2387,13 +2387,30 @@ private class UseItemImportEmitter(
         return symbolsInPkg.isEmpty() || symbolsInPkg.any(bodyTokensForPubUseFilter::hasIdent)
     }
 
-    private fun shouldFilterUnusedLeaf(item: Item.Use, localBoundIdent: String): Boolean =
-        item.vis is Visibility.Public ||
-            TranslationSession.sharedModuleFile != null ||
+    private fun shouldFilterUnusedLeaf(
+        item: Item.Use,
+        root: String?,
+        localBoundIdent: String,
+    ): Boolean {
+        val isOwnScopeUse =
+            TranslationSession.sharedModuleFile == null ||
+                (headerContext.testClassName != null && item !in emitter.file.items)
+        val isPrivateExternalCrateImport =
+            item.vis !is Visibility.Public &&
+                !headerContext.isModuleRootSource &&
+                isOwnScopeUse &&
+                root != null &&
+                root !in STDLIB_CRATE_ROOTS &&
+                root != "crate" &&
+                root != "self" &&
+                root != "super" &&
+                root !in headerContext.selfCrateAliases
+        return item.vis is Visibility.Public ||
             headerContext.isModuleRootSource ||
-            headerContext.isBatchCrateOutput ||
+            ((TranslationSession.sharedModuleFile != null || headerContext.isBatchCrateOutput) && !isPrivateExternalCrateImport) ||
             localBoundIdent in emitter.witnessedSuppressedTraitNames ||
             localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
+    }
 
     companion object {
         private val FILE_OR_DIR_NAMES = wordSet("FILE DIR")

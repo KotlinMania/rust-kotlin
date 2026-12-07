@@ -1402,7 +1402,16 @@ internal class TomlTokenLineView(
     fun sectionHeaderSegments(): List<String>? {
         if (significant.size < 3) return null
         if (significant.first() !is TomlLexToken.LBracket || significant.last() !is TomlLexToken.RBracket) return null
-        val middle = significant.subList(1, significant.size - 1)
+        val isArrayOfTables =
+            significant.size >= 5 &&
+                significant[1] is TomlLexToken.LBracket &&
+                significant[significant.lastIndex - 1] is TomlLexToken.RBracket
+        val middle =
+            if (isArrayOfTables) {
+                significant.subList(2, significant.size - 2)
+            } else {
+                significant.subList(1, significant.size - 1)
+            }
         val out = mutableListOf<String>()
         for ((idx, tok) in middle.withIndex()) {
             if (idx % 2 == 0) {

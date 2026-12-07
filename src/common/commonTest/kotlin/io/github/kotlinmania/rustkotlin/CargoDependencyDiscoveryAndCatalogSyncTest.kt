@@ -61,12 +61,18 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
 
             [target.'cfg(unix)'.dependencies]
             libc = "0.2"
+
+            [[bench]]
+            name = "layout"
+            harness = false
             """.trimIndent()
 
         val manifest = parseCargoTomlManifest(cargoToml)
         assertEquals("demo-crate", manifest.packageName)
         assertEquals(listOf("sub_a", "sub_b"), manifest.workspaceMemberPaths)
         val byAlias = manifest.dependencies.associateBy { it.rustAlias }
+        assertFalse("name" in byAlias, "[[bench]] name must not be parsed as a dependency: $byAlias")
+        assertFalse("harness" in byAlias, "[[bench]] harness must not be parsed as a dependency: $byAlias")
         assertEquals("libm", byAlias.getValue("libm").packageName)
         assertEquals(CargoDepSection.MAIN, byAlias.getValue("libm").section)
         assertEquals("owned_ttf_parser", byAlias.getValue("ttfp").packageName)
@@ -101,6 +107,15 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 project.version=0.2.16
                 project.namespace=io.github.kotlinmania.libm
                 """.trimIndent(),
+            )
+            writeFile(
+                KmPath(wsRoot, "hmac-kotlin/gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=hmac-kotlin
+                project.version=0.1.0
+                project.namespace=io.github.kotlinmania.hmac
+                """.trimIndent() + "\n",
             )
             writeFile(
                 KmPath(wsRoot, "blake3-kotlin/gradle.properties"),
@@ -278,6 +293,15 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 """.trimIndent() + "\n",
             )
             writeFile(
+                KmPath(wsRoot, "hmac-kotlin/gradle.properties"),
+                """
+                project.group=io.github.kotlinmania
+                project.name=hmac-kotlin
+                project.version=0.1.0
+                project.namespace=io.github.kotlinmania.hmac
+                """.trimIndent() + "\n",
+            )
+            writeFile(
                 KmPath(wsRoot, "blake3-kotlin/gradle.properties"),
                 """
                 project.group=io.github.kotlinmania
@@ -339,6 +363,7 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
 
                 [dev-dependencies]
                 blake3 = "1.5"
+                hmac = "0.12"
                 """.trimIndent() + "\n",
             )
             writeFile(
@@ -348,6 +373,23 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
 
                 pub fn floor_and_collect(x: f32, _f: &Face) -> Vec<f32> {
                     vec![libm::floorf(x)]
+                }
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(demoRepo, "tmp/demo/src/traits.rs"),
+                """
+                #[cfg(feature = "traits-preview")]
+                pub fn trait_stub() -> usize { 0 }
+
+                #[cfg(all(test, feature = "traits-preview"))]
+                mod test {
+                    use hmac::SimpleHmac;
+
+                    #[test]
+                    fn test_hmac_feature_suite() {
+                        let _ = SimpleHmac::new();
+                    }
                 }
                 """.trimIndent() + "\n",
             )
@@ -392,7 +434,14 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             val testBundle = updatedToml.substringAfter("demo-commonTest = [").substringBefore("]")
             assertContains(mainBundle, "\"libm-kotlin\"")
             assertContains(mainBundle, "\"rust-lang-kotlin\"")
+            assertFalse(mainBundle.contains("\"hmac-kotlin\""), "Feature test-only dep must not pollute commonMain:\n$updatedToml")
             assertContains(testBundle, "\"blake3-kotlin\"")
+            assertContains(testBundle, "\"hmac-kotlin\"")
+            val depsReport = reports.firstOrNull { it.startsWith("deps [") }.orEmpty()
+            assertFalse(
+                depsReport.substringBefore(" -> ").contains("demo-kotlin"),
+                "Self-artifact must not appear in deps summary: $depsReport",
+            )
             assertTrue(
                 reports.any { "unseeded Cargo dependency 'owned_ttf_parser'" in it },
                 "Expected explicit diagnostic for unseeded owned_ttf_parser in:\n${reports.joinToString("\n")}",
@@ -490,5 +539,35 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             crateIoKt.contains("import io.github.kotlinmania.io.copyWide"),
             "Same-crate io::copy_wide must not resolve as external io.github.kotlinmania.io:\n$crateIoKt",
         )
+
+        val inlineCfgTestTraitUseSource =
+            """
+            pub struct DemoHasher;
+
+            #[cfg(test)]
+            mod test {
+                use digest::array::AsArrayMut;
+
+                #[test]
+                fn test_trait_ext() {
+                    let mut out = [0u8; 4];
+                    let _r = out.as_array_mut();
+                }
+            }
+            """.trimIndent()
+        val inlineTestKt =
+            renderInlineRustTests(
+                inlineCfgTestTraitUseSource,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.blake3.traits",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.blake3",
+                    isBatchCrateOutput = true,
+                    testClassName = "TraitsInlineTests",
+                    portLintDirective = "none",
+                ),
+            )?.text
+        assertTrue(inlineTestKt != null, "Expected inline test translation")
+        assertContains(inlineTestKt, "import io.github.kotlinmania.digest.array.AsArrayMut")
     }
 }

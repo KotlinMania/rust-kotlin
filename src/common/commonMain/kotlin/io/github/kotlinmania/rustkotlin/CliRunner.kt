@@ -804,16 +804,13 @@ private class CliArtifactWriter(
     }
 
     private fun isTestSourceKotlinPath(path: String): Boolean {
-        val norm = path.replace('\\', '/')
-        return "/commonTest/" in norm ||
-            "/jvmTest/" in norm ||
-            "/macosTest/" in norm ||
-            "/androidTest/" in norm ||
-            "/jsTest/" in norm ||
-            "/nativeTest/" in norm ||
-            "/posixTest/" in norm ||
-            norm.startsWith("src/common/commonTest/") ||
-            norm.startsWith("src/commonTest/")
+        val segs = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        for (idx in 0 until segs.lastIndex) {
+            if (segs[idx + 1] == "kotlin" && segs[idx].endsWith("Test")) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun resolveRustLangArtifact(): DiscoveredKotlinCrateArtifact {
@@ -1053,9 +1050,14 @@ private class CliArtifactWriter(
                     writeToml = { writeForce(catalogPath, it) },
                 )
             if (updated && !parsed.quiet) {
+                val cleanProjNs = projectNamespace?.trim()?.removeSuffix(".")
+                val existingProps = readExistingOrNull(propsPath)
                 val syncedNames =
                     (mainArts + testArts)
-                        .map { it.artifact }
+                        .filterNot { art ->
+                            (cleanProjNs != null && (art.namespace == cleanProjNs || cleanProjNs.startsWith("${art.namespace}."))) ||
+                                (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+                        }.map { it.artifact }
                         .distinct()
                         .sorted()
                         .joinToString(", ")
