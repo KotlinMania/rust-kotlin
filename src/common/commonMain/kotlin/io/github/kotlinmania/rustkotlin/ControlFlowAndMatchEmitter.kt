@@ -253,7 +253,7 @@ internal abstract class MatchPatternTraversal(
         }
         val patType = qualifiedVariantType(path, subjectText)
         if (emitter.lookupEnumVariantTypeArity(patType) > 0) {
-            val target = emitter.starProjectedVariantIsType(patType, bareForWhenBranch = !includeSubjectReceiver)
+            val target = emitter.starProjectedVariantIsType(patType)
             return if (includeSubjectReceiver) "$subjectText is $target" else "is $target"
         }
         val exprText = emitter.renderPathAsExpression(path, selfTypeName, asCallee = asCallee)
@@ -574,7 +574,7 @@ internal class SubjectMatchConditionEmitter(
                         if (emitter.plainTupleStructPatternArity(variantType) != null) {
                             "else"
                         } else {
-                            "is ${emitter.starProjectedVariantIsType(variantType, bareForWhenBranch = true)}"
+                            "is ${emitter.starProjectedVariantIsType(variantType)}"
                         }
                     }
                 }
@@ -584,7 +584,7 @@ internal class SubjectMatchConditionEmitter(
                 if (emitter.isPlainStructPattern(pat, variantType)) {
                     "else"
                 } else {
-                    "is ${emitter.starProjectedVariantIsType(variantType, bareForWhenBranch = true)}"
+                    "is ${emitter.starProjectedVariantIsType(variantType)}"
                 }
             }
             is Pat.Reference -> renderSubjectArm(pat.pat, subjectText, indent, isLastArm)
@@ -612,7 +612,7 @@ internal class SubjectMatchConditionEmitter(
             raw.first().isUpperCase() -> {
                 val ktVar = emitter.qualifyShadowedPatternVariantType(rustTypeIdentToKotlin(raw), subjectText, selfTypeName)
                 if (emitter.isGenericUnitEnumVariant(ktVar)) {
-                    "is ${emitter.starProjectedVariantIsType(ktVar, bareForWhenBranch = true)}"
+                    "is ${emitter.starProjectedVariantIsType(ktVar)}"
                 } else {
                     ktVar
                 }
@@ -3335,14 +3335,10 @@ internal fun KotlinJ2KEmitter.isGenericUnitEnumVariant(variantType: String): Boo
         (variantType in headerContext.externalUnitEnumVariants && (headerContext.externalEnumVariantTypeArity[variantType] ?: 0) > 0)
 }
 
-internal fun KotlinJ2KEmitter.starProjectedVariantIsType(
-    variantType: String,
-    bareForWhenBranch: Boolean = false,
-): String {
+internal fun KotlinJ2KEmitter.starProjectedVariantIsType(variantType: String): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
-    if (bareForWhenBranch) return parsed.headPath
-    return parsed.withStarProjection(lookupEnumVariantTypeArity(variantType))
+    return parsed.headPath
 }
 
 internal fun KotlinJ2KEmitter.parameterizedVariantCastType(

@@ -1588,14 +1588,17 @@ private class CrossModulePathTargetResolver(
                 return null
             }
         }
-        if (rawSegStrings.size == 2 && !isKnownExternalCrateRoot(firstRaw)) {
-            if (!inTypePosition) return null
+        val firstModKtForInline = rustModuleIdentToKotlin(firstRaw)
+        val isExplicitConfiguredExternal =
+            firstRaw in headerContext.crateNamespaces ||
+                firstModKtForInline in headerContext.crateNamespaces ||
+                firstRaw in STDLIB_CRATE_ROOTS
+        if (rawSegStrings.size == 2 && inTypePosition && !isExplicitConfiguredExternal) {
             val nsPrefix = emitter.currentNamespacePrefix()
             val leafKt = mapImportLeafIdent(rawSegStrings[1], forceTypeLeaf = true)
-            val firstModKt = rustModuleIdentToKotlin(firstRaw)
             val inlineSubpkgs =
                 headerContext.crateFlattenedInlineModules.entries
-                    .filter { (k, _) -> k == firstModKt || k.endsWith(".$firstModKt") }
+                    .filter { (k, _) -> k == firstModKtForInline || k.endsWith(".$firstModKtForInline") }
                     .map { it.value }
                     .toSet()
             val symSubpkgs = headerContext.crateSymbolSubpackages[leafKt].orEmpty()
@@ -1605,6 +1608,9 @@ private class CrossModulePathTargetResolver(
             if (nsPrefix != null && matchedSubpkg != null) {
                 return qualifyInCrate(nsPrefix, matchedSubpkg, leafKt) to emptyList()
             }
+        }
+        if (!inTypePosition && rawSegStrings.size == 2 && !isKnownExternalCrateRoot(firstRaw)) {
+            return null
         }
         val midSegs = rawSegStrings.drop(1).dropLast(1)
         if (midSegs.all { it.removePrefix("r#").firstOrNull()?.isLowerCase() == true }) {

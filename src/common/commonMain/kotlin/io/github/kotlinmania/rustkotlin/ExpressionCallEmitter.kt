@@ -407,20 +407,32 @@ internal class CallLoweringContext(
                 ?.isUpperCase() == true
         ) {
             val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.')
+            val rawPathOwner =
+                plainFuncPath.path.segments
+                    .toList()
+                    .dropLast(1)
+                    .lastOrNull()
+                    ?.cleanIdent()
+                    ?.takeIf { it.firstOrNull()?.isUpperCase() == true }
+                    ?.let(::rustTypeIdentToKotlin)
             val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerSimple)
             val rawCallMethod = plainFuncPath.path.lastCleanIdent()
             if (rawCallMethod != null && canonicalOwner !in setOf("Option", "Result", "ControlFlow", "Vec", "Box", "NonNull", "MaybeUninit", "ManuallyDrop", "PhantomData")) {
+                val candidateOwners = listOfNotNull(rawPathOwner, ownerSimple, canonicalOwner).distinct()
                 val targetPair: Pair<Signature, Generics?>? =
-                    (
-                        emitter.sameFileUniqueImplMethod(ownerSimple, rawCallMethod)
-                            ?: emitter.sameFileUniqueImplMethod(canonicalOwner, rawCallMethod)
-                    )?.takeIf { !it.first.sig.hasSelfReceiver() }
-                        ?.let { it.first.sig to it.second }
-                        ?: (
-                            CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerSimple, rawCallMethod)
-                                ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, canonicalOwner, rawCallMethod)
-                        )?.takeIf { !it.first.hasSelfReceiver() }
-                            ?.let { it.first to it.third }
+                    candidateOwners
+                        .firstNotNullOfOrNull { owner ->
+                            emitter
+                                .sameFileUniqueImplMethod(owner, rawCallMethod)
+                                ?.takeIf { !it.first.sig.hasSelfReceiver() }
+                                ?.let { it.first.sig to it.second }
+                        }
+                        ?: candidateOwners.firstNotNullOfOrNull { owner ->
+                            CrateFnAstRegistry
+                                .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, owner, rawCallMethod)
+                                ?.takeIf { !it.first.hasSelfReceiver() }
+                                ?.let { it.first to it.third }
+                        }
                 if (targetPair != null) {
                     val (calleeSig, calleeOwnerGen) = targetPair
                     val combinedRawParams = calleeOwnerGen?.params?.toList().orEmpty() + calleeSig.generics.params.toList()

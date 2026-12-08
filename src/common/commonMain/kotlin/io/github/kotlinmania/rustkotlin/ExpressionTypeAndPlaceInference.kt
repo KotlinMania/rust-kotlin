@@ -1680,9 +1680,13 @@ private class ExprTypeInferenceEngine(
                             .filterIsInstance<GenericParam.TypeParam>()
                             .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
                     val retSyn = extractReturnSynType(crateMethod.first.output)
+                    val unwrappedRetSyn =
+                        retSyn?.let { raw ->
+                            val u = unwrapSynType(raw)
+                            if (u is SynType.Reference) unwrapSynType(u.elem) else u
+                        }
                     val retSimple =
-                        retSyn
-                            ?.let { unwrapSynType(it) as? SynType.Path }
+                        (unwrappedRetSyn as? SynType.Path)
                             ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
                             ?.path
                             ?.lastKotlinTypeName()

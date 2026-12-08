@@ -1021,6 +1021,6 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(optKt, ".also { map.root = it }")
         assertContains(optKt, "map.root!!")
-        assertContains(optKt, "is ForceResult.Internal<*, *>")
+        assertContains(optKt, "is ForceResult.Internal")
     }
 }
