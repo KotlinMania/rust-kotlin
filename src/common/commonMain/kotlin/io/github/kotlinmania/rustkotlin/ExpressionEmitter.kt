@@ -552,6 +552,13 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val halfOpenRangeElemTy = expectedRangeParsed?.singleArgOf("Range")
             val exprStart = expr.start
             val exprEnd = expr.end
+            if (exprStart == null && exprEnd == null && currentExpectedParseTargetType?.trim() == "RangeFull") {
+                if ("RangeFull" !in inspector.declaredTypeNames) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeFull")
+                }
+                return "RangeFull()"
+            }
             if (expr.limits is RangeLimits.Closed &&
                 elemTy != null &&
                 exprStart != null &&

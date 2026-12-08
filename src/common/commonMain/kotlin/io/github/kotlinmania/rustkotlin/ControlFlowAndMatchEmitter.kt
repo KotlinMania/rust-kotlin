@@ -1540,7 +1540,6 @@ internal class MatchArmBindingExtractor(
                 nonWild.isNotEmpty() &&
                 emitter.lookupEnumVariantTypeArity(variantType) > 0 &&
                 '.' in subjectText &&
-                castHasUnresolvedArg &&
                 checkedBooleanCond != null &&
                 !checkedBooleanCond.contains(" || ") &&
                 checkedBooleanCond.contains("$subjectText is $isVariantType")

@@ -2420,6 +2420,27 @@ private class ExprPathResolutionEmitter(
         }
         val firstWitnessKey = if (firstRaw == "Self" && selfBase != null) selfBase else firstKtType
         emitter.currentTypeParamWitnessCalls[firstWitnessKey to cleanSecond]?.let { return it }
+        if (!asCallee &&
+            firstKtType in emitter.activeTypeParamNames &&
+            secondSeg.arguments is PathArguments.None &&
+            cleanSecond.firstOrNull()?.isLowerCase() == true
+        ) {
+            val ktMethod = rustMethodIdentToKotlin(cleanSecond)
+            val hasNominalZeroArgMethod =
+                emitter.currentTypeParamTraitBounds[firstKtType].orEmpty().any { tr ->
+                    !emitter.isNonNominalOnlyTrait(tr) &&
+                        emitter.lookupDeclaredTraitAst(tr)?.items?.any { tItem ->
+                            tItem is TraitItem.Fn &&
+                                !traitItemHasDocOnlyCfg(tItem) &&
+                                tItem.sig.hasSelfReceiver() &&
+                                tItem.sig.inputs.none { it is FnArg.Typed } &&
+                                tItem.sig.cleanFnName() == cleanSecond
+                        } == true
+                }
+            if (hasNominalZeroArgMethod) {
+                return "{ it.$ktMethod() }"
+            }
+        }
         if (firstRaw == "Self" &&
             emitter.inTraitDefaultMethodBody &&
             secondSeg.arguments is PathArguments.None &&

@@ -1370,4 +1370,137 @@ class BTreeBatchTranslationTest {
         assertContains(nodeKt, "n.toInt()")
         assertContains(nodeKt, "error(\"unreachable\")")
     }
+
+    @Test
+    fun wave11ClonedByRefSizedTryFoldBlanketIsSetValReplaceClosureAndRangeFullLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val cloneAndByRefRs =
+            """
+            pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+            pub struct NeverShortCircuit<T>(pub T);
+            impl<T> NeverShortCircuit<T> {
+                pub fn wrap_mut_2<A, B>(mut f: impl FnMut(A, B) -> T) -> impl FnMut(A, B) -> Self {
+                    move |a, b| NeverShortCircuit(f(a, b))
+                }
+                pub fn from_output(x: T) -> Self { NeverShortCircuit(x) }
+                pub fn from_residual(_x: NeverShortCircuit<!>) -> Self { loop {} }
+            }
+            pub trait Clone { fn clone(&self) -> Self; }
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+                fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+            }
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    try { accum }
+                }
+            }
+            pub struct Cloned<I> { pub it: I }
+            impl<'a, I, T: 'a> Cloned<I> where I: Iterator<Item = &'a T>, T: Clone {
+                pub fn clone_map(&mut self) -> Option<T> {
+                    self.it.next().map(T::clone)
+                }
+            }
+            pub struct ByRefSized<'a, I>(pub &'a mut I);
+            impl<I: Iterator> Iterator for ByRefSized<'_, I> {
+                type Item = I::Item;
+                fn next(&mut self) -> Option<Self::Item> { I::next(self.0) }
+                fn try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    I::try_fold(self.0, init, f)
+                }
+                fn fold<B, F>(self, init: B, f: F) -> B
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> B,
+                {
+                    I::try_fold(self.0, init, NeverShortCircuit::wrap_mut_2(f)).0
+                }
+            }
+            """.trimIndent()
+        val iterKt =
+            renderSingleKotlinFile(
+                cloneAndByRefRs,
+                FileHeaderContext(
+                    packageName = "$coreNs.adapters",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(iterKt, "?.let({ it.clone() })")
+        assertContains(iterKt, "this.value.tryFold(init, f, fromOutputRFn, fromResidualRFn)")
+        assertContains(iterKt, "NeverShortCircuit.fromResidual(wArg0) }).value")
+
+        val btreeWave11Files =
+            listOf(
+                "set_val.rs" to
+                    """
+                    pub trait IsSetVal { fn is_set_val() -> bool; }
+                    impl<V> IsSetVal for V {
+                        default fn is_set_val() -> bool { false }
+                    }
+                    """.trimIndent(),
+                "mem.rs" to
+                    """
+                    pub fn replace<T, R>(v: &mut T, change: impl FnOnce(T) -> (T, R)) -> R {
+                        let (nv, r) = change(unsafe { core::ptr::read(v) });
+                        let _ = nv;
+                        r
+                    }
+                    """.trimIndent(),
+                "nav.rs" to
+                    """
+                    use super::set_val::IsSetVal;
+                    use super::mem::replace;
+                    use core::ops::RangeBounds;
+                    pub struct Edge { pub x: i32 }
+                    impl Edge {
+                        pub fn next_opt(self) -> Option<(Self, i32)> { Some((self, 1)) }
+                        pub fn step(&mut self) -> i32 {
+                            replace(self, |e| e.next_opt().unwrap())
+                        }
+                        pub fn check_set<V>(&self) -> bool { V::is_set_val() }
+                        pub fn extract<R: RangeBounds<i32>>(&self, _r: R) {}
+                        pub fn retain_all(&self) { self.extract(..); }
+                    }
+                    """.trimIndent(),
+            )
+        val meta = buildCrateRawAbiMetadataFromSources(btreeWave11Files, splitModuleRoots = true)
+        val navKt =
+            renderSingleKotlinFile(
+                btreeWave11Files.last().second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.nav",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+        assertContains(navKt, "e.nextOpt()!!")
+        assertContains(navKt, "isSetValVFn: () -> Boolean = { isSetValV<V>() }")
+        assertContains(navKt, "this.extract(RangeFull())")
+    }
 }

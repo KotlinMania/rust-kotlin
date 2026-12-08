@@ -1188,6 +1188,33 @@ internal class CallLoweringContext(
             formalTypeParamNames
                 .zip(explicitTypeArgsRendered)
                 .toMap()
+                .toMutableMap()
+        if (explicitSubstitutions.size < formalTypeParamNames.size) {
+            val formalSet = formalTypeParamNames.toSet()
+            val typedInputs = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
+            for ((otherIdx, otherInput) in typedInputs.withIndex()) {
+                if (otherIdx == argIdx || otherIdx >= rawArgs.size) continue
+                val otherUnwrapped =
+                    unwrapSynType(otherInput.patType.ty).let { u ->
+                        if (u is SynType.Reference) unwrapSynType(u.elem) else u
+                    }
+                val otherTp =
+                    (otherUnwrapped as? SynType.Path)
+                        ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                        ?.path
+                        ?.lastKotlinTypeName()
+                if (otherTp != null && otherTp in formalSet && otherTp !in explicitSubstitutions) {
+                    val inferredArg =
+                        emitter
+                            .inferExprRenderedType(rawArgs[otherIdx], selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    if (!inferredArg.isNullOrEmpty() && inferredArg !in setOf("Any", "Any?", "*")) {
+                        explicitSubstitutions[otherTp] = inferredArg
+                    }
+                }
+            }
+        }
         return emitter.extractClosureExpectedParamAndReturnTypes(
             sig = sig,
             paramIndex = argIdx,
@@ -3053,20 +3080,33 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
         targetBase !in setOf("Any", "RustAny", "Unit", "Nothing") &&
         targetBase !in activeTypeParamNames
     ) {
+        val isQualifiedTarget = parsedTarget != null && '.' in parsedTarget.headPath
         val companionDefaultTarget =
-            sameFileUniqueImplMethod(targetBase, "default")
-                ?.takeIf {
-                    !it.first.sig.hasSelfReceiver() &&
-                        it.first.sig.inputs
-                            .isEmpty()
-                }?.let { Triple(it.first.sig, it.first.block, it.second) }
+            (
+                if (!isQualifiedTarget) {
+                    sameFileUniqueImplMethod(targetBase, "default")
+                        ?.takeIf {
+                            !it.first.sig.hasSelfReceiver() &&
+                                it.first.sig.inputs
+                                    .isEmpty()
+                        }?.let { Triple(it.first.sig, it.first.block, it.second) }
+                } else {
+                    null
+                }
+            )
                 ?: CrateFnAstRegistry
                     .lookupMethod(headerContext.crateFnAstRegistryKey, targetBase, "default")
                     ?.takeIf { !it.first.hasSelfReceiver() && it.first.inputs.isEmpty() }
         if (companionDefaultTarget != null && parsedTarget != null) {
             val explicitTypeSyns = parsedTarget.typeArgs.mapNotNull(::renderedKotlinTypeToSynType)
+            val implTpCount =
+                companionDefaultTarget.third.params
+                    .toList()
+                    .count { it is GenericParam.TypeParam }
             val witnessArgs =
-                if (explicitTypeSyns.size == parsedTarget.typeArgs.size) {
+                if (explicitTypeSyns.size == parsedTarget.typeArgs.size &&
+                    (implTpCount == 0 || implTpCount == explicitTypeSyns.size)
+                ) {
                     val combinedSig =
                         companionDefaultTarget.first.copy(
                             generics = mergeGenerics(companionDefaultTarget.third, companionDefaultTarget.first.generics),
@@ -3079,6 +3119,12 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
                         selfTypeName = targetBase,
                         expectedReturnRenderedType = targetTy,
                     )
+                } else if (isQualifiedTarget) {
+                    val allocDefaultWitness =
+                        parsedTarget.typeArgs.lastOrNull()?.trim()?.let { lastArg ->
+                            currentTypeParamWitnessCalls[lastArg to "default"]
+                        }
+                    listOfNotNull(allocDefaultWitness)
                 } else {
                     emptyList()
                 }

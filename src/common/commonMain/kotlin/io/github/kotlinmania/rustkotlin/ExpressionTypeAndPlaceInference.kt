@@ -1231,6 +1231,18 @@ private class ExprTypeInferenceEngine(
             return null
         }
         val fnPath = anyFnPath ?: return null
+        if (fnPath.qself == null && expr.args.len() >= 2) {
+            val lastCallRaw = fnPath.path.lastCleanIdent()
+            if (lastCallRaw in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold")) {
+                val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
+                val wrapSegs = (lastArg?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
+                if (wrapSegs != null &&
+                    wrapSegs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
+                ) {
+                    return "NeverShortCircuit<Any>"
+                }
+            }
+        }
         emitter.resolveLocalDeriveDefaultStructCall(fnPath, expr.args.len())?.let { (ownerKt, _) ->
             return ownerKt
         }
@@ -1789,6 +1801,46 @@ private class ExprTypeInferenceEngine(
                         val tpIdx = formalTps.indexOf(retSimple)
                         if (tpIdx >= 0) {
                             return recvParsed.typeArgs[tpIdx].trim()
+                        }
+                    } else if (retSyn != null && formalTps.isNotEmpty()) {
+                        val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim().orEmpty()
+                        val renderedRet = emitter.renderType(retSyn, cleanRecv.ifEmpty { null })
+                        val formalSet = formalTps.toSet()
+                        val subst = linkedMapOf<String, String>()
+                        if (formalTps.size == recvParsed.typeArgs.size) {
+                            formalTps.zip(recvParsed.typeArgs).forEach { (f, a) ->
+                                val cleanA = a.trim()
+                                if (cleanA.isNotEmpty() && cleanA != "*") subst[f] = cleanA
+                            }
+                        } else if (cleanRecv.isNotEmpty()) {
+                            val matchTemplates =
+                                buildList {
+                                    add(renderedRet)
+                                    emitter.resolveEnclosingResultTypeArguments(renderedRet)?.let { (okTy, errTy) ->
+                                        add(okTy)
+                                        add(errTy)
+                                    }
+                                }
+                            for (tpl in matchTemplates) {
+                                if (tpl.simpleKotlinTypeName() == recvParsed.simpleName) {
+                                    emitter.extractExpectedTypeParamBindings(
+                                        templateTy = tpl,
+                                        expectedTy = cleanRecv,
+                                        calleeTypeParams = formalSet,
+                                        out = subst,
+                                    )
+                                }
+                            }
+                        }
+                        if (subst.isNotEmpty()) {
+                            val substituted = substituteTypeParamsLexical(renderedRet, subst)
+                            val remainingUnbound =
+                                KotlinTokenWalker(substituted)
+                                    .collectFilteredIdentifiers()
+                                    .any { it in formalSet && it !in emitter.activeTypeParamNames && it !in subst }
+                            if (!remainingUnbound && substituted.isNotEmpty() && substituted !in setOf("Any", "Any?", "*")) {
+                                return substituted
+                            }
                         }
                     }
                 }

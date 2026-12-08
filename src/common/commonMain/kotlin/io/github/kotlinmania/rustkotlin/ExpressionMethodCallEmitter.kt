@@ -922,11 +922,26 @@ private class MethodCallLoweringContext(
                             } else {
                                 null
                             }
+                        val expectsRangeBoundsParam =
+                            emitter.unwrapParenOrGroupExpr(argExpr).let { u -> u is Expr.Range && u.start == null && u.end == null } &&
+                                methodSig != null &&
+                                sigSimpleTy != null &&
+                                (
+                                    sigSimpleTy.headKotlinTypePath() == "RangeBounds" ||
+                                        emitter
+                                            .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                            .filterIsInstance<TypeParamBound.Trait>()
+                                            .any { it.path.lastKotlinTypeName() == "RangeBounds" }
+                                )
                         val concreteParseTarget =
-                            sigSimpleTy?.takeIf {
-                                it !in setOf("Any", "Any?") &&
-                                    '*' !in it &&
-                                    it !in emitter.activeTypeParamNames
+                            if (expectsRangeBoundsParam) {
+                                "RangeFull"
+                            } else {
+                                sigSimpleTy?.takeIf {
+                                    it !in setOf("Any", "Any?") &&
+                                        '*' !in it &&
+                                        it !in emitter.activeTypeParamNames
+                                }
                             }
                         val renderedArg =
                             if (expectsAtomicArg) {

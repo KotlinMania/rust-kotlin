@@ -504,7 +504,7 @@ class BatchTransliterationDefectsTest {
             ).text
         assertContains(helperKt, "as Helper.BitField<E1>")
         assertContains(helperKt, "as Helper.BitField<E2>")
-        assertContains(helperKt, "as Helper.Indirection<E1>")
-        assertContains(helperKt, "as Helper.Indirection<E2>")
+        assertContains(helperKt, "is Helper.Indirection")
+        assertFalse(helperKt.contains("as Helper.Indirection<*>"))
     }
 }

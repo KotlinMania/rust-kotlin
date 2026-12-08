@@ -1897,15 +1897,21 @@ private class TypeParamWitnessAnalyzer(
                     callArgs: List<Expr>,
                 ) {
                     val target =
-                        emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethod)
-                            ?: ownerSimple
-                                ?.takeIf { it in boundsByTp }
-                                ?.let { tp ->
-                                    boundsByTp[tp].orEmpty().firstNotNullOfOrNull { tr ->
-                                        emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
-                                            ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
+                        if (ownerSimple != null && ownerSimple in boundsByTp) {
+                            boundsByTp[ownerSimple].orEmpty().firstNotNullOfOrNull { tr ->
+                                emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
+                            }
+                        } else {
+                            emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethod)
+                                ?: ownerSimple
+                                    ?.takeIf { it in boundsByTp }
+                                    ?.let { tp ->
+                                        boundsByTp[tp].orEmpty().firstNotNullOfOrNull { tr ->
+                                            emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
+                                                ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
+                                        }
                                     }
-                                }
+                        }
                             ?: ownerSimple?.let { owner ->
                                 CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, owner, rawMethod)
                                     ?: CrateFnAstRegistry.lookupMethod(
@@ -2093,7 +2099,13 @@ private class TypeParamWitnessAnalyzer(
                                     rustTypeIdentToKotlin(penultClean)
                                 }
                             val methodTarget =
-                                emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, lastSeg.cleanIdent())
+                                if (ownerSimple != null && ownerSimple in boundsByTp) {
+                                    boundsByTp[ownerSimple].orEmpty().firstNotNullOfOrNull { tr ->
+                                        emitter.crossFileTraitMethodWitnessTarget(tr, lastSeg.cleanIdent())
+                                    }
+                                } else {
+                                    emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, lastSeg.cleanIdent())
+                                }
                             if (methodTarget != null) {
                                 val isUfcsTraitCall =
                                     methodTarget.first.inputs.firstOrNull() is FnArg.Receiver &&

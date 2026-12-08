@@ -3266,6 +3266,30 @@ private class CrateAbiSessionScanner(
                                                 )
                                         }
                                     }
+                                } else {
+                                    for (m in item.items) {
+                                        if (m !is ImplItem.Fn || implItemHasDocOnlyCfg(m)) continue
+                                        if (m.sig.hasSelfReceiver()) continue
+                                        val ktFn = rustFunctionIdentToKotlin(m.sig.ident.toString())
+                                        val helperBase =
+                                            if (blanketTraitKt.equals(ktFn, ignoreCase = true)) {
+                                                ktFn
+                                            } else {
+                                                "${blanketTraitKt.replaceFirstChar { it.lowercase() }}${ktFn.replaceFirstChar { it.uppercase() }}"
+                                            }
+                                        crateBlanketTraitDefaultFns +=
+                                            BlanketTraitDefaultFnSpec(
+                                                traitKt = blanketTraitKt,
+                                                rawFn = m.sig.cleanFnName(),
+                                                ktFn = ktFn,
+                                                helperFnName = "$helperBase$blanketSelfTpKt",
+                                                selfTypeParamKt = blanketSelfTpKt,
+                                                valueArity = m.sig.inputs.count { it is FnArg.Typed },
+                                                sig = rewriteBlanketDefaultTraitFnSig(m.sig, blanketSelfTpKt),
+                                                block = m.block,
+                                                sourceSubpkg = curSubpkg,
+                                            )
+                                    }
                                 }
                                 for (member in item.items) {
                                     if (member is ImplItem.Const && !implItemHasDocOnlyCfg(member)) {
