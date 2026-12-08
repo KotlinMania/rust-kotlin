@@ -1196,9 +1196,45 @@ private class MethodCallLoweringContext(
                                 else -> adapterCoercedArg
                             }
                         val targetCollectionTy = sigSimpleTy ?: concreteParseTarget
+                        val argInferredForRange = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim()
+                        val rangeValueElem = argInferredForRange?.asKotlinRenderedType()?.singleArgOf("Range")
+                        val paramExpectsRangeBoundsElem =
+                            if (rangeValueElem != null && emitter.unwrapParenOrGroupExpr(argExpr) !is Expr.Range) {
+                                sigSimpleTy?.asKotlinRenderedType()?.singleArgOf("RangeBounds")
+                                    ?: methodSig?.let { mSig ->
+                                        sigSimpleTy?.let { tpName ->
+                                            emitter
+                                                .collectBoundsForNamedGenericParam(mSig.generics, tpName, recvOwnerSimple ?: selfTypeName)
+                                                .filterIsInstance<TypeParamBound.Trait>()
+                                                .firstOrNull { it.path.lastKotlinTypeName() == "RangeBounds" }
+                                                ?.path
+                                                ?.segments
+                                                ?.last()
+                                                ?.arguments
+                                                ?.let { it as? PathArguments.AngleBracketed }
+                                                ?.args
+                                                ?.toList()
+                                                ?.filterIsInstance<GenericArgument.TypeArg>()
+                                                ?.firstOrNull()
+                                                ?.let { emitter.renderType(it.type, selfTypeName).trim() }
+                                        }
+                                    }
+                            } else {
+                                null
+                            }
+                        val rangeBoundsAdaptedArg =
+                            if (paramExpectsRangeBoundsElem != null) {
+                                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.RangeBounds")
+                                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.Bound")
+                                val rbTmp = "rbRange${emitter.closureLabelCounter++}"
+                                "($coercedArg).let { $rbTmp -> object : RangeBounds<$paramExpectsRangeBoundsElem> { override fun startBound(): Bound<$paramExpectsRangeBoundsElem> = Bound.Included($rbTmp.start); override fun endBound(): Bound<$paramExpectsRangeBoundsElem> = Bound.Excluded($rbTmp.end) } }"
+                            } else {
+                                coercedArg
+                            }
                         coerceUByteArrayArgToCollection(
-                            renderedArg = coercedArg,
-                            argInferredTy = emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim(),
+                            renderedArg = rangeBoundsAdaptedArg,
+                            argInferredTy = argInferredForRange,
                             targetCollectionTy = targetCollectionTy,
                         )
                     }
@@ -2542,7 +2578,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         emitter.tryResolveStandaloneFromIntoCall(recvRendered, targetTy, ctx.recvAtom)?.let { return it }
                         val matchesExternalFrom =
                             emitter.headerContext.externalCrateFnParamSimpleTypes["$targetSimple.from#1"]?.singleOrNull() == recvSimple ||
-                                emitter.headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple
+                                emitter.headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple ||
+                                (
+                                    targetSimple == "BorrowedBuf" &&
+                                        recvSimple in setOf("MutableList", "BorrowedCursor")
+                                )
                         if (emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
                             (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs ||
                             matchesExternalFrom
@@ -2656,6 +2696,16 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         }
         if (rawMethod == "as_mut_slice" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames) {
             return "${ctx.recvAtom}.asSlice()"
+        }
+        if (rawMethod in setOf("as_mut_slice", "as_slice") &&
+            args.isEmpty() &&
+            ctx.typeArgs.isEmpty() &&
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.let { it.startsWith("MutableList<") && it.endsWith(">") } == true
+        ) {
+            return ctx.receiver
         }
         if (rawMethod in setOf("assume_init_drop", "assume_init_ref", "assume_init_mut") &&
             args.isEmpty() &&
@@ -3024,6 +3074,39 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 val advN = "advN${emitter.closureLabelCounter++}"
                 val advAvail = "advAvail${emitter.closureLabelCounter++}"
                 "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.$removeOp }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
+            }
+        }
+        if (noTypeArgs && rawMethod in setOf("ends_with", "starts_with") && args.size == 1 && emitter.isRenderedRustOwnedString(ctx.inferredRecvTy)) {
+            val ktMethod = if (rawMethod == "ends_with") "endsWith" else "startsWith"
+            return "${ctx.recvAtom}.asStr().$ktMethod(${args[0]})"
+        }
+        if (noTypeArgs &&
+            rawMethod in setOf("read", "read_exact", "read_buf", "read_buf_exact", "read_to_end", "read_to_string", "consume") &&
+            ctx.inferredRecvTy?.removeSuffix("?")?.trim() == "List<UByte>" &&
+            KotlinTokenWalker(receiver.trim()).isSingleSimpleIdentifierOrThis() &&
+            receiver.trim() != "this"
+        ) {
+            val ktMethod = rustMethodIdentToKotlin(rawMethod)
+            val hasSameFileSliceMutPlaceExt =
+                sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                    !itemHasDocOnlyCfg(imp) &&
+                        (unwrapSynType(imp.selfType) as? SynType.Reference)?.let { refTy ->
+                            refTy.mutability == null &&
+                                unwrapSynType(refTy.elem).let { el ->
+                                    el is SynType.Slice && emitter.renderType(el.elem, null) == "UByte"
+                                }
+                        } == true &&
+                        imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                            !implItemHasDocOnlyCfg(fn) &&
+                                fn.sig.hasSelfReceiver() &&
+                                (fn.sig.cleanFnName() == rawMethod || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == ktMethod)
+                        }
+                }
+            if (hasSameFileSliceMutPlaceExt) {
+                val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
+                val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
+                val callArgs = args.joinToString(", ")
+                return "run { val $boxTmp = object { var value: List<UByte> = $receiver }; val $resTmp = $boxTmp::value.$ktMethod($callArgs); $receiver = $boxTmp.value; $resTmp }"
             }
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "__iterator_get_unchecked" && args.size == 1) {
@@ -3527,6 +3610,10 @@ private object PointerAsRefMethodRule : MethodLoweringRule() {
                     val fieldSyn =
                         if (baseOwner != null && fieldName != null) {
                             emitter.inspector.structFieldSynTypesByType[baseOwner]?.get(fieldName)
+                                ?: emitter.scopedAbiKeysForRenderedType(baseOwner).firstNotNullOfOrNull { scopedKey ->
+                                    CrateFnAstRegistry.lookupStructFieldSynType(emitter.headerContext.crateFnAstRegistryKey, scopedKey, fieldName)
+                                }
+                                ?: CrateFnAstRegistry.lookupStructFieldSynType(emitter.headerContext.crateFnAstRegistryKey, baseOwner, fieldName)
                         } else {
                             null
                         }

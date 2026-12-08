@@ -159,6 +159,7 @@ internal data class CrateFnAstSnapshot(
     val inherentStaticMethods: Set<Pair<String, String>> = emptySet(),
     val structGenericsByKtName: Map<String, Generics> = emptyMap(),
     val traitImplAstsByOwnerKt: Map<String, List<Item.Impl>> = emptyMap(),
+    val structFieldSynTypes: Map<Pair<String, String>, SynType> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -190,6 +191,13 @@ internal object CrateFnAstRegistry {
         rawName: String,
     ): Item.Fn? =
         if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    fun lookupStructFieldSynType(
+        key: String?,
+        ownerKt: String,
+        fieldKt: String,
+    ): SynType? =
+        if (key == null) null else registry[key]?.structFieldSynTypes?.get(ownerKt to fieldKt)
 
     fun lookupBorrowedSliceMethods(key: String?, rawName: String): List<BorrowedSliceMethodSpec> =
         if (key == null) emptyList() else registry[key]?.borrowedSliceMethods?.get(rawName).orEmpty()
@@ -895,6 +903,7 @@ private class CrateAbiSessionScanner(
     private val crateImplMethodOverloadCandidates =
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
+    private val crateStructFieldSynTypesCandidates = linkedMapOf<Pair<String, String>, MutableList<SynType>>()
     private val crateTraitImplAstsByOwnerKt = linkedMapOf<String, MutableList<Item.Impl>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
@@ -1020,6 +1029,7 @@ private class CrateAbiSessionScanner(
                         inherentStaticMethods,
                         crateStructGenericsCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                         crateTraitImplAstsByOwnerKt.mapValues { (_, list) -> list.toList() },
+                        crateStructFieldSynTypesCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                     ),
                 )
                 key
@@ -2214,6 +2224,19 @@ private class CrateAbiSessionScanner(
                         ownersBySimple.getOrPut(ktName) { mutableListOf() }.add(meta)
                         if (item is Item.Struct || item is Item.Enum) {
                             crateStructGenericsCandidates.getOrPut(ktName) { mutableListOf() }.add(generics)
+                            if (curSubpkg.isNotEmpty()) {
+                                crateStructGenericsCandidates.getOrPut("$curSubpkg.$ktName") { mutableListOf() }.add(generics)
+                            }
+                        }
+                        if (item is Item.Struct) {
+                            (item.fields as? Fields.Named)?.fields?.named?.toList()?.forEach { f ->
+                                val fRaw = f.ident?.toString() ?: return@forEach
+                                val fKt = rustFieldIdentToKotlin(fRaw)
+                                crateStructFieldSynTypesCandidates.getOrPut(ktName to fKt) { mutableListOf() }.add(f.ty)
+                                if (curSubpkg.isNotEmpty()) {
+                                    crateStructFieldSynTypesCandidates.getOrPut("$curSubpkg.$ktName" to fKt) { mutableListOf() }.add(f.ty)
+                                }
+                            }
                         }
                         fileNominalNames.getOrPut(fileIdx) { linkedSetOf() }.add(ktName)
                         if (item is Item.Enum && generics.params.isEmpty()) {
@@ -2794,7 +2817,9 @@ private class CrateAbiSessionScanner(
                                                 } else {
                                                     ktFn
                                                 }
-                                            recordCompanionExtensionSubpkg(cOwnerKt, effectiveKtFn, curSubpkg, isInstanceMethod = hasRecv)
+                                            if (hasRecv || rawTrait !in setOf("From", "TryFrom", "FromStr", "Default", "FromIterator")) {
+                                                recordCompanionExtensionSubpkg(cOwnerKt, effectiveKtFn, curSubpkg, isInstanceMethod = hasRecv)
+                                            }
                                             if (rawTrait != null && cOwnerKt == "Option") {
                                                 val optSeg =
                                                     (unwrapSynType(item.selfType) as? SynType.Path)
@@ -5163,7 +5188,13 @@ internal class ExternalKotlinSymbolWalker(
                 normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
                     normalizedTy in setOf("ConstPtr", "MutPtr") ||
                     ((normalizedTy.startsWith("List<") || normalizedTy.startsWith("MutableList<")) && normalizedTy.endsWith(">")) ||
-                    normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds")
+                    normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds") ||
+                    (
+                        paramKey.endsWith(".from") &&
+                            normalizedTy.length > 1 &&
+                            normalizedTy[0].isUpperCase() &&
+                            normalizedTy.all { it.isLetterOrDigit() || it == '_' }
+                    )
             types += if (isTrackedSimple) normalizedTy else ""
         }
         if (types.any { it.isNotEmpty() }) {

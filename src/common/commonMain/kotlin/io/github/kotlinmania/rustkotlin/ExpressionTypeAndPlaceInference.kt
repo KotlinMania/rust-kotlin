@@ -1072,13 +1072,25 @@ private class ExprTypeInferenceEngine(
                         ?.toList()
                         ?.firstOrNull { f -> f.ident?.let { rustFieldIdentToKotlin(it.toString()) == fieldKt } == true }
                         ?.ty
-                (inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) ?: localFieldSyn)?.let { fieldSyn ->
+                val crateFieldSyn =
+                    if (localFieldSyn == null && inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) == null) {
+                        emitter.scopedAbiKeysForRenderedType(baseTy).firstNotNullOfOrNull { scopedKey ->
+                            CrateFnAstRegistry.lookupStructFieldSynType(headerContext.crateFnAstRegistryKey, scopedKey, fieldKt)
+                        } ?: CrateFnAstRegistry.lookupStructFieldSynType(headerContext.crateFnAstRegistryKey, ownerKt, fieldKt)
+                    } else {
+                        null
+                    }
+                (inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) ?: localFieldSyn ?: crateFieldSyn)?.let { fieldSyn ->
                     val rawRendered = emitter.renderType(fieldSyn, ownerKt)
                     val parsedBase = baseTy.asKotlinRenderedType()
                     val structDecl = localStructDecl ?: emitter.file.findStructByKotlinName(ownerKt)
+                    val structGenerics =
+                        structDecl?.generics
+                            ?: emitter.scopedAbiKeysForRenderedType(baseTy).firstNotNullOfOrNull { scopedKey ->
+                                CrateFnAstRegistry.lookupStructGenerics(headerContext.crateFnAstRegistryKey, scopedKey)
+                            } ?: CrateFnAstRegistry.lookupStructGenerics(headerContext.crateFnAstRegistryKey, ownerKt)
                     val formalStructTps =
-                        structDecl
-                            ?.generics
+                        structGenerics
                             ?.params
                             ?.toList()
                             .orEmpty()
@@ -2315,6 +2327,12 @@ private class ExprTypeInferenceEngine(
                 return registerCorePtrType(isMut = rawMethod == "as_mut_ptr", pointee = elemRendered)
             }
         }
+        if (rawMethod in setOf("as_mut_slice", "as_slice") && expr.args.isEmpty()) {
+            val recvRendered = lazyRecvType?.removeSuffix("?")?.trim()
+            if (recvRendered != null && recvRendered.startsWith("MutableList<") && recvRendered.endsWith(">")) {
+                return recvRendered
+            }
+        }
         if (rawMethod in ENDIAN_INT_METHODS && expr.args.isEmpty()) {
             return lazyRecvType ?: inferNumericKind(expr.receiver)?.let(emitter::numericKindToPureTypeName)
         }
@@ -2697,6 +2715,10 @@ private class ExprTypeInferenceEngine(
                             val fieldSyn =
                                 if (baseOwner != null && fieldName != null) {
                                     inspector.structFieldSynTypesByType[baseOwner]?.get(fieldName)
+                                        ?: emitter.scopedAbiKeysForRenderedType(baseOwner).firstNotNullOfOrNull { scopedKey ->
+                                            CrateFnAstRegistry.lookupStructFieldSynType(headerContext.crateFnAstRegistryKey, scopedKey, fieldName)
+                                        }
+                                        ?: CrateFnAstRegistry.lookupStructFieldSynType(headerContext.crateFnAstRegistryKey, baseOwner, fieldName)
                                 } else {
                                     null
                                 }

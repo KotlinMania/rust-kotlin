@@ -34,6 +34,7 @@ import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
+import io.github.kotlinmania.syn.token.Bracket
 import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Const
 import io.github.kotlinmania.syn.token.Mut
@@ -1909,6 +1910,19 @@ private class SourceAstTypeInferrer(
         if ((lastIdent == "null_mut" || lastIdent == "null") && lastIdent !in emitter.inspector.declaredTopLevelFnRawNames) {
             val element = last.arguments.angleTypeArgs().singleOrNull()
             if (element != null) return synPtrType(element, isMut = lastIdent == "null_mut")
+        }
+        if (lastIdent in setOf("slice_from_raw_parts_mut", "slice_from_raw_parts") &&
+            call.args.size == 2 &&
+            lastIdent !in emitter.inspector.declaredTopLevelFnRawNames
+        ) {
+            val rawPtrArg = call.args.toList()[0]
+            val elemTy =
+                unwrapPointerContainerElem(inferInitializer(rawPtrArg))
+                    ?: emitter.inferErasedPointerPointeeRenderedType(rawPtrArg, null)?.let { SynAstFragmentParser.parseSynTypeFromString(it) }
+            if (elemTy != null) {
+                val sliceSyn = SynType.Slice(elemTy, Bracket(Span.callSite()))
+                return synPtrType(sliceSyn, isMut = lastIdent == "slice_from_raw_parts_mut")
+            }
         }
         if (path.size >= 2 &&
             path[path.size - 2].cleanIdent() == "NonNull" &&

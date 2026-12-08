@@ -8087,4 +8087,185 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "{ arg0 -> dropBoxRaw<Custom>(arg0) }")
         assertContains(allocKt, "Error.from(ErrorKind.OutOfMemory)")
     }
+
+    @Test
+    fun wave51UtilDrainSpliceImplsGenericSpecFromIterAndIfTupleDropperLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val drainDeclSrc =
+            """
+            use core::ptr::NonNull;
+            pub struct FakeDeque<T, A>(T, A);
+            pub struct Drain<T, A> {
+                pub deque: NonNull<FakeDeque<T, A>>,
+                pub drain_len: usize,
+            }
+            """.trimIndent()
+        val intoIterDeclSrc =
+            """
+            pub struct IntoIter<T, A = crate::alloc::Global>(T, A);
+            """.trimIndent()
+        val boxSrc =
+            """
+            pub struct Box<T, A>(T, A);
+            impl<T, A> core::convert::From<Box<T, A>> for core::ptr::NonNull<T> {
+                fn from(b: Box<T, A>) -> Self {
+                    let _ = b;
+                    core::ptr::NonNull::dangling()
+                }
+            }
+            """.trimIndent()
+        val waveSrc =
+            """
+            use core::io::{BorrowedBuf, IoSlice};
+            use core::mem::MaybeUninit;
+            use core::ops::RangeBounds;
+            use core::ptr::{self, NonNull};
+            use crate::collections::vec_deque::drain::{Drain, FakeDeque};
+            use crate::collections::vec_deque::into_iter::IntoIter;
+            use crate::string::String;
+
+            pub trait Write {
+                fn write(&mut self, buf: &[u8]) -> Result<usize, core::io::error::Error>;
+                fn write_all(&mut self, buf: &[u8]) -> Result<(), core::io::error::Error>;
+            }
+            pub trait Read {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize, core::io::error::Error>;
+            }
+            impl Write for Vec<u8> {
+                fn write(&mut self, buf: &[u8]) -> Result<usize, core::io::error::Error> {
+                    Self::write_all(self, buf)?;
+                    Ok(buf.len())
+                }
+                fn write_all(&mut self, buf: &[u8]) -> Result<(), core::io::error::Error> {
+                    let _ = buf;
+                    Ok(())
+                }
+            }
+            impl Read for &[u8] {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                    let _ = buf;
+                    *self = &self[0..];
+                    Ok(0)
+                }
+            }
+            pub fn read_deque_front(mut front: &[u8], buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                Read::read(&mut front, buf)
+            }
+
+            pub fn trim_line(buf: &mut String) {
+                if buf.ends_with('\n') {
+                    buf.pop();
+                    if buf.ends_with('\r') {
+                        buf.pop();
+                    }
+                }
+            }
+
+            pub struct SliceHolder;
+            impl SliceHolder {
+                pub fn slice_ranges<R: RangeBounds<usize>>(&self, range: R, len: usize) -> (usize, usize) {
+                    let _ = (range, len);
+                    (0, 0)
+                }
+            }
+            pub fn call_slice_ranges(holder: &SliceHolder, idx: usize, rem: usize) -> (usize, usize) {
+                let logical = idx..idx + rem;
+                holder.slice_ranges(logical.clone(), logical.end)
+            }
+
+            pub fn make_nonnull(h: &mut SliceHolder) -> NonNull<SliceHolder> {
+                NonNull::from(h)
+            }
+
+            impl<T, A> Drain<T, A> {
+                pub fn fill_from(&mut self) -> &mut FakeDeque<T, A> {
+                    unsafe { self.deque.as_mut() }
+                }
+            }
+
+            pub fn use_into_iter<T>(it: IntoIter<T>) -> IntoIter<T> {
+                it
+            }
+
+            pub fn stack_buf_copy(front: &[u8], back: &[u8]) -> BorrowedBuf<'static> {
+                let mut bufs = [IoSlice::new(front), IoSlice::new(back)];
+                let _ = &bufs;
+                let mut raw = [MaybeUninit::uninit(); 16];
+                let bb: BorrowedBuf<'_> = raw.as_mut_slice().into();
+                bb
+            }
+
+            pub struct Dropper<'a, T>(&'a mut [T]);
+            pub fn drop_if_tuple<T>(front: &mut [T], back: &mut [T], start: usize, end: usize) {
+                let flen = front.len();
+                let blen = back.len();
+                let fptr = front.as_mut_ptr();
+                let bptr = back.as_mut_ptr();
+                unsafe {
+                    let (drop_a, drop_b, drop_c) = if end <= flen {
+                        let pre = ptr::slice_from_raw_parts_mut(fptr, start);
+                        let mid = ptr::slice_from_raw_parts_mut(fptr.add(end), flen - end);
+                        (pre, mid, Some(back as *mut [T]))
+                    } else if start >= flen {
+                        let mid = ptr::slice_from_raw_parts_mut(bptr, start - flen);
+                        let suf = ptr::slice_from_raw_parts_mut(bptr.add(end - flen), blen - (end - flen));
+                        (front as *mut [T], mid, Some(suf))
+                    } else {
+                        let pre = ptr::slice_from_raw_parts_mut(fptr, start);
+                        let suf = ptr::slice_from_raw_parts_mut(bptr.add(end - flen), blen - (end - flen));
+                        (pre, suf, None)
+                    };
+                    match drop_c {
+                        Some(c) => {
+                            let _g_a = Dropper(&mut *drop_a);
+                            let _g_b = Dropper(&mut *drop_b);
+                            ptr::drop_in_place(c);
+                        }
+                        None => {
+                            let _g_a = Dropper(&mut *drop_a);
+                            ptr::drop_in_place(drop_b);
+                        }
+                    }
+                }
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "collections/vec_deque/drain.rs" to drainDeclSrc,
+                    "collections/vec_deque/into_iter.rs" to intoIterDeclSrc,
+                    "boxed.rs" to boxSrc,
+                    "alloc_wave51.rs" to waveSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val kt =
+            renderSingleKotlinFile(
+                waveSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.wave51",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertContains(kt, "buf.asStr().endsWith('\\n')")
+        assertContains(kt, "buf.asStr().endsWith('\\r')")
+        assertFalse("import $allocNs.boxed.from" in kt, kt)
+        assertContains(kt, "object : RangeBounds<Int>")
+        assertContains(kt, "this.deque.asMut<FakeDeque<T, A>>()")
+        assertContains(kt, "this.writeAll(buf)")
+        assertFalse("Vec.writeAll(this, buf)" in kt, kt)
+        assertContains(kt, "::value.read(buf)")
+        assertContains(kt, "it: IntoIter<T, Global>")
+        assertContains(kt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
+        assertContains(kt, "MaybeUninit.uninit(PrimitiveLayouts.U8)")
+        assertContains(kt, "BorrowedBuf.from(raw)")
+        assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropA))")
+        assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropB))")
+        assertContains(kt, "dropInPlace<MutableList<T>>(dropB)")
+    }
 }

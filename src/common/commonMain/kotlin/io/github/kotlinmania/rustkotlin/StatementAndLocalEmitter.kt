@@ -1631,6 +1631,52 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                     currentSourceParameterTypes = currentSourceParameterTypes + (ktName to synTy)
                 }
             }
+        } else if (unwrappedInit is Expr.If) {
+            val preElemTypes =
+                preInferredInitType
+                    ?.asKotlinRenderedType()
+                    ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
+                    ?.typeArgs
+                    ?.takeIf { it.size == patElems.size }
+            val branchTuples = collectIfBranchTuples(unwrappedInit)
+            for (idx in patElems.indices) {
+                val pIdent = extractRawParamIdent(patElems[idx]) ?: continue
+                val ktName = scopeBuilder.resolveLocalKotlinName(pIdent) ?: rustValueIdentToKotlin(pIdent)
+                var inferredSyn: SynType? = null
+                var inferredKt: String? = preElemTypes?.getOrNull(idx)?.trim()?.takeIf(::isConcreteTupleElemType)
+                for ((branchLocals, tup) in branchTuples) {
+                    val elem = tup.elems.toList().getOrNull(idx) ?: continue
+                    val prevSrc = currentSourceParameterTypes
+                    val prevTyped = currentTypedLocals
+                    try {
+                        for ((lKt, lSyn) in branchLocals) {
+                            currentSourceParameterTypes = currentSourceParameterTypes + (lKt to lSyn)
+                        }
+                        if (inferredSyn == null) {
+                            val candSyn = sourceInitializerType(elem)
+                            if (candSyn != null) inferredSyn = candSyn
+                        }
+                        if (inferredKt == null) {
+                            val candKt = inferExprRenderedType(elem, selfTypeName)
+                            if (isConcreteTupleElemType(candKt)) inferredKt = candKt
+                        }
+                    } finally {
+                        currentSourceParameterTypes = prevSrc
+                        currentTypedLocals = prevTyped
+                    }
+                    if (inferredSyn != null && inferredKt != null) break
+                }
+                if (inferredKt != null) currentTypedLocals = currentTypedLocals + (ktName to inferredKt)
+                if (inferredSyn != null) {
+                    currentSourceParameterTypes = currentSourceParameterTypes + (ktName to inferredSyn)
+                    if (inferredKt == null) {
+                        val renderedFromSyn = renderType(inferredSyn, selfTypeName).trim()
+                        if (isConcreteTupleElemType(renderedFromSyn)) {
+                            currentTypedLocals = currentTypedLocals + (ktName to renderedFromSyn)
+                        }
+                    }
+                }
+            }
         } else {
             val elemTypes =
                 (preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName))
@@ -2408,7 +2454,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 remainingStmts,
                 selfTypeName,
                 allowPartialRangeSlice = allowPartialRangeSlice,
-            ) ?: inferUntypedNullLocalFromStructFieldInit(pat, remainingStmts, selfTypeName)
+            )
+                ?: inferUntypedNullLocalFromStructFieldInit(pat, remainingStmts, selfTypeName)
+                ?: inferBorrowedBufUninitArrayTarget(pat, remainingStmts, selfTypeName)
         } else {
             null
         }
@@ -2535,7 +2583,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat) &&
             explicitLocalAnnotation == null &&
             diverge == null &&
-            localPassedAsMutRefInStmts(localClosureRawName, remainingStmts)
+            (isMutablePattern(pat) || localPassedAsMutRefInStmts(localClosureRawName, remainingStmts))
     val expectsMutableList = keyword == "var" || passedAsMutRefInRemaining || inferredArrayTarget?.startsWith("MutableList<") == true
     if (expectsMutableList && explicitLocalAnnotation == null && diverge == null) {
         if (unwrappedInitExpr is Expr.Repeat && (rhs.startsWith("List(") || rhs.startsWith("List<"))) {
@@ -4756,6 +4804,74 @@ internal fun synTypeContainsInfer(ty: SynType): Boolean =
             }
         else -> false
     }
+
+private fun KotlinJ2KEmitter.collectIfBranchTuples(ifExpr: Expr.If): List<Pair<Map<String, SynType>, Expr.Tuple>> {
+    val result = mutableListOf<Pair<Map<String, SynType>, Expr.Tuple>>()
+    fun collectBlock(block: Block) {
+        val stmts = block.stmts
+        val tail = (stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr?.let(::unwrapParenOrGroupExpr)
+        if (tail is Expr.Tuple) {
+            val locals = linkedMapOf<String, SynType>()
+            val prevSrc = currentSourceParameterTypes
+            try {
+                for (s in stmts.dropLast(1)) {
+                    if (s is Stmt.Local) {
+                        val raw = extractRawParamIdent(s.pat) ?: continue
+                        val kt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                        val syn =
+                            (s.pat as? Pat.TypeAscription)?.ty?.takeUnless(::synTypeContainsInfer)
+                                ?: s.init?.expr?.let(::sourceInitializerType)
+                        if (syn != null) {
+                            locals[kt] = syn
+                            currentSourceParameterTypes = currentSourceParameterTypes + (kt to syn)
+                        }
+                    }
+                }
+            } finally {
+                currentSourceParameterTypes = prevSrc
+            }
+            result += locals to tail
+        }
+    }
+    var cur: Expr.If? = ifExpr
+    while (cur != null) {
+        collectBlock(cur.thenBranch)
+        val elseBranch = cur.elseBranch?.expr?.let(::unwrapParenOrGroupExpr)
+        when (elseBranch) {
+            is Expr.If -> cur = elseBranch
+            is Expr.BlockExpr -> {
+                collectBlock(elseBranch.block)
+                cur = null
+            }
+            else -> cur = null
+        }
+    }
+    return result
+}
+
+private fun KotlinJ2KEmitter.inferBorrowedBufUninitArrayTarget(
+    pat: Pat,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    val rawLocal = (unwrapTransparentPat(pat) as? Pat.Ident)?.ident?.cleanIdent() ?: return null
+    for (stmt in remainingStmts) {
+        val nextLocal = stmt as? Stmt.Local ?: continue
+        val targetAnn = extractLocalTypeAnnotation(nextLocal.pat, selfTypeName)?.removeSuffix("?")?.trim() ?: continue
+        val parsed = targetAnn.asKotlinRenderedType() ?: continue
+        if (parsed.simpleName != "BorrowedBuf") continue
+        val initExpr = nextLocal.init?.expr ?: continue
+        if (exprReferencesIdent(initExpr, rawLocal)) {
+            val elem =
+                parsed.typeArgs
+                    .firstOrNull()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: "UByte"
+            return "MutableList<MaybeUninit<$elem>>"
+        }
+    }
+    return null
+}
 
 private fun KotlinJ2KEmitter.localPassedAsMutRefInStmts(
     rawLocal: String,

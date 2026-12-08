@@ -261,7 +261,14 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
             existingArgs.size == 1 &&
                 simpleBase == "Weak" &&
                 (rawName !in inspector.declaredTypeNames || rawSegNames.any { it in setOf("sync", "rc", "rcs", "alloc") }) -> true
-            existingArgs.size == 1 && simpleBase == "IntoIter" && rawSegNames.any { it in ALLOC_INTO_ITER_MODULE_HINTS } -> true
+            existingArgs.size == 1 &&
+                simpleBase == "IntoIter" &&
+                (
+                    rawSegNames.any { it in ALLOC_INTO_ITER_MODULE_HINTS } ||
+                        importedSimpleNameToPkg[simpleBase]?.let {
+                            it.startsWith("$allocNs.vec.") || it.startsWith("$allocNs.collections.vecdeque.")
+                        } == true
+                ) -> true
             else -> false
         }
     if (!needsGlobalDefault) return existingArgs

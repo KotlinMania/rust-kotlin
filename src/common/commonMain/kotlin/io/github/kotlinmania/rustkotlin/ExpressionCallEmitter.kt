@@ -2868,6 +2868,33 @@ internal class CallLoweringContext(
                 } else {
                     methodPart
                 }
+            if (effectiveRecvTyForUfcs?.removeSuffix("?")?.trim() == "List<UByte>" &&
+                methodBase in setOf("read", "readExact", "readBuf", "readBufExact", "readToEnd", "readToString", "consume") &&
+                calleeShape.typeArgsSuffix.isEmpty() &&
+                sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                    !itemHasDocOnlyCfg(imp) &&
+                        (unwrapSynType(imp.selfType) as? SynType.Reference)?.let { refTy ->
+                            refTy.mutability == null &&
+                                unwrapSynType(refTy.elem).let { el ->
+                                    el is SynType.Slice && emitter.renderType(el.elem, null) == "UByte"
+                                }
+                        } == true &&
+                        imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                            !implItemHasDocOnlyCfg(fn) &&
+                                fn.sig.hasSelfReceiver() &&
+                                (fn.sig.cleanFnName() == rawMethodName || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodBase)
+                        }
+                }
+            ) {
+                val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
+                val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
+                val cleanRecv = recvAtom.trim()
+                return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
+                    "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$effectiveMethodPart($restArgs); $cleanRecv = $boxTmp.value; $resTmp }"
+                } else {
+                    "run { val $boxTmp = object { var value: List<UByte> = $recvAtom }; $boxTmp::value.$effectiveMethodPart($restArgs) }"
+                }
+            }
             return "$recvAtom.$effectiveMethodPart($restArgs)"
         }
         if (traitDecl != null &&
@@ -4330,8 +4357,19 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                 ownerKeys.any { ctx.rawArgs.size in emitter.headerContext.crateCompanionFnArities[it].orEmpty() }
             }
         if (hasCompanionArity) return null
+        val hasSameFileImplReceiverMethod =
+            sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                !itemHasDocOnlyCfg(imp) &&
+                    emitter.renderType(imp.selfType, null).headKotlinTypePath().simpleKotlinTypeName() == ownerKt &&
+                    imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                        !implItemHasDocOnlyCfg(fn) &&
+                            fn.sig.hasSelfReceiver() &&
+                            (fn.sig.cleanFnName() == methodRaw || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodKt)
+                    }
+            }
         val isKnownInstanceMethod =
             methodKt in emitter.inspector.instanceMethodsByType[ownerKt].orEmpty() ||
+                hasSameFileImplReceiverMethod ||
                 emitter
                     .sameFileUniqueImplMethod(ownerKt, methodRaw)
                     ?.first
