@@ -112,6 +112,43 @@ internal fun KotlinJ2KEmitter.extractFnTraitSubstitutions(
             if (tpName in fnTypeParams) inspectBounds(tpName, pred.bounds.toList())
         }
     }
+    if (result.isNotEmpty() && allBoundsByTp.isNotEmpty()) {
+        val assocRewrites = linkedMapOf<String, String>()
+        for ((boundedTp, bounds) in allBoundsByTp) {
+            for (b in bounds) {
+                val traitKt = b.path.lastKotlinTypeName() ?: continue
+                val explicitAssocArgs =
+                    (
+                        b.path.segments
+                            .toList()
+                            .lastOrNull()
+                            ?.arguments as? PathArguments.AngleBracketed
+                    )?.args
+                        ?.toList()
+                        .orEmpty()
+                        .filterIsInstance<GenericArgument.AssocTypeArg>()
+                        .associate { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) to renderType(it.assoc.ty, selfTypeName) }
+                for (assocKt in lookupTraitDefaultlessAssocTypes(traitKt, b.path)) {
+                    val target = explicitAssocArgs[assocKt] ?: assocKt
+                    val projKey = "$boundedTp.$assocKt"
+                    if (projKey !in assocRewrites) {
+                        assocRewrites[projKey] = target
+                    }
+                }
+            }
+        }
+        if (assocRewrites.isNotEmpty()) {
+            for ((k, v) in result.entries.toList()) {
+                var updated = v
+                for ((fromProj, toTy) in assocRewrites) {
+                    if (fromProj in updated) {
+                        updated = Regex("""\b${Regex.escape(fromProj)}\b""").replace(updated, toTy)
+                    }
+                }
+                if (updated != v) result[k] = updated
+            }
+        }
+    }
     val convertibleTraits = setOf("Into", "AsRef", "Borrow").filterTo(hashSetOf()) { it !in inspector.declaredTypeNames }
     if (convertibleTraits.isNotEmpty()) {
         for ((tpName, traitBounds) in allBoundsByTp) {

@@ -1641,6 +1641,17 @@ private class ExprTypeInferenceEngine(
         }
         emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { return emitter.renderType(it, selfTypeName) }
         val lazyRecvType by lazy(LazyThreadSafetyMode.NONE) { emitter.inferExprRenderedType(expr.receiver, selfTypeName) }
+        if (rawMethod == "clone" && expr.args.isEmpty()) {
+            val unwrappedRecv = emitter.unwrapParenOrGroupExpr(expr.receiver)
+            if (unwrappedRecv is Expr.Unary && unwrappedRecv.op is UnOp.Deref) {
+                val innerTy = emitter.inferExprRenderedType(unwrappedRecv.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                emitter
+                    .rustManuallyDropPayload(innerTy)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let { return it }
+            }
+        }
         if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && expr.args.len() == 1) {
             val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList().first())
             val recvTy = lazyRecvType?.removeSuffix("?")?.trim()
@@ -1649,6 +1660,34 @@ private class ExprTypeInferenceEngine(
             }
         }
         if (expr.args.isEmpty() && expr.turbofish == null) {
+            val recvParsed = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+            if (recvParsed != null && recvParsed.typeArgs.isNotEmpty()) {
+                val recvOwner = emitter.resolveTypeAliasOwnerName(recvParsed.simpleName)
+                val crateMethod =
+                    CrateFnAstRegistry
+                        .lookupMethod(headerContext.crateFnAstRegistryKey, recvOwner, rawMethod)
+                        ?.takeIf { it.first.hasSelfReceiver() }
+                if (crateMethod != null) {
+                    val formalTps =
+                        crateMethod.third.params
+                            .toList()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    val retSyn = extractReturnSynType(crateMethod.first.output)
+                    val retSimple =
+                        retSyn
+                            ?.let { unwrapSynType(it) as? SynType.Path }
+                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                            ?.path
+                            ?.lastKotlinTypeName()
+                    if (retSimple != null && formalTps.size == recvParsed.typeArgs.size) {
+                        val tpIdx = formalTps.indexOf(retSimple)
+                        if (tpIdx >= 0) {
+                            return recvParsed.typeArgs[tpIdx].trim()
+                        }
+                    }
+                }
+            }
             if (emitter.isStdOsStringCopy(lazyRecvType, rawMethod)) {
                 return emitter.bindOrQualifyResolvedCrossSymbol(headerContext.stdOsTypePath("OsString"))
             }

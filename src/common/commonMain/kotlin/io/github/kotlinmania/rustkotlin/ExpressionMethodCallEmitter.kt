@@ -2101,8 +2101,6 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         if (alreadyDerefed) {
                             receiver
                         } else {
-                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.manuallydrop.deref")
                             "${ctx.recvAtom}.deref()"
                         }
                     val cloneWitness = emitter.currentTypeParamWitnessCalls[mdPayload to "clone"]
@@ -2996,7 +2994,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         }
     val effectiveMethodSynTypeArgs =
         explicitMethodSynTypeArgs.ifEmpty { inferredNoTurbofishMethodTypeArgs.map { it.second } }
-    val forwardedMethodWitnessArgs =
+    val rawForwardedMethodWitnessArgs =
         if (methodWitnessTarget != null) {
             emitter.resolveForwardedWitnessArgsForSignature(
                 calleeSig = methodWitnessTarget.first,
@@ -3010,16 +3008,22 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 receiverRenderedType = inferredRecvTy,
                 expectedReturnRenderedType = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType,
             )
-        } else if (rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2) {
-            val retTp =
-                (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
-                    ?.removeSuffix("?")
-                    ?.trim()
-            val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
-            val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
-            if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
         } else {
             emptyList()
+        }
+    val forwardedMethodWitnessArgs =
+        rawForwardedMethodWitnessArgs.ifEmpty {
+            if (rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2) {
+                val retTp =
+                    (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                        ?.removeSuffix("?")
+                        ?.trim()
+                val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+                if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
+            } else {
+                emptyList()
+            }
         }
     val valueArgs =
         macroTypeArgs +

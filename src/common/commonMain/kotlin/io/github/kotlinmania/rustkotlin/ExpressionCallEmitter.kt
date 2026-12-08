@@ -437,21 +437,66 @@ internal class CallLoweringContext(
                         val paramIdents =
                             paramRenderedTypes.flatMapTo(hashSetOf()) { KotlinTokenWalker(it).collectFilteredIdentifiers() }
                         val retSyn = extractReturnSynType(calleeSig.output)
-                        val retTpl = retSyn?.let { emitter.renderType(it, selfTypeName = null) }
-                        val retIdents = retTpl?.let { KotlinTokenWalker(it).collectFilteredIdentifiers().toSet() }.orEmpty()
+                        val ownerTps =
+                            calleeOwnerGen
+                                ?.params
+                                ?.toList()
+                                .orEmpty()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                        val ownerSelfTpl =
+                            if (ownerTps.isEmpty()) canonicalOwner else "$canonicalOwner<${ownerTps.joinToString(", ")}>"
+                        val rawRetTpl = retSyn?.let { emitter.renderType(it, selfTypeName = ownerSelfTpl) }
+                        val retIdents =
+                            buildSet {
+                                rawRetTpl?.let { addAll(KotlinTokenWalker(it).collectFilteredIdentifiers()) }
+                                if (rawRetTpl == "Self" || rawRetTpl == ownerSelfTpl) {
+                                    addAll(ownerTps)
+                                }
+                            }
                         val hasUninferableTp = formalTps.any { it !in paramIdents && it in retIdents }
+                        val directBindings = linkedMapOf<String, String>()
+                        val formalSet = formalTps.toSet()
+                        val kotlinExpectedRet =
+                            savedParseTarget
+                                ?: emitter.currentEnclosingReturnRenderedType?.takeIf { emitter.currentDirectTailReturnExpr === expr }
                         if (hasUninferableTp) {
-                            val bindings = linkedMapOf<String, String>()
-                            val formalSet = formalTps.toSet()
                             for (i in 0 until minOf(nonUnitArgs.size, paramRenderedTypes.size)) {
                                 val argTy =
                                     emitter.inferExprRenderedType(nonUnitArgs[i], selfTypeName)?.removeSuffix("?")?.trim()
                                         ?: continue
-                                emitter.extractExpectedTypeParamBindings(paramRenderedTypes[i], argTy, formalSet, bindings)
+                                emitter.extractExpectedTypeParamBindings(paramRenderedTypes[i], argTy, formalSet, directBindings)
                             }
+                            if (kotlinExpectedRet != null && rawRetTpl != null) {
+                                emitter.extractExpectedTypeParamBindings(rawRetTpl, kotlinExpectedRet, formalSet, directBindings)
+                            }
+                        }
+                        val retExpectedMatchesHead =
+                            kotlinExpectedRet != null &&
+                                rawRetTpl != null &&
+                                kotlinExpectedRet
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName() ==
+                                rawRetTpl
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName()
+                        val alreadyKotlinInferable =
+                            kotlinExpectedRet != null &&
+                                formalTps.all { tp ->
+                                    tp in paramIdents ||
+                                        tp in directBindings ||
+                                        (retExpectedMatchesHead && tp in retIdents)
+                                }
+                        if (hasUninferableTp && !alreadyKotlinInferable) {
+                            val bindings = linkedMapOf<String, String>()
+                            bindings.putAll(directBindings)
                             val expectedRet = savedParseTarget ?: emitter.currentEnclosingReturnRenderedType
-                            if (expectedRet != null && retTpl != null) {
-                                emitter.extractExpectedTypeParamBindings(retTpl, expectedRet, formalSet, bindings)
+                            if (expectedRet != null && rawRetTpl != null) {
+                                emitter.extractExpectedTypeParamBindings(rawRetTpl, expectedRet, formalSet, bindings)
                             }
                             for (tp in formalTps) {
                                 if (tp !in bindings && tp in emitter.activeTypeParamNames) {

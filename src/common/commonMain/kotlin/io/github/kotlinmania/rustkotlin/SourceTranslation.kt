@@ -236,6 +236,7 @@ internal class KotlinJ2KEmitter(
     internal var currentSamNameHint: String? = null
     internal var currentEnclosingFunctionName: String? = null
     internal var currentEnclosingReturnRenderedType: String? = null
+    internal var currentDirectTailReturnExpr: Expr? = null
     internal var currentEnclosingReturnSynType: SynType? = null
     internal var currentExpectedParseTargetType: String? = null
     internal var currentMutableListLocals: Set<String> = emptySet()

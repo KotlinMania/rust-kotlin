@@ -780,4 +780,111 @@ class BTreeBatchTranslationTest {
         assertContains(gfKt, "kmCompareValues(")
         assertContains(gfKt, "as? Included")
     }
+
+    @Test
+    fun wave6FnTraitAssocRewriteIteratorRefTryFoldWitnessSelfFactoryAndLoopLateinitLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val adaptersRs =
+            """
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+            }
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    R::from_output(init)
+                }
+            }
+            pub struct SkipWhile<I, P> { iter: I, predicate: P }
+            impl<I: Iterator, P: FnMut(&I::Item) -> bool> SkipWhile<I, P> {
+                pub fn step(&mut self) -> Option<I::Item> {
+                    self.iter.next()
+                }
+            }
+            pub struct Fuse<I> { iter: Option<I> }
+            fn and_then_or_clear<T, U>(opt: &mut Option<T>, f: impl FnOnce(&mut T) -> Option<U>) -> Option<U> {
+                let x = f(opt.as_mut()?);
+                if x.is_none() {
+                    *opt = None;
+                }
+                x
+            }
+            impl<I: Iterator> Fuse<I> {
+                pub fn next_i(&mut self) -> Option<I::Item> {
+                    and_then_or_clear(&mut self.iter, Iterator::next)
+                }
+                pub fn try_fold_i<Acc, Fold, R>(&mut self, acc: Acc, fold: Fold) -> R
+                where
+                    Fold: FnMut(Acc, I::Item) -> R,
+                    R: Try<Output = Acc>,
+                {
+                    if let Some(ref mut iter) = self.iter {
+                        iter.try_fold(acc, fold)
+                    } else {
+                        R::from_output(acc)
+                    }
+                }
+            }
+            pub fn build_peekable() {
+                let mut p = VecDeque::from([1, 2]).peekable();
+                let _ = p.peek();
+            }
+            """.trimIndent()
+        val adaptersKt =
+            renderSingleKotlinFile(
+                adaptersRs,
+                FileHeaderContext(
+                    packageName = "$coreNs.adapters",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(adaptersKt, "(SkipWhile<I, (Item) -> Boolean>).step()")
+        assertFalse(adaptersKt.contains("I.Item"), adaptersKt)
+        assertContains(adaptersKt, "andThenOrClear(this.iter, { it.next() })")
+        assertContains(adaptersKt, "iter.tryFold(acc, fold, fromOutputRFn)")
+        assertContains(adaptersKt, "p.peek()")
+
+        val btreeWave6Rs =
+            """
+            use core::mem::ManuallyDrop;
+            pub trait Allocator {}
+            pub struct NodeRef<K, V> { _m: core::marker::PhantomData<(K, V)> }
+            impl<K, V> NodeRef<K, V> {
+                pub fn new_leaf<A: Allocator>(_alloc: A) -> Self {
+                    NodeRef { _m: core::marker::PhantomData }
+                }
+            }
+            pub fn make_leaf<K, V, A: Allocator + Clone>(alloc: ManuallyDrop<A>) -> NodeRef<K, V> {
+                let a = (*alloc).clone();
+                let leaf = NodeRef::new_leaf(a);
+                let mut open_node;
+                loop {
+                    open_node = leaf;
+                    break;
+                }
+                open_node
+            }
+            """.trimIndent()
+        val btreeWave6Kt =
+            renderSingleKotlinFile(
+                btreeWave6Rs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs)),
+            ).text
+        assertFalse(btreeWave6Kt.contains("manuallydrop.deref"), btreeWave6Kt)
+        assertContains(btreeWave6Kt, "NodeRef.newLeaf<K, V, A>(a)")
+        assertContains(btreeWave6Kt, "lateinit var openNode: NodeRef<K, V>")
+    }
 }

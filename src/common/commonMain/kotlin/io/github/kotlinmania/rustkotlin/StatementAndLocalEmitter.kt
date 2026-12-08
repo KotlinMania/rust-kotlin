@@ -1305,7 +1305,9 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val retNumKind = currentEnclosingReturnRenderedType?.let(this::resolveNumericKind)
     val savedTailOk = currentTailExpectsUnitResultOk
     val savedParseTarget = currentExpectedParseTargetType
+    val savedDirectTailExpr = currentDirectTailReturnExpr
     currentTailExpectsUnitResultOk = (rustResultOkPayloadType(currentEnclosingReturnRenderedType) == "Unit")
+    currentDirectTailReturnExpr = unwrapParenOrGroupExpr(expr)
     if (currentExpectedParseTargetType == null &&
         shouldPropagateEnclosingReturnAsParseTarget(expr, currentEnclosingReturnRenderedType)
     ) {
@@ -1317,6 +1319,7 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
         } finally {
             currentTailExpectsUnitResultOk = savedTailOk
             currentExpectedParseTargetType = savedParseTarget
+            currentDirectTailReturnExpr = savedDirectTailExpr
         }
     val coercedTrait = coerceExprViaConditionalTraitAdapterIfNeeded(expr, rawRendered, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedPtr = coerceRenderedExprToExpectedPointerType(expr, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
@@ -2217,18 +2220,35 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 return tupleDecls.joinToString("\n")
             }
         }
-        val (patText, typeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
+        val (patText, explicitTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
+        val rawSingleIdent = if (!patText.startsWith("(")) extractRawParamIdent(pat) else null
+        val typeAnnotation =
+            explicitTypeAnnotation
+                ?: rawSingleIdent?.let { inferUninitializedLocalTypeFromRemainingStmts(it, remainingStmts, selfTypeName) }
         if (typeAnnotation != null && !patText.startsWith("(")) {
             currentTypedLocals = currentTypedLocals + (patText to typeAnnotation)
             if (typeAnnotation.endsWith("?")) currentNullableLocals = currentNullableLocals + patText
         }
+        val canUseLateinit =
+            !patText.startsWith("(") &&
+                typeAnnotation != null &&
+                !typeAnnotation.endsWith("?") &&
+                typeAnnotation !in setOf("Boolean", "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Float", "Double", "Char") &&
+                typeAnnotation !in activeTypeParamNames &&
+                typeAnnotation != "Any" &&
+                typeAnnotation != "Unit" &&
+                remainingStmts.any { stmt ->
+                    val expr = (stmt as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr)
+                    expr is Expr.Loop || expr is Expr.While || expr is Expr.ForLoop
+                }
         val typeSuffix =
             when {
                 patText.startsWith("(") -> ""
                 typeAnnotation != null -> ": $typeAnnotation"
                 else -> ": Any?"
             }
-        return "$indent$keyword $patText$typeSuffix"
+        val declKeyword = if (canUseLateinit) "lateinit var" else keyword
+        return "$indent$declKeyword $patText$typeSuffix"
     }
     val diverge = init.diverge
     val initExpr = init.expr
@@ -2605,7 +2625,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         typeAnnotation?.asKotlinRenderedType()?.simpleName == "Vec" ||
                         currentTypedLocals[patText]?.asKotlinRenderedType()?.simpleName == "Vec"
                 )
-        if (rhs.startsWith("ArrayDeque(")) {
+        if (rhs.startsWith("ArrayDeque(") && rhs.endsWith(")") && !rhs.contains(").")) {
             currentDequeLocals = currentDequeLocals + patText
             currentMutableListLocals = currentMutableListLocals - patText
             currentVecLocals = currentVecLocals - patText

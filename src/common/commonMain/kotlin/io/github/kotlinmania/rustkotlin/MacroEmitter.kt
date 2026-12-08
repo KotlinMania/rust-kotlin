@@ -3066,6 +3066,20 @@ private class ExprPathResolutionEmitter(
             return "{ it.$methodKt() }"
         }
         val ownerKt = selfBaseOrTypeIdent(cleanPrev)
+        val crateTraitAst =
+            ownerKt.takeIf { it.isNotEmpty() }?.let {
+                inspector.declaredTraitsByName[it]
+                    ?: CrateTraitAstRegistry.lookup(headerContext.crateTraitAstRegistryKey)[it]
+            }
+        val crateTraitFn =
+            crateTraitAst?.items?.filterIsInstance<TraitItem.Fn>()?.firstOrNull {
+                rustFunctionIdentToKotlin(it.sig.ident.cleanIdent()) == baseMethodKt
+            }
+        if ((crateTraitFn != null && crateTraitFn.sig.hasSelfReceiver() && crateTraitFn.sig.inputs.none { it is FnArg.Typed }) ||
+            (ownerKt in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator") && baseMethodKt in setOf("next", "nextBack", "len"))
+        ) {
+            return "{ it.$methodKt() }"
+        }
         val isTraitOwner =
             ownerKt.isNotEmpty() &&
                 (ownerKt in inspector.declaredTraitsByName || ownerKt in headerContext.crateTraitSupertraits || ownerKt.endsWith("Ext"))

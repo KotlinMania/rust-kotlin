@@ -752,7 +752,12 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 (
                     leftInferredKind == null &&
                         rightInferredKind == null &&
-                        (lBase in activeTypeParamNames || rBase in activeTypeParamNames)
+                        (
+                            lBase in activeTypeParamNames ||
+                                rBase in activeTypeParamNames ||
+                                left.contains("<*>") ||
+                                right.contains("<*>")
+                        )
                 )
         }
     ) {
@@ -997,13 +1002,8 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 val operandExpr = innerUnwrapped.expr
                 val derefOperandTy = inferExprRenderedType(operandExpr, selfTypeName)?.removeSuffix("?")?.trim()
                 val firstHop = derefOperandTy?.let { resolveDirectDerefTarget(it) }
-                if (firstHop != null) {
-                    if (rustManuallyDropPayload(derefOperandTy) != null) {
-                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.manuallydrop.deref")
-                    } else {
-                        registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
-                    }
+                if (firstHop != null && rustManuallyDropPayload(derefOperandTy) == null) {
+                    registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
                 }
                 val secondHop = firstHop?.let { resolveDirectDerefTarget(it) }
                 if (!isRustReferenceValueExpr(operandExpr, selfTypeName) &&

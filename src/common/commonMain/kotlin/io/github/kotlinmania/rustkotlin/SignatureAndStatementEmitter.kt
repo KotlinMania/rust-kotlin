@@ -3646,10 +3646,44 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
         } else {
             recvTypeArgs
         }
+    val selfFallbackTypeArgs =
+        selfTypeName
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.typeArgs
+            .orEmpty()
+            .let { outer ->
+                if (outer.size < ownerTypeParams.size && outer.isNotEmpty()) {
+                    val nested =
+                        outer[0]
+                            .removeSuffix("?")
+                            .trim()
+                            .asKotlinRenderedType()
+                            ?.typeArgs
+                            .orEmpty()
+                    if (nested.size >= ownerTypeParams.size) nested else outer
+                } else {
+                    outer
+                }
+            }
     val ownerRecvBindings =
         buildMap {
             for (i in 0 until minOf(ownerTypeParams.size, effectiveRecvTypeArgs.size)) {
-                val arg = effectiveRecvTypeArgs[i].trim()
+                val rawArg = effectiveRecvTypeArgs[i].trim()
+                val rawArgHead = rawArg.headKotlinTypePath().simpleKotlinTypeName()
+                val isUnsubstitutedFormal =
+                    rawArgHead == ownerTypeParams[i] &&
+                        rawArgHead !in activeTypeParamNames &&
+                        rawArgHead !in inspector.declaredTypeNames &&
+                        rawArgHead !in headerContext.crateSymbolSubpackages &&
+                        rawArgHead !in importedSimpleNameToPkg
+                val arg =
+                    if (isUnsubstitutedFormal) {
+                        selfFallbackTypeArgs.getOrNull(i)?.trim().orEmpty()
+                    } else {
+                        rawArg
+                    }
                 if (arg.isNotEmpty() && arg != "*") {
                     put(ownerTypeParams[i], arg)
                 }
