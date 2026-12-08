@@ -2709,14 +2709,34 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return false
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return false
-    if (ownerSimple in inspector.declaredTraitsByName ||
-        (hasCrateDeclaredTrait(ownerSimple) && !isNonNominalOnlyTrait(ownerSimple))
-    ) {
-        return false
-    }
     val resolvedOwnerSimple = resolveTypeAliasOwnerName(ownerSimple)
     val extKey = "$ownerSimple.$methodPart"
     val resolvedExtKey = "$resolvedOwnerSimple.$methodPart"
+    if (ownerSimple in inspector.declaredTraitsByName) {
+        return false
+    }
+    if (hasCrateDeclaredTrait(ownerSimple) && !isNonNominalOnlyTrait(ownerSimple)) {
+        val nsPrefix = currentNamespacePrefix()
+        val ownerPkg =
+            if ('.' in ownerPart) {
+                ownerPart.substringBeforeLast('.')
+            } else {
+                importedSimpleNameToPkg[ownerSimple]
+            }
+        val ownerSub =
+            if (nsPrefix != null && ownerPkg != null) {
+                when {
+                    ownerPkg == nsPrefix -> ""
+                    ownerPkg.startsWith("$nsPrefix.") -> ownerPkg.removePrefix("$nsPrefix.")
+                    else -> null
+                }
+            } else {
+                null
+            }
+        if (ownerSub == null || ownerSub !in headerContext.crateCompanionExtensionSubpackages[extKey].orEmpty()) {
+            return false
+        }
+    }
     val effectiveOwnerSimple =
         if (extKey in headerContext.crateCompanionExtensionSubpackages) {
             ownerSimple

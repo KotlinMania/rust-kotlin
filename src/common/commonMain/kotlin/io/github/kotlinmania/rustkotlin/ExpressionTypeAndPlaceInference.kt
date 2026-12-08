@@ -3548,6 +3548,7 @@ internal fun KotlinJ2KEmitter.hasOutOfScopeTypeNames(renderedType: String): Bool
         if (tok.firstOrNull()?.isUpperCase() != true) continue
         if (tok in builtinTypes) continue
         if (tok in activeTypeParamNames) continue
+        if (tok in currentTraitAssocParamNames) continue
         if (tok in inspector.declaredTypeNames) continue
         if (tok in importedSimpleNameToPkg) continue
         if (tok in headerContext.crateSymbolSubpackages) continue

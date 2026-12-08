@@ -778,6 +778,9 @@ internal fun KotlinJ2KEmitter.sameFileLayoutIndex(): SameFileLayoutIndex {
 internal fun KotlinJ2KEmitter.sameFileLayoutItems(): List<Item> =
     sameFileLayoutIndex().items
 
+internal fun KotlinJ2KEmitter.localFileUniqueTopFn(rawName: String): Item.Fn? =
+    sameFileLayoutIndex().topFnsByRawName[rawName]
+
 internal fun KotlinJ2KEmitter.sameFileUniqueTopFn(rawName: String): Item.Fn? =
     sameFileLayoutIndex().topFnsByRawName[rawName]
         ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, rawName)

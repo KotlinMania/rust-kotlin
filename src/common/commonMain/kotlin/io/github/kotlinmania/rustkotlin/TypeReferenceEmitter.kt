@@ -678,7 +678,14 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
     when (ty) {
         is SynType.Reference -> renderReferenceType(ty, selfTypeName)
         is SynType.Ptr -> renderPointerType(ty, selfTypeName)
-        is SynType.Slice -> "List<${renderType(ty.elem, selfTypeName)}>"
+        is SynType.Slice -> {
+            val elemRendered = renderType(ty.elem, selfTypeName)
+            if (elemRendered.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
+                "MutableList<$elemRendered>"
+            } else {
+                "List<$elemRendered>"
+            }
+        }
         is SynType.Array -> renderArrayType(ty, selfTypeName)
         is SynType.Tuple -> {
             val elems = ty.elems.toList()
@@ -743,9 +750,11 @@ private fun renderVerbatimTypeTokens(stream: TokenStream): String {
 }
 
 private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfTypeName: String?): String {
-    val mutElem = if (ty.mutability != null) unwrapSynType(ty.elem) else null
+    val unwrappedElem = unwrapSynType(ty.elem)
+    val mutElem = if (ty.mutability != null) unwrappedElem else null
     return when {
         mutElem is SynType.Slice -> "MutableList<${renderType(mutElem.elem, selfTypeName)}>"
+        ty.mutability == null && unwrappedElem is SynType.Slice -> "List<${renderType(unwrappedElem.elem, selfTypeName)}>"
         ty.mutability != null && shouldUseAddressBackedMutableReference(ty.elem, selfTypeName) -> {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
             CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
@@ -798,7 +807,9 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
                     isOptionFnTypeAliasRenderedType(elemRendered) -> "${elemRendered}Fn"
                     else -> elemRendered
                 }
-            if (nonNullElem.asKotlinRenderedType()?.simpleName == "MaybeUninit") {
+            if (nonNullElem.asKotlinRenderedType()?.simpleName == "MaybeUninit" ||
+                nonNullElem.startsWith("MutableList<MaybeUninit<")
+            ) {
                 "MutableList<$nonNullElem>"
             } else {
                 "List<$nonNullElem>"
@@ -1168,7 +1179,7 @@ internal class TypePathLoweringContext(
                     val resolvedAssoc = emitter.resolveLiftedAssocParamName(bounded, assocKt)
                     if (shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt)) {
                         add("*")
-                    } else if (resolvedAssoc != null) {
+                    } else if (resolvedAssoc != null && !emitter.suppressTraitAssocPlaceholders) {
                         add(resolvedAssoc)
                     } else if (bounded != null && !emitter.suppressTraitAssocPlaceholders) {
                         add("Any?")
@@ -1229,7 +1240,7 @@ internal class TypePathLoweringContext(
                             val resolvedAssoc = emitter.resolveLiftedAssocParamName(bounded, assocKt)
                             when {
                                 shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt) -> "*"
-                                resolvedAssoc != null -> resolvedAssoc
+                                resolvedAssoc != null && !emitter.suppressTraitAssocPlaceholders -> resolvedAssoc
                                 !emitter.suppressTraitAssocPlaceholders && (bounded != null || isExternalCoreOps) -> "Any?"
                                 else -> null
                             }
@@ -2362,6 +2373,16 @@ internal class TypeParameterClauseEmitter(
                 fnWhere?.predicates?.let { addAll(it.toList()) }
             }
         val associatedOwners by lazy(LazyThreadSafetyMode.NONE) { collectAssociatedOwners(params, predicates) }
+        fun qualifyShadowedTraitBound(renderedBound: String): String {
+            val head = renderedBound.headKotlinTypePath()
+            if (head.isEmpty() || '.' in head || head !in declaredTypeParamNames) return renderedBound
+            val pkg =
+                emitter.importedSimpleNameToPkg[head]
+                    ?: emitter.resolveCrateSubpackageTargetPkg(head)
+                    ?: emitter.headerContext.packageName?.takeIf { head in emitter.inspector.declaredTraitsByName }
+                    ?: return renderedBound
+            return "$pkg.$renderedBound"
+        }
         for (pred in predicates) {
             if (pred is WherePredicate.TypePredicate) {
                 val assocTarget =
@@ -2385,7 +2406,7 @@ internal class TypeParameterClauseEmitter(
                             emptySet()
                         }
                     for (bound in pred.bounds.toList()) {
-                        val b = renderTypeParamBound(bound, projectedAssociatedNames = projectedAssociatedNames)
+                        val b = renderTypeParamBound(bound, projectedAssociatedNames = projectedAssociatedNames)?.let(::qualifyShadowedTraitBound)
                         if (b != null && b != "Any" && b != boundedTy &&
                             !boundMentionsPrunedName(b, prunedBoundArgNames) &&
                             (allowFnTypeBounds || !b.contains("->")) &&
@@ -2415,7 +2436,7 @@ internal class TypeParameterClauseEmitter(
                         emitter.currentBoundedTypeName = targetAssoc
                         try {
                             for (cb in ga.constraint.bounds.toList()) {
-                                val rendered = renderTypeParamBound(cb)
+                                val rendered = renderTypeParamBound(cb)?.let(::qualifyShadowedTraitBound)
                                 if (rendered != null && rendered != "Any" && rendered != targetAssoc &&
                                     !boundMentionsPrunedName(rendered, prunedBoundArgNames) &&
                                     (allowFnTypeBounds || !rendered.contains("->")) &&

@@ -160,9 +160,24 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
         (targetTy ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 }?.removeSuffix("?")?.trim())
             ?.startsWith("MutableList<") == true
     return if (elems != null) {
+        val elemWantsMutableList = elemParseTarget?.startsWith("MutableList<") == true
         val renderedElems =
             try {
-                elems.joinToString(", ") { renderNarrowCoercedNumericExpr(it, elemKind, indent, selfTypeName) }
+                elems.joinToString(", ") { elem ->
+                    val rendered = renderNarrowCoercedNumericExpr(elem, elemKind, indent, selfTypeName)
+                    if (elemWantsMutableList &&
+                        !rendered.startsWith("MutableList(") &&
+                        !rendered.startsWith("mutableListOf(") &&
+                        !rendered.endsWith(".toMutableList()") &&
+                        !rendered.startsWith("ArrayList(") &&
+                        inferExprRenderedType(elem, selfTypeName)?.trim()?.startsWith("MutableList<") != true
+                    ) {
+                        val atom = if (isAtomicPostfixReceiver(elem, rendered)) rendered else "($rendered)"
+                        "$atom.toMutableList()"
+                    } else {
+                        rendered
+                    }
+                }
             } finally {
                 currentExpectedParseTargetType = prevParseTarget
             }
@@ -1009,13 +1024,39 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
             }.map { (fieldName, group) ->
                 fieldName to (group.maxByOrNull { cfgAttrPreferenceScore(it.attrs) } ?: group.first())
             }
+    val expectedStructTypeArgs: Map<String, String> =
+        run {
+            val structDecl =
+                sameFileLayoutItems()
+                    .filterIsInstance<Item.Struct>()
+                    .singleOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == ctorBase }
+                    ?: return@run emptyMap()
+            val structTps =
+                structDecl.generics.params
+                    .toList()
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+            if (structTps.isEmpty()) return@run emptyMap()
+            val candidateExpected =
+                (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.takeIf { it.headPath.simpleKotlinTypeName() == ctorBase && it.typeArgs.size == structTps.size }
+                    ?: return@run emptyMap()
+            structTps.zip(candidateExpected.typeArgs.map { it.trim() }).toMap()
+        }
     val fieldArgs =
         activeFields.mapNotNull { (fieldName, fv) ->
             val fieldSynTy = inspector.structFieldSynTypesByType[ctorBase]?.get(fieldName)
-            val renderedFieldTy =
+            val rawRenderedFieldTy =
                 fieldSynTy?.let { renderType(it, selfTypeName) }
                     ?: scopedAbiKeysForRenderedType(ctorPath).firstNotNullOfOrNull { headerContext.crateStructFieldTypes["$it.$fieldName"] }
                     ?: headerContext.crateStructFieldTypes["$ctorBase.$fieldName"]
+            val renderedFieldTy =
+                rawRenderedFieldTy?.let { ty ->
+                    expectedStructTypeArgs[ty.trim()] ?: ty
+                }
             val prevFieldParseTarget = currentExpectedParseTargetType
             currentExpectedParseTargetType = renderedFieldTy
             var valText =

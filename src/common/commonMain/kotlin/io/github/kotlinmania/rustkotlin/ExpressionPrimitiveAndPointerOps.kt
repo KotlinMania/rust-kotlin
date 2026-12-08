@@ -504,7 +504,7 @@ internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
         return "$structSimple.typeLayout()"
     }
     CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.UnresolvedTypeLayout")
-    return "UnresolvedTypeLayout<$pointeeKt>()"
+    return if (pointeeKt == "*" || pointeeKt.isBlank()) "UnresolvedTypeLayout()" else "UnresolvedTypeLayout<$pointeeKt>()"
 }
 
 internal fun KotlinJ2KEmitter.sameFileFixedWidthEnumLayout(renderedType: String): String? {

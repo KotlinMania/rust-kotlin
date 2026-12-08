@@ -3581,4 +3581,176 @@ class BTreeBatchTranslationTest {
         assertContains(collectKt, "res.extend<IntoIter, A, B, C, D, ExA, ExB, ExC, ExD, Iter>(iter)")
         assertContains(collectKt, "res.extendABCDE<IntoIter, A, B, C, D, E, ExA, ExB, ExC, ExD, ExE, Iter>(iter)")
     }
+
+    @Test
+    fun wave30ArrayChunksSupertraitTryForEachShadowedResidualDrainMapWindowsAndPolymorphicIterLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    impl<B, C> ControlFlow<B, C> {
+                        pub fn break_value(self) -> Option<B> { match self { ControlFlow::Break(x) => Some(x), ControlFlow::Continue(_) => None } }
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> { fn from_residual(residual: R) -> Self; }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O> { type TryType: Try<Output = O, Residual = Self>; }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::ops::try_trait::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn try_for_each<F, R>(&mut self, mut f: F) -> R where Self: Sized, F: FnMut(Self::Item) -> R, R: Try<Output = ()> {
+                            loop {
+                                match self.next() {
+                                    Some(x) => { let _ = f(x); }
+                                    None => return R::from_output(()),
+                                }
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/zip.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait TrustedRandomAccessNoCoerce {
+                        fn size(&self) -> usize where Self: Iterator { 0 }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/array_chunks.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::iter::adapters::zip::TrustedRandomAccessNoCoerce;
+                    use crate::ops::control_flow::ControlFlow;
+                    pub struct ArrayChunks<I: Iterator, const N: usize> { iter: I }
+                    impl<I: Iterator, const N: usize> Iterator for ArrayChunks<I, N> {
+                        type Item = [I::Item; N];
+                        fn next(&mut self) -> Option<Self::Item> {
+                            self.try_for_each(ControlFlow::Break).break_value()
+                        }
+                    }
+                    pub trait SpecFold: Iterator {
+                        fn fold_chunk<B>(&mut self, init: B) -> B;
+                    }
+                    impl<I: Iterator, const N: usize> SpecFold for ArrayChunks<I, N> {
+                        fn fold_chunk<B>(&mut self, init: B) -> B { init }
+                    }
+                    impl<I: Iterator + TrustedRandomAccessNoCoerce, const N: usize> ArrayChunks<I, N> {
+                        pub fn fast_len(&self) -> usize { self.iter.size() }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::ops::try_trait::{Residual, Try};
+                    pub fn try_from_fn<F, T, R, const N: usize>(_cb: F) -> R
+                    where
+                        F: FnMut(usize) -> R,
+                        R: Try<Output = T, Residual: Residual<[T; N]>>,
+                    {
+                        loop {}
+                    }
+                    """.trimIndent(),
+                "mem/mod.rs" to
+                    """
+                    pub const unsafe fn conjure_zst<T>() -> T {
+                        const { assert!(core::mem::size_of::<T>() == 0); }
+                        loop {}
+                    }
+                    """.trimIndent(),
+                "array/drain.rs" to
+                    """
+                    use crate::mem::conjure_zst;
+                    use crate::ptr::{NonNull, drop_in_place};
+                    pub unsafe fn drain_drop_and_conjure<T>(slice: &mut [T]) -> T {
+                        drop_in_place(NonNull::from(slice).as_ptr());
+                        conjure_zst::<T>()
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map_windows.rs" to
+                    """
+                    use crate::mem::MaybeUninit;
+                    pub struct Buffer<T, const N: usize> {
+                        buffer: [[MaybeUninit<T>; N]; 2],
+                        start: usize,
+                    }
+                    impl<T, const N: usize> Buffer<T, N> {
+                        pub fn try_from_half(first_half: [T; N]) -> Option<Self> {
+                            let buffer = [MaybeUninit::new(first_half).transpose(), [const { MaybeUninit::uninit() }; N]];
+                            Some(Self { buffer, start: 0 })
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter/iter_inner.rs" to
+                    """
+                    use crate::mem::MaybeUninit;
+                    pub struct PolymorphicIter<Data: ?Sized> {
+                        data: Data,
+                    }
+                    impl<T, const N: usize> PolymorphicIter<[MaybeUninit<T>; N]> {
+                        pub fn empty() -> Self {
+                            PolymorphicIter { data: [const { MaybeUninit::uninit() }; N] }
+                        }
+                        pub fn clone_self(&self) -> Self {
+                            Self::empty()
+                        }
+                    }
+                    impl<T> PolymorphicIter<[MaybeUninit<T>]> {
+                        pub fn as_mut_slice(&mut self) -> &mut [MaybeUninit<T>] {
+                            &mut self.data
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val arrayChunksKt = renderCore(4, "iter.adapters.arraychunks")
+        assertContains(arrayChunksKt, "Iterator<ArrayChunks<I, Item>, List<Item>>")
+        assertContains(arrayChunksKt, "SpecFold<ArrayChunks<I, Item>, List<Item>>")
+        assertContains(arrayChunksKt, "ControlFlow.fromOutput<List<Item>, Unit>")
+        assertContains(arrayChunksKt, "import $coreNs.iter.adapters.zip.size")
+
+        val arrayModKt = renderCore(5, "array")
+        assertContains(arrayModKt, "Residual : $coreNs.ops.trytrait.Residual<")
+
+        val drainKt = renderCore(7, "array.drain")
+        assertContains(drainKt, "dropInPlace<List<T>>(")
+        assertContains(drainKt, "conjureZst<T>()")
+        assertFalse("conjureZst<T>(typeLayoutT" in drainKt, drainKt)
+
+        val mapWindowsKt = renderCore(8, "iter.adapters.mapwindows")
+        assertContains(mapWindowsKt, "mutableListOf(")
+        assertContains(mapWindowsKt, "MutableList(n) { MaybeUninit.uninit(UnresolvedTypeLayout<T>()) }")
+        assertFalse("UnresolvedTypeLayout<*>()" in mapWindowsKt, mapWindowsKt)
+
+        val iterInnerKt = renderCore(9, "array.iter.iterinner")
+        assertContains(iterInnerKt, "PolymorphicIter<MutableList<MaybeUninit<T>>>.asMutSlice")
+        assertContains(iterInnerKt, "data = MutableList(n) { MaybeUninit.uninit(UnresolvedTypeLayout<T>()) }")
+        assertContains(iterInnerKt, "PolymorphicIter.empty(")
+        assertFalse("PolymorphicIter.empty<MutableList<" in iterInnerKt, iterInnerKt)
+    }
 }

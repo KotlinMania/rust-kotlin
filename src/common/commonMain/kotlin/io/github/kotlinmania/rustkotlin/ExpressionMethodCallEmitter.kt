@@ -768,7 +768,15 @@ private class MethodCallLoweringContext(
                 ?.headKotlinTypePath()
                 ?.takeIf { it.isNotEmpty() }
         if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
-            val matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("${recvOwnerHead ?: recvOwnerSimple}.$method")
+            var matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("${recvOwnerHead ?: recvOwnerSimple}.$method")
+            if (!matchedCompanionExt && recvOwnerSimple in emitter.activeTypeParamNames) {
+                for (boundTrait in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()) {
+                    if (emitter.registerCompanionExtensionImportIfNeeded("$boundTrait.$method")) {
+                        matchedCompanionExt = true
+                        break
+                    }
+                }
+            }
             if (!matchedCompanionExt) {
                 val resolvedOwner = emitter.resolveTypeAliasOwnerName(recvOwnerSimple)
                 val hasDirectMember =

@@ -1065,6 +1065,19 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     allowGenericFallback = rawCallName == "as_nonnull_ptr",
                 )?.let { return it }
             }
+            if (segs.size >= 2 &&
+                segs[segs.lastIndex - 1].cleanIdent() == "NonNull" &&
+                rawCallName in setOf("from", "from_ref", "from_mut", "new", "new_unchecked") &&
+                unwrapped.args.size == 1
+            ) {
+                val arg0Expr = unwrapped.args.first()!!
+                inferExprRenderedType(arg0Expr, selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any?", "ConstPtr", "MutPtr", "NonNull") }
+                    ?.let { return it }
+                inferErasedPointerPointeeRenderedType(arg0Expr, selfTypeName)?.let { return it }
+            }
             if (segs.size == 1 && rawCallName != null) {
                 val ktCallName = rustFunctionIdentToKotlin(rawCallName)
                 val targetFn =
@@ -1376,8 +1389,22 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                 val expectedArgs = KotlinTokenWalker.splitTopLevelCommaList(expected.substringAfter('<').dropLast(1))
                 val fallbackArg = expectedArgs.singleOrNull()?.trim()
                 if (!fallbackArg.isNullOrEmpty() && fallbackArg != "*" && fallbackArg != "CVoid" && fallbackArg != "Any?") {
-                    inferredByFormal[singleFormal] = fallbackArg
+                    val resolvedArg =
+                        if ('<' in fallbackArg &&
+                            singleFormal in activeTypeParamNames &&
+                            KotlinTokenWalker(fallbackArg).containsIdentifier(singleFormal)
+                        ) {
+                            singleFormal
+                        } else {
+                            fallbackArg
+                        }
+                    inferredByFormal[singleFormal] = resolvedArg
                 }
+            } else if (ownerSimple != null &&
+                rawArgs.isEmpty() &&
+                singleFormal in activeTypeParamNames
+            ) {
+                inferredByFormal[singleFormal] = singleFormal
             }
         }
         for ((paramIdx, formalTp) in spec.strippedPointerParamTypeParams) {
@@ -4322,7 +4349,15 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         .substringAfterLast("->")
                         .trim()
                         .takeIf { it.isNotEmpty() }
-                } else if (foldArgExpr is Expr.Closure && exprMentionsControlFlowConstructor(foldArgExpr.body)) {
+                } else if (
+                    (foldArgExpr is Expr.Closure && exprMentionsControlFlowConstructor(foldArgExpr.body)) ||
+                    (
+                        foldArgExpr is Expr.Path &&
+                            foldArgExpr.qself == null &&
+                            foldArgExpr.path.cleanIdentStrings().takeLast(2) in
+                            setOf(listOf("ControlFlow", "Break"), listOf("ControlFlow", "Continue"))
+                    )
+                ) {
                     "ControlFlow"
                 } else {
                     null
@@ -4552,14 +4587,22 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 }
                             } else if (mappedKt == "ControlFlow" && ws.rawMethodName in setOf("from_output", "from_residual") && arity == 1) {
                                 val isTryForEach = calleeSig.ident.cleanIdent() == "try_for_each"
+                                val isControlFlowBreakPathArg =
+                                    isTryForEach &&
+                                        rawCallArgs.firstOrNull()?.let(::unwrapParenOrGroupExpr).let { arg ->
+                                            arg is Expr.Path &&
+                                                arg.qself == null &&
+                                                arg.path.cleanIdentStrings().takeLast(2) == listOf("ControlFlow", "Break")
+                                        }
                                 val cfBreak =
-                                    if (isTryForEach) {
+                                    if (isTryForEach && !isControlFlowBreakPathArg) {
                                         "Unit"
                                     } else {
-                                        expectedReturnRenderedType
+                                        (expectedReturnRenderedType ?: currentEnclosingReturnRenderedType)
                                             ?.removeSuffix("?")
                                             ?.trim()
                                             ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Unit") && !hasOutOfScopeTypeNames(it) }
+                                            ?: if (isTryForEach) "Unit" else null
                                     }
                                 val cfCont =
                                     if (isTryForEach) {

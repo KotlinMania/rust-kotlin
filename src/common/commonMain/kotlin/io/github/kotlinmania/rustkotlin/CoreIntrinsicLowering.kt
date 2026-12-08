@@ -897,7 +897,15 @@ public object CoreIntrinsicLowering {
 
         // 1. Same-file free or local function requiring `typeLayout<P>`
         if (segCount == 1) {
-            val sameFileFn = emitter.sameFileUniqueTopFn(rawName)
+            val localFileFn = emitter.localFileUniqueTopFn(rawName)
+            val sameFileFn =
+                localFileFn
+                    ?: emitter.sameFileUniqueTopFn(rawName)?.takeUnless { crossFn ->
+                        crossFn.sig.inputs.isEmpty() &&
+                            crossFn.sig.generics.params
+                                .toList()
+                                .count { it is GenericParam.TypeParam } == 1
+                    }
             if (sameFileFn != null) {
                 return resolveCalleeTypeLayoutArgs(
                     calleeSig = sameFileFn.sig,

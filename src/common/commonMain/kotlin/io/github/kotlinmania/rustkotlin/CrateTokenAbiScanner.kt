@@ -3979,16 +3979,40 @@ private class CrateAbiSessionScanner(
             }
             val astDefaultlessAssocs = mutableListOf<String>()
             val astResultMethods = linkedSetOf<String>()
+            val superTraitNameSet = superEntries.map { it.first }.toSet()
+            for (tItem in item.items) {
+                if (traitItemHasDocOnlyCfg(tItem)) continue
+                if (tItem is TraitItem.AssocType && tItem.default == null) {
+                    val assocKt = KotlinNamingPolicy.Default.toTypeIdentifier(tItem.ident.toString(), allowRawAbi = false)
+                    if (assocKt !in astDefaultlessAssocs) astDefaultlessAssocs += assocKt
+                }
+            }
             for (tItem in item.items) {
                 if (traitItemHasDocOnlyCfg(tItem)) continue
                 when (tItem) {
-                    is TraitItem.AssocType ->
-                        if (tItem.default == null) {
-                            val assocKt = KotlinNamingPolicy.Default.toTypeIdentifier(tItem.ident.toString(), allowRawAbi = false)
-                            if (assocKt !in astDefaultlessAssocs) astDefaultlessAssocs += assocKt
-                        }
+                    is TraitItem.AssocType -> Unit
                     is TraitItem.Fn -> {
                         val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                        if (tItem.default != null &&
+                            tItem.sig.hasSelfReceiver() &&
+                            item.generics.params.isEmpty() &&
+                            astDefaultlessAssocs.isEmpty() &&
+                            tItem.sig.generics.whereClause?.predicates?.toList().orEmpty().any { pred ->
+                                pred is WherePredicate.TypePredicate &&
+                                    (unwrapSynType(pred.boundedTy) as? SynType.Path)
+                                        ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                                        ?.path
+                                        ?.firstCleanIdent() == "Self" &&
+                                    pred.bounds.toList().any { b ->
+                                        b is TypeParamBound.Trait &&
+                                            b.maybe == null &&
+                                            b.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
+                                            b.path.lastKotlinTypeName() !in superTraitNameSet
+                                    }
+                            }
+                        ) {
+                            recordCompanionExtensionSubpkg(ktTrait, ktFn, currentSubpkg, isInstanceMethod = true)
+                        }
                         if (isSynResultReturnType(tItem.sig.output)) {
                             astResultMethods += ktFn
                         }

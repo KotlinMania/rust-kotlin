@@ -50,7 +50,8 @@ private fun KotlinJ2KEmitter.inferUntypedNullLocalFromStructFieldInit(
         object : Visit() {
             override fun visitExprStruct(e: Expr.Struct) {
                 if (inferred != null) return
-                val structName = e.path.lastKotlinTypeName()
+                val rawStructName = e.path.lastKotlinTypeName()
+                val structName = if (rawStructName == "Self") selfTypeName?.headKotlinTypePath() else rawStructName
                 if (structName != null) {
                     for (fv in e.fields.toList()) {
                         var argExpr = unwrapParenOrGroupExpr(fv.expr)
@@ -2318,7 +2319,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 remainingStmts,
                 selfTypeName,
                 allowPartialRangeSlice = allowPartialRangeSlice,
-            )
+            ) ?: inferUntypedNullLocalFromStructFieldInit(pat, remainingStmts, selfTypeName)
         } else {
             null
         }
