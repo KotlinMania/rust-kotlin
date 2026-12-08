@@ -4776,12 +4776,15 @@ class BTreeBatchTranslationTest {
                         fn next(&mut self) -> Option<Self::Item>;
                         fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
                         fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
-                        fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                        fn try_fold<B, F, R>(&mut self, mut init: B, mut f: F) -> R
                         where
                             Self: Sized,
                             F: FnMut(B, Self::Item) -> R,
                             R: Try<Output = B>,
                         {
+                            if let Some(x) = self.next() {
+                                init = f(init, x)?;
+                            }
                             R::from_output(init)
                         }
                         fn try_for_each<F, R>(&mut self, f: F) -> R
@@ -4927,5 +4930,330 @@ class BTreeBatchTranslationTest {
         assertFalse("Item, T : SpecIterEq<B, T, Item>, Item" in iterKt, iterKt)
         assertContains(iterKt, "interface SpecIterEq<B : Iterator<*, ItemB>, ItemB, T : SpecIterEq<B, ItemB, T, Item>, Item>")
         assertContains(iterKt, "specIterEq(b: B, f: (Item, ItemB) -> ControlFlow<Unit, Unit>): Boolean")
+    }
+
+    @Test
+    fun wave36LocalFnImplTraitUnifyIterTryFoldFlattenIntoIterBoundsTryFindCheckTryReduceSumProductSpecIterEqStepBySetupAndRepeatNNextLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "clone.rs" to
+                    """
+                    pub trait Clone: Sized {
+                        fn clone(&self) -> Self;
+                    }
+                    """.trimIndent(),
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O>: FromResidual<Self> {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub type ChangeOutputType<T, V> = <<T as Try>::Residual as Residual<V>>::TryType;
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    """.trimIndent(),
+                "iter/traits/accum.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait Sum<A = Self>: Sized {
+                        fn sum<I: Iterator<Item = A>>(iter: I) -> Self;
+                    }
+                    pub trait Product<A = Self>: Sized {
+                        fn product<I: Iterator<Item = A>>(iter: I) -> Self;
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::Try;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                        fn try_rfold<B, F, R>(&mut self, init: B, f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            R::from_output(init)
+                        }
+                        fn rfind<P>(&mut self, predicate: P) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                            P: FnMut(&Self::Item) -> bool,
+                        {
+                            fn check<T>(mut predicate: impl FnMut(&T) -> bool) -> impl FnMut((), T) -> ControlFlow<T> {
+                                move |(), x| if predicate(&x) { ControlFlow::Break(x) } else { ControlFlow::Continue(()) }
+                            }
+                            self.try_rfold((), check(predicate)).break_value()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/step_by.rs" to
+                    """
+                    pub trait SpecRangeSetup<T> {
+                        fn setup(inner: T, step: usize) -> T;
+                    }
+                    impl<T> SpecRangeSetup<T> for T {
+                        default fn setup(inner: T, _step: usize) -> T {
+                            inner
+                        }
+                    }
+                    pub struct StepBy<I> {
+                        iter: I,
+                        step_minus_one: usize,
+                    }
+                    impl<I> StepBy<I> {
+                        pub fn new(iter: I, step: usize) -> StepBy<I> {
+                            let iter = <I as SpecRangeSetup<I>>::setup(iter, step);
+                            StepBy { iter, step_minus_one: step - 1 }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat_n.rs" to
+                    """
+                    use crate::clone::Clone;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct RepeatN<A> {
+                        pub value: Option<A>,
+                    }
+                    pub fn repeat_n<T: Clone>(element: T, _count: usize) -> RepeatN<T> {
+                        RepeatN { value: Some(element) }
+                    }
+                    impl<A: Clone> Iterator for RepeatN<A> {
+                        type Item = A;
+                        fn next(&mut self) -> Option<A> {
+                            self.value.as_ref().map(Clone::clone)
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::clone::Clone;
+                    use crate::iter::sources::repeat_n::repeat_n;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::Try;
+                    pub fn repeat_item<T: Clone>(val: T) -> T {
+                        let mut iter = repeat_n(val, 1);
+                        iter.next().unwrap()
+                    }
+                    pub fn try_erased<R: Try>(mut cb: impl FnMut() -> R) -> ControlFlow<R::Residual> {
+                        let _item = cb().branch()?;
+                        ControlFlow::Continue(())
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::Try;
+                    pub struct FlattenCompat<I, U> {
+                        iter: I,
+                        frontiter: Option<U>,
+                    }
+                    impl<I, U> FlattenCompat<I, U>
+                    where
+                        I: Iterator<Item: IntoIterator<IntoIter = U>>,
+                    {
+                        fn iter_fold<Acc, Fold>(self, mut acc: Acc, mut fold: Fold) -> Acc
+                        where
+                            Fold: FnMut(Acc, U) -> Acc,
+                        {
+                            fn flatten<T: IntoIterator, Acc>(
+                                mut fold: impl FnMut(Acc, T::IntoIter) -> Acc,
+                            ) -> impl FnMut(Acc, T) -> Acc {
+                                move |acc, iter| fold(acc, iter.into_iter())
+                            }
+                            self.iter.fold(acc, flatten(fold))
+                        }
+                        fn iter_try_fold<Acc, Fold, R>(&mut self, mut acc: Acc, mut fold: Fold) -> R
+                        where
+                            Fold: FnMut(Acc, U) -> R,
+                            R: Try<Output = Acc>,
+                        {
+                            if let Some(u) = self.frontiter.take() {
+                                acc = fold(acc, u)?;
+                            }
+                            R::from_output(acc)
+                        }
+                    }
+                    impl<I, U> FlattenCompat<I, U>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator,
+                    {
+                        pub fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+                            fn advance<U: Iterator>(n: usize, iter: U) -> ControlFlow<(), usize> {
+                                ControlFlow::Continue(n)
+                            }
+                            match self.iter_try_fold(n, advance) {
+                                ControlFlow::Continue(rem) => Err(rem),
+                                ControlFlow::Break(()) => Ok(()),
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::traits::accum::{Product, Sum};
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::{ChangeOutputType, FromResidual, Residual, Try};
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn fold<B, F>(mut self, init: B, mut f: F) -> B
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> B,
+                        {
+                            init
+                        }
+                        fn try_fold<B, F, R>(&mut self, mut init: B, mut f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            if let Some(x) = self.next() {
+                                init = f(init, x)?;
+                            }
+                            R::from_output(init)
+                        }
+                        fn try_reduce<F, R>(&mut self, f: F) -> ChangeOutputType<R, Option<Self::Item>>
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item, Self::Item) -> R,
+                            R: Try<Output = Self::Item>,
+                            R::Residual: Residual<Option<Self::Item>>,
+                        {
+                            let first = match self.next() {
+                                Some(i) => i,
+                                None => return Try::from_output(None),
+                            };
+                            match self.try_fold(first, f).branch() {
+                                ControlFlow::Break(r) => FromResidual::from_residual(r),
+                                ControlFlow::Continue(i) => Try::from_output(Some(i)),
+                            }
+                        }
+                        fn try_find<F, R>(&mut self, f: F) -> ChangeOutputType<R, Option<Self::Item>>
+                        where
+                            Self: Sized,
+                            F: FnMut(&Self::Item) -> R,
+                            R: Try<Output = bool>,
+                            R::Residual: Residual<Option<Self::Item>>,
+                        {
+                            #[inline]
+                            fn check<I, V, R>(
+                                mut f: impl FnMut(&I) -> V,
+                            ) -> impl FnMut((), I) -> ControlFlow<ChangeOutputType<V, Option<I>>>
+                            where
+                                V: Try<Output = bool, Residual = R>,
+                                R: Residual<Option<I>>,
+                            {
+                                move |(), x| match f(&x).branch() {
+                                    ControlFlow::Continue(false) => ControlFlow::Continue(()),
+                                    ControlFlow::Continue(true) => ControlFlow::Break(Try::from_output(Some(x))),
+                                    ControlFlow::Break(r) => ControlFlow::Break(FromResidual::from_residual(r)),
+                                }
+                            }
+                            match self.try_fold((), check(f)) {
+                                ControlFlow::Break(x) => x,
+                                ControlFlow::Continue(()) => Try::from_output(None),
+                            }
+                        }
+                        fn sum<S>(self) -> S
+                        where
+                            Self: Sized,
+                            S: Sum<Self::Item>,
+                        {
+                            Sum::sum(self)
+                        }
+                        fn product<P>(self) -> P
+                        where
+                            Self: Sized,
+                            P: Product<Self::Item>,
+                        {
+                            Product::product(self)
+                        }
+                        fn eq_by<I, F>(self, other: I, eq: F) -> bool
+                        where
+                            Self: Sized,
+                            I: IntoIterator,
+                            F: FnMut(Self::Item, I::Item) -> bool,
+                        {
+                            self.spec_iter_eq(other.into_iter())
+                        }
+                    }
+                    trait SpecIterEq<B: Iterator>: Iterator {
+                        fn spec_iter_eq(self, b: B) -> bool;
+                    }
+                    impl<A: Iterator, B: Iterator> SpecIterEq<B> for A {
+                        fn spec_iter_eq(self, _b: B) -> bool { true }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val doubleEndedKt = renderCore(5, "iter.traits.doubleended")
+        assertContains(doubleEndedKt, "ControlFlow.fromOutput<Item, Unit>(wArg0)")
+        assertContains(doubleEndedKt, "ControlFlow.fromResidual<Item, Unit>(wArg0)")
+
+        val stepByKt = renderCore(6, "iter.adapters.stepby")
+        assertContains(stepByKt, "setupIFn: (I, Int) -> I = { wArg0, _ -> wArg0 }")
+
+        val arrayKt = renderCore(8, "array")
+        assertContains(arrayKt, "import $coreNs.iter.sources.repeatn.next")
+        assertContains(arrayKt, "is ControlFlow.Continue -> tryResult.cfContinueValue()")
+
+        val flattenKt = renderCore(9, "iter.adapters.flatten")
+        assertContains(flattenKt, "ItemI : IntoIterator<ItemU, U>")
+        assertContains(flattenKt, "U : Iterator<*, ItemU>")
+        assertContains(flattenKt, "ControlFlow.fromOutput<Unit, Int>(wArg0)")
+        assertContains(flattenKt, "ControlFlow.fromResidual<Unit, Int>(wArg0)")
+
+        val iterKt = renderCore(10, "iter.traits.iterator")
+        assertContains(iterKt, "this.tryFold(first, f, fromOutputRFn, fromResidualRFn).branch()")
+        assertContains(iterKt, "fromOutputTryTypeFn: (I?) -> TryType")
+        assertContains(iterKt, "fromResidualTryTypeFn: (R) -> TryType")
+        assertContains(iterKt, "sumSFn(")
+        assertContains(iterKt, "productPFn(")
+        assertContains(iterKt, "(this as T).specIterEq(")
     }
 }

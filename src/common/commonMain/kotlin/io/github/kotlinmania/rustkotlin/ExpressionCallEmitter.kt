@@ -438,6 +438,24 @@ internal class CallLoweringContext(
                         ?.value
             if (witness != null) return "$witness($fullArgs)"
         }
+        if (plainCalleeBase == "Sum.sum" || plainCalleeBase.endsWith(".Sum.sum")) {
+            val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
+            val witness =
+                retKey?.let { emitter.currentTypeParamWitnessCalls[it to "sum"] }
+                    ?: emitter.currentTypeParamWitnessCalls.entries
+                        .singleOrNull { it.key.second == "sum" }
+                        ?.value
+            if (witness != null) return "$witness($fullArgs)"
+        }
+        if (plainCalleeBase == "Product.product" || plainCalleeBase.endsWith(".Product.product")) {
+            val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
+            val witness =
+                retKey?.let { emitter.currentTypeParamWitnessCalls[it to "product"] }
+                    ?: emitter.currentTypeParamWitnessCalls.entries
+                        .singleOrNull { it.key.second == "product" }
+                        ?.value
+            if (witness != null) return "$witness($fullArgs)"
+        }
         if ((plainCalleeBase == "zip" || plainCalleeBase.endsWith(".zip")) &&
             explicitGenericArgs.isEmpty() &&
             nonUnitArgs.size == 2 &&

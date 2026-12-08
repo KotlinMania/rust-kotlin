@@ -2586,10 +2586,14 @@ private class CrateAbiSessionScanner(
                                     null
                                 }
                             // Match the emitter's owner-relative bounds so repeated constraints do not register member imports.
+                            val declaredTraitSimpleNames = declaredTraitAsts.keys.mapTo(hashSetOf()) { it.substringAfterLast('.') }
                             val hasExtraImplBounds =
                                 declaresExtraNonImplicitImplTraitBounds(item, localOwnerGenerics ?: Generics()) { path ->
                                     val bound = path.lastKotlinTypeName()
-                                    bound != null && bound in RUST_STD_IMPLICIT_SUPERTRAITS && bound !in fileLocalOwners
+                                    bound != null &&
+                                        bound in RUST_STD_IMPLICIT_SUPERTRAITS &&
+                                        bound !in fileLocalOwners &&
+                                        bound !in declaredTraitSimpleNames
                                 }
                             val attachesLocally =
                                 localOwnerGenerics != null && (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)

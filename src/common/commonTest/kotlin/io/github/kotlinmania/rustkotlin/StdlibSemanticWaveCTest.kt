@@ -213,7 +213,7 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         assertContains(output, "val (c) = okValueVal as MixedUnit.Char")
-        assertContains(output, "is ControlFlow.Continue<*, *> -> tryResult.cfContinueValue()")
+        assertContains(output, "is ControlFlow.Continue -> tryResult.cfContinueValue()")
         assertContains(output, "ControlFlow.Break<Boolean, UInt>")
         assertContains(output, "var selfMut = this")
         assertContains(output, "selfMut = next")

@@ -3663,7 +3663,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     val forwardedMethodWitnessArgs =
         rawForwardedMethodWitnessArgs.ifEmpty {
             when {
-                rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2 -> {
+                rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold", "iter_try_fold", "iter_try_rfold") && allMethodArgs.size == 2 -> {
                     val foldArgUnwrapped = emitter.unwrapParenOrGroupExpr(allMethodArgs[1])
                     val foldArgRet =
                         emitter
@@ -4153,7 +4153,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                             emitter.currentTraitSelfTypeParam != null &&
                             recvTrimmed == "this" &&
                             rawMethod !in emitter.currentTraitMethodRawNames &&
-                            emitter.activeLocalBlockItems.any { item ->
+                            (emitter.activeLocalBlockItems + emitter.file.items).any { item ->
                                 item is Item.Impl &&
                                     !itemHasDocOnlyCfg(item) &&
                                     item.generics.params

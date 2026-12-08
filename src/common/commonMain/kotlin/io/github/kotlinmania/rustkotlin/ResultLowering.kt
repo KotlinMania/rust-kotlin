@@ -338,9 +338,10 @@ internal fun renderTaggedTwoArmTry(
         } else {
             ""
         }
+    val starArgs = if (!isUntypedScrutinee && sumTypeName == "ControlFlow") "" else "<*, *>"
     val arms =
-        "is $sumTypeName.$continueArmSimple<*, *> -> tryResult.$continueAccessor; " +
-            "is $sumTypeName.$earlyReturnArmSimple<*, *> -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
+        "is $sumTypeName.$continueArmSimple$starArgs -> tryResult.$continueAccessor; " +
+            "is $sumTypeName.$earlyReturnArmSimple$starArgs -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
     // A when subject declaration cannot contain the writable property used for some Rust borrows.
     return if ("var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }) {
         "kotlin.run { val tryResult = $scrutineeExpr; when (tryResult) { $arms } }"

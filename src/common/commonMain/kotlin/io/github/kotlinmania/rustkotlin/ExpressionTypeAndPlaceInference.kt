@@ -873,12 +873,25 @@ private class ExprTypeInferenceEngine(
             if (constTy != null) return emitter.renderType(constTy, selfTypeName)
             if (segs.size == 1) {
                 val ktLocal = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                return emitter.currentTypedLocals[ktLocal]
-                    ?: when {
-                        raw in inspector.unitStructNames -> raw
-                        isInCoreOrRustLangScope() -> emitter.resolveStdlibUnitStructValueExpr(listOf(raw))?.removeSuffix("()")
-                        else -> null
-                    }
+                emitter.currentTypedLocals[ktLocal]?.let { return it }
+                val localFn =
+                    emitter.activeLocalBlockItems
+                        .filterIsInstance<Item.Fn>()
+                        .lastOrNull { !itemHasDocOnlyCfg(it) && it.sig.cleanFnName() == raw }
+                if (localFn != null) {
+                    val fnInputs =
+                        localFn.sig.inputs
+                            .toList()
+                            .filterIsInstance<FnArg.Typed>()
+                            .joinToString(", ") { emitter.renderType(it.patType.ty, selfTypeName) }
+                    val fnOut = extractReturnSynType(localFn.sig.output)?.let { emitter.renderType(it, selfTypeName) } ?: "Unit"
+                    return "($fnInputs) -> $fnOut"
+                }
+                return when {
+                    raw in inspector.unitStructNames -> raw
+                    isInCoreOrRustLangScope() -> emitter.resolveStdlibUnitStructValueExpr(listOf(raw))?.removeSuffix("()")
+                    else -> null
+                }
             }
             return null
         }
@@ -1886,7 +1899,7 @@ private class ExprTypeInferenceEngine(
             }
         }
         if (expr.turbofish == null &&
-            rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold", "try_map") &&
+            rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold", "iter_try_fold", "iter_try_rfold", "try_map") &&
             expr.args.len() >= 1
         ) {
             val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
@@ -4760,6 +4773,56 @@ internal fun KotlinJ2KEmitter.substituteCallReturnType(
                 if (parsedArg.simpleName == pHeadKt && parsedArg.typeArgs.size == pArgs.size) {
                     pArgs.zip(parsedArg.typeArgs).forEach { (pArg, aArg) ->
                         matchParamAndArg(pArg.type, aArg)
+                    }
+                }
+            }
+            is SynType.ImplTrait -> {
+                val cleanArg = argRenderedRaw.trim().removeSurrounding("(", ")")
+                val arrowIdx =
+                    run {
+                        var depth = 0
+                        var found = -1
+                        var i = 0
+                        while (i < cleanArg.length - 1) {
+                            when (cleanArg[i]) {
+                                '(', '<', '[' -> depth++
+                                ')', '>', ']' -> if (depth > 0) depth--
+                                '-' ->
+                                    if (depth == 0 && cleanArg[i + 1] == '>') {
+                                        found = i
+                                        break
+                                    }
+                            }
+                            i++
+                        }
+                        found
+                    }
+                if (arrowIdx > 0) {
+                    val argParamsText = cleanArg.substring(0, arrowIdx).trim().removeSurrounding("(", ")")
+                    val argParams = if (argParamsText.isEmpty()) emptyList() else KotlinTokenWalker.splitTopLevelCommaList(argParamsText)
+                    val argRetText = cleanArg.substring(arrowIdx + 2).trim()
+                    val fnParen =
+                        u.bounds
+                            .toList()
+                            .filterIsInstance<TypeParamBound.Trait>()
+                            .firstNotNullOfOrNull { tb ->
+                                val last = tb.path.segments.last()
+                                if (last?.cleanIdent() in setOf("Fn", "FnMut", "FnOnce")) {
+                                    last?.arguments as? PathArguments.Parenthesized
+                                } else {
+                                    null
+                                }
+                            }
+                    if (fnParen != null) {
+                        val formalInputs = fnParen.inputs.toList().map { it.ty }
+                        if (formalInputs.size == argParams.size) {
+                            formalInputs.zip(argParams).forEach { (pTy, aStr) ->
+                                matchParamAndArg(pTy, aStr)
+                            }
+                        }
+                        extractReturnSynType(fnParen.output)?.let { outSyn ->
+                            matchParamAndArg(outSyn, argRetText)
+                        }
                     }
                 }
             }
