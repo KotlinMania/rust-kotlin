@@ -46,6 +46,10 @@ internal fun KotlinJ2KEmitter.lookupDeclaredTraitAst(ktTrait: String, traitPath:
 
 internal fun KotlinJ2KEmitter.isSelfParameterizedTraitName(ktTrait: String): Boolean {
     if (ktTrait == "Copy") return false
+    if (ktTrait in setOf("FusedIterator", "TrustedLen")) {
+        val decl = lookupDeclaredTraitAst(ktTrait)
+        if (decl == null || decl.items.isEmpty()) return false
+    }
     if (ktTrait in inspector.declaredTraitsByName) {
         return ktTrait in inspector.selfParameterizedTraits
     }
@@ -62,6 +66,10 @@ internal val STDLIB_DEFAULTLESS_ASSOC_TYPES: Map<String, List<String>>
     get() = activeRules().stdlibDefaultlessAssocTypes
 
 internal fun KotlinJ2KEmitter.lookupTraitDefaultlessAssocTypes(ktTrait: String, traitPath: Path? = null): List<String> {
+    if (ktTrait in setOf("FusedIterator", "TrustedLen")) {
+        val decl = lookupDeclaredTraitAst(ktTrait, traitPath)
+        if (decl != null && decl.items.isEmpty()) return emptyList()
+    }
     lookupScopedTraitMetadata(
         ktTrait = ktTrait,
         traitPath = traitPath,

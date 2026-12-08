@@ -230,6 +230,22 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
                         }
                     }.distinct()
             matchingReturns.singleOrNull()
+                ?: sameFileUniqueImplMethod(null, rawM)
+                    ?.first
+                    ?.sig
+                    ?.output
+                    ?.let(::extractReturnSynType)
+                    ?.let(::unwrapSynType)
+                    ?.let { uRet ->
+                        if (uRet is SynType.Reference &&
+                            uRet.mutability != null &&
+                            resolveNumericKind(renderType(uRet.elem, selfTypeName)) != null
+                        ) {
+                            DerefPlaceKind.MUTABLE_REFERENCE
+                        } else {
+                            null
+                        }
+                    }
         }
         else -> null
     }
@@ -470,6 +486,23 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 ?: mutablePlaceValueType(innerRenderedTy)
                 ?: rawPointerPointeeType(innerRenderedTy)
                 ?: innerRenderedTy.takeIf { derefCompoundKind == DerefPlaceKind.MUTABLE_REFERENCE }
+                ?: (unwrapParenOrGroupExpr(derefInner) as? Expr.MethodCall)
+                    ?.takeIf { it.args.isEmpty() && derefCompoundKind == DerefPlaceKind.MUTABLE_REFERENCE }
+                    ?.let { mc ->
+                        sameFileUniqueImplMethod(null, mc.method.toString().removePrefix("r#"))
+                            ?.first
+                            ?.sig
+                            ?.output
+                            ?.let(::extractReturnSynType)
+                            ?.let(::unwrapSynType)
+                            ?.let { uRet ->
+                                if (uRet is SynType.Reference && uRet.mutability != null) {
+                                    renderType(uRet.elem, selfTypeName)
+                                } else {
+                                    null
+                                }
+                            }
+                    }
         val placeNumKind = placePointeeTy?.let(::resolveNumericKind)
         val rhs =
             if (placeNumKind != null) {

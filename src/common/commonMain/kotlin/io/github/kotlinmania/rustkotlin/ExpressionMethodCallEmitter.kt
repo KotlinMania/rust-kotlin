@@ -3243,6 +3243,41 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
                     }
                 }
+                rawMethod == "try_for_each" && allMethodArgs.size == 1 -> {
+                    val fnArgUnwrapped = emitter.unwrapParenOrGroupExpr(allMethodArgs[0])
+                    val fnArgRet =
+                        emitter
+                            .inferExprRenderedType(allMethodArgs[0], selfTypeName)
+                            ?.trim()
+                            ?.takeIf { "->" in it }
+                            ?.substringAfterLast("->")
+                            ?.trim()
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?: (fnArgUnwrapped as? Expr.Closure)?.let { cl ->
+                                val bodyTy = emitter.inferExprRenderedType(cl.body, selfTypeName)?.trim()
+                                when {
+                                    bodyTy?.headKotlinTypePath() == "ControlFlow" -> "ControlFlow"
+                                    emitter.exprMentionsControlFlowConstructor(cl.body) -> "ControlFlow"
+                                    else -> bodyTy
+                                }
+                            }
+                    val retTp =
+                        fnArgRet
+                            ?: (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                    if (retTp?.headKotlinTypePath() == "ControlFlow") {
+                        listOf(
+                            "{ wArg0: Unit -> ControlFlow.fromOutput<Unit, Unit>(wArg0) }",
+                            "{ wArg0: ControlFlow<Unit, Nothing> -> ControlFlow.fromResidual<Unit, Unit>(wArg0) }",
+                        )
+                    } else {
+                        val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                        val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+                        if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
+                    }
+                }
                 rawMethod == "into_try" && allMethodArgs.isEmpty() -> {
                     val retTp =
                         (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)

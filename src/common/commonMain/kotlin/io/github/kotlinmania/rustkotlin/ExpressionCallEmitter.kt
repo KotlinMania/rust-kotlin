@@ -519,28 +519,33 @@ internal class CallLoweringContext(
                                 }
                             }
                         }
-                        val retExpectedMatchesHead =
-                            (
-                                kotlinExpectedRet != null &&
-                                    rawRetTpl != null &&
-                                    kotlinExpectedRet
-                                        .removeSuffix("?")
-                                        .trim()
-                                        .headKotlinTypePath()
-                                        .simpleKotlinTypeName() ==
-                                    rawRetTpl
-                                        .removeSuffix("?")
-                                        .trim()
-                                        .headKotlinTypePath()
-                                        .simpleKotlinTypeName()
-                            ) ||
-                                (expectedAliasOwner != null && expectedAliasOwner == canonicalOwner)
-                        val alreadyKotlinInferable =
+                        val directHeadMatches =
                             kotlinExpectedRet != null &&
+                                rawRetTpl != null &&
+                                kotlinExpectedRet
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName() ==
+                                rawRetTpl
+                                    .removeSuffix("?")
+                                    .trim()
+                                    .headKotlinTypePath()
+                                    .simpleKotlinTypeName()
+                        val isTypeAliasTarget =
+                            expectedAliasParsed != null &&
+                                expectedAliasOwner != null &&
+                                expectedAliasOwner != expectedAliasParsed.simpleName
+                        val alreadyKotlinInferable =
+                            (
+                                (savedParseTarget == null && emitter.currentDirectTailReturnExpr === expr) ||
+                                    (directHeadMatches && !isTypeAliasTarget && emitter.callArgumentNestingDepth == 0)
+                            ) &&
+                                kotlinExpectedRet != null &&
                                 formalTps.all { tp ->
                                     tp in paramIdents ||
                                         tp in directBindings ||
-                                        (retExpectedMatchesHead && tp in retIdents)
+                                        (directHeadMatches && tp in retIdents)
                                 }
                         if (hasUninferableTp && !alreadyKotlinInferable) {
                             val bindings = linkedMapOf<String, String>()
@@ -2672,6 +2677,19 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     for ((extKey, subpkgs) in headerContext.crateCompanionExtensionSubpackages) {
         if (!extKey.endsWith(suffix)) continue
         if (extKey !in headerContext.crateInstanceMethodKeys) continue
+        val extOwner = extKey.substringBeforeLast('.').substringAfterLast('.')
+        if (extOwner.isNotEmpty() &&
+            hasCrateDeclaredTrait(extOwner) &&
+            !isNonNominalOnlyTrait(extOwner) &&
+            lookupDeclaredTraitAst(extOwner)?.items?.any { tItem ->
+                tItem is TraitItem.Fn &&
+                    !traitItemHasDocOnlyCfg(tItem) &&
+                    tItem.sig.hasSelfReceiver() &&
+                    rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodPart
+            } == true
+        ) {
+            continue
+        }
         matchingSubpkgs.addAll(subpkgs)
         if (matchingSubpkgs.size > 1) return
     }

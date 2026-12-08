@@ -2141,7 +2141,13 @@ private class TypeParamWitnessAnalyzer(
                     } else if (fnPath != null && fnPath.segments.size == 1) {
                         val lastSeg = fnPath.segments.last()
                         if (lastSeg != null && lastSeg.arguments !is PathArguments.AngleBracketed) {
-                            emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
+                            val localBlockFn =
+                                block.stmts
+                                    .filterIsInstance<Stmt.ItemStmt>()
+                                    .map { it.item }
+                                    .filterIsInstance<Item.Fn>()
+                                    .singleOrNull { !itemHasDocOnlyCfg(it) && it.sig.cleanFnName() == lastSeg.cleanIdent() }
+                            (localBlockFn ?: emitter.sameFileUniqueTopFn(lastSeg.cleanIdent()))?.let { targetFn ->
                                 val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }
                                 val unified =
                                     unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
@@ -4024,11 +4030,14 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
         val tryFoldArgReturnTarget: String? =
             if (!hasNeverShortCircuitWrapArg &&
                 ws.rawMethodName in setOf("from_output", "from_residual", "branch") &&
-                calleeSig.ident.cleanIdent() in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
-                rawCallArgs.size >= 2
+                (
+                    (calleeSig.ident.cleanIdent() in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && rawCallArgs.size >= 2) ||
+                        (calleeSig.ident.cleanIdent() == "try_for_each" && rawCallArgs.size >= 1)
+                )
             ) {
-                val foldArgExpr = unwrapParenOrGroupExpr(rawCallArgs[1])
-                val foldArgTy = inferExprRenderedType(rawCallArgs[1], selfTypeName)?.trim()
+                val closureIdx = if (calleeSig.ident.cleanIdent() == "try_for_each") 0 else 1
+                val foldArgExpr = unwrapParenOrGroupExpr(rawCallArgs[closureIdx])
+                val foldArgTy = inferExprRenderedType(rawCallArgs[closureIdx], selfTypeName)?.trim()
                 if (foldArgTy != null && "->" in foldArgTy) {
                     foldArgTy
                         .substringAfterLast("->")
@@ -4255,12 +4264,22 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     "{ $mappedKt.$ktMethod() }"
                                 }
                             } else if (mappedKt == "ControlFlow" && ws.rawMethodName in setOf("from_output", "from_residual") && arity == 1) {
-                                val cfBreak = expectedReturnRenderedType?.removeSuffix("?")?.trim()?.takeIf { it in activeTypeParamNames }
+                                val isTryForEach = calleeSig.ident.cleanIdent() == "try_for_each"
+                                val cfBreak =
+                                    if (isTryForEach) {
+                                        "Unit"
+                                    } else {
+                                        expectedReturnRenderedType?.removeSuffix("?")?.trim()?.takeIf { it in activeTypeParamNames }
+                                    }
                                 val cfCont =
-                                    rawCallArgs
-                                        .firstOrNull()
-                                        ?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
-                                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                                    if (isTryForEach) {
+                                        "Unit"
+                                    } else {
+                                        rawCallArgs
+                                            .firstOrNull()
+                                            ?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+                                            ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                                    }
                                 if (cfBreak != null && cfCont != null) {
                                     if (ws.rawMethodName == "from_output") {
                                         "{ wArg0: $cfCont -> ControlFlow.fromOutput<$cfBreak, $cfCont>(wArg0) }"

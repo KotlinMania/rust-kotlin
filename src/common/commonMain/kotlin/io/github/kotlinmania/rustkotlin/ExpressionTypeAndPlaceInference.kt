@@ -1254,7 +1254,20 @@ private class ExprTypeInferenceEngine(
             }
             return null
         }
-        val fnPath = anyFnPath ?: return null
+        val fnPath =
+            anyFnPath ?: run {
+                val calleeTy = emitter.inferExprRenderedType(expr.func, selfTypeName)?.trim()
+                if (calleeTy != null && "->" in calleeTy) {
+                    val retPart =
+                        calleeTy
+                            .substringAfterLast("->")
+                            .trim()
+                            .removeSuffix(")")
+                            .trim()
+                    if (retPart.isNotEmpty()) return retPart
+                }
+                return null
+            }
         if (fnPath.qself == null && expr.args.len() >= 2) {
             val lastCallRaw = fnPath.path.lastCleanIdent()
             if (lastCallRaw in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold")) {

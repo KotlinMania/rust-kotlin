@@ -1863,4 +1863,78 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, "kmCompareValues(k, end) <= 0")
         assertContains(mapKt, "kmCompareValues(k, end) < 0")
     }
+
+    @Test
+    fun wave15TryForEachControlFlowPredicateCastDuplicateLocalCheckFnAndNominalIterImportSkipLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    impl<B, C> ControlFlow<B, C> {
+                        pub fn from_output(c: C) -> Self { Self::Continue(c) }
+                        pub fn from_residual(b: B) -> Self { Self::Break(b) }
+                    }
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::ops::try_trait::{ControlFlow, Try};
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn try_for_each<F, R>(&mut self, mut f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item) -> R,
+                            R: Try<Output = ()>,
+                        {
+                            while let Some(x) = self.next() {
+                                f(x)?;
+                            }
+                            try { () }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::ControlFlow;
+                    pub struct Filter<I, P> { iter: I, predicate: P }
+                    impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
+                        pub fn count_matching(&mut self) -> usize {
+                            let mut n = 0usize;
+                            let _ = self.iter.try_for_each(|el| {
+                                n += (self.predicate)(&el) as usize;
+                                if n < 4 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+                            });
+                            n
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val filterKt =
+            renderSingleKotlinFile(
+                coreFiles[2].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.filter",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(filterKt, "if ((this.predicate)(el)) 1 else 0")
+        assertContains(filterKt, "ControlFlow.fromOutput<Unit, Unit>(wArg0)")
+        assertFalse(filterKt.contains("import $coreNs.iter.traits.iterator.tryForEach"))
+    }
 }
