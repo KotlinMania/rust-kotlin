@@ -2559,8 +2559,26 @@ private class ExprPathResolutionEmitter(
                                 else -> null
                             }
                         }
-                    val headTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)
+                    val rawHeadTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)
                     val topFn = CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, cleanLast)
+                    val headTypeArgs =
+                        if (topFn != null && rawHeadTypeArgs.startsWith("<") && rawHeadTypeArgs.endsWith(">")) {
+                            val apitCount = emitter.desugarSelfParamImplTraitArgs(topFn.sig).second.size
+                            val origTpCount =
+                                topFn.sig.generics.params
+                                    .toList()
+                                    .count { it is GenericParam.TypeParam }
+                            val explicitArgCount =
+                                KotlinTokenWalker.splitTopLevelCommaList(rawHeadTypeArgs.removePrefix("<").removeSuffix(">")).size
+                            if (apitCount > 0 && explicitArgCount == origTpCount) {
+                                val extraUnderscores = List(apitCount) { "_" }.joinToString(", ")
+                                "<${rawHeadTypeArgs.removePrefix("<").removeSuffix(">")}, $extraUnderscores>"
+                            } else {
+                                rawHeadTypeArgs
+                            }
+                        } else {
+                            rawHeadTypeArgs
+                        }
                     val valueArity =
                         topFn
                             ?.sig
@@ -2775,6 +2793,8 @@ private class ExprPathResolutionEmitter(
             when {
                 rawIdent == "self" -> scopeBuilder.resolveLocalKotlinName("self") ?: "this"
                 rawIdent == "Self" -> selfBase ?: "Self"
+                isSingleSegment && isLast && arguments is PathArguments.None && cleanIdent in emitter.activeGuardBindingSubstitutions ->
+                    emitter.activeGuardBindingSubstitutions.getValue(cleanIdent)
                 isSingleSegment && isLast && arguments is PathArguments.None && localKotlinName != null -> localKotlinName
                 isLast && emitter.isScreamingSnakeIdent(rawIdent) ->
                     if (cleanIdent in inspector.declaredTopLevelFnRawNames ||
@@ -2909,8 +2929,28 @@ private class ExprPathResolutionEmitter(
             if (fnSpec != null) {
                 val explicitArgs = arguments.args.toList()
                 val explicitTypeArgs = explicitArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
-                val fullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
+                val rawFullTypeArgs = emitter.augmentCalleeGenericTypeArgs(resolvedBase, explicitArgs, emptyList(), typeArgs, selfTypeName)
                 val sameFileFn = emitter.sameFileUniqueTopFn(rawIdent)
+                val targetTopFn =
+                    sameFileFn ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, rawIdent.removePrefix("r#"))
+                val fullTypeArgs =
+                    if (targetTopFn != null && rawFullTypeArgs.startsWith("<") && rawFullTypeArgs.endsWith(">")) {
+                        val apitCount = emitter.desugarSelfParamImplTraitArgs(targetTopFn.sig).second.size
+                        val origTpCount =
+                            targetTopFn.sig.generics.params
+                                .toList()
+                                .count { it is GenericParam.TypeParam }
+                        val explicitArgCount =
+                            KotlinTokenWalker.splitTopLevelCommaList(rawFullTypeArgs.removePrefix("<").removeSuffix(">")).size
+                        if (apitCount > 0 && explicitArgCount == origTpCount) {
+                            val extraUnderscores = List(apitCount) { "_" }.joinToString(", ")
+                            "<${rawFullTypeArgs.removePrefix("<").removeSuffix(">")}, $extraUnderscores>"
+                        } else {
+                            rawFullTypeArgs
+                        }
+                    } else {
+                        rawFullTypeArgs
+                    }
                 val typedInputs =
                     sameFileFn
                         ?.sig
@@ -3180,6 +3220,19 @@ private class ExprPathResolutionEmitter(
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.cmp.Ordering")
             return "{ a, b -> kmCompareValues(a, b).let { cmpSign -> when { cmpSign < 0 -> Ordering.Less; cmpSign > 0 -> Ordering.Greater; else -> Ordering.Equal } } }"
+        }
+        if (cleanPrev == "Ord" &&
+            baseMethodKt in setOf("max", "min") &&
+            (
+                "core" in headerContext.crateNamespaces ||
+                    headerContext.packageName?.startsWith(CoreIntrinsicLowering.resolveCoreNamespace(headerContext)) == true
+            )
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            if (headerContext.packageName != "$coreNs.cmp") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.cmp.$baseMethodKt")
+            }
+            return "{ a, b -> $baseMethodKt(a, b) }"
         }
         val ownerKt = selfBaseOrTypeIdent(cleanPrev)
         val crateTraitAst =

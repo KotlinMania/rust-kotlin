@@ -3688,7 +3688,23 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 ?.removeSuffix("?")
                                 ?.trim()
                     if (retTp?.headKotlinTypePath() == "ControlFlow") {
-                        listOf("{ wArg0 -> ControlFlow.fromOutput(wArg0) }", "{ wArg0 -> ControlFlow.fromResidual(wArg0) }")
+                        val cfPair = retTp.asKotlinRenderedType()?.pairArgsOf("ControlFlow")
+                        val cfBreak = cfPair?.first?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) }
+                        val cfCont =
+                            cfPair?.second?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) }
+                                ?: emitter
+                                    .inferExprRenderedType(allMethodArgs[0], selfTypeName)
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                        if (cfBreak != null && cfCont != null) {
+                            listOf(
+                                "{ wArg0: $cfCont -> ControlFlow.fromOutput<$cfBreak, $cfCont>(wArg0) }",
+                                "{ wArg0: ControlFlow<$cfBreak, Nothing> -> ControlFlow.fromResidual<$cfBreak, $cfCont>(wArg0) }",
+                            )
+                        } else {
+                            listOf("{ wArg0 -> ControlFlow.fromOutput(wArg0) }", "{ wArg0 -> ControlFlow.fromResidual(wArg0) }")
+                        }
                     } else {
                         val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
                         val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
@@ -3701,10 +3717,24 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     if (wrapSegs != null &&
                         wrapSegs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
                     ) {
-                        listOf(
-                            "{ wArg0 -> NeverShortCircuit.fromOutput(wArg0) }",
-                            "{ wArg0 -> NeverShortCircuit.fromResidual(wArg0) }",
-                        )
+                        val outTy =
+                            (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+                        if (outTy != null) {
+                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.trytrait.NeverShortCircuitResidual")
+                            listOf(
+                                "{ wArg0: $outTy -> NeverShortCircuit.fromOutput(wArg0) }",
+                                "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<$outTy>(wArg0) }",
+                            )
+                        } else {
+                            listOf(
+                                "{ wArg0 -> NeverShortCircuit.fromOutput(wArg0) }",
+                                "{ wArg0 -> NeverShortCircuit.fromResidual(wArg0) }",
+                            )
+                        }
                     } else {
                         val retTp =
                             (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
@@ -3729,7 +3759,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                             ?: (fnArgUnwrapped as? Expr.Closure)?.let { cl ->
                                 val bodyTy = emitter.inferExprRenderedType(cl.body, selfTypeName)?.trim()
                                 when {
-                                    bodyTy?.headKotlinTypePath() == "ControlFlow" -> "ControlFlow"
+                                    bodyTy?.headKotlinTypePath() == "ControlFlow" -> bodyTy
                                     emitter.exprMentionsControlFlowConstructor(cl.body) -> "ControlFlow"
                                     else -> bodyTy
                                 }
@@ -3740,9 +3770,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 ?.removeSuffix("?")
                                 ?.trim()
                     if (retTp?.headKotlinTypePath() == "ControlFlow") {
+                        val cfPair = retTp.asKotlinRenderedType()?.pairArgsOf("ControlFlow")
+                        val cfBreak = cfPair?.first?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) } ?: "Unit"
+                        val cfCont = cfPair?.second?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) } ?: "Unit"
                         listOf(
-                            "{ wArg0: Unit -> ControlFlow.fromOutput<Unit, Unit>(wArg0) }",
-                            "{ wArg0: ControlFlow<Unit, Nothing> -> ControlFlow.fromResidual<Unit, Unit>(wArg0) }",
+                            "{ wArg0: $cfCont -> ControlFlow.fromOutput<$cfBreak, $cfCont>(wArg0) }",
+                            "{ wArg0: ControlFlow<$cfBreak, Nothing> -> ControlFlow.fromResidual<$cfBreak, $cfCont>(wArg0) }",
                         )
                     } else {
                         val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
@@ -4128,9 +4161,28 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .any { it is GenericParam.TypeParam } &&
                                     item.items.any { m -> m is ImplItem.Fn && m.sig.cleanFnName() == rawMethod }
                             }
+                    val extraSelfBoundTarget =
+                        if (emitter.inTraitDefaultMethodBody &&
+                            recvTrimmed == "this" &&
+                            rawMethod !in emitter.currentTraitMethodRawNames &&
+                            emitter.currentTraitMethodExtraSelfBounds.isNotEmpty()
+                        ) {
+                            emitter.currentTraitMethodExtraSelfBounds
+                                .firstOrNull { (subTraitKt, _) ->
+                                    val trDecl = emitter.lookupDeclaredTraitAst(subTraitKt)
+                                    trDecl?.items?.any { ti ->
+                                        ti is TraitItem.Fn && !traitItemHasDocOnlyCfg(ti) && ti.sig.hasSelfReceiver() && ti.sig.cleanFnName() == rawMethod
+                                    } == true
+                                }?.second
+                        } else {
+                            null
+                        }
                     if (isLocalGenericExtOnSelf) {
                         emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
                         "(this as ${emitter.currentTraitSelfTypeParam}).$method$effectiveTypeArgs($args)"
+                    } else if (extraSelfBoundTarget != null) {
+                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                        "(this as $extraSelfBoundTarget).$method$effectiveTypeArgs($args)"
                     } else if (emitter.inTraitDefaultMethodBody &&
                         emitter.currentTraitSelfTypeParam != null &&
                         recvTrimmed != "this" &&

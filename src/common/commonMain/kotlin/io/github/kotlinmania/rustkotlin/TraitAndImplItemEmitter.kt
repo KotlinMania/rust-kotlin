@@ -1316,10 +1316,35 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
     val prevTraitConstParams = activeConstParamNames
     val prevTraitMethods = currentTraitMethodRawNames
     val prevEnclosingTrait = currentEnclosingTraitDecl
+    val prevTypeParamAssocBindings = currentTypeParamAssocBindings
+    val collidingParamAssocRenames = linkedMapOf<String, MutableMap<String, SynType>>()
+    val extraDisambiguatedTraitAssocs = mutableListOf<String>()
+    if (assocTypeNames.isNotEmpty() && !item.generics.params.isEmpty()) {
+        val assocSet = assocTypeNames.toSet()
+        for (sap in sourceAssociatedParameters(item.generics, memberSelfType)) {
+            if (sap.associated in assocSet) {
+                val ownerKt = rustTypeIdentToKotlin(sap.owner)
+                val disambig = "${sap.associated}$ownerKt"
+                collidingParamAssocRenames
+                    .getOrPut(ownerKt) { linkedMapOf() }[sap.associated] =
+                    SynType.Path(qself = null, path = Path.from(Ident.new(disambig, Span.callSite())))
+                if (disambig !in extraDisambiguatedTraitAssocs) {
+                    extraDisambiguatedTraitAssocs += disambig
+                }
+            }
+        }
+    }
     currentEnclosingTraitDecl = item
     currentTraitAssocParamNames = assocTypeNames.toSet()
     currentTraitMethodRawNames = collectLocalTraitAndSupertraitFnRawNames(item)
-    activeTypeParamNames = prevTraitTypeParams + collectGenericTypeParamNames(item.generics) + setOfNotNull(selfParamName) + assocTypeNames
+    if (collidingParamAssocRenames.isNotEmpty()) {
+        val merged = prevTypeParamAssocBindings.toMutableMap()
+        for ((k, v) in collidingParamAssocRenames) {
+            merged[k] = merged[k].orEmpty() + v
+        }
+        currentTypeParamAssocBindings = merged
+    }
+    activeTypeParamNames = prevTraitTypeParams + collectGenericTypeParamNames(item.generics) + extraDisambiguatedTraitAssocs + setOfNotNull(selfParamName) + assocTypeNames
     activeConstParamNames = prevTraitConstParams + collectGenericConstParamNames(item.generics)
     return try {
         val (assocWhereClauses, nonCovariantAssocNames, requiresSelfTraitBound) =
@@ -1330,7 +1355,12 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                 traitInstanceMethodRawNames = traitInstanceMethodRawNames,
                 memberSelfType = memberSelfType,
             )
-        val baseTypeParams = renderTypeParameters(item.generics, selfTypeName = memberSelfType).removePrefix("<").removeSuffix(">")
+        val baseTypeParams =
+            renderTypeParameters(
+                item.generics,
+                selfTypeName = memberSelfType,
+                excludeNames = assocTypeNames.toSet(),
+            ).removePrefix("<").removeSuffix(">")
         val allowOutAssoc = selfParamName != null || usesTaggedCoreResult()
         val assocParamDecls =
             assocTypeNames.map { assocKt ->
@@ -1357,6 +1387,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                 val bareBoundArgs =
                     buildList {
                         addAll(collectGenericTypeParamNames(item.generics))
+                        addAll(extraDisambiguatedTraitAssocs)
                         add(selfParamName)
                         addAll(assocTypeNames)
                     }
@@ -1367,6 +1398,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         val combinedTraitParams =
             buildList {
                 if (baseTypeParams.isNotEmpty()) add(baseTypeParams)
+                addAll(extraDisambiguatedTraitAssocs)
                 if (selfParamDecl != null) add(selfParamDecl)
                 addAll(assocParamDecls)
             }
@@ -1543,9 +1575,28 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                 val prevInTraitDefault = inTraitDefaultMethodBody
                                 val prevTraitSelfParam = currentTraitSelfTypeParam
                                 val prevNeedsCastSuppress = currentTraitDefaultMethodNeedsUncheckedCastSuppress
+                                val prevExtraSelfBounds = currentTraitMethodExtraSelfBounds
+                                val extraSelfBounds =
+                                    withBoundedTypeScope(boundedType = memberSelfType, allowStarSelfProjection = false) {
+                                        tItem.sig.generics.whereClause
+                                            ?.predicates
+                                            ?.toList()
+                                            .orEmpty()
+                                            .filterIsInstance<WherePredicate.TypePredicate>()
+                                            .filter { singleUnqualifiedPathIdent(unwrapSynType(it.boundedTy)) == "Self" }
+                                            .flatMap { pred ->
+                                                pred.bounds.toList().mapNotNull { b ->
+                                                    val tb = (b as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: return@mapNotNull null
+                                                    val trKt = tb.path.lastKotlinTypeName() ?: return@mapNotNull null
+                                                    val rendered = renderTypeParamBound(tb, selfTypeName = memberSelfType) ?: return@mapNotNull null
+                                                    if (rendered == "Any" || rendered.contains("->")) null else (trKt to rendered)
+                                                }
+                                            }
+                                    }
                                 inTraitDefaultMethodBody = true
                                 currentTraitSelfTypeParam = selfParamName
                                 currentTraitDefaultMethodNeedsUncheckedCastSuppress = false
+                                currentTraitMethodExtraSelfBounds = extraSelfBounds
                                 var needsCastSuppress = false
                                 val body =
                                     try {
@@ -1555,6 +1606,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                         inTraitDefaultMethodBody = prevInTraitDefault
                                         currentTraitSelfTypeParam = prevTraitSelfParam
                                         currentTraitDefaultMethodNeedsUncheckedCastSuppress = prevNeedsCastSuppress
+                                        currentTraitMethodExtraSelfBounds = prevExtraSelfBounds
                                     }
                                 val suppressPrefix = if (needsCastSuppress) "@Suppress(\"UNCHECKED_CAST\")\n$indent    " else ""
                                 val isInvalidBody =
@@ -1701,6 +1753,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         currentEnclosingTraitDecl = prevEnclosingTrait
         currentTraitMethodRawNames = prevTraitMethods
         currentTraitAssocParamNames = prevTraitAssoc
+        currentTypeParamAssocBindings = prevTypeParamAssocBindings
         activeConstParamNames = prevTraitConstParams
         activeTypeParamNames = prevTraitTypeParams
     }

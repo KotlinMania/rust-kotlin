@@ -345,10 +345,25 @@ internal class CallLoweringContext(
                     if (arg.trim() != "this") {
                         arg
                     } else {
-                        val expectedSimple =
-                            emitter.resolveCalleeExprParamSynType(expr.func, idx, selfTypeName)?.let { emitter.renderType(it, selfTypeName) }
-                                ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
-                        emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
+                        val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, idx, selfTypeName)
+                        var unwrappedParam = paramSynTy
+                        while (unwrappedParam is SynType.Reference || unwrappedParam is SynType.Paren || unwrappedParam is SynType.Group) {
+                            unwrappedParam =
+                                when (unwrappedParam) {
+                                    is SynType.Reference -> unwrappedParam.elem
+                                    is SynType.Paren -> unwrappedParam.elem
+                                    is SynType.Group -> unwrappedParam.elem
+                                }
+                        }
+                        if (unwrappedParam is SynType.ImplTrait) {
+                            emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                            "(this as ${emitter.currentTraitSelfTypeParam})"
+                        } else {
+                            val expectedSimple =
+                                paramSynTy?.let { emitter.renderType(it, selfTypeName) }
+                                    ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
+                            emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
+                        }
                     }
                 }
             } else {
@@ -3189,6 +3204,7 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     }
     val targetSubpkg = matchingSubpkgs.singleOrNull() ?: return
     if (targetSubpkg == curSub) return
+    if (methodPart in setOf("asArray", "asMutArray") && targetSubpkg in setOf("ptr.constptr", "ptr.mutptr")) return
     val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
     CoreIntrinsicLowering.registerCoreImport(this, fq)
 }

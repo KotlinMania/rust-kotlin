@@ -262,6 +262,7 @@ internal class KotlinJ2KEmitter(
     internal var currentTypeParamAssocBindings: Map<String, Map<String, SynType>> = emptyMap()
     internal var currentTypeParamBoundTraitPaths: Map<String, List<Path>> = emptyMap()
     internal var currentEnclosingTraitDecl: Item.Trait? = null
+    internal var currentTraitMethodExtraSelfBounds: List<Pair<String, String>> = emptyList()
     internal var currentStructOverrideMethodNames: Set<String> = emptySet()
     internal var currentStructOverrideMethodArities: Set<Pair<String, Int>> = emptySet()
     internal var currentAttachedStructSuperTraitBaseNames: Set<String> = emptySet()

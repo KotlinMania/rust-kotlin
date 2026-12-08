@@ -1538,7 +1538,11 @@ private class TypeParamWitnessAnalyzer(
     fun analyze(): List<TypeParamWitnessSpec> {
         collectParamTraitBounds()
         emitter.currentTypeParamTraitBounds = boundsByTp.mapValues { it.value.toSet() }
-        emitter.currentTypeParamAssocBindings = assocBindingsByTp.mapValues { it.value.toMap() }
+        val mergedAssocBindings = emitter.currentTypeParamAssocBindings.toMutableMap()
+        for ((k, v) in assocBindingsByTp) {
+            mergedAssocBindings[k] = mergedAssocBindings[k].orEmpty() + v
+        }
+        emitter.currentTypeParamAssocBindings = mergedAssocBindings
         emitter.currentTypeParamBoundTraitPaths = boundTraitPathsByTp.mapValues { it.value.toList() }
         val defaultBoundedParams = orderedTypeParams.filter { "Default" in boundsByTp[it].orEmpty() }
         seedParameterLocalTypes()
@@ -3275,15 +3279,29 @@ private class TypeParamWitnessAnalyzer(
                         null
                     }
                 if (blanketSpec != null) {
-                    val nsPrefix = emitter.currentNamespacePrefix()
-                    val fnRef =
-                        if (nsPrefix != null && blanketSpec.sourceSubpkg != emitter.currentSubpackageString()) {
-                            val pkg = if (blanketSpec.sourceSubpkg.isNullOrEmpty()) nsPrefix else "$nsPrefix.${blanketSpec.sourceSubpkg}"
-                            emitter.bindOrQualifyResolvedCrossSymbol("$pkg.${blanketSpec.helperFnName}")
-                        } else {
-                            blanketSpec.helperFnName
-                        }
-                    "{ $fnRef<$actualTp>() }"
+                    val tailStmt = blanketSpec.block.stmts.singleOrNull() as? Stmt.ExprStmt
+                    val tailExpr = tailStmt?.takeIf { it.semiToken == null }?.expr
+                    val isSelfIndependentTail =
+                        tailExpr != null &&
+                            !synNodeMentionsRawIdent(blanketSpec.selfTypeParamKt) { it.visitExpr(tailExpr) } &&
+                            !synNodeMentionsRawIdent("Self") { it.visitExpr(tailExpr) } &&
+                            (
+                                tailExpr is Expr.Lit ||
+                                    (tailExpr is Expr.Path && tailExpr.qself == null && tailExpr.path.cleanIdentStrings() in setOf(listOf("None"), listOf("Option", "None")))
+                            )
+                    if (isSelfIndependentTail) {
+                        "{ ${emitter.renderExpr(tailExpr, "", actualTp)} }"
+                    } else {
+                        val nsPrefix = emitter.currentNamespacePrefix()
+                        val fnRef =
+                            if (nsPrefix != null && blanketSpec.sourceSubpkg != emitter.currentSubpackageString()) {
+                                val pkg = if (blanketSpec.sourceSubpkg.isNullOrEmpty()) nsPrefix else "$nsPrefix.${blanketSpec.sourceSubpkg}"
+                                emitter.bindOrQualifyResolvedCrossSymbol("$pkg.${blanketSpec.helperFnName}")
+                            } else {
+                                blanketSpec.helperFnName
+                            }
+                        "{ $fnRef<$actualTp>() }"
+                    }
                 } else {
                     null
                 }
@@ -4681,6 +4699,23 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
                                     "{ $mappedKt.$ktMethod() }"
                                 }
+                            } else if (mappedKt == "NeverShortCircuit" && ws.rawMethodName in setOf("from_output", "from_residual") && arity == 1) {
+                                val outTy =
+                                    (expectedReturnRenderedType ?: currentEnclosingReturnRenderedType)
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") && !hasOutOfScopeTypeNames(it) }
+                                if (outTy != null) {
+                                    if (ws.rawMethodName == "from_output") {
+                                        "{ wArg0: $outTy -> NeverShortCircuit.fromOutput(wArg0) }"
+                                    } else {
+                                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.trytrait.NeverShortCircuitResidual")
+                                        "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<$outTy>(wArg0) }"
+                                    }
+                                } else {
+                                    "{ wArg0 -> NeverShortCircuit.$ktMethod(wArg0) }"
+                                }
                             } else if (mappedKt == "ControlFlow" && ws.rawMethodName in setOf("from_output", "from_residual") && arity == 1) {
                                 val isTryForEach = calleeSig.ident.cleanIdent() == "try_for_each"
                                 val isControlFlowBreakPathArg =
@@ -4690,25 +4725,46 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                                 arg.qself == null &&
                                                 arg.path.cleanIdentStrings().takeLast(2) == listOf("ControlFlow", "Break")
                                         }
+                                val fnArgCfPair =
+                                    rawCallArgs
+                                        .lastOrNull()
+                                        ?.let { inferExprRenderedType(it, selfTypeName)?.trim() }
+                                        ?.takeIf { "->" in it }
+                                        ?.substringAfterLast("->")
+                                        ?.trim()
+                                        ?.asKotlinRenderedType()
+                                        ?.pairArgsOf("ControlFlow")
+                                fun isInScopeCfTypeArg(ty: String): Boolean {
+                                    if (ty.isEmpty() || ty == "*" || hasOutOfScopeTypeNames(ty)) return false
+                                    val idents = KotlinTokenWalker(ty).collectFilteredIdentifiers()
+                                    return idents.all { id ->
+                                        id in activeTypeParamNames ||
+                                            id in inspector.declaredTypeNames ||
+                                            id in importedSimpleNameToPkg ||
+                                            id in setOf("Unit", "Boolean", "Char", "String", "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Float", "Double", "Any", "Nothing", "List", "MutableList", "Pair", "Triple", "ControlFlow", "Result")
+                                    }
+                                }
                                 val cfBreak =
-                                    if (isTryForEach && !isControlFlowBreakPathArg) {
-                                        "Unit"
-                                    } else {
-                                        (expectedReturnRenderedType ?: currentEnclosingReturnRenderedType)
-                                            ?.removeSuffix("?")
-                                            ?.trim()
-                                            ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Unit") && !hasOutOfScopeTypeNames(it) }
-                                            ?: if (isTryForEach) "Unit" else null
-                                    }
+                                    fnArgCfPair?.first?.takeIf(::isInScopeCfTypeArg)
+                                        ?: if (isTryForEach && !isControlFlowBreakPathArg) {
+                                            "Unit"
+                                        } else {
+                                            (expectedReturnRenderedType ?: currentEnclosingReturnRenderedType)
+                                                ?.removeSuffix("?")
+                                                ?.trim()
+                                                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Unit") && !hasOutOfScopeTypeNames(it) }
+                                                ?: if (isTryForEach) "Unit" else null
+                                        }
                                 val cfCont =
-                                    if (isTryForEach) {
-                                        "Unit"
-                                    } else {
-                                        rawCallArgs
-                                            .firstOrNull()
-                                            ?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
-                                            ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
-                                    }
+                                    fnArgCfPair?.second?.takeIf(::isInScopeCfTypeArg)
+                                        ?: if (isTryForEach) {
+                                            "Unit"
+                                        } else {
+                                            rawCallArgs
+                                                .firstOrNull()
+                                                ?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+                                                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                                        }
                                 if (cfBreak != null && cfCont != null) {
                                     if (ws.rawMethodName == "from_output") {
                                         "{ wArg0: $cfCont -> ControlFlow.fromOutput<$cfBreak, $cfCont>(wArg0) }"

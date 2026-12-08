@@ -1451,7 +1451,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(iterKt, "?.let({ it.clone() })")
         assertContains(iterKt, "this.value.tryFold(init, f, fromOutputRFn, fromResidualRFn)")
-        assertContains(iterKt, "NeverShortCircuit.fromResidual(wArg0) }).value")
+        assertContains(iterKt, "NeverShortCircuit.fromResidual<B>(wArg0) }).value")
 
         val btreeWave11Files =
             listOf(
@@ -1501,7 +1501,7 @@ class BTreeBatchTranslationTest {
                 ).withCrateMetadata(meta),
             ).text
         assertContains(navKt, "e.nextOpt()!!")
-        assertContains(navKt, "isSetValVFn: () -> Boolean = { isSetValV<V>() }")
+        assertContains(navKt, "isSetValVFn: () -> Boolean = { false }")
         assertContains(navKt, "this.extract(object : RangeBounds<Int> { override fun startBound(): Bound<Int> = Bound.Unbounded(); override fun endBound(): Bound<Int> = Bound.Unbounded() })")
     }
 
@@ -3735,7 +3735,7 @@ class BTreeBatchTranslationTest {
         assertContains(arrayChunksKt, "import $coreNs.iter.adapters.zip.size")
 
         val arrayModKt = renderCore(5, "array")
-        assertContains(arrayModKt, "Residual : $coreNs.ops.trytrait.Residual<")
+        assertFalse("Residual : $coreNs.ops.trytrait.Residual<" in arrayModKt, arrayModKt)
 
         val drainKt = renderCore(7, "array.drain")
         assertContains(drainKt, "dropInPlace<List<T>>(")
@@ -4532,8 +4532,10 @@ class BTreeBatchTranslationTest {
                         F: FnMut(usize) -> R,
                         R: Try<Residual: Residual<[R::Output; N]>>,
                     {
-                        let _ = cb(0);
-                        loop {}
+                        match cb(0).branch() {
+                            ControlFlow::Break(r) => FromResidual::from_residual(r),
+                            ControlFlow::Continue(_) => Try::from_output(loop {}),
+                        }
                     }
                     impl<T, const N: usize> [T; N] {
                         pub fn map<F, U>(self, f: F) -> [U; N]
@@ -4596,5 +4598,334 @@ class BTreeBatchTranslationTest {
         assertFalse(").first" in arrayModKt, arrayModKt)
         assertFalse(".unwrap()" in arrayModKt, arrayModKt)
         assertFalse(".okOr(" in arrayModKt, arrayModKt)
+    }
+
+    @Test
+    fun wave35DoubleEndedThisCastFlattenBlanketDefaultTryBlockResidualBoundNeverShortCircuitAndIteratorControlFlowSpecIterEqGuardOrdMaxLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O>: FromResidual<Self> {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub type ChangeOutputType<T, V> = <<T as Try>::Residual as Residual<V>>::TryType;
+                    pub struct NeverShortCircuit<T>(pub T);
+                    impl<T> NeverShortCircuit<T> {
+                        pub fn wrap_mut_1<A>(mut f: impl FnMut(A) -> T) -> impl FnMut(A) -> NeverShortCircuit<T> {
+                            move |a| NeverShortCircuit(f(a))
+                        }
+                    }
+                    """.trimIndent(),
+                "cmp.rs" to
+                    """
+                    pub enum Ordering { Less, Equal, Greater }
+                    pub trait Ord {
+                        fn max(self, other: Self) -> Self;
+                        fn min(self, other: Self) -> Self;
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    """.trimIndent(),
+                "iter/traits/exact_size.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait ExactSizeIterator: Iterator {
+                        fn len(&self) -> usize;
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::array::iter_next_chunk_back;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::Try;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                        fn next_chunk_back<const N: usize>(&mut self) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                        {
+                            iter_next_chunk_back(self)
+                        }
+                        fn try_rfold<B, F, R>(&mut self, init: B, f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            R::from_output(init)
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::{ChangeOutputType, FromResidual, NeverShortCircuit, Residual, Try};
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    pub fn iter_next_chunk_back<T, const N: usize>(iter: &mut impl DoubleEndedIterator<Item = T>) -> Option<T> {
+                        iter.next_back()
+                    }
+                    pub fn try_from_fn<F, const N: usize, R>(mut cb: F) -> ChangeOutputType<R, [R::Output; N]>
+                    where
+                        F: FnMut(usize) -> R,
+                        R: Try<Residual: Residual<[R::Output; N]>>,
+                    {
+                        match cb(0).branch() {
+                            ControlFlow::Break(r) => FromResidual::from_residual(r),
+                            ControlFlow::Continue(_) => Try::from_output(loop {}),
+                        }
+                    }
+                    pub fn from_fn<T, const N: usize, F>(cb: F) -> [T; N]
+                    where
+                        F: FnMut(usize) -> T,
+                    {
+                        try_from_fn(NeverShortCircuit::wrap_mut_1(cb)).0
+                    }
+                    impl<T, const N: usize> [T; N] {
+                        pub fn map<F, U>(self, f: F) -> [U; N]
+                        where
+                            F: FnMut(T) -> U,
+                        {
+                            self.try_map(NeverShortCircuit::wrap_mut_1(f)).0
+                        }
+                        pub fn try_map<R>(self, mut f: impl FnMut(T) -> R) -> ChangeOutputType<R, [R::Output; N]>
+                        where
+                            R: Try<Residual: Residual<[R::Output; N]>>,
+                        {
+                            let _ = f;
+                            loop {}
+                        }
+                        pub fn as_arr_ref(slice: &[T]) -> Option<&[T; N]> {
+                            slice.as_array()
+                        }
+                        pub fn split_first_ref<const M: usize>(&self) -> (&[T; M], &[T]) {
+                            self.split_first_chunk::<M>().unwrap()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait ConstSizeIntoIterator: IntoIterator {
+                        fn size() -> Option<usize>;
+                    }
+                    impl<T: IntoIterator> ConstSizeIntoIterator for T {
+                        default fn size() -> Option<usize> {
+                            None
+                        }
+                    }
+                    pub struct FlattenCompat<I, U> {
+                        iter: I,
+                        frontiter: Option<U>,
+                    }
+                    impl<I, U> FlattenCompat<I, U>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator,
+                    {
+                        pub fn size_hint(&self) -> (usize, Option<usize>) {
+                            let (flo, fhi) = self.frontiter.as_ref().map_or((0, Some(0)), U::size_hint);
+                            if let Some(fixed_size) = <I::Item as ConstSizeIntoIterator>::size() {
+                                let (lower, upper) = self.iter.size_hint();
+                                let lower = lower.saturating_mul(fixed_size).saturating_add(flo);
+                                let upper = try { fhi?.checked_add(fixed_size.checked_mul(upper?)?)? };
+                                return (lower, upper);
+                            }
+                            (flo, None)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::array::iter_next_chunk;
+                    use crate::cmp::{Ord, Ordering};
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::exact_size::ExactSizeIterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::{ChangeOutputType, Residual, Try};
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
+                        fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            R::from_output(init)
+                        }
+                        fn try_for_each<F, R>(&mut self, f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item) -> R,
+                            R: Try<Output = ()>,
+                        {
+                            R::from_output(())
+                        }
+                        fn reduce<F>(mut self, f: F) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item, Self::Item) -> Self::Item,
+                        {
+                            let first = self.next()?;
+                            Some(first)
+                        }
+                        fn all<F>(&mut self, f: F) -> bool
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item) -> bool,
+                        {
+                            fn check<T>(mut f: impl FnMut(T) -> bool) -> impl FnMut((), T) -> ControlFlow<()> {
+                                move |(), x| if f(x) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+                            }
+                            self.try_fold((), check(f)) == ControlFlow::Continue(())
+                        }
+                        fn rposition<P>(&mut self, predicate: P) -> Option<usize>
+                        where
+                            P: FnMut(Self::Item) -> bool,
+                            Self: Sized + ExactSizeIterator + DoubleEndedIterator,
+                        {
+                            fn check<T>(mut predicate: impl FnMut(T) -> bool) -> impl FnMut(usize, T) -> ControlFlow<usize, usize> {
+                                move |mut i, x| {
+                                    i -= 1;
+                                    if predicate(x) { ControlFlow::Break(i) } else { ControlFlow::Continue(i) }
+                                }
+                            }
+                            let n = self.len();
+                            self.try_rfold(n, check(predicate)).break_value()
+                        }
+                        fn max(self) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                            Self::Item: Ord,
+                        {
+                            self.reduce(Ord::max)
+                        }
+                        fn min(self) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                            Self::Item: Ord,
+                        {
+                            self.reduce(Ord::min)
+                        }
+                        fn pick_chunk_fn<const N: usize>(&mut self, flag: bool) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                        {
+                            let f = if flag { iter_next_chunk::<Self::Item, N> } else { iter_next_chunk::<Self::Item, N> };
+                            f(self)
+                        }
+                    }
+                    trait SpecIterEq<B: Iterator>: Iterator {
+                        fn spec_iter_eq<F>(self, b: B, f: F) -> bool
+                        where
+                            F: FnMut(Self::Item, <B as Iterator>::Item) -> ControlFlow<()>;
+                    }
+                    pub fn check_hint_eq<A: Iterator, B: Iterator>(a: A, b: B) -> bool {
+                        match (a.size_hint(), b.size_hint()) {
+                            ((_, Some(a)), (_, Some(b))) if a == b => true,
+                            _ => false,
+                        }
+                    }
+                    pub fn iter_compare<A, B, F, T>(mut a: A, mut b: B, f: F) -> ControlFlow<T, Ordering>
+                    where
+                        A: Iterator,
+                        B: Iterator,
+                        F: FnMut(A::Item, B::Item) -> ControlFlow<T>,
+                    {
+                        fn compare<B, X, T>(
+                            b: &mut B,
+                            mut f: impl FnMut(X, B::Item) -> ControlFlow<T>,
+                        ) -> impl FnMut(X) -> ControlFlow<ControlFlow<T, Ordering>>
+                        where
+                            B: Iterator,
+                        {
+                            move |x| match b.next() {
+                                None => ControlFlow::Break(ControlFlow::Continue(Ordering::Greater)),
+                                Some(y) => f(x, y).map_break(ControlFlow::Break),
+                            }
+                        }
+                        match a.try_for_each(compare(&mut b, f)) {
+                            ControlFlow::Continue(()) => ControlFlow::Continue(Ordering::Equal),
+                            ControlFlow::Break(x) => x,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val doubleEndedKt = renderCore(5, "iter.traits.doubleended")
+        assertContains(doubleEndedKt, "iterNextChunkBack((this as T), n)")
+
+        val arrayKt = renderCore(6, "array")
+        assertFalse("ops.trytrait.Residual<" in arrayKt, arrayKt)
+        assertContains(arrayKt, "{ wArg0: List<T> -> NeverShortCircuit.fromOutput(wArg0) }")
+        assertContains(arrayKt, "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<List<T>>(wArg0) }")
+        assertContains(arrayKt, "{ wArg0: List<U> -> NeverShortCircuit.fromOutput(wArg0) }")
+        assertContains(arrayKt, "{ wArg0: NeverShortCircuitResidual -> NeverShortCircuit.fromResidual<List<U>>(wArg0) }")
+        assertContains(arrayKt, "import $coreNs.slice.asArray")
+        assertContains(arrayKt, "import $coreNs.slice.splitFirstChunk")
+
+        val flattenKt = renderCore(7, "iter.adapters.flatten")
+        assertContains(flattenKt, "sizeItemIFn: () -> Int? = { null }")
+        assertContains(flattenKt, "run tryBlock")
+        assertContains(flattenKt, "?: return@tryBlock")
+        assertFalse("is Result.Ok" in flattenKt, flattenKt)
+
+        val iterKt = renderCore(8, "iter.traits.iterator")
+        assertContains(iterKt, "ControlFlow.fromOutput<Unit, Unit>(wArg0)")
+        assertContains(iterKt, "ControlFlow.fromOutput<Int, Int>(wArg0)")
+        assertContains(iterKt, "ControlFlow.fromOutput<ControlFlow<T, Ordering>, Unit>(wArg0)")
+        assertContains(iterKt, "(this as ExactSizeIterator<T, Item>).len()")
+        assertContains(iterKt, "(this as DoubleEndedIterator<T, Item>).tryRfold(")
+        assertContains(iterKt, "this.reduce({ a, b -> max(a, b) })")
+        assertContains(iterKt, "this.reduce({ a, b -> min(a, b) })")
+        assertContains(iterKt, "iterNextChunk<Item, _>(")
+        assertContains(iterKt, "matchVal.first.second == matchVal.second.second")
+        assertFalse("Item, T : SpecIterEq<B, T, Item>, Item" in iterKt, iterKt)
+        assertContains(iterKt, "interface SpecIterEq<B : Iterator<*, ItemB>, ItemB, T : SpecIterEq<B, ItemB, T, Item>, Item>")
+        assertContains(iterKt, "specIterEq(b: B, f: (Item, ItemB) -> ControlFlow<Unit, Unit>): Boolean")
     }
 }

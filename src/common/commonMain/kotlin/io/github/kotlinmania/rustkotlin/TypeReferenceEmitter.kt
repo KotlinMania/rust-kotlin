@@ -1176,8 +1176,21 @@ internal class TypePathLoweringContext(
                     add("*")
                 }
                 for (assocKt in effectiveLookupAssocs) {
-                    val resolvedAssoc = emitter.resolveLiftedAssocParamName(bounded, assocKt)
-                    if (shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt)) {
+                    val boundAssocOverride =
+                        bounded?.let { tp ->
+                            val syn = emitter.currentTypeParamAssocBindings[tp]?.get(assocKt)
+                            val singleRaw = syn?.let { singleUnqualifiedPathIdent(unwrapSynType(it)) }
+                            val singleKt = singleRaw?.let(::rustTypeIdentToKotlin)
+                            if (singleKt != null && singleKt in emitter.activeTypeParamNames && singleKt != assocKt) {
+                                singleKt
+                            } else {
+                                null
+                            }
+                        }
+                    val resolvedAssoc = boundAssocOverride ?: emitter.resolveLiftedAssocParamName(bounded, assocKt)
+                    if (boundAssocOverride != null) {
+                        add(boundAssocOverride)
+                    } else if (shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt)) {
                         add("*")
                     } else if (resolvedAssoc != null && !emitter.suppressTraitAssocPlaceholders) {
                         add(resolvedAssoc)
@@ -1868,6 +1881,9 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
                     }
                 }
             }
+        }
+        currentTypeParamAssocBindings[qselfHead]?.get(assocKt)?.let { assocSyn ->
+            return renderType(assocSyn, selfTypeName)
         }
         inspector.ownerAssocTypes[qselfHead]?.let { map ->
             (map[assocKt] ?: map[lastRaw])?.let { assocSyn ->
@@ -2574,6 +2590,12 @@ internal class TypeParameterClauseEmitter(
             last == "Hasher" &&
                 "core" in emitter.headerContext.crateNamespaces &&
                 !emitter.headerContext.rawAbiMode
+        val isZeroMethodTypeLevelResidual =
+            ktTrait == "Residual" &&
+                (
+                    emitter.inspector.declaredTraitsByName[ktTrait]
+                        ?: CrateTraitAstRegistry.lookup(emitter.headerContext.crateTraitAstRegistryKey)[ktTrait]
+                )?.items?.none { it is TraitItem.Fn } == true
         if (isPrivateSealedBound ||
             (
                 last in IGNORED_TRAIT_BOUNDS &&
@@ -2584,6 +2606,7 @@ internal class TypeParameterClauseEmitter(
             ) ||
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
+            isZeroMethodTypeLevelResidual ||
             (
                 !forImplOrTraitType &&
                     ktTrait in emitter.headerContext.crateNonNominalOnlyTraits

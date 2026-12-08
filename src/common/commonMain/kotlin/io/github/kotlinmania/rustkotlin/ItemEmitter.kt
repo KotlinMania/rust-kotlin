@@ -331,7 +331,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentTypedLocals = emitter.currentBlockStaticConstTypedLocals
         emitter.currentWitnessedTraitBounds = emptyMap()
         emitter.currentTypeParamTraitBounds = emptyMap()
-        emitter.currentTypeParamAssocBindings = emptyMap()
+        emitter.currentTypeParamAssocBindings = if (emitter.currentEnclosingTraitDecl != null) prevTypeParamAssocBindings else emptyMap()
         emitter.currentTypeParamBoundTraitPaths = emptyMap()
         if (resetHasherState) emitter.currentHasherStateParam = null
         emitter.currentNullableLocals = emptySet()

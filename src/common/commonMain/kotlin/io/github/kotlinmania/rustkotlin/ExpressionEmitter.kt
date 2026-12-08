@@ -768,7 +768,6 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             CoreIntrinsicLowering.renderConstEvalSelectMacro(expr.mac, this, indent, selfTypeName)
                 ?: renderMacroInvocationAsStmtOrExpr(expr.mac, indent, selfTypeName)
         is Expr.TryBlock -> {
-            val innerBlock = renderBlockAsExpression(expr.block, indent, selfTypeName)
             val retTp = currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
             val fromOutputWitness =
                 retTp?.let { currentTypeParamWitnessCalls[it to "from_output"] }
@@ -777,7 +776,44 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         .map { it.value }
                         .distinct()
                         .singleOrNull()
-            if (fromOutputWitness != null) "$fromOutputWitness($innerBlock)" else innerBlock
+            if (fromOutputWitness != null) {
+                val innerBlock = renderBlockAsExpression(expr.block, indent, selfTypeName)
+                "$fromOutputWitness($innerBlock)"
+            } else {
+                val tryOperands = mutableListOf<Expr>()
+                object : ScopedBlockAstVisitor() {
+                    override fun visitExprTry(e: Expr.Try) {
+                        tryOperands += e.expr
+                        super.visitExprTry(e)
+                    }
+                }.visitBlock(expr.block)
+                val enclosingParsed = currentEnclosingReturnRenderedType.asKotlinRenderedType()
+                val enclosingIsResult = enclosingParsed?.matchesSimple("Result", "RustResult") == true
+                val hasNullableTryOperand =
+                    tryOperands.isNotEmpty() &&
+                        tryOperands.any { op ->
+                            val opTy = inferExprRenderedType(op, selfTypeName)
+                            opTy?.endsWith("?") == true ||
+                                isKnownNullableOptionExpr(op, "", selfTypeName)
+                        }
+                if (hasNullableTryOperand && !enclosingIsResult) {
+                    val tryLabel = "tryBlock${closureLabelCounter++}"
+                    val prevLabel = currentClosureLabel
+                    val prevRet = currentEnclosingReturnRenderedType
+                    currentClosureLabel = tryLabel
+                    currentEnclosingReturnRenderedType = "Any?"
+                    val bodyRendered =
+                        try {
+                            renderBlockAsExpression(expr.block, indent, selfTypeName)
+                        } finally {
+                            currentClosureLabel = prevLabel
+                            currentEnclosingReturnRenderedType = prevRet
+                        }
+                    "run $tryLabel@{ $bodyRendered }"
+                } else {
+                    renderBlockAsExpression(expr.block, indent, selfTypeName)
+                }
+            }
         }
         is Expr.Yield -> {
             val valExpr = expr.expr?.let { renderExpr(it, indent, selfTypeName) }
