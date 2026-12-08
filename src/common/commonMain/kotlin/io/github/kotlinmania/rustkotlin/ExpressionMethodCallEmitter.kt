@@ -2982,7 +2982,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             emitter.currentTypeParamTraitBounds[inferredRecvOwnerSimple].orEmpty().firstNotNullOfOrNull { tr ->
                 emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
                     ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
-            } ?: emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
+            }
         } else {
             emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
                 ?: inferredRecvOwnerSimple?.takeIf { it == "ControlFlow" || rawMethod == "into_try" }?.let { owner ->
@@ -3048,6 +3048,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         rawForwardedMethodWitnessArgs.ifEmpty {
             when {
                 rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2 -> {
+                    val foldArgUnwrapped = emitter.unwrapParenOrGroupExpr(allMethodArgs[1])
                     val foldArgRet =
                         emitter
                             .inferExprRenderedType(allMethodArgs[1], selfTypeName)
@@ -3057,6 +3058,14 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                             ?.trim()
                             ?.removeSuffix("?")
                             ?.trim()
+                            ?: (foldArgUnwrapped as? Expr.Closure)?.let { cl ->
+                                val bodyTy = emitter.inferExprRenderedType(cl.body, selfTypeName)?.trim()
+                                when {
+                                    bodyTy?.headKotlinTypePath() == "ControlFlow" -> "ControlFlow"
+                                    emitter.exprMentionsControlFlowConstructor(cl.body) -> "ControlFlow"
+                                    else -> bodyTy
+                                }
+                            }
                     val retTp =
                         foldArgRet
                             ?: (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)

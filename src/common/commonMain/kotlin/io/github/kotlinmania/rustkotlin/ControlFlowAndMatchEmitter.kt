@@ -1359,33 +1359,101 @@ internal class MatchArmBindingExtractor(
             }
         val nonWild = names.filter { it != "_" }
         val isVariantType = emitter.starProjectedVariantIsType(variantType)
+        val castHasUnresolvedArg =
+            '<' !in castVariantType ||
+                "<*" in castVariantType ||
+                KotlinTokenWalker(castVariantType.substringAfter('<').substringBeforeLast('>'))
+                    .collectFilteredIdentifiers()
+                    .any { id ->
+                        id.firstOrNull()?.isUpperCase() == true &&
+                            id !in emitter.activeTypeParamNames &&
+                            id !in emitter.inspector.declaredTypeNames &&
+                            id !in emitter.importedSimpleNameToPkg &&
+                            id !in
+                            setOf(
+                                "Any",
+                                "Unit",
+                                "Nothing",
+                                "Boolean",
+                                "Byte",
+                                "Short",
+                                "Int",
+                                "Long",
+                                "UByte",
+                                "UShort",
+                                "UInt",
+                                "ULong",
+                                "Float",
+                                "Double",
+                                "Char",
+                                "String",
+                                "Pair",
+                                "Triple",
+                                "List",
+                                "MutableList",
+                                "Map",
+                                "MutableMap",
+                                "Set",
+                                "MutableSet",
+                                "Result",
+                                "Option",
+                                "ControlFlow",
+                                "Bound",
+                            )
+                    }
         val effectiveSmartCast =
-            subjectAlreadySmartCast ||
+            (subjectAlreadySmartCast && !('.' in subjectText && castHasUnresolvedArg)) ||
                 (
                     "<*" in castVariantType &&
                         checkedBooleanCond != null &&
                         !checkedBooleanCond.contains(" || ") &&
                         emitter.isSmartCastableMatchSubject(subjectText) &&
+                        '.' !in subjectText &&
                         checkedBooleanCond.contains("$subjectText is $isVariantType")
                 )
         val useCheckSmartCast =
             !effectiveSmartCast &&
                 nonWild.isNotEmpty() &&
                 "<*" in castVariantType &&
-                emitter.isSmartCastableMatchSubject(subjectText)
-        val castTargetExpr =
-            if (effectiveSmartCast || useCheckSmartCast) {
-                subjectText
+                emitter.isSmartCastableMatchSubject(subjectText) &&
+                '.' !in subjectText
+        val useHoistedCheckSmartCast =
+            !effectiveSmartCast &&
+                !useCheckSmartCast &&
+                nonWild.isNotEmpty() &&
+                emitter.lookupEnumVariantTypeArity(variantType) > 0 &&
+                '.' in subjectText &&
+                castHasUnresolvedArg &&
+                checkedBooleanCond != null &&
+                !checkedBooleanCond.contains(" || ") &&
+                checkedBooleanCond.contains("$subjectText is $isVariantType")
+        val hoistedSubjectLocal =
+            if (useHoistedCheckSmartCast) {
+                "matchElem${emitter.closureLabelCounter++}"
             } else {
-                "$subjectText as $castVariantType"
+                null
             }
-        val nestedSubjectExpr = projectedVariantReceiver(variantType, subjectText, bypassCast = effectiveSmartCast || useCheckSmartCast)
+        val castTargetExpr =
+            when {
+                effectiveSmartCast || useCheckSmartCast -> subjectText
+                hoistedSubjectLocal != null -> hoistedSubjectLocal
+                else -> "$subjectText as $castVariantType"
+            }
+        val nestedSubjectExpr =
+            if (hoistedSubjectLocal != null) {
+                hoistedSubjectLocal
+            } else {
+                projectedVariantReceiver(variantType, subjectText, bypassCast = effectiveSmartCast || useCheckSmartCast)
+            }
         val bindingKeyword = if (mutableVariantWriteback) "var" else "val"
         val directDestructure =
             if (nonWild.isNotEmpty()) {
                 buildList {
                     if (useCheckSmartCast) {
                         add("${indent}check($subjectText is $isVariantType)")
+                    } else if (hoistedSubjectLocal != null) {
+                        add("${indent}val $hoistedSubjectLocal = $subjectText")
+                        add("${indent}check($hoistedSubjectLocal is $isVariantType)")
                     }
                     add("${indent}$bindingKeyword (${names.joinToString(", ")}) = $castTargetExpr")
                 }

@@ -3837,6 +3837,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                 calleeSig.ident.cleanIdent() in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
                 rawCallArgs.size >= 2
             ) {
+                val foldArgExpr = unwrapParenOrGroupExpr(rawCallArgs[1])
                 val foldArgTy = inferExprRenderedType(rawCallArgs[1], selfTypeName)?.trim()
                 if (foldArgTy != null && "->" in foldArgTy) {
                     foldArgTy
@@ -3845,6 +3846,8 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         .removeSuffix("?")
                         .trim()
                         .takeIf { it.isNotEmpty() }
+                } else if (foldArgExpr is Expr.Closure && exprMentionsControlFlowConstructor(foldArgExpr.body)) {
+                    "ControlFlow"
                 } else {
                     null
                 }
@@ -4459,7 +4462,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 addAll(implGenerics.params.toList())
             }
         }
-    val excludedParams = (if (!includeOwner) ownerTypeParams else emptySet()) + substitutedTypeParamTypes.keys
+    val ownerSelfTypeArgs =
+        if (!includeOwner) {
+            selfTypeName
+                .asKotlinRenderedType()
+                ?.typeArgs
+                ?.mapNotNullTo(linkedSetOf()) { arg ->
+                    arg.trim().takeIf { a -> a.isNotEmpty() && a.all { c -> c.isLetterOrDigit() || c == '_' } }
+                }.orEmpty()
+        } else {
+            emptySet()
+        }
+    val excludedParams = (if (!includeOwner) (ownerTypeParams + ownerSelfTypeArgs) else emptySet()) + substitutedTypeParamTypes.keys
     val liftedAssocs =
         liftDefaultlessAssocTypesFromBounds(
             combinedParams = combinedParams,
@@ -4467,7 +4481,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             fnWhere = sig.generics.whereClause,
             implWhere = if (includeOwner && implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
             ownerTypeSimpleName = selfTypeName?.simpleKotlinTypeName(),
-        )
+        ).filter { it !in ownerSelfTypeArgs }
     if (liftedAssocs.isNotEmpty()) {
         activeTypeParamNames = activeTypeParamNames + liftedAssocs
         currentTraitAssocParamNames = currentTraitAssocParamNames + liftedAssocs
@@ -5857,6 +5871,25 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
 
 internal fun KotlinJ2KEmitter.blockReassignsIdent(block: Block, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitBlock(block) }.mutated
+
+internal fun KotlinJ2KEmitter.exprMentionsControlFlowConstructor(expr: Expr): Boolean {
+    var found = false
+    object : Visit() {
+        override fun visitPath(p: Path) {
+            if (found) return
+            val segs = p.segments.toList().map { it.cleanIdent() }
+            if (segs.size >= 2 &&
+                segs[segs.size - 2] == "ControlFlow" &&
+                segs.last() in setOf("Break", "Continue", "from_try", "from_output", "from_residual")
+            ) {
+                found = true
+                return
+            }
+            super.visitPath(p)
+        }
+    }.visitExpr(expr)
+    return found
+}
 
 internal fun KotlinJ2KEmitter.exprReassignsIdent(expr: Expr, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitExpr(expr) }.mutated

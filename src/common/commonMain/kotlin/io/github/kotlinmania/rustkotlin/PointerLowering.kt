@@ -1716,7 +1716,17 @@ private class SourceAstTypeInferrer(
             }
         }
         if (path.size == 2) {
-            val owner = path.first().identText()
+            val rawOwner = path.first().identText()
+            val owner =
+                if (rawOwner == "Self") {
+                    (emitter.currentStandaloneImplSelfSynType ?: emitter.currentAttachedImplSelfSynType)
+                        ?.let { unwrapSynType(it) as? SynType.Path }
+                        ?.path
+                        ?.lastIdentText()
+                        ?: rawOwner
+                } else {
+                    rawOwner
+                }
             val method = path.last().identText()
             val returns =
                 emitter

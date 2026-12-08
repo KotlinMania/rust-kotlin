@@ -3017,11 +3017,17 @@ private object DefaultTraitCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         if (ctx.nonUnitArgs.isNotEmpty() || !ctx.matchesCalleeOrSuffix("Default.default")) return null
         val emitter = ctx.emitter
-        emitter.currentExpectedParseTargetType?.trim()?.let { targetTp ->
-            emitter.currentTypeParamWitnessCalls[targetTp to "default"]?.let { return "$it()" }
+        val expectedTarget = emitter.currentExpectedParseTargetType?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedTarget != null) {
+            emitter.currentTypeParamWitnessCalls[expectedTarget to "default"]?.let { return "$it()" }
+            if (expectedTarget !in emitter.activeTypeParamNames) {
+                emitter.resolveDefaultTraitExpr(expectedTarget, null)?.let { resolved ->
+                    if (resolved != "Default.default()") return resolved
+                }
+            }
         }
         emitter.currentTypeParamWitnessCalls["*" to "default"]?.let { return "$it()" }
-        val targetTy = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType
+        val targetTy = expectedTarget ?: emitter.currentEnclosingReturnRenderedType
         return emitter.resolveDefaultTraitExpr(targetTy, ctx.callee) ?: "${ctx.callee}()"
     }
 }

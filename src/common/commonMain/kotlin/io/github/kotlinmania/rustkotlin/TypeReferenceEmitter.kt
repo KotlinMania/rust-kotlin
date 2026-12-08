@@ -29,7 +29,7 @@ import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.token.PathSep
 
-private val CORE_OPS_BINARY_TRAITS: Set<String>
+internal val CORE_OPS_BINARY_TRAITS: Set<String>
     get() = activeRules().words("coreOpsBinaryTraits")
 private val CORE_OPS_UNARY_OUTPUT_TRAITS: Set<String>
     get() = activeRules().words("coreOpsUnaryOutputTraits")

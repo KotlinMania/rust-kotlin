@@ -437,7 +437,9 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
             } else {
                 0
             }
-        val expectedArgCountWithAssocs = (if (isSelfParameterizedTraitName(baseIface)) 1 else 0) + assocNames.size
+        val binaryOpsRhsCount =
+            if (baseIface !in inspector.declaredTypeNames && baseIface in CORE_OPS_BINARY_TRAITS) 1 else 0
+        val expectedArgCountWithAssocs = (if (isSelfParameterizedTraitName(baseIface)) 1 else 0) + binaryOpsRhsCount + assocNames.size
         result +=
             if (assocNames.isNotEmpty() && existingArgCount < expectedArgCountWithAssocs) {
                 val implAssocByName =

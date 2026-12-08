@@ -1023,4 +1023,99 @@ class BTreeBatchTranslationTest {
         assertContains(optKt, "map.root!!")
         assertContains(optKt, "is ForceResult.Internal")
     }
+
+    @Test
+    fun wave8MapWhileClosureControlFlowHoistedPairVariantCheckBinaryOpsOutputAndStructFieldDefaultLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val mapWhileRs =
+            """
+            pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+            impl<B, C> ControlFlow<B, C> {
+                pub fn from_output(c: C) -> Self { ControlFlow::Continue(c) }
+                pub fn from_residual(b: ControlFlow<B, !>) -> Self { loop {} }
+                pub fn from_try<R: Try<Output = C>>(r: R) -> ControlFlow<R, C> { loop {} }
+                pub fn into_try<R: Try<Output = C>>(self) -> R { loop {} }
+            }
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+                fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+            }
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    R::from_output(init)
+                }
+            }
+            pub struct MapWhile<I, P> { iter: I, predicate: P }
+            impl<B, I: Iterator, P: FnMut(I::Item) -> Option<B>> Iterator for MapWhile<I, P> {
+                type Item = B;
+                fn next(&mut self) -> Option<B> { None }
+                fn try_fold<Acc, Fold, R>(&mut self, init: Acc, mut fold: Fold) -> R
+                where
+                    Self: Sized,
+                    Fold: FnMut(Acc, Self::Item) -> R,
+                    R: Try<Output = Acc>,
+                {
+                    self.iter.try_fold(init, |acc, x| {
+                        match (self.predicate)(x) {
+                            Some(v) => ControlFlow::from_try(fold(acc, v)),
+                            None => ControlFlow::Break(try { acc }),
+                        }
+                    }).into_try()
+                }
+            }
+            """.trimIndent()
+        val mapWhileKt =
+            renderSingleKotlinFile(
+                mapWhileRs,
+                FileHeaderContext(
+                    packageName = "$coreNs.adapters",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(mapWhileKt, "{ wArg0 -> ControlFlow.fromOutput(wArg0) }, { wArg0 -> ControlFlow.fromResidual(wArg0) }).intoTry(fromOutputRFn)")
+        assertFalse(mapWhileKt.contains("wArg0.branch()"), mapWhileKt)
+
+        val setAndSplitRs =
+            """
+            use core::ops::Sub;
+            pub struct BTreeSet<T> { pub v: T }
+            impl<T> Sub<&BTreeSet<T>> for &BTreeSet<T> {
+                type Output = BTreeSet<T>;
+                fn sub(self, _rhs: &BTreeSet<T>) -> BTreeSet<T> { loop {} }
+            }
+            pub enum ForceResult<L, I> { Leaf(L), Internal(I) }
+            pub struct Node<B, K> { pub b: B, pub k: K }
+            impl<B, K> Node<B, K> {
+                pub fn force(self) -> ForceResult<Node<B, K>, Node<B, K>> { loop {} }
+            }
+            pub fn unpack_pair<K>(a: Node<i32, K>, b: Node<i32, K>) -> i32 {
+                match (a.force(), b.force()) {
+                    (ForceResult::Internal(x), ForceResult::Internal(y)) => x.b + y.b,
+                    _ => 0,
+                }
+            }
+            """.trimIndent()
+        val setKt =
+            renderSingleKotlinFile(
+                setAndSplitRs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs)),
+            ).text
+        assertContains(setKt, "Sub<BTreeSet<T>, BTreeSet<T>>")
+        assertContains(setKt, "check(matchElem")
+        assertFalse(setKt.contains("as ForceResult.Internal"), setKt)
+    }
 }
