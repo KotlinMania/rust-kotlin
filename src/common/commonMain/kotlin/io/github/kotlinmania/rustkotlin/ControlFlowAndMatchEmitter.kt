@@ -1406,7 +1406,13 @@ internal class MatchArmBindingExtractor(
                 }
             val nestedLines = extract(sub, innerHolder, indent, subjectAlreadySmartCast = false)
             if (nestedLines.isNotEmpty()) {
-                lines += "${indent}val $innerHolder = $accessTarget"
+                val unwrappedSub = unwrapTransparent(sub)
+                val needsNonNullAssert =
+                    unwrappedSub is Pat.TupleStruct &&
+                        emitter.isOptionSomeTupleStructPat(unwrappedSub) &&
+                        !accessTarget.endsWith("!!")
+                val rhsAccess = if (needsNonNullAssert) "$accessTarget!!" else accessTarget
+                lines += "${indent}val $innerHolder = $rhsAccess"
                 lines += nestedLines
             }
         }

@@ -1617,6 +1617,13 @@ private class ExprTypeInferenceEngine(
         }
         emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { return emitter.renderType(it, selfTypeName) }
         val lazyRecvType by lazy(LazyThreadSafetyMode.NONE) { emitter.inferExprRenderedType(expr.receiver, selfTypeName) }
+        if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && expr.args.len() == 1) {
+            val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList().first())
+            val recvTy = lazyRecvType?.removeSuffix("?")?.trim()
+            if (arg0 is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
+                return recvTy
+            }
+        }
         if (expr.args.isEmpty() && expr.turbofish == null) {
             if (emitter.isStdOsStringCopy(lazyRecvType, rawMethod)) {
                 return emitter.bindOrQualifyResolvedCrossSymbol(headerContext.stdOsTypePath("OsString"))

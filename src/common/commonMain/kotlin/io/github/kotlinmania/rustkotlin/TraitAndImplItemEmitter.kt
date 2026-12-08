@@ -1054,8 +1054,23 @@ private class ErasedDefaultBodyInspector(
             val head = fnPath.path.firstCleanIdent()
             val tail = fnPath.path.lastCleanIdent()
             val firstArg = e.args.toList().firstOrNull()
-            val firstArgPath = firstArg?.let { emitter.unwrapParenOrGroupExpr(it) as? Expr.Path }
+            val firstArgUnwrapped =
+                firstArg?.let { arg ->
+                    var cur = emitter.unwrapParenOrGroupExpr(arg)
+                    while (cur is Expr.Reference) {
+                        cur = emitter.unwrapParenOrGroupExpr(cur.expr)
+                    }
+                    cur
+                }
+            val firstArgPath = firstArgUnwrapped as? Expr.Path
             val passesSelfFirst = firstArgPath?.qself == null && firstArgPath?.path?.isIdent("self") == true
+            val traitSuperNames =
+                emitter.headerContext.crateTraitSupertraits[traitName].orEmpty() +
+                    emitter.inspector.declaredTraitsByName[traitName]
+                        ?.supertraits
+                        ?.toList()
+                        ?.mapNotNull { (it as? TypeParamBound.Trait)?.takeIf { b -> b.maybe == null }?.path?.lastKotlinTypeName() }
+                        .orEmpty()
             if (segs.size == 2 && head == "Self" && tail != null &&
                 tail !in emitter.currentTraitMethodRawNames &&
                 (tail !in instanceMethodRawNames || !passesSelfFirst)
@@ -1067,6 +1082,7 @@ private class ErasedDefaultBodyInspector(
             ) {
                 callsStaticSelfOrTraitFn = true
             } else if (segs.size == 2 && head != null && head != "Self" && head.firstOrNull()?.isUpperCase() == true &&
+                rustTypeIdentToKotlin(head) in traitSuperNames &&
                 emitter.lookupDeclaredTraitAst(rustTypeIdentToKotlin(head)) != null && !passesSelfFirst
             ) {
                 callsStaticSelfOrTraitFn = true
@@ -2371,10 +2387,60 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     currentStandaloneImplSelfSynType = item.selfType
     val selfPath = (unwrapSynType(item.selfType) as? SynType.Path)?.takeIf { it.qself == null }?.path
     val ownerAssocKey = selfPath?.lastKotlinTypeName()
+    val implFormalRawTpNames =
+        implGenerics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(hashSetOf()) { it.ident.toString().removePrefix("r#") }
+    val ownerFormalToActualSyn: Map<String, SynType> =
+        if (ownerAssocKey != null) {
+            val ownerFormalParams =
+                (
+                    file.findStructByKotlinName(ownerAssocKey)?.generics
+                        ?: file.items
+                            .filterIsInstance<Item.Enum>()
+                            .firstOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerAssocKey }
+                            ?.generics
+                )?.params
+                    ?.toList()
+                    ?.filterIsInstance<GenericParam.TypeParam>()
+                    ?.map { it.ident.toString().removePrefix("r#") }
+                    .orEmpty()
+            val selfActualArgs =
+                (
+                    selfPath.segments
+                        .toList()
+                        .lastOrNull()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { it.type }
+                    .orEmpty()
+            if (ownerFormalParams.isNotEmpty() && ownerFormalParams.size == selfActualArgs.size) {
+                ownerFormalParams.zip(selfActualArgs).toMap()
+            } else {
+                emptyMap()
+            }
+        } else {
+            emptyMap()
+        }
     currentImplAssocTypes =
         buildMap {
             putAll(prevAssocTypes)
-            if (ownerAssocKey != null) putAll(inspector.ownerAssocTypes[ownerAssocKey].orEmpty())
+            if (ownerAssocKey != null) {
+                for ((assocName, assocSyn) in inspector.ownerAssocTypes[ownerAssocKey].orEmpty()) {
+                    val substituted =
+                        if (ownerFormalToActualSyn.isNotEmpty()) {
+                            resolveSpecializedOwnerAssocSynType(assocSyn, ownerFormalToActualSyn, implFormalRawTpNames)
+                        } else {
+                            assocSyn
+                        }
+                    if (substituted != null) {
+                        put(assocName, substituted)
+                    }
+                }
+            }
             for (implItem in item.items) {
                 if (implItem is ImplItem.AssocType) put(implItem.ident.toString(), implItem.ty)
             }
@@ -3803,4 +3869,63 @@ private fun KotlinJ2KEmitter.renderImplMethodBlockWithDropCascade(
         rendered.endsWith(closeBrace) -> rendered.dropLast(closeBrace.length) + "\n$cascadeSuffix$closeBrace"
         else -> rendered
     }
+}
+
+private fun resolveSpecializedOwnerAssocSynType(
+    assocSyn: SynType,
+    ownerFormalToActualSyn: Map<String, SynType>,
+    implFormalRawTpNames: Set<String>,
+): SynType? {
+    val u = unwrapSynType(assocSyn)
+    if (u is SynType.Path && u.qself == null && u.path.segments.size == 2) {
+        val segs = u.path.segments.toList()
+        val headRaw = segs[0].cleanIdent()
+        val assocRaw = segs[1].cleanIdent()
+        val actual = ownerFormalToActualSyn[headRaw]
+        if (actual != null && headRaw !in implFormalRawTpNames) {
+            val actualPath = (unwrapSynType(actual) as? SynType.Path)?.takeIf { it.qself == null }?.path
+            val actualHead = actualPath?.lastCleanIdent()
+            val singleArg =
+                (
+                    actualPath
+                        ?.segments
+                        ?.toList()
+                        ?.lastOrNull()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.singleOrNull()
+                    ?.type
+            if (assocRaw == "Item" &&
+                singleArg != null &&
+                actualHead in setOf("Range", "RangeIter", "RangeInclusive", "RangeFrom", "Option", "Iter", "IterMut", "IntoIter", "Vec", "Slice")
+            ) {
+                return singleArg
+            }
+            return null
+        }
+    }
+    val substituted = substituteSourceType(assocSyn, ownerFormalToActualSyn)
+    val outOfScopeFormals = ownerFormalToActualSyn.keys - implFormalRawTpNames
+    if (outOfScopeFormals.isEmpty()) return substituted
+    var usesOutOfScope = false
+    val checker =
+        object : Visit() {
+            override fun visitTypePath(t: SynType.Path) {
+                if (t.qself == null && t.path.segments.size >= 1) {
+                    val first =
+                        t.path.segments
+                            .first()
+                            ?.cleanIdent()
+                    if (first != null && first in outOfScopeFormals) {
+                        usesOutOfScope = true
+                        return
+                    }
+                }
+                super.visitTypePath(t)
+            }
+        }
+    checker.visitType(substituted)
+    return if (usesOutOfScope) null else substituted
 }

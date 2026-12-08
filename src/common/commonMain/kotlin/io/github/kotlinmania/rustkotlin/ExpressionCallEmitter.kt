@@ -1580,6 +1580,14 @@ internal class CallLoweringContext(
             return "$recvAtom.hash(${renderedArgList[1]})"
         }
         if (ownerSimple in setOf("PartialOrd", "Ord") && renderedArgList.size == 2) {
+            if (ownerSimple == "Ord" && (methodBase == "max" || methodBase == "min") && !emitter.headerContext.rawAbiMode) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+                val op = if (methodBase == "max") ">=" else "<="
+                val a0 = renderedArgList[0]
+                val a1 = renderedArgList[1]
+                return "(if (kmCompareValues($a0, $a1) $op 0) $a0 else $a1)"
+            }
             val loweredCmp =
                 emitter.tryRenderUnconstrainedCmpLowering(
                     rawMethod = methodBase,

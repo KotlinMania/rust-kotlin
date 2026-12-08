@@ -2059,6 +2059,49 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 return "(if (kmCompareValues($receiver, $arg0) $op 0) $receiver else $arg0)"
             }
         }
+        if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && ctx.allMethodArgs.size == 1) {
+            val recvListTy = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+            val arg0Unwrapped = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+            if (recvListTy != null && (recvListTy.startsWith("List<") || recvListTy.startsWith("MutableList<"))) {
+                if (arg0Unwrapped is Expr.Range) {
+                    val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                    val endStr = arg0Unwrapped.end?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                    val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
+                    return when {
+                        startStr == null && endStr == null -> receiver
+                        startStr != null && endStr == null -> "${ctx.recvAtom}.subList($startStr, ${ctx.recvAtom}.size)"
+                        startStr == null && endStr != null -> {
+                            val endExpr = if (isClosed) "($endStr) + 1" else endStr
+                            "${ctx.recvAtom}.subList(0, $endExpr)"
+                        }
+                        else -> {
+                            val endExpr = if (isClosed) "($endStr) + 1" else endStr
+                            "${ctx.recvAtom}.subList($startStr, $endExpr)"
+                        }
+                    }
+                }
+                val idxKind = emitter.inferExprNumericKind(ctx.allMethodArgs[0], ctx.selfTypeName)
+                if (idxKind != null &&
+                    idxKind !in setOf(NumericKind.F16, NumericKind.F32, NumericKind.F64, NumericKind.F128) &&
+                    args.size == 1
+                ) {
+                    val idxExpr = if (idxKind == NumericKind.I32) args[0] else "(${args[0]}).toInt()"
+                    return "${ctx.recvAtom}[$idxExpr]"
+                }
+            }
+        }
+        if (rawMethod == "clone" && args.isEmpty()) {
+            val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+            if (unwrappedRecv is Expr.Unary && unwrappedRecv.op is UnOp.Deref) {
+                val innerTy = emitter.inferExprRenderedType(unwrappedRecv.expr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                val mdPayload = emitter.rustManuallyDropPayload(innerTy)?.removeSuffix("?")?.trim()
+                if (mdPayload != null && !receiver.endsWith(".deref()")) {
+                    val derefRecv = "${ctx.recvAtom}.deref()"
+                    val cloneWitness = emitter.currentTypeParamWitnessCalls[mdPayload to "clone"]
+                    return if (cloneWitness != null) "$cloneWitness($derefRecv)" else "$derefRecv.clone()"
+                }
+            }
+        }
         if (rawMethod == "into" && args.isEmpty()) {
             val expectedType = ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
             val targetTy = expectedType?.removeSuffix("?")?.trim()
@@ -2904,6 +2947,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 ?.let { tp ->
                     emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { tr ->
                         emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
+                            ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
                     }
                 }
     val methodLiftingSpec =
@@ -2958,6 +3002,14 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 receiverRenderedType = inferredRecvTy,
                 expectedReturnRenderedType = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType,
             )
+        } else if (rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2) {
+            val retTp =
+                (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                    ?.removeSuffix("?")
+                    ?.trim()
+            val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+            val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+            if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
         } else {
             emptyList()
         }

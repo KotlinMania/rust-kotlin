@@ -582,4 +582,128 @@ class BTreeBatchTranslationTest {
         assertContains(setKt, "extend(")
         assertContains(setKt, "read<MySet<T>>(")
     }
+
+    @Test
+    fun iteratorDefaultsTryFoldForwardingStepByRangeAssocAndBTreeWave4bFixesLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val iterRs =
+            """
+            pub trait Default { fn default() -> Self; }
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    try { accum }
+                }
+                fn partition<B, F>(self, f: F) -> (B, B)
+                where
+                    Self: Sized,
+                    B: Default,
+                    F: FnMut(&Self::Item) -> bool,
+                {
+                    let left: B = Default::default();
+                    let right: B = Default::default();
+                    (left, right)
+                }
+            }
+            """.trimIndent()
+        val clonedRs =
+            """
+            use crate::iterator::Iterator;
+            pub struct Cloned<I> { it: I }
+            impl<I, T> Iterator for Cloned<I>
+            where
+                I: Iterator<Item = T>,
+            {
+                type Item = T;
+                fn next(&mut self) -> Option<T> { self.it.next() }
+                fn try_fold<B, F, R>(&mut self, init: B, f: F) -> R
+                where
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    self.it.try_fold(init, f)
+                }
+            }
+            """.trimIndent()
+        val stepByRs =
+            """
+            use crate::iterator::Iterator;
+            pub struct Range<T> { pub start: T, pub end: T }
+            pub struct StepBy<I> { pub iter: I }
+            impl<I: Iterator> Iterator for StepBy<I> {
+                type Item = I::Item;
+                fn next(&mut self) -> Option<I::Item> { None }
+            }
+            trait SpecStepBy: Iterator {
+                fn spec_nth(&mut self, n: usize) -> Option<Self::Item>;
+            }
+            impl SpecStepBy for StepBy<Range<u8>> {
+                fn spec_nth(&mut self, _n: usize) -> Option<Self::Item> { None }
+            }
+            """.trimIndent()
+        val coreMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("iterator.rs" to iterRs, "cloned.rs" to clonedRs, "step_by.rs" to stepByRs),
+                splitModuleRoots = true,
+            )
+        val coreHeader =
+            FileHeaderContext(
+                packageName = "$coreNs.iterator",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = coreNs,
+                crateNamespaces = mapOf("core" to coreNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(coreMeta)
+
+        val iterKt = renderSingleKotlinFile(iterRs, coreHeader).text
+        assertContains(iterKt, "val left: B = defaultBFn()")
+
+        val clonedKt = renderSingleKotlinFile(clonedRs, coreHeader.copy(packageName = "$coreNs.cloned")).text
+        assertContains(clonedKt, "fromOutputRFn: (B) -> R, fromResidualRFn: (Residual) -> R")
+        assertContains(clonedKt, "this.it.tryFold(init, f, fromOutputRFn, fromResidualRFn)")
+
+        val stepByKt = renderSingleKotlinFile(stepByRs, coreHeader.copy(packageName = "$coreNs.stepby")).text
+        assertContains(stepByKt, "StepBy<Range<UByte>>.specNth(n: Int): UByte?")
+        assertFalse(stepByKt.contains("I.Item"), stepByKt)
+
+        val btreeRs =
+            """
+            use core::cmp::Ord;
+            pub trait IsSetVal { fn is_set_val() -> bool; }
+            pub fn probe<K: Ord, V>(keys: &[K], start: usize, a: K, b: K, res: Result<Option<K>, ()>) -> (bool, K, Option<K>) {
+                let is_set = <V as IsSetVal>::is_set_val();
+                let m = Ord::max(a, b);
+                let mut found: Option<K> = None;
+                for (idx, _k) in unsafe { keys.get_unchecked(start..) }.iter().enumerate() {
+                    let _ = idx;
+                }
+                match res {
+                    Ok(Some(parent)) => { found = Some(parent); }
+                    _ => {}
+                }
+                (is_set, m, found)
+            }
+            """.trimIndent()
+        val btreeKt =
+            renderSingleKotlinFile(
+                btreeRs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs)),
+            ).text
+        assertContains(btreeKt, "isSetValVFn: () -> Boolean")
+        assertContains(btreeKt, "kmCompareValues(a, b) >= 0")
+        assertContains(btreeKt, "keys.subList(start, keys.size)")
+        assertContains(btreeKt, "res.okValue()!!")
+    }
 }
