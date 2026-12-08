@@ -2359,6 +2359,64 @@ private class ExprTypeInferenceEngine(
                 return registerCorePtrType(isMut = rawMethod == "as_mut_ptr", pointee = elemRendered)
             }
         }
+        if (rawMethod == "into_inner" && expr.args.isEmpty()) {
+            val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+            val unwrapped =
+                parsedRecv?.singleArgOf("Rev", "Copied", "Cloned", "ManuallyDrop")
+            if (!unwrapped.isNullOrEmpty()) return unwrapped
+        }
+        if (rawMethod == "by_ref" && expr.args.isEmpty()) {
+            lazyRecvType
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { return it }
+        }
+        if (rawMethod == "collect" && expr.args.isEmpty() && expr.turbofish != null) {
+            val explicitTarget =
+                expr.turbofish
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.firstOrNull()
+                    ?.type
+                    ?.let { emitter.renderType(it, selfTypeName).trim() }
+            if (explicitTarget != null && (explicitTarget == "Vec" || explicitTarget.startsWith("Vec<")) && "Vec" !in inspector.declaredTypeNames) {
+                val explicitElem =
+                    explicitTarget
+                        .asKotlinRenderedType()
+                        ?.typeArgs
+                        ?.firstOrNull()
+                        ?.trim()
+                if (explicitElem != null && explicitElem != "_" && explicitElem != "*") {
+                    return explicitTarget
+                }
+                val recvElem =
+                    lazyRecvType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.let { recvTy ->
+                            emitter.extractIndexedElementRenderedType(recvTy, selfTypeName)
+                                ?: recvTy.takeIf { it in emitter.activeTypeParamNames }?.let { tp ->
+                                    emitter.currentTypeParamBoundTraitPaths[tp].orEmpty().firstNotNullOfOrNull { bp ->
+                                        (
+                                            bp.segments
+                                                .toList()
+                                                .lastOrNull()
+                                                ?.arguments as? PathArguments.AngleBracketed
+                                        )?.args
+                                            ?.toList()
+                                            ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                            ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                            ?.assoc
+                                            ?.ty
+                                            ?.let { emitter.renderType(it, selfTypeName).trim() }
+                                    } ?: if ("Item" in emitter.activeTypeParamNames || "Item" in emitter.currentTraitAssocParamNames) "Item" else null
+                                }
+                        }
+                if (!recvElem.isNullOrEmpty()) return "Vec<$recvElem, Global>"
+            }
+        }
         if (rawMethod == "spare_capacity_mut" && expr.args.isEmpty()) {
             val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
             if (parsedRecv != null && parsedRecv.simpleName == "Vec" && parsedRecv.typeArgs.isNotEmpty()) {
@@ -3107,9 +3165,24 @@ private class ExprTypeInferenceEngine(
         if (ownerKt != rawOwnerKt) {
             headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
         }
-        headerContext.externalCrateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return it }
+        fun substituteExternalOwnerRet(ownerName: String, rawRet: String): String {
+            val formalTps = headerContext.externalCrateClassTypeParams[ownerName] ?: return rawRet
+            val actualArgs = recvParsed?.typeArgs ?: return rawRet
+            if (formalTps.isEmpty() || formalTps.size != actualArgs.size) return rawRet
+            val subst =
+                buildMap {
+                    for ((formal, actual) in formalTps.zip(actualArgs)) {
+                        val cleanActual = actual.trim()
+                        if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
+                            put(formal, cleanActual)
+                        }
+                    }
+                }
+            return if (subst.isNotEmpty()) substituteTypeParamsLexical(rawRet, subst) else rawRet
+        }
+        headerContext.externalCrateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return substituteExternalOwnerRet(rawOwnerKt, it) }
         if (ownerKt != rawOwnerKt) {
-            headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
+            headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return substituteExternalOwnerRet(ownerKt, it) }
         }
         (
             emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)

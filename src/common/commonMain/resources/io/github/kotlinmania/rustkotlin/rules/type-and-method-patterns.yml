@@ -504,7 +504,7 @@ methodCallPatternRules:
   - { receiver: any, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.mapIndexed {{ index, item -> Pair(index, item) }}" }
   - { receiver: any, match: "debug_struct", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugStruct", replace: "DebugStruct({recv}, {arg0})" }
   - { receiver: any, match: "debug_tuple", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugTuple", replace: "DebugTuple({recv}, {arg0})" }
-  - { receiver: any, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
+  - { receiver: fmtOrQueue, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
   - { receiver: mutableListOnly, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
 
   - { receiver: map, match: "insert", arity: 2, noTurbofish: true, replace: "{recvAtom}.put({arg0}, {arg1})" }

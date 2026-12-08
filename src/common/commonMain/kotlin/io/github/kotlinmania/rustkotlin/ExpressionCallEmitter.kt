@@ -198,16 +198,39 @@ internal class CallLoweringContext(
                             else -> selfDesc
                         }
                     val targetSubpkg = directSubpkg ?: blanketSubpkg
-                    if (targetSubpkg != null &&
-                        Triple(traitKt, matchedSelfDesc, fnKt) in emitter.headerContext.crateStandaloneTraitImplReceiverMethods
+                    val qsOwnerKt =
+                        if ((unwrapSynType(qs.ty) as? SynType.Path)?.path?.isIdent("Self") == true) {
+                            selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        } else {
+                            emitter.renderType(qs.ty, selfTypeName).headKotlinTypePath().simpleKotlinTypeName()
+                        }
+                    val hasSameFileSelfTraitReceiver =
+                        qsOwnerKt != null &&
+                            sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                                !itemHasDocOnlyCfg(imp) &&
+                                    imp.traitPath?.path?.lastKotlinTypeName() == traitKt &&
+                                    emitter.renderType(imp.selfType, null).headKotlinTypePath().simpleKotlinTypeName() == qsOwnerKt &&
+                                    imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                                        !implItemHasDocOnlyCfg(fn) &&
+                                            fn.sig.hasSelfReceiver() &&
+                                            rustFunctionIdentToKotlin(fn.sig.cleanFnName()) == fnKt
+                                    }
+                            }
+                    if (hasSameFileSelfTraitReceiver ||
+                        (
+                            targetSubpkg != null &&
+                                Triple(traitKt, matchedSelfDesc, fnKt) in emitter.headerContext.crateStandaloneTraitImplReceiverMethods
+                        )
                     ) {
                         val renderedReceiverArgs = renderCallArguments(calleeShape.basePath, null, mutableListOf(), mutableListOf())
                         if (renderedReceiverArgs.isNotEmpty()) {
-                            val nsPrefix = emitter.currentNamespacePrefix()
-                            if (nsPrefix != null) {
-                                val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
-                                if (emitter.headerContext.packageName != targetPkg) {
-                                    CoreIntrinsicLowering.registerCoreImport(emitter, "$targetPkg.$fnKt")
+                            if (!hasSameFileSelfTraitReceiver && targetSubpkg != null) {
+                                val nsPrefix = emitter.currentNamespacePrefix()
+                                if (nsPrefix != null) {
+                                    val targetPkg = if (targetSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$targetSubpkg"
+                                    if (emitter.headerContext.packageName != targetPkg) {
+                                        CoreIntrinsicLowering.registerCoreImport(emitter, "$targetPkg.$fnKt")
+                                    }
                                 }
                             }
                             val recvRendered = renderedReceiverArgs[0].trim()
@@ -234,7 +257,9 @@ internal class CallLoweringContext(
                     !emitter.hasCrateDeclaredTrait("Iterator") &&
                     rendered.endsWith(".iterator()") &&
                     idx == 0 &&
-                    (plainCalleeBase.contains("FromIter") || plainCalleeBase.contains("fromIter"))
+                    (plainCalleeBase.contains("FromIter") || plainCalleeBase.contains("fromIter")) &&
+                    !plainCalleeBase.contains("specFromIter") &&
+                    !plainCalleeBase.contains("SpecFromIter")
                 ) {
                     rendered.removeSuffix(".iterator()")
                 } else {
@@ -484,6 +509,23 @@ internal class CallLoweringContext(
                         ?.value
             if (witness != null) return "$witness($fullArgs)"
         }
+        if (!emitter.hasCrateDeclaredTrait("Iterator") &&
+            (plainCalleeBase == "repeatN" || plainCalleeBase.endsWith(".repeatN")) &&
+            nonUnitArgs.size == 2 &&
+            renderedArgList.size == 2 &&
+            "repeatN" !in emitter.inspector.declaredTopLevelFnRawNames
+        ) {
+            val valTy = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            if (valTy != null &&
+                valTy in emitter.activeTypeParamNames &&
+                "Clone" !in emitter.currentTypeParamTraitBounds[valTy].orEmpty()
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.clone.clone")
+                val valAtom = emitter.atomicRecvExpr(nonUnitArgs[0], renderedArgList[0])
+                return "List(${renderedArgList[1]}) { $valAtom.clone() }"
+            }
+        }
         if ((plainCalleeBase == "Vec.fromIter" || plainCalleeBase.endsWith(".Vec.fromIter")) &&
             nonUnitArgs.size == 1 &&
             renderedArgList.size == 1 &&
@@ -703,6 +745,12 @@ internal class CallLoweringContext(
                         ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "swapNonoverlapping") && nonUnitArgs.size == 3 && renderedArgList.size == 3 ->
                             inferPtrArgElemType(nonUnitArgs[0], renderedArgList[0])
                                 ?: inferPtrArgElemType(nonUnitArgs[1], renderedArgList[1])
+                                ?: selfTypeName
+                                    ?.asKotlinRenderedType()
+                                    ?.typeArgs
+                                    ?.firstOrNull()
+                                    ?.trim()
+                                    ?.takeIf { it in emitter.activeTypeParamNames }
                         ptrGenericLeaf == "dropInPlace" && nonUnitArgs.size == 1 && renderedArgList.size == 1 ->
                             inferPtrArgElemType(nonUnitArgs[0], renderedArgList[0])
                         else -> null
@@ -1092,6 +1140,14 @@ internal class CallLoweringContext(
             if (leadingPkgSegs.isNotEmpty()) {
                 leadingPkgSegs.joinToString(".")
             } else {
+                val rawFirstSeg =
+                    (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                        ?.takeIf { it.qself == null }
+                        ?.path
+                        ?.segments
+                        ?.toList()
+                        ?.firstOrNull()
+                        ?.cleanIdent()
                 emitter.importedSimpleNameToPkg[calleeParts.first()]
                     ?: emitter.scopeBuilder
                         .resolveModuleBinding(calleeParts.first())
@@ -1099,6 +1155,14 @@ internal class CallLoweringContext(
                         ?.importedPath
                         ?.substringBeforeLast('.', missingDelimiterValue = "")
                         ?.takeIf { it.isNotEmpty() }
+                    ?: rawFirstSeg?.let { rf ->
+                        emitter.scopeBuilder
+                            .resolveModuleBinding(rf)
+                            ?.takeIf { !it.isModuleImport }
+                            ?.importedPath
+                            ?.substringBeforeLast('.', missingDelimiterValue = "")
+                            ?.takeIf { it.isNotEmpty() }
+                    }
             }
         val selfNsPrefix = emitter.currentNamespacePrefix()
         val isExternalCalleePkg =
@@ -1579,16 +1643,17 @@ internal class CallLoweringContext(
 
     private fun resolveCalleeParamSimpleTypes(plainCalleeBase: String): List<String>? {
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
-        val byFn =
-            if (isExternalCalleePkg) {
-                emitter.headerContext.externalCrateFnParamSimpleTypes
-            } else {
-                emitter.headerContext.crateFnParamSimpleTypes
+        fun lookupIn(byFn: Map<String, List<String>>): List<String>? =
+            calleeLookupKeys.firstNotNullOfOrNull { k ->
+                byFn["$k#${rawArgs.size}"]
+                    ?: byFn[k]?.takeIf { it.size == rawArgs.size }
+                    ?: byFn[k]?.takeIf { it.size > rawArgs.size && it.drop(rawArgs.size).all { p -> p == "Int" } }?.take(rawArgs.size)
             }
-        return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            byFn["$k#${rawArgs.size}"]
-                ?: byFn[k]?.takeIf { it.size == rawArgs.size }
-                ?: byFn[k]?.takeIf { it.size > rawArgs.size && it.drop(rawArgs.size).all { p -> p == "Int" } }?.take(rawArgs.size)
+        return if (isExternalCalleePkg) {
+            lookupIn(emitter.headerContext.externalCrateFnParamSimpleTypes)
+        } else {
+            lookupIn(emitter.headerContext.crateFnParamSimpleTypes)
+                ?: lookupIn(emitter.headerContext.externalCrateFnParamSimpleTypes)
         }
     }
 
@@ -2252,7 +2317,7 @@ internal class CallLoweringContext(
                 return "{ fnArg0 -> $atom.callMut(fnArg0) }"
             }
         }
-        return coerceUByteArrayArgToCollection(finalCoerced, argInferredTy, derefTargetTy)
+        return coerceUByteArrayArgToCollection(finalCoerced, effectiveArgTy, derefTargetTy)
     }
 
     private fun stdEnvExpectsOsStr(rawPath: List<String>, argIdx: Int): Boolean {
@@ -2896,29 +2961,51 @@ internal class CallLoweringContext(
                 }
             if (effectiveRecvTyForUfcs?.removeSuffix("?")?.trim() == "List<UByte>" &&
                 methodBase in setOf("read", "readExact", "readBuf", "readBufExact", "readToEnd", "readToString", "consume") &&
-                calleeShape.typeArgsSuffix.isEmpty() &&
-                sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
-                    !itemHasDocOnlyCfg(imp) &&
-                        (unwrapSynType(imp.selfType) as? SynType.Reference)?.let { refTy ->
-                            refTy.mutability == null &&
-                                unwrapSynType(refTy.elem).let { el ->
-                                    el is SynType.Slice && emitter.renderType(el.elem, null) == "UByte"
-                                }
-                        } == true &&
-                        imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
-                            !implItemHasDocOnlyCfg(fn) &&
-                                fn.sig.hasSelfReceiver() &&
-                                (fn.sig.cleanFnName() == rawMethodName || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodBase)
-                        }
-                }
+                calleeShape.typeArgsSuffix.isEmpty()
             ) {
-                val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
-                val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
-                val cleanRecv = recvAtom.trim()
-                return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
-                    "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$effectiveMethodPart($restArgs); $cleanRecv = $boxTmp.value; $resTmp }"
-                } else {
-                    "run { val $boxTmp = object { var value: List<UByte> = $recvAtom }; $boxTmp::value.$effectiveMethodPart($restArgs) }"
+                val hasSameFileSliceExt =
+                    sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                        !itemHasDocOnlyCfg(imp) &&
+                            (unwrapSynType(imp.selfType) as? SynType.Reference)?.let { refTy ->
+                                refTy.mutability == null &&
+                                    unwrapSynType(refTy.elem).let { el ->
+                                        el is SynType.Slice && emitter.renderType(el.elem, null) == "UByte"
+                                    }
+                            } == true &&
+                            imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                                !implItemHasDocOnlyCfg(fn) &&
+                                    fn.sig.hasSelfReceiver() &&
+                                    (fn.sig.cleanFnName() == rawMethodName || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodBase)
+                            }
+                    }
+                val crateSliceExtSubpkg =
+                    if (!hasSameFileSliceExt) {
+                        CrateFnAstRegistry.lookupWritableByteSliceExtMethodSubpkg(emitter.headerContext.crateFnAstRegistryKey, methodBase)
+                    } else {
+                        null
+                    }
+                if (hasSameFileSliceExt || crateSliceExtSubpkg != null) {
+                    if (crateSliceExtSubpkg != null) {
+                        val ns = emitter.currentNamespacePrefix()
+                        val fq =
+                            when {
+                                ns == null -> crateSliceExtSubpkg
+                                crateSliceExtSubpkg.isEmpty() -> "$ns.$methodBase"
+                                else -> "$ns.$crateSliceExtSubpkg.$methodBase"
+                            }
+                        if (fq.substringBeforeLast('.', "") != emitter.headerContext.packageName) {
+                            CoreIntrinsicLowering.registerCoreImport(emitter, fq)
+                            emitter.overloadableExtensionImports += "import $fq"
+                        }
+                    }
+                    val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
+                    val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
+                    val cleanRecv = recvAtom.trim()
+                    return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
+                        "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$effectiveMethodPart($restArgs); $cleanRecv = $boxTmp.value; $resTmp }"
+                    } else {
+                        "run { val $boxTmp = object { var value: List<UByte> = $recvAtom }; $boxTmp::value.$effectiveMethodPart($restArgs) }"
+                    }
                 }
             }
             return "$recvAtom.$effectiveMethodPart($restArgs)"

@@ -579,7 +579,7 @@ class BTreeBatchTranslationTest {
         assertContains(nodeKt, "h.get()")
 
         val setKt = renderSingleKotlinFile(setRs, nodeHeader.copy(packageName = "$namespace.set")).text
-        assertContains(setKt, "override fun <")
+        assertContains(setKt, "open fun <I : Iterable<T>> extend(iter: I)")
         assertContains(setKt, "extend(")
         assertContains(setKt, "read<MySet<T>>(")
     }
@@ -7378,7 +7378,7 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "MaybeUninit.uninit(UnresolvedTypeLayout<T>())")
         assertContains(allocKt, "rawArr.map { it.assumeInit() }")
         assertContains(allocKt, "ArrayIter.newUnchecked(rawArr, Range(start = 0, end = init)")
-        assertContains(allocKt, "specFromIterVecDequeT(iter)")
+        assertContains(allocKt, "specFromIterVecDequeT(iter.iterator())")
         assertFalse("(a).read()" in allocKt, allocKt)
     }
 
@@ -8080,8 +8080,8 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "linearMutSliceView(")
         assertContains(allocKt, "Vec.new<UByte>()")
         assertContains(allocKt, "Dropper(rustDerefPtr<MutableList<T>>(dropBack))")
-        assertContains(allocKt, "ArrayDeque((0 until count1).reversed())")
-        assertContains(allocKt, "ArrayDeque((0 until count2).reversed())")
+        assertContains(allocKt, "ArrayDeque((0 until count1).reversed().toList())")
+        assertContains(allocKt, "ArrayDeque((0 until count2).reversed().toList())")
         assertContains(allocKt, "iter.removeFirstOrNull()")
         assertContains(allocKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
         assertContains(allocKt, "{ arg0 -> dropBoxRaw<Custom>(arg0) }")
@@ -8432,7 +8432,8 @@ class BTreeBatchTranslationTest {
         assertContains(dequeKt, "f(this.index(cur))")
         assertContains(dequeKt, "kmPartialCompareValues(")
         assertContains(dequeKt, "kmCompareValues(")
-        assertContains(dequeKt, "override fun extendReserve(additional: Int)")
+        assertContains(dequeKt, "open fun extendReserve(additional: Int)")
+        assertFalse(": Extend<" in dequeKt, dequeKt)
         assertContains(dequeKt, "T : TrivialClone<T>")
 
         val waveKt = renderSingleKotlinFile(waveSrc, mkCtx("wave52")).text
@@ -8447,5 +8448,189 @@ class BTreeBatchTranslationTest {
         assertFalse("TrustedLen<T>" in waveKt, waveKt)
         assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }))")
         assertContains(waveKt, "checkedAdd(")
+    }
+
+    @Test
+    fun wave53ImplsQSelfCursorExternalPairSplitIntoPartsMutSpecExtendSpliceAndVecDequeRangeRevLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val coreCursorKt =
+            """
+            package $coreNs.io.cursor
+
+            public open class Cursor<T>(public var inner: T, public var pos: ULong) {
+                public open fun intoPartsMut(): Pair<RustMutableReference<ULong>, T> = Pair(RustMutableReference(allocateNativeCell(this.pos, PrimitiveLayouts.U64), PrimitiveLayouts.U64), this.inner)
+            }
+
+            public fun Cursor<List<UByte>>.split(): Pair<List<UByte>, List<UByte>> = Pair(emptyList(), emptyList())
+
+            public fun sliceWrite(posMut: RustMutableReference<ULong>, slice: MutableList<UByte>, buf: List<UByte>): Result<Int> = Result.Ok(0)
+            """.trimIndent()
+        val extPkgMap = linkedMapOf<String, LinkedHashSet<String>>()
+        val extRetTypes = linkedMapOf<String, String>()
+        val extParamTypes = linkedMapOf<String, List<String>>()
+        val extClassTps = linkedMapOf<String, List<String>>()
+        ExternalKotlinSymbolWalker(
+            sourceText = coreCursorKt,
+            expectedCrateNs = coreNs,
+            pkgMapBySym = extPkgMap,
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = extRetTypes,
+            fnParamSimpleTypes = extParamTypes,
+            traitConstTypes = linkedMapOf(),
+            structFieldTypes = linkedMapOf(),
+            classTypeParams = extClassTps,
+        ).scan()
+        kotlin.test.assertEquals("Pair<List<UByte>, List<UByte>>", extRetTypes["Cursor.split"])
+        kotlin.test.assertEquals("Pair<RustMutableReference<ULong>, T>", extRetTypes["Cursor.intoPartsMut"])
+        kotlin.test.assertEquals(listOf("T"), extClassTps["Cursor"])
+        kotlin.test.assertEquals(listOf("", "MutableList<UByte>", "List<UByte>"), extParamTypes["sliceWrite#3"])
+
+        val implsSrc =
+            """
+            use core::io::Write;
+            impl Read for &[u8] {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                    let _ = buf;
+                    *self = &self[0..];
+                    Ok(0)
+                }
+            }
+            impl<A: core::alloc::Allocator> Write for Vec<u8, A> {
+                fn write(&mut self, buf: &[u8]) -> Result<usize, core::io::error::Error> {
+                    <Self as Write>::write_all(self, buf)?;
+                    Ok(buf.len())
+                }
+                fn write_all(&mut self, buf: &[u8]) -> Result<(), core::io::error::Error> {
+                    let _ = buf;
+                    Ok(())
+                }
+            }
+            """.trimIndent()
+        val vecSrc =
+            """
+            pub struct Vec<T, A = crate::alloc::Global>(T, A);
+            impl<T, A> Vec<T, A> {
+                pub fn into_raw_parts_with_allocator(self) -> (*mut T, usize, usize, A) {
+                    let _ = self;
+                    loop {}
+                }
+            }
+            """.trimIndent()
+        val waveSrc =
+            """
+            use crate::io::read::Read;
+            use core::io::cursor::{Cursor, slice_write};
+            use core::iter::{Copied, Rev, repeat_n, repeat_with};
+            use core::ops::Range;
+            use core::ptr;
+            use crate::vec::Vec;
+
+            pub fn read_cursor_ufcs(c: &mut Cursor<&[u8]>, buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                Read::read(&mut Cursor::split(c).1, buf)
+            }
+            pub fn write_cursor_box<A: core::alloc::Allocator>(c: &mut Cursor<Box<[u8], A>>, buf: &[u8]) -> Result<usize, core::io::error::Error> {
+                let (pos, inner) = c.into_parts_mut();
+                slice_write(pos, inner, buf)
+            }
+            pub fn rev_vec_iter<T>(iterator: Rev<crate::vec::IntoIter<T>>) -> usize {
+                let iterator = iterator.into_inner();
+                let slice = iterator.as_slice();
+                let len = slice.len();
+                iterator.forget_remaining_elements_and_dealloc();
+                len
+            }
+            pub fn copied_slice_iter<T>(iter: Copied<core::slice::Iter<'_, T>>) -> usize {
+                iter.into_inner().as_slice().len()
+            }
+            pub fn collect_by_ref_into_iter<I: Iterator>(mut replace_with: I) -> usize {
+                let collected = replace_with.by_ref().collect::<Vec<_>>().into_iter();
+                collected.len()
+            }
+            pub fn rev_range_and_len(count: usize, range: Range<usize>) -> usize {
+                let mut sum = range.len();
+                for offset in (0..count).rev() {
+                    sum += offset;
+                }
+                sum
+            }
+            pub fn unpack_raw_parts<T, A>(other: Vec<T, A>) -> (*mut T, usize, usize, A) {
+                let (ptr, len, cap, alloc) = other.into_raw_parts_with_allocator();
+                (ptr, len, cap, alloc)
+            }
+            pub fn repeat_helpers<T>(value: T, n: usize, gen: impl FnMut() -> T) {
+                let _a = repeat_n(value, n);
+                let _b = repeat_with(gen).take(n);
+            }
+            pub struct DequeHolder<T, A>(T, A);
+            impl<T, A> DequeHolder<T, A> {
+                pub fn copy_ranges(&mut self, ranges: [(*const T, *mut T, usize); 2]) {
+                    for (src, dst, count) in ranges {
+                        unsafe { ptr::copy_nonoverlapping(src, dst, count); }
+                    }
+                }
+                pub fn make_splice<I: IntoIterator<Item = T>>(&mut self, iter: I) -> I::IntoIter {
+                    iter.into_iter()
+                }
+            }
+            """.trimIndent()
+        val readTraitSrc =
+            """
+            pub trait Read {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize, core::io::error::Error>;
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "alloc.rs" to "pub struct Global;",
+                    "io/read.rs" to readTraitSrc,
+                    "io/impls.rs" to implsSrc,
+                    "vec/mod.rs" to vecSrc,
+                    "wave53.rs" to waveSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        fun mkCtx(subpkg: String): FileHeaderContext =
+            FileHeaderContext(
+                packageName = "$allocNs.$subpkg",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = allocNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+                externalCrateSymbolPackages = mapOf("core" to extPkgMap.mapValues { it.value.toList() }),
+                externalCrateFnReturnTypes = extRetTypes,
+                externalCrateFnParamSimpleTypes = extParamTypes,
+                externalCrateClassTypeParams = extClassTps,
+            ).withCrateMetadata(allocMeta)
+
+        val implsKt = renderSingleKotlinFile(implsSrc, mkCtx("io.impls")).text
+        assertContains(implsKt, "this.writeAll(buf)")
+        assertFalse("Vec.writeAll(this, buf)" in implsKt, implsKt)
+
+        val waveKt = renderSingleKotlinFile(waveSrc, mkCtx("wave53")).text
+        assertContains(waveKt, "Cursor.split(c).second")
+        assertContains(waveKt, "::value.read(buf)")
+        assertContains(waveKt, "((inner).derefMut() as MutableList<UByte>)")
+        assertContains(waveKt, "iterator1.toList()")
+        assertContains(waveKt, "iterator1.clear()")
+        assertContains(waveKt, "iter.intoInner().toList()")
+        assertContains(waveKt, "Vec.from(replaceWith.asSequence().toList())")
+        assertContains(waveKt, "ArrayDeque((0 until count).reversed().toList())")
+        assertContains(waveKt, "rngLen")
+        assertContains(waveKt, "tupleVal[0] as MutPtr")
+        assertContains(waveKt, "tupleVal[1] as Int")
+        assertContains(waveKt, "tupleVal[3] as A")
+        assertContains(waveKt, "List(n) { value.clone() }")
+        assertContains(waveKt, "List(n) { gen() }")
+        assertContains(waveKt, "copyNonoverlapping<T>(src, dst, count)")
+        assertContains(waveKt, "): Iterator<T>")
     }
 }

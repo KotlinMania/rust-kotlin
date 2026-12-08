@@ -455,6 +455,7 @@ internal data class ExternalCrateAbiMetadata(
     val fnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     val traitConstTypes: Map<String, String> = emptyMap(),
     val structFieldTypes: Map<String, String> = emptyMap(),
+    val classTypeParams: Map<String, List<String>> = emptyMap(),
 )
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
@@ -4520,6 +4521,7 @@ internal fun discoverExternalCrateAbiFromDisk(
     val fnParamSimpleTypes = linkedMapOf<String, List<String>>()
     val traitConstTypes = linkedMapOf<String, String>()
     val structFieldTypes = linkedMapOf<String, String>()
+    val classTypeParams = linkedMapOf<String, List<String>>()
 
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
@@ -4539,6 +4541,7 @@ internal fun discoverExternalCrateAbiFromDisk(
                 fnParamSimpleTypes = fnParamSimpleTypes,
                 traitConstTypes = traitConstTypes,
                 structFieldTypes = structFieldTypes,
+                classTypeParams = classTypeParams,
             ).scan()
         }
         if (pkgMapBySym.isNotEmpty()) {
@@ -4570,6 +4573,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             fnParamSimpleTypes = fnParamSimpleTypes,
             traitConstTypes = traitConstTypes,
             structFieldTypes = structFieldTypes,
+            classTypeParams = classTypeParams,
         )
     if (symbolPackages.isNotEmpty()) {
         diskExternalCrateAbiCache.put(cacheKey, metadata)
@@ -4597,6 +4601,7 @@ internal class ExternalKotlinSymbolWalker(
     private val fnParamSimpleTypes: MutableMap<String, List<String>>,
     private val traitConstTypes: MutableMap<String, String>,
     private val structFieldTypes: MutableMap<String, String> = linkedMapOf(),
+    private val classTypeParams: MutableMap<String, List<String>> = linkedMapOf(),
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -4745,6 +4750,23 @@ internal class ExternalKotlinSymbolWalker(
 
         if (ownerCls == null && clsName != null && "public" in modifiers) {
             pkgMapBySym.getOrPut(clsName) { linkedSetOf() } += packageName
+            if (typeParamSlice != null) {
+                val parsedTpNames =
+                    splitTopLevelCommaList(typeParamSlice).mapNotNull { rawTp ->
+                        rawTp
+                            .substringBefore(':')
+                            .trim()
+                            .removePrefix("out ")
+                            .removePrefix("in ")
+                            .removePrefix("reified ")
+                            .trim()
+                            .takeIf { it.isNotEmpty() }
+                    }
+                if (parsedTpNames.isNotEmpty()) {
+                    if (clsName !in classTypeParams) classTypeParams[clsName] = parsedTpNames
+                    if ("$packageName.$clsName" !in classTypeParams) classTypeParams["$packageName.$clsName"] = parsedTpNames
+                }
+            }
             if (openParenIdx >= 0) {
                 val ctorNames = extractNonDefaultParamNames(openParenIdx, closeParenIdx)
                 if (ctorNames.size == 1 && ctorNames[0] in setOf("value", "valueCtorArg")) {

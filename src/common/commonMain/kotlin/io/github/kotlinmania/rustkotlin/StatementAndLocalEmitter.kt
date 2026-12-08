@@ -2641,6 +2641,18 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     ?: singlePlainPathCleanIdent(unwrappedInitExpr)?.let { rawId ->
                         if (rawId == "self") currentStandaloneImplSelfSynType else currentSourceParameterTypes[rawId]
                     }
+                    ?: (unwrappedInitExpr as? Expr.MethodCall)?.let { mc ->
+                        val rawM = mc.method.cleanIdent()
+                        val recvRendered = inferExprRenderedType(mc.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+                        val recvHead = recvRendered?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        val crateMethod =
+                            recvHead?.let { owner ->
+                                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, owner, rawM)
+                            }
+                        val outTuple =
+                            (crateMethod?.first?.output as? ReturnType.TypeReturn)?.ty?.let(::unwrapSynType) as? SynType.Tuple
+                        outTuple
+                    }
             val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
             val rhsTrimmed = rhs.trim()
             val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()

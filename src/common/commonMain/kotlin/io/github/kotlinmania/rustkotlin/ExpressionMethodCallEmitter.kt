@@ -1233,13 +1233,24 @@ private class MethodCallLoweringContext(
                                 coercedArg
                             }
                         val iterAdaptedArg =
-                            if (!emitter.hasCrateDeclaredTrait("Iterator") && sigSimpleTy != null && methodSig != null) {
+                            if (!emitter.hasCrateDeclaredTrait("Iterator")) {
+                                val resolvedSigForIter =
+                                    methodSig
+                                        ?: recvOwnerSimple?.let {
+                                            CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, it, rawMethod)?.first
+                                        }
                                 val paramTraits =
-                                    emitter
-                                        .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
-                                        .filterIsInstance<TypeParamBound.Trait>()
-                                        .map { it.path.lastKotlinTypeName() }
-                                        .toSet()
+                                    if (sigSimpleTy != null && resolvedSigForIter != null) {
+                                        emitter
+                                            .collectBoundsForNamedGenericParam(resolvedSigForIter.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                            .filterIsInstance<TypeParamBound.Trait>()
+                                            .map { it.path.lastKotlinTypeName() }
+                                            .toSet()
+                                    } else if (rawMethod == "extend" && argIdx == 0) {
+                                        setOf("IntoIterator")
+                                    } else {
+                                        emptySet()
+                                    }
                                 val argClean = argInferredForRange?.removeSuffix("?")?.trim()
                                 val argHead = argClean?.headKotlinTypePath()?.substringAfterLast('.')
                                 val argIsKotlinIter =
@@ -2662,6 +2673,27 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             emitter.unwrapRepeatSourceArg(expr.receiver)?.let { repArg ->
                 return "List(${args[0]}) { ${emitter.renderExpr(repArg, ctx.indent, ctx.selfTypeName)} }"
             }
+            if (!emitter.hasCrateDeclaredTrait("Iterator")) {
+                val recvCall = emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Call
+                val recvCallPath = (recvCall?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.takeIf { it.qself == null }?.path
+                val recvCallLast = recvCallPath?.lastCleanIdent()
+                if (recvCall != null && recvCallLast == "repeat_with" && recvCall.args.len() == 1) {
+                    val genRendered = emitter.renderExpr(recvCall.args.toList()[0], ctx.indent, ctx.selfTypeName)
+                    val genAtom = emitter.atomicRecvExpr(recvCall.args.toList()[0], genRendered)
+                    return "List(${args[0]}) { $genAtom() }"
+                }
+                if (recvCall != null && recvCallLast == "ByRefSized" && recvCall.args.len() == 1) {
+                    val innerArg = recvCall.args.toList()[0]
+                    val innerTy = emitter.inferExprRenderedType(innerArg, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                    val innerElem = innerTy?.asKotlinRenderedType()?.singleArgOf("Iterator")
+                    if (innerElem != null) {
+                        val innerRendered = emitter.renderExpr(innerArg, ctx.indent, ctx.selfTypeName)
+                        val itTmp = "takeIt${emitter.closureLabelCounter++}"
+                        val remTmp = "takeRem${emitter.closureLabelCounter++}"
+                        return "run { val $itTmp = $innerRendered; var $remTmp = ${args[0]}; object : Iterator<$innerElem> { override fun hasNext(): Boolean = $remTmp > 0 && $itTmp.hasNext(); override fun next(): $innerElem { $remTmp--; return $itTmp.next() } } }"
+                    }
+                }
+            }
         }
         val recvParsedForBox = ctx.inferredRecvTy?.asKotlinRenderedType()
         if (recvParsedForBox?.simpleName == "Box" && "Box" !in emitter.inspector.declaredTypeNames && args.isEmpty()) {
@@ -2944,7 +2976,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 return "$owner.from($recvAtom.joinToString(\"\") { ${emitter.renderRustCharScalarText("it")} })"
             }
         }
-        if (explicitCollectTarget.startsWith("Vec<") || effectiveCollectTarget.startsWith("Vec<")) {
+        if (explicitCollectTarget == "Vec" || explicitCollectTarget.startsWith("Vec<") || effectiveCollectTarget.startsWith("Vec<")) {
             val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
             CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
             val rawRecvHead =
@@ -3217,6 +3249,13 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "forget_remaining_elements_and_dealloc" && args.isEmpty()) {
             return "${ctx.recvAtom}.clear()"
         }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "into_vecdeque" && args.isEmpty()) {
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+            val fromVdPkg = emitter.resolveCrateSubpackageTargetPkg("fromVecDequeTA") ?: "$allocNs.collections.vecdeque"
+            val fromVdRef = emitter.bindOrQualifyResolvedCrossSymbol("$fromVdPkg.fromVecDequeTA")
+            return "$fromVdRef(Vec.from(${ctx.recvAtom}.toList()))"
+        }
         if (noTypeArgs && rawMethod == "by_ref" && args.isEmpty()) {
             val recvHead =
                 ctx.inferredRecvTy
@@ -3295,13 +3334,21 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 }
             }
         }
+        if (noTypeArgs && rawMethod == "len" && args.isEmpty()) {
+            val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val rangeElem = cleanRecv?.asKotlinRenderedType()?.singleArgOf("Range")
+            if (rangeElem == "Int") {
+                val rTmp = "rngLen${emitter.closureLabelCounter++}"
+                return "run { val $rTmp = ${ctx.recvAtom}; ($rTmp.end - $rTmp.start).coerceAtLeast(0) }"
+            }
+        }
         if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val recvHead = cleanRecv?.headKotlinTypePath()
             when {
                 emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Range ||
                     recvHead in setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression") ->
-                    return "ArrayDeque(${ctx.recvAtom}.reversed())"
+                    return "ArrayDeque(${ctx.recvAtom}.reversed().toList())"
                 recvHead in setOf("List", "MutableList", "ArrayDeque") -> return "${ctx.recvAtom}.asReversed()"
                 recvHead == "Iterator" -> return "${ctx.recvAtom}.asSequence().toList().asReversed()"
                 recvHead == "Sequence" -> return "${ctx.recvAtom}.toList().asReversed()"

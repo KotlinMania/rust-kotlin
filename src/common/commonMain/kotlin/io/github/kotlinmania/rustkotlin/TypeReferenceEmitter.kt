@@ -1485,6 +1485,28 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
         ) {
             val ownerKt = rustTypeIdentToKotlin(segs[0].ident.toString())
             val assocKt = rustTypeIdentToKotlin(segs[1].ident.toString())
+            if (assocKt == "IntoIter" &&
+                !emitter.hasCrateDeclaredTrait("IntoIterator") &&
+                (ownerKt to assocKt) !in emitter.currentAssocParamNameByOwner
+            ) {
+                val itemTy =
+                    emitter.currentTypeParamBoundTraitPaths[ownerKt].orEmpty().firstNotNullOfOrNull { bp ->
+                        val lastSeg = bp.segments.toList().lastOrNull()
+                        if (lastSeg?.cleanIdent() == "IntoIterator") {
+                            (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                ?.args
+                                ?.toList()
+                                ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                ?.assoc
+                                ?.ty
+                                ?.let { emitter.renderType(it, ctx.selfTypeName).trim() }
+                        } else {
+                            null
+                        }
+                    }
+                if (!itemTy.isNullOrEmpty()) return "Iterator<$itemTy>"
+            }
             return emitter.currentAssocParamNameByOwner[ownerKt to assocKt] ?: assocKt
         }
         if (ctx.rawName == "PhantomData" && "PhantomData" !in emitter.inspector.declaredTypeNames) {
@@ -1682,17 +1704,23 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         val rawName = ctx.rawName
         val rawSegments = ctx.rawSegments
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
         val isCrateInsideCore =
             rawSegments.size >= 2 &&
                 rawSegments.first().ident.toString() == "crate" &&
                 (
                     emitter.headerContext.packageName == coreNs ||
-                        emitter.headerContext.packageName?.startsWith("$coreNs.") == true
+                        emitter.headerContext.packageName?.startsWith("$coreNs.") == true ||
+                        (
+                            (emitter.headerContext.packageName == allocNs || emitter.headerContext.packageName?.startsWith("$allocNs.") == true) &&
+                                rawName == "IntoIter" &&
+                                rawSegments.any { it.ident.toString() == "vec" }
+                        )
                 ) &&
                 rawSegments.drop(1).dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } &&
                 rawName !in emitter.inspector.declaredTypeNames &&
                 emitter.headerContext.crateSymbolSubpackages[rustTypeIdentToKotlin(rawName)]
-                    ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") } != false
+                    ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") || pkg == "${rawSegments[rawSegments.size - 2].ident}.intoiter" } != false
         val isStdlibUnqualified =
             (ctx.prefixQualifier.isEmpty() && ctx.externalQualifiedOverride == null) ||
                 rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } ||
