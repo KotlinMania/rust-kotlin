@@ -4003,18 +4003,29 @@ private fun KotlinJ2KEmitter.renderImplMethodBlockWithDropCascade(
     }
 }
 
-private fun resolveSpecializedOwnerAssocSynType(
+private fun KotlinJ2KEmitter.resolveSpecializedOwnerAssocSynType(
     assocSyn: SynType,
     ownerFormalToActualSyn: Map<String, SynType>,
     implFormalRawTpNames: Set<String>,
 ): SynType? {
     val u = unwrapSynType(assocSyn)
-    if (u is SynType.Path && u.qself == null && u.path.segments.size == 2) {
-        val segs = u.path.segments.toList()
-        val headRaw = segs[0].cleanIdent()
-        val assocRaw = segs[1].cleanIdent()
+    val projectedHeadAndAssoc: Pair<String, String>? =
+        if (u is SynType.Path) {
+            val segs = u.path.segments.toList()
+            when {
+                u.qself == null && segs.size == 2 -> segs[0].cleanIdent() to segs[1].cleanIdent()
+                u.qself != null && segs.isNotEmpty() ->
+                    singleUnqualifiedPathIdent(unwrapSynType(u.qself!!.ty))?.let { it to segs.last().cleanIdent() }
+                else -> null
+            }
+        } else {
+            null
+        }
+    if (projectedHeadAndAssoc != null) {
+        val (headRaw, assocRaw) = projectedHeadAndAssoc
         val actual = ownerFormalToActualSyn[headRaw]
         if (actual != null && headRaw !in implFormalRawTpNames) {
+            sourceAssociatedBinding(actual, assocRaw)?.let { return it }
             val actualPath = (unwrapSynType(actual) as? SynType.Path)?.takeIf { it.qself == null }?.path
             val actualHead = actualPath?.lastCleanIdent()
             val singleArg =

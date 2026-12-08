@@ -1191,6 +1191,8 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         }
                     val pointeeTy =
                         layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: rawPointerPointeeType(sourceType)!!.trim().takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: rawPointerPointeeType(sourceType)!!.trim()
                     val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null

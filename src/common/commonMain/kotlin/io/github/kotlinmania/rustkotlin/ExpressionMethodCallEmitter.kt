@@ -2426,6 +2426,31 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
+        if (rawMethod == "for_each" && ctx.typeArgs.isEmpty() && args.size == 1) {
+            val recvOwnerSimple =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            if (recvOwnerSimple != null &&
+                recvOwnerSimple in emitter.inspector.declaredTypeNames &&
+                recvOwnerSimple !in setOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet", "Map", "MutableMap")
+            ) {
+                val hasStandaloneIterImpl =
+                    "forEach" !in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty() &&
+                        emitter.file.items.any { item ->
+                            item is Item.Impl &&
+                                !itemHasDocOnlyCfg(item) &&
+                                item.traitPath?.path?.lastKotlinTypeName() == "Iterator" &&
+                                emitter.renderImplSelfTypeForInspection(item).headKotlinTypePath().simpleKotlinTypeName() == recvOwnerSimple &&
+                                emitter.extractAttachableDirectOwnerTypeName(item) == null
+                        }
+                if (hasStandaloneIterImpl) {
+                    return "${ctx.recvAtom}.let { iter0 -> while (true) { val item0 = iter0.next() ?: break; item0.let(${args[0]}) } }"
+                }
+            }
+        }
         if ((rawMethod == "push_str" || (rawMethod == "push" && !ctx.isVecReceiver)) && args.size == 1) {
             emitter.tryRenderStringAppendMethod(expr, receiver, args[0], ctx.selfTypeName)?.let { return it }
         }

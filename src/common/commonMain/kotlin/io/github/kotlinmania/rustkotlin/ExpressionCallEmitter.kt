@@ -1672,6 +1672,14 @@ internal class CallLoweringContext(
             val methodBase = calleeShape.memberName
             val methodPart = methodBase + calleeShape.typeArgsSuffix
             if (pos > 0 && pos < segs.size) {
+                val qselfTp =
+                    singleUnqualifiedPathIdent(unwrapSynType(qselfPath.qself!!.ty))
+                        ?.let(::rustTypeIdentToKotlin)
+                val rawQselfMethod = segs.last().cleanIdent()
+                val witnessFn = qselfTp?.let { emitter.currentTypeParamWitnessCalls[it to rawQselfMethod] }
+                if (witnessFn != null) {
+                    return "$witnessFn(${renderedArgList.joinToString(", ")})"
+                }
                 val qTraitKt = rustTypeIdentToKotlin(segs[pos - 1].ident.toString())
                 if (traitDeclHasReceiverMethodTransitive(qTraitKt, methodBase, renderedArgList.size)) {
                     val recvAtom = if (emitter.isAtomicPostfixReceiver(rawArgs[0], renderedArgList[0])) renderedArgList[0] else "(${renderedArgList[0]})"
@@ -1981,6 +1989,49 @@ internal class CallLoweringContext(
                     methodPart
                 }
             return "$recvAtom.$effectiveMethodPart($restArgs)"
+        }
+        if (traitDecl != null &&
+            ownerSimple in emitter.inspector.declaredTraitsByName &&
+            ownerSimple !in setOf("From", "TryFrom", "Step") &&
+            traitDecl.items.any { tItem ->
+                tItem is TraitItem.Fn &&
+                    rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodBase &&
+                    tItem.sig.inputs.firstOrNull() !is FnArg.Receiver &&
+                    tItem.sig.inputs.size == renderedArgList.size
+            }
+        ) {
+            val staticImpls =
+                emitter.file.items.filterIsInstance<Item.Impl>().filter { impl ->
+                    !itemHasDocOnlyCfg(impl) &&
+                        impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple &&
+                        impl.items.any { m ->
+                            m is ImplItem.Fn &&
+                                !implItemHasDocOnlyCfg(m) &&
+                                rustFunctionIdentToKotlin(m.sig.ident.toString()) == methodBase &&
+                                m.sig.inputs.firstOrNull() !is FnArg.Receiver &&
+                                m.sig.inputs.size == renderedArgList.size
+                        }
+                }
+            val expectedOwnerHead =
+                (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType ?: selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            val matchingStaticImpl =
+                staticImpls.firstOrNull { impl ->
+                    expectedOwnerHead != null &&
+                        emitter.renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName() == expectedOwnerHead
+                } ?: staticImpls.singleOrNull()
+            if (matchingStaticImpl != null) {
+                val disambiguated =
+                    emitter.disambiguateReceiverlessTraitImplFnName(
+                        traitPath = matchingStaticImpl.traitPath!!.path,
+                        fnName = methodBase,
+                        selfSynType = matchingStaticImpl.selfType,
+                    )
+                return "$disambiguated(${renderedArgList.joinToString(", ")})"
+            }
         }
         return null
     }

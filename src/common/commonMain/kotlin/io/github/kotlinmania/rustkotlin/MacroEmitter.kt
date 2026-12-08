@@ -2352,6 +2352,7 @@ private class ExprPathResolutionEmitter(
                 fullParts = parts,
                 prevRaw = prevRaw,
                 lastRaw = lastRaw,
+                lastSegArguments = filtered.last().arguments,
                 asCallee = asCallee,
                 allowImportedOrPrimStaticOwner = true,
             )
@@ -2509,10 +2510,7 @@ private class ExprPathResolutionEmitter(
         val headIdent = headSeg.ident.toString()
         if (trailing.isEmpty()) {
             val cleanLast = headIdent.removePrefix("r#")
-            if (!asCallee && headSeg.arguments is PathArguments.None) {
-                if (headIdent.first().isUpperCase() && !emitter.isScreamingSnakeIdent(headIdent)) {
-                    tryRenderUnitStructOrVariantValue(boundHead, rawSegNames)?.let { return it }
-                }
+            if (!asCallee) {
                 val ktFnIdent = rustFunctionIdentToKotlin(cleanLast)
                 val isCrossModuleFn =
                     cleanLast in inspector.declaredTopLevelFnRawNames ||
@@ -2520,26 +2518,60 @@ private class ExprPathResolutionEmitter(
                         emitter.scopedAbiKeysForRenderedType(ktFnIdent).any { it in headerContext.crateFnReturnTypes } ||
                         CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, cleanLast) != null ||
                         headerContext.crateSymbolSubpackages[ktFnIdent]?.isNotEmpty() == true
-                if (headIdent.first().isLowerCase() &&
+                if (headSeg.arguments is PathArguments.None) {
+                    if (headIdent.first().isUpperCase() && !emitter.isScreamingSnakeIdent(headIdent)) {
+                        tryRenderUnitStructOrVariantValue(boundHead, rawSegNames)?.let { return it }
+                    }
+                    if (headIdent.first().isLowerCase() &&
+                        !emitter.isScreamingSnakeIdent(headIdent) &&
+                        cleanLast !in inspector.declaredConstNames &&
+                        ktFnIdent !in inspector.declaredTypeNames &&
+                        isCrossModuleFn
+                    ) {
+                        val fnRef = "::${bindTopLevelCallableReference(boundHead)}"
+                        val expectedSamType =
+                            (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType.takeIf { emitter.callArgumentNestingDepth == 0 })
+                                ?.removeSuffix("?")
+                                ?.trim()
+                        val expectedSamSimple = expectedSamType?.headKotlinTypePath()?.substringAfterLast('.')
+                        val isSamFnPtrType =
+                            expectedSamSimple != null &&
+                                (
+                                    expectedSamSimple in headerContext.crateFnPtrTypeAliases ||
+                                        emitter.scopedAbiKeysForRenderedType(expectedSamSimple).any { it in headerContext.crateFnPtrTypeAliases } ||
+                                        emitter.inspector.typeAliasTargets[expectedSamSimple]?.let(::unwrapSynType) is SynType.FnPtr
+                                )
+                        return if (isSamFnPtrType) "$expectedSamType($fnRef)" else fnRef
+                    }
+                } else if (headSeg.arguments is PathArguments.AngleBracketed &&
+                    headIdent.first().isLowerCase() &&
                     !emitter.isScreamingSnakeIdent(headIdent) &&
                     cleanLast !in inspector.declaredConstNames &&
                     ktFnIdent !in inspector.declaredTypeNames &&
                     isCrossModuleFn
                 ) {
-                    val fnRef = "::${bindTopLevelCallableReference(boundHead)}"
-                    val expectedSamType =
-                        (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType.takeIf { emitter.callArgumentNestingDepth == 0 })
-                            ?.removeSuffix("?")
-                            ?.trim()
-                    val expectedSamSimple = expectedSamType?.headKotlinTypePath()?.substringAfterLast('.')
-                    val isSamFnPtrType =
-                        expectedSamSimple != null &&
-                            (
-                                expectedSamSimple in headerContext.crateFnPtrTypeAliases ||
-                                    emitter.scopedAbiKeysForRenderedType(expectedSamSimple).any { it in headerContext.crateFnPtrTypeAliases } ||
-                                    emitter.inspector.typeAliasTargets[expectedSamSimple]?.let(::unwrapSynType) is SynType.FnPtr
-                            )
-                    return if (isSamFnPtrType) "$expectedSamType($fnRef)" else fnRef
+                    val explicitArgs = (headSeg.arguments as PathArguments.AngleBracketed).args.toList()
+                    val constArgs =
+                        explicitArgs.mapNotNull { arg ->
+                            when (arg) {
+                                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
+                                else -> null
+                            }
+                        }
+                    val headTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)
+                    val topFn = CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, cleanLast)
+                    val valueArity =
+                        topFn
+                            ?.sig
+                            ?.inputs
+                            ?.toList()
+                            ?.count { it is FnArg.Typed }
+                            ?.takeIf { it > 0 } ?: 1
+                    val lambdaParams = (0 until valueArity).map { idx -> if (valueArity == 1) "it" else "arg$idx" }
+                    val callArgs = (lambdaParams + constArgs).joinToString(", ")
+                    val paramDecl = if (valueArity == 1) "" else "${lambdaParams.joinToString(", ")} -> "
+                    return "{ $paramDecl$boundHead$headTypeArgs($callArgs) }"
                 }
             }
             val headTypeArgs = renderAngleTypeArgs(headSeg.arguments, headIdent)
@@ -2557,6 +2589,7 @@ private class ExprPathResolutionEmitter(
             fullParts = fullParts,
             prevRaw = prevRaw,
             lastRaw = lastRaw,
+            lastSegArguments = tailSegs.last().arguments,
             asCallee = asCallee,
             allowImportedOrPrimStaticOwner = false,
         )
@@ -2638,6 +2671,7 @@ private class ExprPathResolutionEmitter(
         lastRaw: String,
         asCallee: Boolean,
         allowImportedOrPrimStaticOwner: Boolean,
+        lastSegArguments: PathArguments = PathArguments.None,
     ): String {
         fun resolveTupleVariantArity(
             enumKt: String,
@@ -2686,10 +2720,23 @@ private class ExprPathResolutionEmitter(
                     lastRaw.first().isLowerCase() &&
                     !lastRaw.all { it.isUpperCase() || it.isDigit() || it == '_' }
             if (isStaticFnRef) {
+                val constArgs =
+                    (lastSegArguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        .orEmpty()
+                        .mapNotNull { arg ->
+                            when (arg) {
+                                is GenericArgument.ConstArg -> emitter.renderExpr(arg.expr, "", selfTypeName)
+                                is GenericArgument.TypeArg -> emitter.runtimeConstTypeArgument(arg)
+                                else -> null
+                            }
+                        }
                 return renderValuePositionStaticFnRef(
                     prevRaw = prevRaw,
                     ownerPath = fullParts.dropLast(1).joinToString("."),
                     methodKt = fullParts.last(),
+                    constArgs = constArgs,
                 )
             }
         }
@@ -3110,6 +3157,7 @@ private class ExprPathResolutionEmitter(
         prevRaw: String,
         ownerPath: String,
         methodKt: String,
+        constArgs: List<String> = emptyList(),
     ): String {
         val cleanPrev = prevRaw.removePrefix("r#")
         val methodShape = KotlinCalleeShape.parse(methodKt)
@@ -3155,8 +3203,17 @@ private class ExprPathResolutionEmitter(
                     ) ||
                         (baseMethodKt in VALUE_POS_INSTANCE_CONV_METHODS && ownerKt !in inspector.declaredTypeNames)
                 )
-        if (isInstanceMethodRef) return "{ it.$methodKt() }"
-        if ('<' in methodKt) return "{ $ownerPath.$methodKt(it) }"
+        if (isInstanceMethodRef) {
+            return if (constArgs.isNotEmpty() && cleanPrev == "Self" && !selfTypeName.isNullOrBlank()) {
+                "{ self0: $selfTypeName -> self0.$methodKt(${constArgs.joinToString(", ")}) }"
+            } else {
+                "{ it.$methodKt(${constArgs.joinToString(", ")}) }"
+            }
+        }
+        if ('<' in methodKt || constArgs.isNotEmpty()) {
+            val callArgs = (listOf("it") + constArgs).joinToString(", ")
+            return "{ $ownerPath.$methodKt($callArgs) }"
+        }
         return "$ownerPath::$methodKt"
     }
 

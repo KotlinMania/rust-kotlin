@@ -1092,7 +1092,7 @@ internal fun KotlinJ2KEmitter.sourceAssociatedBinding(
         val p = pattern as? SynType.Path
         val a = actual as? SynType.Path
         if (p != null && a != null && p.qself == null && a.qself == null) {
-            if (p.path.identStrings() != a.path.identStrings()) return false
+            if (p.path.lastIdentText() != a.path.lastIdentText()) return false
             val pa = p.path.lastAngleTypeArgs()
             val aa = a.path.lastAngleTypeArgs()
             return pa.size == aa.size && pa.zip(aa).all { (l, r) -> match(l, r, parameters, bindings) }
@@ -1603,7 +1603,9 @@ private class SourceAstTypeInferrer(
                 }
             }
             is Expr.Field -> inferFieldInitializer(source)
-            is Expr.Struct -> SynType.Path(source.qself, source.path).takeIf { emitter.localReprCStruct(it) != null }
+            is Expr.Struct ->
+                SynType.Path(source.qself, source.path).takeIf { emitter.localReprCStruct(it) != null }
+                    ?: inferGenericStructLiteralType(source)
             is Expr.Call -> CoreIntrinsicLowering.inferCoreIntrinsicReturnSynType(source, emitter) ?: inferFnCallInitializer(source)
             is Expr.MethodCall -> inferMethodCallInitializer(source)
             is Expr.Cast -> {
@@ -1643,9 +1645,81 @@ private class SourceAstTypeInferrer(
         }
     }
 
+    private fun findSameFileStructByKotlinName(ownerKt: String): Item.Struct? =
+        emitter.activeLocalBlockItems
+            .filterIsInstance<Item.Struct>()
+            .firstOrNull { rustTypeIdentToKotlin(it.ident.cleanIdent()) == ownerKt }
+            ?: sameFileNestedItems(emitter.file.items)
+                .filterIsInstance<Item.Struct>()
+                .firstOrNull { rustTypeIdentToKotlin(it.ident.cleanIdent()) == ownerKt }
+
+    private fun inferGenericStructLiteralType(source: Expr.Struct): SynType? {
+        if (source.qself != null) return null
+        val ownerRaw = source.path.lastIdentText() ?: return null
+        val ownerKt = rustTypeIdentToKotlin(ownerRaw)
+        val structItem = findSameFileStructByKotlinName(ownerKt) ?: return null
+        val formalTpNames =
+            structItem.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .map { it.ident.cleanIdent() }
+        if (formalTpNames.isEmpty()) return null
+        val existingArgs = source.path.lastAngleTypeArgs()
+        if (existingArgs.size == formalTpNames.size) return SynType.Path(null, source.path)
+        val namedFields =
+            (structItem.fields as? Fields.Named)
+                ?.fields
+                ?.named
+                ?.toList()
+                ?.associateBy { it.ident?.cleanIdent() }
+                ?: return null
+        val formalSet = formalTpNames.toSet()
+        val bindings = linkedMapOf<String, SynType>()
+        fun unify(formal: SynType, actual: SynType) {
+            val f = unwrapSynType(formal)
+            val a = unwrapSynType(actual)
+            val fSingle = singleUnqualifiedPathIdent(f)
+            if (fSingle != null && fSingle in formalSet && fSingle !in bindings) {
+                bindings[fSingle] = a
+                return
+            }
+            when {
+                f is SynType.Reference && a is SynType.Reference -> unify(f.elem, a.elem)
+                f is SynType.Reference -> unify(f.elem, a)
+                a is SynType.Reference -> unify(f, a.elem)
+                f is SynType.Ptr && a is SynType.Ptr -> unify(f.elem, a.elem)
+                f is SynType.Slice && a is SynType.Slice -> unify(f.elem, a.elem)
+                f is SynType.Slice && a is SynType.Array -> unify(f.elem, a.elem)
+                f is SynType.Array && a is SynType.Array -> unify(f.elem, a.elem)
+                f is SynType.Tuple && a is SynType.Tuple ->
+                    f.elems
+                        .toList()
+                        .zip(a.elems.toList())
+                        .forEach { (fe, ae) -> unify(fe, ae) }
+                f is SynType.Path && a is SynType.Path && f.qself == null && a.qself == null &&
+                    f.path.lastIdentText() == a.path.lastIdentText() ->
+                    f.path
+                        .lastAngleTypeArgs()
+                        .zip(a.path.lastAngleTypeArgs())
+                        .forEach { (fa, aa) -> unify(fa, aa) }
+            }
+        }
+        for (fv in source.fields.toList()) {
+            val fieldName = (fv.member as? Member.Named)?.ident?.cleanIdent() ?: continue
+            val formalFieldTy = namedFields[fieldName]?.ty ?: continue
+            val actualFieldTy = inferInitializer(fv.expr) ?: continue
+            unify(formalFieldTy, actualFieldTy)
+        }
+        val inferredArgs = formalTpNames.mapNotNull { bindings[it] }
+        if (inferredArgs.size != formalTpNames.size) return null
+        val argSrc = inferredArgs.joinToString(", ") { it.toTokenStream().toString() }
+        return SynAstFragmentParser.parseSynTypeFromString("$ownerRaw<$argSrc>")
+    }
+
     private fun inferFieldInitializer(source: Expr.Field): SynType? {
         val baseSyn = inferInitializer(source.base) ?: inferReceiverExpression(source.base)
-        val ownerRaw = (baseSyn as? SynType.Path)?.path?.lastIdentText() ?: return null
+        val basePath = (baseSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path
+        val ownerRaw = basePath?.lastIdentText() ?: return null
         val ownerKt =
             if (ownerRaw == "Self") {
                 (emitter.currentStandaloneImplSelfSynType ?: emitter.currentAttachedImplSelfSynType)
@@ -1658,7 +1732,22 @@ private class SourceAstTypeInferrer(
                 is Member.Named -> rustFieldIdentToKotlin(m.ident.toString())
                 is Member.Unnamed -> tupleFieldPropertyName(m.index.index.toInt(), emitter.inspector.tupleStructArityByType[ownerKt] ?: 1)
             }
-        return emitter.inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt)
+        val rawFieldSyn = emitter.inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) ?: return null
+        val actualTypeArgs = basePath.lastAngleTypeArgs()
+        if (actualTypeArgs.isNotEmpty()) {
+            val formalTpNames =
+                findSameFileStructByKotlinName(ownerKt)
+                    ?.generics
+                    ?.params
+                    ?.toList()
+                    ?.filterIsInstance<GenericParam.TypeParam>()
+                    ?.map { it.ident.cleanIdent() }
+                    .orEmpty()
+            if (formalTpNames.size == actualTypeArgs.size) {
+                return substituteSourceType(rawFieldSyn, formalTpNames.zip(actualTypeArgs).toMap())
+            }
+        }
+        return rawFieldSyn
     }
 
     private fun inferMethodCallInitializer(source: Expr.MethodCall): SynType? {

@@ -2741,6 +2741,15 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             !stmtsReassignIdent(remainingStmts, localClosureRawName)
         ) {
             "val"
+        } else if (keyword == "val" &&
+            localClosureRawName != null &&
+            !patText.startsWith("(") &&
+            mutableReferencePointeeType(initRenderedForLetElse ?: typeAnnotation) == null &&
+            rawPointerPointeeType(initRenderedForLetElse ?: typeAnnotation) == null &&
+            patText !in currentAddressableLocals &&
+            stmtsReassignIdent(remainingStmts, localClosureRawName)
+        ) {
+            "var"
         } else {
             keyword
         }

@@ -324,6 +324,28 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                 ?.trim()
             ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
             ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            ?: parsed
+                .takeIf { it.typeArgs.isEmpty() && it.simpleName in activeTypeParamNames }
+                ?.let { tp ->
+                    currentTypeParamBoundTraitPaths[tp.simpleName]
+                        .orEmpty()
+                        .firstNotNullOfOrNull { bp ->
+                            val lastSeg = bp.segments.toList().lastOrNull()
+                            val traitRaw = lastSeg?.cleanIdent()
+                            if (traitRaw == "IntoIterator" || traitRaw == "Iterator") {
+                                (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                    ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                    ?.assoc
+                                    ?.ty
+                                    ?.let { renderType(it, selfTypeName) }
+                            } else {
+                                null
+                            }
+                        }
+                }
     }
 
 internal fun KotlinJ2KEmitter.isKnownNonNullableNonOptionReceiver(
@@ -1846,6 +1868,12 @@ private class ExprTypeInferenceEngine(
         if (rawMethod == "collect" && expr.args.isEmpty()) {
             val target = expr.firstTurbofishTypeArg()
             if (target != null && emitter.isRustOwnedStringType(target)) return emitter.renderType(target, selfTypeName)
+            val targetHead = (target?.let(::unwrapSynType) as? SynType.Path)?.path?.lastIdentText()
+            if (target == null || targetHead == "Vec") {
+                val recvTy = emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+                val elemTy = recvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                if (elemTy != null) return "MutableList<$elemTy>"
+            }
         }
         if (expr.turbofish == null &&
             rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
@@ -2370,6 +2398,17 @@ private class ExprTypeInferenceEngine(
                 val elemTy = emitter.extractIndexedElementRenderedType(recvRendered, selfTypeName)?.trim()
                 if (elemTy != null) {
                     when {
+                        rawMethod == "into_iter" && expr.args.isEmpty() &&
+                            (
+                                recvRendered.asKotlinRenderedType()?.simpleName == "Iterable" ||
+                                    (
+                                        recvRendered in emitter.activeTypeParamNames &&
+                                            emitter.currentTypeParamBoundTraitPaths[recvRendered].orEmpty().any {
+                                                it.lastCleanIdent() == "IntoIterator"
+                                            }
+                                    )
+                            ) ->
+                            return "Iterator<$elemTy>"
                         rawMethod in setOf("iter", "iter_mut", "into_iter") && expr.args.isEmpty() ->
                             return "ArrayDeque<$elemTy>"
                         rawMethod == "map" && expr.args.size == 1 -> {

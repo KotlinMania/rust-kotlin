@@ -2412,4 +2412,142 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, "rustDerefPtr<K>(k1)")
         assertContains(mapKt, "rustDerefPtr<V>(v1)")
     }
+
+    @Test
+    fun wave20QselfTakeRepeatSpecWitnessStaticZipImplGuardFieldSubAndBTreeMapFixesLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                    }
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Repeat<A> { element: A }
+                    impl<A> Iterator for Repeat<A> {
+                        type Item = A;
+                        fn next(&mut self) -> Option<A> { loop {} }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::iter::traits::iterator::{Iterator, DoubleEndedIterator};
+                    pub struct Take<I> { iter: I }
+                    impl<I: Iterator> Iterator for Take<I> {
+                        type Item = <I as Iterator>::Item;
+                        fn next(&mut self) -> Option<<I as Iterator>::Item> { self.iter.next() }
+                    }
+                    impl<T> DoubleEndedIterator for Take<crate::iter::sources::repeat::Repeat<T>> {
+                        fn next_back(&mut self) -> Option<Self::Item> { self.next() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/copied.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Copied<I> { it: I }
+                    trait SpecNextChunk<const N: usize, T> {
+                        fn spec_next_chunk(&mut self) -> Option<T>;
+                    }
+                    impl<I: Iterator<Item = T>, T> Copied<I> {
+                        pub fn next_chunk<const N: usize>(&mut self) -> Option<T> {
+                            <I as SpecNextChunk<N, T>>::spec_next_chunk(&mut self.it)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/zip.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Zip<A, B> { a: A, b: B }
+                    trait ZipImpl<A, B> {
+                        fn new(a: A, b: B) -> Self;
+                    }
+                    impl<A: Iterator, B: Iterator> ZipImpl<A, B> for Zip<A, B> {
+                        fn new(a: A, b: B) -> Zip<A, B> { Zip { a, b } }
+                    }
+                    impl<A, B> Zip<A, B> {
+                        pub fn new(a: A, b: B) -> Zip<A, B> { ZipImpl::new(a, b) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter_map.rs" to
+                    """
+                    use core::mem::MaybeUninit;
+                    pub fn next_chunk<B, const N: usize>() {
+                        struct Guard<'a, T> {
+                            array: &'a mut [MaybeUninit<T>],
+                            initialized: usize,
+                        }
+                        let mut array: [MaybeUninit<B>; N] = [const { MaybeUninit::uninit() }; N];
+                        let mut guard = Guard { array: &mut array, initialized: 0 };
+                        let _dst = unsafe { guard.array.as_mut_ptr().add(0) };
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        val takeKt = renderCore(2, "iter.adapters.take")
+        assertContains(takeKt, "Take<Repeat<T>>.nextBack(): T?")
+        val copiedKt = renderCore(3, "iter.adapters.copied")
+        assertContains(copiedKt, "specNextChunkIFn(this.it)")
+        val zipKt = renderCore(4, "iter.adapters.zip")
+        assertContains(zipKt, "zipImplNewZipAB(a, b)")
+        val filterMapKt = renderCore(5, "iter.adapters.filtermap")
+        assertContains(filterMapKt, "UnresolvedTypeLayout<MaybeUninit<B>>()")
+
+        val mapKt =
+            renderSingleKotlinFile(
+                """
+                pub struct ExtractIf<K, V, F> { pred: F, k: K, v: V }
+                impl<K, V, F: FnMut(&K, &mut V) -> bool> Iterator for ExtractIf<K, V, F> {
+                    type Item = (K, V);
+                    fn next(&mut self) -> Option<(K, V)> { None }
+                }
+                pub fn drain_all<K, V, F: FnMut(&K, &mut V) -> bool>(ex: ExtractIf<K, V, F>) {
+                    ex.for_each(drop);
+                }
+                pub fn sort_from_iter<K, V, T: IntoIterator<Item = (K, V)>>(iter: T) -> usize {
+                    let mut inputs: Vec<_> = iter.into_iter().collect();
+                    inputs.sort_by(|a, b| a.0.cmp(&b.0));
+                    inputs.len()
+                }
+                pub struct RootHolder { x: usize }
+                impl RootHolder {
+                    pub fn reborrow(&mut self) -> &mut Option<usize> { loop {} }
+                }
+                pub fn set_root(holder: &mut RootHolder) {
+                    let root = holder.reborrow();
+                    *root = Some(42);
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(mapKt, "while (true) { val item0 = iter0.next() ?: break; item0.let({ drop(it) }) }")
+        assertContains(mapKt, "kmCompareValues(a.first, b.first)")
+        assertContains(mapKt, "var root = holder.reborrow()")
+    }
 }
