@@ -1,6 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Ident
+import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
@@ -19,6 +20,7 @@ import io.github.kotlinmania.syn.NamedArgList
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
+import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.Safety
 import io.github.kotlinmania.syn.Stmt
@@ -35,6 +37,7 @@ import io.github.kotlinmania.syn.span
 import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Const
 import io.github.kotlinmania.syn.token.Mut
+import io.github.kotlinmania.syn.token.PathSep
 import io.github.kotlinmania.syn.token.Star
 
 private fun synPtrType(
@@ -992,9 +995,38 @@ internal fun KotlinJ2KEmitter.sourceAssociatedParameters(
                             .filterIsInstance<GenericArgument.AssocTypeArg>()
                             .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.assoc.ident.toString()) }
                     }
-                assocNames.mapNotNull {
-                    if (it != ownerSimple && it !in explicit) SourceAssociatedParameter(rawParamIdent, trait, it, projectedOwner) else null
-                }
+                val directAssocs =
+                    assocNames.mapNotNull {
+                        if (it != ownerSimple && it !in explicit) SourceAssociatedParameter(rawParamIdent, trait, it, projectedOwner) else null
+                    }
+                val constraintAssocs =
+                    (
+                        bound.path.segments
+                            .last()
+                            ?.arguments as? PathArguments.AngleBracketed
+                    )?.args
+                        ?.toList()
+                        .orEmpty()
+                        .filterIsInstance<GenericArgument.ConstraintArg>()
+                        .flatMap { ca ->
+                            val caAssocKt = rustTypeIdentToKotlin(ca.constraint.ident.cleanIdent())
+                            val caProjectedOwner =
+                                SynType.Path(
+                                    qself = null,
+                                    path =
+                                        Path(
+                                            leadingColon = null,
+                                            segments =
+                                                PathSegmentList().apply {
+                                                    push(PathSegment(Ident.new(rawParamIdent, Span.callSite()), PathArguments.None)) { PathSep.default() }
+                                                    push(PathSegment(ca.constraint.ident, PathArguments.None)) { PathSep.default() }
+                                                },
+                                        ),
+                                )
+                            boundParameters(rawParamIdent, ca.constraint.bounds.toList(), caProjectedOwner)
+                                .filter { it.associated != caAssocKt }
+                        }
+                directAssocs + constraintAssocs
             }
     val direct = declaredTypeParams.flatMap { name -> boundParameters(name, boundsByParam[name].orEmpty()) }
     val projected =
@@ -1020,13 +1052,17 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
                 null
             }
         val ktRaw = rustTypeIdentToKotlin(rawIdent)
+        val nonConstAngleTypeArgs =
+            segment.arguments.angleTypeArgs().filter { ta ->
+                val id = singleUnqualifiedPathIdent(unwrapSynType(ta))
+                id == null || rustValueIdentToKotlin(id) !in activeConstParamNames
+            }
         val crossFileGenerics =
             if (declaration == null && enumDecl == null && ktRaw != "NonZero" && ktRaw != "Atomic") {
                 CrateFnAstRegistry
                     .lookupStructGenerics(headerContext.crateFnAstRegistryKey, ktRaw)
                     ?.takeIf { g ->
-                        val explicitCount = segment.arguments.angleTypeArgs().size
-                        explicitCount > 0 && explicitCount == g.typeParamIdentNames().size
+                        nonConstAngleTypeArgs.isNotEmpty() && nonConstAngleTypeArgs.size == g.typeParamIdentNames().size
                     }
             } else {
                 null
@@ -1038,7 +1074,7 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
             return resolveStdlibAssociatedArgs(rustTypeIdentToKotlin(rawIdent), rawFirstArgSyn, renderedFirst)
         }
         val parameters = declGenerics.typeParamIdentNames()
-        val substitutions = parameters.zip(segment.arguments.angleTypeArgs()).toMap()
+        val substitutions = parameters.zip(nonConstAngleTypeArgs).toMap()
         sourceAssociatedParameters(declGenerics).map { parameter ->
             val actual = parameter.projectedOwner?.let { resolveLayoutType(it, substitutions) } ?: substitutions[parameter.owner]
             val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) }

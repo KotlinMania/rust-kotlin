@@ -2252,6 +2252,7 @@ private class TypeParamWitnessAnalyzer(
                                             callerAssocBindings = assocBindingsByTp,
                                         )
                             }
+                        val isTryWitnessMethod = ws.rawMethodName in setOf("branch", "from_output", "from_residual")
                         val mappedKt =
                             when {
                                 mappedArg != null -> emitter.renderType(mappedArg, selfTypeName).headKotlinTypePath()
@@ -2265,7 +2266,12 @@ private class TypeParamWitnessAnalyzer(
                                     tryReturnTypeParam != null -> tryReturnTypeParam
                                 tpIdx < 0 && ws.actualTp !in ownerOnlyTypeParams ->
                                     ws.actualTp.takeIf { it in fnTypeParams || it in boundsByTp } ?: continue
-                                explicitTypeArgs.isEmpty() && unifiedBindings.isEmpty() -> ws.actualTp
+                                explicitTypeArgs.isEmpty() && unifiedBindings.isEmpty() ->
+                                    if (isTryWitnessMethod && "Try" !in boundsByTp[ws.actualTp].orEmpty()) {
+                                        tryReturnTypeParam ?: continue
+                                    } else {
+                                        ws.actualTp
+                                    }
                                 else -> continue
                             }
                         if (mappedKt in fnTypeParams || mappedKt in boundsByTp) {
@@ -3452,7 +3458,14 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                                 substitutedTypeParamTypes = prevSubst + renderedPosSubs
                             }
                         }
-                        val boundSelfType = liftedOwner ?: selfTypeName
+                        val inferredTraitOwner =
+                            liftedOwner
+                                ?: positionalArgsByOwnerTrait.keys
+                                    .filter { it.second == declTraitKt }
+                                    .map { it.first }
+                                    .distinct()
+                                    .singleOrNull()
+                        val boundSelfType = inferredTraitOwner ?: selfTypeName
                         try {
                             for (b in item.bounds.toList()) {
                                 val rendered = renderTypeParamBound(b, boundSelfType) ?: continue

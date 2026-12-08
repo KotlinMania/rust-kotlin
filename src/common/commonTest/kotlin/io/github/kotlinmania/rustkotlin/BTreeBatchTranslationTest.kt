@@ -3906,4 +3906,155 @@ class BTreeBatchTranslationTest {
         assertContains(mapWindowsKt, ".transpose().toMutableList()")
         assertContains(mapWindowsKt, "dropInPlace<T>(toDrop.castInit())")
     }
+
+    @Test
+    fun wave32AdaptersStructsTryProjectionAndRCollisionFlattenIntoIterTryTypeResidualAndMapWindowsTypeArgsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    use crate::ops::try_trait::Try;
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    impl<B, C> ControlFlow<B, C> {
+                        pub fn break_value(self) -> Option<B> { match self { ControlFlow::Break(x) => Some(x), ControlFlow::Continue(_) => None } }
+                        pub fn from_try<R: Try<Output = C>>(r: R) -> ControlFlow<R, C> {
+                            match r.branch() {
+                                ControlFlow::Continue(c) => ControlFlow::Continue(c),
+                                ControlFlow::Break(b) => ControlFlow::Break(R::from_residual(b)),
+                            }
+                        }
+                        pub fn into_try<R: Try<Output = C>>(self) -> R {
+                            match self {
+                                ControlFlow::Continue(c) => R::from_output(c),
+                                ControlFlow::Break(b) => loop {},
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> { fn from_residual(residual: R) -> Self; }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O> { type TryType: Try<Output = O, Residual = Self>; }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map_windows.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct MapWindows<I: Iterator, F, const N: usize> { pub iter: I, pub f: F }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::adapters::map_windows::MapWindows;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::{Residual, Try};
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R where Self: Sized, F: FnMut(B, Self::Item) -> R, R: Try<Output = B> {
+                            let mut acc = init;
+                            while let Some(x) = self.next() {
+                                acc = f(acc, x)?;
+                            }
+                            R::from_output(acc)
+                        }
+                        fn try_for_each<F, R>(&mut self, mut f: F) -> R where Self: Sized, F: FnMut(Self::Item) -> R, R: Try<Output = ()> {
+                            fn call<T, R>(mut f: impl FnMut(T) -> R) -> impl FnMut((), T) -> R {
+                                move |(), item| f(item)
+                            }
+                            self.try_fold((), call(f))
+                        }
+                        fn map_windows<F, R, const N: usize>(self, f: F) -> MapWindows<Self, F, N> where Self: Sized, F: FnMut(&[Self::Item; N]) -> R {
+                            MapWindows { iter: self, f }
+                        }
+                        fn try_reduce<R>(&mut self, _f: impl FnMut(Self::Item, Self::Item) -> R) -> <R::Residual as Residual<Option<Self::Item>>>::TryType
+                        where
+                            Self: Sized,
+                            R: Try<Output = Self::Item, Residual: Residual<Option<Self::Item>>>,
+                        {
+                            loop {}
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::Try;
+                    pub struct GenericShunt<'a, I, R> { pub iter: I, pub residual: &'a mut Option<R> }
+                    impl<I: Iterator<Item: Try<Residual = R>>, R> Iterator for GenericShunt<'_, I, R> {
+                        type Item = <I::Item as Try>::Output;
+                        fn next(&mut self) -> Option<Self::Item> {
+                            self.try_for_each(ControlFlow::Break).break_value()
+                        }
+                        fn try_fold<B, F, T>(&mut self, init: B, mut f: F) -> T
+                        where
+                            F: FnMut(B, Self::Item) -> T,
+                            T: Try<Output = B>,
+                        {
+                            self.iter.try_fold(init, |acc, x| match x.branch() {
+                                ControlFlow::Continue(x) => ControlFlow::from_try(f(acc, x)),
+                                ControlFlow::Break(r) => {
+                                    *self.residual = Some(r);
+                                    ControlFlow::Break(T::from_output(acc))
+                                }
+                            }).into_try()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct FlattenCompat<I, U> { pub iter: I, pub front: Option<U> }
+                    pub struct Flatten<I: Iterator<Item: IntoIterator>> {
+                        pub inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val iterKt = renderCore(4, "iter.traits.iterator")
+        assertContains(iterKt, "MapWindows<T, (List<Item>) -> R, Item>")
+        assertContains(iterKt, "TryType : Try<TryType, Item?, Residual>")
+
+        val adaptersKt = renderCore(5, "iter.adapters")
+        assertContains(adaptersKt, "Item : Try<Item, Output, R>")
+        assertFalse("Item : Try<Item, *, R>" in adaptersKt, adaptersKt)
+        assertFalse("branchRFn" in adaptersKt, adaptersKt)
+        assertContains(adaptersKt, "GenericShunt<I, R>.tryForEach(f: (Output) -> R1")
+
+        val flattenKt = renderCore(6, "iter.adapters.flatten")
+        assertContains(flattenKt, "class Flatten<I : Iterator<I, Item>, Item, IntoIter>")
+        assertContains(flattenKt, "FlattenCompat<I, IntoIter>")
+        assertContains(flattenKt, "Item : IntoIterator<*, IntoIter>")
+    }
 }

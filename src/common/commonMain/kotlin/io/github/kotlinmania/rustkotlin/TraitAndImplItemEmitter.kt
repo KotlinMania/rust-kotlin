@@ -18,6 +18,7 @@ import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.ReturnType
@@ -33,12 +34,14 @@ import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.WherePredicateList
+import io.github.kotlinmania.syn.gen.Fold
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
 import io.github.kotlinmania.syn.token.Brace
 import io.github.kotlinmania.syn.token.Colon
 import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Paren
+import io.github.kotlinmania.syn.token.PathSep
 import io.github.kotlinmania.syn.token.Plus
 import io.github.kotlinmania.syn.token.RArrow
 
@@ -1854,17 +1857,102 @@ private fun KotlinJ2KEmitter.synthesizeCalledNonSuperTraitDefaultFns(impl: Item.
         collectSelfCalls(tFn.default!!, nested)
         worklist.addAll(nested)
     }
+    val implTypeParamRawNames =
+        impl.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .mapTo(hashSetOf()) { it.ident.cleanIdent() }
     return defaultTraitFns.entries
         .filter { it.key in neededRawNames }
         .map { (_, tItem) ->
+            val (safeSig, safeBlock) =
+                renameCollidingSynthesizedMethodTypeParams(tItem.sig, tItem.default!!, implTypeParamRawNames)
             ImplItem.Fn(
                 attrs = tItem.attrs,
                 vis = Visibility.Inherited,
                 modifiers = tItem.modifiers,
-                sig = tItem.sig,
-                block = tItem.default!!,
+                sig = safeSig,
+                block = safeBlock,
             )
         }
+}
+
+private fun renameCollidingSynthesizedMethodTypeParams(
+    sig: Signature,
+    block: Block,
+    ownerTypeParamRawNames: Set<String>,
+): Pair<Signature, Block> {
+    if (ownerTypeParamRawNames.isEmpty()) return sig to block
+    val renames = linkedMapOf<String, String>()
+    val used =
+        ownerTypeParamRawNames.toMutableSet().apply {
+            sig.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .forEach { add(it.ident.cleanIdent()) }
+        }
+    for (gp in sig.generics.params.toList()) {
+        if (gp is GenericParam.TypeParam) {
+            val raw = gp.ident.cleanIdent()
+            if (raw in ownerTypeParamRawNames) {
+                var idx = 1
+                var cand = "$raw$idx"
+                while (cand in used) {
+                    idx++
+                    cand = "$raw$idx"
+                }
+                used += cand
+                renames[raw] = cand
+            }
+        }
+    }
+    if (renames.isEmpty()) return sig to block
+    fun rewriteSingleSegmentPath(path: Path): Path {
+        val segs = path.segments.toList()
+        if (segs.size != 1) return path
+        val replacement = renames[segs[0].cleanIdent()] ?: return path
+        val updated = segs[0].copy(ident = Ident.new(replacement, segs[0].ident.span()))
+        val newSegs = PathSegmentList()
+        newSegs.push(updated) { PathSep.default() }
+        return Path(leadingColon = path.leadingColon, segments = newSegs)
+    }
+    val folder =
+        object : Fold() {
+            override fun foldSignature(sig: Signature): Signature {
+                val folded = super.foldSignature(sig)
+                val newParams = GenericParamList()
+                for (gp in folded.generics.params.toList()) {
+                    val updated =
+                        if (gp is GenericParam.TypeParam) {
+                            val replacement = renames[gp.ident.cleanIdent()]
+                            if (replacement != null) gp.copy(ident = Ident.new(replacement, gp.ident.span())) else gp
+                        } else {
+                            gp
+                        }
+                    newParams.push(updated) { Comma.default() }
+                }
+                return folded.copy(generics = folded.generics.copy(params = newParams))
+            }
+
+            override fun foldType(t: SynType): SynType {
+                val folded = super.foldType(t)
+                return if (folded is SynType.Path && folded.qself == null) {
+                    folded.copy(path = rewriteSingleSegmentPath(folded.path))
+                } else {
+                    folded
+                }
+            }
+
+            override fun foldExprPath(exprPath: Expr.Path): Expr.Path {
+                val folded = super.foldExprPath(exprPath)
+                return if (folded.qself == null) {
+                    folded.copy(path = rewriteSingleSegmentPath(folded.path))
+                } else {
+                    folded
+                }
+            }
+        }
+    return folder.foldSignature(sig) to folder.foldBlock(block)
 }
 
 private fun KotlinJ2KEmitter.findUnconstrainedBlanketTraitImplFnBlock(
@@ -2916,16 +3004,27 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                             nestedVisitor.visitBlock(tFn.default!!)
                             worklist.addAll(nested)
                         }
+                        val standaloneImplTypeParamRawNames =
+                            filteredImplGenerics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .mapTo(hashSetOf()) { it.ident.cleanIdent() }
                         val synthDefaultFns =
                             defaultTraitFns.entries
                                 .filter { it.key in needed }
                                 .map { (_, tItem) ->
+                                    val (safeSig, safeBlock) =
+                                        renameCollidingSynthesizedMethodTypeParams(
+                                            tItem.sig,
+                                            tItem.default!!,
+                                            standaloneImplTypeParamRawNames,
+                                        )
                                     ImplItem.Fn(
                                         attrs = tItem.attrs,
                                         vis = Visibility.Inherited,
                                         modifiers = tItem.modifiers,
-                                        sig = tItem.sig,
-                                        block = tItem.default!!,
+                                        sig = safeSig,
+                                        block = safeBlock,
                                     )
                                 }
                         if (synthDefaultFns.isNotEmpty()) {

@@ -1302,9 +1302,20 @@ internal class TypePathLoweringContext(
         return if (typeArgs.isEmpty()) mappedBase else "$mappedBase<${typeArgs.joinToString(", ")}>"
     }
 
-    private fun shouldStarProjectAssociatedArgument(bounded: String?, associated: String): Boolean =
-        bounded != null &&
-            (bounded == associated || (bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames))
+    private fun shouldStarProjectAssociatedArgument(bounded: String?, associated: String): Boolean {
+        if (bounded == null) return false
+        if (bounded == associated) return true
+        if (bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames) {
+            val ownedByOtherParam =
+                emitter.currentAssocParamNameByOwner.entries.any { (key, liftedName) ->
+                    liftedName == associated && key.first != bounded
+                }
+            if ((associated !in emitter.activeTypeParamNames && associated !in emitter.currentTraitAssocParamNames) || ownedByOtherParam) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 internal abstract class TypePathLoweringRule {
