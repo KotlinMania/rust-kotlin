@@ -392,8 +392,17 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
             lookupTraitDefaultlessAssocTypes(baseIface, path).ifEmpty {
                 if (baseIface !in inspector.declaredTypeNames && baseIface in CORE_OPS_OUTPUT_TRAIT_NAMES) listOf("Output") else emptyList()
             }
+        val existingArgCount =
+            if (rendered.endsWith(">") && '<' in rendered) {
+                KotlinTokenWalker
+                    .splitTopLevelCommaList(rendered.substringAfter('<').substringBeforeLast('>'))
+                    .count { it.isNotBlank() }
+            } else {
+                0
+            }
+        val expectedArgCountWithAssocs = (if (isSelfParameterizedTraitName(baseIface)) 1 else 0) + assocNames.size
         result +=
-            if (assocNames.isNotEmpty()) {
+            if (assocNames.isNotEmpty() && existingArgCount < expectedArgCountWithAssocs) {
                 val implAssocByName =
                     impl.items.filterIsInstance<ImplItem.AssocType>().associate {
                         rustTypeIdentToKotlin(it.ident.toString()) to renderType(it.ty, selfTypeWithGenerics)
@@ -1273,10 +1282,19 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         isTraitAssocCovariantWithSupertraits(item, assocKt, rawAssoc)
                 if (isCovariant) "out $assocKt" else assocKt
             }
+        val hasSelfParameterizedSupertrait =
+            item.supertraits.toList().any { bound ->
+                val superKt = (bound as? TypeParamBound.Trait)?.takeIf { it.maybe == null }?.path?.lastKotlinTypeName()
+                superKt != null && superKt != traitName && isSelfParameterizedTraitName(superKt)
+            }
+        val effectiveRequiresSelfBound = requiresSelfTraitBound || hasSelfParameterizedSupertrait
         val starProjectableSelfBound =
-            selfParamName != null && requiresSelfTraitBound && isStarProjectableSelfBoundTrait(traitName, item)
+            selfParamName != null &&
+                effectiveRequiresSelfBound &&
+                !hasSelfParameterizedSupertrait &&
+                isStarProjectableSelfBoundTrait(traitName, item)
         val selfParamDecl =
-            if (selfParamName != null && requiresSelfTraitBound && !starProjectableSelfBound) {
+            if (selfParamName != null && effectiveRequiresSelfBound && !starProjectableSelfBound) {
                 val bareBoundArgs =
                     buildList {
                         addAll(collectGenericTypeParamNames(item.generics))
@@ -3327,6 +3345,139 @@ internal fun KotlinJ2KEmitter.renderImplItemConst(
     return sb.append("${indent}${effectiveVis}val $name: $ty = $expr").toString()
 }
 
+private fun KotlinJ2KEmitter.tryRenderSliceIndexOverloads(
+    item: ImplItem.Fn,
+    indent: String,
+    vis: String,
+    openMod: String,
+    selfTypeName: String?,
+    ownerGenerics: Generics?,
+    implGenerics: Generics?,
+    scopeSignatures: MutableMap<String, Int>,
+    asTopLevelExtension: Boolean,
+    isCompanionMember: Boolean,
+): String? {
+    if (isCompanionMember) return null
+    val inputsList = item.sig.inputs.toList()
+    if (inputsList.size != 2 || inputsList[0] !is FnArg.Receiver || inputsList[1] !is FnArg.Typed) return null
+    val idxArg = inputsList[1] as FnArg.Typed
+    val indexTpRaw =
+        (unwrapSynType(idxArg.patType.ty) as? SynType.Path)
+            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+            ?.path
+            ?.lastCleanIdent()
+            ?: return null
+    val fnTypeParams =
+        item.sig.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+    if (fnTypeParams.none { it.ident.cleanIdent() == indexTpRaw }) return null
+
+    var sliceElemSyn: SynType? = null
+    var outputTpRaw: String? = null
+    fun inspectBound(bound: TypeParamBound) {
+        if (sliceElemSyn != null) return
+        val tb = (bound as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: return
+        val lastSeg = tb.path.segments.last() ?: return
+        if (lastSeg.cleanIdent() != "SliceIndex") return
+        val angleArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+        for (ga in angleArgs) {
+            when (ga) {
+                is GenericArgument.TypeArg -> {
+                    val u = unwrapSynType(ga.type)
+                    if (u is SynType.Slice) sliceElemSyn = u.elem
+                }
+                is GenericArgument.AssocTypeArg -> {
+                    if (ga.assoc.ident.cleanIdent() == "Output") {
+                        outputTpRaw =
+                            (unwrapSynType(ga.assoc.ty) as? SynType.Path)
+                                ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                                ?.path
+                                ?.lastCleanIdent()
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+    fnTypeParams
+        .firstOrNull { it.ident.cleanIdent() == indexTpRaw }
+        ?.bounds
+        ?.toList()
+        ?.forEach(::inspectBound)
+    item.sig.generics.whereClause?.predicates?.toList().orEmpty().forEach { pred ->
+        if (pred is WherePredicate.TypePredicate) {
+            val bounded =
+                (unwrapSynType(pred.boundedTy) as? SynType.Path)
+                    ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                    ?.path
+                    ?.lastCleanIdent()
+            if (bounded == indexTpRaw) pred.bounds.toList().forEach(::inspectBound)
+        }
+    }
+    val elemSyn = sliceElemSyn ?: return null
+    val retRef = (extractReturnSynType(item.sig.output)?.let(::unwrapSynType) as? SynType.Reference) ?: return null
+    val retElemPath = unwrapSynType(retRef.elem) as? SynType.Path ?: return null
+    val retMatchesOutput =
+        (outputTpRaw != null && retElemPath.qself == null && retElemPath.path.segments.len() == 1 && retElemPath.path.lastCleanIdent() == outputTpRaw) ||
+            (retElemPath.path.lastCleanIdent() == "Output")
+    if (!retMatchesOutput) return null
+
+    val isMutRet = retRef.mutability != null
+    val excludedTps =
+        buildSet {
+            add(rustTypeIdentToKotlin(indexTpRaw))
+            outputTpRaw?.let { add(rustTypeIdentToKotlin(it)) }
+        }
+    val fnName = rustFunctionIdentToKotlin(item.sig.ident.toString())
+    val recvPrefix = if (asTopLevelExtension && !selfTypeName.isNullOrEmpty()) "$selfTypeName." else ""
+    val recvKey = computeReceiverSignatureKey(recvPrefix)
+    val rawIdxName = extractRawParamIdent(idxArg.patType.pat) ?: "index"
+    val idxKt =
+        scopeBuilder
+            .bindLocal(
+                rawName = rawIdxName,
+                baseKotlinName = rustValueIdentToKotlin(rawIdxName),
+                span = idxArg.patType.pat.span(),
+                assignCount = AssignCount.AtMostOnce,
+            ).kotlinName
+
+    val combinedParams =
+        buildList {
+            if (asTopLevelExtension) {
+                (implGenerics ?: ownerGenerics)?.params?.toList()?.let(::addAll)
+            }
+            addAll(
+                item.sig.generics.params
+                    .toList(),
+            )
+        }
+    val renderedTps =
+        combinedParams
+            .filterIsInstance<GenericParam.TypeParam>()
+            .map { rustTypeIdentToKotlin(it.ident.toString()) }
+            .filter { it !in excludedTps }
+            .distinct()
+    val tpPrefix = if (renderedTps.isEmpty()) "" else "<${renderedTps.joinToString(", ")}> "
+    val elemRendered = renderType(elemSyn, selfTypeName)
+    val sliceRendered = if (isMutRet) "MutableList<$elemRendered>" else "List<$elemRendered>"
+    val rawBody = renderBlock(item.block, indent, selfTypeName = selfTypeName, returnType = null)
+    val accessRegex = Regex("""(?:\.asMutSlice\(\)|\.asSlice\(\))?\.getUnchecked(?:Mut)?\(\s*${Regex.escape(idxKt)}\s*\)""")
+    if (!accessRegex.containsMatchIn(rawBody)) return null
+
+    val intBody = accessRegex.replace(rawBody, "[$idxKt]")
+    val rangeBody = accessRegex.replace(rawBody, ".subList($idxKt.first, $idxKt.last + 1)")
+    val triviaAndDoc = renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)
+    val decls = mutableListOf<String>()
+    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName(Int)")) {
+        decls += "$triviaAndDoc$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: Int): $elemRendered $intBody"
+    }
+    if (reserveUniqueSignature(scopeSignatures, "$recvKey$fnName(IntRange)")) {
+        decls += "$indent$vis${openMod}fun $tpPrefix$recvPrefix$fnName($idxKt: IntRange): $sliceRendered $rangeBody"
+    }
+    return decls.joinToString("\n\n")
+}
+
 internal fun KotlinJ2KEmitter.renderImplItemFn(
     item: ImplItem.Fn,
     indent: String,
@@ -3403,6 +3554,18 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                 }
             return@withFunctionRenderScope sb.append("$indent${vis}override fun hashCode(): Int $body").toString()
         }
+        tryRenderSliceIndexOverloads(
+            item = item,
+            indent = indent,
+            vis = vis,
+            openMod = openMod,
+            selfTypeName = selfTypeName,
+            ownerGenerics = ownerGenerics,
+            implGenerics = implGenerics,
+            scopeSignatures = scopeSignatures,
+            asTopLevelExtension = asTopLevelExtension,
+            isCompanionMember = isCompanionMember,
+        )?.let { return@withFunctionRenderScope it }
         val sigParts =
             renderFunctionSignatureParts(
                 sig = item.sig,

@@ -3805,7 +3805,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "return fromOutputRFn(accum)")
         assertContains(kt, "is ControlFlow.Continue -> tryBranch.value")
         assertContains(kt, "is ControlFlow.Break -> return fromResidualRFn(tryBranch.value)")
-        assertContains(kt, "this.specTryFold(init, f, fromResidualRFn, fromOutputRFn)")
+        assertContains(kt, "this.specTryFold(init, f, fromOutputRFn, fromResidualRFn)")
         assertContains(kt, "NeverShortCircuit.fromOutput(")
         assertContains(kt, "NeverShortCircuit.fromResidual(")
         assertContains(kt, ").value")

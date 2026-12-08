@@ -358,7 +358,7 @@ class Batch2axObjc2BatchFTest {
         // F2A: trailing named typeLayoutIvars after positional witnesses at call site too
         assertContains(
             callerKt,
-            "defineClass<Unit, Base, Unit, Child>(true, { Child.ivarsOffset() }, { Child.cls() }, { Base.cls() }, typeLayoutIvars = PrimitiveLayouts.UNIT)",
+            "defineClass<Unit, Base, Unit, Child>(true, { Child.cls() }, { Child.ivarsOffset() }, { Base.cls() }, typeLayoutIvars = PrimitiveLayouts.UNIT)",
         )
 
         val callerTestKt =

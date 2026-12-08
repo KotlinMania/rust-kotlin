@@ -332,4 +332,193 @@ class BTreeBatchTranslationTest {
         assertContains(peekableKt, "class PeekableMyMarkerAdapter<I, Item>")
         assertContains(peekableKt, "fun <I, Item> Peekable<I, Item>.asMyMarker()")
     }
+
+    @Test
+    fun sliceIndexOverloadsAndCrossFileUnitStructAndOptionGetOrInsertWithLowerCleanly() {
+        val nodeRs =
+            """
+            use core::mem::MaybeUninit;
+            use core::slice::SliceIndex;
+            pub struct LeafNode<K> {
+                pub keys: [MaybeUninit<K>; 4],
+            }
+            pub struct NodeRef<K> {
+                leaf: LeafNode<K>,
+            }
+            impl<K> NodeRef<K> {
+                pub fn as_leaf_mut(&mut self) -> &mut LeafNode<K> { &mut self.leaf }
+                pub unsafe fn key_area_mut<I, Output: ?Sized>(&mut self, index: I) -> &mut Output
+                where
+                    I: SliceIndex<[MaybeUninit<K>], Output = Output>,
+                {
+                    unsafe { self.as_leaf_mut().keys.as_mut_slice().get_unchecked_mut(index) }
+                }
+            }
+            """.trimIndent()
+        val setValRs =
+            """
+            pub struct SetValZST;
+            """.trimIndent()
+        val callerRs =
+            """
+            use super::set_val::SetValZST;
+            pub struct Holder {
+                pub root: Option<i32>,
+            }
+            pub fn use_all(h: &mut Holder) -> (i32, SetValZST) {
+                let r = *h.root.get_or_insert_with(|| 42);
+                (r, SetValZST)
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("node.rs" to nodeRs, "set_val.rs" to setValRs, "caller.rs" to callerRs),
+                splitModuleRoots = true,
+            )
+        val nodeHeader =
+            header.withCrateMetadata(metadata).copy(
+                packageName = "$namespace.node",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+            )
+        val nodeKt = renderSingleKotlinFile(nodeRs, nodeHeader).text
+        assertContains(nodeKt, "fun keyAreaMut(index: Int): MaybeUninit<K>")
+        assertContains(nodeKt, "fun keyAreaMut(index: IntRange): MutableList<MaybeUninit<K>>")
+        assertContains(nodeKt, "this.asLeafMut().keys[index]")
+        assertContains(nodeKt, "this.asLeafMut().keys.subList(index.first, index.last + 1)")
+        assertFalse(nodeKt.contains("SliceIndex"), nodeKt)
+
+        val callerKt = renderSingleKotlinFile(callerRs, nodeHeader.copy(packageName = "$namespace.caller")).text
+        assertContains(callerKt, "SetValZST()")
+        assertContains(callerKt, "h.root ?: (42).also { h.root = it }")
+    }
+
+    @Test
+    fun peekableSubtraitFBoundWitnessOrderWritebackAndIoReadLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val optionRs =
+            """
+            struct Item<A> { opt: Option<A> }
+            pub enum Option<T> { None, Some(T) }
+            """.trimIndent()
+        val iterRs =
+            """
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    R::from_output(accum)
+                }
+            }
+            """.trimIndent()
+        val exactSizeRs =
+            """
+            use crate::iterator::Iterator;
+            pub trait ExactSizeIterator: Iterator {
+                fn len(&self) -> usize { 0 }
+            }
+            """.trimIndent()
+        val peekableRs =
+            """
+            use crate::iterator::Iterator;
+            pub trait SourceIter {
+                type Source;
+            }
+            pub struct Peekable<I: Iterator> {
+                iter: I,
+                peeked: Option<Option<I::Item>>,
+            }
+            impl<I: Iterator> Iterator for Peekable<I> {
+                type Item = I::Item;
+                fn next(&mut self) -> Option<I::Item> { None }
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    if let Some(None) = self.peeked.take() {
+                        return R::from_output(init);
+                    }
+                    let x = f(init, self.next().unwrap())?;
+                    self.iter.try_fold(x, f)
+                }
+            }
+            impl<I: SourceIter + Iterator> SourceIter for Peekable<I> {
+                type Source = I::Source;
+            }
+            impl<I: Iterator> Peekable<I> {
+                pub fn next_back(&mut self) -> Option<I::Item> {
+                    match self.peeked.as_mut() {
+                        Some(v @ Some(_)) => self.iter.next().or_else(|| v.take()),
+                        Some(None) => None,
+                        None => self.iter.next(),
+                    }
+                }
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "option.rs" to optionRs,
+                    "iterator.rs" to iterRs,
+                    "exactsize.rs" to exactSizeRs,
+                    "peekable.rs" to peekableRs,
+                ),
+                splitModuleRoots = true,
+            )
+        val coreHeader =
+            FileHeaderContext(
+                packageName = "$coreNs.iterator",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = coreNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(metadata)
+
+        val iterKt = renderSingleKotlinFile(iterRs, coreHeader).text
+        assertContains(iterKt, "fromOutputRFn: (B) -> R, fromResidualRFn: (Residual) -> R")
+
+        val exactSizeKt = renderSingleKotlinFile(exactSizeRs, coreHeader.copy(packageName = "$coreNs.exactsize")).text
+        assertContains(exactSizeKt, "ExactSizeIterator<T : ExactSizeIterator<T, Item>, Item> : Iterator<T, Item>")
+
+        val peekableKt = renderSingleKotlinFile(peekableRs, coreHeader.copy(packageName = "$coreNs.peekable")).text
+        assertFalse(peekableKt.contains("import $coreNs.option.Item"), peekableKt)
+        assertFalse(peekableKt.contains("typealias Source<I> = I.Source"), peekableKt)
+        assertFalse(peekableKt.contains("Iterator<Peekable<I, Item>, Item, Item>"), peekableKt)
+        assertContains(peekableKt, "Iterator<Peekable<I, Item>, Item>")
+        assertContains(peekableKt, "fromOutputRFn: (B) -> R, fromResidualRFn: (Residual) -> R")
+        assertContains(peekableKt, "var v = matchVal.value")
+        assertContains(peekableKt, "matchVal.value = v")
+
+        val tcpRs =
+            """
+            use std::io;
+            pub struct S;
+            impl io::Read for S {}
+            """.trimIndent()
+        val tcpKt =
+            renderSingleKotlinFile(
+                tcpRs,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.sample.tcp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.sample",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to "io.github.kotlinmania.rustlang.std"),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(tcpKt, "import $allocNs.io.read.Read")
+    }
 }

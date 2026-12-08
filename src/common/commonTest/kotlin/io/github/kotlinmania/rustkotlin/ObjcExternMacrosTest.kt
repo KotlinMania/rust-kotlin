@@ -688,6 +688,6 @@ class ObjcExternMacrosTest {
         assertContains(rendered, "dropOffsetTFn: () -> Int")
         assertContains(rendered, "nameTVal: String = \"\"")
         assertContains(rendered, "flagOffset<Ivars, Super, T>(ptr, dropOffsetTFn)")
-        assertContains(rendered, "{ arg0: NonNull, arg1: UInt -> callbackFn<Ivars, Super, T>(arg0, arg1, dropOffsetTFn, nameTVal) }")
+        assertContains(rendered, "{ arg0: NonNull, arg1: UInt -> callbackFn<Ivars, Super, T>(arg0, arg1, nameTVal, dropOffsetTFn) }")
     }
 }

@@ -1205,6 +1205,7 @@ private class CliArtifactWriter(
             val existingToml = readExistingOrNull(catalogPath) ?: continue
             val propsPath = "${projRootPrefix}gradle.properties"
             val existingProps = readExistingOrNull(propsPath)
+            if (isRustLangSelfProject(projectNamespace, existingProps)) continue
             var updatedProps = existingProps
             var updatedToml = existingToml
             synchronizeProjectExternalCatalog(
@@ -2060,6 +2061,7 @@ private fun executeTranslate(
                 cratePubUseGlobs = crateMetadata.pubUseGlobs,
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
                 crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
+                crateUnitStructs = crateMetadata.unitStructs,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateFromImplPairs = crateMetadata.fromImplPairs,
                 cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,

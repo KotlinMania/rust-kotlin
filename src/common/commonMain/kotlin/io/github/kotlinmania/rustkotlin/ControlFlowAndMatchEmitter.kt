@@ -1092,6 +1092,7 @@ internal class MatchArmBindingExtractor(
     private val usedBodyIdents: Set<String>?,
     private val armBody: Expr? = null,
     private val checkedBooleanCond: String? = null,
+    private val finallyWritebackLinesOut: MutableList<String>? = null,
 ) : MatchPatternTraversal(emitter, selfTypeName) {
     fun extract(
         pat: Pat,
@@ -1197,6 +1198,14 @@ internal class MatchArmBindingExtractor(
                 }
                 val isReassigned = pat.mutability != null || (armBody != null && emitter.exprReassignsIdent(armBody, raw))
                 val kw = if (isReassigned) "var" else "val"
+                if (isReassigned &&
+                    finallyWritebackLinesOut != null &&
+                    ktName != subjectText &&
+                    subjectText.endsWith(".value") &&
+                    subjectText.all { it.isLetterOrDigit() || it == '_' || it == '.' }
+                ) {
+                    finallyWritebackLinesOut += "$subjectText = $ktName"
+                }
                 if (ktName == subjectText) emptyList() else listOf("$indent$kw $ktName = $subjectText")
             } else {
                 emptyList()
@@ -1271,7 +1280,18 @@ internal class MatchArmBindingExtractor(
                         }
                     if (subNames.size == 1) {
                         val boundName = subNames[0]
-                        variantFieldRenderedTys?.getOrNull(idx)?.takeIf { it.isNotEmpty() }?.let { renderedFieldTy ->
+                        val inferredFieldTy =
+                            variantFieldRenderedTys?.getOrNull(idx)?.takeIf { it.isNotEmpty() }
+                                ?: if (elems.size == 1) {
+                                    castVariantType
+                                        .asKotlinRenderedType()
+                                        ?.typeArgs
+                                        ?.singleOrNull()
+                                        ?.takeIf { it.isNotEmpty() && it != "*" }
+                                } else {
+                                    null
+                                }
+                        inferredFieldTy?.let { renderedFieldTy ->
                             emitter.currentTypedLocals = emitter.currentTypedLocals + (boundName to renderedFieldTy)
                         }
                         boundName
@@ -3347,6 +3367,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
     val usedIdents = collectUsedRawIdentsInExpr(arm.body)
     val needsWriteback = mutRefWritebackTarget != null && matchArmMutatesTupleVariantBinding(arm)
     val trailingLines = mutableListOf<String>()
+    val finallyWritebackLines = mutableListOf<String>()
     return withComprehensionTypedScope {
         val bindings =
             extractMatchArmBindings(
@@ -3360,6 +3381,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
                 mutRefWritebackTarget = if (needsWriteback) mutRefWritebackTarget else null,
                 writebackLinesOut = trailingLines,
                 armBody = arm.body,
+                finallyWritebackLinesOut = finallyWritebackLines,
             )
         val renderedBody =
             renderMatchArmBody(
@@ -3369,6 +3391,7 @@ internal fun KotlinJ2KEmitter.renderSubjectMatchArm(
                 selfTypeName,
                 wrapBodyBeforeInArm,
                 trailingLines = trailingLines,
+                finallyWritebackLines = finallyWritebackLines,
             )
         "$triviaPrefix$indent$patCond -> $renderedBody"
     }
@@ -3425,6 +3448,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 isStarProjectedOrPlainCheckType(singleCheckType) &&
                 (preservesConcreteTypeArgsOnSmartCast(singleCheckType, subjectText, selfTypeName) || conditionAlreadyCastsToConcrete) &&
                 ((guardText == null && !patCond.contains(" && ")) || subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
+        val finallyWritebackLines = mutableListOf<String>()
         val bindings =
             extractMatchArmBindings(
                 basePat,
@@ -3436,8 +3460,17 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 usedBodyIdents = usedIdents,
                 armBody = arm.body,
                 checkedBooleanCond = if (isLastArm && guardText == null) null else patCond,
+                finallyWritebackLinesOut = finallyWritebackLines,
             )
-        val renderedBody = renderMatchArmBody(arm.body, bindings, indent, selfTypeName, wrapBodyBeforeInArm = false)
+        val renderedBody =
+            renderMatchArmBody(
+                arm.body,
+                bindings,
+                indent,
+                selfTypeName,
+                wrapBodyBeforeInArm = false,
+                finallyWritebackLines = finallyWritebackLines,
+            )
 
         val fullCond =
             when {
@@ -3468,11 +3501,14 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
     selfTypeName: String?,
     wrapBodyBeforeInArm: Boolean,
     trailingLines: List<String> = emptyList(),
+    finallyWritebackLines: List<String> = emptyList(),
 ): String {
-    if (bindings.isNotEmpty() || trailingLines.isNotEmpty()) {
+    if (bindings.isNotEmpty() || trailingLines.isNotEmpty() || finallyWritebackLines.isNotEmpty()) {
         val savedTailOk = currentTailExpectsUnitResultOk
         val blockLines = mutableListOf<String>()
         blockLines.addAll(bindings)
+        val bodyLines = mutableListOf<String>()
+        val bodyIndent = if (finallyWritebackLines.isNotEmpty()) "$indent        " else "$indent    "
         var endsInJump = false
         if (bodyExpr is Expr.BlockExpr) {
             val localSigs = linkedMapOf<String, Int>()
@@ -3484,7 +3520,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
                         currentTailExpectsUnitResultOk = isTailStmt && savedTailOk
                         renderStmt(
                             s,
-                            "$indent    ",
+                            bodyIndent,
                             selfTypeName,
                             isTailReturn = false,
                             isLastExecutableStmt = isTailStmt,
@@ -3493,7 +3529,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
                     } finally {
                         currentTailExpectsUnitResultOk = savedTailOk
                     }
-                if (r.isNotBlank()) blockLines += r
+                if (r.isNotBlank()) bodyLines += r
             }
             val lastStmt = stmts.lastOrNull()
             if (lastStmt is Stmt.ExprStmt &&
@@ -3502,17 +3538,28 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
                 endsInJump = true
             }
         } else {
-            val rawLeaf = renderExpr(bodyExpr, "$indent    ", selfTypeName)
+            val rawLeaf = renderExpr(bodyExpr, bodyIndent, selfTypeName)
             val renderedLeaf =
                 if (savedTailOk && trailingLines.isEmpty()) {
                     coerceTailFmtUnitToResultOk(bodyExpr, rawLeaf, selfTypeName)
                 } else {
                     rawLeaf
                 }
-            blockLines += "$indent    $renderedLeaf"
+            bodyLines += "$bodyIndent$renderedLeaf"
             if (bodyExpr is Expr.Return || bodyExpr is Expr.Break || bodyExpr is Expr.Continue) {
                 endsInJump = true
             }
+        }
+        if (finallyWritebackLines.isNotEmpty()) {
+            blockLines += "$indent    try {"
+            blockLines.addAll(bodyLines)
+            blockLines += "$indent    } finally {"
+            for (wb in finallyWritebackLines) {
+                blockLines += "$indent        $wb"
+            }
+            blockLines += "$indent    }"
+        } else {
+            blockLines.addAll(bodyLines)
         }
         if (!endsInJump) {
             blockLines.addAll(trailingLines)
@@ -3633,6 +3680,7 @@ internal fun KotlinJ2KEmitter.extractMatchArmBindings(
     writebackLinesOut: MutableList<String>? = null,
     armBody: Expr? = null,
     checkedBooleanCond: String? = null,
+    finallyWritebackLinesOut: MutableList<String>? = null,
 ): List<String> =
     MatchArmBindingExtractor(
         emitter = this,
@@ -3641,6 +3689,7 @@ internal fun KotlinJ2KEmitter.extractMatchArmBindings(
         usedBodyIdents = usedBodyIdents,
         armBody = armBody,
         checkedBooleanCond = checkedBooleanCond,
+        finallyWritebackLinesOut = finallyWritebackLinesOut,
     ).extract(
         pat = pat,
         subjectText = subjectText,

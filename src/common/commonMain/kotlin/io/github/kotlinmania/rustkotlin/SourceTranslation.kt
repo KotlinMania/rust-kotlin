@@ -691,7 +691,12 @@ internal class KotlinJ2KEmitter(
                 if (targetType.isEmpty() || targetType == assocName) continue
                 val candidateParams = assocDecl.generics.kotlinTypeParamNames().distinct()
                 val strippedTarget = targetType.trim().removeSuffix("?")
-                if (strippedTarget in candidateParams || strippedTarget in activeTypeParamNames) continue
+                val projectsTypeParam =
+                    '.' in strippedTarget &&
+                        strippedTarget.substringBefore('.').trim().let { head ->
+                            head in candidateParams || head in activeTypeParamNames
+                        }
+                if (strippedTarget in candidateParams || strippedTarget in activeTypeParamNames || projectsTypeParam) continue
                 inspector.declaredTypeNames += assocName
                 val targetIds = KotlinTokenWalker(targetType).collectFilteredIdentifiers()
                 val usedParams = candidateParams.filter { it in targetIds }

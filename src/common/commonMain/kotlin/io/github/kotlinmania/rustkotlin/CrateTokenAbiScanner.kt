@@ -398,6 +398,7 @@ internal data class CrateRawAbiMetadata(
     val rustPreludePath: List<String>? = null,
     val bridgedReceiverExtensions: Map<CrossFileTraitImplSpec, Set<String>> = emptyMap(),
     val typeAliasTargetOwners: Map<String, String> = emptyMap(),
+    val unitStructs: Set<String> = emptySet(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -823,6 +824,7 @@ private class CrateAbiSessionScanner(
     private val companionExtensionSubpackages = linkedMapOf<String, MutableList<String>>()
     private val bridgedReceiverExtensions = linkedMapOf<CrossFileTraitImplSpec, MutableSet<String>>()
     private val typeAliasTargetOwners = linkedMapOf<String, String>()
+    private val unitStructs = linkedSetOf<String>()
     private val derefTargetSpecs = linkedMapOf<String, CrateDerefTargetSpec>()
     private val fromImplPairs = linkedSetOf<Pair<String, String>>()
     private val nominalCompanionFromPairs = linkedSetOf<Pair<String, String>>()
@@ -1090,6 +1092,7 @@ private class CrateAbiSessionScanner(
             rustPreludePath = rootFile?.rustPreludePath(),
             bridgedReceiverExtensions = bridgedReceiverExtensions.mapValues { (_, methods) -> methods.toSet() },
             typeAliasTargetOwners = typeAliasTargetOwners.toMap(),
+            unitStructs = unitStructs.toSet(),
         )
     }
 
@@ -3802,16 +3805,25 @@ private class CrateAbiSessionScanner(
                         when (i) {
                             is Item.Struct -> {
                                 val structKt = KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
+                                if (i.fields is Fields.Unit) {
+                                    unitStructs += structKt
+                                }
                                 if (isOpaqueFfiHandleStruct(i)) {
                                     opaqueFfiHandleStructs += structKt
                                     if (currentSubpkg.isNotEmpty()) {
                                         opaqueFfiHandleStructs += "$currentSubpkg.$structKt"
                                     }
                                 }
-                                structKt
+                                structKt.takeIf { i.vis !is Visibility.Inherited }
                             }
-                            is Item.Enum -> KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
-                            is Item.Union -> KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
+                            is Item.Enum ->
+                                KotlinNamingPolicy.Default
+                                    .toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
+                                    .takeIf { i.vis !is Visibility.Inherited }
+                            is Item.Union ->
+                                KotlinNamingPolicy.Default
+                                    .toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
+                                    .takeIf { i.vis !is Visibility.Inherited }
                             is Item.ItemType -> {
                                 val aliasKt = KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
                                 val targetOwnerKt = extractUnwrappedNominalOwnerName(i.ty)
@@ -3821,7 +3833,7 @@ private class CrateAbiSessionScanner(
                                         typeAliasTargetOwners.putIfMissing("$currentSubpkg.$aliasKt", targetOwnerKt)
                                     }
                                 }
-                                aliasKt
+                                aliasKt.takeIf { i.vis !is Visibility.Inherited }
                             }
                             is Item.Fn -> rustFunctionIdentToKotlin(i.sig.ident.toString())
                             is Item.Const -> KotlinNamingPolicy.Default.toConstIdentifier(i.ident.toString())

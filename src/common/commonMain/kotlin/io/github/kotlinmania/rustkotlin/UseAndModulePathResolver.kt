@@ -970,15 +970,15 @@ internal open class RustModulePathResolver(
             val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
             return "$core.io.error.$leaf"
         }
-        val module =
-            when (leaf) {
-                "BufReader" -> "bufreader"
-                "BufWriter" -> "bufwriter"
-                "LineWriter" -> "linewriter"
-                else -> return null
-            }
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
-        return "$allocNs.io.buffered.$module.$leaf"
+        return when (leaf) {
+            "Read" -> "$allocNs.io.read.Read"
+            "BufRead" -> "$allocNs.io.bufread.BufRead"
+            "BufReader" -> "$allocNs.io.buffered.bufreader.BufReader"
+            "BufWriter" -> "$allocNs.io.buffered.bufwriter.BufWriter"
+            "LineWriter" -> "$allocNs.io.buffered.linewriter.LineWriter"
+            else -> null
+        }
     }
 
     protected fun resolveScopedStdlibIoType(importedPath: String, rawLeaf: String): String? {
@@ -2817,6 +2817,12 @@ private class UseItemImportEmitter(
                     finalSimpleName in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
             val isCrateDeclaredIterTrait =
                 finalSimpleName == "Iterator" && emitter.hasCrateDeclaredTrait("Iterator")
+            val isUnportedSliceIndex =
+                finalSimpleName == "SliceIndex" &&
+                    root in STDLIB_CRATE_ROOTS &&
+                    finalSimpleName !in headerContext.crateSymbolSubpackages &&
+                    headerContext.externalCrateSymbolPackages["core"]?.containsKey(finalSimpleName) != true
+            if (isUnportedSliceIndex) continue
             if (leaf.alias == null && root in STDLIB_CRATE_ROOTS &&
                 !isCrateDeclaredIterTrait &&
                 (

@@ -200,6 +200,29 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
         mutableReferencePointeeType(renderedTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
         mutablePlaceValueType(renderedTy) != null -> DerefPlaceKind.MUTABLE_PLACE
         includeRefCellGuard && refCellGuardPointeeType(renderedTy) != null -> DerefPlaceKind.REF_CELL_GUARD
+        renderedTy == null && unwrapped is Expr.MethodCall && unwrapped.args.isEmpty() -> {
+            val rawM = unwrapped.method.toString().removePrefix("r#")
+            val ktM = rustFunctionIdentToKotlin(rawM)
+            val matchingReturns =
+                inspector.implMethodReturnSynTypes.entries
+                    .filter { (k, _) -> k.second == ktM || k.second == rawM }
+                    .mapNotNull { (k, retSyn) ->
+                        val placeTy = mutablePlaceReturnType(k.first, rawM)
+                        when {
+                            placeTy != null && mutableReferencePointeeType(placeTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
+                            placeTy != null && mutablePlaceValueType(placeTy) != null -> DerefPlaceKind.MUTABLE_PLACE
+                            else -> {
+                                val uRet = unwrapSynType(retSyn)
+                                if (uRet is SynType.Reference && uRet.mutability != null && resolveNumericKind(renderType(uRet.elem, k.first)) != null) {
+                                    DerefPlaceKind.MUTABLE_REFERENCE
+                                } else {
+                                    null
+                                }
+                            }
+                        }
+                    }.distinct()
+            matchingReturns.singleOrNull()
+        }
         else -> null
     }
 }
@@ -433,13 +456,41 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     if (derefCompoundKind != null) {
         val derefInner = (rawLeftOperand as Expr.Unary).expr
         val place = renderExpr(derefInner, indent, selfTypeName)
-        val rhs = renderExpr(expr.right, indent, selfTypeName)
-        val bitOp = compoundBitwiseKotlinOp(expr.op)
-        val update =
-            if (bitOp == null) {
-                "currentValue ${renderBinOp(expr.op)} ($rhs)"
+        val innerRenderedTy = inferExprRenderedType(derefInner, selfTypeName)
+        val placePointeeTy =
+            mutableReferencePointeeType(innerRenderedTy)
+                ?: mutablePlaceValueType(innerRenderedTy)
+                ?: rawPointerPointeeType(innerRenderedTy)
+        val placeNumKind = placePointeeTy?.let(::resolveNumericKind)
+        val rhs =
+            if (placeNumKind != null) {
+                renderTypedNumericInitializer(expr.right, placeNumKind, indent, selfTypeName)
             } else {
-                "currentValue = currentValue $bitOp ($rhs)"
+                renderExpr(expr.right, indent, selfTypeName)
+            }
+        val bitOp = compoundBitwiseKotlinOp(expr.op)
+        val narrowTrunc =
+            when (placeNumKind) {
+                NumericKind.I8 -> ".toByte()"
+                NumericKind.I16 -> ".toShort()"
+                NumericKind.U8 -> ".toUByte()"
+                NumericKind.U16 -> ".toUShort()"
+                else -> null
+            }
+        val binOpStr =
+            when (expr.op) {
+                is BinOp.AddAssign -> "+"
+                is BinOp.SubAssign -> "-"
+                is BinOp.MulAssign -> "*"
+                is BinOp.DivAssign -> "/"
+                is BinOp.RemAssign -> "%"
+                else -> null
+            }
+        val update =
+            when {
+                bitOp != null -> "currentValue = currentValue $bitOp ($rhs)"
+                narrowTrunc != null && binOpStr != null -> "currentValue = (currentValue $binOpStr ($rhs))$narrowTrunc"
+                else -> "currentValue ${renderBinOp(expr.op)} ($rhs)"
             }
         return when (derefCompoundKind) {
             DerefPlaceKind.MUTABLE_REFERENCE ->

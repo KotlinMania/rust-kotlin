@@ -957,7 +957,9 @@ internal class ModuleTokenTreeScanner(
         val rawIdent = cursor.identAt(kwIdx + 1)
         if (rawIdent != null && !skippedByCfg) {
             val ktType = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
-            sink.registerSymbol(ktType, subpkg)
+            if (isPublic) {
+                sink.registerSymbol(ktType, subpkg)
+            }
             val afterIdent = kwIdx + 2
             val headerParams = cursor.extractHeaderGenericTypeParams(afterIdent, rawAbiMode)
             val genTypeParams = headerParams.paramNames
@@ -1051,7 +1053,9 @@ internal class ModuleTokenTreeScanner(
         val rawIdent = cursor.identAt(kwIdx + 1)
         if (rawIdent != null && !skippedByCfg) {
             val ktType = KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode)
-            sink.registerSymbol(ktType, subpkg)
+            if (isPublic) {
+                sink.registerSymbol(ktType, subpkg)
+            }
             val afterIdent = kwIdx + 2
             cursor.scanEnumVariantTypeArities(afterIdent, subpkg, ktType, sink)
             if (isPublic) {

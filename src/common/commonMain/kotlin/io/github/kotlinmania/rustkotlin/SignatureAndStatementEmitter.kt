@@ -1379,6 +1379,8 @@ private class TypeParamWitnessAnalyzer(
                     orderedTypeParams.indexOf(entry.value).let { if (it < 0) 999 else it }
                 }.thenBy { entry ->
                     methodOrder.indexOf(entry.key.second).let { if (it < 0) 999 else it }
+                }.thenBy { entry ->
+                    entry.key.second
                 },
             )
 
@@ -4999,7 +5001,13 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     (effectiveFnName == "hashCode" && params.isEmpty()) ||
                     (effectiveFnName == "equals" && params.size == 1 && params[0].endsWith(": Any?"))
             )
-    val effectiveOpenPrefixRaw = if (isKotlinAnyOverride) "override " else openPrefix
+    val effectiveOpenPrefixRaw =
+        when {
+            isKotlinAnyOverride -> "override "
+            effectiveFnName != fnName && "override" in openPrefix ->
+                if (headerContext.rawAbiMode || headerContext.finalClasses || asTopLevelExtension || isCompanionMember || currentAttachedImplIsObjectOwner) "" else "open "
+            else -> openPrefix
+        }
     val sigGenericParams = sig.generics.params.toList()
     val fnOnlyTypeParamNames =
         sigGenericParams
@@ -5512,9 +5520,15 @@ private class IdentReassignmentScanner(
     override fun visitExprMethodCall(e: Expr.MethodCall) {
         if (matched) return
         if (emitter.singlePlainPathCleanIdent(e.receiver) == targetRawIdent) {
+            val methodRaw = e.method.cleanIdent()
             val local = emitter.scopeBuilder.resolveLocalKotlinName(targetRawIdent)
             val type = local?.let { emitter.currentTypedLocals[it] }
-            if (emitter.resolveBorrowedSliceMethod(e.method.cleanIdent(), type)?.replacesReceiver == true) {
+            if (emitter.resolveBorrowedSliceMethod(methodRaw, type)?.replacesReceiver == true ||
+                (
+                    methodRaw in setOf("take", "replace", "insert", "get_or_insert", "get_or_insert_with") &&
+                        (type == null || type.endsWith("?"))
+                )
+            ) {
                 markMatched()
                 return
             }

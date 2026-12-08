@@ -136,7 +136,15 @@ internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: 
     val modules = segments.subList(1, segments.lastIndex)
     val sameCrate = root == "crate" || root in headerContext.selfCrateAliases
     val fromStd = root == "std" || boundModule != null || (sameCrate && ownsRustStdNamespace())
-    val fromAlloc = root == "alloc" || (sameCrate && currentNamespacePrefix() == allocNs)
+    val fromAlloc =
+        root == "alloc" ||
+            (sameCrate && currentNamespacePrefix() == allocNs) ||
+            (
+                sameCrate &&
+                    modules == listOf("string") &&
+                    "string" !in headerContext.crateSubpackageRawLeafNames &&
+                    headerContext.crateNamespaces["alloc"] != null
+            )
     return when {
         modules == listOf("string") && (fromStd || fromAlloc) -> symbolPath
         modules.size == 2 && modules[0] == "prelude" && modules[1] in stdPreludeModules && fromStd -> symbolPath

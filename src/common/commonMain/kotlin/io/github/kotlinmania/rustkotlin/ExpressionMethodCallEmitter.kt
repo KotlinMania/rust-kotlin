@@ -701,6 +701,42 @@ private class MethodCallLoweringContext(
         emitter.currentClosureTupleElemType = zipElemType
         emitter.currentClosureSingleParamType = iterSingleElemType
         val recvOwnerSimple = inferredRecvTy?.simpleKotlinTypeName()
+        if (typeArgs.isNotEmpty() && expr.turbofish != null && method.isNotEmpty()) {
+            val isCrateTopLevelExtensionMethod =
+                (recvOwnerSimple != null && "$recvOwnerSimple.$method" in emitter.headerContext.crateInstanceMethodKeys) ||
+                    (
+                        recvOwnerSimple != null &&
+                            emitter.resolveTypeAliasOwnerName(recvOwnerSimple).let { resolved ->
+                                resolved != recvOwnerSimple && "$resolved.$method" in emitter.headerContext.crateInstanceMethodKeys
+                            }
+                    ) ||
+                    (recvOwnerSimple == null && emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$method") })
+            if (isCrateTopLevelExtensionMethod) {
+                val tfTypeCount =
+                    expr.turbofish!!
+                        .args
+                        .toList()
+                        .count { it is GenericArgument.TypeArg }
+                val ownerKey = recvOwnerSimple?.let(emitter::resolveTypeAliasOwnerName) ?: recvOwnerSimple
+                val crateSig =
+                    if (ownerKey != null) {
+                        CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKey, rawMethod)
+                            ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKey, method)
+                    } else {
+                        null
+                    }
+                val implTpCount = crateSig?.third?.params?.count { it is GenericParam.TypeParam } ?: 0
+                val fnTpCount =
+                    crateSig
+                        ?.first
+                        ?.generics
+                        ?.params
+                        ?.count { it is GenericParam.TypeParam } ?: 0
+                if (allMethodArgs.isNotEmpty() && implTpCount > 0 && tfTypeCount > 0 && tfTypeCount <= fnTpCount && tfTypeCount < implTpCount + fnTpCount) {
+                    typeArgs = ""
+                }
+            }
+        }
         val rawHashZeroArgDerefGuard =
             rawMethod == "hash" &&
                 allMethodArgs.isEmpty() &&
@@ -2420,6 +2456,27 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
             (rawMethod == "or_else" || rawMethod == "unwrap_or_else") && args.size == 1 -> {
                 val renderedClosure = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = false)
                 "($receiver ?: ${emitter.unwrapZeroArgClosureText(renderedClosure)})"
+            }
+            rawMethod == "get_or_insert_with" && args.size == 1 -> {
+                val renderedClosure = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = false)
+                val initExpr = emitter.unwrapZeroArgClosureText(renderedClosure)
+                val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+                val isAssignableRecv = unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field
+                if (isAssignableRecv) {
+                    "($receiver ?: ($initExpr).also { $receiver = it })"
+                } else {
+                    "($receiver ?: $initExpr)"
+                }
+            }
+            rawMethod == "get_or_insert" && args.size == 1 -> {
+                val initExpr = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = true)
+                val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+                val isAssignableRecv = unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field
+                if (isAssignableRecv) {
+                    "($receiver ?: ($initExpr).also { $receiver = it })"
+                } else {
+                    "($receiver ?: $initExpr)"
+                }
             }
             rawMethod == "is_some_and" && args.size == 1 ->
                 "($atomicRecv?.let(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}) == true)"

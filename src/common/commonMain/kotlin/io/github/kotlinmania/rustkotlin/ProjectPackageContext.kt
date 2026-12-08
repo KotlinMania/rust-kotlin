@@ -689,6 +689,7 @@ public data class FileHeaderContext(
     public val hasInlineCargoTestModules: Boolean = false,
     public val crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
     public val crateTypeAliasTargetOwners: Map<String, String> = emptyMap(),
+    public val crateUnitStructs: Set<String> = emptySet(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -750,6 +751,7 @@ public data class FileHeaderContext(
             cratePubUseGlobs = crateMetadata.pubUseGlobs,
             crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
             crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
+            crateUnitStructs = crateMetadata.unitStructs,
             crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
             crateFromImplPairs = crateMetadata.fromImplPairs,
             cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,

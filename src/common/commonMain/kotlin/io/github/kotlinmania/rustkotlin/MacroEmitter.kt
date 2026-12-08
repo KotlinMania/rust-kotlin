@@ -2448,7 +2448,7 @@ private class ExprPathResolutionEmitter(
     }
 
     private fun tryRenderUnitStructOrVariantValue(typeIdent: String, rawSegNames: List<String>): String? =
-        if (typeIdent in inspector.unitStructNames || emitter.isGenericUnitEnumVariant(typeIdent)) {
+        if (typeIdent in inspector.unitStructNames || typeIdent in headerContext.crateUnitStructs || emitter.isGenericUnitEnumVariant(typeIdent)) {
             "$typeIdent()"
         } else {
             emitter.resolveStdlibUnitStructValueExpr(rawSegNames)
