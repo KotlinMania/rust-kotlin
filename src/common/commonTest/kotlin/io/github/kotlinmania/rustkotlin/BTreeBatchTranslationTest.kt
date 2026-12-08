@@ -10353,4 +10353,227 @@ class BTreeBatchTranslationTest {
         assertFalse("core.num.toNeBytes" in byteorderKt, byteorderKt)
         assertFalse(".toNeBytes()" in byteorderKt, byteorderKt)
     }
+
+    @Test
+    fun wave60DefaultTypeArgsCallbackWrapExternalCompanionsBitflagsAndBinFiltering() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+
+        // 1. Cross-file default generic type arguments (e.g. NamedTempFile<F = File>, ErrorImpl<E = ()>)
+        val defaultSrc =
+            """
+            pub fn open_temp(x: NamedTempFile, e: ErrorImpl) -> NamedTempFile {
+                let _ = e;
+                x
+            }
+            """.trimIndent()
+        val defaultKt =
+            renderSingleKotlinFile(
+                defaultSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.tempfile.api",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.tempfile",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    crateSymbolSubpackages = mapOf("NamedTempFile" to listOf("file"), "File" to listOf("fs"), "ErrorImpl" to listOf("error")),
+                    crateOwnerDefaultTypeArgs = mapOf("NamedTempFile" to listOf("File"), "ErrorImpl" to listOf("Unit")),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(defaultKt, "x: NamedTempFile<File>")
+        assertContains(defaultKt, "e: ErrorImpl<Unit>")
+        assertContains(defaultKt, "import io.github.kotlinmania.tempfile.fs.File")
+
+        // 2. Bare top-level functions passed to map_err / any wrap into `{ fn(it) }` (zstd mapErrorCode, unicode-segmentation isAlphanumeric)
+        val callbackSrc =
+            """
+            use crate::util::{map_error_code, is_alphanumeric};
+            pub fn run_it(r: Result<usize, usize>, xs: &[char]) -> Result<usize, String> {
+                let _ = xs.iter().any(is_alphanumeric);
+                r.map_err(map_error_code)
+            }
+            """.trimIndent()
+        val callbackKt =
+            renderSingleKotlinFile(
+                callbackSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.zstd.bulk",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.zstd",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    crateSymbolSubpackages = mapOf("mapErrorCode" to listOf("util"), "isAlphanumeric" to listOf("util")),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(callbackKt, ".any({ isAlphanumeric(it) })")
+        assertContains(callbackKt, ".mapErr({ mapErrorCode(it) })")
+
+        // 3. External companion extension does NOT falsely import alloc.io.error.new for core.error.Error or ed25519.signature.Error
+        val extCompSrc =
+            """
+            use core::error::Error;
+            pub fn make_err() -> Error {
+                Error::new()
+            }
+            """.trimIndent()
+        val extCompKt =
+            renderSingleKotlinFile(
+                extCompSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.ed25519dalek",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.ed25519dalek",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    externalCompanionExtensionPackages = mapOf("Error.new" to listOf("$allocNs.io.error")),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertFalse("alloc.io.error.new" in extCompKt, extCompKt)
+
+        // 4. Path-qualified `bitflags::bitflags!` expands into a real struct + flag constants + bitwise methods/operators
+        val bitflagsSrc =
+            """
+            bitflags::bitflags! {
+                /// Option flags
+                #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+                pub struct Options: u32 {
+                    const ENABLE_TABLES = 1 << 1;
+                    const ENABLE_FOOTNOTES = 1 << 2;
+                }
+            }
+            """.trimIndent()
+        val bitflagsKt =
+            renderSingleKotlinFile(
+                bitflagsSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.pulldowncmark",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.pulldowncmark",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(bitflagsKt, "public open class Options(")
+        assertContains(bitflagsKt, "ENABLE_TABLES")
+        assertContains(bitflagsKt, "ENABLE_FOOTNOTES")
+        assertContains(bitflagsKt, "public open fun contains(")
+        assertContains(bitflagsKt, "public fun empty(): Options")
+
+        // 5. unicode-width: #[derive(PartialEq, Eq, Debug)] on open class emits equals/hashCode/toString + non-mut static emits val
+        val widthInfoSrc =
+            """
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub struct WidthInfo(pub u16);
+            static IMMUT_TABLE: &[u8] = &[1, 2, 3];
+            static mut MUT_COUNTER: u32 = 0;
+            """.trimIndent()
+        val widthInfoKt =
+            renderSingleKotlinFile(
+                widthInfoSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodewidth.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodewidth",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(widthInfoKt, "override fun equals(other: Any?): Boolean")
+        assertContains(widthInfoKt, "override fun hashCode(): Int")
+        assertContains(widthInfoKt, "override fun toString(): String")
+        assertContains(widthInfoKt, "val IMMUT_TABLE:")
+        assertContains(widthInfoKt, "var MUT_COUNTER:")
+
+        // 6. Box<MaybeUninit<T>, A>.assume_init() calls alloc.boxed.assumeInit without deref()
+        //    + ReentrantLockGuard<RefCell<...>> field auto-derefs on borrow_mut()
+        val boxAndGuardSrc =
+            """
+            use alloc::boxed::Box;
+            use core::alloc::Allocator;
+            use core::cell::RefCell;
+            use crate::sync::ReentrantLockGuard;
+            pub struct LeafNode;
+            pub fn alloc_leaf<A: Allocator>(alloc: A) -> Box<LeafNode, A> {
+                let leaf = Box::<LeafNode, A>::new_uninit_in(alloc);
+                unsafe { leaf.assume_init() }
+            }
+            pub struct StdoutLock {
+                inner: ReentrantLockGuard<'static, RefCell<usize>>,
+            }
+            impl StdoutLock {
+                pub fn touch(&mut self) {
+                    let _ = self.inner.borrow_mut();
+                }
+            }
+            """.trimIndent()
+        val boxAndGuardKt =
+            renderSingleKotlinFile(
+                boxAndGuardSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.rustlang.std.io.stdio",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.rustlang.std",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(boxAndGuardKt, "leaf.assumeInit()")
+        assertFalse("leaf.deref().assumeInit()" in boxAndGuardKt, boxAndGuardKt)
+        assertContains(boxAndGuardKt, "this.inner.deref().borrowMut()")
+
+        // 7. anstyle: core::ops::{BitOrAssign,Sub,SubAssign} align overridden param name `other` -> `rhs`
+        //    + log: private `mod sealed { pub trait KVs }` & standalone impl emit `internal` (Swift Export safe)
+        //    + unicode-ident: compact hex byte table arg wraps onto its own line inside `Align8(\n    run { ... },\n)`
+        val opsAndSealedSrc =
+            """
+            pub struct Effects(pub u8);
+            impl core::ops::BitOrAssign<Effects> for Effects {
+                fn bitor_assign(&mut self, other: Effects) {
+                    self.0 |= other.0;
+                }
+            }
+            impl core::ops::Sub<Effects> for Effects {
+                type Output = Effects;
+                fn sub(self, other: Effects) -> Effects {
+                    Effects(self.0 & !other.0)
+                }
+            }
+            mod sealed {
+                pub trait KVs<'a> {
+                    fn into_kvs(self) -> Option<&'a [(&'a str, &'a str)]>;
+                }
+            }
+            use self::sealed::KVs;
+            impl<'a> KVs<'a> for &'a [(&'a str, &'a str)] {
+                fn into_kvs(self) -> Option<&'a [(&'a str, &'a str)]> {
+                    Some(self)
+                }
+            }
+            pub struct Align8<T>(pub T);
+            static TABLE: Align8<[u8; 130]> = Align8([${(0 until 130).joinToString(", ") { "0x${(it and 0xFF).toString(16).padStart(2, '0')}" }}]);
+            """.trimIndent()
+        val opsAndSealedKt =
+            renderSingleKotlinFile(
+                opsAndSealedSrc,
+                FileHeaderContext(
+                    packageName = "ai.solace.tui.anstyle",
+                    projectGroup = "ai.solace.tui",
+                    projectNamespace = "ai.solace.tui.anstyle",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(opsAndSealedKt, "public override fun bitorAssign(rhs: Effects)")
+        assertContains(opsAndSealedKt, "public override fun sub(rhs: Effects): Effects")
+        assertContains(opsAndSealedKt, "internal interface KVs")
+        assertContains(opsAndSealedKt, "internal fun List<Pair<String, String>>.intoKvs()")
+        assertContains(opsAndSealedKt, "Align8(\n        run {")
+    }
 }

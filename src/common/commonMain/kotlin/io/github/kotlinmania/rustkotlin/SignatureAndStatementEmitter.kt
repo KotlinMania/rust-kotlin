@@ -5286,7 +5286,14 @@ private fun KotlinJ2KEmitter.findAttachedTraitMethodParamNames(
     typedParamCount: Int,
 ): List<String>? {
     val startKt = traitPath.lastCleanIdent()?.let(::rustTypeIdentToKotlin) ?: return null
-    val startDecl = lookupDeclaredTraitAst(startKt, traitPath) ?: return null
+    val startDecl = lookupDeclaredTraitAst(startKt, traitPath)
+    if (startDecl == null) {
+        return when {
+            typedParamCount == 1 && (startKt in CORE_OPS_BINARY_TRAITS || startKt in CORE_OPS_ASSIGN_TRAITS) -> listOf("rhs")
+            typedParamCount == 1 && startKt in setOf("Index", "IndexMut") -> listOf("index")
+            else -> null
+        }
+    }
     val queue = ArrayDeque<Item.Trait>()
     val visited = hashSetOf<String>()
     queue.addLast(startDecl)

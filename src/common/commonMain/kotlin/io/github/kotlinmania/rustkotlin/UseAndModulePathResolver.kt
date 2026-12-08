@@ -1000,9 +1000,15 @@ internal open class RustModulePathResolver(
         if (headerContext.rawAbiMode) return null
         val leaf = rawLeaf.removePrefix("r#")
         if (leaf == "IoHandle") return "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.io.IoHandle"
+        val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         if (leaf in setOf("Error", "ErrorKind", "Result")) {
-            val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
             return "$core.io.error.$leaf"
+        }
+        if (leaf in setOf("IoSlice", "IoSliceMut")) {
+            return "$core.io.ioslice.$leaf"
+        }
+        if (leaf in setOf("BorrowedBuf", "BorrowedCursor")) {
+            return "$core.io.borrowedbuf.$leaf"
         }
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         return when (leaf) {

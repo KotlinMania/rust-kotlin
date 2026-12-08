@@ -443,7 +443,17 @@ internal class CallLoweringContext(
         tryRenderBlanketTraitDefaultStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         tryRenderStandaloneCompanionTraitStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
-            (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+            if (renderedArgList.size == 1 &&
+                positionalExplicitArgs.size == 1 &&
+                forwardedWitnesses.isEmpty() &&
+                namedTrailingLayoutArgs.isEmpty() &&
+                "\n" in args &&
+                ".digitToInt(16)" in args
+            ) {
+                "\n${args.prependIndent("    ")},\n$indent"
+            } else {
+                (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+            }
         if (plainFuncPath != null &&
             plainFuncPath.qself == null &&
             plainFuncPath.path.segments.len() == 2 &&
@@ -4110,6 +4120,9 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
         }
         return true
     }
+    if (ownerSimple in inspector.declaredTypeNames || resolvedOwnerSimple in inspector.declaredTypeNames) {
+        return false
+    }
     val externalPkgs =
         headerContext.externalCompanionExtensionPackages[extKey]
             ?: (if (resolvedOwnerSimple != ownerSimple) headerContext.externalCompanionExtensionPackages[resolvedExtKey] else null)
@@ -4118,13 +4131,34 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
         if ('.' in ownerPart) {
             ownerPart.substringBeforeLast('.')
         } else {
-            importedSimpleNameToPkg[ownerSimple] ?: importedSimpleNameToPkg[resolvedOwnerSimple]
+            importedSimpleNameToPkg[ownerSimple]
+                ?: importedSimpleNameToPkg[resolvedOwnerSimple]
+                ?: scopeBuilder
+                    .resolveModuleBinding(ownerSimple)
+                    ?.takeIf { !it.isModuleImport }
+                    ?.importedPath
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it.isNotEmpty() }
+                ?: extraTypePathImports
+                    .firstOrNull { it.endsWith(".$ownerSimple") }
+                    ?.removePrefix("import ")
+                    ?.substringBeforeLast('.', missingDelimiterValue = "")
+                    ?.takeIf { it.isNotEmpty() }
         }
     val targetExtPkg =
-        if (ownerPkg != null && ownerPkg in externalPkgs) {
-            ownerPkg
+        if (ownerPkg != null) {
+            if (ownerPkg in externalPkgs) {
+                ownerPkg
+            } else {
+                val ownerStdFamily = normalizeRustlangStdlibPackageFamily(ownerPkg)
+                if (ownerStdFamily != null) {
+                    externalPkgs.firstOrNull { normalizeRustlangStdlibPackageFamily(it) == ownerStdFamily }
+                } else {
+                    null
+                }
+            }
         } else {
-            externalPkgs.firstOrNull()
+            externalPkgs.singleOrNull()
         } ?: return false
     if (targetExtPkg == headerContext.packageName) return true
     val fqExt = "$targetExtPkg.$methodPart"
@@ -4133,6 +4167,17 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
         overloadableExtensionImports += "import $fqExt"
     }
     return true
+}
+
+private fun normalizeRustlangStdlibPackageFamily(pkg: String): String? {
+    val markers = listOf(".rustlang.core.", ".rustlang.alloc.", ".rustlang.std.")
+    for (marker in markers) {
+        val idx = pkg.indexOf(marker)
+        if (idx >= 0) {
+            return pkg.substring(0, idx) + ".rustlang.*." + pkg.substring(idx + marker.length)
+        }
+    }
+    return null
 }
 
 private val COMMON_UNINFERRED_EXTENSION_SKIP_NAMES =
@@ -4303,7 +4348,18 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
         matchingSubpkgs.addAll(subpkgs)
         if (matchingSubpkgs.size > 1) return
     }
-    val targetSubpkg = matchingSubpkgs.singleOrNull() ?: unfilteredSubpkgs.takeIf { matchingSubpkgs.isEmpty() }?.singleOrNull() ?: return
+    val allowUnfilteredFallback =
+        concreteRecv == null ||
+            (
+                concreteRecv !in KOTLIN_COLLECTION_INTERFACES &&
+                    concreteRecv !in PRIMITIVE_ARRAY_TYPES &&
+                    concreteRecv !in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+                    concreteRecv !in setOf("Slice", "RustChar")
+            )
+    val targetSubpkg =
+        matchingSubpkgs.singleOrNull()
+            ?: unfilteredSubpkgs.takeIf { matchingSubpkgs.isEmpty() && allowUnfilteredFallback }?.singleOrNull()
+            ?: return
     if (targetSubpkg == curSub) return
     if (methodPart in setOf("asArray", "asMutArray") && targetSubpkg in setOf("ptr.constptr", "ptr.mutptr")) return
     val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"
@@ -5916,7 +5972,26 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
         return "{ Unit }"
     }
     val rawLast = segNames.lastOrNull() ?: return renderedArg
-    if (rawLast.isEmpty() || !rawLast.first().isUpperCase()) return renderedArg
+    if (rawLast.isEmpty()) return renderedArg
+    if (rawLast.first().isLowerCase()) {
+        val isLocalBinding =
+            segNames.size == 1 &&
+                (scopeBuilder.resolveLocalKotlinName(rawLast) != null || trimmed in currentTypedLocals)
+        val isKnownConst = rawLast in inspector.declaredConstNames
+        val isKnownTopFn =
+            !isLocalBinding &&
+                !isKnownConst &&
+                !trimmed.contains('(') &&
+                (
+                    rawLast in inspector.declaredTopLevelFnRawNames ||
+                        (segNames.size == 1 && trimmed in importedSimpleNameToPkg && trimmed.first().isLowerCase()) ||
+                        trimmed in headerContext.crateFnReturnTypes ||
+                        trimmed in headerContext.crateFnParamSimpleTypes ||
+                        segNames.size >= 2
+                )
+        return if (isKnownTopFn) "{ $trimmed(it) }" else renderedArg
+    }
+    if (!rawLast.first().isUpperCase()) return renderedArg
     if (rawLast in inspector.declaredConstNames || rawLast in inspector.unitStructNames) return renderedArg
     val isQualifiedEnumTupleVariant =
         segNames.size >= 2 &&

@@ -20,6 +20,7 @@ import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.ReceiverKind
 import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.StaticMutability
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -577,7 +578,7 @@ internal fun KotlinJ2KEmitter.renderItemStatic(
         rawIdent = item.ident.toString(),
         ty = item.ty,
         expr = item.expr,
-        declKeyword = "var ",
+        declKeyword = if (item.mutability is StaticMutability.Mut) "var " else "val ",
         indent = indent,
         scopeSignatures = scopeSignatures,
         isLocalItem = isLocalItem,
@@ -1227,7 +1228,11 @@ private fun KotlinJ2KEmitter.buildFieldEqualsAndHashCodeMethods(
     eqLines += "$memberIndent}"
 
     fun fieldHashExpr(fName: String, fType: String): String =
-        if (isPrimitiveArrayRenderedType(fType)) "this.$fName.contentHashCode()" else "this.$fName.hashCode()"
+        when {
+            isPrimitiveArrayRenderedType(fType) -> "this.$fName.contentHashCode()"
+            fType.trim().endsWith("?") -> "(this.$fName?.hashCode() ?: 0)"
+            else -> "this.$fName.hashCode()"
+        }
 
     val hashMethod =
         when (fields.size) {
@@ -1710,6 +1715,33 @@ private class StructDeclarationEmitter(
                     } else {
                         "$indent    public ${cloneOpenMod}fun clone(): $selfTypeWithGenerics = $typeName(${fieldNameAndTypes.joinToString(", ") { it.first }})"
                     }
+            }
+            if (!isDataClass && !isOpaqueHandle && liveField == null && fieldNameAndTypes.isNotEmpty()) {
+                val starSuffix = if (typeParamCount > 0) "<" + List(typeParamCount) { "*" }.joinToString(", ") + ">" else ""
+                val derivesEqOrHash =
+                    hasDeriveTrait(item.attrs, "PartialEq") ||
+                        hasDeriveTrait(item.attrs, "Eq") ||
+                        hasDeriveTrait(item.attrs, "Hash")
+                if (derivesEqOrHash &&
+                    extraMembers.none { it.trimStart().startsWith("override fun equals(") } &&
+                    !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "equals") &&
+                    !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "hashCode")
+                ) {
+                    extraMembers.addAll(
+                        emitter.buildFieldEqualsAndHashCodeMethods(
+                            typeCheckTarget = "$typeName$starSuffix",
+                            fields = fieldNameAndTypes,
+                            memberIndent = "$indent    ",
+                        ),
+                    )
+                }
+                if (hasDeriveTrait(item.attrs, "Debug") &&
+                    extraMembers.none { it.trimStart().startsWith("override fun toString(") } &&
+                    !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "toString")
+                ) {
+                    val fieldParts = fieldNameAndTypes.joinToString(", ") { (fName, _) -> "$fName=\$$fName" }
+                    extraMembers += "$indent    override fun toString(): String = \"$typeName($fieldParts)\""
+                }
             }
             appendAutoCloseableDropBridgeIfEligible(effectiveAttachedImpls, liveField, isDataClass, useBodyPropertiesForLargeStruct, superTraits, extraMembers)
             appendAppendableWriteBridgesIfEligible(effectiveAttachedImpls, useFinalAbiLayout, superTraits, extraMembers)

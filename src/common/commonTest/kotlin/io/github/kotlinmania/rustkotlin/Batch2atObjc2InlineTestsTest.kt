@@ -258,7 +258,7 @@ class Batch2atObjc2InlineTestsTest {
 
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODINGS")
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODING_RETURN")
-        assertContains(inlineKt, "var OPERATIONS: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new())")
+        assertContains(inlineKt, "val OPERATIONS: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new())")
         assertContains(inlineKt, "public override val ENCODING_REF: Encoding")
         assertContains(inlineKt, "get() = Companion.ENCODING_REF")
         assertContains(inlineKt, "OBJC2_CLASS.get().write(MaybeUninit.new(c, UnresolvedTypeLayout<AnyClass>()), UnresolvedTypeLayout<MaybeUninit<AnyClass>>())")

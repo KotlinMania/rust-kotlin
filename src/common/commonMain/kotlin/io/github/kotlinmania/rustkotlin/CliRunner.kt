@@ -648,9 +648,31 @@ private fun discoverInputs(
             val rootAlreadyAtCargoTarget =
                 discoveryRoot.substringAfterLast('/').lowercase() in CARGO_TARGET_ROOT_DIR_NAMES
             val collected = collectRustFiles(listOf(rawInput))
+            val normCollected = collected.map { it.replace('\\', '/') }
+            val normCollectedSet = normCollected.toHashSet()
+            val crateSrcDirsWithLib =
+                normCollected
+                    .filter { it.endsWith("/lib.rs") || it == "lib.rs" }
+                    .mapTo(hashSetOf()) { it.substringBeforeLast('/', missingDelimiterValue = "") }
             for (filePath in collected) {
                 val normFile = filePath.replace('\\', '/')
                 if (!seenPaths.add(normFile)) continue
+                val fileDir = normFile.substringBeforeLast('/', missingDelimiterValue = "")
+                val fileBase = normFile.substringAfterLast('/')
+                if (fileBase.equals("main.rs", ignoreCase = true) && fileDir in crateSrcDirsWithLib) {
+                    continue
+                }
+                val isCargoBinTarget =
+                    crateSrcDirsWithLib.any { libDir ->
+                        val binPrefix = if (libDir.isEmpty()) "bin/" else "$libDir/bin/"
+                        val hasExplicitBinMod =
+                            (if (libDir.isEmpty()) "bin.rs" else "$libDir/bin.rs") in normCollectedSet ||
+                                "${binPrefix}mod.rs" in normCollectedSet
+                        !hasExplicitBinMod && normFile.startsWith(binPrefix)
+                    }
+                if (isCargoBinTarget) {
+                    continue
+                }
                 val relPath =
                     if (normFile.startsWith("$discoveryRoot/")) {
                         normFile.removePrefix("$discoveryRoot/")
@@ -2299,7 +2321,27 @@ private fun executeTranslate(
                     entryPartition,
                     partitionedFeatures,
                     probeProps?.partitionDirs.orEmpty(),
-                ).forEach { emitSuite(it) }
+                ).forEach { planned ->
+                    if (isBatchOutput) {
+                        try {
+                            emitSuite(planned)
+                        } catch (e: Exception) {
+                            val msg = e.message ?: e::class.simpleName ?: "inline test translation error"
+                            batchFailures += "${entry.inputPath} (inline tests): $msg"
+                            report("FAIL ${entry.inputPath} (inline tests): $msg")
+                        }
+                    } else {
+                        emitSuite(planned)
+                    }
+                }
+            } else if (isBatchOutput) {
+                try {
+                    emitSuite()
+                } catch (e: Exception) {
+                    val msg = e.message ?: e::class.simpleName ?: "inline test translation error"
+                    batchFailures += "${entry.inputPath} (inline tests): $msg"
+                    report("FAIL ${entry.inputPath} (inline tests): $msg")
+                }
             } else {
                 emitSuite()
             }
@@ -2360,8 +2402,8 @@ private fun executeTranslate(
                     } else {
                         emptyList()
                     }
-                emitInlineTestsIfPresent()
                 if (chunks.isEmpty()) {
+                    emitInlineTestsIfPresent()
                     return
                 }
                 for (chunk in chunks) {
@@ -2389,27 +2431,27 @@ private fun executeTranslate(
                         partition = entryPartition,
                     )
                 }
+                emitInlineTestsIfPresent()
                 return
             }
 
             val result = renderSingleKotlinFile(source, headerContext)
-            emitInlineTestsIfPresent()
-            if (isBatchOutput &&
-                !parsed.toStdout &&
-                !hasEmittedKotlinDeclarations(result.text) &&
-                result.companionFiles.isEmpty()
+            if (!isBatchOutput ||
+                parsed.toStdout ||
+                hasEmittedKotlinDeclarations(result.text) ||
+                result.companionFiles.isNotEmpty()
             ) {
-                return
+                artifactWriter.emitRenderedUnit(
+                    targetPath = outputPath,
+                    text = result.text,
+                    companionFiles = result.companionFiles,
+                    defaultFfiNamePascal = defaultFfiPascal,
+                    dryRunSummary = "${entry.inputPath} -> $outputPath; ${result.summary}",
+                    partition = entryPartition,
+                )
+                result.diagnostics.forEach(report)
             }
-            artifactWriter.emitRenderedUnit(
-                targetPath = outputPath,
-                text = result.text,
-                companionFiles = result.companionFiles,
-                defaultFfiNamePascal = defaultFfiPascal,
-                dryRunSummary = "${entry.inputPath} -> $outputPath; ${result.summary}",
-                partition = entryPartition,
-            )
-            result.diagnostics.forEach(report)
+            emitInlineTestsIfPresent()
         } finally {
             TranslationSession.rawAbiMode = prevRawAbi
             TranslationSession.finalStructs = prevFinalStructs

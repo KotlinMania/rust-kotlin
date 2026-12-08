@@ -842,7 +842,7 @@ tryIntoFromOnlyTargetsBySrc:
 coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
 nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal AddressableArrayLocal"
 peekMacroMethods: "peek peek2 peek3"
-callbackWrapMethods: "map map_err and_then or_else"
+callbackWrapMethods: "map map_err and_then or_else any all filter find position take_while skip_while for_each flat_map filter_map"
 
 integerCompanionMinMaxOwners: "Byte UByte Short UShort Int UInt Long ULong"
 companionConvertPrimitivesExtra: "I128 U128 Boolean Float Double F16 F128"

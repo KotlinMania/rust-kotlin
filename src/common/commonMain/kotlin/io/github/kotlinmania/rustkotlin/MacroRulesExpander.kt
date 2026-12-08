@@ -1390,7 +1390,7 @@ internal class MacroRulesFileExpander(
                     }
                 }
                 if (def == null && builtinCfgName == null) {
-                    val expandedTl = tryExpandThreadLocalMacro(item.mac)
+                    val expandedTl = tryExpandThreadLocalMacro(item.mac) ?: tryExpandBitflagsMacro(item.mac)
                     if (expandedTl != null) {
                         val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(expandedTl, depth + 1) }
                         val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
@@ -1624,7 +1624,7 @@ internal class MacroRulesFileExpander(
                         continue
                     }
                 } else if (builtinCfgName == null) {
-                    val expandedTl = tryExpandThreadLocalMacro(stmt.mac)
+                    val expandedTl = tryExpandThreadLocalMacro(stmt.mac) ?: tryExpandBitflagsMacro(stmt.mac)
                     if (expandedTl != null) {
                         val tlStmts = expandedTl.map { Stmt.ItemStmt(item = it) }
                         result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(tlStmts, depth + 1) })
@@ -1638,7 +1638,7 @@ internal class MacroRulesFileExpander(
             } else if (stmt is Stmt.ItemStmt && stmt.item is Item.Macro) {
                 val itemMac = stmt.item as Item.Macro
                 if (itemMac.ident == null) {
-                    val expandedTl = tryExpandThreadLocalMacro(itemMac.mac)
+                    val expandedTl = tryExpandThreadLocalMacro(itemMac.mac) ?: tryExpandBitflagsMacro(itemMac.mac)
                     if (expandedTl != null) {
                         val propagated = propagateOuterAttrsToItems(itemMac.attrs, expandedTl)
                         val tlStmts = propagated.map { Stmt.ItemStmt(item = it) }
@@ -2819,6 +2819,128 @@ private val THREAD_LOCAL_MARKER_ATTR: Attribute by lazy {
             ),
         )!!
     (parsed.items.first() as Item.Struct).attrs.single()
+}
+
+private fun tryExpandBitflagsMacro(mac: Macro): List<Item>? {
+    val segs = mac.path.segments.toList()
+    val lastIdent = segs.lastOrNull()?.cleanIdent() ?: return null
+    if (lastIdent != "bitflags") return null
+    if (segs.size > 1 && segs.first().cleanIdent() !in setOf("bitflags", "crate", "self", "super")) {
+        return null
+    }
+    val rawToks = mac.clonedTokenList()
+    if (rawToks.isEmpty()) return null
+    val cursor = RustTokenCursor(rawToks)
+    var idx = 0
+    val generated = StringBuilder()
+    var structCount = 0
+    while (idx < cursor.size) {
+        val attrStart = idx
+        while (idx < cursor.size && cursor.punctCharAt(idx) == '#' && cursor.groupAt(idx + 1, Delimiter.Bracket) != null) {
+            idx += 2
+        }
+        val structAttrsText = TokenStream.fromTokenTrees(rawToks.subList(attrStart, idx)).toString()
+        val visStart = idx
+        if (cursor.identAt(idx) == "pub") {
+            idx++
+            if (cursor.groupAt(idx, Delimiter.Parenthesis) != null) idx++
+        }
+        val visText = TokenStream.fromTokenTrees(rawToks.subList(visStart, idx)).toString()
+        if (cursor.identAt(idx) != "struct") return null
+        idx++
+        val nameIdent = cursor.cleanIdentAt(idx) ?: return null
+        idx++
+        if (cursor.punctCharAt(idx) != ':') return null
+        idx++
+        val tyStart = idx
+        while (idx < cursor.size && cursor.groupAt(idx, Delimiter.Brace) == null) {
+            idx++
+        }
+        if (idx >= cursor.size || tyStart == idx) return null
+        val reprTyText = TokenStream.fromTokenTrees(rawToks.subList(tyStart, idx)).toString().trim()
+        val bodyGroup = cursor.groupAt(idx, Delimiter.Brace) ?: return null
+        idx++
+        val bodyToks = bodyGroup.stream().toList()
+        val bodyCursor = RustTokenCursor(bodyToks)
+        var bIdx = 0
+        val flagConsts = mutableListOf<Triple<String, String, String>>()
+        while (bIdx < bodyCursor.size) {
+            val fAttrStart = bIdx
+            while (bIdx < bodyCursor.size && bodyCursor.punctCharAt(bIdx) == '#' && bodyCursor.groupAt(bIdx + 1, Delimiter.Bracket) != null) {
+                bIdx += 2
+            }
+            val fAttrsText = TokenStream.fromTokenTrees(bodyToks.subList(fAttrStart, bIdx)).toString()
+            if (bodyCursor.identAt(bIdx) == "pub") {
+                bIdx++
+                if (bodyCursor.groupAt(bIdx, Delimiter.Parenthesis) != null) bIdx++
+            }
+            if (bodyCursor.identAt(bIdx) != "const") return null
+            bIdx++
+            val flagName = bodyCursor.cleanIdentAt(bIdx) ?: return null
+            bIdx++
+            if (bodyCursor.punctCharAt(bIdx) == ':') {
+                bIdx++
+                while (bIdx < bodyCursor.size && bodyCursor.punctCharAt(bIdx) != '=') bIdx++
+            }
+            if (bodyCursor.punctCharAt(bIdx) != '=') return null
+            bIdx++
+            val exprStart = bIdx
+            while (bIdx < bodyCursor.size && bodyCursor.punctCharAt(bIdx) != ';') bIdx++
+            if (bIdx >= bodyCursor.size || exprStart == bIdx) return null
+            val exprText = TokenStream.fromTokenTrees(bodyToks.subList(exprStart, bIdx)).toString().trim()
+            bIdx++
+            if (flagName != "_") {
+                flagConsts += Triple(fAttrsText, flagName, exprText)
+            }
+        }
+        val visPrefix = if (visText.isBlank()) "" else "$visText "
+        val allBitsExpr =
+            if (flagConsts.isEmpty()) {
+                "0"
+            } else {
+                flagConsts.joinToString(" | ") { "Self::${it.second}.0" }
+            }
+        generated.appendLine(structAttrsText)
+        generated.appendLine("${visPrefix}struct $nameIdent($reprTyText);")
+        generated.appendLine("impl $nameIdent {")
+        for ((fAttrs, fName, fExpr) in flagConsts) {
+            if (fAttrs.isNotBlank()) generated.appendLine("    $fAttrs")
+            generated.appendLine("    pub const $fName: Self = Self($fExpr);")
+        }
+        generated.appendLine("    pub const fn empty() -> Self { Self(0) }")
+        generated.appendLine("    pub const fn all() -> Self { Self($allBitsExpr) }")
+        generated.appendLine("    pub const fn bits(&self) -> $reprTyText { self.0 }")
+        generated.appendLine("    pub const fn from_bits(bits: $reprTyText) -> Option<Self> { if (bits & !Self::all().0) == 0 { Some(Self(bits)) } else { None } }")
+        generated.appendLine("    pub const fn from_bits_truncate(bits: $reprTyText) -> Self { Self(bits & Self::all().0) }")
+        generated.appendLine("    pub const fn from_bits_retain(bits: $reprTyText) -> Self { Self(bits) }")
+        generated.appendLine("    pub const fn is_empty(&self) -> bool { self.0 == 0 }")
+        generated.appendLine("    pub const fn is_all(&self) -> bool { (self.0 & Self::all().0) == Self::all().0 }")
+        generated.appendLine("    pub const fn intersects(&self, other: Self) -> bool { (self.0 & other.0) != 0 }")
+        generated.appendLine("    pub const fn contains(&self, other: Self) -> bool { (self.0 & other.0) == other.0 }")
+        generated.appendLine("    pub fn insert(&mut self, other: Self) { self.0 |= other.0; }")
+        generated.appendLine("    pub fn remove(&mut self, other: Self) { self.0 &= !other.0; }")
+        generated.appendLine("    pub fn toggle(&mut self, other: Self) { self.0 ^= other.0; }")
+        generated.appendLine("    pub fn set(&mut self, other: Self, value: bool) { if value { self.insert(other); } else { self.remove(other); } }")
+        generated.appendLine("    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }")
+        generated.appendLine("    pub const fn intersection(self, other: Self) -> Self { Self(self.0 & other.0) }")
+        generated.appendLine("    pub const fn difference(self, other: Self) -> Self { Self(self.0 & !other.0) }")
+        generated.appendLine("    pub const fn symmetric_difference(self, other: Self) -> Self { Self(self.0 ^ other.0) }")
+        generated.appendLine("    pub const fn complement(self) -> Self { Self(!self.0 & Self::all().0) }")
+        generated.appendLine("}")
+        generated.appendLine("impl core::ops::BitOr for $nameIdent { type Output = Self; fn bitor(self, rhs: Self) -> Self { Self(self.0 | rhs.0) } }")
+        generated.appendLine("impl core::ops::BitOrAssign for $nameIdent { fn bitor_assign(&mut self, rhs: Self) { self.0 |= rhs.0; } }")
+        generated.appendLine("impl core::ops::BitAnd for $nameIdent { type Output = Self; fn bitand(self, rhs: Self) -> Self { Self(self.0 & rhs.0) } }")
+        generated.appendLine("impl core::ops::BitAndAssign for $nameIdent { fn bitand_assign(&mut self, rhs: Self) { self.0 &= rhs.0; } }")
+        generated.appendLine("impl core::ops::BitXor for $nameIdent { type Output = Self; fn bitxor(self, rhs: Self) -> Self { Self(self.0 ^ rhs.0) } }")
+        generated.appendLine("impl core::ops::BitXorAssign for $nameIdent { fn bitxor_assign(&mut self, rhs: Self) { self.0 ^= rhs.0; } }")
+        generated.appendLine("impl core::ops::Sub for $nameIdent { type Output = Self; fn sub(self, rhs: Self) -> Self { Self(self.0 & !rhs.0) } }")
+        generated.appendLine("impl core::ops::SubAssign for $nameIdent { fn sub_assign(&mut self, rhs: Self) { self.0 &= !rhs.0; } }")
+        generated.appendLine("impl core::ops::Not for $nameIdent { type Output = Self; fn not(self) -> Self { Self(!self.0 & Self::all().0) } }")
+        structCount++
+    }
+    if (structCount == 0) return null
+    val parsed = recognizeRustOrNull(generated.toString())?.file ?: return null
+    return parsed.items
 }
 
 private fun tryExpandThreadLocalMacro(mac: Macro): List<Item>? {

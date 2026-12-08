@@ -845,12 +845,13 @@ internal fun KotlinJ2KEmitter.renderCfgModuleConstants(emission: CfgModuleEmissi
     }
 
 private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgDispatcherTypeApi): String {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
     val superList =
         api.superTraits.mapNotNull { trait ->
             when (trait) {
                 "Read" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.read.Read")}<$name>"
-                "Write" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.write.Write")}<$name>"
+                "Write" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.write.Write")}<$name>"
                 else -> null
             }
         }

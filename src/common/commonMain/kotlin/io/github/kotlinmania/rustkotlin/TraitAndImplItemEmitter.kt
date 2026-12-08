@@ -1493,7 +1493,8 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
 ): String {
     val traitName = rustTypeIdentToKotlin(item.ident.toString())
     if (!reserveUniqueSignature(scopeSignatures, "type:$traitName")) return ""
-    val (sb, vis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
+    val (sb, rawVis) = beginItemHeaderAndVisibility(renderLeadingTrivia(item, indent), item.attrs, item.vis, indent, isLocalItem)
+    val vis = if (!isLocalItem && isTraitDeclaredOnlyInPrivateInlineMod(traitName)) "internal " else rawVis
     val assocTypeNames = lookupTraitDefaultlessAssocTypes(traitName)
     val traitItems = item.items
     val rawAssocByKtName =
@@ -5008,7 +5009,17 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
     hasWritableSliceReceiver: Boolean = false,
     localStaticFnNameOverride: String? = null,
 ): String {
-    val vis = if (isLocalItem) "" else renderVisibility(item.vis)
+    val activeStandaloneTraitKt =
+        if (asTopLevelExtension) currentStandaloneImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin) else null
+    val isPrivateInlineModTraitImpl =
+        activeStandaloneTraitKt != null &&
+            isTraitDeclaredOnlyInPrivateInlineMod(activeStandaloneTraitKt)
+    val vis =
+        when {
+            isLocalItem -> ""
+            isPrivateInlineModTraitImpl -> "internal "
+            else -> renderVisibility(item.vis)
+        }
     val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses
     val openMod =
         if (!useFinalAbiLayout && !asTopLevelExtension && !isCompanionMember && !isLocalItem && !currentAttachedImplIsObjectOwner && indent.isNotEmpty()) {

@@ -37,7 +37,7 @@ private val CORE_OPS_UNARY_OUTPUT_TRAITS: Set<String>
 private val CORE_OPS_ASSIGN_TRAITS_MEMO =
     RegistryMemo { reg -> reg.words("coreOpsBinaryTraits").mapTo(linkedSetOf()) { "${it}Assign" } }
 
-private val CORE_OPS_ASSIGN_TRAITS: Set<String>
+internal val CORE_OPS_ASSIGN_TRAITS: Set<String>
     get() = CORE_OPS_ASSIGN_TRAITS_MEMO.get()
 
 private val NUMERIC_SUFFIX_BY_KIND: Map<NumericKind, String>
@@ -1198,9 +1198,19 @@ internal class TypePathLoweringContext(
             }
         }
         val defaultedParams =
-            declaredTypeParams.mapNotNull { gp ->
-                gp.default?.type?.let { emitter.renderType(it, selfTypeName = bounded ?: selfTypeName) }
-            }
+            declaredTypeParams
+                .mapNotNull { gp ->
+                    gp.default?.type?.let { emitter.renderType(it, selfTypeName = bounded ?: selfTypeName) }
+                }.ifEmpty {
+                    if (traitDecl == null &&
+                        ktBaseIdent !in emitter.activeTypeParamNames &&
+                        !emitter.hasCrateDeclaredTrait(ktBaseIdent)
+                    ) {
+                        emitter.resolveCrateOwnerDefaultTypeArgs(ktBaseIdent, emptyList()).orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                }
         val typeArgs =
             buildList {
                 addAll(defaultedParams)

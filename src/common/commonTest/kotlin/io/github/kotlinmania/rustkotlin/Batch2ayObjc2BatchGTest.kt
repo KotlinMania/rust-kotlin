@@ -240,7 +240,7 @@ class Batch2ayObjc2BatchGTest {
         assertContains(defineClassKt, "fun <Ret> messageReceiveRetainedIntoReturnNewFamily(")
         assertFalse(defineClassKt.contains("where Inner"), "Dead Inner assoc should be pruned: $defineClassKt")
 
-        val testsKt = generated.entries.firstOrNull { it.key.endsWith("Tests.kt") }?.value
+        val testsKt = generated.entries.firstOrNull { it.key.endsWith("TestsInlineTests.kt") }?.value
         assertNotNull(testsKt, "Expected Tests.kt")
         // G1
         assertContains(testsKt, "base.hash(")

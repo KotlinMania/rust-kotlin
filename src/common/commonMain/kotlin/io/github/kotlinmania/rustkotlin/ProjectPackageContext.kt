@@ -695,6 +695,7 @@ public data class FileHeaderContext(
     public val crateAssocProjectingTypeAliases: Map<String, String> = emptyMap(),
     public val crateOverriddenTraitMethods: Map<String, Set<String>> = emptyMap(),
     public val crateUnitStructs: Set<String> = emptySet(),
+    public val crateOwnerDefaultTypeArgs: Map<String, List<String?>> = emptyMap(),
 ) {
     public constructor(
         portLintSourcePath: String?,
@@ -762,6 +763,7 @@ public data class FileHeaderContext(
             crateAssocProjectingTypeAliases = crateMetadata.assocProjectingTypeAliases,
             crateOverriddenTraitMethods = crateMetadata.overriddenTraitMethods,
             crateUnitStructs = crateMetadata.unitStructs,
+            crateOwnerDefaultTypeArgs = crateMetadata.ownerDefaultTypeArgs,
             crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
             crateFromImplPairs = crateMetadata.fromImplPairs,
             cratePointerTraitConstDelegations = crateMetadata.pointerTraitConstDelegations,

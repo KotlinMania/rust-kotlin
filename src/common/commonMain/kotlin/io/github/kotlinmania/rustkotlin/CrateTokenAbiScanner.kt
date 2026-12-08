@@ -440,6 +440,7 @@ internal data class CrateRawAbiMetadata(
     val assocProjectingTypeAliases: Map<String, String> = emptyMap(),
     val overriddenTraitMethods: Map<String, Set<String>> = emptyMap(),
     val unitStructs: Set<String> = emptySet(),
+    val ownerDefaultTypeArgs: Map<String, List<String?>> = emptyMap(),
 )
 
 internal data class ExternalCrateAbiMetadata(
@@ -1200,6 +1201,7 @@ private class CrateAbiSessionScanner(
             typeAliasTargetOwners = typeAliasTargetOwners.toMap(),
             assocProjectingTypeAliases = assocProjectingTypeAliases.toMap(),
             unitStructs = unitStructs.toSet(),
+            ownerDefaultTypeArgs = ownerDefaultTypeArgs.toMap(),
         )
     }
 

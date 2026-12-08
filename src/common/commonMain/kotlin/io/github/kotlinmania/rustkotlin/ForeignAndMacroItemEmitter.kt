@@ -51,6 +51,30 @@ internal fun KotlinJ2KEmitter.resolveModTestSuiteCandidateName(): String {
     return nonGenericSegs.joinToString("") { rustTypeIdentToKotlin(it) } + "Tests"
 }
 
+internal fun KotlinJ2KEmitter.isTraitDeclaredOnlyInPrivateInlineMod(traitKt: String): Boolean {
+    if (file.items.any { it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == traitKt }) {
+        return false
+    }
+    var foundInPrivateMod = false
+    for (top in file.items) {
+        if (top is Item.Mod && top.vis !is Visibility.Public && top.content is ModContent.Inline && !itemHasDocOnlyCfg(top)) {
+            val inlineItems = (top.content as ModContent.Inline).items
+            if (inlineItems.any { it is Item.Trait && !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.cleanIdent()) == traitKt }) {
+                foundInPrivateMod = true
+            }
+        }
+        if (top is Item.Use && top.vis is Visibility.Public && !itemHasDocOnlyCfg(top)) {
+            val reexported =
+                moduleUseLeaves(top).any { leaf ->
+                    val sym = (leaf.alias ?: leaf.segments.last()).removePrefix("r#")
+                    sym != "*" && rustTypeIdentToKotlin(sym) == traitKt
+                }
+            if (reexported) return false
+        }
+    }
+    return foundInPrivateMod
+}
+
 internal fun KotlinJ2KEmitter.renderItemMod(
     item: Item.Mod,
     indent: String,
@@ -100,7 +124,17 @@ internal fun KotlinJ2KEmitter.renderItemMod(
         for (sub in standaloneModItems) {
             val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
             val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures
-            val r = renderItem(sub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
+            val effectiveSub =
+                if (item.vis !is Visibility.Public &&
+                    sub is Item.Trait &&
+                    sub.vis is Visibility.Public &&
+                    isTraitDeclaredOnlyInPrivateInlineMod(rustTypeIdentToKotlin(sub.ident.cleanIdent()))
+                ) {
+                    sub.copy(vis = Visibility.Inherited)
+                } else {
+                    sub
+                }
+            val r = renderItem(effectiveSub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
             if (r.isBlank()) continue
             when {
                 sub is Item.Mod -> nestedModOutputs += r

@@ -2920,6 +2920,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
             if (rawMethod == "assume_init") {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
+                return "${ctx.recvAtom}.assumeInit()"
             }
         }
         if (rawMethod == "sum" && args.isEmpty() && ctx.typeArgs.isEmpty()) {
@@ -4260,7 +4261,8 @@ private object WriteMacroUnwrapMethodRule : MethodLoweringRule() {
 }
 
 private object MutexGuardUnwrapMethodRule : MethodLoweringRule() {
-    private val GUARD_OWNERS = wordSet("MutexGuard RwLockReadGuard RwLockWriteGuard")
+    private val GUARD_OWNERS =
+        wordSet("MutexGuard RwLockReadGuard RwLockWriteGuard ReentrantLockGuard MappedMutexGuard MappedRwLockReadGuard MappedRwLockWriteGuard")
 
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.typeArgs.isNotEmpty()) return null
@@ -5136,6 +5138,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 "$targetSimple.$method" in emitter.headerContext.externalCrateFnParamSimpleTypes ||
                                 (resolvedTargetSimple != targetSimple && "$resolvedTargetSimple.$method" in emitter.headerContext.externalCrateFnParamSimpleTypes) ||
                                 (inferredRecvOwnerSimple == "Box" && "Box" !in emitter.inspector.declaredTypeNames && rawMethod !in setOf("deref", "deref_mut", "clone", "drop")) ||
+                                (
+                                    inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                                        inferredRecvOwnerSimple !in setOf("Ref", "RefMut") &&
+                                        inferredRecvOwnerSimple !in emitter.inspector.declaredTypeNames &&
+                                        rawMethod !in setOf("deref", "deref_mut", "clone", "drop", "map", "filter_map", "split", "map_split", "leak", "clone_into")
+                                ) ||
                                 (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
                         for (implItem in sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>()) {

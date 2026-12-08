@@ -222,6 +222,52 @@ internal fun KotlinJ2KEmitter.renderSizedTypePropertyConst(
     }
 }
 
+/** Appends omitted trailing default generic type arguments from cross-file crate scan metadata. */
+internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
+    simpleBase: String,
+    existingArgs: List<String>,
+): List<String>? {
+    if (headerContext.crateOwnerDefaultTypeArgs.isEmpty()) return null
+    val defaults =
+        scopedAbiKeysForRenderedType(simpleBase).firstNotNullOfOrNull { headerContext.crateOwnerDefaultTypeArgs[it] }
+            ?: headerContext.crateOwnerDefaultTypeArgs[simpleBase]
+            ?: return null
+    if (existingArgs.size >= defaults.size) return null
+    val trailing = defaults.subList(existingArgs.size, defaults.size)
+    if (trailing.any { it.isNullOrBlank() }) return null
+    val nsPrefix = currentNamespacePrefix()
+    val allocNs = headerContext.crateNamespaces["alloc"]
+    val resolvedTrailing =
+        trailing.map { rawDef ->
+            val def = rawDef!!.trim()
+            val head = def.simpleKotlinTypeName()
+            if (head.length == 1 && head[0] in 'A'..'Z' && head !in activeTypeParamNames && head !in inspector.declaredTypeNames) {
+                return null
+            }
+            if (head == "Global" && allocNs != null && "Global" !in inspector.declaredTypeNames) {
+                bindOrQualifyResolvedCrossSymbol("$allocNs.alloc.Global")
+            } else if (head.isNotEmpty() &&
+                head[0].isUpperCase() &&
+                head !in inspector.declaredTypeNames &&
+                head !in importedSimpleNameToPkg &&
+                head !in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+                head !in activeTypeParamNames
+            ) {
+                val sub = resolveBestSubpackageForSymbol(head)
+                if (sub != null && nsPrefix != null) {
+                    val fq = if (sub.isEmpty()) "$nsPrefix.$head" else "$nsPrefix.$sub.$head"
+                    val bound = bindOrQualifyResolvedCrossSymbol(fq)
+                    if (def == head) bound else def
+                } else {
+                    def
+                }
+            } else {
+                def
+            }
+        }
+    return existingArgs + resolvedTrailing
+}
+
 /** Appends omitted trailing default generic type arguments from local AST declarations and stdlib `core`/`alloc` defaults. */
 internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
     baseName: String,
@@ -247,6 +293,7 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
         }
         return appended
     }
+    resolveCrateOwnerDefaultTypeArgs(simpleBase, existingArgs)?.let { return it }
     if (headerContext.rawAbiMode) return existingArgs
     if (simpleBase == "ControlFlow" && existingArgs.size == 1 && ("ControlFlow" !in inspector.declaredTypeNames || rawSegNames.size >= 2)) {
         return existingArgs + "Unit"

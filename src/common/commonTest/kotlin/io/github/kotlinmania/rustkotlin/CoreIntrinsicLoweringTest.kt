@@ -228,7 +228,7 @@ class CoreIntrinsicLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull as StdNonNull")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.cell.once.OnceCell")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.alloc.io.borrowedbuf.BorrowedBuf")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.borrowedbuf.BorrowedBuf")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.io.error.ErrorKind")
         assertFalse(kt.contains("core.mem.MaybeUninit"))
         assertFalse(kt.contains("core.cell.OnceCell"))
