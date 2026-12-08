@@ -10576,4 +10576,165 @@ class BTreeBatchTranslationTest {
         assertContains(opsAndSealedKt, "internal fun List<Pair<String, String>>.intoKvs()")
         assertContains(opsAndSealedKt, "Align8(\n        run {")
     }
+
+    @Test
+    fun wave61MacroMultiTokenRepetitionCfgDispatcherRefMutPostDerefPointerAbiAndScalarCharTests() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. Multi-token punct repetition separator `$(b == $sep) ||+` + byte-slice `starts_with`/`ends_with`
+        val macroAndSliceSrc =
+            """
+            macro_rules! path_separator_bytes {
+                ($(${'$'}sep:literal),+) => (
+                    pub const fn is_sep_byte(b: u8) -> bool {
+                        $(b == ${'$'}sep) ||+
+                    }
+                )
+            }
+            path_separator_bytes!(b'\\', b'/');
+            pub fn has_double_slash(path_os: &[u8]) -> bool {
+                path_os.starts_with(b"//") && path_os.ends_with(b"/")
+            }
+            """.trimIndent()
+        val macroAndSliceKt =
+            renderSingleKotlinFile(
+                macroAndSliceSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.sys.path.unix",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(macroAndSliceKt, "public fun isSepByte(b: UByte): Boolean = b == 92u.toUByte() || b == 47u.toUByte()")
+        assertContains(macroAndSliceKt, "import $coreNs.slice.startsWith")
+        assertContains(macroAndSliceKt, "import $coreNs.slice.endsWith")
+        assertContains(macroAndSliceKt, "\"//\".encodeToByteArray().map { it.toUByte() }")
+
+        // 2. RefMut `.value` auto-deref on chained `this.inner.borrowMut().write(buf)` + BufRead<StdinLock>
+        val stdioSrc =
+            """
+            use core::cell::RefCell;
+            use alloc::io::{BufRead, Read};
+            use crate::sync::ReentrantLockGuard;
+            pub struct LineWriter<W>(W);
+            impl<W> LineWriter<W> {
+                pub fn write(&mut self, buf: &[u8]) -> usize { buf.len() }
+            }
+            pub struct StdoutLock {
+                inner: ReentrantLockGuard<RefCell<LineWriter<i32>>>,
+            }
+            impl StdoutLock {
+                pub fn write_bytes(&mut self, buf: &[u8]) -> usize {
+                    self.inner.borrow_mut().write(buf)
+                }
+            }
+            pub struct StdinLock;
+            impl Read for StdinLock {}
+            impl BufRead for StdinLock {}
+            """.trimIndent()
+        val stdioKt =
+            renderSingleKotlinFile(
+                stdioSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.io.stdio",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(stdioKt, "this.inner.deref().borrowMut().value.write(buf)")
+        assertContains(stdioKt, ": Read<StdinLock>, BufRead<StdinLock>")
+
+        // 3. Associated `File::open(&path, opts)` must NOT inherit `extern "C" fn open(*const c_char, i32)` pointer ABI
+        val fsFiles =
+            listOf(
+                "libc_ext.rs" to
+                    """
+                    extern "C" {
+                        pub fn open(path: *const i8, oflag: i32) -> i32;
+                    }
+                    """.trimIndent(),
+                "fs_common.rs" to
+                    """
+                    pub struct Path;
+                    pub struct OpenOptions;
+                    pub struct File;
+                    impl File {
+                        pub fn open(path: &Path, opts: &OpenOptions) -> File { File }
+                    }
+                    pub fn open_it(p: &Path, opts: &OpenOptions) -> File {
+                        File::open(p, opts)
+                    }
+                    """.trimIndent(),
+            )
+        val fsMeta = buildCrateRawAbiMetadataFromSources(fsFiles, splitModuleRoots = true)
+        val fsCommonKt =
+            renderSingleKotlinFile(
+                fsFiles[1].second,
+                FileHeaderContext(
+                    packageName = "$stdNs.sys.fs.common",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(fsMeta),
+            ).text
+        assertContains(fsCommonKt, "File.open(p, opts)")
+        assertFalse("NonNull.from" in fsCommonKt, fsCommonKt)
+
+        // 4. Same-file enum default generic type parameter (`enum Scheme2<T = Box<ByteStr>>`)
+        val schemeSrc =
+            """
+            pub struct ByteStr;
+            pub struct Scheme {
+                pub inner: Scheme2,
+            }
+            pub enum Scheme2<T = Box<ByteStr>> {
+                None,
+                Other(T),
+            }
+            """.trimIndent()
+        val schemeKt =
+            renderSingleKotlinFile(
+                schemeSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.http.uri.scheme",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.http",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(schemeKt, "public var inner: Scheme2<ByteStr>")
+
+        // 5. `--scalar-char` omits redundant `core.char.methods.isAscii` import when `RustChar` owns member `isAscii()`
+        val scalarCharKt =
+            renderSingleKotlinFile(
+                """
+                pub fn is_xid_start(ch: char) -> bool {
+                    ch.is_ascii()
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodeident",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodeident",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    scalarChar = true,
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(scalarCharKt, "ch.isAscii()")
+        assertFalse("import $coreNs.char.methods.isAscii" in scalarCharKt, scalarCharKt)
+    }
 }

@@ -2138,6 +2138,7 @@ private fun executeTranslate(
                 crateFnParamPointerKinds = crateMetadata.fnParamPointerKinds,
                 crateFnParamSimpleTypes = crateMetadata.fnParamSimpleTypes,
                 crateTraitDefaultlessAssocTypes = crateMetadata.traitDefaultlessAssocTypes,
+                crateOwnerDefaultTypeArgs = crateMetadata.ownerDefaultTypeArgs,
                 crateTraitResultMethods = crateMetadata.traitResultMethods,
                 crateSelfParameterizedTraits = crateMetadata.selfParameterizedTraits,
                 crateTraitSupertraits = crateMetadata.traitSupertraits,

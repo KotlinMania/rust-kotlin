@@ -1220,6 +1220,13 @@ private class KotlinFileImportSynthesizer(
             }
         }
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
+            if (headerContext.scalarChar &&
+                symPkg == "$activeCoreNs.char.methods" &&
+                symSimple in setOf("lenUtf8", "encodeUtf8", "isAscii") &&
+                !bodyTokens.hasUnqualifiedIdent("Char")
+            ) {
+                continue
+            }
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
             val isCharExtensionMethod =
                 symPkg == "$activeCoreNs.char.methods" ||

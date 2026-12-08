@@ -460,7 +460,7 @@ private class MethodCallLoweringContext(
         (emitter.currentTypedLocals[initialReceiver] ?: emitter.inferExprRenderedType(effectiveReceiverExpr, selfTypeName))?.trim()
     private val mutablePlacePointee = mutablePlaceValueType(initialReceiverType)
     private val initialRecvTyForAsRef = mutablePlacePointee ?: initialReceiverType
-    private val ownedStringGuardPointee =
+    val ownedStringGuardPointee =
         refCellGuardPointeeType(initialRecvTyForAsRef)?.takeIf {
             rawMethod !in setOf("deref", "deref_mut") && emitter.isRenderedRustOwnedString(it)
         }
@@ -1176,10 +1176,20 @@ private class MethodCallLoweringContext(
                                     emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
                                 }
                             } else {
+                                val effectiveParseTarget =
+                                    concreteParseTarget
+                                        ?: if (cleanMethod in setOf("starts_with", "ends_with") &&
+                                            argIdx == 0 &&
+                                            localOrInferredRecvTy?.removeSuffix("?")?.trim() in setOf("List<UByte>", "MutableList<UByte>")
+                                        ) {
+                                            "List<UByte>"
+                                        } else {
+                                            null
+                                        }
                                 val prevParseTarget = emitter.currentExpectedParseTargetType
                                 try {
-                                    if (concreteParseTarget != null) {
-                                        emitter.currentExpectedParseTargetType = concreteParseTarget
+                                    if (effectiveParseTarget != null) {
+                                        emitter.currentExpectedParseTargetType = effectiveParseTarget
                                     }
                                     if (argNumericKind != null) {
                                         emitter.renderTypedNumericInitializer(argExpr, argNumericKind, indent, selfTypeName)
@@ -3436,6 +3446,18 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             val ktMethod = if (rawMethod == "ends_with") "endsWith" else "startsWith"
             return "${ctx.recvAtom}.asStr().$ktMethod(${args[0]})"
         }
+        val recvSliceClean = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+        if (noTypeArgs &&
+            rawMethod in setOf("ends_with", "starts_with") &&
+            args.size == 1 &&
+            recvSliceClean != null &&
+            (recvSliceClean.startsWith("List<") || recvSliceClean.startsWith("MutableList<"))
+        ) {
+            val ktMethod = if (rawMethod == "ends_with") "endsWith" else "startsWith"
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.$ktMethod")
+            return "${ctx.recvAtom}.$ktMethod(${args[0]})"
+        }
         if (rawMethod == "is" && args.isEmpty() && ctx.expr.turbofish != null &&
             "Any" !in emitter.inspector.declaredTraitsByName &&
             "Error" !in emitter.inspector.declaredTraitsByName
@@ -5069,7 +5091,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             val manuallyDropped = emitter.rustManuallyDropPayload(recvFullTy) != null
             val manuallyDropOwnMethod = manuallyDropped && rawMethod in setOf("deref", "deref_mut", "clone")
             val derefTarget =
-                if (!directReceiverMethod && !manuallyDropOwnMethod && inferredRecvOwnerSimple != null) {
+                if (ownedStringGuardPointee == null && !directReceiverMethod && !manuallyDropOwnMethod && inferredRecvOwnerSimple != null) {
                     recvFullTy?.let { emitter.resolveDirectDerefTarget(it) }?.removeSuffix("?")?.trim()
                 } else {
                     null
@@ -5098,10 +5120,13 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 } else {
                     false
                 }
+            var derefMatchedTargetSimple: String? = null
+            val derefHopAccessors = mutableListOf<String>()
             val derefConcreteHops: Int =
                 if (!derefTraitHasMethod && derefTarget != null && derefTp == null) {
                     var matchedHops = 0
                     var curTy: String? = derefTarget
+                    var prevOwnerSimple: String? = inferredRecvOwnerSimple
                     val visitedTargets = hashSetOf<String>()
                     if (inferredRecvOwnerSimple != null) visitedTargets += inferredRecvOwnerSimple
                     for (hop in 1..4) {
@@ -5110,6 +5135,13 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         val targetSimple = targetOwner.simpleKotlinTypeName()
                         val resolvedTargetSimple = emitter.resolveTypeAliasOwnerName(targetSimple)
                         if (targetOwner.isEmpty() || !visitedTargets.add(hopTy)) break
+                        val hopAccessor =
+                            if (prevOwnerSimple in setOf("Ref", "RefMut") && prevOwnerSimple !in emitter.inspector.declaredTypeNames) {
+                                ".value"
+                            } else {
+                                ".deref()"
+                            }
+                        derefHopAccessors += hopAccessor
                         val hasDirectTargetMethod =
                             method in emitter.inspector.instanceMethodsByType[targetOwner].orEmpty() ||
                                 method in emitter.inspector.instanceMethodsByType[targetSimple].orEmpty() ||
@@ -5140,9 +5172,8 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 (inferredRecvOwnerSimple == "Box" && "Box" !in emitter.inspector.declaredTypeNames && rawMethod !in setOf("deref", "deref_mut", "clone", "drop")) ||
                                 (
                                     inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
-                                        inferredRecvOwnerSimple !in setOf("Ref", "RefMut") &&
                                         inferredRecvOwnerSimple !in emitter.inspector.declaredTypeNames &&
-                                        rawMethod !in setOf("deref", "deref_mut", "clone", "drop", "map", "filter_map", "split", "map_split", "leak", "clone_into")
+                                        rawMethod !in setOf("deref", "deref_mut", "clone", "drop", "map", "filter_map", "split", "map_split", "leak", "clone_into", "value")
                                 ) ||
                                 (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
@@ -5187,13 +5218,21 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                             }
                         if (hasDirectTargetMethod || hasTraitMethod) {
                             matchedHops = hop
+                            derefMatchedTargetSimple = targetSimple
                             break
                         }
+                        prevOwnerSimple = targetSimple
                         curTy = emitter.resolveDirectDerefTarget(hopTy)?.removeSuffix("?")?.trim()
                     }
                     matchedHops
                 } else {
                     0
+                }
+            val defaultSingleDerefAccessor =
+                if (inferredRecvOwnerSimple in setOf("Ref", "RefMut") && inferredRecvOwnerSimple !in emitter.inspector.declaredTypeNames) {
+                    ".value"
+                } else {
+                    ".deref()"
                 }
             val derefConcreteHasMethod = derefConcreteHops > 0
             val derefSliceOrStringProp =
@@ -5202,11 +5241,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     val isSliceLike = targetOwner in setOf("List", "MutableList") || derefTarget in PRIMITIVE_ARRAY_TYPES
                     when {
                         targetOwner == "String" && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
-                            "$receiver.deref().length"
+                            "$receiver$defaultSingleDerefAccessor.length"
                         isSliceLike && rawMethod == "len" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
-                            "$receiver.deref().size"
+                            "$receiver$defaultSingleDerefAccessor.size"
                         (isSliceLike || targetOwner == "String") && rawMethod == "is_empty" && valueArgs.isEmpty() && typeArgs.isEmpty() ->
-                            "$receiver.deref().isEmpty()"
+                            "$receiver$defaultSingleDerefAccessor.isEmpty()"
                         else -> null
                     }
                 } else {
@@ -5231,34 +5270,34 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     when {
                         targetHead == "Vec" && "Vec" !in emitter.inspector.declaredTypeNames ->
                             when {
-                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().push($args)"
-                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
-                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().pop()"
-                                rawMethod == "len" && valueArgs.isEmpty() -> "$receiver.deref().len()"
-                                rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver.deref().isEmpty()"
-                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().extend($args)"
-                                rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver.deref().extendFromSlice($args)"
-                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retain($args)"
-                                rawMethod == "resize" && valueArgs.size == 2 -> "$receiver.deref().resize($args)"
-                                rawMethod == "truncate" && valueArgs.size == 1 -> "$receiver.deref().truncate($args)"
-                                rawMethod == "reserve" && valueArgs.size == 1 -> "$receiver.deref().reserve($args)"
-                                rawMethod == "insert" && valueArgs.size == 2 -> "$receiver.deref().insert($args)"
-                                rawMethod == "remove" && valueArgs.size == 1 -> "$receiver.deref().remove($args)"
-                                rawMethod == "swap_remove" && valueArgs.size == 1 -> "$receiver.deref().swapRemove($args)"
-                                rawMethod == "as_slice" && valueArgs.isEmpty() -> "$receiver.deref().asSlice()"
-                                rawMethod in setOf("first", "first_mut") && valueArgs.isEmpty() -> "$receiver.deref().first()"
-                                rawMethod in setOf("last", "last_mut") && valueArgs.isEmpty() -> "$receiver.deref().last()"
-                                rawMethod in setOf("get", "get_mut") && valueArgs.size == 1 -> "$receiver.deref().getChecked($args)"
-                                rawMethod == "clone" && valueArgs.isEmpty() -> "$receiver.deref().clone()"
+                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.push($args)"
+                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.clear()"
+                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.pop()"
+                                rawMethod == "len" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.len()"
+                                rawMethod == "is_empty" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.isEmpty()"
+                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extend($args)"
+                                rawMethod == "extend_from_slice" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.extendFromSlice($args)"
+                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.retain($args)"
+                                rawMethod == "resize" && valueArgs.size == 2 -> "$receiver$defaultSingleDerefAccessor.resize($args)"
+                                rawMethod == "truncate" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.truncate($args)"
+                                rawMethod == "reserve" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.reserve($args)"
+                                rawMethod == "insert" && valueArgs.size == 2 -> "$receiver$defaultSingleDerefAccessor.insert($args)"
+                                rawMethod == "remove" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.remove($args)"
+                                rawMethod == "swap_remove" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.swapRemove($args)"
+                                rawMethod == "as_slice" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.asSlice()"
+                                rawMethod in setOf("first", "first_mut") && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.first()"
+                                rawMethod in setOf("last", "last_mut") && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.last()"
+                                rawMethod in setOf("get", "get_mut") && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.getChecked($args)"
+                                rawMethod == "clone" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.clone()"
                                 else -> null
                             }
                         targetHead == "MutableList" ->
                             when {
-                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver.deref().add($args)"
-                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver.deref().clear()"
-                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver.deref().removeLastOrNull()"
-                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver.deref().addAll($args)"
-                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver.deref().retainAll($args)"
+                                rawMethod == "push" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.add($args)"
+                                rawMethod == "clear" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.clear()"
+                                rawMethod == "pop" && valueArgs.isEmpty() -> "$receiver$defaultSingleDerefAccessor.removeLastOrNull()"
+                                rawMethod == "extend" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.addAll($args)"
+                                rawMethod == "retain" && valueArgs.size == 1 -> "$receiver$defaultSingleDerefAccessor.retainAll($args)"
                                 else -> null
                             }
                         else -> null
@@ -5302,11 +5341,24 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     }
                     else -> typeArgs
                 }
-            val derefSuffix = if (derefConcreteHops > 0) ".deref()".repeat(derefConcreteHops) else ".deref()"
+            val derefSuffix =
+                if (derefConcreteHops > 0 && derefHopAccessors.size >= derefConcreteHops) {
+                    derefHopAccessors.take(derefConcreteHops).joinToString("")
+                } else if (derefConcreteHops > 0) {
+                    ".deref()".repeat(derefConcreteHops)
+                } else {
+                    defaultSingleDerefAccessor
+                }
             when {
                 derefSliceOrStringProp != null -> derefSliceOrStringProp
                 derefMutableListMethod != null -> derefMutableListMethod
-                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> "$receiver$derefSuffix.$method$effectiveTypeArgs($args)"
+                derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> {
+                    val postDerefTarget = derefMatchedTargetSimple ?: derefTarget?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    if (!postDerefTarget.isNullOrEmpty() && postDerefTarget != inferredRecvOwnerSimple) {
+                        emitter.registerCompanionExtensionImportIfNeeded("$postDerefTarget.$method")
+                    }
+                    "$receiver$derefSuffix.$method$effectiveTypeArgs($args)"
+                }
                 else -> {
                     val enclTrait = emitter.currentEnclosingTraitDecl
                     val enclName = enclTrait?.ident?.toString()?.let(::rustTypeIdentToKotlin)

@@ -1389,6 +1389,14 @@ internal class CallLoweringContext(
                 return pointerKinds[arityKey] ?: pointerKinds[qualified]?.takeIf { it.size == rawArgs.size }
             }
         }
+        if (ownerHead.isNotEmpty() && ownerHead[0].isUpperCase()) {
+            val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+            if (isExternalCalleePkg) return null
+            val ownerScopedKeys = calleeLookupKeys.filter { key -> ".$ownerHead." in key || key.startsWith("$ownerHead.") }
+            return ownerScopedKeys.firstNotNullOfOrNull { k ->
+                pointerKinds["$k#${rawArgs.size}"] ?: pointerKinds[k]?.takeIf { it.size == rawArgs.size }
+            }
+        }
         return resolveCalleeParamList(plainCalleeBase, pointerKinds)
     }
 
@@ -1854,7 +1862,24 @@ internal class CallLoweringContext(
                     subslicePostStmts += subsliceSpec.third
                     return@mapIndexed subsliceSpec.second
                 }
-                val expectedPointerKind = calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                val knownNonPointerAstParam =
+                    calleeTypedInputs?.getOrNull(argIdx)?.patType?.ty?.let { paramTy ->
+                        val unwrappedParam = unwrapSynType(paramTy)
+                        unwrappedParam !is SynType.Ptr &&
+                            emitter
+                                .renderType(paramTy, selfTypeName)
+                                .trim()
+                                .removeSuffix("?")
+                                .headKotlinTypePath()
+                                .simpleKotlinTypeName() !in
+                            setOf("ConstPtr", "MutPtr", "NonNull")
+                    } == true
+                val expectedPointerKind =
+                    if (knownNonPointerAstParam) {
+                        null
+                    } else {
+                        calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                    }
                 val expectedParamSimpleType = calleeParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                 val qselfParamNumericKind =
                     if (qselfNumericKind != null) {

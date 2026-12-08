@@ -745,6 +745,55 @@ internal class MacroRulesCollector(
     }
 }
 
+private val MULTI_CHAR_RUST_PUNCT_3: Set<String> = setOf("...", "..=", "<<=", ">>=")
+private val MULTI_CHAR_RUST_PUNCT_2: Set<String> =
+    setOf("&&", "||", "::", "->", "=>", "..", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<-")
+
+private fun matchRepetitionSeparatorAndOp(
+    trees: List<TokenTree>,
+    startIdx: Int,
+): Triple<List<TokenTree>, Char, Int>? {
+    val p0 = (trees.getOrNull(startIdx) as? TokenTree.Punct)?.value?.asChar()
+    if (p0 == '*' || p0 == '+' || p0 == '?') {
+        return Triple(emptyList(), p0, 1)
+    }
+    val t0 = trees.getOrNull(startIdx)
+    val t1 = trees.getOrNull(startIdx + 1)
+    val t2 = trees.getOrNull(startIdx + 2)
+    val t3 = trees.getOrNull(startIdx + 3)
+    if (t0 is TokenTree.Punct &&
+        t0.value.spacing() == Spacing.Joint &&
+        t1 is TokenTree.Punct &&
+        t1.value.spacing() == Spacing.Joint &&
+        t2 is TokenTree.Punct &&
+        t3 is TokenTree.Punct &&
+        (t3.value.asChar() == '*' || t3.value.asChar() == '+')
+    ) {
+        val s3 = "${t0.value.asChar()}${t1.value.asChar()}${t2.value.asChar()}"
+        if (s3 in MULTI_CHAR_RUST_PUNCT_3) {
+            return Triple(listOf(t0, t1, t2), t3.value.asChar(), 4)
+        }
+    }
+    if (t0 is TokenTree.Punct &&
+        t0.value.spacing() == Spacing.Joint &&
+        t1 is TokenTree.Punct &&
+        t2 is TokenTree.Punct &&
+        (t2.value.asChar() == '*' || t2.value.asChar() == '+')
+    ) {
+        val s2 = "${t0.value.asChar()}${t1.value.asChar()}"
+        if (s2 in MULTI_CHAR_RUST_PUNCT_2) {
+            return Triple(listOf(t0, t1), t2.value.asChar(), 3)
+        }
+    }
+    if ((t0 is TokenTree.Punct || t0 is TokenTree.Ident) &&
+        t1 is TokenTree.Punct &&
+        (t1.value.asChar() == '*' || t1.value.asChar() == '+')
+    ) {
+        return Triple(listOf(t0), t1.value.asChar(), 2)
+    }
+    return null
+}
+
 private class MacroPatternTokenParser(
     trees: List<TokenTree>,
 ) : RustTokenCursor(trees) {
@@ -795,29 +844,31 @@ private class MacroPatternTokenParser(
                 if (repGroup != null) {
                     val innerPat = MacroPatternTokenParser(repGroup.stream().toList()).parsePattern()
                     i += 2
-                    var sep: MacroPat.LiteralToken? = null
-                    var op = '*'
-                    val p1 = punctCharAt(i)
-                    if (p1 == '*' || p1 == '+' || p1 == '?') {
-                        op = p1
-                        i++
-                    } else {
-                        val p2 = punctCharAt(i + 1)
-                        if (p2 == '*' || p2 == '+') {
-                            when (val sepToken = trees.getOrNull(i)) {
-                                is TokenTree.Punct -> {
-                                    sep = MacroPat.LiteralToken(sepToken.value.asChar().toString(), isPunct = true)
-                                    op = p2
-                                    i += 2
-                                }
-                                is TokenTree.Ident -> {
-                                    sep = MacroPat.LiteralToken(sepToken.value.toString(), isPunct = false)
-                                    op = p2
-                                    i += 2
-                                }
-                                else -> {}
+                    val parsedRep = matchRepetitionSeparatorAndOp(trees, i)
+                    val sep: MacroPat.LiteralToken?
+                    val op: Char
+                    if (parsedRep != null) {
+                        val (sepTokens, repOp, consumed) = parsedRep
+                        sep =
+                            when {
+                                sepTokens.isEmpty() -> null
+                                sepTokens.size == 1 ->
+                                    when (val sepToken = sepTokens.single()) {
+                                        is TokenTree.Punct -> MacroPat.LiteralToken(sepToken.value.asChar().toString(), isPunct = true)
+                                        is TokenTree.Ident -> MacroPat.LiteralToken(sepToken.value.toString(), isPunct = false)
+                                        else -> null
+                                    }
+                                else ->
+                                    MacroPat.LiteralToken(
+                                        sepTokens.joinToString("") { (it as TokenTree.Punct).value.asChar().toString() },
+                                        isPunct = true,
+                                    )
                             }
-                        }
+                        op = repOp
+                        i += consumed
+                    } else {
+                        sep = null
+                        op = '*'
                     }
                     out.add(MacroPat.Repetition(innerPat, sep, op))
                     continue
@@ -1763,8 +1814,19 @@ private class MacroFragmentTokenCursor(
                     }
                     var iterStart = curIdx
                     if (count > 0 && pat.sep != null) {
-                        if (!MacroPat.tokenMatchesLiteral(trees[iterStart], pat.sep)) break
-                        iterStart++
+                        val sepLen = if (pat.sep.isPunct && pat.sep.text.length > 1) pat.sep.text.length else 1
+                        if (sepLen == 1) {
+                            if (!MacroPat.tokenMatchesLiteral(trees[iterStart], pat.sep)) break
+                        } else {
+                            if (iterStart + sepLen > size) break
+                            val matchedMulti =
+                                (0 until sepLen).all { k ->
+                                    val tk = trees[iterStart + k] as? TokenTree.Punct ?: return@all false
+                                    tk.value.asChar() == pat.sep.text[k] && (k == sepLen - 1 || tk.value.spacing() == Spacing.Joint)
+                                }
+                            if (!matchedMulti) break
+                        }
+                        iterStart += sepLen
                         if (iterStart >= size) break
                     }
                     val childEnv = MacroMatchEnv()
@@ -2202,8 +2264,9 @@ private class MacroTemplateTokenCursor(
                 }
                 val parenGrp = groupAt(i + 1, Delimiter.Parenthesis)
                 if (parenGrp != null) {
-                    val adv = repetitionHeaderAdvance(i)
-                    val sepToken = if (adv == 4) trees[i + 2] else null
+                    val repSpec = matchRepetitionSeparatorAndOp(trees, i + 2)
+                    val adv = if (repSpec != null) 2 + repSpec.third else 2
+                    val sepTokens = repSpec?.first.orEmpty()
                     val innerTrees = parenGrp.stream().toList()
                     val innerCursor = MacroTemplateTokenCursor(innerTrees, definingCrate)
                     var matchedGroup: RepetitionGroup? = null
@@ -2223,8 +2286,14 @@ private class MacroTemplateTokenCursor(
                         }
                     val nextLenStack = repLenStack + targetIterations.size
                     for ((repIdx, childEnv) in targetIterations.withIndex()) {
-                        if (repIdx > 0 && sepToken != null) {
-                            out.add(sepToken)
+                        if (repIdx > 0 && sepTokens.isNotEmpty()) {
+                            for ((sepIdx, st) in sepTokens.withIndex()) {
+                                if (sepIdx == sepTokens.lastIndex && st is TokenTree.Punct && st.value.spacing() == Spacing.Joint) {
+                                    out.add(RustTokenCursor.punctTree(st.value.asChar(), Spacing.Alone))
+                                } else {
+                                    out.add(st)
+                                }
+                            }
                         }
                         val mergedEnv = mergeRepetitionIterationEnv(env, childEnv, matchedGroup)
                         val innerSub =
@@ -2292,14 +2361,8 @@ private class MacroTemplateTokenCursor(
     }
 
     private fun repetitionHeaderAdvance(dollarIdx: Int): Int {
-        val c1 = punctCharAt(dollarIdx + 2)
-        if (c1 == '*' || c1 == '+' || c1 == '?') return 3
-        val t1 = trees.getOrNull(dollarIdx + 2)
-        val c2 = punctCharAt(dollarIdx + 3)
-        if ((t1 is TokenTree.Punct || t1 is TokenTree.Ident) && (c2 == '*' || c2 == '+')) {
-            return 4
-        }
-        return 2
+        val repSpec = matchRepetitionSeparatorAndOp(trees, dollarIdx + 2)
+        return if (repSpec != null) 2 + repSpec.third else 2
     }
 
     private fun extractIgnoredMetavarName(): String? {

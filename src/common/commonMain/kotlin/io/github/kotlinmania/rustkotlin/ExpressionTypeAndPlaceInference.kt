@@ -3156,27 +3156,44 @@ private class ExprTypeInferenceEngine(
                                         .singleOrNull()
                                         ?.trim()
                                         ?.takeIf { it.isNotEmpty() && it != "*" }
+                                val effectiveParsed =
+                                    if (recvHead in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
+                                        recvHead !in inspector.declaredTypeNames &&
+                                        singleArg != null
+                                    ) {
+                                        singleArg.asKotlinRenderedType() ?: parsedRecv
+                                    } else {
+                                        parsedRecv
+                                    }
+                                val effHead = effectiveParsed.headPath.simpleKotlinTypeName()
+                                val effSingleArg =
+                                    effectiveParsed.typeArgs
+                                        .singleOrNull()
+                                        ?.trim()
+                                        ?.takeIf { it.isNotEmpty() && it != "*" }
                                 when {
-                                    rawMethod == "get" && recvHead in setOf("SyncUnsafeCell", "UnsafeCell") && singleArg != null ->
-                                        registerCorePtrType(isMut = true, pointee = singleArg)
-                                    rawMethod == "as_ptr" && recvHead in setOf("Cell", "RefCell") && singleArg != null ->
-                                        "kotlin.reflect.KMutableProperty0<$singleArg>"
+                                    rawMethod == "get" && effHead in setOf("SyncUnsafeCell", "UnsafeCell") && effSingleArg != null ->
+                                        registerCorePtrType(isMut = true, pointee = effSingleArg)
+                                    rawMethod == "as_ptr" && effHead in setOf("Cell", "RefCell") && effSingleArg != null ->
+                                        "kotlin.reflect.KMutableProperty0<$effSingleArg>"
                                     rawMethod in setOf("read", "read_unaligned", "read_volatile") ->
-                                        rawPointerPointeeType(parsedRecv.nonNullText)
+                                        rawPointerPointeeType(effectiveParsed.nonNullText)
                                             ?.trim()
                                             ?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }
-                                    rawMethod == "lock" && recvHead == "Mutex" && singleArg != null ->
-                                        "MutexGuard<$singleArg>"
-                                    rawMethod in setOf("read", "try_read") && recvHead == "RwLock" && singleArg != null ->
-                                        "RwLockReadGuard<$singleArg>"
-                                    rawMethod in setOf("write", "try_write") && recvHead == "RwLock" && singleArg != null ->
-                                        "RwLockWriteGuard<$singleArg>"
-                                    rawMethod == "borrow" && recvHead == "RefCell" && singleArg != null ->
-                                        "Ref<$singleArg>"
-                                    rawMethod == "borrow_mut" && recvHead == "RefCell" && singleArg != null ->
-                                        "RefMut<$singleArg>"
-                                    rawMethod in setOf("assume_init", "assume_init_read") && recvHead == "MaybeUninit" && singleArg != null ->
-                                        singleArg
+                                    rawMethod == "lock" && effHead == "Mutex" && effSingleArg != null ->
+                                        "MutexGuard<$effSingleArg>"
+                                    rawMethod == "lock" && effHead == "ReentrantLock" && effSingleArg != null ->
+                                        "ReentrantLockGuard<$effSingleArg>"
+                                    rawMethod in setOf("read", "try_read") && effHead == "RwLock" && effSingleArg != null ->
+                                        "RwLockReadGuard<$effSingleArg>"
+                                    rawMethod in setOf("write", "try_write") && effHead == "RwLock" && effSingleArg != null ->
+                                        "RwLockWriteGuard<$effSingleArg>"
+                                    rawMethod == "borrow" && effHead == "RefCell" && effSingleArg != null ->
+                                        "Ref<$effSingleArg>"
+                                    rawMethod == "borrow_mut" && effHead == "RefCell" && effSingleArg != null ->
+                                        "RefMut<$effSingleArg>"
+                                    rawMethod in setOf("assume_init", "assume_init_read") && effHead == "MaybeUninit" && effSingleArg != null ->
+                                        effSingleArg
                                     else -> null
                                 }
                             }

@@ -1010,6 +1010,12 @@ internal open class RustModulePathResolver(
         if (leaf in setOf("BorrowedBuf", "BorrowedCursor")) {
             return "$core.io.borrowedbuf.$leaf"
         }
+        if (leaf in setOf("Seek", "SeekFrom")) {
+            return "$core.io.seek.$leaf"
+        }
+        if (leaf == "Write") {
+            return "$core.io.write.Write"
+        }
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         return when (leaf) {
             "Read" -> "$allocNs.io.read.Read"
@@ -2037,6 +2043,12 @@ private class KotlinImportPathResolver(
             }
         }
         if (segs.size >= 2) {
+            val isDeclaredChildMod =
+                cleanRoot in inspector.localInlineModuleNames ||
+                    emitter.file.items.any { it is Item.Mod && it.ident.cleanIdent() == cleanRoot }
+            if (isDeclaredChildMod) {
+                return resolve(listOf("self") + segs.drop(1), boundRawAlias, isSelfImport, forceTypeLeaf)
+            }
             val targetModPkg = segs.dropLast(1).joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#")) }
             val cleanLast = segs.last().removePrefix("r#")
             val verifiedInCrateSymbols = isVerifiedCrateSubmoduleSymbol(targetModPkg, cleanLast)
@@ -2047,9 +2059,6 @@ private class KotlinImportPathResolver(
                     rootCrateKey in headerContext.crateSubpackageRawLeafNames.keys
             if (rootKnownCrateModule) {
                 return resolve(listOf("crate") + segs, boundRawAlias, isSelfImport, forceTypeLeaf)
-            }
-            if (cleanRoot in inspector.localInlineModuleNames) {
-                return resolve(listOf("self") + segs.drop(1), boundRawAlias, isSelfImport, forceTypeLeaf)
             }
         }
         return null
@@ -2446,7 +2455,7 @@ private class KotlinImportPathResolver(
             sub == "marker" && leaf == "PhantomData" -> "$coreNs.marker.PhantomData"
             sub == "thread" && leaf == "ThreadId" -> "$stdNs.thread.id.ThreadId"
             sub == "cmp" && (leaf == "min" || leaf == "max") -> "$coreNs.cmp.$leaf"
-            sub == "slice" && (leaf == "fromRef" || leaf == "fromMut") -> "$coreNs.slice.raw.$leaf"
+            sub == "slice" && leaf in setOf("fromRef", "fromMut", "fromRawParts", "fromRawPartsMut") -> "$coreNs.slice.raw.$leaf"
             sub == "ops" && leaf in setOf("Bound", "Range", "RangeBounds", "RangeFrom", "RangeFull", "RangeInclusive", "RangeTo", "RangeToInclusive") -> "$coreNs.ops.range.$leaf"
             sub == "ops" && leaf == "ControlFlow" -> "$coreNs.ops.controlflow.ControlFlow"
             sub == "any" && leaf == "TypeId" -> "$coreNs.any.TypeId"
@@ -2615,7 +2624,7 @@ private class UseItemImportEmitter(
         }
         if (segments.size != 2) return null
         val module = segments[1].removePrefix("r#")
-        if (module !in setOf("env", "error", "fmt", "io", "result", "option", "sync")) return null
+        if (module !in setOf("env", "error", "fmt", "io", "result", "option", "slice", "sync")) return null
         // These module names can also occur as function leaves elsewhere in the crate index.
         return when (module) {
             "env" -> namespace?.takeIf { it == std }?.let { "$it.env" }
@@ -2623,6 +2632,7 @@ private class UseItemImportEmitter(
             "error" -> namespace?.takeIf { it == std || it == core }?.let { "$it.error" }
             "result" -> namespace?.takeIf { it == std || it == core }?.let { "$core.result" }
             "option" -> namespace?.takeIf { it == std || it == core }?.let { "$core.option" }
+            "slice" -> namespace?.takeIf { it == std || it == core }?.let { "$core.slice" }
             "sync" -> namespace?.takeIf { it == std || it == core }?.let { "$it.sync" }
             else -> namespace?.takeIf { it == std || it == core || it == alloc }?.let { "$it.fmt" }
         }

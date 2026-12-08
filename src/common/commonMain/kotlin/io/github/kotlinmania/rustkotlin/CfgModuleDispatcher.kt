@@ -128,7 +128,10 @@ internal fun findCfgModuleDispatcher(
         file.items.filterIsInstance<Item.Macro>().singleOrNull { it.mac.path.isIdent("cfg_select") }
             ?: return null
     if (file.items.any {
-            it !== selector && it !is Item.Use && it !is Item.Fn &&
+            it !== selector &&
+                it !is Item.Use &&
+                it !is Item.Fn &&
+                !(it is Item.Macro && it.mac.path.isIdent("macro_rules")) &&
                 (it !is Item.Mod || it.content is ModContent.Inline)
         }
     ) {
@@ -136,8 +139,9 @@ internal fun findCfgModuleDispatcher(
     }
     val selectorTokens = selector.mac.tokens.toList()
     val arms = parseCfgSelectArms(selectorTokens) ?: return null
-    if (arms.size < 2 || arms.last().predicateTokens != null) return null
-    if (arms.dropLast(1).any { arm -> !isPlatformCfgPredicate(arm.predicateTokens.orEmpty()) }) return null
+    if (arms.size < 2) return null
+    val nonWildcardArms = if (arms.last().predicateTokens == null) arms.dropLast(1) else arms
+    if (nonWildcardArms.any { arm -> !isPlatformCfgPredicate(arm.predicateTokens.orEmpty()) }) return null
 
     val modulePath =
         moduleRelativePath
@@ -537,7 +541,9 @@ private class DispatcherTypeSources(
                             val isPublic =
                                 when {
                                     impl.traitPath == null && member.vis !is Visibility.Inherited -> member.vis is Visibility.Public
-                                    iteratorImpl && member.sig.cleanFnName() == "next" -> true
+                                    iteratorImpl &&
+                                        member.sig.cleanFnName() in
+                                        setOf("next", "size_hint", "advance_by", "try_fold", "next_chunk", "next_back", "len") -> true
                                     else -> return@mapNotNull null
                                 }
                             val method = member.copy(sig = signatureImports.qualify(member.sig, shadowed, qualifyImportedTypes = true))
@@ -579,7 +585,16 @@ private class DispatcherTypeSources(
     private fun loadModule(path: List<String>): File? {
         val pathText = path.joinToString("/")
         val source = if (path.isEmpty()) readModuleSource("lib.rs") else readModuleSource("$pathText.rs") ?: readModuleSource("$pathText/mod.rs")
-        return source?.let { expandFileMacroRules(recognizeRust(it).file).file }
+        if (source == null) return null
+        val ancestorMacroSources =
+            buildList {
+                readModuleSource("lib.rs")?.takeIf { "macro_rules" in it || "macro " in it }?.let(::add)
+                for (depth in 1 until path.size) {
+                    val modRel = "${path.take(depth).joinToString("/")}/mod.rs"
+                    readModuleSource(modRel)?.takeIf { "macro_rules" in it || "macro " in it }?.let(::add)
+                }
+            }
+        return expandFileMacroRules(recognizeRust(source).file, crateMacroSources = ancestorMacroSources).file
     }
 }
 
@@ -614,14 +629,17 @@ private fun Signature.dispatcherSignatureKey(): DispatcherSignatureKey =
 
 private fun Item.Impl.usesStdlibIterator(activeItems: List<Item>): Boolean {
     val trait = traitPath?.path?.cleanIdentStrings() ?: return false
-    if (trait == listOf("core", "iter", "Iterator") || trait == listOf("std", "iter", "Iterator")) return true
-    if (trait != listOf("Iterator") || activeItems.filterIsInstance<Item.Trait>().any { it.ident.cleanIdent() == "Iterator" }) return false
+    val stdlibIterTraits = setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator")
+    val last = trait.lastOrNull() ?: return false
+    if (last !in stdlibIterTraits) return false
+    if (trait.size == 3 && (trait[0] == "core" || trait[0] == "std") && trait[1] == "iter") return true
+    if (trait.size != 1 || activeItems.filterIsInstance<Item.Trait>().any { it.ident.cleanIdent() == last }) return false
     val imported =
         activeItems
             .filterIsInstance<Item.Use>()
             .flatMap(::moduleUseLeaves)
-            .filter { (it.alias ?: it.segments.last()) == "Iterator" }
-    return imported.all { it.segments == listOf("core", "iter", "Iterator") || it.segments == listOf("std", "iter", "Iterator") }
+            .filter { (it.alias ?: it.segments.last()) == last }
+    return imported.all { it.segments == listOf("core", "iter", last) || it.segments == listOf("std", "iter", last) }
 }
 
 private fun resolveDispatcherTypePath(module: List<String>, path: List<String>): List<String>? {

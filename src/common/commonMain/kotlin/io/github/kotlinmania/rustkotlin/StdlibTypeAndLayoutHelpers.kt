@@ -259,6 +259,7 @@ internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
                     val bound = bindOrQualifyResolvedCrossSymbol(fq)
                     if (def == head) bound else def
                 } else {
+                    tryRegisterExternalStdSymbolImport(head)
                     def
                 }
             } else {

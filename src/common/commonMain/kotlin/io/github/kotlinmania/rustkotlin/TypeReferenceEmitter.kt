@@ -1154,6 +1154,14 @@ internal class TypePathLoweringContext(
             }
         // A lexical import from another crate wins over an unqualified name in this crate's index.
         if (explicitBoundPkg != null && explicitBoundPkg != nsPrefix && !explicitBoundPkg.startsWith("$nsPrefix.")) return
+        val existingImportedPkg = emitter.importedSimpleNameToPkg[ktBaseIdent]
+        if (rawSegments.size == 1 &&
+            existingImportedPkg != null &&
+            existingImportedPkg != nsPrefix &&
+            !existingImportedPkg.startsWith("$nsPrefix.")
+        ) {
+            return
+        }
         val targetPkg =
             explicitBoundPkg ?: run {
                 val bestSubpkg =
@@ -1197,10 +1205,34 @@ internal class TypePathLoweringContext(
                     return "$mappedBase<$opsDefaultRhs>"
             }
         }
+        val sameFileOwnerDefaults =
+            if (traitDecl == null &&
+                declaredTypeParams.isEmpty() &&
+                ktBaseIdent != selfTypeName?.headKotlinTypePath() &&
+                ktBaseIdent in emitter.inspector.attachableGenericsByName
+            ) {
+                val ownerTypeParams =
+                    emitter.inspector.attachableGenericsByName[ktBaseIdent]
+                        ?.params
+                        ?.toList()
+                        .orEmpty()
+                        .filterIsInstance<GenericParam.TypeParam>()
+                if (ownerTypeParams.isNotEmpty() && ownerTypeParams.all { it.default != null }) {
+                    ownerTypeParams.mapNotNull { gp ->
+                        gp.default?.type?.let { emitter.renderType(it, selfTypeName = bounded ?: selfTypeName) }
+                    }
+                } else {
+                    emptyList()
+                }
+            } else {
+                emptyList()
+            }
         val defaultedParams =
             declaredTypeParams
                 .mapNotNull { gp ->
                     gp.default?.type?.let { emitter.renderType(it, selfTypeName = bounded ?: selfTypeName) }
+                }.ifEmpty {
+                    sameFileOwnerDefaults
                 }.ifEmpty {
                     if (traitDecl == null &&
                         ktBaseIdent !in emitter.activeTypeParamNames &&
