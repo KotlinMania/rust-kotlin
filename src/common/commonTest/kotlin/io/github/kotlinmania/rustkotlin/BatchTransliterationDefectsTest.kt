@@ -431,8 +431,8 @@ class BatchTransliterationDefectsTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(convertKt, "A : ConvertArgument<Inner, WritebackOnDrop>")
-        assertContains(convertKt, "B : ConvertArgument<Inner, WritebackOnDrop>")
+        assertContains(convertKt, "A : ConvertArgument<InnerA, WritebackOnDropA>")
+        assertContains(convertKt, "B : ConvertArgument<InnerB, WritebackOnDropB>")
 
         val encodeSource =
             """

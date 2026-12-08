@@ -1049,10 +1049,20 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
                         unwrappedActual is SynType.Slice -> "MutableList<${renderType(unwrappedActual.elem, selfType)}>"
                         pathIdent != null && rustTypeIdentToKotlin(pathIdent) !in activeTypeParamNames ->
                             renderType(unwrappedActual, selfType)
-                        else -> parameter.associated
+                        else -> {
+                            val actualOwnerKt = pathIdent?.let(::rustTypeIdentToKotlin)
+                            resolveLiftedAssocParamName(actualOwnerKt, parameter.associated) ?: parameter.associated
+                        }
                     }
                 }
-                else -> parameter.associated
+                else -> {
+                    val actualOwnerKt =
+                        actual
+                            ?.let(::unwrapSynType)
+                            ?.let(::singleUnqualifiedPathIdent)
+                            ?.let(::rustTypeIdentToKotlin)
+                    resolveLiftedAssocParamName(actualOwnerKt, parameter.associated) ?: parameter.associated
+                }
             }
         }
     } finally {

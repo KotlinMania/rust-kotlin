@@ -219,6 +219,9 @@ internal fun KotlinJ2KEmitter.isImplicitStdlibSupertraitPath(path: Path): Boolea
             return true
         }
     }
+    if (ktTrait in FMT_TRAIT_NAMES && ktTrait !in inspector.declaredTypeNames) {
+        return true
+    }
     if (ktTrait in RUST_STD_IMPLICIT_SUPERTRAITS && ktTrait !in inspector.declaredTypeNames && !hasCrateDeclaredTrait(ktTrait)) {
         return true
     }

@@ -214,6 +214,7 @@ internal class KotlinJ2KEmitter(
     internal var currentImplAssocTypes: Map<String, SynType> = emptyMap()
     internal val activeQSelfAssocResolutions: MutableSet<Pair<String, String>> = hashSetOf()
     internal var currentTraitAssocParamNames: Set<String> = emptySet()
+    internal var currentAssocParamNameByOwner: Map<Pair<String, String>, String> = emptyMap()
     internal var currentTypeParamWitnessCalls: Map<Pair<String, String>, String> = emptyMap()
     internal val activeWitnessInspectionKeys: MutableSet<String> = mutableSetOf()
     internal val calleeWitnessCache: MutableMap<String, List<TypeParamWitnessSpec>> = mutableMapOf()
@@ -535,10 +536,12 @@ internal class KotlinJ2KEmitter(
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
                     val ownerGenerics = inspector.attachableGenericsByName[ownerType]
-                    val extraConstrainedInherentInstanceImpl =
+                    val hasExtraImplTraitBounds =
                         item.traitPath == null &&
                             ownerGenerics != null &&
-                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath) &&
+                            declaresExtraNonImplicitImplTraitBounds(item, ownerGenerics, ::isImplicitStdlibSupertraitPath)
+                    val extraConstrainedInherentInstanceImpl =
+                        hasExtraImplTraitBounds &&
                             item.items.all { it !is ImplItem.Fn || it.sig.hasSelfReceiver() }
                     if (!extraConstrainedInherentInstanceImpl) {
                         val (promotedFns, keptItems) =
@@ -548,7 +551,7 @@ internal class KotlinJ2KEmitter(
                                     member is ImplItem.Fn &&
                                         !implItemHasDocOnlyCfg(member) &&
                                         member.sig.hasSelfReceiver() &&
-                                        fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames)
+                                        (hasExtraImplTraitBounds || fnWhereClauseConstrainsOwnerTypeParams(member.sig, ownerTpNames))
                                 }
                             } else {
                                 emptyList<ImplItem>() to item.items.toList()

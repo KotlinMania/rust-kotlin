@@ -29,14 +29,17 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.SynTypeList
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
+import io.github.kotlinmania.syn.TypeParamBoundList
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.WherePredicateList
 import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.span
+import io.github.kotlinmania.syn.token.Colon
 import io.github.kotlinmania.syn.token.Comma
 import io.github.kotlinmania.syn.token.Paren
+import io.github.kotlinmania.syn.token.Plus
 
 internal data class TypeParamWitnessSpec(
     val keyTp: String,
@@ -93,7 +96,13 @@ internal fun KotlinJ2KEmitter.bindScopedValueIdent(
             assignCount = if (mutable) AssignCount.Any else AssignCount.AtMostOnce,
         ).kotlinName
 
-internal fun collectDefaultlessAssocTypesFromBounds(
+internal data class LiftedAssocSpec(
+    val orderedNames: List<String>,
+    val byOwnerAndAssoc: Map<Pair<String, String>, String>,
+    val ownerByLiftedName: Map<String, Pair<String, String>>,
+)
+
+internal fun collectDisambiguatedAssocTypesFromBounds(
     combinedParams: List<GenericParam>,
     ownerWhere: WhereClause?,
     fnWhere: WhereClause?,
@@ -102,11 +111,11 @@ internal fun collectDefaultlessAssocTypesFromBounds(
     declaredTraitNames: Set<String> = emptySet(),
     isIgnoredTraitBound: (rawIdent: String, ktTrait: String, path: Path) -> Boolean,
     lookupDefaultlessAssocs: (ktTrait: String, path: Path) -> List<String>,
-): List<String> {
+): LiftedAssocSpec {
     val existingParams = combinedParams.mapNotNull(GenericParam::asKotlinTypeParamName).toSet()
-    val lifted = mutableListOf<String>()
+    val occurrences = mutableListOf<Pair<String?, String>>()
 
-    fun inspectBounds(bounds: List<TypeParamBound>) {
+    fun inspectBounds(ownerTp: String?, bounds: List<TypeParamBound>) {
         val allBoundAssocs = linkedSetOf<String>()
         for (b in bounds) {
             if (b is TypeParamBound.Trait) {
@@ -140,21 +149,75 @@ internal fun collectDefaultlessAssocTypesFromBounds(
                         else -> continue
                     }
                 for (assoc in lookupDefaultlessAssocs(ktTrait, b.path)) {
-                    if (assoc !in boundAssocs && assoc != ownerTypeSimpleName && assoc !in existingParams && assoc !in lifted) {
-                        lifted += assoc
+                    if (assoc !in boundAssocs && assoc != ownerTypeSimpleName && assoc !in existingParams) {
+                        occurrences += ownerTp to assoc
                     }
                 }
             }
         }
     }
     for (gp in combinedParams) {
-        if (gp is GenericParam.TypeParam) inspectBounds(gp.bounds.toList())
+        if (gp is GenericParam.TypeParam) {
+            inspectBounds(rustTypeIdentToKotlin(gp.ident.toString()), gp.bounds.toList())
+        }
     }
     for (pred in collectCombinedWherePredicates(ownerWhere, implWhere, fnWhere)) {
-        if (pred is WherePredicate.TypePredicate) inspectBounds(pred.bounds.toList())
+        if (pred is WherePredicate.TypePredicate) {
+            val ownerTp = singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy))?.let(::rustTypeIdentToKotlin)
+            inspectBounds(ownerTp, pred.bounds.toList())
+        }
     }
-    return lifted
+
+    val directOwnersByAssoc = linkedMapOf<String, LinkedHashSet<String>>()
+    for ((ownerTp, assoc) in occurrences) {
+        if (ownerTp != null) {
+            directOwnersByAssoc.getOrPut(assoc, ::linkedSetOf).add(ownerTp)
+        }
+    }
+
+    val lifted = mutableListOf<String>()
+    val byOwnerAndAssoc = linkedMapOf<Pair<String, String>, String>()
+    val ownerByLiftedName = linkedMapOf<String, Pair<String, String>>()
+    for ((ownerTp, assoc) in occurrences) {
+        val multiOwner = (directOwnersByAssoc[assoc]?.size ?: 0) > 1
+        val targetName =
+            if (multiOwner && ownerTp != null) {
+                val candidate = "$assoc$ownerTp"
+                if (candidate !in existingParams && candidate != ownerTypeSimpleName) candidate else assoc
+            } else {
+                assoc
+            }
+        if (ownerTp != null) {
+            if ((ownerTp to assoc) !in byOwnerAndAssoc) byOwnerAndAssoc[ownerTp to assoc] = targetName
+            if (targetName !in ownerByLiftedName) ownerByLiftedName[targetName] = ownerTp to assoc
+        }
+        if (targetName !in lifted) {
+            lifted += targetName
+        }
+    }
+    return LiftedAssocSpec(lifted, byOwnerAndAssoc, ownerByLiftedName)
 }
+
+internal fun collectDefaultlessAssocTypesFromBounds(
+    combinedParams: List<GenericParam>,
+    ownerWhere: WhereClause?,
+    fnWhere: WhereClause?,
+    implWhere: WhereClause? = null,
+    ownerTypeSimpleName: String? = null,
+    declaredTraitNames: Set<String> = emptySet(),
+    isIgnoredTraitBound: (rawIdent: String, ktTrait: String, path: Path) -> Boolean,
+    lookupDefaultlessAssocs: (ktTrait: String, path: Path) -> List<String>,
+): List<String> =
+    collectDisambiguatedAssocTypesFromBounds(
+        combinedParams = combinedParams,
+        ownerWhere = ownerWhere,
+        fnWhere = fnWhere,
+        implWhere = implWhere,
+        ownerTypeSimpleName = ownerTypeSimpleName,
+        declaredTraitNames = declaredTraitNames,
+        isIgnoredTraitBound = isIgnoredTraitBound,
+        lookupDefaultlessAssocs = lookupDefaultlessAssocs,
+    ).orderedNames
 
 internal fun crossFileTraitImplMethodBridgeName(
     traitKt: String,
@@ -508,14 +571,14 @@ internal fun extractStrippedPointerParamTypeParams(
     return out
 }
 
-internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
+internal fun KotlinJ2KEmitter.liftDisambiguatedAssocTypesFromBounds(
     combinedParams: List<GenericParam>,
     ownerWhere: WhereClause?,
     fnWhere: WhereClause?,
     implWhere: WhereClause? = null,
     ownerTypeSimpleName: String? = null,
-): List<String> =
-    collectDefaultlessAssocTypesFromBounds(
+): LiftedAssocSpec =
+    collectDisambiguatedAssocTypesFromBounds(
         combinedParams = combinedParams.filter { it.asKotlinTypeParamName() !in substitutedTypeParamTypes },
         ownerWhere = ownerWhere,
         fnWhere = fnWhere,
@@ -530,6 +593,21 @@ internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
         },
         lookupDefaultlessAssocs = ::lookupTraitDefaultlessAssocTypes,
     )
+
+internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
+    combinedParams: List<GenericParam>,
+    ownerWhere: WhereClause?,
+    fnWhere: WhereClause?,
+    implWhere: WhereClause? = null,
+    ownerTypeSimpleName: String? = null,
+): List<String> =
+    liftDisambiguatedAssocTypesFromBounds(
+        combinedParams = combinedParams,
+        ownerWhere = ownerWhere,
+        fnWhere = fnWhere,
+        implWhere = implWhere,
+        ownerTypeSimpleName = ownerTypeSimpleName,
+    ).orderedNames
 
 internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
     plainCalleeBase: String,
@@ -3070,24 +3148,60 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
     selfTypeName: String?,
     excludeNames: Set<String>,
     existingWhereClause: String,
+    ownerByLiftedName: Map<String, Pair<String, String>> = emptyMap(),
 ): List<String> {
     if (liftedAssocs.isEmpty()) return emptyList()
     val seedTraitPaths = mutableListOf<Path>()
+    val explicitAssocByOwnerTrait = linkedMapOf<Pair<String, String>, MutableMap<String, SynType>>()
+    val explicitAssocByTrait = linkedMapOf<String, MutableMap<String, SynType>>()
+    val ambiguousTraitAssocs = hashSetOf<Pair<String, String>>()
+
+    fun recordSeedPath(ownerTp: String?, path: Path) {
+        seedTraitPaths += path
+        val traitKt = path.lastKotlinTypeName() ?: return
+        val angleArgs =
+            (path.segments.last()?.arguments as? PathArguments.AngleBracketed)
+                ?.args
+                ?.toList()
+                ?: return
+        for (ga in angleArgs) {
+            if (ga is GenericArgument.AssocTypeArg) {
+                val rawAssoc = ga.assoc.ident.cleanIdent()
+                if (ownerTp != null) {
+                    val ownerMap = explicitAssocByOwnerTrait.getOrPut(ownerTp to traitKt, ::linkedMapOf)
+                    if (rawAssoc !in ownerMap) ownerMap[rawAssoc] = ga.assoc.ty
+                }
+                val perTrait = explicitAssocByTrait.getOrPut(traitKt, ::linkedMapOf)
+                val existing = perTrait[rawAssoc]
+                if (existing == null) {
+                    perTrait[rawAssoc] = ga.assoc.ty
+                } else if (existing.toTokenStream().toString() !=
+                    ga.assoc.ty
+                        .toTokenStream()
+                        .toString()
+                ) {
+                    ambiguousTraitAssocs += traitKt to rawAssoc
+                }
+            }
+        }
+    }
+
     for (gp in combinedParams) {
         if (gp is GenericParam.TypeParam) {
             val rawTp = rustTypeIdentToKotlin(gp.ident.toString())
             val tpName = renamedTypeParamIdentifiers[rawTp] ?: rawTp
             if (rawTp in excludeNames || tpName in excludeNames) continue
             for (b in gp.bounds.toList()) {
-                if (b is TypeParamBound.Trait && b.maybe == null) seedTraitPaths += b.path
+                if (b is TypeParamBound.Trait && b.maybe == null) recordSeedPath(rawTp, b.path)
             }
         }
     }
     for (wc in activeWhereClauses) {
         for (pred in wc.predicates.toList()) {
             if (pred is WherePredicate.TypePredicate) {
+                val ownerTp = singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy))?.let(::rustTypeIdentToKotlin)
                 for (b in pred.bounds.toList()) {
-                    if (b is TypeParamBound.Trait && b.maybe == null) seedTraitPaths += b.path
+                    if (b is TypeParamBound.Trait && b.maybe == null) recordSeedPath(ownerTp, b.path)
                 }
             }
         }
@@ -3099,8 +3213,11 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
         val kt = p.lastKotlinTypeName() ?: continue
         queue.addLast(kt to p)
     }
-    val liftedAssocNameSet =
-        liftedAssocs.mapNotNullTo(hashSetOf()) { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }
+    val liftedAssocRawNameSet =
+        liftedAssocs.mapNotNullTo(hashSetOf()) { entry ->
+            val name = entry.substringBefore(':').trim()
+            if (name.isEmpty()) null else ownerByLiftedName[name]?.second ?: name
+        }
     val traitDecls = mutableListOf<Item.Trait>()
     while (queue.isNotEmpty()) {
         val (trName, path) = queue.removeFirst()
@@ -3114,7 +3231,7 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
         }
         for (item in decl.items) {
             if (item is TraitItem.AssocType &&
-                rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) in liftedAssocNameSet
+                rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) in liftedAssocRawNameSet
             ) {
                 for (b in item.bounds.toList()) {
                     if (b is TypeParamBound.Trait && b.maybe == null) {
@@ -3130,28 +3247,57 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
     for (assocEntry in liftedAssocs) {
         val assocName = assocEntry.substringBefore(':').trim()
         if (assocName.isEmpty() || assocName in excludeNames) continue
+        val (liftedOwner, rawAssocName) = ownerByLiftedName[assocName] ?: (null to assocName)
         val inlineBound = if (':' in assocEntry) assocEntry.substringAfter(':').trim() else null
         val prevBounded = currentBoundedTypeName
         currentBoundedTypeName = assocName
         try {
             for (decl in traitDecls) {
+                val declTraitKt = rustTypeIdentToKotlin(decl.ident.cleanIdent())
                 for (item in decl.items) {
                     if (item is TraitItem.AssocType &&
-                        rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) == assocName
+                        rustTypeIdentToKotlin(item.ident.toString().removePrefix("r#")) == rawAssocName
                     ) {
-                        for (b in item.bounds.toList()) {
-                            val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
-                            val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
-                            if (rendered != "Any" &&
-                                rendered != assocName &&
-                                boundHeadSimple != assocName &&
-                                !rendered.contains("->") &&
-                                !rendered.startsWith("SimdElement") &&
-                                rendered != inlineBound &&
-                                "$assocName : $rendered" !in existingWhereClause
-                            ) {
-                                clauses += "$assocName : $rendered"
+                        val scopedSelfAssocs = linkedMapOf<String, SynType>()
+                        val explicitForOwner = liftedOwner?.let { explicitAssocByOwnerTrait[it to declTraitKt] }
+                        if (explicitForOwner != null) {
+                            scopedSelfAssocs.putAll(explicitForOwner)
+                        } else {
+                            explicitAssocByTrait[declTraitKt]?.forEach { (rawAssocKey, synTy) ->
+                                if ((declTraitKt to rawAssocKey) !in ambiguousTraitAssocs && rawAssocKey !in scopedSelfAssocs) {
+                                    scopedSelfAssocs[rawAssocKey] = synTy
+                                }
                             }
+                        }
+                        if (liftedOwner != null) {
+                            for ((ownerAssocKey, disambiguatedName) in currentAssocParamNameByOwner) {
+                                if (ownerAssocKey.first == liftedOwner && ownerAssocKey.second !in scopedSelfAssocs) {
+                                    scopedSelfAssocs[ownerAssocKey.second] =
+                                        SynType.Path(null, Path.from(Ident.new(disambiguatedName, Span.callSite())))
+                                }
+                            }
+                        }
+                        val prevAssoc = currentImplAssocTypes
+                        if (scopedSelfAssocs.isNotEmpty()) {
+                            currentImplAssocTypes = prevAssoc + scopedSelfAssocs
+                        }
+                        try {
+                            for (b in item.bounds.toList()) {
+                                val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
+                                val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
+                                if (rendered != "Any" &&
+                                    rendered != assocName &&
+                                    boundHeadSimple != assocName &&
+                                    !rendered.contains("->") &&
+                                    !rendered.startsWith("SimdElement") &&
+                                    rendered != inlineBound &&
+                                    "$assocName : $rendered" !in existingWhereClause
+                                ) {
+                                    clauses += "$assocName : $rendered"
+                                }
+                            }
+                        } finally {
+                            currentImplAssocTypes = prevAssoc
                         }
                     }
                 }
@@ -3354,20 +3500,25 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     activeWitnessInspectionDepth[key] = myDepth
     val prevActiveTps = activeTypeParamNames
     val prevTraitAssocNames = currentTraitAssocParamNames
+    val prevAssocParamNameByOwner = currentAssocParamNameByOwner
     return try {
         val ownerParams = ownerGenerics?.params?.toList().orEmpty()
         val calleeParams = calleeSig.generics.params.toList()
         val combinedParams = ownerParams + calleeParams
         val ownerWhere = ownerGenerics?.whereClause
-        val lifted =
-            liftDefaultlessAssocTypesFromBounds(
+        val liftedSpec =
+            liftDisambiguatedAssocTypesFromBounds(
                 combinedParams = combinedParams,
                 ownerWhere = ownerWhere,
                 fnWhere = calleeSig.generics.whereClause,
             )
+        val lifted = liftedSpec.orderedNames
         val combinedTpNames = combinedParams.mapNotNull { it.asKotlinTypeParamName() }
         activeTypeParamNames = prevActiveTps + combinedTpNames + lifted
         currentTraitAssocParamNames = prevTraitAssocNames + lifted
+        if (liftedSpec.byOwnerAndAssoc.isNotEmpty()) {
+            currentAssocParamNameByOwner = prevAssocParamNameByOwner + liftedSpec.byOwnerAndAssoc
+        }
         val result =
             collectTypeParamWitnessSpecs(
                 sig = calleeSig,
@@ -3389,6 +3540,7 @@ internal fun KotlinJ2KEmitter.inspectCalleeSignatureWitnesses(
     } finally {
         activeTypeParamNames = prevActiveTps
         currentTraitAssocParamNames = prevTraitAssocNames
+        currentAssocParamNameByOwner = prevAssocParamNameByOwner
         val childMinBackEdge = witnessInspectionMinBackEdgeDepth
         witnessInspectionMinBackEdgeDepth = minOf(prevMinBackEdge, childMinBackEdge)
         currentTypeParamTraitBounds = prevTypeParamTraitBounds
@@ -4673,7 +4825,9 @@ private fun KotlinJ2KEmitter.collectNominalBoundLiftedAssocNames(
                 if (b is TypeParamBound.Trait && b.maybe == null) {
                     val trKt = b.path.lastKotlinTypeName() ?: continue
                     if (trKt !in headerContext.crateNonNominalOnlyTraits && trKt !in suppressedForOwner) {
-                        addAll(lookupTraitDefaultlessAssocTypes(trKt, b.path))
+                        for (assoc in lookupTraitDefaultlessAssocTypes(trKt, b.path)) {
+                            add(ownerTpKt?.let { currentAssocParamNameByOwner[it to assoc] } ?: assoc)
+                        }
                     }
                 }
             }
@@ -4717,19 +4871,15 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
 
     val includeOwner = asTopLevelExtension || isCompanionMember || selfTypeName == null
     val combinedParams =
-        buildList {
-            addAll(mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = includeOwner))
-            if (includeOwner && implGenerics != null && implGenerics !== ownerGenerics) {
-                addAll(implGenerics.params.toList())
-            }
-        }
+        mergeGenericParamsWithImplBounds(
+            base = mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = includeOwner),
+            implGenerics = if (includeOwner && implGenerics != null && implGenerics !== ownerGenerics) implGenerics else null,
+        )
     val allParamsForWitness =
-        buildList {
-            addAll(mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = true))
-            if (implGenerics != null && implGenerics !== ownerGenerics) {
-                addAll(implGenerics.params.toList())
-            }
-        }
+        mergeGenericParamsWithImplBounds(
+            base = mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = true),
+            implGenerics = if (implGenerics != null && implGenerics !== ownerGenerics) implGenerics else null,
+        )
     val ownerSelfTypeArgs =
         if (!includeOwner) {
             selfTypeName
@@ -4742,17 +4892,21 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             emptySet()
         }
     val excludedParams = (if (!includeOwner) (ownerTypeParams + ownerSelfTypeArgs) else emptySet()) + substitutedTypeParamTypes.keys
-    val liftedAssocs =
-        liftDefaultlessAssocTypesFromBounds(
+    val liftedAssocSpec =
+        liftDisambiguatedAssocTypesFromBounds(
             combinedParams = combinedParams,
             ownerWhere = if (includeOwner) ownerGenerics?.whereClause else null,
             fnWhere = sig.generics.whereClause,
             implWhere = if (includeOwner && implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
             ownerTypeSimpleName = selfTypeName?.simpleKotlinTypeName(),
-        ).filter { it !in ownerSelfTypeArgs }
+        )
+    val liftedAssocs = liftedAssocSpec.orderedNames.filter { it !in ownerSelfTypeArgs }
     if (liftedAssocs.isNotEmpty()) {
         activeTypeParamNames = activeTypeParamNames + liftedAssocs
         currentTraitAssocParamNames = currentTraitAssocParamNames + liftedAssocs
+    }
+    if (liftedAssocSpec.byOwnerAndAssoc.isNotEmpty()) {
+        currentAssocParamNameByOwner = currentAssocParamNameByOwner + liftedAssocSpec.byOwnerAndAssoc
     }
     val suppressedWitnessBounds = linkedMapOf<String, MutableSet<String>>()
     val rawWitnessSpecs =
@@ -5455,6 +5609,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             selfTypeName = selfTypeName,
             excludeNames = effectiveExcludedParams,
             existingWhereClause = baseWhereClause,
+            ownerByLiftedName = liftedAssocSpec.ownerByLiftedName,
         )
     val extraWhereSynthesizedParams =
         extraAssocWhereClauses
@@ -5466,11 +5621,17 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 boundParsed.typeArgs
                     .map { it.trim() }
                     .filter { arg ->
-                        arg in traitAssocs &&
+                        val isDisambiguatedPruned = arg in deadPrunedTypeParams && arg in liftedAssocSpec.ownerByLiftedName
+                        (
+                            isDisambiguatedPruned ||
+                                (
+                                    arg in traitAssocs &&
+                                        arg !in activeTypeParamNames &&
+                                        arg !in effectiveExcludedParams
+                                )
+                        ) &&
                             arg !in liftedAssocNames &&
                             arg !in sigCombinedTypeParamNames &&
-                            arg !in activeTypeParamNames &&
-                            arg !in effectiveExcludedParams &&
                             arg !in inspector.declaredTypeNames &&
                             arg !in headerContext.crateSymbolSubpackages
                     }
@@ -6391,6 +6552,47 @@ internal fun KotlinJ2KEmitter.mergeGenericParams(
     if (!includeOwnerParams || owner == null) return fnList
     val ownerList = owner.params.toList()
     return if (ownerList.isEmpty()) fnList else ownerList + fnList
+}
+
+internal fun mergeGenericParamsWithImplBounds(
+    base: List<GenericParam>,
+    implGenerics: Generics?,
+): List<GenericParam> {
+    if (implGenerics == null) return base
+    val implParams = implGenerics.params.toList()
+    if (implParams.isEmpty()) return base
+    val implBoundsByName = linkedMapOf<String, MutableList<TypeParamBound>>()
+    for (gp in implParams) {
+        if (gp is GenericParam.TypeParam) {
+            val name = rustTypeIdentToKotlin(gp.ident.toString())
+            implBoundsByName.getOrPut(name, ::mutableListOf).addAll(gp.bounds.toList())
+        }
+    }
+    val seenTypeParamNames = hashSetOf<String>()
+    val merged =
+        base.map { gp ->
+            if (gp is GenericParam.TypeParam) {
+                val name = rustTypeIdentToKotlin(gp.ident.toString())
+                seenTypeParamNames += name
+                val extraBounds = implBoundsByName[name]
+                if (!extraBounds.isNullOrEmpty()) {
+                    val combined = TypeParamBoundList()
+                    (gp.bounds.toList() + extraBounds)
+                        .distinctBy { it.toTokenStream().toString() }
+                        .forEach { combined.push(it) { Plus.default() } }
+                    gp.copy(colonToken = gp.colonToken ?: Colon.default(), bounds = combined)
+                } else {
+                    gp
+                }
+            } else {
+                gp
+            }
+        }
+    val trailing =
+        implParams.filter { gp ->
+            gp !is GenericParam.TypeParam || rustTypeIdentToKotlin(gp.ident.toString()) !in seenTypeParamNames
+        }
+    return merged + trailing
 }
 
 internal fun KotlinJ2KEmitter.mergeGenerics(

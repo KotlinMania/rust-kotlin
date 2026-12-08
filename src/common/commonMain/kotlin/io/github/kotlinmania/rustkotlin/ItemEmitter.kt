@@ -241,6 +241,7 @@ internal inline fun <R> KotlinJ2KEmitter.withGenericParamScope(
     val prevTypeParams = activeTypeParamNames
     val prevConstParams = activeConstParamNames
     val prevTraitAssoc = currentTraitAssocParamNames
+    val prevAssocParamNameByOwner = currentAssocParamNameByOwner
     val prevBoundTraitPaths = currentTypeParamBoundTraitPaths
     activeTypeParamNames = prevTypeParams + collectGenericTypeParamNames(generics) + extraTypeParams
     activeConstParamNames = prevConstParams + collectGenericConstParamNames(generics)
@@ -257,6 +258,7 @@ internal inline fun <R> KotlinJ2KEmitter.withGenericParamScope(
         activeConstParamNames = prevConstParams
         activeTypeParamNames = prevTypeParams
         currentTraitAssocParamNames = prevTraitAssoc
+        currentAssocParamNameByOwner = prevAssocParamNameByOwner
         if (projectedBounds.isNotEmpty()) currentTypeParamBoundTraitPaths = prevBoundTraitPaths
     }
 }
@@ -294,6 +296,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
     private val prevTypeParams = emitter.activeTypeParamNames
     private val prevConstParams = emitter.activeConstParamNames
     private val prevTraitAssoc = emitter.currentTraitAssocParamNames
+    private val prevAssocParamNameByOwner = emitter.currentAssocParamNameByOwner
     private val prevSubst = emitter.substitutedTypeParamTypes
     private val prevIntoSubstTps = emitter.currentIntoSubstitutedTypeParams
     private val prevIntoSubstParams = emitter.currentIntoSubstitutedParams
@@ -402,6 +405,7 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.activeConstParamNames = prevConstParams
         emitter.activeTypeParamNames = prevTypeParams
         emitter.currentTraitAssocParamNames = prevTraitAssoc
+        emitter.currentAssocParamNameByOwner = prevAssocParamNameByOwner
         emitter.substitutedTypeParamTypes = prevSubst
         emitter.currentIntoSubstitutedTypeParams = prevIntoSubstTps
         emitter.currentIntoSubstitutedParams = prevIntoSubstParams

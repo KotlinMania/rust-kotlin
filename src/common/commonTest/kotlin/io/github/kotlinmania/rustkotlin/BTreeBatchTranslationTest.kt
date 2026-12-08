@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class BTreeBatchTranslationTest {
     private val namespace = "io.github.kotlinmania.btree"
@@ -2861,5 +2862,133 @@ class BTreeBatchTranslationTest {
         val iterKt = renderCore(5, "array.iter")
         assertContains(iterKt, "this.unsize()")
         assertFalse("this.unsize(n)" in iterKt, iterKt)
+    }
+
+    @Test
+    fun wave24DebugErasureMixedInherentImplMultiOwnerAssocAndIntoIteratorWhereClausesLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "fmt/mod.rs" to
+                    """
+                    pub struct Formatter;
+                    pub type Result = crate::result::Result<(), ()>;
+                    pub trait Debug {
+                        fn fmt(&self, f: &mut Formatter) -> Result;
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self { self }
+                        fn for_each<F>(self, f: F) where Self: Sized, F: FnMut(Self::Item) {}
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    impl<I: Iterator> IntoIterator for I {
+                        type Item = I::Item;
+                        type IntoIter = I;
+                        fn into_iter(self) -> I { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    pub struct DummyInto;
+                    impl IntoIterator for DummyInto {
+                        type Item = usize;
+                        type IntoIter = DummyIter;
+                        fn into_iter(self) -> DummyIter { DummyIter }
+                    }
+                    pub trait Extend<A> {
+                        fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+                    }
+                    impl Extend<()> for () {
+                        fn extend<I: IntoIterator<Item = ()>>(&mut self, iter: I) {
+                            iter.into_iter().for_each(|_| {});
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/zip.rs" to
+                    """
+                    use crate::fmt::{self, Debug};
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Zip<A, B> { a: A, b: B }
+                    impl<A: Iterator, B: Iterator> Zip<A, B> {
+                        pub fn new(a: A, b: B) -> Zip<A, B> { Zip { a, b } }
+                        fn super_nth(&mut self) -> Option<(A::Item, B::Item)> {
+                            let x = self.a.next()?;
+                            let y = self.b.next()?;
+                            Some((x, y))
+                        }
+                    }
+                    pub fn zip<A: IntoIterator, B: IntoIterator>(a: A, b: B) -> Zip<A::IntoIter, B::IntoIter> {
+                        Zip::new(a.into_iter(), b.into_iter())
+                    }
+                    impl<A: Debug, B: Debug> Debug for Zip<A, B> {
+                        fn fmt(&self, _f: &mut fmt::Formatter) -> fmt::Result { Ok(()) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Map<I, F> { iter: I, f: F }
+                    pub struct FlattenCompat<I, U> { iter: I, inner: Option<U> }
+                    pub struct FlatMap<I, U: IntoIterator, F> {
+                        inner: FlattenCompat<Map<I, F>, <U as IntoIterator>::IntoIter>,
+                    }
+                    impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FlatMap<I, U, F> {
+                        pub fn next_item(&mut self) -> Option<U::Item> { None }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val collectKt = renderCore(2, "iter.traits.collect")
+        assertContains(collectKt, "where IntoIter : Iterator<*, A>")
+        assertContains(collectKt, "where IntoIter : Iterator<*, Unit>")
+        assertFalse("iter.forEach(" in collectKt, collectKt)
+        assertTrue("iter.intoIter().forEach" in collectKt || "intoIterIFn(iter).forEach" in collectKt, collectKt)
+        assertFalse("fun <Item, IntoIter, I : IntoIterator<Unit, IntoIter>>" in collectKt, collectKt)
+
+        val zipKt = renderCore(3, "iter.adapters.zip")
+        assertFalse("import $coreNs.fmt.Debug" in zipKt, zipKt)
+        assertFalse("ZipDebugAdapter" in zipKt, zipKt)
+        assertFalse("A : Debug" in zipKt, zipKt)
+        assertContains(zipKt, "Zip<A, B>.superNth(): Pair<ItemA, ItemB>?")
+        assertContains(zipKt, "A : Iterator<*, ItemA>")
+        assertContains(zipKt, "B : Iterator<*, ItemB>")
+        assertContains(zipKt, "zip(a: A, b: B): Zip<IntoIterA, IntoIterB>")
+        assertContains(zipKt, "IntoIterA : Iterator<*, ItemA>")
+        assertContains(zipKt, "IntoIterB : Iterator<*, ItemB>")
+
+        val flattenKt = renderCore(4, "iter.adapters.flatten")
+        assertContains(flattenKt, "ItemI")
+        assertContains(flattenKt, "ItemU")
+        assertContains(flattenKt, "IntoIter : Iterator<*, ItemU>")
     }
 }

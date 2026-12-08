@@ -88,9 +88,13 @@ private fun KotlinJ2KEmitter.unwrapIndexedCollectionIterReceiver(
 ): Expr {
     val unwrapped = unwrapTrailingIterReceiver(expr)
     if (unwrapped === expr) return expr
+    val unwrappedTy = inferExprRenderedType(unwrapped, selfTypeName)
+    if (hasCrateDeclaredTrait("IntoIterator") && unwrappedTy?.headKotlinTypePath() in activeTypeParamNames) {
+        return expr
+    }
     val isIndexed =
         inferArrayElementNumericKind(unwrapped, selfTypeName) != null ||
-            inferExprRenderedType(unwrapped, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) } != null ||
+            unwrappedTy?.let { extractIndexedElementRenderedType(it, selfTypeName) } != null ||
             (unwrapped is Expr.Index && unwrapped.index is Expr.Range)
     return if (isIndexed) unwrapped else expr
 }

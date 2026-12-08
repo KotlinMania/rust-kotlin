@@ -1160,10 +1160,11 @@ internal class TypePathLoweringContext(
                     add("*")
                 }
                 for (assocKt in effectiveLookupAssocs) {
-                    if (shouldStarProjectAssociatedArgument(bounded, assocKt)) {
+                    val resolvedAssoc = emitter.resolveLiftedAssocParamName(bounded, assocKt)
+                    if (shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt)) {
                         add("*")
-                    } else if (assocKt in emitter.currentTraitAssocParamNames) {
-                        add(assocKt)
+                    } else if (resolvedAssoc != null) {
+                        add(resolvedAssoc)
                     } else if (bounded != null && !emitter.suppressTraitAssocPlaceholders) {
                         add("Any?")
                     }
@@ -1219,11 +1220,14 @@ internal class TypePathLoweringContext(
             val finalAssocs =
                 effectiveLookupAssocs.mapNotNull { assocKt ->
                     explicitAssocByName[assocKt]
-                        ?: when {
-                            shouldStarProjectAssociatedArgument(bounded, assocKt) -> "*"
-                            assocKt in emitter.currentTraitAssocParamNames -> assocKt
-                            !emitter.suppressTraitAssocPlaceholders && (bounded != null || isExternalCoreOps) -> "Any?"
-                            else -> null
+                        ?: run {
+                            val resolvedAssoc = emitter.resolveLiftedAssocParamName(bounded, assocKt)
+                            when {
+                                shouldStarProjectAssociatedArgument(bounded, resolvedAssoc ?: assocKt) -> "*"
+                                resolvedAssoc != null -> resolvedAssoc
+                                !emitter.suppressTraitAssocPlaceholders && (bounded != null || isExternalCoreOps) -> "Any?"
+                                else -> null
+                            }
                         }
                 }
             val typeArgs =
@@ -1267,7 +1271,11 @@ internal class TypePathLoweringContext(
         val extraAssocs =
             emitter
                 .lookupTraitDefaultlessAssocTypes(ktBaseIdent, path)
-                .filter { it in emitter.currentTraitAssocParamNames && it !in explicitAssocNames && it !in explicitArgs }
+                .mapNotNull { assocKt ->
+                    if (assocKt in explicitAssocNames) return@mapNotNull null
+                    val resolved = emitter.resolveLiftedAssocParamName(bounded, assocKt) ?: return@mapNotNull null
+                    resolved.takeIf { it !in explicitArgs }
+                }
         val typeArgs = defaultedArgs + extraAssocs + emitter.sourceAssociatedArguments(path, selfTypeName)
         return if (typeArgs.isEmpty()) mappedBase else "$mappedBase<${typeArgs.joinToString(", ")}>"
     }
@@ -1408,7 +1416,7 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
             if (selfBase != null && emitter.enumOwnerContainsVariant(selfBase, assocKt)) {
                 return "$selfBase.$assocKt"
             }
-            return assocKt
+            return selfBase?.let { emitter.currentAssocParamNameByOwner[it to assocKt] } ?: assocKt
         }
         if (segs.size == 1 && segs[0].arguments is PathArguments.None) {
             val singleKt = rustTypeIdentToKotlin(segs[0].ident.toString())
@@ -1419,7 +1427,9 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
             segs[0].arguments is PathArguments.None &&
             rustTypeIdentToKotlin(segs[0].ident.toString()) in emitter.activeTypeParamNames
         ) {
-            return rustTypeIdentToKotlin(segs[1].ident.toString())
+            val ownerKt = rustTypeIdentToKotlin(segs[0].ident.toString())
+            val assocKt = rustTypeIdentToKotlin(segs[1].ident.toString())
+            return emitter.currentAssocParamNameByOwner[ownerKt to assocKt] ?: assocKt
         }
         if (ctx.rawName == "PhantomData" && "PhantomData" !in emitter.inspector.declaredTypeNames) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
@@ -1844,7 +1854,14 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
         if (crossMatch == null &&
             traitKt != null &&
             (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits &&
-            !(qselfHead in activeTypeParamNames && (assocKt in activeTypeParamNames || assocKt in currentTraitAssocParamNames))
+            !(
+                qselfHead in activeTypeParamNames &&
+                    (
+                        assocKt in activeTypeParamNames ||
+                            assocKt in currentTraitAssocParamNames ||
+                            (qselfHead to assocKt) in currentAssocParamNameByOwner
+                    )
+            )
         ) {
             return qselfRenderedFull
         }
@@ -1863,10 +1880,20 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
         if (crossMatch != null) {
             return renderAssociatedTypeTarget(crossMatch, qselfRenderedFull)
         }
-        assocKt
+        currentAssocParamNameByOwner[qselfHead to assocKt] ?: assocKt
     } finally {
         activeQSelfAssocResolutions.remove(cycleKey)
     }
+}
+
+internal fun KotlinJ2KEmitter.resolveLiftedAssocParamName(
+    ownerKey: String?,
+    assocKt: String,
+): String? {
+    if (ownerKey != null) {
+        currentAssocParamNameByOwner[ownerKey to assocKt]?.let { return it }
+    }
+    return assocKt.takeIf { it in currentTraitAssocParamNames }
 }
 
 private fun KotlinJ2KEmitter.renderAssociatedTypeTarget(
