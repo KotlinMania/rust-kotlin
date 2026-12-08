@@ -1206,7 +1206,18 @@ public object CoreIntrinsicLowering {
         val isIntrinsicsModuleCall =
             penultName == "intrinsics" ||
                 "intrinsics" in rewrittenSegNames.dropLast(1) ||
-                (segments.size == 1 && emitter.headerContext.packageName?.endsWith(".intrinsics") == true)
+                (
+                    segments.size == 1 &&
+                        (
+                            emitter.headerContext.packageName?.endsWith(".intrinsics") == true ||
+                                emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawName)]?.endsWith(".intrinsics") == true ||
+                                emitter.scopeBuilder
+                                    .resolveModuleBinding(rawName)
+                                    ?.importedPath
+                                    ?.substringBeforeLast('.')
+                                    ?.endsWith(".intrinsics") == true
+                        )
+                )
         val genericArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
         val parsedAtomic = parseLegacyAtomicOrderingSuffix(rawName)
         return CoreIntrinsicCallSpec(

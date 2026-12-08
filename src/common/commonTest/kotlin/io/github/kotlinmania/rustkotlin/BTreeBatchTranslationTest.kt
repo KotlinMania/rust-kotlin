@@ -384,8 +384,8 @@ class BTreeBatchTranslationTest {
         val nodeKt = renderSingleKotlinFile(nodeRs, nodeHeader).text
         assertContains(nodeKt, "fun keyAreaMut(index: Int): MaybeUninit<K>")
         assertContains(nodeKt, "fun keyAreaMut(index: IntRange): MutableList<MaybeUninit<K>>")
-        assertContains(nodeKt, "this.asLeafMut().keys[index]")
-        assertContains(nodeKt, "this.asLeafMut().keys.subList(index.first, index.last + 1)")
+        assertContains(nodeKt, "(this.asLeafMut()).get().keys[index]")
+        assertContains(nodeKt, "(this.asLeafMut()).get().keys.subList(index.first, index.last + 1)")
         assertFalse(nodeKt.contains("SliceIndex"), nodeKt)
 
         val callerKt = renderSingleKotlinFile(callerRs, nodeHeader.copy(packageName = "$namespace.caller")).text
@@ -6985,5 +6985,165 @@ class BTreeBatchTranslationTest {
         // 11. try_fold with Ok::<B, !> forwards Result.fromOutput/fromResidual and adds exhaustive else
         assertContains(kt, "Result.fromOutput<B, Nothing>")
         assertContains(kt, "Result.fromResidual<B, Nothing>")
+    }
+
+    @Test
+    fun wave46CmpErasedPtrClosuresCallbackWrappersCompareBytesIoDerefGetMutAndVecDequeIterators() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val cmpSrc =
+            """
+            use crate::intrinsics::compare_bytes;
+            use crate::cmp::{Ordering, PartialEq, PartialOrd, Ord};
+            use crate::ops::ControlFlow;
+
+            type AlwaysBreak<B> = ControlFlow<B, !>;
+
+            pub trait SlicePartialEq<B> {
+                unsafe fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool;
+            }
+            impl<A: PartialEq<B>, B> SlicePartialEq<B> for A {
+                unsafe fn equal_same_length(lhs: *const A, rhs: *const B, len: usize) -> bool {
+                    if len == 0 {
+                        return compare_bytes(lhs as *const u8, rhs as *const u8, len) == 0;
+                    }
+                    *lhs == *rhs
+                }
+            }
+            pub fn eq_slices<T: PartialEq<U>, U>(a: &[T], b: &[U]) -> bool {
+                if a.len() == b.len() {
+                    unsafe { SlicePartialEq::equal_same_length(a.as_ptr(), b.as_ptr(), a.len()) }
+                } else {
+                    false
+                }
+            }
+            fn chaining_impl<A: PartialOrd, B, C>(
+                left: &[A],
+                right: &[A],
+                elem_chain: impl Fn(&A, &A) -> ControlFlow<B, ()>,
+                len_chain: impl Fn(usize, usize) -> ControlFlow<B, C>,
+            ) -> ControlFlow<B, C> {
+                for i in 0..left.len() {
+                    elem_chain(&left[i], &right[i])?;
+                }
+                len_chain(left.len(), right.len())
+            }
+            pub fn partial_compare_slices<A: PartialOrd>(left: &[A], right: &[A]) -> Option<Ordering> {
+                let elem_chain = |a, b| match PartialOrd::partial_cmp(a, b) {
+                    Some(Ordering::Equal) => ControlFlow::Continue(()),
+                    non_eq => ControlFlow::Break(non_eq),
+                };
+                let len_chain = |a, b| ControlFlow::Break(usize::partial_cmp(&a, &b));
+                let AlwaysBreak::Break(b) = chaining_impl(left, right, elem_chain, len_chain);
+                b
+            }
+            pub fn chain_less_slices<A: PartialOrd>(left: &[A], right: &[A]) -> ControlFlow<bool, ()> {
+                chaining_impl(left, right, PartialOrd::chaining_less, usize::chaining_less)
+            }
+            """.trimIndent()
+        val cmpMeta = buildCrateRawAbiMetadataFromSources(listOf("slice/cmp.rs" to cmpSrc), splitModuleRoots = true)
+        val cmpKt =
+            renderSingleKotlinFile(
+                cmpSrc,
+                FileHeaderContext(
+                    packageName = "$coreNs.slice.cmp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(cmpMeta),
+            ).text
+        assertContains(cmpKt, "kmCompareBytes(")
+        assertFalse("compareBytes(" in cmpKt, cmpKt)
+        assertContains(cmpKt, "slicePartialEqEqualSameLengthA<T, U>(a.asPtr(), b.asPtr(), a.size)")
+        assertContains(cmpKt, "{ a: A, b: A ->")
+        assertContains(cmpKt, "{ a: Int, b: Int ->")
+        assertFalse("Int.partialCmp(" in cmpKt, cmpKt)
+        assertContains(cmpKt, "tupleStructVal.cfBreakValue()")
+        assertContains(cmpKt, "{ p0: A, p1: A -> p0.chainingLess(p1) }")
+        assertContains(cmpKt, "{ p0: Int, p1: Int -> p0.chainingLess(p1) }")
+
+        val allocSrc =
+            """
+            pub struct Buffer {
+                buf: Box<[MaybeUninit<u8>]>,
+                pos: usize,
+            }
+            impl Buffer {
+                pub fn with_capacity(capacity: usize) -> Self {
+                    let buf = Box::new_uninit_slice(capacity);
+                    Self { buf, pos: 0 }
+                }
+                pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocError> {
+                    match Box::try_new_uninit_slice(capacity) {
+                        Ok(buf) => Ok(Self { buf, pos: 0 }),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+            pub fn total_io_len(bufs: &mut [IoSliceMut<'_>]) -> usize {
+                bufs.iter().map(|b| b.len()).sum::<usize>()
+            }
+            pub struct MyBufWriter<W> {
+                inner: W,
+            }
+            impl<W> MyBufWriter<W> {
+                pub fn get_mut(&mut self) -> &mut W {
+                    &mut self.inner
+                }
+                pub fn flush_all(&mut self, buf: &[u8]) {
+                    self.get_mut().write_all(buf);
+                }
+            }
+            pub struct Iter<T> {
+                pub items: Vec<T>,
+            }
+            pub struct MiniDeque<T> {
+                pub items: Vec<T>,
+            }
+            impl<T> MiniDeque<T> {
+                pub fn iter(&self) -> Iter<T> {
+                    Iter { items: Vec::new() }
+                }
+                pub fn clone_via_iter(&self) -> Vec<T> {
+                    let mut out = Vec::new();
+                    out.extend(self.iter().cloned());
+                    out
+                }
+                pub fn write_iter(&mut self, iter: impl Iterator<Item = T>) {
+                    iter.enumerate().for_each(|(i, element)| {
+                        let _ = (i, element);
+                    });
+                }
+                pub fn list_try_fold<B, F, R>(head: &[T], init: B, f: F) -> R
+                where
+                    F: FnMut(B, T) -> R,
+                    R: Try<Output = B>,
+                {
+                    head.iter().map(|x| x).try_fold(init, f)
+                }
+            }
+            """.trimIndent()
+        val allocMeta = buildCrateRawAbiMetadataFromSources(listOf("alloc_wave46.rs" to allocSrc), splitModuleRoots = true)
+        val allocKt =
+            renderSingleKotlinFile(
+                allocSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.collections.vecdeque",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertContains(allocKt, "Box.newUninitSlice<UByte>(capacity, PrimitiveLayouts.U8).deref().toMutableList()")
+        assertContains(allocKt, "Box.tryNewUninitSlice<UByte>(capacity, PrimitiveLayouts.U8).map { boxSlice -> boxSlice.deref().toMutableList() }")
+        assertContains(allocKt, "b.deref().size")
+        assertContains(allocKt, "this.getMut().get().writeAll(buf)")
+        assertContains(allocKt, "this.iter().map { it.clone() }")
+        assertContains(allocKt, "iter.asSequence().mapIndexed { index, item -> Pair(index, item) }")
+        assertContains(allocKt, "for (tryFoldItem")
     }
 }

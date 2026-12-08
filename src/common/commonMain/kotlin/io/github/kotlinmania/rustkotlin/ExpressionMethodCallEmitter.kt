@@ -963,6 +963,17 @@ private class MethodCallLoweringContext(
                                             explicitTypeSubstitutions = recvTypeArgSubst,
                                         )
                                     }
+                                    rawMethod in setOf("map", "filter", "filter_map", "flat_map", "for_each", "any", "all", "find", "position") &&
+                                        allMethodArgs.size == 1 &&
+                                        argIdx == 0 &&
+                                        inferredRecvTy != null -> {
+                                        val elemTy = inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
+                                        if (!elemTy.isNullOrEmpty() && elemTy !in setOf("Any", "Any?", "*")) {
+                                            mapOf(0 to elemTy) to null
+                                        } else {
+                                            null
+                                        }
+                                    }
                                     else -> null
                                 }
                             } else {
@@ -1759,6 +1770,23 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
             }
         }
         if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
+        if (ctx.rawMethod == "enumerate") {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val isKotlinStdIterator =
+                recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") &&
+                    (
+                        ctx.inferredRecvTy?.startsWith("kotlin.collections.") == true ||
+                            ("Iterator" !in emitter.inspector.declaredTraitsByName && !emitter.hasCrateDeclaredTrait("Iterator"))
+                    )
+            if (isKotlinStdIterator) {
+                return "${ctx.recvAtom}.asSequence().mapIndexed { index, item -> Pair(index, item) }"
+            }
+        }
         if (ctx.rawMethod == "next") {
             val recvHead =
                 ctx.inferredRecvTy
@@ -2888,6 +2916,26 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"
+        }
+        if (noTypeArgs && rawMethod in setOf("cloned", "copied") && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val isCrateIterableIter =
+                recvHead in setOf("Iter", "IterMut", "IntoIter", "Drain", "Values", "Keys", "Chunks", "ChunksMut", "ChunksExact", "ChunksExactMut", "Windows") &&
+                    ctx.inferredRecvTy?.endsWith("?") != true &&
+                    rawMethod !in emitter.inspector.instanceMethodsByType[recvHead].orEmpty()
+            if (isCrateIterableIter) {
+                return if (rawMethod == "cloned") {
+                    ctx.registerCoreSubpkgImport("clone", "clone")
+                    "${ctx.recvAtom}.map { it.clone() }"
+                } else {
+                    "${ctx.recvAtom}.toList()"
+                }
+            }
         }
         if (noTypeArgs && !ctx.isVecReceiver && rawMethod in setOf("get", "get_mut") && args.size == 1 && ctx.allMethodArgs.size == 1) {
             val cleanRecvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
@@ -4049,6 +4097,26 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             effectiveAdjustedValueArgs +
             explicitMethodConstArgs.ifEmpty { forwardedMethodConstArgs } +
             effectiveForwardedWitnessArgs
+    if (typeArgs.isEmpty() &&
+        rawMethod in setOf("try_fold", "try_rfold") &&
+        allMethodArgs.size == 2 &&
+        effectiveAdjustedValueArgs.size == 2 &&
+        effectiveForwardedWitnessArgs.size == 2 &&
+        inferredRecvTy?.removeSuffix("?")?.trim()?.let { it.startsWith("List<") || it.startsWith("MutableList<") } == true
+    ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.controlflow.ControlFlow")
+        val seqExpr = if (rawMethod == "try_rfold") "$recvAtom.asReversed()" else recvAtom
+        val accVar = "tryFoldAcc${emitter.closureLabelCounter++}"
+        val itemVar = "tryFoldItem${emitter.closureLabelCounter++}"
+        val brVar = "tryBranch${emitter.closureLabelCounter++}"
+        val initExprStr = effectiveAdjustedValueArgs[0]
+        val fStr = effectiveAdjustedValueArgs[1]
+        val fAtom = if (emitter.isAtomicPostfixReceiver(allMethodArgs[1], fStr)) fStr else "($fStr)"
+        val outFn = effectiveForwardedWitnessArgs[0]
+        val resFn = effectiveForwardedWitnessArgs[1]
+        return "run { var $accVar = $initExprStr; for ($itemVar in $seqExpr) { $accVar = when (val $brVar = $fAtom($accVar, $itemVar).branch()) { is ControlFlow.Continue -> $brVar.value; is ControlFlow.Break -> return@run ($resFn)($brVar.value) } }; ($outFn)($accVar) }"
+    }
     val args = valueArgs.joinToString(", ")
     if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {
         val recvCheckExpr =

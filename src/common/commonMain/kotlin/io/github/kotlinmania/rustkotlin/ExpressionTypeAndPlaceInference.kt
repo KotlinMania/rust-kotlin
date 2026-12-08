@@ -1942,8 +1942,21 @@ private class ExprTypeInferenceEngine(
                 return "NeverShortCircuit<Any>"
             }
         }
-        emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { return emitter.renderType(it, selfTypeName) }
         val lazyRecvType by lazy(LazyThreadSafetyMode.NONE) { emitter.inferExprRenderedType(expr.receiver, selfTypeName) }
+        emitter.sourceReceiverMethodReturn(expr.receiver, rawMethod)?.let { retSyn ->
+            val recvOwner =
+                lazyRecvType
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.asKotlinRenderedType()
+                    ?.simpleName
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: selfTypeName?.headKotlinTypePath()
+            if (recvOwner != null) {
+                emitter.mutablePlaceReturnType(recvOwner, rawMethod)?.let { return it }
+            }
+            return emitter.renderType(retSyn, selfTypeName)
+        }
         if (rawMethod == "clone" && expr.args.isEmpty()) {
             val unwrappedRecv = emitter.unwrapParenOrGroupExpr(expr.receiver)
             if (unwrappedRecv is Expr.Unary && unwrappedRecv.op is UnOp.Deref) {
@@ -4538,6 +4551,9 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
     if (crateSpec == null) {
         if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
             return "CStr"
+        }
+        if (ownerSimple in setOf("IoSlice", "IoSliceMut") && ownerSimple !in inspector.declaredTypeNames) {
+            return "List<UByte>"
         }
         if (ownerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
             ownerSimple !in inspector.declaredTypeNames &&

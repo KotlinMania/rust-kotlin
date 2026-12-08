@@ -1495,6 +1495,32 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
                             inferred[idx] = candidate!!.trim()
                         }
                     }
+                } else {
+                    val calleeRaw = path?.singleSegment()?.cleanIdent()
+                    val args = e.args.toList()
+                    val passedArgIdx =
+                        if (calleeRaw != null) {
+                            args.indexOfFirst { argExpr ->
+                                singlePlainPathCleanIdent(unwrapTransparentCastExpr(argExpr)) == localRawName
+                            }
+                        } else {
+                            -1
+                        }
+                    if (calleeRaw != null && passedArgIdx >= 0) {
+                        val calleeSig =
+                            getFnLookupIndex().entriesByKey[calleeRaw]?.singleOrNull()?.sig
+                                ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, calleeRaw)?.sig
+                        if (calleeSig != null) {
+                            val expected = extractClosureExpectedParamAndReturnTypes(calleeSig, passedArgIdx, selfTypeName)?.first.orEmpty()
+                            for (idx in untypedIdxs) {
+                                if (idx in inferred) continue
+                                val cand = expected[idx]
+                                if (isConcreteParamType(cand)) {
+                                    inferred[idx] = cand!!.trim()
+                                }
+                            }
+                        }
+                    }
                 }
                 super.visitExprCall(e)
             }
@@ -4256,10 +4282,24 @@ internal fun KotlinJ2KEmitter.renderTupleStructDestructuringLocal(
     val lines = mutableListOf<String>()
     val receiverVar = bindDestructuringReceiverIfNeeded(rhsTrimmed, isSimpleRhs, "_tupleStruct", "tupleStructVal", span, indent, lines)
     val arity = elems.size
+    val initHead = initExpr?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim()?.headKotlinTypePath() }
+    val aliasedHead =
+        structTypeName
+            .substringBefore('.')
+            .let { base -> inspector.typeAliasTargets[base]?.let { renderType(it, selfTypeName).headKotlinTypePath() } }
+    val isAliasedControlFlowVariant =
+        arity == 1 &&
+            rawPathLast in setOf("Break", "Continue") &&
+            (initHead == "ControlFlow" || aliasedHead == "ControlFlow")
     for ((idx, identPat, isMutBinding) in bindings) {
         val raw = identPat.ident.toString().removePrefix("r#")
-        val fieldProp = tupleFieldPropertyName(idx, arity)
-        val fieldTy = resolveDeclaredOrCrateStructFieldType(structTypeName, fieldProp, selfTypeName)
+        val fieldProp =
+            if (isAliasedControlFlowVariant) {
+                if (rawPathLast == "Break") "cfBreakValue()" else "cfContinueValue()"
+            } else {
+                tupleFieldPropertyName(idx, arity)
+            }
+        val fieldTy = if (isAliasedControlFlowVariant) null else resolveDeclaredOrCrateStructFieldType(structTypeName, fieldProp, selfTypeName)
         val ktVar = bindScopedValueIdent(raw, identPat.ident.span(), isMutBorrow || isMutBinding)
         if (fieldTy != null) {
             currentTypedLocals = currentTypedLocals + (ktVar to fieldTy)
