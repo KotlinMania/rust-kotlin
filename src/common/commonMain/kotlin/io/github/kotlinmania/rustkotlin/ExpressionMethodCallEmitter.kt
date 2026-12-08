@@ -3632,7 +3632,23 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         (emitter.currentTypedLocals[recvTrimmed] ?: emitter.inferExprRenderedType(expr.receiver, selfTypeName))
                             ?.removeSuffix("?")
                             ?.trim()
-                    if (emitter.inTraitDefaultMethodBody &&
+                    val isLocalGenericExtOnSelf =
+                        emitter.inTraitDefaultMethodBody &&
+                            emitter.currentTraitSelfTypeParam != null &&
+                            recvTrimmed == "this" &&
+                            rawMethod !in emitter.currentTraitMethodRawNames &&
+                            emitter.activeLocalBlockItems.any { item ->
+                                item is Item.Impl &&
+                                    !itemHasDocOnlyCfg(item) &&
+                                    item.generics.params
+                                        .toList()
+                                        .any { it is GenericParam.TypeParam } &&
+                                    item.items.any { m -> m is ImplItem.Fn && m.sig.cleanFnName() == rawMethod }
+                            }
+                    if (isLocalGenericExtOnSelf) {
+                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                        "(this as ${emitter.currentTraitSelfTypeParam}).$method$effectiveTypeArgs($args)"
+                    } else if (emitter.inTraitDefaultMethodBody &&
                         emitter.currentTraitSelfTypeParam != null &&
                         recvTrimmed != "this" &&
                         rawMethod in emitter.currentTraitMethodRawNames &&

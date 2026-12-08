@@ -300,8 +300,37 @@ internal fun KotlinJ2KEmitter.resolveNonZeroNewExplicitTypeArgs(
     calleeTail: String,
     args: List<Expr>,
     selfTypeName: String?,
+    calleePath: Expr.Path? = null,
 ): Pair<String, String>? {
     if (calleeTail !in setOf("NonZero.new", "NonZero.newUnchecked") || args.size != 1) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    fun qualifyInner(innerSimple: String): String =
+        if (innerSimple in inspector.declaredTypeNames) {
+            innerSimple
+        } else {
+            bindOrQualifyResolvedCrossSymbol("$coreNs.num.nichetypes.$innerSimple")
+        }
+    if (calleePath != null) {
+        val segs = calleePath.path.segments.toList()
+        if (segs.size >= 2) {
+            val ownerTypeArg =
+                (segs[segs.size - 2].arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.singleOrNull()
+                    ?.type
+                    ?.takeIf { it !is SynType.Infer }
+            if (ownerTypeArg != null) {
+                val rawPrim = ownerTypeArg.singleCleanPathIdent()
+                val renderedPrim = renderType(ownerTypeArg, selfTypeName).removeSuffix("?").trim()
+                val explicitInner = StdlibSpecialTypeCatalog.lookupNonZeroInner(rawPrim, renderedPrim)
+                if (explicitInner != null) {
+                    return qualifyInner(explicitInner) to renderedPrim
+                }
+            }
+        }
+    }
     val hintCandidates = listOfNotNull(currentExpectedParseTargetType, currentEnclosingReturnRenderedType)
     val hintParsed =
         hintCandidates.firstNotNullOfOrNull { candidate ->
@@ -326,35 +355,43 @@ internal fun KotlinJ2KEmitter.resolveNonZeroNewExplicitTypeArgs(
         val tArg = inferExprRenderedType(args[0], selfTypeName).asKotlinRenderedType()?.nonNullText ?: "T"
         return "NonZeroInner" to tArg
     }
-    val argExpr = unwrapParenOrGroupExpr(args[0])
-    val fieldPrim =
-        (argExpr as? Expr.Field)?.let { f ->
-            val ownerSimple =
-                inferExprRenderedType(f.base, selfTypeName).asKotlinRenderedType()?.simpleName
-                    ?: selfTypeName.asKotlinRenderedType()?.simpleName
-            val fieldsByName = ownerSimple?.let { inspector.structFieldSynTypesByType[it] }
-            val candidateNames =
-                when (val mem = f.member) {
-                    is Member.Named -> listOf(rustFieldIdentToKotlin(mem.ident.toString()))
-                    is Member.Unnamed -> {
-                        val idx = mem.index.index.toInt()
-                        val arity = ownerSimple?.let { inspector.tupleStructArityByType[it] } ?: 1
-                        listOf(tupleFieldPropertyName(idx, arity), "value", "field$idx")
+    fun extractSourcePrimSynType(expr: Expr): SynType? =
+        when (val unwrapped = unwrapParenOrGroupExpr(expr)) {
+            is Expr.Field -> {
+                val ownerSimple =
+                    inferExprRenderedType(unwrapped.base, selfTypeName).asKotlinRenderedType()?.simpleName
+                        ?: selfTypeName.asKotlinRenderedType()?.simpleName
+                val fieldsByName = ownerSimple?.let { inspector.structFieldSynTypesByType[it] }
+                val candidateNames =
+                    when (val mem = unwrapped.member) {
+                        is Member.Named -> listOf(rustFieldIdentToKotlin(mem.ident.toString()))
+                        is Member.Unnamed -> {
+                            val idx = mem.index.index.toInt()
+                            val arity = ownerSimple?.let { inspector.tupleStructArityByType[it] } ?: 1
+                            listOf(tupleFieldPropertyName(idx, arity), "value", "field$idx")
+                        }
                     }
+                candidateNames.firstNotNullOfOrNull { fieldsByName?.get(it) }
+            }
+            is Expr.Path ->
+                if (unwrapped.qself == null && unwrapped.path.segments.len() == 1) {
+                    val raw = unwrapped.path.firstCleanIdent()
+                    val ktLocal = raw?.let { scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
+                    ktLocal?.let { currentSourceParameterTypes[it] } ?: raw?.let { currentSourceParameterTypes[it] }
+                } else {
+                    null
                 }
-            candidateNames.firstNotNullOfOrNull { fieldsByName?.get(it) }
+            is Expr.Cast -> unwrapped.ty
+            is Expr.Binary -> extractSourcePrimSynType(unwrapped.left) ?: extractSourcePrimSynType(unwrapped.right)
+            else -> null
         }
-    val rawFieldIdent = fieldPrim?.singleCleanPathIdent()
-    val inferredArg = inferExprRenderedType(args[0], selfTypeName)?.removeSuffix("?")?.trim()
+    val argSynPrim = extractSourcePrimSynType(args[0])
+    val rawFieldIdent = argSynPrim?.singleCleanPathIdent()
+    val inferredArg =
+        inferExprRenderedType(args[0], selfTypeName)?.removeSuffix("?")?.trim()
+            ?: argSynPrim?.let { renderType(it, selfTypeName).removeSuffix("?").trim() }
     val innerSimple = StdlibSpecialTypeCatalog.lookupNonZeroInner(rawFieldIdent, inferredArg) ?: return null
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val innerRef =
-        if (innerSimple in inspector.declaredTypeNames) {
-            innerSimple
-        } else {
-            bindOrQualifyResolvedCrossSymbol("$coreNs.num.nichetypes.$innerSimple")
-        }
-    return innerRef to (inferredArg ?: "Int")
+    return qualifyInner(innerSimple) to (inferredArg ?: "Int")
 }
 
 /** Resolves cross-crate verified zero-arg unit structs that do not appear in single-file `inspector.unitStructNames`. */

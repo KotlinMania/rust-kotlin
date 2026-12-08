@@ -580,7 +580,7 @@ methodCallPatternRules:
   - { receiver: erasedOption, match: "unwrap", arity: 0, noTurbofish: true, replace: "{recvAtom}!!" }
   - { receiver: erasedOption, match: "expect", arity: 1, noTurbofish: true, replace: "({recv} ?: error({arg0}))" }
   - { receiver: erasedOption, match: "clone cloned copied flatten", arity: 0, noTurbofish: true, replace: "{recv}" }
-  - { receiver: erasedOption, match: "into_iter", arity: 0, noTurbofish: true, replace: "ArrayDeque(listOfNotNull({recv}))" }
+  - { receiver: erasedOption, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque(listOfNotNull({recv}))" }
   - { receiver: erasedOption, match: "map and_then", arity: 1, noTurbofish: true, replace: "{recvAtom}?.let({cb0})" }
   - { receiver: erasedOption, match: "map_or_else", arity: 2, noTurbofish: true, replace: "({recvAtom}?.let({cb1}) ?: {zeroClosure0})" }
 

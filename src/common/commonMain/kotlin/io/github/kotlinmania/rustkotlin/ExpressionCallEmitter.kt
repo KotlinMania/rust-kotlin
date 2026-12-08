@@ -1995,7 +1995,10 @@ internal class CallLoweringContext(
         val rawTargetFn = targetSeg?.cleanIdent()
         val resolvedFn =
             rawTargetFn?.let { fnName ->
-                emitter.sameFileUniqueTopFn(fnName)
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Fn>()
+                    .lastOrNull { it.sig.cleanFnName() == fnName && !itemHasDocOnlyCfg(it) }
+                    ?: emitter.sameFileUniqueTopFn(fnName)
                     ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, fnName)
             }
         if (resolvedFn != null) {
@@ -2235,7 +2238,7 @@ internal class CallLoweringContext(
                 rawArgs.size == 1 &&
                 nonZeroTail in setOf("NonZero.new", "NonZero.newUnchecked")
             ) {
-                emitter.resolveNonZeroNewExplicitTypeArgs(nonZeroTail, rawArgs, selfTypeName)
+                emitter.resolveNonZeroNewExplicitTypeArgs(nonZeroTail, rawArgs, selfTypeName, plainFuncPath)
             } else {
                 null
             }
@@ -2483,7 +2486,11 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return false
     val ownerSimple = ownerPart.simpleKotlinTypeName()
     if (ownerSimple.isEmpty()) return false
-    if (ownerSimple in inspector.declaredTraitsByName) return false
+    if (ownerSimple in inspector.declaredTraitsByName ||
+        (hasCrateDeclaredTrait(ownerSimple) && !isNonNominalOnlyTrait(ownerSimple))
+    ) {
+        return false
+    }
     val resolvedOwnerSimple = resolveTypeAliasOwnerName(ownerSimple)
     val extKey = "$ownerSimple.$methodPart"
     val resolvedExtKey = "$resolvedOwnerSimple.$methodPart"
@@ -2688,7 +2695,7 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
                     rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodPart
             } == true
         ) {
-            continue
+            return
         }
         matchingSubpkgs.addAll(subpkgs)
         if (matchingSubpkgs.size > 1) return

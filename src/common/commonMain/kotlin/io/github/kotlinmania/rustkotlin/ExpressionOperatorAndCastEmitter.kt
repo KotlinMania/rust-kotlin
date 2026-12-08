@@ -1167,16 +1167,17 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     val pointeeLayout = resolveRawPointerPointeeLayout(deref.expr, selfTypeName)
                     val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
-                    if (readsRawPointerBorrowAsValue()) {
-                        "($pointeeLayout).readNative(($source).rawAddress)"
-                    } else if (!expectsMutRef &&
+                    if (!expectsMutRef &&
                         pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
                         pointeeTy.isNotEmpty() &&
                         pointeeTy != "*" &&
+                        pointeeTy != "Any?" &&
                         resolveNumericKind(pointeeTy) == null
                     ) {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
                         "rustDerefPtr<$pointeeTy>($source)"
+                    } else if (readsRawPointerBorrowAsValue()) {
+                        "($pointeeLayout).readNative(($source).rawAddress)"
                     } else {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutPtr")

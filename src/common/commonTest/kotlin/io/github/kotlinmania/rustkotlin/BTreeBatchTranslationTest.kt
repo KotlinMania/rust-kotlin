@@ -1937,4 +1937,175 @@ class BTreeBatchTranslationTest {
         assertContains(filterKt, "ControlFlow.fromOutput<Unit, Unit>(wArg0)")
         assertFalse(filterKt.contains("import $coreNs.iter.traits.iterator.tryForEach"))
     }
+
+    @Test
+    fun wave16OnceOnceWithRepeatNDoubleEndedTakeCheckAndMatchUpperBoundLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "option.rs" to "pub enum Option<T> { None, Some(T) }",
+                "num/nonzero.rs" to
+                    """
+                    pub struct NonZero<T>(T);
+                    impl<T> NonZero<T> {
+                        pub fn new(n: T) -> Option<Self> { Some(Self(n)) }
+                        pub fn get(self) -> T { self.0 }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn try_for_each<F, R>(&mut self, mut f: F) -> R where F: FnMut(Self::Item) -> R;
+                    }
+                    """.trimIndent(),
+                "iter/range.rs" to
+                    """
+                    pub struct RangeStep;
+                    impl RangeStep {
+                        pub fn try_for_each(&mut self) {}
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                        fn advance_back_by(&mut self, n: usize) -> usize {
+                            trait SpecAdvanceBackBy {
+                                fn spec_advance_back_by(&mut self, n: usize) -> usize;
+                            }
+                            impl<I: DoubleEndedIterator> SpecAdvanceBackBy for I {
+                                fn spec_advance_back_by(&mut self, n: usize) -> usize {
+                                    for i in 0..n {
+                                        if self.next_back().is_none() { return n - i; }
+                                    }
+                                    0
+                                }
+                            }
+                            self.spec_advance_back_by(n)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/sources/once.rs" to
+                    """
+                    pub struct Once<T> {
+                        inner: crate::option::IntoIter<T>,
+                    }
+                    pub fn once<T>(value: T) -> Once<T> {
+                        Once { inner: Some(value).into_iter() }
+                    }
+                    """.trimIndent(),
+                "iter/sources/once_with.rs" to
+                    """
+                    pub struct OnceWith<F> { make: Option<F> }
+                    impl<A, F: FnOnce() -> A> OnceWith<F> {
+                        pub fn size_hint(&self) -> (usize, Option<usize>) { self.make.iter().size_hint() }
+                        pub fn len(&self) -> usize { self.make.iter().len() }
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat_n.rs" to
+                    """
+                    use crate::num::nonzero::NonZero;
+                    pub struct RepeatNInner<T> { count: NonZero<usize>, element: T }
+                    impl<T> RepeatNInner<T> {
+                        pub fn new(element: T, count: usize) -> Option<Self> {
+                            let count = NonZero::<usize>::new(count)?;
+                            Some(Self { element, count })
+                        }
+                        pub fn dec(&self) -> Option<NonZero<usize>> {
+                            let count = self.count.get();
+                            NonZero::<usize>::new(count - 1)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Filter<I> { iter: I }
+                    impl<I: Iterator> Filter<I> {
+                        pub fn drive(&mut self) { self.iter.try_for_each(|_| ()); }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val onceKt = renderCore(5, "iter.sources.once")
+        assertContains(onceKt, "public var inner: ArrayDeque<T>")
+        assertFalse(onceKt.contains("import $coreNs.option.IntoIter"))
+
+        val onceWithKt = renderCore(6, "iter.sources.oncewith")
+        assertContains(onceWithKt, "ArrayDeque(listOfNotNull(this.make)).size")
+
+        val repeatNKt = renderCore(7, "iter.sources.repeatn")
+        assertContains(repeatNKt, "NonZero.new<NonZeroUsizeInner, Int>(count)")
+        assertContains(repeatNKt, "NonZero.new<NonZeroUsizeInner, Int>(count - 1)")
+        assertFalse(repeatNKt.contains("NonZeroI32Inner"))
+
+        val doubleEndedKt = renderCore(4, "iter.traits.doubleended")
+        assertContains(doubleEndedKt, "@Suppress(\"UNCHECKED_CAST\")")
+        assertContains(doubleEndedKt, "(this as T).specAdvanceBackBy(n)")
+
+        val filterKt = renderCore(8, "iter.adapters.filter")
+        assertFalse(filterKt.contains("import $coreNs.iter.range.tryForEach"))
+
+        // Expr.Match non-diverging arm inference imports cross-module NodeRef.upperBound cleanly.
+        val btreeFiles =
+            listOf(
+                "node.rs" to
+                    """
+                    pub struct NodeRef<T>(T);
+                    impl<T> NodeRef<T> { pub fn reborrow(&self) -> NodeRef<T> { NodeRef(self.0) } }
+                    """.trimIndent(),
+                "navigate.rs" to
+                    """
+                    use crate::node::NodeRef;
+                    impl<T> NodeRef<T> {
+                        pub fn upper_bound(&self, bound: usize) -> usize { bound }
+                    }
+                    """.trimIndent(),
+                "map.rs" to
+                    """
+                    use crate::node::NodeRef;
+                    pub struct BTreeMap<T> { root: Option<NodeRef<T>> }
+                    impl<T> BTreeMap<T> {
+                        pub fn upper_bound(&self, bound: usize) -> usize {
+                            let root_node = match self.root {
+                                None => return 0,
+                                Some(root) => root.reborrow(),
+                            };
+                            root_node.upper_bound(bound)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val btreeMeta = buildCrateRawAbiMetadataFromSources(btreeFiles, splitModuleRoots = true)
+        val mapKt =
+            renderSingleKotlinFile(
+                btreeFiles[2].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(btreeMeta),
+            ).text
+        assertContains(mapKt, "import io.github.kotlinmania.btree.navigate.upperBound")
+    }
 }

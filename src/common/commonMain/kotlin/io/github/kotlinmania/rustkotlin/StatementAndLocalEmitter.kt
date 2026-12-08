@@ -1515,6 +1515,9 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 val elemExpr = initElems[idx]
                 val elemTy = inferExprRenderedType(elemExpr, selfTypeName) ?: inferExprNumericKind(elemExpr, selfTypeName)?.let(this::numericKindToPureTypeName)
                 if (isConcreteTupleElemType(elemTy)) currentTypedLocals = currentTypedLocals + (ktName to elemTy!!)
+                sourceInitializerType(elemExpr)?.let { synTy ->
+                    currentSourceParameterTypes = currentSourceParameterTypes + (ktName to synTy)
+                }
             }
         } else {
             val elemTypes =

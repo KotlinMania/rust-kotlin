@@ -1531,9 +1531,22 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         val emitter = ctx.emitter
         val rawName = ctx.rawName
         val rawSegments = ctx.rawSegments
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val isCrateInsideCore =
+            rawSegments.size >= 2 &&
+                rawSegments.first().ident.toString() == "crate" &&
+                (
+                    emitter.headerContext.packageName == coreNs ||
+                        emitter.headerContext.packageName?.startsWith("$coreNs.") == true
+                ) &&
+                rawSegments.drop(1).dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } &&
+                rawName !in emitter.inspector.declaredTypeNames &&
+                emitter.headerContext.crateSymbolSubpackages[rustTypeIdentToKotlin(rawName)]
+                    ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") } != false
         val isStdlibUnqualified =
             (ctx.prefixQualifier.isEmpty() && ctx.externalQualifiedOverride == null) ||
-                rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES }
+                rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } ||
+                isCrateInsideCore
         if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.AngleBracketed) {
             renderStdlibGenericType(ctx, emitter, rawName, rawSegments)?.let { return it }
         } else if (isStdlibUnqualified && ctx.lastSeg.arguments is PathArguments.None && rawName == "Vec" && rawName !in emitter.inspector.declaredTypeNames) {

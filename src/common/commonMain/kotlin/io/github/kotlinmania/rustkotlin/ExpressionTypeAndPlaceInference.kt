@@ -463,6 +463,68 @@ private class ExprTypeInferenceEngine(
         }
     }
 
+    private fun inferMatchResultType(expr: Expr.Match): String? {
+        val scrutineeTy = emitter.inferExprRenderedType(expr.expr, selfTypeName)?.trim()
+        for (arm in expr.arms) {
+            val unwrappedBody = emitter.unwrapParenOrGroupExpr(arm.body)
+            if (unwrappedBody is Expr.Return || unwrappedBody is Expr.Break || unwrappedBody is Expr.Continue) continue
+            val pat = emitter.unwrapTransparentPat(arm.pat)
+            val armBindings = linkedMapOf<String, String>()
+            if (scrutineeTy != null) {
+                when (pat) {
+                    is Pat.Ident -> {
+                        val raw = pat.ident.cleanIdent()
+                        if (raw != "_") armBindings[rustValueIdentToKotlin(raw)] = scrutineeTy
+                    }
+                    is Pat.TupleStruct -> {
+                        val leaf = pat.path.lastCleanIdent()
+                        val innerIdent =
+                            pat.elems
+                                .toList()
+                                .singleOrNull()
+                                ?.let(emitter::unwrapTransparentPat)
+                                ?.let { it as? Pat.Ident }
+                                ?.ident
+                                ?.cleanIdent()
+                                ?.takeIf { it != "_" }
+                        if (innerIdent != null) {
+                            val payload =
+                                when (leaf) {
+                                    "Some" -> taggedOptionPayloadType(scrutineeTy) ?: scrutineeTy.removeSuffix("?").trim()
+                                    "Ok" -> rustResultOkPayloadType(scrutineeTy)
+                                    "Err" ->
+                                        scrutineeTy
+                                            .removeSuffix("?")
+                                            .trim()
+                                            .asKotlinRenderedType()
+                                            ?.takeIf { it.simpleName == "Result" && it.typeArgs.size == 2 }
+                                            ?.typeArgs
+                                            ?.get(1)
+                                            ?.trim()
+                                    else -> null
+                                }
+                            if (!payload.isNullOrEmpty()) armBindings[rustValueIdentToKotlin(innerIdent)] = payload
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            val inferred =
+                if (armBindings.isEmpty()) {
+                    emitter.inferExprRenderedType(arm.body, selfTypeName)?.trim()
+                } else {
+                    emitter.withComprehensionTypedScope {
+                        emitter.currentTypedLocals = emitter.currentTypedLocals + armBindings
+                        emitter.inferExprRenderedType(arm.body, selfTypeName)?.trim()
+                    }
+                }
+            if (!inferred.isNullOrEmpty() && inferred !in setOf("Unit", "Nothing", "Any", "Any?")) {
+                return inferred
+            }
+        }
+        return null
+    }
+
     private fun inferClosureType(expr: Expr.Closure): String? {
         val retType =
             when (val out = expr.output) {
@@ -698,6 +760,7 @@ private class ExprTypeInferenceEngine(
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
             is Expr.If -> emitter.inferJointIfBranchResultType(expr, selfTypeName) ?: inferBlockTailType(expr.thenBranch.stmts)
+            is Expr.Match -> inferMatchResultType(expr)
             is Expr.Loop -> inferLoopBreakValueType(expr.body)
             is Expr.Repeat -> {
                 val elemTy = emitter.inferExplicitArrayElementRenderedType(expr.expr, selfTypeName)
