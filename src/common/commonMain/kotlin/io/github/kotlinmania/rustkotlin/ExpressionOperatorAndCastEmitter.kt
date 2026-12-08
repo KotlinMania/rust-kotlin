@@ -800,7 +800,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     ) {
         val lClean = inferExprRenderedType(leftOperand, selfTypeName)!!.removeSuffix("?").trim()
-        val partialOrdTarget = currentTraitMethodExtraAssocBounds[lClean]!!.first { it.first == "PartialOrd" }.second
+        val partialOrdTarget = currentTraitMethodExtraAssocBounds.getValue(lClean).first { it.first == "PartialOrd" }.second
         currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
         val cmpMethod =
             when (expr.op) {

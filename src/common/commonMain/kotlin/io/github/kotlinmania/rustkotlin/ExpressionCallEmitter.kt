@@ -69,7 +69,7 @@ internal fun KotlinJ2KEmitter.sourceFormatterTraitName(sourcePath: List<String>)
     val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
     val currentPackage = headerContext.packageName.orEmpty()
-    return when (val module = path.dropLast(1).joinToString(".")) {
+    return when (path.dropLast(1).joinToString(".")) {
         "core.fmt", "std.fmt", "$core.fmt", "$std.fmt" -> trait
         "crate.fmt" -> trait.takeIf { currentPackage.startsWith("$core.") || currentPackage.startsWith("$std.") }
         "fmt" ->
@@ -3021,7 +3021,7 @@ internal class CallLoweringContext(
                                         implSelfAngleArgs.zip(penultTypeArgs).forEach { (pat, act) -> unifyPat(pat, act.type) }
                                         if (liftSpec.prependedOwnerTypeParams.all { it in bindings }) {
                                             liftSpec.prependedOwnerTypeParams.map { tp ->
-                                                emitter.renderType(bindings[tp]!!, selfTypeName).trim()
+                                                emitter.renderType(bindings.getValue(tp), selfTypeName).trim()
                                             }
                                         } else {
                                             null

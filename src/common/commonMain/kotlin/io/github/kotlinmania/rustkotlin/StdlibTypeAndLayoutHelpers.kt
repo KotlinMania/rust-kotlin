@@ -26,7 +26,7 @@ internal fun KotlinJ2KEmitter.resolveRustManuallyDropType(segments: List<String>
                 }
             }
         return kotlinPath.takeIf {
-            leaves.any { it.segments.size > 1 && it.segments.last() == "*" && resolveRustManuallyDropType(it.segments.dropLast(1) + first) == kotlinPath }
+            leaves.any { leaf -> leaf.segments.size > 1 && leaf.segments.last() == "*" && resolveRustManuallyDropType(leaf.segments.dropLast(1) + first) == kotlinPath }
         }
     }
     val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

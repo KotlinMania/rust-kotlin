@@ -371,7 +371,7 @@ private fun KotlinJ2KEmitter.resolveFlattenedInlineModuleSubpackage(
     candidates: List<String>,
 ): String? {
     if (explicitModule.isEmpty()) return null
-    headerContext.crateFlattenedInlineModules[explicitModule]?.let { return it.takeIf { it in candidates } }
+    headerContext.crateFlattenedInlineModules[explicitModule]?.let { mapped -> return mapped.takeIf { it in candidates } }
     if (explicitModule in headerContext.crateSubpackageRawLeafNames) {
         val parent = explicitModule.substringBeforeLast('.', missingDelimiterValue = "")
         if (parent !in candidates) return null

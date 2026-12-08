@@ -162,8 +162,8 @@ internal fun findCfgModuleDispatcher(
             canRefineBackend(path) && readModuleSource(path)?.let(::hasAppleVendorCfg) == true
         }
     val vendorBackends =
-        vendorSpecificBackend?.let {
-            val candidates = vendorSpecificPosixTargets(posix.profile).map { it to selectBackend(it) }
+        vendorSpecificBackend?.let { _ ->
+            val candidates = vendorSpecificPosixTargets(posix.profile).map { target -> target to selectBackend(target) }
             candidates
                 .takeIf { lanes -> lanes.all { (_, selected) -> selected == posixBackend } }
                 ?.map { (target, selected) -> target to requireNotNull(selected) }
@@ -396,7 +396,7 @@ private class DispatcherTypeSources(
 
     fun findTypePath(path: List<String>, name: String): List<String>? =
         findExport(path, name) { items, owner, symbol ->
-            (owner + symbol).takeIf { items.any { it.isDispatcherType(symbol) } }
+            (owner + symbol).takeIf { items.any { item -> item.isDispatcherType(symbol) } }
         }
 
     fun findConstant(path: List<String>, name: String, shadowed: Set<String>): CfgDispatcherConstantSource? =

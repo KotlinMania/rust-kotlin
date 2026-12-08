@@ -2457,7 +2457,7 @@ internal fun KotlinJ2KEmitter.inferForLoopElementRenderedType(iter: Expr, selfTy
     val endpoints = listOfNotNull(range.start, range.end)
     return endpoints.firstNotNullOfOrNull { inferExprNumericKind(it, selfTypeName)?.let(::numericKindToPureTypeName) }
         ?: endpoints.firstNotNullOfOrNull { inferExprRenderedType(it, selfTypeName) }
-        ?: "Int".takeIf { endpoints.any { (unwrapParenOrGroupExpr(it) as? Expr.Lit)?.lit is Lit.Int } }
+        ?: "Int".takeIf { endpoints.any { ep -> (unwrapParenOrGroupExpr(ep) as? Expr.Lit)?.lit is Lit.Int } }
 }
 
 internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: String, selfTypeName: String?): String {

@@ -5419,7 +5419,42 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     if (apitAddedTypeParams.isNotEmpty()) {
         activeTypeParamNames = activeTypeParamNames + apitAddedTypeParams
     }
-    val sig = effectiveSig
+    return renderDesugaredFunctionSignatureParts(
+        sig = effectiveSig,
+        ownerParamsList = ownerParamsList,
+        ownerTypeParams = ownerTypeParams,
+        visPrefix = visPrefix,
+        openPrefix = openPrefix,
+        selfTypeName = selfTypeName,
+        ownerGenerics = ownerGenerics,
+        implGenerics = implGenerics,
+        scopeSignatures = scopeSignatures,
+        isInterfaceMethod = isInterfaceMethod,
+        asTopLevelExtension = asTopLevelExtension,
+        isCompanionMember = isCompanionMember,
+        fnBlock = fnBlock,
+        precomputedWitnessSpecs = precomputedWitnessSpecs,
+        extensionReceiverType = extensionReceiverType,
+    )
+}
+
+private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
+    sig: Signature,
+    ownerParamsList: List<GenericParam>,
+    ownerTypeParams: Set<String>,
+    visPrefix: String,
+    openPrefix: String,
+    selfTypeName: String?,
+    ownerGenerics: Generics?,
+    implGenerics: Generics? = null,
+    scopeSignatures: MutableMap<String, Int>,
+    isInterfaceMethod: Boolean,
+    asTopLevelExtension: Boolean = false,
+    isCompanionMember: Boolean = false,
+    fnBlock: Block? = null,
+    precomputedWitnessSpecs: List<TypeParamWitnessSpec>? = null,
+    extensionReceiverType: String? = null,
+): RenderedFunctionSignature? {
     val rawFnName = sig.ident.toString()
     val explicitlyConvertsToOwnedString =
         sig.cleanFnName() == "to_string" && sig.hasSelfReceiver() &&
@@ -6173,7 +6208,6 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             if (effectiveLiftedAssocs.isNotEmpty()) addAll(effectiveLiftedAssocs)
             if (rebuiltBaseTypeParamsRendered.isNotEmpty()) add(rebuiltBaseTypeParamsRendered)
         }
-    val typeParamsStr = if (fullTypeParamParts.isEmpty()) "" else "<${fullTypeParamParts.joinToString(", ")}>"
 
     val liftedAssocNames =
         effectiveLiftedAssocs.mapNotNullTo(linkedSetOf()) { it.substringBefore(':').trim().takeIf(String::isNotEmpty) }

@@ -1995,8 +1995,7 @@ internal fun synchronizeProjectBenchmarkCatalog(
     val bundle =
         existingProps
             ?.lineSequence()
-            ?.filter { it.substringBefore('=').trim() == "project.dependencies.commonBenchmarkBundle" }
-            ?.lastOrNull()
+            ?.lastOrNull { it.substringBefore('=').trim() == "project.dependencies.commonBenchmarkBundle" }
             ?.substringAfter('=', "")
             ?.trim()
             ?.takeIf(String::isNotEmpty)

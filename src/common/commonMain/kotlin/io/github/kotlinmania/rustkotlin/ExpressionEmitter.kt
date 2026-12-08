@@ -1503,8 +1503,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                         tok in activeTypeParamNames || tok in inspector.declaredTypeNames || tok in importedSimpleNameToPkg
                                     } else {
                                         val isLocalRawGenericClass =
-                                            tok in inspector.attachableGenericsByName &&
-                                                inspector.attachableGenericsByName[tok]!!.kotlinTypeParamNames().isNotEmpty()
+                                            inspector.attachableGenericsByName[tok]?.kotlinTypeParamNames()?.isNotEmpty() == true
                                         !isLocalRawGenericClass || inferredParamTy.contains("$tok<")
                                     }
                                 }
