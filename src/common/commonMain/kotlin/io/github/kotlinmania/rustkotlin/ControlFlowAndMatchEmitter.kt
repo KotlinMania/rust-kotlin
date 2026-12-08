@@ -38,13 +38,88 @@ private inline fun <T> KotlinJ2KEmitter.withNeutralConditionContext(block: () ->
 
 internal inline fun <T> KotlinJ2KEmitter.withComprehensionTypedScope(block: () -> T): T {
     val prevTyped = currentTypedLocals
+    val prevScrutineeSyns = currentScrutineeSynTypes
     scopeBuilder.enterCompr()
     return try {
         block()
     } finally {
         scopeBuilder.exitCompr()
         currentTypedLocals = prevTyped
+        currentScrutineeSynTypes = prevScrutineeSyns
     }
+}
+
+private fun KotlinJ2KEmitter.resolveExprSourceSynType(expr: Expr, selfTypeName: String?): SynType? {
+    val core = unwrapParenOrGroupExpr(expr)
+    return when (core) {
+        is Expr.Reference -> resolveExprSourceSynType(core.expr, selfTypeName)
+        is Expr.Unsafe -> (core.block.stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr?.let { resolveExprSourceSynType(it, selfTypeName) }
+        is Expr.BlockExpr -> (core.block.stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr?.let { resolveExprSourceSynType(it, selfTypeName) }
+        is Expr.Path ->
+            if (core.qself == null && core.path.segments.size == 1) {
+                val raw = core.path.firstCleanIdent().orEmpty()
+                val kt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
+                currentSourceParameterTypes[kt] ?: currentScrutineeSynTypes[kt]
+            } else {
+                null
+            }
+        is Expr.MethodCall -> {
+            val rawMethod = core.method.cleanIdent()
+            sourceReceiverMethodReturn(core.receiver, rawMethod)?.let { return it }
+            val recvOwner =
+                if (unwrapParenOrGroupExpr(core.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {
+                    selfTypeName?.simpleKotlinTypeName()
+                } else {
+                    inferExprRenderedType(core.receiver, selfTypeName)?.removeSuffix("?")?.simpleKotlinTypeName()
+                }
+            val sig =
+                recvOwner?.let { owner ->
+                    sameFileUniqueImplMethod(owner, rawMethod)?.first?.sig
+                        ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, owner, rawMethod)?.first
+                }
+            sig?.let { extractReturnSynType(it.output) }
+        }
+        is Expr.Call -> {
+            val fnPath = (unwrapParenOrGroupExpr(core.func) as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return null
+            val rawFn = fnPath.lastCleanIdent() ?: return null
+            val sig =
+                if (fnPath.segments.size == 1) {
+                    (sameFileUniqueTopFn(rawFn) ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, rawFn))?.sig
+                } else {
+                    val ownerRaw = fnPath.segments.toList()[fnPath.segments.size - 2].cleanIdent()
+                    val ownerKt = if (ownerRaw == "Self") selfTypeName?.simpleKotlinTypeName() else rustTypeIdentToKotlin(ownerRaw)
+                    ownerKt?.let { owner ->
+                        sameFileUniqueImplMethod(owner, rawFn)?.first?.sig
+                            ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, owner, rawFn)?.first
+                    }
+                }
+            sig?.let { extractReturnSynType(it.output) }
+        }
+        else -> null
+    }
+}
+
+private fun unwrapSynTypePathArg(synType: SynType?, expectedHead: Set<String>, argIndex: Int): SynType? {
+    val u = synType?.let(::unwrapSynType) ?: return null
+    val path =
+        when (u) {
+            is SynType.Reference -> unwrapSynType(u.elem) as? SynType.Path
+            is SynType.Path -> u
+            else -> null
+        } ?: return null
+    val lastSeg =
+        path.path.segments
+            .toList()
+            .lastOrNull() ?: return null
+    if (lastSeg.cleanIdent() !in expectedHead) return null
+    val typeArgs =
+        (lastSeg.arguments as? PathArguments.AngleBracketed)
+            ?.args
+            ?.toList()
+            .orEmpty()
+            .filterIsInstance<GenericArgument.TypeArg>()
+            .map { it.type }
+    return typeArgs.getOrNull(argIndex)
 }
 
 private inline fun <T> KotlinJ2KEmitter.withMatchScrutineeScope(
@@ -63,6 +138,9 @@ private inline fun <T> KotlinJ2KEmitter.withMatchScrutineeScope(
             }
         inferExprRenderedType(scrutineeExpr, selfTypeName)?.let {
             currentTypedLocals = currentTypedLocals + (subjectVar to it)
+        }
+        resolveExprSourceSynType(scrutineeExpr, selfTypeName)?.let {
+            currentScrutineeSynTypes = currentScrutineeSynTypes + (subjectVar to it)
         }
         block(subjectVar)
     }
@@ -1157,6 +1235,7 @@ internal class MatchArmBindingExtractor(
         mutRefWritebackTarget: String? = null,
         writebackLinesOut: MutableList<String>? = null,
         knownSubjectType: String? = null,
+        knownSubjectSynType: SynType? = null,
     ): List<String> =
         when (val u = unwrapTransparent(pat)) {
             is Pat.Ident -> extractIdent(u, subjectText, indent, subjectAlreadySmartCast, knownSubjectType)
@@ -1168,6 +1247,7 @@ internal class MatchArmBindingExtractor(
                     subjectAlreadySmartCast = subjectAlreadySmartCast,
                     mutRefWritebackTarget = mutRefWritebackTarget,
                     writebackLinesOut = writebackLinesOut,
+                    knownSubjectSynType = knownSubjectSynType,
                 )
             is Pat.Struct -> {
                 val variantType = qualifiedVariantType(u.path, subjectText)
@@ -1182,8 +1262,33 @@ internal class MatchArmBindingExtractor(
             }
             is Pat.Tuple -> {
                 val lines = mutableListOf<String>()
+                val rawTupleElems = u.elems.toList()
+                val sourceTupleSynElems =
+                    if (rawTupleElems.size >= 4 && rawTupleElems.none { it is Pat.Rest }) {
+                        val syn = knownSubjectSynType ?: emitter.currentScrutineeSynTypes[subjectText]
+                        val tupleSyn =
+                            syn?.let(::unwrapSynType)?.let { unwrapped ->
+                                if (unwrapped is SynType.Reference) unwrapSynType(unwrapped.elem) else unwrapped
+                            } as? SynType.Tuple
+                        tupleSyn?.elems?.toList()?.takeIf { it.size == rawTupleElems.size }
+                    } else {
+                        null
+                    }
+                var elemIdx = 0
                 forEachTupleSubpattern(u, subjectText) { sub, elemAccess ->
-                    lines += extract(sub, elemAccess, indent, subjectAlreadySmartCast = false)
+                    val elemSyn = sourceTupleSynElems?.getOrNull(elemIdx)
+                    elemIdx++
+                    val elemKt =
+                        elemSyn
+                            ?.let { emitter.renderType(it, selfTypeName).trim() }
+                            ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") && '*' !in it }
+                    val typedAccess =
+                        if (elemKt != null) {
+                            if (unwrapTransparent(sub) is Pat.Ident) "$elemAccess as $elemKt" else "($elemAccess as $elemKt)"
+                        } else {
+                            elemAccess
+                        }
+                    lines += extract(sub, typedAccess, indent, subjectAlreadySmartCast = false, knownSubjectType = elemKt, knownSubjectSynType = elemSyn)
                 }
                 lines
             }
@@ -1276,12 +1381,15 @@ internal class MatchArmBindingExtractor(
         subjectAlreadySmartCast: Boolean,
         mutRefWritebackTarget: String?,
         writebackLinesOut: MutableList<String>?,
+        knownSubjectSynType: SynType? = null,
     ): List<String> {
         val elems = pat.elems.toList()
+        val effectiveSubjectSyn = knownSubjectSynType ?: emitter.currentScrutineeSynTypes[subjectText]
         val taggedOptionInfo = emitter.coreOptionVariantMatchInfo(pat, subjectText, selfTypeName)
         if (taggedOptionInfo != null && elems.size == 1) {
             val access = taggedOptionPayloadAccess(subjectText, taggedOptionInfo, subjectAlreadySmartCast)
-            return extract(elems[0], access, indent, subjectAlreadySmartCast = false)
+            val someSyn = unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Option"), 0)
+            return extract(elems[0], access, indent, subjectAlreadySmartCast = false, knownSubjectSynType = someSyn)
         }
         if (emitter.isOptionSomeTupleStructPat(pat) && elems.size == 1) {
             val erasedAccess =
@@ -1292,11 +1400,20 @@ internal class MatchArmBindingExtractor(
                 } else {
                     "($subjectText)!!"
                 }
-            return extract(elems[0], erasedAccess, indent, subjectAlreadySmartCast = false)
+            val someSyn = unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Option"), 0)
+            return extract(elems[0], erasedAccess, indent, subjectAlreadySmartCast = false, knownSubjectSynType = someSyn)
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
         if (coreResultInfo != null && elems.size == 1) {
-            return extractResultOrControlFlowPayload(elems[0], subjectText, indent, subjectAlreadySmartCast, coreResultInfo)
+            val payloadSyn =
+                when (pat.path.lastCleanIdent()) {
+                    "Ok" -> unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Result"), 0)
+                    "Err" -> unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Result"), 1)
+                    "Break" -> unwrapSynTypePathArg(effectiveSubjectSyn, setOf("ControlFlow"), 0)
+                    "Continue" -> unwrapSynTypePathArg(effectiveSubjectSyn, setOf("ControlFlow"), 1)
+                    else -> null
+                }
+            return extractResultOrControlFlowPayload(elems[0], subjectText, indent, subjectAlreadySmartCast, coreResultInfo, payloadSyn)
         }
         val variantType = qualifiedVariantType(pat.path, subjectText)
         val structBindings = mutableListOf<String>()
@@ -1485,6 +1602,7 @@ internal class MatchArmBindingExtractor(
         indent: String,
         subjectAlreadySmartCast: Boolean,
         coreResultInfo: Pair<String, String>,
+        payloadSynType: SynType? = null,
     ): List<String> {
         val rawSubIdent = emitter.extractRawParamIdent(sub)
         val isUnusedSub =
@@ -1527,7 +1645,7 @@ internal class MatchArmBindingExtractor(
                 } else {
                     "${cleanProp}Val"
                 }
-            val nestedLines = extract(sub, innerHolder, indent, subjectAlreadySmartCast = false)
+            val nestedLines = extract(sub, innerHolder, indent, subjectAlreadySmartCast = false, knownSubjectSynType = payloadSynType)
             if (nestedLines.isNotEmpty()) {
                 val unwrappedSub = unwrapTransparent(sub)
                 val needsNonNullAssert =
@@ -2829,6 +2947,9 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
                         bindings += extractMatchArmBindings(okSubPat, okValueExpr, "$ifIndent    ", selfTypeName, bindToScope = true)
                     } else {
                         val okTmp = scopeBuilder.bindLocal("_okVal", "okVal", okSubPat.span()).kotlinName
+                        unwrapSynTypePathArg(currentScrutineeSynTypes[subjectVar], setOf("Result"), 0)?.let { okSyn ->
+                            currentScrutineeSynTypes = currentScrutineeSynTypes + (okTmp to okSyn)
+                        }
                         bindings += "$ifIndent    val $okTmp = $okValueExpr"
                         bindings += extractMatchArmBindings(okSubPat, okTmp, "$ifIndent    ", selfTypeName, bindToScope = true)
                     }

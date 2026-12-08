@@ -995,6 +995,7 @@ internal class ModuleTokenTreeScanner(
                             ownerKtType = ktType,
                             subpkg = subpkg,
                             isUnion = isUnion,
+                            nullableStructFieldsOut = sink.nullableStructFields,
                         )
                     if (parsedFields.isNotEmpty()) {
                         val decl =
@@ -1035,6 +1036,7 @@ internal class ModuleTokenTreeScanner(
                     subpkg = subpkg,
                     isUnion = isUnion,
                     excludedTypeParamNames = genTypeParams,
+                    nullableStructFieldsOut = sink.nullableStructFields,
                 )
             }
         }
@@ -2362,6 +2364,7 @@ internal class RustItemHeaderTokenScanner(
             subpkg: String = "",
             isUnion: Boolean = false,
             excludedTypeParamNames: Set<String> = emptySet(),
+            nullableStructFieldsOut: MutableSet<String>? = null,
         ): List<RawFieldTokenSpec> {
             val clauses = RustTokenCursor(bodyGroup.stream().toList()).splitByTopLevelPunct(',')
             val specs = mutableListOf<RawFieldTokenSpec>()
@@ -2369,6 +2372,12 @@ internal class RustItemHeaderTokenScanner(
             val makeNullableForUnion = isUnion && !rawAbiMode && !TranslationSession.finalStructs
 
             fun recordFieldQuickType(ktField: String, rhsSlice: RustTypeSliceInspector) {
+                if (nullableStructFieldsOut != null && rhsSlice.extractOptionAngleInnerTokens() != null) {
+                    nullableStructFieldsOut += "$ownerKtType.$ktField"
+                    if (subpkg.isNotEmpty()) {
+                        nullableStructFieldsOut += "$subpkg.$ownerKtType.$ktField"
+                    }
+                }
                 if (rhsSlice.containsExcludedTypeParam(excludedTypeParamNames)) return
                 rhsSlice.mapFieldTypeQuick(rawAbiMode)?.let { mappedTy ->
                     val recordedTy = if (makeNullableForUnion && !mappedTy.endsWith("?")) "$mappedTy?" else mappedTy

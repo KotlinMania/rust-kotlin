@@ -2040,6 +2040,7 @@ private fun executeTranslate(
                 crateNumericTypeKinds = crateMetadata.numericTypeKinds,
                 cratePointerTypeAliases = crateMetadata.pointerTypeAliases,
                 crateStructFieldTypes = crateMetadata.structFieldTypes,
+                crateNullableStructFields = crateMetadata.nullableStructFields,
                 crateFnReturnTypes = crateMetadata.fnReturnTypes,
                 crateSymbolSubpackages = dispatcherSymbolSubpackages(crateMetadata),
                 crateFlattenedInlineModules = crateMetadata.flattenedInlineModules,

@@ -2441,6 +2441,9 @@ private class ExprPathResolutionEmitter(
             val targetTp = emitter.currentExpectedParseTargetType?.trim()
             if (targetTp != null) {
                 emitter.currentTypeParamWitnessCalls[targetTp to "default"]?.let { return it }
+                if (targetTp.headKotlinTypePath() !in emitter.activeTypeParamNames) {
+                    return null
+                }
             }
             emitter.currentTypeParamWitnessCalls["*" to "default"]?.let { return it }
         }

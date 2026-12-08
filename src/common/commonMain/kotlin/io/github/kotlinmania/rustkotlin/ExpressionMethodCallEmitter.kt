@@ -866,13 +866,41 @@ private class MethodCallLoweringContext(
                             if (!expectsAtomicArg && emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure) {
                                 when {
                                     resultCallbackParam != null -> mapOf(0 to resultCallbackParam) to resultCallbackReturn
-                                    methodSig != null ->
+                                    methodSig != null -> {
+                                        val recvTypeArgSubst =
+                                            buildMap {
+                                                val parsedRecv = inferredRecvTy?.asKotlinRenderedType()
+                                                if (parsedRecv != null && parsedRecv.typeArgs.isNotEmpty() && recvOwnerSimple != null) {
+                                                    val implGen =
+                                                        emitter.sameFileUniqueImplMethod(recvOwnerSimple, rawMethod)?.second
+                                                            ?: CrateFnAstRegistry
+                                                                .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, recvOwnerSimple, rawMethod)
+                                                                ?.third
+                                                    val formalTps =
+                                                        implGen
+                                                            ?.params
+                                                            ?.toList()
+                                                            .orEmpty()
+                                                            .filterIsInstance<GenericParam.TypeParam>()
+                                                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                                    if (formalTps.size == parsedRecv.typeArgs.size) {
+                                                        for ((formal, actual) in formalTps.zip(parsedRecv.typeArgs)) {
+                                                            val cleanActual = actual.trim()
+                                                            if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
+                                                                put(formal, cleanActual)
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         emitter.extractClosureExpectedParamAndReturnTypes(
                                             methodSig,
                                             argIdx,
                                             recvOwnerSimple ?: selfTypeName,
                                             callExpectedResultTy = methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType,
+                                            explicitTypeSubstitutions = recvTypeArgSubst,
                                         )
+                                    }
                                     else -> null
                                 }
                             } else {
@@ -1354,8 +1382,15 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
                 try {
                     if (idx == 0 && writeArgExpectedPointee != null) {
                         emitter.currentExpectedParseTargetType = writeArgExpectedPointee
+                        val writeNumKind = emitter.resolveNumericKind(writeArgExpectedPointee)
+                        if (writeNumKind != null) {
+                            emitter.renderTypedNumericInitializer(nonUnitArgs[idx], writeNumKind, ctx.indent, ctx.selfTypeName)
+                        } else {
+                            emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName)
+                        }
+                    } else {
+                        emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName)
                     }
-                    emitter.renderExpr(nonUnitArgs[idx], ctx.indent, ctx.selfTypeName)
                 } finally {
                     emitter.currentExpectedParseTargetType = savedTarget
                 }
@@ -2183,6 +2218,17 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 return "List(${args[0]}) { ${emitter.renderExpr(repArg, ctx.indent, ctx.selfTypeName)} }"
             }
         }
+        val recvParsedForBox = ctx.inferredRecvTy?.asKotlinRenderedType()
+        if (recvParsedForBox?.simpleName == "Box" && "Box" !in emitter.inspector.declaredTypeNames && args.isEmpty()) {
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            if (rawMethod == "as_mut_ptr" || rawMethod == "as_ptr") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
+                return "Box.${ctx.method}($receiver)"
+            }
+            if (rawMethod == "assume_init") {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
+            }
+        }
         if ((rawMethod == "push_str" || (rawMethod == "push" && !ctx.isVecReceiver)) && args.size == 1) {
             emitter.tryRenderStringAppendMethod(expr, receiver, args[0], ctx.selfTypeName)?.let { return it }
         }
@@ -2980,8 +3026,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     val methodWitnessTarget =
         if (inferredRecvOwnerSimple != null && inferredRecvOwnerSimple in emitter.activeTypeParamNames) {
             emitter.currentTypeParamTraitBounds[inferredRecvOwnerSimple].orEmpty().firstNotNullOfOrNull { tr ->
-                emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
-                    ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
+                emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
             }
         } else {
             emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)

@@ -1356,6 +1356,7 @@ private class TypeParamWitnessAnalyzer(
     private val localRenderedTypes = linkedMapOf<String, String>()
     private val paramSynTypes = linkedMapOf<String, SynType>()
     private val discovered = linkedMapOf<Pair<String, String>, String>()
+    private val transitiveWitnessSpecs = linkedMapOf<Pair<String, String>, TypeParamWitnessSpec>()
     private val ufcsTraitsByKey = linkedMapOf<Pair<String, String>, LinkedHashSet<String>>()
     private val observedCallSites = linkedMapOf<Pair<String, String>, MutableList<Pair<List<Expr>, String?>>>()
     private val fnRetRendered: String? by lazy(LazyThreadSafetyMode.NONE) {
@@ -1973,6 +1974,9 @@ private class TypeParamWitnessAnalyzer(
                             }
                         if (mappedKt in fnTypeParams || mappedKt in boundsByTp) {
                             discovered.getOrPut(mappedKt to ws.rawMethodName) { mappedKt }
+                            if ((mappedKt to ws.rawMethodName) !in transitiveWitnessSpecs) {
+                                transitiveWitnessSpecs[mappedKt to ws.rawMethodName] = ws
+                            }
                         }
                     }
                 }
@@ -2810,11 +2814,21 @@ private class TypeParamWitnessAnalyzer(
                 }
                 else ->
                     traitSigPair?.first
+                        ?: transitiveWitnessSpecs[keyPair]?.let { tw ->
+                            if (tw.actualTp == actualTp) {
+                                tw.kotlinFnType
+                            } else {
+                                substituteTypeParamsLexical(tw.kotlinFnType, mapOf(tw.actualTp to actualTp))
+                            }
+                        }
                         ?: inferCallSiteWitnessFnType(keyPair, actualTp)
                         ?: "(Any?) -> Any?"
             }
         registerMissingTypesInWitnessType(fnType, traitSubpkgHint)
-        val isInstMethod = rawMethod == "clone" || traitSigPair?.second == true
+        val isInstMethod =
+            rawMethod == "clone" ||
+                traitSigPair?.second == true ||
+                transitiveWitnessSpecs[keyPair]?.isInstanceMethod == true
         return TypeParamWitnessSpec(
             keyTp = keyPair.first,
             actualTp = actualTp,
@@ -3066,7 +3080,6 @@ internal fun KotlinJ2KEmitter.crossFileTraitMethodWitnessTarget(
     while (queue.isNotEmpty()) {
         val cur = queue.removeFirst()
         if (!visited.add(cur)) continue
-        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, cur, rawMethod)?.let { return it }
         val decl = lookupDeclaredTraitAst(cur)
         val defaultFn =
             decl
@@ -3081,6 +3094,7 @@ internal fun KotlinJ2KEmitter.crossFileTraitMethodWitnessTarget(
         if (defaultFn != null) {
             return Triple(defaultFn.sig, defaultFn.default!!, decl.generics)
         }
+        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, cur, rawMethod)?.let { return it }
         decl?.supertraits?.toList()?.forEach { bound ->
             (bound as? TypeParamBound.Trait)
                 ?.takeIf { it.maybe == null }

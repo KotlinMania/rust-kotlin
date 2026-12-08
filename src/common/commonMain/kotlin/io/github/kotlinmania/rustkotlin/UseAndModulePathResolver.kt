@@ -2385,7 +2385,7 @@ private class KotlinImportPathResolver(
             sub == "thread" && leaf == "ThreadId" -> "$stdNs.thread.id.ThreadId"
             sub == "cmp" && (leaf == "min" || leaf == "max") -> "$coreNs.cmp.$leaf"
             sub == "slice" && (leaf == "fromRef" || leaf == "fromMut") -> "$coreNs.slice.raw.$leaf"
-            sub == "ops" && (leaf == "Range" || leaf == "RangeInclusive") -> "$coreNs.ops.range.$leaf"
+            sub == "ops" && leaf in setOf("Bound", "Range", "RangeBounds", "RangeFrom", "RangeFull", "RangeInclusive", "RangeTo", "RangeToInclusive") -> "$coreNs.ops.range.$leaf"
             sub == "ops" && leaf == "ControlFlow" -> "$coreNs.ops.controlflow.ControlFlow"
             sub == "any" && leaf == "TypeId" -> "$coreNs.any.TypeId"
             sub == "time" && leaf == "Duration" -> "$coreNs.time.Duration"

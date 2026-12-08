@@ -795,13 +795,17 @@ class BTreeBatchTranslationTest {
             pub trait Iterator {
                 type Item;
                 fn next(&mut self) -> Option<Self::Item>;
-                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
                 where
                     Self: Sized,
                     F: FnMut(B, Self::Item) -> R,
                     R: Try<Output = B>,
                 {
-                    R::from_output(init)
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    try { accum }
                 }
             }
             pub struct SkipWhile<I, P> { iter: I, predicate: P }
@@ -854,7 +858,7 @@ class BTreeBatchTranslationTest {
         assertContains(adaptersKt, "(SkipWhile<I, (Item) -> Boolean>).step()")
         assertFalse(adaptersKt.contains("I.Item"), adaptersKt)
         assertContains(adaptersKt, "andThenOrClear(this.iter, { it.next() })")
-        assertContains(adaptersKt, "iter.tryFold(acc, fold, fromOutputRFn)")
+        assertContains(adaptersKt, "iter.tryFold(acc, fold, fromOutputRFn, fromResidualRFn)")
         assertContains(adaptersKt, "p.peek()")
 
         val btreeWave6Rs =
@@ -916,13 +920,17 @@ class BTreeBatchTranslationTest {
             pub trait Iterator {
                 type Item;
                 fn next(&mut self) -> Option<Self::Item>;
-                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
                 where
                     Self: Sized,
                     F: FnMut(B, Self::Item) -> R,
                     R: Try<Output = B>,
                 {
-                    R::from_output(init)
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    try { accum }
                 }
                 fn fold<B, F>(self, init: B, _f: F) -> B
                 where
@@ -995,6 +1003,7 @@ class BTreeBatchTranslationTest {
         assertContains(iterKt, "ControlFlow.fromOutput(wArg0)")
         assertContains(iterKt, "ControlFlow.fromResidual(wArg0)")
         assertContains(iterKt, ".intoTry(fromOutputRFn)")
+        assertFalse(iterKt.contains("this.iter.tryFold(init, check(flag, p, fold, branchRFn, fromOutputRFn, fromResidualRFn), { wArg0 -> wArg0.branch() }"), iterKt)
         assertContains(iterKt, "): IntersperseWith<I, () -> Item, Item>")
         assertContains(iterKt, "var accum = accumInit")
 
@@ -1046,13 +1055,17 @@ class BTreeBatchTranslationTest {
             pub trait Iterator {
                 type Item;
                 fn next(&mut self) -> Option<Self::Item>;
-                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
                 where
                     Self: Sized,
                     F: FnMut(B, Self::Item) -> R,
                     R: Try<Output = B>,
                 {
-                    R::from_output(init)
+                    let mut accum = init;
+                    while let Some(x) = self.next() {
+                        accum = f(accum, x)?;
+                    }
+                    try { accum }
                 }
             }
             pub struct MapWhile<I, P> { iter: I, predicate: P }
@@ -1117,5 +1130,139 @@ class BTreeBatchTranslationTest {
         assertContains(setKt, "Sub<BTreeSet<T>, BTreeSet<T>>")
         assertContains(setKt, "check(matchElem")
         assertFalse(setKt.contains("as ForceResult.Internal"), setKt)
+    }
+
+    @Test
+    fun wave9BoxAllocMutPtrWriteNavigateTuplesWitnessesAndCrossFileOptionFieldsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val multiFiles =
+            listOf(
+                "map.rs" to
+                    """
+                    use core::ops::Bound;
+                    pub struct Root<K, V> { pub k: K, pub v: V }
+                    pub struct BTreeMap<K, V, A> {
+                        pub root: Option<Root<K, V>>,
+                        pub alloc: A,
+                    }
+                    pub struct IntoIter<K, V, A> {
+                        pub alloc: A,
+                        pub count: usize,
+                    }
+                    impl<K, V, A: Default> Default for IntoIter<K, V, A> {
+                        fn default() -> Self {
+                            IntoIter { alloc: Default::default(), count: 0 }
+                        }
+                    }
+                    pub fn bound_check(b: Bound<i32>) -> i32 {
+                        match b {
+                            Bound::Included(x) => x,
+                            _ => 0,
+                        }
+                    }
+                    """.trimIndent(),
+                "entry.rs" to
+                    """
+                    use super::map::{BTreeMap, Root};
+                    pub struct Dormant<T> { pub inner: T }
+                    impl<T> Dormant<T> {
+                        pub fn reborrow(&mut self) -> &mut T { &mut self.inner }
+                    }
+                    pub struct Vacant<K, V, A> { pub dormant: Dormant<BTreeMap<K, V, A>> }
+                    impl<K, V, A> Vacant<K, V, A> {
+                        pub fn touch(&mut self, r: Root<K, V>) {
+                            let map = unsafe { self.dormant.reborrow() };
+                            let _ = map.root.insert(r);
+                            let _ = map.root.as_mut().unwrap();
+                        }
+                    }
+                    """.trimIndent(),
+                "node.rs" to
+                    """
+                    use alloc::boxed::Box;
+                    pub trait Allocator {}
+                    pub struct LeafNode<K, V> { pub len: u16, pub k: K, pub v: V }
+                    impl<K, V> LeafNode<K, V> {
+                        pub unsafe fn init(this: *mut Self) {
+                            unsafe { (&raw mut (*this).len).write(0); }
+                        }
+                        pub fn new<A: Allocator>(alloc: A) -> Box<Self, A> {
+                            let mut leaf = Box::new_uninit_in(alloc);
+                            unsafe {
+                                LeafNode::init(leaf.as_mut_ptr());
+                                leaf.assume_init()
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "navigate.rs" to
+                    """
+                    pub struct Handle<B, K, V> { pub b: B, pub k: K, pub v: V }
+                    pub struct ValMut;
+                    pub struct LeafRange<BorrowType, K, V> { pub front: Option<Handle<BorrowType, K, V>> }
+                    impl<BorrowType, K, V> LeafRange<BorrowType, K, V> {
+                        pub fn perform<R>(&mut self, f: impl Fn(Handle<BorrowType, K, V>) -> R) -> Option<R> {
+                            self.front.take().map(f)
+                        }
+                    }
+                    impl<K, V> LeafRange<ValMut, K, V> {
+                        pub fn next_checked(&mut self) -> Option<Handle<ValMut, K, V>> {
+                            self.perform(|kv| unsafe { core::ptr::read(&kv) })
+                        }
+                    }
+                    pub trait IsSetVal { fn is_set_val() -> bool; }
+                    pub fn inner_bifurcate<V: IsSetVal>(v: V) -> Result<(i32, usize, usize, bool, i64), ()> {
+                        let _ = V::is_set_val();
+                        let _ = v;
+                        Ok((1, 2, 3, true, 4))
+                    }
+                    pub fn outer_bifurcate<V: IsSetVal>(v: V) -> i32 {
+                        match inner_bifurcate(v) {
+                            Ok((a, b, c, mut d, e)) => {
+                                d = !d;
+                                let _ = (b, c, d, e);
+                                a
+                            }
+                            Err(_) => 0,
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val btreeMeta =
+            buildCrateRawAbiMetadataFromSources(
+                multiFiles,
+                splitModuleRoots = true,
+            )
+        val btreeHeader =
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.btree",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.btree",
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(btreeMeta)
+        val rendered =
+            multiFiles.associate { (fileName, src) ->
+                val sub = fileName.removeSuffix(".rs")
+                fileName to renderSingleKotlinFile(src, btreeHeader.copy(packageName = "io.github.kotlinmania.btree.$sub")).text
+            }
+        val mapKt = rendered.getValue("map.rs")
+        assertContains(mapKt, "import $coreNs.ops.range.Bound")
+        val entryKt = rendered.getValue("entry.rs")
+        assertContains(entryKt, ".also { map.root = it }")
+        assertContains(entryKt, "map.root!!")
+        val nodeKt = rendered.getValue("node.rs")
+        assertContains(nodeKt, "0u.toUShort()")
+        assertContains(nodeKt, "Box<LeafNode<K, V>, A>")
+        assertContains(nodeKt, "Box.newUninitIn<LeafNode<K, V>, A>(alloc)")
+        assertContains(nodeKt, "Box.asMutPtr(leaf)")
+        assertContains(nodeKt, "import $allocNs.boxed.assumeInit")
+        val navKt = rendered.getValue("navigate.rs")
+        assertContains(navKt, "Handle<ValMut, K, V>")
+        assertContains(navKt, "isSetValVFn: () -> Boolean")
+        assertContains(navKt, "okVal[0] as Int")
+        assertContains(navKt, "okVal[4] as Long")
     }
 }

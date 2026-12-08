@@ -69,7 +69,18 @@ stdlibGenericTypeRules:
     unlessDeclared: true
     replace: "{last}"
 
-  - match: "Box Rc Arc NoDrop"
+  - match: "Box"
+    arity: 1
+    unlessDeclared: true
+    replace: "{0}"
+
+  - match: "Box"
+    minArity: 2
+    unlessDeclared: true
+    imports: ["{allocNs}.boxed.Box"]
+    replace: "Box<{args}>"
+
+  - match: "Rc Arc NoDrop"
     minArity: 1
     unlessDeclared: true
     replace: "{0}"

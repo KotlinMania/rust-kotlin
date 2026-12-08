@@ -244,6 +244,7 @@ internal class KotlinJ2KEmitter(
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
+    internal var currentScrutineeSynTypes: Map<String, SynType> = emptyMap()
     internal var currentRefTypedLocals: Set<String> = emptySet()
     internal var currentDefaultPrimitiveLitLocals: Set<String> = emptySet()
     internal var currentBlockStaticConstTypedLocals: Map<String, String> = emptyMap()

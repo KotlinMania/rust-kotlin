@@ -345,6 +345,7 @@ internal data class CrateRawAbiMetadata(
     val numericTypeKinds: Map<String, String> = emptyMap(),
     val pointerTypeAliases: Map<String, String> = emptyMap(),
     val structFieldTypes: Map<String, String> = emptyMap(),
+    val nullableStructFields: Set<String> = emptySet(),
     val fnReturnTypes: Map<String, String> = emptyMap(),
     val symbolSubpackages: Map<String, List<String>> = emptyMap(),
     val subpackageRawLeafNames: Map<String, String> = emptyMap(),
@@ -684,6 +685,7 @@ internal open class CrateTokenScanSink(
     val qualifiedAliasLeafTargets = linkedMapOf<String, Pair<String, String>>()
     val fnTypeSpecs = linkedMapOf<String, RawFnTypeTokenSpec>()
     val structFieldTypes = linkedMapOf<String, String>()
+    val nullableStructFields = linkedSetOf<String>()
     val symbolSubpackages = linkedMapOf<String, MutableSet<String>>()
     val flattenedInlineModules = linkedMapOf<String, String>()
     val moduleUseAliases = linkedMapOf<String, MutableMap<String, List<String>>>()
@@ -1039,6 +1041,7 @@ private class CrateAbiSessionScanner(
             numericTypeKinds = numericKinds,
             pointerTypeAliases = pointerAliases.mapValues { (_, spec) -> "${if (spec.first) "mut" else "const"}:${spec.second}" },
             structFieldTypes = structFieldTypes,
+            nullableStructFields = nullableStructFields,
             fnReturnTypes = rawFnReturnTypes.filterValues { it.isNotEmpty() },
             symbolSubpackages = symbolSubpackages.mapValues { it.value.toList() },
             subpackageRawLeafNames = subpkgToRawLeaf,

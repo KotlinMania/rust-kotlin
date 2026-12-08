@@ -602,8 +602,25 @@ private class ExprTypeInferenceEngine(
             if (inferred.endsWith("?") && rawPointerPointeeType(inferred) == null) return true
         }
         if (renderedReceiver in emitter.currentNullableLocals || renderedReceiver.contains("?.let(")) return true
-        val (ownerType, fieldName) = emitter.extractOwnerAndFieldName(expr, selfTypeName) ?: return false
-        return ownerType != null && fieldName in inspector.nullableFieldsByType[ownerType].orEmpty()
+        val (ownerType, fieldName) = emitter.extractOwnerAndFieldName(expr, selfTypeName) ?: (null to null)
+        if (ownerType != null && fieldName != null && fieldName in inspector.nullableFieldsByType[ownerType].orEmpty()) {
+            return true
+        }
+        val fieldExpr = core as? Expr.Field
+        val namedField = (fieldExpr?.member as? Member.Named)?.ident?.toString()?.let(::rustFieldIdentToKotlin)
+        if (fieldExpr != null && namedField != null && headerContext.crateNullableStructFields.isNotEmpty()) {
+            val baseTy = emitter.inferExprRenderedType(fieldExpr.base, selfTypeName)?.removeSuffix("?")?.trim()
+            val baseSimple = baseTy?.simpleKotlinTypeName()
+            if (baseSimple != null &&
+                (
+                    "$baseSimple.$namedField" in headerContext.crateNullableStructFields ||
+                        emitter.scopedAbiKeysForRenderedType(baseTy).any { "$it.$namedField" in headerContext.crateNullableStructFields }
+                )
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     fun inferRenderedType(expr: Expr): String? =
@@ -949,6 +966,32 @@ private class ExprTypeInferenceEngine(
             }
         }
         emitter.resolvePrimitiveFromBytesSpec(expr)?.let { return it.second }
+        run {
+            val fnPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }
+            val rawSegs = fnPath?.path?.cleanIdentStrings().orEmpty()
+            if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Box" &&
+                rawSegs.last() in setOf("new_uninit_in", "try_new_uninit_in") &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                val target =
+                    (emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
+                        ?.trim()
+                        ?.let { raw -> rustResultOkPayloadType(raw) ?: raw }
+                val parsedBox = target?.asKotlinRenderedType()?.takeIf { it.simpleName == "Box" && it.typeArgs.size == 2 }
+                if (parsedBox != null) {
+                    val elemArg =
+                        parsedBox.typeArgs[0]
+                            .asKotlinRenderedType()
+                            ?.takeIf { it.simpleName == "MaybeUninit" && it.typeArgs.size == 1 }
+                            ?.typeArgs
+                            ?.first()
+                            ?: parsedBox.typeArgs[0]
+                    val boxTy = "Box<MaybeUninit<$elemArg>, ${parsedBox.typeArgs[1]}>"
+                    return if (rawSegs.last() == "try_new_uninit_in") "Result<$boxTy, AllocError>" else boxTy
+                }
+            }
+        }
         if (isInCoreOrRustLangScope()) {
             val fnPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }
             val rawSegs = fnPath?.path?.cleanIdentStrings().orEmpty()
@@ -1667,6 +1710,22 @@ private class ExprTypeInferenceEngine(
         }
         if (expr.args.isEmpty() && expr.turbofish == null) {
             val recvParsed = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+            if (recvParsed?.simpleName == "Box" &&
+                recvParsed.typeArgs.isNotEmpty() &&
+                rawMethod in setOf("as_mut_ptr", "as_ptr") &&
+                "Box" !in inspector.declaredTypeNames
+            ) {
+                val inner = recvParsed.typeArgs[0].trim()
+                val pointee =
+                    inner
+                        .asKotlinRenderedType()
+                        ?.takeIf { it.simpleName == "MaybeUninit" && it.typeArgs.size == 1 }
+                        ?.typeArgs
+                        ?.first()
+                        ?.trim()
+                        ?: inner
+                return if (rawMethod == "as_mut_ptr") "MutPtr<$pointee>" else "ConstPtr<$pointee>"
+            }
             if (recvParsed != null && recvParsed.typeArgs.isNotEmpty()) {
                 val recvOwner = emitter.resolveTypeAliasOwnerName(recvParsed.simpleName)
                 val crateMethod =

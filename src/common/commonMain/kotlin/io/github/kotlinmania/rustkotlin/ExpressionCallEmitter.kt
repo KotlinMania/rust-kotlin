@@ -2991,7 +2991,47 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
             }
         }
     }
+    if (targetBase.isNotEmpty() &&
+        targetBase !in setOf("Any", "RustAny", "Unit", "Nothing") &&
+        targetBase !in activeTypeParamNames
+    ) {
+        val companionDefaultTarget =
+            sameFileUniqueImplMethod(targetBase, "default")
+                ?.takeIf {
+                    !it.first.sig.hasSelfReceiver() &&
+                        it.first.sig.inputs
+                            .isEmpty()
+                }?.let { Triple(it.first.sig, it.first.block, it.second) }
+                ?: CrateFnAstRegistry
+                    .lookupMethod(headerContext.crateFnAstRegistryKey, targetBase, "default")
+                    ?.takeIf { !it.first.hasSelfReceiver() && it.first.inputs.isEmpty() }
+        if (companionDefaultTarget != null && parsedTarget != null) {
+            val explicitTypeSyns = parsedTarget.typeArgs.mapNotNull(::renderedKotlinTypeToSynType)
+            val witnessArgs =
+                if (explicitTypeSyns.size == parsedTarget.typeArgs.size) {
+                    val combinedSig =
+                        companionDefaultTarget.first.copy(
+                            generics = mergeGenerics(companionDefaultTarget.third, companionDefaultTarget.first.generics),
+                        )
+                    resolveForwardedWitnessArgsForSignature(
+                        calleeSig = combinedSig,
+                        calleeBlock = companionDefaultTarget.second,
+                        explicitTypeArgs = explicitTypeSyns,
+                        renderedExistingArgs = emptyList(),
+                        selfTypeName = targetBase,
+                        expectedReturnRenderedType = targetTy,
+                    )
+                } else {
+                    emptyList()
+                }
+            if (witnessArgs.isNotEmpty() || '.' in parsedTarget.headPath) {
+                val ownerPrefix = parsedTarget.headPath.ifEmpty { targetBase }
+                return "$ownerPrefix.default(${witnessArgs.joinToString(", ")})"
+            }
+        }
+    }
     val init = defaultInitializerForType(targetTy)
+    val qualifiedOwnerPrefix = parsedTarget?.headPath?.takeIf { it.isNotEmpty() } ?: targetBase
     return when {
         init != "null as $targetTy" &&
             init != "$targetTy()" &&
@@ -3008,7 +3048,7 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
                     headerContext.externalCrateSymbolPackages
                         .values
                         .any { targetBase in it }
-            ) -> "$targetBase.default()"
+            ) -> "$qualifiedOwnerPrefix.default()"
         else -> rawCalleeFallback?.let { "$it()" }
     }
 }
@@ -3020,13 +3060,15 @@ private object DefaultTraitCallRule : CalleeDispatchRule() {
         val expectedTarget = emitter.currentExpectedParseTargetType?.trim()?.takeIf { it.isNotEmpty() }
         if (expectedTarget != null) {
             emitter.currentTypeParamWitnessCalls[expectedTarget to "default"]?.let { return "$it()" }
-            if (expectedTarget !in emitter.activeTypeParamNames) {
+            if (expectedTarget.headKotlinTypePath() !in emitter.activeTypeParamNames) {
                 emitter.resolveDefaultTraitExpr(expectedTarget, null)?.let { resolved ->
                     if (resolved != "Default.default()") return resolved
                 }
             }
         }
-        emitter.currentTypeParamWitnessCalls["*" to "default"]?.let { return "$it()" }
+        if (expectedTarget == null || expectedTarget.headKotlinTypePath() in emitter.activeTypeParamNames) {
+            emitter.currentTypeParamWitnessCalls["*" to "default"]?.let { return "$it()" }
+        }
         val targetTy = expectedTarget ?: emitter.currentEnclosingReturnRenderedType
         return emitter.resolveDefaultTraitExpr(targetTy, ctx.callee) ?: "${ctx.callee}()"
     }
@@ -3441,6 +3483,54 @@ private object TransparentBoxNewCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
         if (ctx.nonUnitArgs.size != 1) return null
         val segs = ctx.rawFuncPathSegs
+        if (segs.size >= 2 &&
+            segs[segs.lastIndex - 1] == "Box" &&
+            segs.last() in setOf("new_uninit_in", "try_new_uninit_in") &&
+            segs.dropLast(2).all { it in setOf("std", "alloc", "boxed") } &&
+            "Box" !in ctx.emitter.inspector.declaredTypeNames
+        ) {
+            val emitter = ctx.emitter
+            val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
+            val ktMethod = rustFunctionIdentToKotlin(segs.last())
+            val explicitTypeArgs =
+                (
+                    ctx.plainFuncPath
+                        ?.path
+                        ?.segments
+                        ?.last()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.map { emitter.renderType(it.type, ctx.selfTypeName) }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: run {
+                        val candidateTarget =
+                            emitter.currentExpectedParseTargetType
+                                ?: emitter.currentEnclosingReturnRenderedType
+                        val unwrapped =
+                            candidateTarget?.trim()?.let { raw ->
+                                rustResultOkPayloadType(raw) ?: raw
+                            }
+                        val parsedBox = unwrapped?.asKotlinRenderedType()?.takeIf { it.simpleName == "Box" }
+                        val boxArgs = parsedBox?.typeArgs.orEmpty()
+                        if (boxArgs.size == 2 && boxArgs.none { it.isBlank() || it == "*" || it == "Any?" }) {
+                            val elemArg =
+                                boxArgs[0]
+                                    .asKotlinRenderedType()
+                                    ?.takeIf { it.simpleName == "MaybeUninit" && it.typeArgs.size == 1 }
+                                    ?.typeArgs
+                                    ?.first()
+                                    ?: boxArgs[0]
+                            listOf(elemArg, boxArgs[1])
+                        } else {
+                            null
+                        }
+                    }
+            val typeArgSuffix = explicitTypeArgs?.let { "<${it.joinToString(", ")}>" }.orEmpty()
+            return "Box.$ktMethod$typeArgSuffix(${ctx.renderArg(0)})"
+        }
         val isBoxNew =
             segs.size >= 2 &&
                 segs[segs.lastIndex - 1] == "Box" &&
