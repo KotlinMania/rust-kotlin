@@ -3134,7 +3134,7 @@ class BTreeBatchTranslationTest {
         assertContains(flattenKt, "fold: (Acc, ItemU) -> Acc")
 
         val arrayKt = renderCore(5, "array")
-        assertContains(arrayKt, "iter: Iterator<*, T>")
+        assertContains(arrayKt, "ImplI : Iterator<*, T>")
         assertFalse("import $coreNs.ops.trytrait.ChangeOutputType" in arrayKt, arrayKt)
         assertFalse("ChangeOutputType" in arrayKt, arrayKt)
         assertContains(arrayKt, "): TryType")
@@ -4376,5 +4376,225 @@ class BTreeBatchTranslationTest {
 
         val drainKt = renderCore(11, "array.drain")
         assertContains(drainKt, "dropInPlace<MutableList<T>>(NonNull.from(slice).asPtr())")
+    }
+
+    @Test
+    fun wave34DrainDropInPlaceIfSliceIterReadElemRefIterInnerIndexRangeAndWitnessApitImplIterTryMapAndOptionSliceMethodsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ptr/mod.rs" to
+                    """
+                    pub unsafe fn read<T>(_src: *const T) -> T { loop {} }
+                    pub unsafe fn drop_in_place<T: ?Sized>(_to_drop: *mut T) {}
+                    """.trimIndent(),
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> {
+                        Continue(C),
+                        Break(B),
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O>: Sized {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub type ChangeOutputType<T, V> = <<T as Try>::Residual as Residual<V>>::TryType;
+                    pub struct NeverShortCircuit<T>(pub T);
+                    impl<T> NeverShortCircuit<T> {
+                        pub fn wrap_mut_1<A>(mut f: impl FnMut(A) -> T) -> impl FnMut(A) -> NeverShortCircuit<T> {
+                            move |a| NeverShortCircuit(f(a))
+                        }
+                    }
+                    """.trimIndent(),
+                "ops/index_range.rs" to
+                    """
+                    #[derive(Clone)]
+                    pub struct IndexRange {
+                        start: usize,
+                        end: usize,
+                    }
+                    impl IndexRange {
+                        pub fn start(&self) -> usize { self.start }
+                        pub fn end(&self) -> usize { self.end }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                    }
+                    """.trimIndent(),
+                "array/drain.rs" to
+                    """
+                    use crate::mem::ManuallyDrop;
+                    use crate::ptr::{NonNull, drop_in_place, from_raw_parts_mut};
+                    pub struct Drain<'l, 'f, T, F> {
+                        ptr: NonNull<T>,
+                        f: &'f mut F,
+                    }
+                    impl<'l, 'f, T, U, F: FnMut(T) -> U> Drain<'l, 'f, T, F> {
+                        pub unsafe fn new<const N: usize>(_array: &'l mut ManuallyDrop<[T; N]>, _f: &'f mut F) -> Self {
+                            loop {}
+                        }
+                    }
+                    impl<T, U, F: FnMut(T) -> U> FnMut<(usize,)> for &mut Drain<'_, '_, T, F> {
+                        extern "rust-call" fn call_mut(&mut self, (_idx,): (usize,)) -> U {
+                            loop {}
+                        }
+                    }
+                    impl<T, F> Drop for Drain<'_, '_, T, F> {
+                        fn drop(&mut self) {
+                            let slice = if true {
+                                from_raw_parts_mut::<[T]>(self.ptr.as_ptr(), 1)
+                            } else {
+                                unsafe { from_raw_parts_mut::<[T]>(self.ptr.as_ptr(), 2) }
+                            };
+                            unsafe { drop_in_place(slice) }
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    use crate::ptr::read;
+                    pub struct IntoIter<T, const N: usize> {
+                        data: [T; N],
+                    }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        pub fn as_mut_slice(&mut self) -> &mut [T] { &mut self.data }
+                        pub unsafe fn get_elem(&mut self, idx: usize) -> T {
+                            let elem_ref = unsafe { self.as_mut_slice().get_unchecked_mut(idx) };
+                            unsafe { read(elem_ref) }
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter/iter_inner.rs" to
+                    """
+                    use crate::mem::MaybeUninit;
+                    use crate::ops::IndexRange;
+                    trait PartialDrop {
+                        unsafe fn partial_drop(&mut self, alive: IndexRange);
+                    }
+                    impl<T> PartialDrop for [MaybeUninit<T>] {
+                        unsafe fn partial_drop(&mut self, alive: IndexRange) {
+                            unsafe { self.get_unchecked_mut(alive).assume_init_drop(); }
+                        }
+                    }
+                    pub struct PolymorphicIter<DATA: ?Sized>
+                    where
+                        DATA: PartialDrop,
+                    {
+                        alive: IndexRange,
+                        data: DATA,
+                    }
+                    impl<DATA: ?Sized> Drop for PolymorphicIter<DATA>
+                    where
+                        DATA: PartialDrop,
+                    {
+                        fn drop(&mut self) {
+                            unsafe { self.data.partial_drop(self.alive.clone()) }
+                        }
+                    }
+                    impl<T> PolymorphicIter<[MaybeUninit<T>]> {
+                        pub fn as_slice(&self) -> &[T] {
+                            unsafe { self.data.get_unchecked(self.alive.clone()).assume_init_ref() }
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::array::drain::Drain;
+                    use crate::iter::Iterator;
+                    use crate::mem::ManuallyDrop;
+                    use crate::ops::{ChangeOutputType, NeverShortCircuit, Residual, Try};
+                    pub struct TryFromSliceError(());
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    pub fn call_chunk<I: Iterator<Item = i32>>(it: &mut I) -> Option<i32> {
+                        iter_next_chunk::<i32, 4>(it)
+                    }
+                    pub fn try_from_fn<F, const N: usize, R>(mut cb: F) -> ChangeOutputType<R, [R::Output; N]>
+                    where
+                        F: FnMut(usize) -> R,
+                        R: Try<Residual: Residual<[R::Output; N]>>,
+                    {
+                        let _ = cb(0);
+                        loop {}
+                    }
+                    impl<T, const N: usize> [T; N] {
+                        pub fn map<F, U>(self, f: F) -> [U; N]
+                        where
+                            F: FnMut(T) -> U,
+                        {
+                            self.try_map(NeverShortCircuit::wrap_mut_1(f)).0
+                        }
+                        pub fn try_map<R>(self, mut f: impl FnMut(T) -> R) -> ChangeOutputType<R, [R::Output; N]>
+                        where
+                            R: Try<Residual: Residual<[R::Output; N]>>,
+                        {
+                            let mut me = ManuallyDrop::new(self);
+                            let mut f = unsafe { Drain::new(&mut me, &mut f) };
+                            try_from_fn(&mut f)
+                        }
+                        pub fn split_ref<const M: usize>(&self) -> (&[T; M], &[T]) {
+                            self.split_first_chunk::<M>().unwrap()
+                        }
+                    }
+                    impl<'a, T, const N: usize> TryFrom<&'a [T]> for &'a [T; N] {
+                        type Error = TryFromSliceError;
+                        fn try_from(slice: &'a [T]) -> Result<&'a [T; N], TryFromSliceError> {
+                            slice.as_array().ok_or(TryFromSliceError(()))
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val drainKt = renderCore(5, "array.drain")
+        assertContains(drainKt, "dropInPlace<MutableList<T>>(NonNull.from(slice).asPtr())")
+
+        val arrayIterKt = renderCore(6, "array.iter")
+        assertContains(arrayIterKt, "read<T>(NonNull.from(elemRef).asPtr().asConstPtr())")
+
+        val iterInnerKt = renderCore(7, "array.iter.iterinner")
+        assertContains(iterInnerKt, "partialDropDataFn(this.data, this.alive.clone())")
+        assertContains(iterInnerKt, "this.getUncheckedMut(alive.start() until alive.end())")
+        assertContains(iterInnerKt, "idxRange.start() until idxRange.end()")
+
+        val arrayModKt = renderCore(8, "array")
+        assertContains(arrayModKt, "public fun <T, ImplI : Iterator<*, T>> iterNextChunk(iter: ImplI")
+        assertContains(arrayModKt, "iterNextChunk<Int, _>(it, 4)")
+        assertContains(arrayModKt, "{ fnArg0 -> f1.callMut(fnArg0) }")
+        assertContains(arrayModKt, "NeverShortCircuit.fromOutput")
+        assertContains(arrayModKt, ").value")
+        assertFalse(").first" in arrayModKt, arrayModKt)
+        assertFalse(".unwrap()" in arrayModKt, arrayModKt)
+        assertFalse(".okOr(" in arrayModKt, arrayModKt)
     }
 }

@@ -2281,7 +2281,8 @@ private class CrateAbiSessionScanner(
         }
 
         fun resolveImplSelfTargetOwnerKt(selfTy: SynType): String? {
-            val unwrapped = unwrapSynType(selfTy)
+            var unwrapped = unwrapSynType(selfTy)
+            while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
             if (unwrapped is SynType.Tuple && unwrapped.elems.isEmpty()) return "Unit"
             if (unwrapped is SynType.Ptr) {
                 return if (unwrapped.mutability is PointerMutability.Mut) "MutPtr" else "ConstPtr"

@@ -1023,6 +1023,23 @@ private class MethodCallLoweringContext(
                                         emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.sources.once.once")
                                     }
                                 "$onceRef(${emitter.renderExpr(someCallInnerArg, indent, selfTypeName)})"
+                            } else if (cleanMethod in setOf("get_unchecked", "get_unchecked_mut") &&
+                                argIdx == 0 &&
+                                allMethodArgs.size == 1 &&
+                                localOrInferredRecvTy?.removeSuffix("?")?.trim()?.let { it.startsWith("List<") || it.startsWith("MutableList<") } == true
+                            ) {
+                                val rawRenderedArg = emitter.renderExpr(argExpr, indent, selfTypeName)
+                                val argTyHead = emitter.inferExprRenderedType(argExpr, selfTypeName)?.headKotlinTypePath()?.simpleKotlinTypeName()
+                                if (argTyHead == "IndexRange") {
+                                    val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
+                                    if (unwrappedArg is Expr.Path && unwrappedArg.qself == null && unwrappedArg.path.segments.len() == 1) {
+                                        "$rawRenderedArg.start() until $rawRenderedArg.end()"
+                                    } else {
+                                        "($rawRenderedArg).let { idxRange -> idxRange.start() until idxRange.end() }"
+                                    }
+                                } else {
+                                    rawRenderedArg
+                                }
                             } else if (expectsAtomicArg) {
                                 emitter.renderTypedNumericInitializer(argExpr, atomicArgKind, indent, selfTypeName)
                             } else if (closureExpectation != null) {
@@ -3673,6 +3690,26 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     if (retTp?.headKotlinTypePath() == "ControlFlow") {
                         listOf("{ wArg0 -> ControlFlow.fromOutput(wArg0) }", "{ wArg0 -> ControlFlow.fromResidual(wArg0) }")
                     } else {
+                        val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                        val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+                        if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
+                    }
+                }
+                rawMethod == "try_map" && allMethodArgs.size == 1 -> {
+                    val fnArgUnwrapped = emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) as? Expr.Call
+                    val wrapSegs = (fnArgUnwrapped?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
+                    if (wrapSegs != null &&
+                        wrapSegs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
+                    ) {
+                        listOf(
+                            "{ wArg0 -> NeverShortCircuit.fromOutput(wArg0) }",
+                            "{ wArg0 -> NeverShortCircuit.fromResidual(wArg0) }",
+                        )
+                    } else {
+                        val retTp =
+                            (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
                         val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
                         val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
                         if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()

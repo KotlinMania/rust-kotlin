@@ -465,6 +465,7 @@ internal class CallLoweringContext(
             '<' !in callee &&
             (
                 (plainCalleeBase == "read" && emitter.importedSimpleNameToPkg["read"]?.endsWith(".ptr") == true) ||
+                    plainCalleeBase == "ptr.read" ||
                     plainCalleeBase.endsWith(".ptr.read")
             )
         ) {
@@ -1644,6 +1645,54 @@ internal class CallLoweringContext(
         if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
             return "$finalCoerced.toString()"
         }
+        val expectsFnFromCalleeBound =
+            paramSynTy != null &&
+                run {
+                    val paramIdent = singleUnqualifiedPathIdent(unwrapSynType(paramSynTy))?.let(::rustTypeIdentToKotlin)
+                    if (paramIdent == null) {
+                        false
+                    } else {
+                        val rawFnName = rawCallSegs.lastOrNull()
+                        val targetFn =
+                            rawFnName?.let { fnName ->
+                                emitter.sameFileUniqueTopFn(fnName)
+                                    ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, fnName)
+                            }
+                        targetFn != null &&
+                            paramIdent in
+                            emitter.extractFnTraitSubstitutions(
+                                targetFn.sig.generics.params
+                                    .toList(),
+                                targetFn.sig.generics.whereClause,
+                                null,
+                            )
+                    }
+                }
+        val effectiveArgTy =
+            (
+                finalCoerced
+                    .takeIf { it.isNotEmpty() && it.all { c -> c.isLetterOrDigit() || c == '_' } }
+                    ?.let { emitter.currentTypedLocals[it] }
+                    ?: argInferredTy
+            )?.trim()
+        if (((derefTargetTy != null && "->" in derefTargetTy) || expectsFnFromCalleeBound) &&
+            effectiveArgTy != null &&
+            "->" !in effectiveArgTy
+        ) {
+            val argHead = effectiveArgTy.headKotlinTypePath().simpleKotlinTypeName()
+            val hasCallMut =
+                argHead.isNotEmpty() &&
+                    (
+                        "callMut" in emitter.inspector.instanceMethodsByType[argHead].orEmpty() ||
+                            "$argHead.callMut" in emitter.headerContext.crateCompanionExtensionSubpackages ||
+                            "$argHead.callMut" in emitter.headerContext.crateInstanceMethodKeys
+                    )
+            if (hasCallMut) {
+                emitter.registerCompanionExtensionImportIfNeeded("$argHead.callMut")
+                val atom = emitter.atomicRecvExpr(argExpr, finalCoerced)
+                return "{ fnArg0 -> $atom.callMut(fnArg0) }"
+            }
+        }
         return coerceUByteArrayArgToCollection(finalCoerced, argInferredTy, derefTargetTy)
     }
 
@@ -2708,7 +2757,33 @@ internal class CallLoweringContext(
                                 ""
                             }
                         } else {
-                            augmentedTypeArgs
+                            if (augmentedTypeArgs.startsWith("<") && augmentedTypeArgs.endsWith(">") && plainFuncPath != null) {
+                                val rawCalleeName = plainFuncPath.path.lastCleanIdent()
+                                val targetTopFn =
+                                    rawCalleeName?.let { fnName ->
+                                        emitter.sameFileUniqueTopFn(fnName)
+                                            ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, fnName)
+                                    }
+                                val apitCount =
+                                    targetTopFn?.let { emitter.desugarSelfParamImplTraitArgs(it.sig).second.size } ?: 0
+                                val origTpCount =
+                                    targetTopFn
+                                        ?.sig
+                                        ?.generics
+                                        ?.params
+                                        ?.toList()
+                                        ?.count { it is GenericParam.TypeParam } ?: 0
+                                val explicitArgCount =
+                                    KotlinTokenWalker.splitTopLevelCommaList(augmentedTypeArgs.removePrefix("<").removeSuffix(">")).size
+                                if (apitCount > 0 && explicitArgCount == origTpCount) {
+                                    val extraUnderscores = List(apitCount) { "_" }.joinToString(", ")
+                                    "<${augmentedTypeArgs.removePrefix("<").removeSuffix(">")}, $extraUnderscores>"
+                                } else {
+                                    augmentedTypeArgs
+                                }
+                            } else {
+                                augmentedTypeArgs
+                            }
                         }
                     val pkgShadowQual =
                         if ('.' !in plainCalleeBase &&

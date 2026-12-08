@@ -1886,8 +1886,8 @@ private class ExprTypeInferenceEngine(
             }
         }
         if (expr.turbofish == null &&
-            rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
-            expr.args.len() >= 2
+            rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold", "try_map") &&
+            expr.args.len() >= 1
         ) {
             val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
             val segs = (lastArg?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
@@ -1915,6 +1915,13 @@ private class ExprTypeInferenceEngine(
             val recvTy = lazyRecvType?.removeSuffix("?")?.trim()
             if (arg0 is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
                 return recvTy
+            }
+            if (arg0 !is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
+                val arg0TyHead = emitter.inferExprRenderedType(arg0, selfTypeName)?.headKotlinTypePath()?.simpleKotlinTypeName()
+                if (arg0TyHead == "IndexRange" || arg0TyHead == "Range" || arg0TyHead == "IntRange") {
+                    return recvTy
+                }
+                emitter.extractIndexedElementRenderedType(recvTy, selfTypeName)?.let { return it }
             }
             val ptrPointee = rawPointerPointeeType(recvTy)?.trim()
             if (arg0 !is Expr.Range && ptrPointee != null && (ptrPointee.startsWith("List<") || ptrPointee.startsWith("MutableList<"))) {

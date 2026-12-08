@@ -54,6 +54,7 @@ knownOptionReturningMethods:
   - "checked_rem checked_neg checked_shl checked_shr checked_pow checked_abs"
   - "checked_ilog checked_ilog2 checked_ilog10 checked_next_multiple_of checked_next_power_of_two"
   - "strip_prefix strip_suffix split_once rsplit_once get_key_value as_ascii checked_signed_diff"
+  - "as_array as_mut_array split_first_chunk split_first_chunk_mut split_last_chunk split_last_chunk_mut"
 
 kotlinJvmValueTypes: "Boolean Byte Short Int Long Float Double Char UByte UShort UInt ULong"
 

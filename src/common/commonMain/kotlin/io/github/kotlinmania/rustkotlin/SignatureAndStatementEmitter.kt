@@ -10,6 +10,7 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.FnArgList
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.GenericParamList
@@ -1282,7 +1283,17 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
     ) {
         val inferred =
             inferErasedPointerPointeeRenderedType(rawArgs[0], selfTypeName)
-                ?: if (calleeSimple != "dropInPlace") {
+                ?: if (calleeSimple == "dropInPlace") {
+                    inferExprRenderedType(rawArgs[0], selfTypeName)
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.takeIf {
+                            it.isNotEmpty() &&
+                                it.headKotlinTypePath().simpleKotlinTypeName() !in
+                                setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit", "*") &&
+                                !hasOutOfScopeTypeNames(it)
+                        }
+                } else {
                     val expected = currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType
                     expected?.let { target ->
                         val cleanTarget = target.removeSuffix("?").trim()
@@ -1297,8 +1308,6 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                             inferEmptyListElementTypeFromReturn(cleanTarget)
                         }
                     }
-                } else {
-                    null
                 }
         if (inferred != null) {
             return "<$inferred>"
@@ -2369,7 +2378,7 @@ private class TypeParamWitnessAnalyzer(
                                 val unified =
                                     unifyCalleeParamTypeBindings(targetFn.sig, callArgSyns)
                                         .ifEmpty { inferFallbackBoundMatchedBindings(targetFn.sig) }
-                                if (unified.isNotEmpty()) {
+                                if (unified.isNotEmpty() || "TryType" in boundsByTp) {
                                     propagateCalleeWitnesses(targetFn.sig, targetFn.block, emptyList(), unifiedBindings = unified)
                                 }
                             }
@@ -2636,6 +2645,8 @@ private class TypeParamWitnessAnalyzer(
                                     localRawTypes[raw] ?: localRenderedTypes[rustValueIdentToKotlin(raw)]
                                 }
                             }
+                            unwrappedRecv is Expr.Field ->
+                                emitter.inferExprRenderedType(unwrappedRecv, selfTypeName)?.trim()
                             else ->
                                 emitter.singlePlainPathCleanIdent(emitter.unwrapTransparentCastExpr(e.receiver))?.let { raw ->
                                     localRawTypes[raw] ?: localRenderedTypes[rustValueIdentToKotlin(raw)]
@@ -5094,6 +5105,73 @@ private fun KotlinJ2KEmitter.collectNominalBoundLiftedAssocNames(
         }
     }
 
+internal fun KotlinJ2KEmitter.desugarSelfParamImplTraitArgs(
+    sig: Signature,
+    existingParamNames: Set<String> = emptySet(),
+): Pair<Signature, List<String>> {
+    val usedNames =
+        (
+            existingParamNames +
+                sig.generics.params
+                    .toList()
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+        ).toMutableSet()
+    val addedParams = mutableListOf<GenericParam.TypeParam>()
+    val addedNames = mutableListOf<String>()
+    var changed = false
+    val newInputs = FnArgList()
+    for (arg in sig.inputs.toList()) {
+        if (arg !is FnArg.Typed) {
+            newInputs.push(arg) { Comma.default() }
+            continue
+        }
+        var unwrapped = unwrapSynType(arg.patType.ty)
+        while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
+        val implTrait = unwrapped as? SynType.ImplTrait
+        val firstTraitBound =
+            implTrait
+                ?.bounds
+                ?.toList()
+                ?.firstOrNull { it is TypeParamBound.Trait && it.maybe == null } as? TypeParamBound.Trait
+        val traitKt = firstTraitBound?.path?.lastKotlinTypeName()
+        val isFnLike = traitKt in setOf("Fn", "FnMut", "FnOnce")
+        if (implTrait != null && traitKt != null && !isFnLike && isSelfParameterizedTraitName(traitKt)) {
+            var candidate = "ImplI"
+            var suffix = 1
+            while (candidate in usedNames) {
+                candidate = "ImplI$suffix"
+                suffix += 1
+            }
+            usedNames += candidate
+            addedNames += candidate
+            addedParams +=
+                GenericParam.TypeParam(
+                    attrs = mutableListOf(),
+                    ident = Ident.new(candidate, Span.callSite()),
+                    colonToken = Colon.default(),
+                    bounds = implTrait.bounds,
+                    default = null,
+                )
+            val replacedTy = SynType.Path(qself = null, path = Path.from(Ident.new(candidate, Span.callSite())))
+            newInputs.push(arg.copy(patType = arg.patType.copy(ty = replacedTy))) { Comma.default() }
+            changed = true
+        } else {
+            newInputs.push(arg) { Comma.default() }
+        }
+    }
+    if (!changed) return sig to emptyList()
+    val newGenParams = GenericParamList()
+    for (gp in sig.generics.params.toList()) {
+        newGenParams.push(gp) { Comma.default() }
+    }
+    for (ap in addedParams) {
+        newGenParams.push(ap) { Comma.default() }
+    }
+    val newSig = sig.copy(generics = sig.generics.copy(params = newGenParams), inputs = newInputs)
+    return newSig to addedNames
+}
+
 internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     sig: Signature,
     visPrefix: String,
@@ -5109,13 +5187,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     precomputedWitnessSpecs: List<TypeParamWitnessSpec>? = null,
     extensionReceiverType: String? = null,
 ): RenderedFunctionSignature? {
+    val ownerParamsList = ownerGenerics?.params?.toList().orEmpty()
+    val ownerTypeParams = ownerParamsList.mapNotNull(GenericParam::asKotlinTypeParamName).toSet()
+    val (effectiveSig, apitAddedTypeParams) = desugarSelfParamImplTraitArgs(sig, activeTypeParamNames + ownerTypeParams)
+    if (apitAddedTypeParams.isNotEmpty()) {
+        activeTypeParamNames = activeTypeParamNames + apitAddedTypeParams
+    }
+    val sig = effectiveSig
     val rawFnName = sig.ident.toString()
     val explicitlyConvertsToOwnedString =
         sig.cleanFnName() == "to_string" && sig.hasSelfReceiver() &&
             isRustOwnedStringType(extractReturnSynType(sig.output))
     val fnName = if (explicitlyConvertsToOwnedString) RUST_TO_STRING_METHOD else rustFunctionIdentToKotlin(rawFnName)
-    val ownerParamsList = ownerGenerics?.params?.toList().orEmpty()
-    val ownerTypeParams = ownerParamsList.mapNotNull(GenericParam::asKotlinTypeParamName).toSet()
 
     val includeOwner = asTopLevelExtension || isCompanionMember || selfTypeName == null
     val combinedParams =
