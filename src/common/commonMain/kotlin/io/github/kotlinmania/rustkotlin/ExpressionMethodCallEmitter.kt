@@ -3371,6 +3371,80 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 listOf(emitter.wrapMapCallbackArg(allMethodArgs[0], renderedValueArgs[0]))
             else -> renderedValueArgs
         }
+    val enclosingTupleSelf = emitter.currentStandaloneImplSelfSynType?.let(::unwrapSynType) as? SynType.Tuple
+    if (enclosingTupleSelf != null &&
+        enclosingTupleSelf.elems.size >= 4 &&
+        localOrInferredRecvTy?.trim() == "List<Any?>" &&
+        expr.turbofish == null &&
+        typeArgs.isEmpty()
+    ) {
+        val targetArity = enclosingTupleSelf.elems.size
+        val matchingTupleImpls =
+            sameFileNestedItems(emitter.file.items)
+                .filterIsInstance<Item.Impl>()
+                .filter { imp ->
+                    !itemHasDocOnlyCfg(imp) &&
+                        imp.traitPath != null &&
+                        (unwrapSynType(imp.selfType) as? SynType.Tuple)?.elems?.size?.let { it >= 4 } == true &&
+                        imp.items.any { m ->
+                            m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == rawMethod && m.sig.hasSelfReceiver()
+                        }
+                }
+        val matchedIdx = matchingTupleImpls.indexOfFirst { (unwrapSynType(it.selfType) as SynType.Tuple).elems.size == targetArity }
+        if (matchedIdx >= 0) {
+            val matchedImpl = matchingTupleImpls[matchedIdx]
+            val matchedFn =
+                matchedImpl.items
+                    .filterIsInstance<ImplItem.Fn>()
+                    .first { !implItemHasDocOnlyCfg(it) && it.sig.cleanFnName() == rawMethod && it.sig.hasSelfReceiver() }
+            val resolvedMethodName =
+                if (matchedIdx == 0) {
+                    method
+                } else {
+                    emitter.disambiguateReceiverTraitImplFnName(matchedImpl.traitPath!!.path, method, matchedImpl.selfType, "List<Any?>")
+                }
+            val targetCombined =
+                matchedImpl.generics.params.toList() +
+                    matchedFn.sig.generics.params
+                        .toList()
+            val targetLifted =
+                emitter
+                    .liftDisambiguatedAssocTypesFromBounds(
+                        combinedParams = targetCombined,
+                        ownerWhere = matchedImpl.generics.whereClause,
+                        fnWhere = matchedFn.sig.generics.whereClause,
+                    ).orderedNames
+            val fnOnlyParams =
+                matchedFn.sig.generics.params
+                    .toList()
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+            val arg0Inferred = allMethodArgs.firstOrNull()?.let { emitter.inferExprRenderedType(it, selfTypeName)?.trim() }
+            val targetExplicitTps =
+                (
+                    targetLifted +
+                        targetCombined
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                ).distinct()
+                    .map { tp ->
+                        if (tp in emitter.activeTypeParamNames) {
+                            tp
+                        } else if (fnOnlyParams.size == 1 && tp == fnOnlyParams[0] && !arg0Inferred.isNullOrEmpty() && !emitter.hasOutOfScopeTypeNames(arg0Inferred)) {
+                            arg0Inferred
+                        } else {
+                            tp
+                        }
+                    }
+            val explicitArgSuffix =
+                if (targetExplicitTps.isNotEmpty() && targetExplicitTps.all { !emitter.hasOutOfScopeTypeNames(it) }) {
+                    "<${targetExplicitTps.joinToString(", ")}>"
+                } else {
+                    ""
+                }
+            return "$recvAtom.$resolvedMethodName$explicitArgSuffix(${adjustedRenderedValueArgs.joinToString(", ")})"
+        }
+    }
     val inferredRecvOwnerSimple =
         (
             if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.path.isIdent("self") }) {

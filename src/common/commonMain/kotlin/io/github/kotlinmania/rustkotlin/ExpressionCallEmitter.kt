@@ -373,6 +373,38 @@ internal class CallLoweringContext(
         tryRenderStandaloneCompanionTraitStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+        if (plainFuncPath != null &&
+            plainFuncPath.qself == null &&
+            plainFuncPath.path.segments.len() == 2 &&
+            nonUnitArgs.isNotEmpty() &&
+            renderedArgList.isNotEmpty()
+        ) {
+            val localTraitKt =
+                rustTypeIdentToKotlin(
+                    plainFuncPath.path.segments
+                        .first()!!
+                        .cleanIdent(),
+                )
+            val localMethodRaw =
+                plainFuncPath.path.segments
+                    .last()!!
+                    .cleanIdent()
+            val localTraitDecl =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Trait>()
+                    .lastOrNull { rustTypeIdentToKotlin(it.ident.cleanIdent()) == localTraitKt }
+            val localTraitMethod =
+                localTraitDecl
+                    ?.items
+                    ?.filterIsInstance<TraitItem.Fn>()
+                    ?.firstOrNull { it.sig.cleanFnName() == localMethodRaw && it.sig.hasSelfReceiver() }
+            if (localTraitMethod != null) {
+                val recvExpr = renderedArgList[0]
+                val recvAtom = emitter.atomicRecvExpr(nonUnitArgs[0], recvExpr)
+                val restArgs = (renderedArgList.drop(1) + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+                return "$recvAtom.${rustFunctionIdentToKotlin(localMethodRaw)}($restArgs)"
+            }
+        }
         if (plainCalleeBase == "Try.fromOutput" || plainCalleeBase.endsWith(".Try.fromOutput")) {
             val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
             val witness =

@@ -2399,6 +2399,56 @@ internal class TypeParameterClauseEmitter(
                 }
             }
         }
+        fun collectConstraintArgClauses(ownerTp: String?, bounds: Iterable<TypeParamBound>) {
+            for (bound in bounds) {
+                if (bound !is TypeParamBound.Trait || bound.maybe != null) continue
+                val angle =
+                    bound.path.segments
+                        .last()
+                        ?.arguments as? PathArguments.AngleBracketed ?: continue
+                for (ga in angle.args.toList()) {
+                    if (ga !is GenericArgument.ConstraintArg) continue
+                    val rawAssocKt = rustTypeIdentToKotlin(ga.constraint.ident.cleanIdent())
+                    val targetAssoc = emitter.resolveLiftedAssocParamName(ownerTp, rawAssocKt) ?: rawAssocKt
+                    if (targetAssoc in declaredTypeParamNames && targetAssoc !in excludeNames) {
+                        val prevBounded = emitter.currentBoundedTypeName
+                        emitter.currentBoundedTypeName = targetAssoc
+                        try {
+                            for (cb in ga.constraint.bounds.toList()) {
+                                val rendered = renderTypeParamBound(cb)
+                                if (rendered != null && rendered != "Any" && rendered != targetAssoc &&
+                                    !boundMentionsPrunedName(rendered, prunedBoundArgNames) &&
+                                    (allowFnTypeBounds || !rendered.contains("->")) &&
+                                    !rendered.startsWith("SimdElement")
+                                ) {
+                                    clauses += "$targetAssoc : $rendered"
+                                }
+                            }
+                        } finally {
+                            emitter.currentBoundedTypeName = prevBounded
+                        }
+                    }
+                    collectConstraintArgClauses(targetAssoc, ga.constraint.bounds.toList())
+                }
+            }
+        }
+        for (param in params) {
+            if (param is GenericParam.TypeParam) {
+                val rawTpName = rustTypeIdentToKotlin(param.ident.toString())
+                val name = emitter.renamedTypeParamIdentifiers[rawTpName] ?: rawTpName
+                if (rawTpName !in excludeNames && name !in excludeNames) {
+                    collectConstraintArgClauses(name, param.bounds.toList())
+                }
+            }
+        }
+        for (pred in predicates) {
+            if (pred is WherePredicate.TypePredicate) {
+                val predOwner =
+                    singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy))?.let(::rustTypeIdentToKotlin)
+                        ?: emitter.sourceAssociatedProjectionName(pred.boundedTy)
+                collectConstraintArgClauses(predOwner, pred.bounds.toList())
+            }
+        }
         val distinct = clauses.distinct()
         return if (distinct.isEmpty()) "" else " where ${distinct.joinToString(", ")}"
     }

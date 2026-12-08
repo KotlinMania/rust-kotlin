@@ -3465,4 +3465,120 @@ class BTreeBatchTranslationTest {
         assertContains(arrayChunksKt, "public override fun <B> fold(")
         assertContains(arrayChunksKt, "fromOutputRFn = ")
     }
+
+    @Test
+    fun wave29ConstraintArgWhereClausesLocalTraitUfcsAndTupleExtendTypeArgsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub trait Residual<O> {
+                        type TryType;
+                    }
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn branch(self) -> crate::ops::control_flow::ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::Try;
+                    pub struct GenericShunt<I, R> { iter: I, residual: Option<R> }
+                    impl<I, R> GenericShunt<I, R>
+                    where
+                        I: Iterator<Item: Try<Residual = R>>,
+                    {
+                        pub fn step(&mut self) -> Option<R> { None }
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::{DummyIter, Iterator};
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub struct DummyInto;
+                    impl IntoIterator for DummyInto {
+                        type Item = usize;
+                        type IntoIter = DummyIter;
+                        fn into_iter(self) -> DummyIter { DummyIter }
+                    }
+                    pub trait Extend<A> {
+                        fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+                    }
+                    pub trait FromIterator<A> {
+                        fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+                    }
+                    fn default_extend<ExtendT: Extend<T>, I: IntoIterator<Item = T>, T>(collection: &mut ExtendT, iter: I) {
+                        trait SpecExtend<I> {
+                            fn extend(&mut self, iter: I);
+                        }
+                        impl<ExtendT: Extend<T>, I: Iterator<Item = T>, T> SpecExtend<I> for ExtendT {
+                            fn extend(&mut self, _iter: I) {}
+                        }
+                        SpecExtend::extend(collection, iter.into_iter());
+                    }
+                    impl<A, B, C, D, ExA: Extend<A>, ExB: Extend<B>, ExC: Extend<C>, ExD: Extend<D>> Extend<(A, B, C, D)> for (ExA, ExB, ExC, ExD) {
+                        fn extend<Iter: IntoIterator<Item = (A, B, C, D)>>(&mut self, _iter: Iter) {}
+                    }
+                    impl<A, B, C, D, ExA: Default + Extend<A>, ExB: Default + Extend<B>, ExC: Default + Extend<C>, ExD: Default + Extend<D>> FromIterator<(A, B, C, D)> for (ExA, ExB, ExC, ExD) {
+                        fn from_iter<Iter: IntoIterator<Item = (A, B, C, D)>>(iter: Iter) -> Self {
+                            let mut res = Self::default();
+                            res.extend(iter);
+                            res
+                        }
+                    }
+                    impl<A, B, C, D, E, ExA: Extend<A>, ExB: Extend<B>, ExC: Extend<C>, ExD: Extend<D>, ExE: Extend<E>> Extend<(A, B, C, D, E)> for (ExA, ExB, ExC, ExD, ExE) {
+                        fn extend<Iter: IntoIterator<Item = (A, B, C, D, E)>>(&mut self, _iter: Iter) {}
+                    }
+                    impl<A, B, C, D, E, ExA: Default + Extend<A>, ExB: Default + Extend<B>, ExC: Default + Extend<C>, ExD: Default + Extend<D>, ExE: Default + Extend<E>> FromIterator<(A, B, C, D, E)> for (ExA, ExB, ExC, ExD, ExE) {
+                        fn from_iter<Iter: IntoIterator<Item = (A, B, C, D, E)>>(iter: Iter) -> Self {
+                            let mut res = Self::default();
+                            res.extend(iter);
+                            res
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val adaptersKt = renderCore(2, "iter.adapters")
+        assertContains(adaptersKt, "Item : Try<")
+
+        val collectKt = renderCore(3, "iter.traits.collect")
+        assertContains(collectKt, "collection.extend(iter.intoIter())")
+        assertFalse("SpecExtend.extend(" in collectKt, collectKt)
+        assertContains(collectKt, "res.extend<IntoIter, A, B, C, D, ExA, ExB, ExC, ExD, Iter>(iter)")
+        assertContains(collectKt, "res.extendABCDE<IntoIter, A, B, C, D, E, ExA, ExB, ExC, ExD, ExE, Iter>(iter)")
+    }
 }

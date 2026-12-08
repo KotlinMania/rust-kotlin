@@ -1371,6 +1371,15 @@ private class ExprTypeInferenceEngine(
         val lastCallIdent = fnPath.path.lastCleanIdent()
         val callSegments = fnPath.path.segments.toList()
         if (fnPath.qself == null &&
+            lastCallIdent == "default" &&
+            expr.args.isEmpty() &&
+            callSegments.size == 2 &&
+            callSegments[0].cleanIdent() == "Self" &&
+            !selfTypeName.isNullOrEmpty()
+        ) {
+            return selfTypeName
+        }
+        if (fnPath.qself == null &&
             lastCallIdent == "read" &&
             expr.args.len() == 1 &&
             (
