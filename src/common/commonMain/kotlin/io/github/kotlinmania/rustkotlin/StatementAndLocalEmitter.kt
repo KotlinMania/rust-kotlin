@@ -1324,8 +1324,9 @@ internal fun KotlinJ2KEmitter.renderStmt(
 internal fun KotlinJ2KEmitter.isExplicitControlFlowJump(expr: Expr): Boolean =
     when (expr) {
         is Expr.Return, is Expr.Break, is Expr.Continue,
-        is Expr.Loop, is Expr.While, is Expr.ForLoop, is Expr.Assign,
+        is Expr.While, is Expr.ForLoop, is Expr.Assign,
         -> true
+        is Expr.Loop -> !loopHasValueBreak(expr.body)
         else -> false
     }
 
@@ -1393,7 +1394,8 @@ private fun KotlinJ2KEmitter.blockEndsWithUnconditionalDiverge(expr: Expr): Bool
         }
     val lastStmt = block.stmts.lastOrNull { it !is Stmt.ItemStmt } as? Stmt.ExprStmt ?: return false
     return when (val inner = unwrapParenOrGroupExpr(lastStmt.expr)) {
-        is Expr.Return, is Expr.Break, is Expr.Continue, is Expr.Loop -> true
+        is Expr.Return, is Expr.Break, is Expr.Continue -> true
+        is Expr.Loop -> !loopHasValueBreak(inner.body)
         is Expr.BlockExpr, is Expr.Unsafe -> blockEndsWithUnconditionalDiverge(inner)
         else -> false
     }

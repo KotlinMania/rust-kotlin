@@ -170,7 +170,7 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
                         !rendered.startsWith("mutableListOf(") &&
                         !rendered.endsWith(".toMutableList()") &&
                         !rendered.startsWith("ArrayList(") &&
-                        inferExprRenderedType(elem, selfTypeName)?.trim()?.startsWith("MutableList<") != true
+                        (rendered.endsWith(".transpose()") || inferExprRenderedType(elem, selfTypeName)?.trim()?.startsWith("MutableList<") != true)
                     ) {
                         val atom = if (isAtomicPostfixReceiver(elem, rendered)) rendered else "($rendered)"
                         "$atom.toMutableList()"
@@ -636,9 +636,30 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             } else {
                 val startKind = exprStart?.let { inferExprNumericKind(it, selfTypeName) }
                 val endKind = exprEnd?.let { inferExprNumericKind(it, selfTypeName) }
+                val halfOpenWidenKind =
+                    if (expr.limits is RangeLimits.HalfOpen) {
+                        when (startKind ?: endKind) {
+                            NumericKind.I8, NumericKind.I16 -> NumericKind.I32
+                            NumericKind.U8, NumericKind.U16 -> NumericKind.U32
+                            else -> null
+                        }
+                    } else {
+                        null
+                    }
+                fun widenSubwordEndpoint(e: Expr, rawKind: NumericKind?, targetWiden: NumericKind): String {
+                    val unwrappedE = unwrapParenOrGroupExpr(e)
+                    if (rawKind == null || unwrappedE is Expr.Lit) {
+                        return renderTypedNumericInitializer(e, targetWiden, indent, selfTypeName)
+                    }
+                    val rendered = renderExpr(e, indent, selfTypeName)
+                    val suffix = if (targetWiden == NumericKind.U32) "toUInt()" else "toInt()"
+                    return if (rendered.endsWith(".$suffix")) rendered else "${atomicRecvExpr(e, rendered)}.$suffix"
+                }
                 val start =
                     exprStart?.let {
-                        if (startKind == null && endKind != null) {
+                        if (halfOpenWidenKind != null) {
+                            widenSubwordEndpoint(it, startKind, halfOpenWidenKind)
+                        } else if (startKind == null && endKind != null) {
                             renderTypedNumericInitializer(it, endKind, indent, selfTypeName)
                         } else {
                             renderExpr(it, indent, selfTypeName)
@@ -646,7 +667,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     }
                 val end =
                     exprEnd?.let {
-                        if (endKind == null && startKind != null) {
+                        if (halfOpenWidenKind != null) {
+                            widenSubwordEndpoint(it, endKind, halfOpenWidenKind)
+                        } else if (endKind == null && startKind != null) {
                             renderTypedNumericInitializer(it, startKind, indent, selfTypeName)
                         } else {
                             renderExpr(it, indent, selfTypeName)
@@ -658,7 +681,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         is RangeLimits.Closed -> ".."
                     }
                 val zeroForEnd =
-                    when (endKind) {
+                    when (halfOpenWidenKind ?: endKind) {
                         NumericKind.U8 -> "0u.toUByte()"
                         NumericKind.U16 -> "0u.toUShort()"
                         NumericKind.U32 -> "0u"
@@ -880,7 +903,7 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
             else -> "field$index"
         }
     }
-    if (index == 0 && effectiveBaseTy in setOf("AssertUnwindSafe", "Wrapping", "Saturating", "Reverse")) {
+    if (index == 0 && effectiveBaseTy in setOf("AssertUnwindSafe", "Wrapping", "Saturating", "Reverse", "NeverShortCircuit")) {
         return "value"
     }
     val knownArity =

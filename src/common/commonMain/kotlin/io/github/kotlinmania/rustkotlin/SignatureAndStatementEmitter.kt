@@ -1019,7 +1019,7 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
         }
         is Expr.MethodCall -> {
             val rawMethod = unwrapped.method.toString().removePrefix("r#")
-            if (rawMethod in setOf("cast", "cast_mut", "cast_const") && unwrapped.args.isEmpty()) {
+            if (rawMethod in setOf("cast", "cast_mut", "cast_const", "cast_init") && unwrapped.args.isEmpty()) {
                 val turbo =
                     unwrapped.turbofish
                         ?.args
@@ -1032,7 +1032,26 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                         return rendered
                     }
                 }
-                inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)?.let { return it }
+                val innerPointee =
+                    inferErasedPointerPointeeRenderedType(unwrapped.receiver, selfTypeName)
+                        ?: rawPointerPointeeType(inferExprRenderedType(unwrapped.receiver, selfTypeName))
+                if (innerPointee != null) {
+                    return if (rawMethod == "cast_init") {
+                        unwrapMaybeUninitRenderedInner(innerPointee) ?: innerPointee
+                    } else {
+                        innerPointee
+                    }
+                }
+                if (rawMethod == "cast_init") {
+                    val selfSingleTp =
+                        selfTypeName
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.singleOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+                    if (selfSingleTp != null) return selfSingleTp
+                }
             }
             if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr" || rawMethod == "as_nonnull_ptr") && unwrapped.args.isEmpty()) {
                 sourceInitializerType(unwrapped)
@@ -1077,6 +1096,17 @@ private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
                     ?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any?", "ConstPtr", "MutPtr", "NonNull") }
                     ?.let { return it }
                 inferErasedPointerPointeeRenderedType(arg0Expr, selfTypeName)?.let { return it }
+                val arg0PathIdent = singlePlainPathCleanIdent(arg0Expr)
+                if (arg0PathIdent != null && currentEnclosingReturnRenderedType == null) {
+                    val selfT =
+                        selfTypeName
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.firstOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+                    if (selfT != null) return "MutableList<$selfT>"
+                }
             }
             if (segs.size == 1 && rawCallName != null) {
                 val ktCallName = rustFunctionIdentToKotlin(rawCallName)
@@ -2696,9 +2726,21 @@ private class TypeParamWitnessAnalyzer(
                 }
 
                 override fun visitExprTry(e: Expr.Try) {
+                    val retRendered = fnRetRendered?.trim()
+                    val hasConcreteNonTypeParamReturn =
+                        retRendered != null &&
+                            retRendered.removeSuffix("?") !in orderedTypeParams &&
+                            (
+                                retRendered.endsWith("?") ||
+                                    retRendered.headKotlinTypePath() in setOf("ControlFlow", "Result", "RustResult", "Option")
+                            )
                     val retTp =
                         tryReturnTypeParam
-                            ?: orderedTypeParams.singleOrNull { tp -> "Try" in boundsByTp[tp].orEmpty() }
+                            ?: if (!hasConcreteNonTypeParamReturn) {
+                                orderedTypeParams.singleOrNull { tp -> "Try" in boundsByTp[tp].orEmpty() }
+                            } else {
+                                null
+                            }
                     if (retTp != null) {
                         discovered.getOrPut(retTp to "from_residual") { retTp }
                     }
@@ -3135,10 +3177,20 @@ private class TypeParamWitnessAnalyzer(
                     "($outTy) -> $actualTp"
                 }
                 rawMethod == "from_residual" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val rawResSyn = assocBindingsByTp[actualTp]?.get("Residual")
+                    val rawResIdent =
+                        (rawResSyn?.let(::unwrapSynType) as? SynType.Path)
+                            ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                            ?.path
+                            ?.lastKotlinTypeName()
                     val resTy =
-                        assocBindingsByTp[actualTp]?.get("Residual")?.let { emitter.renderType(it, selfTypeName = actualTp) }
-                            ?: "Residual".takeIf { it in orderedTypeParams }
-                            ?: "Any?"
+                        if (rawResIdent != null && rawResIdent in orderedTypeParams) {
+                            rawResIdent
+                        } else {
+                            rawResSyn?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                                ?: "Residual".takeIf { it in orderedTypeParams }
+                                ?: "Any?"
+                        }
                     "($resTy) -> $actualTp"
                 }
                 rawMethod == "branch" && "Try" in boundsByTp[actualTp].orEmpty() -> {
@@ -5054,7 +5106,8 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         } else {
             emptySet()
         }
-    val excludedParams = (if (!includeOwner) (ownerTypeParams + ownerSelfTypeArgs) else emptySet()) + substitutedTypeParamTypes.keys
+    val prevOwnerTraitAssocs = if (!includeOwner) currentTraitAssocParamNames else emptySet()
+    val excludedParams = (if (!includeOwner) (ownerTypeParams + ownerSelfTypeArgs + prevOwnerTraitAssocs) else emptySet()) + substitutedTypeParamTypes.keys
     val liftedAssocSpec =
         liftDisambiguatedAssocTypesFromBounds(
             combinedParams = combinedParams,
@@ -5063,7 +5116,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             implWhere = if (includeOwner && implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
             ownerTypeSimpleName = selfTypeName?.simpleKotlinTypeName(),
         )
-    val liftedAssocs = liftedAssocSpec.orderedNames.filter { it !in ownerSelfTypeArgs }
+    val liftedAssocs = liftedAssocSpec.orderedNames.filter { it !in ownerSelfTypeArgs && it !in prevOwnerTraitAssocs }
     if (liftedAssocs.isNotEmpty()) {
         activeTypeParamNames = activeTypeParamNames + liftedAssocs
         currentTraitAssocParamNames = currentTraitAssocParamNames + liftedAssocs

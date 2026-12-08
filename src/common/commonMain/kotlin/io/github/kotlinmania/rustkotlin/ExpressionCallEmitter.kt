@@ -3992,6 +3992,34 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
                 }
             }
         }
+        val cbParts = cb.split('.')
+        if (cbParts.size == 2 && cbParts[1] == "tryFrom" && cbParts[0] in COMPANION_CONVERT_PRIMITIVES) {
+            val targetKind = emitter.resolveNumericKind(cbParts[0])
+            val argKind =
+                emitter.inferExprNumericKind(arg0, ctx.selfTypeName)
+                    ?: (emitter.unwrapParenOrGroupExpr(arg0) as? Expr.MethodCall)
+                        ?.takeIf { it.method.cleanIdent() == "get" && it.args.isEmpty() }
+                        ?.let { getCall ->
+                            emitter
+                                .inferExprRenderedType(getCall.receiver, ctx.selfTypeName)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.asKotlinRenderedType()
+                                ?.takeIf { it.headPath.simpleKotlinTypeName() == "NonZero" }
+                                ?.typeArgs
+                                ?.firstOrNull()
+                                ?.let(emitter::resolveNumericKind)
+                        }
+            if (targetKind != null && argKind == targetKind) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                if (emitter.usesTaggedCoreResult()) {
+                    val resName = emitter.sourceResultName()
+                    return "$resName.Ok<${cbParts[0]}, Nothing>(${ctx.renderArg(0)})"
+                }
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.Result")
+                return "Result.Ok<${cbParts[0]}, Nothing>(${ctx.renderArg(0)})"
+            }
+        }
         if (!emitter.headerContext.scalarChar) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
             if ("Char" !in emitter.inspector.declaredTypeNames &&

@@ -3139,7 +3139,7 @@ class BTreeBatchTranslationTest {
         assertFalse("ChangeOutputType" in arrayKt, arrayKt)
         assertContains(arrayKt, "): TryType")
         assertContains(arrayKt, "Result.Err<List<T>, IntoIter<T>>(")
-        assertContains(arrayKt, "0u.toUByte() until remaining")
+        assertContains(arrayKt, "0u until remaining.toUInt()")
         assertContains(arrayKt, "MutableList<T>.asMutSlice")
     }
 
@@ -3752,5 +3752,158 @@ class BTreeBatchTranslationTest {
         assertContains(iterInnerKt, "data = MutableList(n) { MaybeUninit.uninit(UnresolvedTypeLayout<T>()) }")
         assertContains(iterInnerKt, "PolymorphicIter.empty(")
         assertFalse("PolymorphicIter.empty<MutableList<" in iterInnerKt, iterInnerKt)
+    }
+
+    @Test
+    fun wave31LoopValueReturnTransposeMutListCastInitNonZeroDivSubwordUntilIdentityTryFromCoreIterNextAndSpecSelfDispatchLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub struct NeverShortCircuit<T>(pub T);
+                    impl<T> NeverShortCircuit<T> {
+                        pub fn wrap_mut_1<A>(mut f: impl FnMut(A) -> T) -> impl FnMut(A) -> Self { move |a| NeverShortCircuit(f(a)) }
+                    }
+                    pub trait FromResidual<R = <Self as Try>::Residual> { fn from_residual(residual: R) -> Self; }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O> { type TryType: Try<Output = O, Residual = Self>; }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/step_by.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::num::NonZero;
+                    use crate::ops::range::Range;
+                    pub struct StepBy<I> { pub iter: I, pub step: NonZero<usize> }
+                    trait StepByBackImpl<I> {
+                        type Item;
+                        fn spec_next_back(&mut self) -> Option<Self::Item> where I: Iterator;
+                    }
+                    trait StepByImpl<I> {
+                        type Item;
+                        fn spec_next(&mut self) -> Option<Self::Item>;
+                        fn spec_nth(&mut self, n: usize) -> Option<Self::Item>;
+                    }
+                    impl<I: Iterator> StepBy<I> {
+                        pub fn rem_step(&self, x: usize) -> usize { x % self.step }
+                        pub fn div_step(&self, x: usize) -> usize { x / self.step }
+                    }
+                    impl<I: Iterator> StepByImpl<I> for StepBy<I> {
+                        type Item = I::Item;
+                        fn spec_next(&mut self) -> Option<I::Item> { self.iter.next() }
+                        fn spec_nth(&mut self, _n: usize) -> Option<I::Item> { self.iter.next() }
+                    }
+                    impl StepByImpl<Range<u16>> for StepBy<Range<u16>> {
+                        type Item = u16;
+                        fn spec_next(&mut self) -> Option<u16> {
+                            let _s = usize::try_from(self.step.get()).unwrap_or(usize::MAX);
+                            let remaining: u16 = 4;
+                            for _ in 0..remaining {}
+                            None
+                        }
+                        fn spec_nth(&mut self, _n: usize) -> Option<u16> {
+                            self.next()
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::{NeverShortCircuit, Residual, Try};
+                    pub fn try_from_fn<F, T, R, const N: usize>(mut cb: F) -> <R::Residual as Residual<[T; N]>>::TryType
+                    where
+                        F: FnMut(usize) -> R,
+                        R: Try<Output = T, Residual: Residual<[T; N]>>,
+                    {
+                        loop {
+                            match cb(0).branch() {
+                                ControlFlow::Break(r) => break <R::Residual as Residual<[T; N]>>::TryType::from_residual(r),
+                                ControlFlow::Continue(_) => break <R::Residual as Residual<[T; N]>>::TryType::from_output(loop {}),
+                            }
+                        }
+                    }
+                    pub fn from_fn<T, F, const N: usize>(f: F) -> [T; N] where F: FnMut(usize) -> T {
+                        try_from_fn(NeverShortCircuit::wrap_mut_1(f)).0
+                    }
+                    fn try_from_fn_erased<T, R: Try<Output = T>>(mut g: impl FnMut(usize) -> R) -> ControlFlow<R::Residual> {
+                        let _ = g(0)?;
+                        ControlFlow::Continue(())
+                    }
+                    fn consume_iter<T>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map_windows.rs" to
+                    """
+                    use crate::mem::MaybeUninit;
+                    use crate::ptr::drop_in_place;
+                    pub struct Buffer<T, const N: usize> {
+                        buffer: [[MaybeUninit<T>; N]; 2],
+                    }
+                    impl<T, const N: usize> Buffer<T, N> {
+                        pub fn try_from_half(first_half: [T; N]) -> Option<Self> {
+                            let buffer = [MaybeUninit::new(first_half).transpose(), [const { MaybeUninit::uninit() }; N]];
+                            Some(Self { buffer })
+                        }
+                        pub unsafe fn drop_elem(&mut self, to_drop: *mut MaybeUninit<T>) {
+                            drop_in_place(to_drop.cast_init());
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val stepByKt = renderCore(3, "iter.adapters.stepby")
+        assertContains(stepByKt, "public fun specNextBack(): Item?")
+        assertFalse("public fun <Item> specNextBack" in stepByKt, stepByKt)
+        assertContains(stepByKt, "x % this.step.get()")
+        assertContains(stepByKt, "x / this.step.get()")
+        assertContains(stepByKt, "0u until remaining.toUInt()")
+        assertContains(stepByKt, "Result.Ok<Int, Nothing>(")
+        assertContains(stepByKt, "this.specNextRangeUShort()")
+
+        val arrayKt = renderCore(4, "array")
+        assertContains(arrayKt, "return run loopBlock")
+        assertContains(arrayKt, "fromResidualTryTypeFn: (Residual) -> TryType")
+        assertFalse("Residual<TryType>" in arrayKt, arrayKt)
+        assertContains(arrayKt, "tryFromFn(NeverShortCircuit.wrapMut1(f), n,")
+        assertContains(arrayKt, ").value")
+        assertFalse("fromResidualRFn" in arrayKt, arrayKt)
+        assertContains(arrayKt, "iter.next()")
+        assertFalse("hasNext()" in arrayKt, arrayKt)
+
+        val mapWindowsKt = renderCore(5, "iter.adapters.mapwindows")
+        assertContains(mapWindowsKt, ".transpose().toMutableList()")
+        assertContains(mapWindowsKt, "dropInPlace<T>(toDrop.castInit())")
     }
 }

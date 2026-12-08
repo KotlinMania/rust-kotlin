@@ -1353,16 +1353,16 @@ private class ExprTypeInferenceEngine(
                 }
                 return null
             }
-        if (fnPath.qself == null && expr.args.len() >= 2) {
-            val lastCallRaw = fnPath.path.lastCleanIdent()
-            if (lastCallRaw in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold")) {
-                val lastArg = emitter.unwrapParenOrGroupExpr(expr.args.toList().last()) as? Expr.Call
-                val wrapSegs = (lastArg?.func?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
-                if (wrapSegs != null &&
-                    wrapSegs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
-                ) {
-                    return "NeverShortCircuit<Any>"
+        if (fnPath.qself == null && expr.args.len() >= 1) {
+            val hasNeverShortCircuitWrap =
+                expr.args.toList().any { arg ->
+                    val callArg = emitter.unwrapParenOrGroupExpr(arg) as? Expr.Call ?: return@any false
+                    val wrapSegs = (callArg.func.let(emitter::unwrapParenOrGroupExpr) as? Expr.Path)?.path?.cleanIdentStrings()
+                    wrapSegs != null &&
+                        wrapSegs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
                 }
+            if (hasNeverShortCircuitWrap) {
+                return "NeverShortCircuit<Any>"
             }
         }
         emitter.resolveLocalDeriveDefaultStructCall(fnPath, expr.args.len())?.let { (ownerKt, _) ->

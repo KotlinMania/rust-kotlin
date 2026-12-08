@@ -1683,7 +1683,11 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                     ?.trim()
                     ?.headKotlinTypePath()
                     ?.substringAfterLast('.')
-            if (recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator")) {
+            val isRustCoreIteratorTrait =
+                recvHead == "Iterator" &&
+                    ctx.inferredRecvTy?.startsWith("kotlin.collections.") != true &&
+                    ("Iterator" in emitter.inspector.declaredTraitsByName || emitter.hasCrateDeclaredTrait("Iterator"))
+            if (recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") && !isRustCoreIteratorTrait) {
                 val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
                 val recvAtom = ctx.recvAtom
                 return if (unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field) {
@@ -3451,6 +3455,52 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     ""
                 }
             return "$recvAtom.$resolvedMethodName$explicitArgSuffix(${adjustedRenderedValueArgs.joinToString(", ")})"
+        }
+    }
+    if (emitter.unwrapParenOrGroupExpr(expr.receiver).let { it is Expr.Path && it.qself == null && it.path.isIdent("self") } &&
+        rawMethod in setOf("next", "next_back") &&
+        adjustedRenderedValueArgs.isEmpty() &&
+        typeArgs.isEmpty() &&
+        emitter.currentStandaloneImplTraitPath != null &&
+        emitter.currentStandaloneImplSelfSynType != null
+    ) {
+        val activeTraitPath = emitter.currentStandaloneImplTraitPath!!
+        val activeSelfSyn = emitter.currentStandaloneImplSelfSynType!!
+        val specRawMethod = "spec_$rawMethod"
+        val matchingSpecImpl =
+            sameFileNestedItems(emitter.file.items)
+                .filterIsInstance<Item.Impl>()
+                .firstOrNull { imp ->
+                    !itemHasDocOnlyCfg(imp) &&
+                        imp.generics.params.none { it is GenericParam.TypeParam } &&
+                        imp.traitPath?.path == activeTraitPath &&
+                        imp.selfType == activeSelfSyn &&
+                        imp.items.any { m ->
+                            m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == specRawMethod && m.sig.hasSelfReceiver()
+                        }
+                }
+        if (matchingSpecImpl != null) {
+            val specKtMethod = rustMethodIdentToKotlin(specRawMethod)
+            val selfOwnerHead = selfTypeName?.headKotlinTypePath().orEmpty()
+            val allSpecImplsForOwner =
+                sameFileNestedItems(emitter.file.items)
+                    .filterIsInstance<Item.Impl>()
+                    .filter { imp ->
+                        !itemHasDocOnlyCfg(imp) &&
+                            imp.traitPath != null &&
+                            emitter.renderImplSelfTypeForInspection(imp).headKotlinTypePath() == selfOwnerHead &&
+                            imp.items.any { m ->
+                                m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == specRawMethod && m.sig.hasSelfReceiver()
+                            }
+                    }
+            val isFirstSpecImpl = allSpecImplsForOwner.firstOrNull() === matchingSpecImpl
+            val resolvedSpecMethod =
+                if (isFirstSpecImpl) {
+                    specKtMethod
+                } else {
+                    emitter.disambiguateReceiverTraitImplFnName(activeTraitPath, specKtMethod, activeSelfSyn, selfTypeName)
+                }
+            return "$recvAtom.$resolvedSpecMethod()"
         }
     }
     val inferredRecvOwnerSimple =
