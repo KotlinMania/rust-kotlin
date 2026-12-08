@@ -423,6 +423,7 @@ internal data class CrateRawAbiMetadata(
     val bridgedReceiverExtensions: Map<CrossFileTraitImplSpec, Set<String>> = emptyMap(),
     val typeAliasTargetOwners: Map<String, String> = emptyMap(),
     val assocProjectingTypeAliases: Map<String, String> = emptyMap(),
+    val overriddenTraitMethods: Map<String, Set<String>> = emptyMap(),
     val unitStructs: Set<String> = emptySet(),
 )
 
@@ -845,6 +846,7 @@ private class CrateAbiSessionScanner(
     private val declaredTraitSubpkgs = linkedMapOf<String, String>()
     private val selfParameterizedTraits = linkedSetOf<String>()
     private val traitSupertraits = linkedMapOf<String, List<String>>()
+    private val overriddenTraitMethods = linkedMapOf<String, MutableSet<String>>()
     private val opaqueFfiHandleStructs = linkedSetOf<String>()
     private val crossFileTraitImpls = linkedMapOf<String, MutableList<CrossFileTraitImplSpec>>()
     private val companionExtensionSubpackages = linkedMapOf<String, MutableList<String>>()
@@ -1085,6 +1087,7 @@ private class CrateAbiSessionScanner(
             val assocs = traitDefaultlessAssocTypes[traitKey].orEmpty()
             if (assocs.isEmpty() || !traitAst.generics.params.isEmpty()) continue
             val superNames = traitSupertraits[traitKey].orEmpty().toSet()
+            val overriddenRawMethods = overriddenTraitMethods[traitKey].orEmpty()
             for (tItem in traitAst.items) {
                 if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
                 if (traitDefaultFnNeedsAssocPromotion(
@@ -1092,6 +1095,7 @@ private class CrateAbiSessionScanner(
                         traitName = traitKey,
                         assocTypeNames = assocs,
                         declaredSuperTraitNames = superNames,
+                        overriddenRawMethods = overriddenRawMethods,
                         isSubtraitOfCurrentTrait = { cand -> scannerTraitHasTransitiveSupertrait(cand, traitKey) },
                         isImplicitTraitPath = { path ->
                             val bKt = path.lastKotlinTypeName()
@@ -1135,6 +1139,7 @@ private class CrateAbiSessionScanner(
             traitResultMethods = traitResultMethods,
             selfParameterizedTraits = selfParameterizedTraits,
             traitSupertraits = traitSupertraits,
+            overriddenTraitMethods = overriddenTraitMethods.mapValues { (_, s) -> s.toSet() },
             traitAstRegistryKey = traitRegistryKey,
             fnConstParamNames = fnConstParamNames,
             fnConstArrayParamBindings = fnConstArrayParamBindings,
@@ -2327,7 +2332,13 @@ private class CrateAbiSessionScanner(
         fun resolveImplSelfTargetOwnerKt(selfTy: SynType): String? {
             var unwrapped = unwrapSynType(selfTy)
             while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
-            if (unwrapped is SynType.Tuple && unwrapped.elems.isEmpty()) return "Unit"
+            if (unwrapped is SynType.Tuple) {
+                when (unwrapped.elems.len()) {
+                    0 -> return "Unit"
+                    2 -> return "Pair"
+                    3 -> return "Triple"
+                }
+            }
             if (unwrapped is SynType.Ptr) {
                 return if (unwrapped.mutability is PointerMutability.Mut) "MutPtr" else "ConstPtr"
             }
@@ -2647,6 +2658,14 @@ private class CrateAbiSessionScanner(
                                     if (method.vis !is Visibility.Public || !method.sig.hasSelfReceiver() || implItemHasDocOnlyCfg(method)) continue
                                     val error = resultErrorPath(method.sig, item.generics) ?: continue
                                     methodResultErrorCandidates.getOrPut(owner to method.sig.cleanFnName(), ::mutableListOf).add(error)
+                                }
+                            }
+                            if (rawTrait != null) {
+                                val traitKtForOverride = rustTypeIdentToKotlin(rawTrait)
+                                for (memberItem in item.items) {
+                                    if (memberItem is ImplItem.Fn && !implItemHasDocOnlyCfg(memberItem) && memberItem.sig.hasSelfReceiver()) {
+                                        overriddenTraitMethods.getOrPut(traitKtForOverride, ::linkedSetOf).add(memberItem.sig.cleanFnName())
+                                    }
                                 }
                             }
                             if (rawTrait != null && !attachesLocally) {

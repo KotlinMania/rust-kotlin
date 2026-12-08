@@ -691,6 +691,7 @@ public data class FileHeaderContext(
     public val crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
     public val crateTypeAliasTargetOwners: Map<String, String> = emptyMap(),
     public val crateAssocProjectingTypeAliases: Map<String, String> = emptyMap(),
+    public val crateOverriddenTraitMethods: Map<String, Set<String>> = emptyMap(),
     public val crateUnitStructs: Set<String> = emptySet(),
 ) {
     public constructor(
@@ -755,6 +756,7 @@ public data class FileHeaderContext(
             crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
             crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
             crateAssocProjectingTypeAliases = crateMetadata.assocProjectingTypeAliases,
+            crateOverriddenTraitMethods = crateMetadata.overriddenTraitMethods,
             crateUnitStructs = crateMetadata.unitStructs,
             crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
             crateFromImplPairs = crateMetadata.fromImplPairs,

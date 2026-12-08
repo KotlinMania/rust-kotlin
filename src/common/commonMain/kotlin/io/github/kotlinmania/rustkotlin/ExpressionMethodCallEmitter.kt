@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.Ident
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
@@ -3834,11 +3835,63 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 else -> emptyList()
             }
         }
+    val nullableOptionTryFoldInner: String? =
+        if (rawMethod in setOf("try_fold", "try_rfold") &&
+            allMethodArgs.size == 2 &&
+            adjustedRenderedValueArgs.size == 2 &&
+            emitter.hasCrateDeclaredTrait("Try") &&
+            ("core" in emitter.headerContext.crateNamespaces || emitter.headerContext.packageName?.startsWith(CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)) == true) &&
+            !emitter.hasDeclaredOptionEnum()
+        ) {
+            val fRawTy = emitter.inferExprRenderedType(allMethodArgs[1], selfTypeName)?.trim()
+            val fRetRaw =
+                fRawTy
+                    ?.takeIf { "->" in it }
+                    ?.substringAfterLast("->")
+                    ?.trim()
+            if (fRetRaw != null && fRetRaw.endsWith("?")) {
+                fRetRaw.removeSuffix("?").trim().takeIf { it.isNotEmpty() && !emitter.hasOutOfScopeTypeNames(it) }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    val effectiveAdjustedValueArgs =
+        if (nullableOptionTryFoldInner != null) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.option.Option")
+            val fAtom = if (emitter.isAtomicPostfixReceiver(allMethodArgs[1], adjustedRenderedValueArgs[1])) adjustedRenderedValueArgs[1] else "(${adjustedRenderedValueArgs[1]})"
+            listOf(
+                adjustedRenderedValueArgs[0],
+                "{ wAcc, wItem -> $fAtom(wAcc, wItem)?.let { Option.Some(it) } ?: Option.None() }",
+            )
+        } else {
+            adjustedRenderedValueArgs
+        }
+    val effectiveForwardedWitnessArgs =
+        if (nullableOptionTryFoldInner != null) {
+            val inner = nullableOptionTryFoldInner
+            if (forwardedMethodWitnessArgs.size == 3) {
+                listOf(
+                    "{ wArg0: Option<$inner> -> wArg0.branch() }",
+                    "{ wArg0: $inner -> Option.fromOutput(wArg0) }",
+                    "{ wArg0: Option<Nothing> -> Option.fromResidual<$inner>(wArg0) }",
+                )
+            } else {
+                listOf(
+                    "{ wArg0: $inner -> Option.fromOutput(wArg0) }",
+                    "{ wArg0: Option<Nothing> -> Option.fromResidual<$inner>(wArg0) }",
+                )
+            }
+        } else {
+            forwardedMethodWitnessArgs
+        }
     val valueArgs =
         macroTypeArgs +
-            adjustedRenderedValueArgs +
+            effectiveAdjustedValueArgs +
             explicitMethodConstArgs.ifEmpty { forwardedMethodConstArgs } +
-            forwardedMethodWitnessArgs
+            effectiveForwardedWitnessArgs
     val args = valueArgs.joinToString(", ")
     if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {
         val recvCheckExpr =
@@ -4245,35 +4298,107 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     ti.default != null &&
                                     ti.sig.cleanFnName() == rawMethod
                             } == true
-                    if (isLocalGenericExtOnSelf) {
-                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
-                        "(this as ${emitter.currentTraitSelfTypeParam}).$method$effectiveTypeArgs($args)"
-                    } else if (extraSelfBoundTarget != null) {
-                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
-                        "(this as $extraSelfBoundTarget).$method$effectiveTypeArgs($args)"
-                    } else if (extraAssocBoundTarget != null) {
-                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
-                        "($receiver as $extraAssocBoundTarget).$method$effectiveTypeArgs($args)"
-                    } else if (needsConditionalIterAdapter) {
-                        val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
-                        "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"
-                    } else if (emitter.inTraitDefaultMethodBody &&
-                        emitter.currentTraitSelfTypeParam != null &&
-                        recvTrimmed != "this" &&
-                        rawMethod in emitter.currentTraitMethodRawNames &&
-                        enclTrait != null &&
-                        enclName != null &&
-                        emitter.isStarProjectableSelfBoundTrait(enclName, enclTrait) &&
-                        recvCleanTy == emitter.currentTraitSelfTypeParam
-                    ) {
-                        val starArity =
-                            1 +
-                                enclTrait.generics.params
-                                    .toList()
-                                    .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
-                        "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
+                    val specializedWrapperIterAdapterCall: String? =
+                        if (recvTrimmed == "this" &&
+                            emitter.currentStandaloneImplSelfSynType != null &&
+                            selfTypeName != null
+                        ) {
+                            val parsedSelf = selfTypeName.removeSuffix("?").trim().asKotlinRenderedType()
+                            val wrapperSimple = parsedSelf?.simpleName
+                            val innerArg = parsedSelf?.typeArgs?.singleOrNull()?.trim()
+                            val innerSimple = innerArg?.headKotlinTypePath()?.simpleKotlinTypeName()
+                            val wrapperStruct =
+                                wrapperSimple?.takeIf { innerSimple != null && innerSimple !in emitter.activeTypeParamNames }?.let {
+                                    emitter.file.findStructByKotlinName(it)
+                                }
+                            val wrapperTp =
+                                wrapperStruct?.generics?.kotlinTypeParamNames()?.singleOrNull()
+                            val namedFields =
+                                (wrapperStruct?.fields as? Fields.Named)
+                                    ?.fields
+                                    ?.named
+                                    ?.toList()
+                                    .orEmpty()
+                            val iterFieldNames =
+                                if (wrapperTp != null) {
+                                    namedFields
+                                        .filter { f ->
+                                            singleUnqualifiedPathIdent(unwrapSynType(f.ty))?.let(::rustTypeIdentToKotlin) == wrapperTp
+                                        }.map { rustFieldIdentToKotlin(it.ident.toString()) }
+                                } else {
+                                    emptyList()
+                                }
+                            val hasGenericIterImplForMethod =
+                                wrapperSimple != null &&
+                                    emitter.file.items.any { itItem ->
+                                        itItem is Item.Impl &&
+                                            !itemHasDocOnlyCfg(itItem) &&
+                                            emitter.extractDirectOwnerTypeName(itItem.selfType, itItem.generics) == wrapperSimple &&
+                                            itItem.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.hasSelfReceiver() && m.sig.cleanFnName() == rawMethod }
+                                    }
+                            if (wrapperSimple != null &&
+                                innerSimple != null &&
+                                iterFieldNames.size == 1 &&
+                                hasGenericIterImplForMethod &&
+                                emitter.resolveConditionalTraitAdapterMethod(innerSimple, "Iterator") == "asIterator"
+                            ) {
+                                val iterField = iterFieldNames.single()
+                                val allFieldNames = namedFields.map { rustFieldIdentToKotlin(it.ident.toString()) }
+                                val otherFields = allFieldNames.filter { it != iterField }
+                                val tmpName = "adapted${emitter.closureLabelCounter++}"
+                                val ctorArgs =
+                                    allFieldNames.joinToString(", ") { fn ->
+                                        if (fn == iterField) "this.$fn.asIterator()" else "this.$fn"
+                                    }
+                                if (otherFields.isEmpty()) {
+                                    "$wrapperSimple($ctorArgs).$method$effectiveTypeArgs($args)"
+                                } else {
+                                    val writebacks = otherFields.joinToString("; ") { fn -> "this.$fn = $tmpName.$fn" }
+                                    "run { val $tmpName = $wrapperSimple($ctorArgs); try { $tmpName.$method$effectiveTypeArgs($args) } finally { $writebacks } }"
+                                }
+                            } else {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    val renderedCall =
+                        if (isLocalGenericExtOnSelf) {
+                            emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                            "(this as ${emitter.currentTraitSelfTypeParam}).$method$effectiveTypeArgs($args)"
+                        } else if (extraSelfBoundTarget != null) {
+                            emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                            "(this as $extraSelfBoundTarget).$method$effectiveTypeArgs($args)"
+                        } else if (extraAssocBoundTarget != null) {
+                            emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                            "($receiver as $extraAssocBoundTarget).$method$effectiveTypeArgs($args)"
+                        } else if (specializedWrapperIterAdapterCall != null) {
+                            specializedWrapperIterAdapterCall
+                        } else if (needsConditionalIterAdapter) {
+                            val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
+                            "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"
+                        } else if (emitter.inTraitDefaultMethodBody &&
+                            emitter.currentTraitSelfTypeParam != null &&
+                            recvTrimmed != "this" &&
+                            rawMethod in emitter.currentTraitMethodRawNames &&
+                            enclTrait != null &&
+                            enclName != null &&
+                            emitter.isStarProjectableSelfBoundTrait(enclName, enclTrait) &&
+                            recvCleanTy == emitter.currentTraitSelfTypeParam
+                        ) {
+                            val starArity =
+                                1 +
+                                    enclTrait.generics.params
+                                        .toList()
+                                        .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
+                            "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
+                        } else {
+                            "$receiver.$method$effectiveTypeArgs($args)"
+                        }
+                    if (nullableOptionTryFoldInner != null && emitter.currentDirectStmtExpr !== expr) {
+                        "$renderedCall.let { if (it is Option.Some) it.value else null }"
                     } else {
-                        "$receiver.$method$effectiveTypeArgs($args)"
+                        renderedCall
                     }
                 }
             }

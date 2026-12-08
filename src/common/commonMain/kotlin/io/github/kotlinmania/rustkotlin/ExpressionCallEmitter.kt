@@ -1564,7 +1564,12 @@ internal class CallLoweringContext(
         val requiredTrait = emitter.resolveCalleeRequiredTraitForArg(expr.func, argIdx, selfTypeName)
         val adapterCoerced =
             if (requiredTrait != null) {
-                emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, requiredTrait, selfTypeName)
+                if (renderedArg.trim() == "this" && emitter.currentStandaloneImplItem != null) {
+                    emitter.renderInlineStandaloneTraitSelfAdapter(requiredTrait, selfTypeName)
+                        ?: emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, requiredTrait, selfTypeName)
+                } else {
+                    emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, requiredTrait, selfTypeName)
+                }
             } else {
                 renderedArg
             }

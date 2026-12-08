@@ -2212,8 +2212,8 @@ class BTreeBatchTranslationTest {
         assertContains(repeatNKt, "Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(it)")
 
         val takeKt = renderCore(5, "iter.adapters.take")
-        assertContains(takeKt, "{ wArg0 -> wArg0 }")
-        assertContains(takeKt, "{ null }")
+        assertContains(takeKt, "Option.fromOutput(wArg0)")
+        assertContains(takeKt, "Option.fromResidual<Int>(wArg0)")
         assertFalse(takeKt.contains("Int.fromOutput"))
 
         val filterMapKt = renderCore(6, "iter.adapters.filtermap")
@@ -6114,5 +6114,196 @@ class BTreeBatchTranslationTest {
         val collectKt = renderCore(3, "iter.traits.collect")
         assertContains(collectKt, "import $coreNs.iter.adapters.map.asIterator")
         assertContains(collectKt, "res.extend(iter.intoIter().map({ t -> t }).asIterator())")
+    }
+
+    @Test
+    fun wave40PairExtendImportOverriddenTraitMethodGuardInlineTupleExtendAdapterOptionTryFoldAndTakeRepeatAdapterLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "clone.rs" to
+                    """
+                    pub trait Clone {
+                        fn clone(&self) -> Self;
+                    }
+                    """.trimIndent(),
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> {
+                        Continue(C),
+                        Break(B),
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/marker.rs" to
+                    """
+                    pub unsafe trait TrustedRandomAccessNoCoerce {}
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub trait Extend<A> {
+                        fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+                        fn extend_one(&mut self, _item: A) {}
+                        fn extend_reserve(&mut self, _additional: usize) {}
+                    }
+                    fn default_extend<ExtendT, I, T>(collection: &mut ExtendT, iter: I)
+                    where
+                        ExtendT: Extend<T>,
+                        I: IntoIterator<Item = T>,
+                    {
+                        collection.extend_reserve(1);
+                        let _ = iter;
+                    }
+                    impl<A, B, ExA: Extend<A>, ExB: Extend<B>> Extend<(A, B)> for (ExA, ExB) {
+                        fn extend<Iter: IntoIterator<Item = (A, B)>>(&mut self, iter: Iter) {
+                            default_extend(self, iter);
+                        }
+                        fn extend_one(&mut self, item: (A, B)) {
+                            self.0.extend_one(item.0);
+                            self.1.extend_one(item.1);
+                        }
+                        fn extend_reserve(&mut self, additional: usize) {
+                            self.0.extend_reserve(additional);
+                            self.1.extend_reserve(additional);
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::traits::collect::{Extend, IntoIterator};
+                    use crate::iter::traits::marker::TrustedRandomAccessNoCoerce;
+                    use crate::ops::try_trait::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        { R::from_output(init) }
+                        fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+                        where
+                            FromA: Default + Extend<A>,
+                            FromB: Default + Extend<B>,
+                            Self: Sized + Iterator<Item = (A, B)>,
+                        {
+                            let mut unzipped: (FromA, FromB) = (Default::default(), Default::default());
+                            unzipped.extend(self);
+                            unzipped
+                        }
+                        unsafe fn __iterator_get_unchecked(&mut self, _idx: usize) -> Self::Item
+                        where
+                            Self: TrustedRandomAccessNoCoerce,
+                        {
+                            unreachable!()
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct IntoIter<T> { item: T }
+                    impl<T> Iterator for IntoIter<T> {
+                        type Item = T;
+                        fn next(&mut self) -> Option<T> { None }
+                        unsafe fn __iterator_get_unchecked(&mut self, _idx: usize) -> T {
+                            unreachable!()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat.rs" to
+                    """
+                    use crate::clone::Clone;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Repeat<A> { element: A }
+                    impl<A: Clone> Iterator for Repeat<A> {
+                        type Item = A;
+                        fn next(&mut self) -> Option<A> { Some(self.element.clone()) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::clone::Clone;
+                    use crate::iter::sources::repeat::Repeat;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Take<I> { iter: I, n: usize }
+                    impl<I: Iterator> Iterator for Take<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> {
+                            if self.n != 0 {
+                                self.n -= 1;
+                                self.iter.next()
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                    impl<I: Iterator> Take<I> {
+                        pub fn spec_for_each<F: FnMut(I::Item)>(self, f: F) {
+                            fn check<Item>(mut action: impl FnMut(Item)) -> impl FnMut(usize, Item) -> Option<usize> {
+                                move |more, x| {
+                                    action(x);
+                                    more.checked_sub(1)
+                                }
+                            }
+                            if self.n > 0 {
+                                let _ = self.iter.try_fold(self.n - 1, check(f));
+                            }
+                        }
+                    }
+                    impl<T: Clone> Take<Repeat<T>> {
+                        pub fn next_back(&mut self) -> Option<T> {
+                            self.next()
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val iterKt = renderCore(5, "iter.traits.iterator")
+        assertContains(iterKt, "import $coreNs.iter.traits.collect.extend")
+        assertContains(iterKt, "public fun iteratorGetUnchecked(idx: Int): Item")
+        assertFalse("SelfType.iteratorGetUnchecked" in iterKt, iterKt)
+
+        val collectKt = renderCore(4, "iter.traits.collect")
+        assertContains(collectKt, "object : Extend<Pair<A, B>>")
+        assertContains(collectKt, "this@extend.extendOne(item)")
+
+        val takeKt = renderCore(8, "iter.adapters.take")
+        assertContains(takeKt, "import $coreNs.option.Option")
+        assertContains(takeKt, "Option.fromOutput(wArg0)")
+        assertContains(takeKt, "Option.fromResidual<Int>(wArg0)")
+        assertContains(takeKt, "import $coreNs.iter.sources.repeat.asIterator")
+        assertContains(takeKt, "Take(this.iter.asIterator(), this.n)")
+        assertContains(takeKt, "finally { this.n = ")
     }
 }
