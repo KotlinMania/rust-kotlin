@@ -270,6 +270,12 @@ internal fun KotlinJ2KEmitter.resolveBestSubpackageForSymbol(ktSymbol: String): 
         return "ops.range"
     }
     val candidates = headerContext.crateSymbolSubpackages[ktSymbol] ?: return null
+    if (ktSymbol in setOf("Range", "RangeInclusive", "RangeFrom", "RangeFull", "RangeTo", "RangeToInclusive", "RangeBounds", "Bound") &&
+        !currentSubpackageString().startsWith("collections.btree") &&
+        candidates.all { it == "collections.btree" || it.startsWith("collections.btree.") }
+    ) {
+        return null
+    }
     return resolveBestSubpackageAmong(candidates)
 }
 

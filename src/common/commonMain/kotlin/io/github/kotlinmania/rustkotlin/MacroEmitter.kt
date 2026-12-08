@@ -2953,6 +2953,26 @@ private class ExprPathResolutionEmitter(
             !rawIdent.first().isDigit()
         ) {
             val fnSpec = emitter.resolveFnGenericLiftingSpec(resolvedBase)
+            if (fnSpec == null && typeArgs.isNotEmpty()) {
+                val localGenericFn =
+                    emitter.activeLocalBlockItems
+                        .filterIsInstance<Item.Fn>()
+                        .lastOrNull {
+                            !itemHasDocOnlyCfg(it) &&
+                                (it.sig.cleanFnName() == cleanIdent || rustFunctionIdentToKotlin(it.sig.cleanFnName()) == resolvedBase)
+                        }
+                val localTypedInputs =
+                    localGenericFn
+                        ?.sig
+                        ?.inputs
+                        ?.toList()
+                        ?.filterIsInstance<FnArg.Typed>()
+                        .orEmpty()
+                if (localGenericFn != null && localTypedInputs.isNotEmpty()) {
+                    val paramNames = (0 until localTypedInputs.size).map { idx -> "arg$idx" }
+                    return "{ ${paramNames.joinToString(", ")} -> $resolvedBase$typeArgs(${paramNames.joinToString(", ")}) }"
+                }
+            }
             if (fnSpec != null) {
                 val explicitArgs = arguments.args.toList()
                 val explicitTypeArgs = explicitArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }

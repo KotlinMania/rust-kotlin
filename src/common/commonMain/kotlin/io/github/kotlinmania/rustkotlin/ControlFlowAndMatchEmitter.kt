@@ -3276,8 +3276,9 @@ private fun KotlinJ2KEmitter.tryRenderMutableSliceGetMutBranch(
                     val innerLines = mutableListOf<String>()
                     if (someBodyExpr is Expr.BlockExpr) {
                         val localSigs = linkedMapOf<String, Int>()
-                        for (s in someBodyExpr.block.stmts) {
-                            val rendered = renderStmt(s, tryIndent, selfTypeName, isTailReturn = false, localSignatures = localSigs)
+                        val stmts = someBodyExpr.block.stmts
+                        for ((idx, s) in stmts.withIndex()) {
+                            val rendered = renderStmt(s, tryIndent, selfTypeName, isTailReturn = false, isLastExecutableStmt = idx == stmts.lastIndex, localSignatures = localSigs)
                             if (rendered.isNotBlank()) innerLines += rendered
                         }
                     } else {
@@ -3344,8 +3345,9 @@ internal fun KotlinJ2KEmitter.renderResultBranchBlock(
     blockLines.addAll(bindings)
     if (bodyExpr is Expr.BlockExpr) {
         val localSigs = linkedMapOf<String, Int>()
-        for (s in bodyExpr.block.stmts) {
-            val r = renderStmt(s, "$indent    ", selfTypeName, isTailReturn = false, localSignatures = localSigs)
+        val stmts = bodyExpr.block.stmts
+        for ((idx, s) in stmts.withIndex()) {
+            val r = renderStmt(s, "$indent    ", selfTypeName, isTailReturn = false, isLastExecutableStmt = idx == stmts.lastIndex, localSignatures = localSigs)
             if (r.isNotBlank()) blockLines += r
         }
         val lastStmtExpr = (bodyExpr.block.stmts.lastOrNull() as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr)

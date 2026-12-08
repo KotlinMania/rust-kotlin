@@ -702,7 +702,10 @@ private class ImplBlockMemberEmitter(
                                 ?.trim()
                                 ?: constKtName
                         if (emittedConstName == constKtName &&
-                            constKtName in emitter.currentStructAbstractConstSpecs &&
+                            (
+                                constKtName in emitter.currentStructAbstractConstSpecs ||
+                                    "$attachedTraitBase.$constKtName" in emitter.headerContext.externalTraitConstTypes
+                            ) &&
                             constKtName !in instanceSignatures &&
                             "$constKtName()" !in instanceSignatures
                         ) {

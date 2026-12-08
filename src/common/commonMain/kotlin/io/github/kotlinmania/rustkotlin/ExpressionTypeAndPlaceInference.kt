@@ -974,7 +974,11 @@ private class ExprTypeInferenceEngine(
                         } ||
                         (
                             lastRaw.any { it.isLowerCase() } &&
-                                (ownerKt in headerContext.crateSymbolSubpackages || canonicalOwner in headerContext.crateSymbolSubpackages)
+                                (
+                                    ownerKt in headerContext.crateSymbolSubpackages ||
+                                        canonicalOwner in headerContext.crateSymbolSubpackages ||
+                                        headerContext.externalCrateSymbolPackages.values.any { ownerKt in it || canonicalOwner in it }
+                                )
                         )
                 if (isKnownVariant) {
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
@@ -1919,7 +1923,11 @@ private class ExprTypeInferenceEngine(
                         } ||
                         (
                             lastRaw.any { it.isLowerCase() } &&
-                                (ownerKt in headerContext.crateSymbolSubpackages || canonicalOwner in headerContext.crateSymbolSubpackages)
+                                (
+                                    ownerKt in headerContext.crateSymbolSubpackages ||
+                                        canonicalOwner in headerContext.crateSymbolSubpackages ||
+                                        headerContext.externalCrateSymbolPackages.values.any { ownerKt in it || canonicalOwner in it }
+                                )
                         )
                 if (isKnownVariant) {
                     return if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
@@ -2660,6 +2668,21 @@ private class ExprTypeInferenceEngine(
                 }
             }
             rawMethod in RAW_POINTER_ARITH_METHODS && expr.args.size == 1 -> lazyRecvType
+            rawMethod == "as_mut" &&
+                expr.args.isEmpty() &&
+                lazyRecvType
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName() == "BorrowedCursor" -> {
+                val elem =
+                    lazyRecvType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.singleArgOf("BorrowedCursor") ?: "UByte"
+                "MutableList<MaybeUninit<$elem>>"
+            }
             (rawMethod == "as_ref" || rawMethod == "as_mut") && expr.args.isEmpty() -> {
                 val pointee = rawPointerPointeeType(lazyRecvType)
                 if (pointee != null) {
@@ -2701,6 +2724,24 @@ private class ExprTypeInferenceEngine(
                         ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
                         ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
                 }
+            }
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+                rawMethod == "rev" &&
+                expr.args.isEmpty() &&
+                (
+                    emitter.unwrapParenOrGroupExpr(expr.receiver) is Expr.Range ||
+                        lazyRecvType?.removeSuffix("?")?.trim()?.headKotlinTypePath() in
+                        setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression")
+                ) -> {
+                val rangeHead = lazyRecvType?.removeSuffix("?")?.trim()?.headKotlinTypePath()
+                val elemTy =
+                    when (rangeHead) {
+                        "LongRange", "LongProgression" -> "Long"
+                        "UIntRange", "UIntProgression" -> "UInt"
+                        "ULongRange", "ULongProgression" -> "ULong"
+                        else -> "Int"
+                    }
+                "ArrayDeque<$elemTy>"
             }
             !emitter.hasCrateDeclaredTrait("Iterator") &&
                 rawMethod in setOf("filter", "take_while", "skip_while", "rev", "by_ref", "inspect", "take", "skip", "step_by", "enumerate", "find") &&
@@ -4702,8 +4743,11 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
         if (ownerSimple == "CString" && "CString" !in inspector.declaredTypeNames) {
             return "CStr"
         }
-        if (ownerSimple in setOf("IoSlice", "IoSliceMut") && ownerSimple !in inspector.declaredTypeNames) {
+        if (ownerSimple == "IoSlice" && ownerSimple !in inspector.declaredTypeNames) {
             return "List<UByte>"
+        }
+        if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) {
+            return "MutableList<UByte>"
         }
         if (ownerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
             ownerSimple !in inspector.declaredTypeNames &&
@@ -4786,7 +4830,7 @@ internal fun KotlinJ2KEmitter.castTraitDefaultThisToSelfIfNeeded(
             expSimple.isNotEmpty() &&
             expSimple[0].isUpperCase() &&
             expSimple !in inspector.declaredTypeNames &&
-            resolveNumericKind(cleanExp) == null &&
+            (expSimple.length == 1 || resolveNumericKind(cleanExp) == null) &&
             cleanExp !in setOf("Unit", "Boolean", "Char", "String", "StringBuilder", "Any", "Nothing")
     if (!matchesSelf && !isTypeParamLike) return renderedExpr
     currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
@@ -4860,7 +4904,10 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
             return true
         }
         val exp = cleanExpected.asKotlinRenderedType() ?: return false
-        if (cand.simpleName != exp.simpleName) return false
+        val headsMatch =
+            cand.simpleName == exp.simpleName ||
+                (cand.simpleName == "MutableList" && exp.simpleName == "List")
+        if (!headsMatch) return false
         if (cand.typeArgs.isEmpty() && exp.typeArgs.isEmpty()) return true
         if (cand.typeArgs.isEmpty() || exp.typeArgs.isEmpty() || cand.typeArgs.size != exp.typeArgs.size) return false
         return cand.typeArgs.zip(exp.typeArgs).all { (cArg, eArg) ->
@@ -4931,7 +4978,11 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 } else {
                     "($renderedExpr)"
                 }
-            return base + ".deref()".repeat(hop)
+            val useDerefMut =
+                hop == 1 &&
+                    cleanExpected.headKotlinTypePath() == "MutableList" &&
+                    hopOwners.singleOrNull()?.simpleKotlinTypeName() == "IoSliceMut"
+            return if (useDerefMut) "$base.derefMut()" else base + ".deref()".repeat(hop)
         }
         curTy = nextTy
     }

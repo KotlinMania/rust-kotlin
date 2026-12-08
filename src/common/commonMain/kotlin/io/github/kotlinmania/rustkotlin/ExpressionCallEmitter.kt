@@ -1344,6 +1344,41 @@ internal class CallLoweringContext(
         val knownSameFile = standaloneCand in emitter.inspector.declaredTopLevelFnRawNames.map(::rustFunctionIdentToKotlin)
         val knownCrateSubpkg = emitter.resolveCrateSubpackageTargetPkg(standaloneCand)
         if (standaloneSpec == null && !knownSameFile && knownCrateSubpkg == null) return null
+        if (ktMethod == "from" && nonUnitArgs.size == 1) {
+            val arg0Head =
+                emitter
+                    .inferExprRenderedType(nonUnitArgs[0], selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            val formalParam0Head =
+                standaloneSpec
+                    ?.sig
+                    ?.typedParamSynTypeAt(0)
+                    ?.let { emitter.renderType(it, selfTypeName) }
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            val specTps =
+                standaloneSpec
+                    ?.sig
+                    ?.generics
+                    ?.kotlinTypeParamNames()
+                    .orEmpty()
+                    .toSet()
+            if (formalParam0Head != null &&
+                formalParam0Head !in specTps &&
+                arg0Head != null &&
+                arg0Head != formalParam0Head
+            ) {
+                return null
+            }
+            if (ownerSimple == "NonNull" && arg0Head != "Box") {
+                return null
+            }
+        }
         val targetCall =
             if (knownCrateSubpkg != null) {
                 emitter.registerCrateSubpackageSymbolImport(standaloneCand, knownCrateSubpkg, qualifyOnCollision = true)
@@ -4053,6 +4088,16 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                     )
             if (isSliceSingleElemFn) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                if (leafFn == "from_mut") {
+                    val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
+                    val refTarget = (unwrappedArg0 as? Expr.Reference)?.expr?.let(emitter::singlePlainPathCleanIdent)
+                    val localKt = refTarget?.let { emitter.scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
+                    val storage = localKt?.let { emitter.currentAddressableLocals[it] }
+                    if (storage != null) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.linearMutSliceView")
+                        return "linearMutSliceView($storage.asMutPtr(), 1, $storage.layout)"
+                    }
+                }
                 val fnName = if (leafFn == "from_mut") "fromMut" else "fromRef"
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.raw.$fnName")
                 return "$fnName(${ctx.renderArg(0)})"
@@ -4256,6 +4301,27 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
             return null
         }
         val methodKt = rustFunctionIdentToKotlin(methodRaw)
+        if (ownerKt == "SizeHint" && methodKt == "sizeHint" && ctx.nonUnitArgs.size == 1) {
+            val externalSizeHintPkg =
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .firstNotNullOfOrNull { symMap -> symMap["SizeHint"]?.singleOrNull() }
+                    ?: "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.io.sizehint"
+            val hasTopLevelSizeHint =
+                emitter.headerContext.externalCrateSymbolPackages.values.any { symMap ->
+                    externalSizeHintPkg in symMap["sizeHint"].orEmpty()
+                }
+            if (!hasTopLevelSizeHint && externalSizeHintPkg != emitter.headerContext.packageName) {
+                val lbFq = "$externalSizeHintPkg.lowerBound"
+                val ubFq = "$externalSizeHintPkg.upperBound"
+                CoreIntrinsicLowering.registerCoreImport(emitter, lbFq)
+                CoreIntrinsicLowering.registerCoreImport(emitter, ubFq)
+                emitter.overloadableExtensionImports += "import $lbFq"
+                emitter.overloadableExtensionImports += "import $ubFq"
+                val recvRendered = ctx.renderArg(0)
+                val recvAtom = emitter.atomicRecvExpr(ctx.nonUnitArgs[0], recvRendered)
+                return "Pair($recvAtom.lowerBound(), $recvAtom.upperBound())"
+            }
+        }
         val hasCompanionArity =
             if (ownerKt in emitter.inspector.companionMethodAritiesByType) {
                 (methodKt to ctx.rawArgs.size) in emitter.inspector.companionMethodAritiesByType[ownerKt].orEmpty()

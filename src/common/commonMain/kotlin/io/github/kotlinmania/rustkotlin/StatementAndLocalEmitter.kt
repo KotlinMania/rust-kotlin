@@ -23,6 +23,7 @@ import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -2166,6 +2167,35 @@ private class UntypedLocalNumericKindInferrer(
                 }
             }
         }
+        val funcLast = (emitter.unwrapParenOrGroupExpr(e.func) as? Expr.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
+        if (funcLast == "Ok" &&
+            e.args.size == 1 &&
+            emitter.currentClosureLabel == null &&
+            emitter.singlePlainPathCleanIdent(e.args.first()!!) == rawLocalIdent
+        ) {
+            val cleanEncl = emitter.currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
+            val okPayload =
+                cleanEncl?.let { ret ->
+                    rustResultOkPayloadType(ret)
+                        ?: ret
+                            .asKotlinRenderedType()
+                            ?.takeIf { parsed ->
+                                parsed.typeArgs.size == 1 &&
+                                    (
+                                        parsed.simpleName == "Result" ||
+                                            emitter.inspector.typeAliasTargets[parsed.simpleName]?.let { target ->
+                                                emitter.renderType(target, selfTypeName).headKotlinTypePath().simpleKotlinTypeName() == "Result"
+                                            } == true
+                                    )
+                            }?.typeArgs
+                            ?.first()
+                            ?.trim()
+                }
+            okPayload?.let(emitter::resolveNumericKind)?.takeIf(::matchesTargetKind)?.let {
+                inferred = it
+                return
+            }
+        }
         super.visitExprCall(e)
     }
 
@@ -2500,7 +2530,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     if (explicitLocalAnnotation != null) {
         rhs = coerceExprViaDerefIfNeeded(initExpr, rhs, explicitLocalAnnotation, selfTypeName)
     }
-    val expectsMutableList = keyword == "var" || inferredArrayTarget?.startsWith("MutableList<") == true
+    val passedAsMutRefInRemaining =
+        localClosureRawName != null &&
+            (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat) &&
+            explicitLocalAnnotation == null &&
+            diverge == null &&
+            localPassedAsMutRefInStmts(localClosureRawName, remainingStmts)
+    val expectsMutableList = keyword == "var" || passedAsMutRefInRemaining || inferredArrayTarget?.startsWith("MutableList<") == true
     if (expectsMutableList && explicitLocalAnnotation == null && diverge == null) {
         if (unwrappedInitExpr is Expr.Repeat && (rhs.startsWith("List(") || rhs.startsWith("List<"))) {
             rhs = "Mutable$rhs"
@@ -2509,6 +2545,27 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else if (unwrappedInitExpr is Expr.Array && rhs.startsWith("listOf(")) {
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }
+    }
+    var forcedRangeStructType: String? = null
+    if (localClosureRawName != null &&
+        unwrappedInitExpr is Expr.Range &&
+        unwrappedInitExpr.start != null &&
+        unwrappedInitExpr.end != null &&
+        unwrappedInitExpr.limits is RangeLimits.HalfOpen &&
+        explicitLocalAnnotation == null &&
+        diverge == null &&
+        localUsesRangeStructApi(localClosureRawName, remainingStmts)
+    ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        val rangeCtor = bindOrQualifyResolvedCrossSymbol("$coreNs.ops.range.Range")
+        val startExpr = renderExpr(unwrappedInitExpr.start!!, indent, selfTypeName)
+        val endExpr = renderExpr(unwrappedInitExpr.end!!, indent, selfTypeName)
+        rhs = "$rangeCtor(start = $startExpr, end = $endExpr)"
+        val boundTy =
+            inferExprRenderedType(unwrappedInitExpr.start!!, selfTypeName)?.removeSuffix("?")?.trim()
+                ?: inferExprNumericKind(unwrappedInitExpr.start!!, selfTypeName)?.let(::numericKindToPureTypeName)
+                ?: "Int"
+        forcedRangeStructType = "$rangeCtor<$boundTy>"
     }
     if (isWildOrUnusedUnderscore && diverge == null && explicitLocalAnnotation != null &&
         explicitLocalAnnotation !in setOf("Unit", "Any", "Any?", "*") &&
@@ -2606,7 +2663,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    val preBindInitType = if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
+    val preBindInitType = forcedRangeStructType ?: if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val preBindTupleElemSynTypes =
         if (diverge == null && unwrapTransparentPat(pat) is Pat.Tuple) {
             (unwrapParenOrGroupExpr(initExpr) as? Expr.Tuple)
@@ -2767,7 +2824,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         typeAnnotation?.asKotlinRenderedType()?.simpleName == "Vec" ||
                         currentTypedLocals[patText]?.asKotlinRenderedType()?.simpleName == "Vec"
                 )
-        if (rhs.startsWith("ArrayDeque(") && rhs.endsWith(")") && !rhs.contains(").")) {
+        if (rhs.startsWith("ArrayDeque(") && rhs.endsWith(")") && KotlinTokenWalker.hasOuterBalancedParens(rhs.removePrefix("ArrayDeque"))) {
             currentDequeLocals = currentDequeLocals + patText
             currentMutableListLocals = currentMutableListLocals - patText
             currentVecLocals = currentVecLocals - patText
@@ -2978,11 +3035,23 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
 
 internal fun KotlinJ2KEmitter.inferEmptyListElementTypeFromReturn(enclosingRet: String?): String? {
     if (enclosingRet == null) return null
+    val cleanRet = enclosingRet.removeSuffix("?").trim()
+    val parsedRet = cleanRet.asKotlinRenderedType()
+    val isSingleArgResultAlias =
+        parsedRet != null &&
+            parsedRet.typeArgs.size == 1 &&
+            (
+                parsedRet.simpleName == "Result" ||
+                    inspector.typeAliasTargets[parsedRet.simpleName]?.let { target ->
+                        renderType(target, null).headKotlinTypePath().simpleKotlinTypeName() == "Result"
+                    } == true
+            )
     val unwrappedResult =
-        if (enclosingRet.simpleKotlinTypeName() == "Result" && enclosingRet.endsWith(">")) {
-            rustResultOkPayloadType(enclosingRet) ?: enclosingRet
-        } else {
-            enclosingRet
+        when {
+            cleanRet.simpleKotlinTypeName() == "Result" && cleanRet.endsWith(">") ->
+                rustResultOkPayloadType(cleanRet) ?: parsedRet?.typeArgs?.firstOrNull()?.trim() ?: cleanRet
+            isSingleArgResultAlias -> parsedRet.typeArgs[0].trim()
+            else -> cleanRet
         }
     val parsed = unwrappedResult.removeSuffix("?").trim().asKotlinRenderedType()
     if (parsed != null && parsed.simpleName == "Vec" && parsed.typeArgs.isNotEmpty()) {
@@ -4095,12 +4164,21 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                 return null
             }
         val literal = (emitter.unwrapParenOrGroupExpr(init) as? Expr.Lit)?.lit
+        val inferredUnsuffixedIntCodec =
+            if (local.pat !is Pat.TypeAscription && literal is Lit.Int && literal.value.suffix().isEmpty()) {
+                emitter
+                    .inferUntypedLocalNumericKindFromRemainingStmts(local.pat, init, remainingStmts, selfTypeName)
+                    ?.let(::scalarNumericCodecName)
+            } else {
+                null
+            }
         val literalCodec =
             when (literal) {
                 is Lit.Bool -> "BOOL"
                 is Lit.Int ->
                     when (literal.value.suffix()) {
-                        "", "i32" -> "I32"
+                        "" -> inferredUnsuffixedIntCodec ?: "I32"
+                        "i32" -> "I32"
                         "u32" -> "U32"
                         "i8" -> "I8"
                         "u8" -> "U8"
@@ -4112,7 +4190,7 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                     }
                 else -> null
             }
-        val sourceType = emitter.addressableLocalSourceType(local)
+        val sourceType = if (inferredUnsuffixedIntCodec != null) null else emitter.addressableLocalSourceType(local)
         val rawAddressTaken = usage.rawAddressTaken || (usage.asPtrMethodCalled && sourceType is SynType.Array)
         if (!rawAddressTaken && !usage.mutRefTaken) return null
         if (!rawAddressTaken && literalCodec == null && (sourceType == null || !emitter.shouldUseAddressBackedMutableReference(sourceType, selfTypeName))) {
@@ -4678,3 +4756,61 @@ internal fun synTypeContainsInfer(ty: SynType): Boolean =
             }
         else -> false
     }
+
+private fun KotlinJ2KEmitter.localPassedAsMutRefInStmts(
+    rawLocal: String,
+    remainingStmts: List<Stmt>,
+): Boolean {
+    var found = false
+    val visitor =
+        object : ScopedBlockAstVisitor(skipNestedClosures = false) {
+            override fun visitExprReference(e: Expr.Reference) {
+                if (!found && e.mutability != null && singlePlainPathCleanIdent(e.expr) == rawLocal) {
+                    found = true
+                    return
+                }
+                super.visitExprReference(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (found) break
+        visitor.visitStmt(stmt)
+    }
+    return found
+}
+
+private fun KotlinJ2KEmitter.localUsesRangeStructApi(
+    rawLocal: String,
+    remainingStmts: List<Stmt>,
+): Boolean {
+    var found = false
+    val visitor =
+        object : ScopedBlockAstVisitor(skipNestedClosures = false) {
+            override fun visitExprField(e: Expr.Field) {
+                if (!found && singlePlainPathCleanIdent(e.base) == rawLocal) {
+                    val memberName = (e.member as? Member.Named)?.ident?.cleanIdent()
+                    if (memberName in setOf("start", "end")) {
+                        found = true
+                        return
+                    }
+                }
+                super.visitExprField(e)
+            }
+
+            override fun visitExprMethodCall(e: Expr.MethodCall) {
+                if (!found && singlePlainPathCleanIdent(e.receiver) == rawLocal) {
+                    val m = e.method.cleanIdent()
+                    if (m in setOf("clone", "start_bound", "end_bound")) {
+                        found = true
+                        return
+                    }
+                }
+                super.visitExprMethodCall(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (found) break
+        visitor.visitStmt(stmt)
+    }
+    return found
+}

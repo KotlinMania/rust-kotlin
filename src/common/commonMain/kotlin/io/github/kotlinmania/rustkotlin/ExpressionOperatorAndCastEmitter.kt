@@ -1048,10 +1048,15 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             val castTarget = if (!headerContext.rawAbiMode) extractCastTarget(inner) else null
             val sourcePtrElem =
                 if (!headerContext.rawAbiMode && castTarget == null) {
-                    (sourceInitializerType(inner) as? SynType.Ptr)?.elem?.let { elemSyn ->
-                        renderType(elemSyn, selfTypeName).removeSuffix("?").trim().takeIf {
-                            isOpaqueDerefTarget(it) || it in activeTypeParamNames
-                        }
+                    (sourceInitializerType(inner) as? SynType.Ptr)?.let { ptrSyn ->
+                        val rawElem = renderType(ptrSyn.elem, selfTypeName).removeSuffix("?").trim()
+                        val elemRendered =
+                            if (ptrSyn.mutability is PointerMutability.Mut && rawElem.startsWith("List<")) {
+                                "MutableList<${rawElem.removePrefix("List<")}"
+                            } else {
+                                rawElem
+                            }
+                        elemRendered.takeIf { isOpaqueDerefTarget(it) || it in activeTypeParamNames }
                     }
                 } else {
                     null
@@ -1285,12 +1290,18 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         } else {
                             null
                         }
-                    val pointeeTy =
+                    val rawPointeeTy =
                         expectedCastPointee
                             ?: layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: rawPointerPointeeType(sourceType)!!.trim().takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: rawPointerPointeeType(sourceType)!!.trim()
+                    val pointeeTy =
+                        if ((expr.mutability != null || sourceType?.headKotlinTypePath() == "MutPtr") && rawPointeeTy.startsWith("List<")) {
+                            "MutableList<${rawPointeeTy.removePrefix("List<")}"
+                        } else {
+                            rawPointeeTy
+                        }
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
                     if (!expectsMutRef &&
                         (expectedCastPointee != null || pointeeLayout.startsWith("UnresolvedTypeLayout<")) &&
@@ -1312,8 +1323,15 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                 sourceType?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") -> {
                     val sourcePtrElem =
                         if (!headerContext.rawAbiMode) {
-                            (sourceInitializerType(deref.expr) as? SynType.Ptr)?.elem?.let { elemSyn ->
-                                renderType(elemSyn, selfTypeName).removeSuffix("?").trim().takeIf { ty ->
+                            (sourceInitializerType(deref.expr) as? SynType.Ptr)?.let { ptrSyn ->
+                                val rawElem = renderType(ptrSyn.elem, selfTypeName).removeSuffix("?").trim()
+                                val elemRendered =
+                                    if ((ptrSyn.mutability is PointerMutability.Mut || expr.mutability != null) && rawElem.startsWith("List<")) {
+                                        "MutableList<${rawElem.removePrefix("List<")}"
+                                    } else {
+                                        rawElem
+                                    }
+                                elemRendered.takeIf { ty ->
                                     ty in activeTypeParamNames ||
                                         (
                                             ty.isNotEmpty() &&

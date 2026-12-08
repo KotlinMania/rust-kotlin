@@ -7788,4 +7788,303 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "this.i1.asReversed().fold(init, f)")
         assertContains(allocKt, "this.i1.removeLast()")
     }
+
+    @Test
+    fun wave50ZeroErrorTargetsIntoIterBufReadDrainIterUtilAndHighMultiplierClusters() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val btreeNodeSrc =
+            """
+            const B: usize = 6;
+            """.trimIndent()
+        val btreeMapSrc =
+            """
+            pub struct Range<K, V>(K, V);
+            """.trimIndent()
+        val boxSrc =
+            """
+            pub struct Box<T, A>(T, A);
+            impl<T, A> core::convert::From<Box<T, A>> for core::ptr::NonNull<T> {
+                fn from(b: Box<T, A>) -> Self {
+                    let _ = b;
+                    core::ptr::NonNull::dangling()
+                }
+            }
+            """.trimIndent()
+        val utilSrc =
+            """
+            pub struct Split<B> {
+                pub buf: B,
+                pub delim: u8,
+            }
+            pub struct Lines<B> {
+                pub buf: B,
+            }
+            pub(super) const fn split<B>(buf: B, delim: u8) -> Split<B> {
+                Split { buf, delim }
+            }
+            pub(super) const fn lines<B>(buf: B) -> Lines<B> {
+                Lines { buf }
+            }
+            """.trimIndent()
+        val allocSrc =
+            """
+            use core::io::{BorrowedCursor, IoSlice, IoSliceMut, SizeHint};
+            use core::iter::TrustedRandomAccessNoCoerce;
+            use core::mem::{self, MaybeUninit};
+            use core::num::NonZero;
+            use core::ptr::NonNull;
+            use core::slice;
+            use crate::io::util::{Split, Lines, split, lines};
+
+            pub type IoResult<T> = core::result::Result<T, core::io::error::Error>;
+
+            pub trait Read {
+                fn read(&mut self, buf: &mut [u8]) -> IoResult<usize>;
+            }
+
+            pub trait Write {
+                fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> IoResult<()>;
+            }
+
+            pub trait BufRead: Read {
+                fn fill_buf(&mut self) -> IoResult<&[u8]>;
+                fn read_until(&mut self, byte: u8, buf: &mut Vec<u8>) -> IoResult<usize>;
+                fn split(self, byte: u8) -> Split<Self>
+                where
+                    Self: Sized,
+                {
+                    split(self, byte)
+                }
+                fn lines(self) -> Lines<Self>
+                where
+                    Self: Sized,
+                {
+                    lines(self)
+                }
+            }
+
+            pub struct ArrayIter<T>(Vec<MaybeUninit<T>>);
+            impl<T> ArrayIter<T> {
+                pub fn new_unchecked<const N: usize>(buf: [MaybeUninit<T>; N], alive: core::ops::Range<usize>) -> Self {
+                    let _ = (buf, alive);
+                    ArrayIter(Vec::new())
+                }
+            }
+            pub fn into_iter_range<T, const N: usize>(init: usize) -> ArrayIter<T> {
+                let raw_arr = [const { MaybeUninit::uninit() }; N];
+                ArrayIter::new_unchecked(raw_arr, 0..init)
+            }
+
+            pub struct FakeDeque<T> {
+                pub len: usize,
+            }
+            impl<T> FakeDeque<T> {
+                pub fn slice_ranges<R: core::ops::RangeBounds<usize>>(&self, range: R, len: usize) -> (usize, usize) {
+                    let _ = (range, len);
+                    (0, 0)
+                }
+            }
+            pub struct Drain<T> {
+                pub deque: NonNull<FakeDeque<T>>,
+                pub idx: usize,
+                pub remaining: usize,
+            }
+            impl<T> Drain<T> {
+                pub fn new(deque: &mut FakeDeque<T>) -> Self {
+                    Drain { deque: NonNull::from(deque), idx: 0, remaining: 0 }
+                }
+                pub fn as_slices(&self, deque: &FakeDeque<T>) -> (usize, usize) {
+                    let logical_remaining_range = self.idx..self.idx + self.remaining;
+                    deque.slice_ranges(logical_remaining_range.clone(), logical_remaining_range.end)
+                }
+            }
+
+            pub struct DequeIter<'a, T> {
+                i1: core::slice::IterMut<'a, T>,
+                i2: core::slice::IterMut<'a, T>,
+            }
+            unsafe impl<T> TrustedRandomAccessNoCoerce for DequeIter<'_, T> {
+                const MAY_HAVE_SIDE_EFFECT: bool = false;
+            }
+            impl<'a, T> DequeIter<'a, T> {
+                pub fn into_slices(self) -> (&'a mut [T], &'a mut [T]) {
+                    (self.i1.into_slice(), self.i2.into_slice())
+                }
+                pub fn __iterator_get_unchecked(&mut self, idx: usize) -> &'a mut T {
+                    let i1_len = self.i1.len();
+                    if idx < i1_len {
+                        unsafe { self.i1.__iterator_get_unchecked(idx) }
+                    } else {
+                        unsafe { self.i2.__iterator_get_unchecked(idx - i1_len) }
+                    }
+                }
+                pub fn advance_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
+                    match self.i1.advance_by(n) {
+                        Ok(()) => Ok(()),
+                        Err(n) => {
+                            mem::swap(&mut self.i1, &mut self.i2);
+                            self.i1.advance_by(n.get())
+                        }
+                    }
+                }
+            }
+
+            pub struct Repeat {
+                byte: u8,
+            }
+            impl Repeat {
+                pub fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+                    Ok(buf.len())
+                }
+                pub fn read_buf(&mut self, mut buf: BorrowedCursor<'_>) -> IoResult<()> {
+                    buf.as_mut().write_filled(self.byte);
+                    Ok(())
+                }
+                pub fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> IoResult<usize> {
+                    let mut n = 0;
+                    for buf in bufs {
+                        n += self.read(buf)?;
+                    }
+                    Ok(n)
+                }
+            }
+
+            pub fn take_fill(mut buf: BorrowedCursor<'_>, limit: usize) {
+                let unfilled_before_advance = buf.as_mut();
+                unfilled_before_advance[limit..].write_filled(0);
+            }
+
+            pub fn bytes_size_hint<R: Read>(inner: &R) -> (usize, Option<usize>) {
+                SizeHint::size_hint(inner)
+            }
+
+            pub fn inlined_slow_read_byte<R: Read>(reader: &mut R) -> Option<IoResult<u8>> {
+                let mut byte = 0;
+                loop {
+                    return match reader.read(slice::from_mut(&mut byte)) {
+                        Ok(0) => None,
+                        Ok(_) => Some(Ok(byte)),
+                        Err(e) => Some(Err(e)),
+                    };
+                }
+            }
+
+            pub fn split_next<B: BufRead>(buf_reader: &mut B, delim: u8) -> Option<IoResult<Vec<u8>>> {
+                let mut buf = Vec::new();
+                match buf_reader.read_until(delim, &mut buf) {
+                    Ok(0) => None,
+                    Ok(_) => Some(Ok(buf)),
+                    Err(e) => Some(Err(e)),
+                }
+            }
+
+            pub struct Dropper<'a, T>(&'a mut [T]);
+            pub fn drop_back_mut<T>(back: &mut [T]) {
+                let drop_back = back as *mut _;
+                let _back_dropper = Dropper(unsafe { &mut *drop_back });
+            }
+
+            pub fn rev_range_and_iter(count1: usize, count2: usize) -> usize {
+                let mut sum = 0;
+                for offset in (0..count1).rev() {
+                    sum += offset;
+                }
+                let mut iter = (0..count2).rev();
+                if let Some(first) = iter.next() {
+                    sum += first;
+                    for rest in iter {
+                        sum += rest;
+                    }
+                }
+                sum
+            }
+
+            pub fn copy_vectored<W: Write>(to: &mut W, front: &[u8], back: &[u8]) -> IoResult<()> {
+                let mut bufs = [IoSlice::new(front), IoSlice::new(back)];
+                to.write_all_vectored(&mut bufs)
+            }
+
+            pub struct Custom;
+            impl Custom {
+                pub fn from_raw(drop_fn: fn(NonNull<u8>)) {
+                    let _ = drop_fn;
+                }
+            }
+            pub fn convert_oom_and_drop_fn() -> core::io::error::Error {
+                fn drop_box_raw<T>(ptr: NonNull<u8>) {
+                    let _ = ptr;
+                }
+                Custom::from_raw(drop_box_raw::<Custom>);
+                core::io::error::ErrorKind::OutOfMemory.into()
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "collections/btree/node.rs" to btreeNodeSrc,
+                    "collections/btree/map.rs" to btreeMapSrc,
+                    "boxed.rs" to boxSrc,
+                    "io/util.rs" to utilSrc,
+                    "alloc_wave50.rs" to allocSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val allocKt =
+            renderSingleKotlinFile(
+                allocSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.wave50",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    externalTraitConstTypes = mapOf("TrustedRandomAccessNoCoerce.MAY_HAVE_SIDE_EFFECT" to "Boolean"),
+                    externalCrateSymbolPackages =
+                        mapOf(
+                            coreNs to
+                                mapOf(
+                                    "SizeHint" to listOf("$coreNs.io.sizehint"),
+                                    "lowerBound" to listOf("$coreNs.io.sizehint"),
+                                    "upperBound" to listOf("$coreNs.io.sizehint"),
+                                    "Error" to listOf("$coreNs.io.error"),
+                                    "ErrorKind" to listOf("$coreNs.io.error"),
+                                ),
+                        ),
+                    externalCrateFnParamSimpleTypes =
+                        mapOf(
+                            "Error.from#1" to listOf("ErrorKind"),
+                            "$coreNs.io.error.Error.from#1" to listOf("ErrorKind"),
+                            "Read.read#1" to listOf("MutableList<UByte>"),
+                        ),
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertFalse("import $allocNs.collections.btree.map.Range" in allocKt, allocKt)
+        assertContains(allocKt, "import $coreNs.ops.range.Range")
+        assertContains(allocKt, "split((this as T), byte)")
+        assertContains(allocKt, "lines((this as T))")
+        assertContains(allocKt, "Range(start = this.idx, end = this.idx + this.remaining)")
+        assertContains(allocKt, "NonNull.from(deque)")
+        assertFalse("fromNonNullT(deque)" in allocKt, allocKt)
+        assertContains(allocKt, "public override val MAY_HAVE_SIDE_EFFECT: Boolean\n        get() = Companion.MAY_HAVE_SIDE_EFFECT")
+        assertContains(allocKt, "this.i1[idx]")
+        assertContains(allocKt, "this.i2[idx - i1Len]")
+        assertFalse("underlyingIteratorGetUnchecked" in allocKt, allocKt)
+        assertContains(allocKt, "this.i1.toMutableList()")
+        assertContains(allocKt, "this.i2.toMutableList()")
+        assertFalse("repeat(minOf(n1.get()" in allocKt, allocKt)
+        assertContains(allocKt, "this.read(buf.derefMut())")
+        assertContains(allocKt, "Pair(inner.lowerBound(), inner.upperBound())")
+        assertContains(allocKt, "AddressableLocal(0u.toUByte(), PrimitiveLayouts.U8)")
+        assertContains(allocKt, "linearMutSliceView(")
+        assertContains(allocKt, "Vec.new<UByte>()")
+        assertContains(allocKt, "Dropper(rustDerefPtr<MutableList<T>>(dropBack))")
+        assertContains(allocKt, "ArrayDeque((0 until count1).reversed())")
+        assertContains(allocKt, "ArrayDeque((0 until count2).reversed())")
+        assertContains(allocKt, "iter.removeFirstOrNull()")
+        assertContains(allocKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
+        assertContains(allocKt, "{ arg0 -> dropBoxRaw<Custom>(arg0) }")
+        assertContains(allocKt, "Error.from(ErrorKind.OutOfMemory)")
+    }
 }

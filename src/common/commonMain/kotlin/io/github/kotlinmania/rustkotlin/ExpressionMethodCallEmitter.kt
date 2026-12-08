@@ -612,7 +612,9 @@ private class MethodCallLoweringContext(
         val isEscapedDoubleUnderscoreSelfCall =
             collidingNullableMethod == null &&
                 rawMethod.startsWith("__") &&
-                rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName
+                rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName &&
+                !isDequeIterReceiver &&
+                inferredRecvTy?.startsWith("ArrayDeque<") != true
         method =
             when {
                 inherentMethod != null -> inherentMethod.kotlinName
@@ -851,7 +853,7 @@ private class MethodCallLoweringContext(
             } else {
                 null
             }
-        val methodParamSimpleTypes: List<String>? =
+        val rawMethodParamSimpleTypes: List<String>? =
             if (methodLookupKeys.isNotEmpty()) {
                 val arity = allMethodArgs.size
                 methodLookupKeys.firstNotNullOfOrNull { k ->
@@ -874,6 +876,19 @@ private class MethodCallLoweringContext(
                 }
             } else {
                 null
+            }
+        val methodParamSimpleTypes: List<String>? =
+            if (rawMethodParamSimpleTypes != null && methodTypedInputs != null && rawMethodParamSimpleTypes.size == methodTypedInputs.size) {
+                rawMethodParamSimpleTypes.mapIndexed { idx, scanned ->
+                    if (scanned.startsWith("List<")) {
+                        val exact = emitter.renderType(methodTypedInputs[idx].patType.ty, selfTypeName).trim()
+                        if (exact.startsWith("MutableList<")) exact else scanned
+                    } else {
+                        scanned
+                    }
+                }
+            } else {
+                rawMethodParamSimpleTypes
             }
         renderedValueArgs =
             try {
@@ -2525,8 +2540,12 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         return "${ctx.recvAtom}.asCStr()"
                     else -> {
                         emitter.tryResolveStandaloneFromIntoCall(recvRendered, targetTy, ctx.recvAtom)?.let { return it }
+                        val matchesExternalFrom =
+                            emitter.headerContext.externalCrateFnParamSimpleTypes["$targetSimple.from#1"]?.singleOrNull() == recvSimple ||
+                                emitter.headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple
                         if (emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
-                            (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs
+                            (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs ||
+                            matchesExternalFrom
                         ) {
                             return "${resolveFromOwner()}.from(${ctx.recvAtom})"
                         }
@@ -3007,10 +3026,13 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.$removeOp }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
             }
         }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "__iterator_get_unchecked" && args.size == 1) {
+            return "${ctx.recvAtom}[${args[0]}]"
+        }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "rfold" && args.size == 2) {
             return "${ctx.recvAtom}.asReversed().fold(${args[0]}, ${args[1]})"
         }
-        if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_mut_slice" && args.isEmpty()) {
+        if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_mut_slice", "into_slice") && args.isEmpty()) {
             return "${ctx.recvAtom}.toMutableList()"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
@@ -3023,6 +3045,9 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val recvHead = cleanRecv?.headKotlinTypePath()
             when {
+                emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Range ||
+                    recvHead in setOf("IntRange", "LongRange", "UIntRange", "ULongRange", "IntProgression", "LongProgression", "UIntProgression", "ULongProgression") ->
+                    return "ArrayDeque(${ctx.recvAtom}.reversed())"
                 recvHead in setOf("List", "MutableList", "ArrayDeque") -> return "${ctx.recvAtom}.asReversed()"
                 recvHead == "Iterator" -> return "${ctx.recvAtom}.asSequence().toList().asReversed()"
                 recvHead == "Sequence" -> return "${ctx.recvAtom}.toList().asReversed()"
