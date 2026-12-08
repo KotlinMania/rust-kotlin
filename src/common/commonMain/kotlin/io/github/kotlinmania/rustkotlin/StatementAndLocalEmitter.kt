@@ -2642,7 +2642,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             }
         }
     }
-    if ((rhs == "Vec.new()" || rhs.startsWith("Vec.withCapacity(") || rhs == "mutableListOf()" || rhs.startsWith("ArrayList(")) &&
+    if ((
+            rhs == "Vec.new()" ||
+                rhs.startsWith("Vec.withCapacity(") ||
+                rhs.contains("Vec.tryWithCapacity(") ||
+                rhs == "mutableListOf()" ||
+                rhs.startsWith("ArrayList(")
+        ) &&
         typeAnnotation == null
     ) {
         val inferredElem =
@@ -2654,6 +2660,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 when {
                     rhs == "Vec.new()" -> "Vec.new<$resolvedElem>()"
                     rhs.startsWith("Vec.withCapacity(") -> "Vec.withCapacity<$resolvedElem>(${rhs.removePrefix("Vec.withCapacity(")}"
+                    rhs.contains("Vec.tryWithCapacity(") -> rhs.replaceFirst("Vec.tryWithCapacity(", "Vec.tryWithCapacity<$resolvedElem>(")
                     rhs == "mutableListOf()" -> "mutableListOf<$resolvedElem>()"
                     else -> "ArrayList<$resolvedElem>(${rhs.removePrefix("ArrayList(")}"
                 }

@@ -375,8 +375,10 @@ internal class CallLoweringContext(
                             "(this as ${emitter.currentTraitSelfTypeParam})"
                         } else {
                             val expectedSimple =
-                                paramSynTy?.let { emitter.renderType(it, selfTypeName) }
-                                    ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
+                                (
+                                    paramSynTy?.let { emitter.renderType(it, selfTypeName) }
+                                        ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
+                                )?.takeIf { it.isNotEmpty() }
                             val selfTp = emitter.currentTraitSelfTypeParam!!
                             val enclRetMentionsSelfTp =
                                 emitter.currentEnclosingReturnRenderedType?.let { KotlinTokenWalker(it).containsIdentifier(selfTp) } == true

@@ -1143,7 +1143,9 @@ private class ExprTypeInferenceEngine(
     ): String? =
         emitter.scopedAbiKeysForRenderedType(scopedType).firstNotNullOfOrNull { key ->
             headerContext.crateStructFieldTypes["$key.$fieldName"]
+                ?: headerContext.externalCrateStructFieldTypes["$key.$fieldName"]
         } ?: headerContext.crateStructFieldTypes["$fallbackOwner.$fieldName"]
+            ?: headerContext.externalCrateStructFieldTypes["$fallbackOwner.$fieldName"]
 
     private fun inferCallType(expr: Expr.Call): String? {
         emitter.isStdlibOptionSomeCallExpr(expr)?.let { someCall ->
@@ -1206,6 +1208,20 @@ private class ExprTypeInferenceEngine(
                 val method = rawSegs.last()
                 val resolvedOwner = if (owner == "Self") selfTypeName?.simpleKotlinTypeName() else owner
                 when {
+                    resolvedOwner == "MaybeUninit" && method in setOf("uninit", "zeroed", "new") -> {
+                        val elemTy =
+                            if (method == "new" && expr.args.size == 1) {
+                                emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)?.removeSuffix("?")?.trim()
+                            } else {
+                                null
+                            } ?: emitter.resolveMaybeUninitElementRenderedType(expr, "MaybeUninit.$method", selfTypeName)
+                        return "MaybeUninit<$elemTy>"
+                    }
+                    owner == "mem" && method == "take" && expr.args.size == 1 -> {
+                        val arg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList()[0])
+                        val innerArg = if (arg0 is Expr.Reference) arg0.expr else arg0
+                        emitter.inferExprRenderedType(innerArg, selfTypeName)?.let { return it }
+                    }
                     resolvedOwner == "NonNull" && (method == "new" || method == "new_unchecked" || method == "dangling") -> {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.nonnull.NonNull")
                         return if (method == "new") "NonNull?" else "NonNull"
@@ -1666,7 +1682,11 @@ private class ExprTypeInferenceEngine(
                                 emitter.scopedAbiKeysForRenderedType(ktType).any {
                                     it in headerContext.crateSymbolSubpackages || "$it.value" in headerContext.crateStructFieldTypes
                                 }
-                        if (ktType in inspector.declaredTypeNames || knownCrateType) {
+                        val isLocalStruct =
+                            emitter.activeLocalBlockItems
+                                .filterIsInstance<Item.Struct>()
+                                .any { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == ktType }
+                        if (ktType in inspector.declaredTypeNames || knownCrateType || isLocalStruct) {
                             ktType
                         } else {
                             val localKt = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)

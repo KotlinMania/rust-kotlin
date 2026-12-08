@@ -1620,6 +1620,13 @@ private class SourceAstTypeInferrer(
             val cleanRaw = raw.removePrefix("r#")
             val local = emitter.scopeBuilder.resolveLocalKotlinName(cleanRaw) ?: rustValueIdentToKotlin(raw)
             emitter.currentSourceParameterTypes[local]?.let { return it }
+            emitter.currentTypedLocals[local]?.trim()?.asKotlinRenderedType()?.let { parsed ->
+                val sliceElem = parsed.singleArgOf("MutableList", "List")
+                if (sliceElem != null) {
+                    val prefix = if (parsed.simpleName == "MutableList") "&mut " else "&"
+                    SynAstFragmentParser.parseSynTypeFromString("$prefix[$sliceElem]")?.let { return it }
+                }
+            }
             val matchingFn =
                 emitter.activeLocalBlockItems
                     .filterIsInstance<Item.Fn>()
@@ -1841,14 +1848,26 @@ private class SourceAstTypeInferrer(
             }
         }
         if ((rawMethod == "as_ptr" || rawMethod == "as_mut_ptr") && source.args.isEmpty()) {
+            val recvSyn = inferInitializer(source.receiver)
+            val recvIsNonNull =
+                recvSyn?.let(::unwrapSynType).let { u ->
+                    (u is SynType.Ptr && u.mutability is PointerMutability.Mut) ||
+                        (u is SynType.Path && u.path.lastIdentText() == "NonNull")
+                }
             val inferredElem =
                 emitter.sourceArrayLocal(source.receiver)?.second
-                    ?: unwrapPointerContainerElem(inferInitializer(source.receiver), preserveSliceForNonNull = rawMethod == "as_ptr")
+                    ?: unwrapPointerContainerElem(recvSyn, preserveSliceForNonNull = rawMethod == "as_ptr")
             if (inferredElem != null) {
-                return synPtrType(inferredElem, isMut = rawMethod == "as_mut_ptr")
+                return synPtrType(inferredElem, isMut = rawMethod == "as_mut_ptr" || recvIsNonNull)
             }
         }
         if (rawMethod in RAW_POINTER_ARITH_METHODS && source.args.size == 1) {
+            inferInitializer(source.receiver)?.let { return it }
+        }
+        if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") &&
+            source.args.size == 1 &&
+            unwrapExprParens(source.args.first()!!) is Expr.Range
+        ) {
             inferInitializer(source.receiver)?.let { return it }
         }
         return inferReceiverMethodReturn(source.receiver, rawMethod)

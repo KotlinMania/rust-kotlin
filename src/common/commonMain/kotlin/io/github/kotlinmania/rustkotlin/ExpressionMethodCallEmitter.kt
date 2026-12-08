@@ -857,7 +857,19 @@ private class MethodCallLoweringContext(
                 methodLookupKeys.firstNotNullOfOrNull { k ->
                     emitter.headerContext.crateFnParamSimpleTypes["$k#$arity"]
                         ?: emitter.headerContext.crateFnParamSimpleTypes[k]?.takeIf { it.size == arity }
-                } ?: methodTypedInputs?.map { input ->
+                        ?: emitter.headerContext.externalCrateFnParamSimpleTypes["$k#$arity"]
+                        ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k]?.takeIf { it.size == arity }
+                } ?: recvOwnerSimple
+                    ?.takeIf { it in emitter.activeTypeParamNames }
+                    ?.let { tp ->
+                        emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { tr ->
+                            val trKey = "$tr.$method"
+                            emitter.headerContext.crateFnParamSimpleTypes["$trKey#$arity"]
+                                ?: emitter.headerContext.crateFnParamSimpleTypes[trKey]?.takeIf { it.size == arity }
+                                ?: emitter.headerContext.externalCrateFnParamSimpleTypes["$trKey#$arity"]
+                                ?: emitter.headerContext.externalCrateFnParamSimpleTypes[trKey]?.takeIf { it.size == arity }
+                        }
+                    } ?: methodTypedInputs?.map { input ->
                     emitter.renderType(input.patType.ty, selfTypeName).trim()
                 }
             } else {
@@ -2602,6 +2614,30 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
+        if (rawMethod == "write_filled" && args.size == 1 && ctx.typeArgs.isEmpty()) {
+            val elemInner =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                    ?.let(::unwrapMaybeUninitRenderedInner)
+                    ?.trim()
+            if (!elemInner.isNullOrEmpty() && !emitter.hasOutOfScopeTypeNames(elemInner)) {
+                val fillKind = emitter.resolveNumericKind(elemInner)
+                val fillArg =
+                    if (fillKind != null) {
+                        emitter.renderTypedNumericInitializer(ctx.allMethodArgs[0], fillKind, ctx.indent, ctx.selfTypeName)
+                    } else {
+                        args[0]
+                    }
+                val slotVar = "fillSlot${emitter.closureLabelCounter++}"
+                val valVar = "fillVal${emitter.closureLabelCounter++}"
+                return "run { val $valVar: $elemInner = $fillArg; for ($slotVar in ${ctx.recvAtom}) $slotVar.write($valVar) }"
+            }
+        }
+        if (rawMethod == "as_mut_slice" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames) {
+            return "${ctx.recvAtom}.asSlice()"
+        }
         if (rawMethod in setOf("assume_init_drop", "assume_init_ref", "assume_init_mut") &&
             args.isEmpty() &&
             ctx.typeArgs.isEmpty()
@@ -2954,12 +2990,13 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             ctx.isDequeIterReceiver ||
                 ctx.inferredRecvTy?.startsWith("ArrayDeque<") == true ||
                 (receiver == "this" && ctx.selfTypeName?.startsWith("ArrayDeque<") == true)
-        if (isArrayDequeRecv && noTypeArgs && rawMethod == "advance_by" && args.size == 1) {
+        if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("advance_by", "advance_back_by") && args.size == 1) {
+            val removeOp = if (rawMethod == "advance_back_by") "removeLast()" else "removeFirst()"
             val isDiscardedDirectStmt =
                 emitter.currentDirectStmtExpr === ctx.expr &&
                     emitter.currentDirectTailReturnExpr !== ctx.expr
             return if (isDiscardedDirectStmt) {
-                "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.removeFirst() }"
+                "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.$removeOp }"
             } else {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.Result")
@@ -2967,8 +3004,14 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.num.nonzero.NonZeroUsizeInner")
                 val advN = "advN${emitter.closureLabelCounter++}"
                 val advAvail = "advAvail${emitter.closureLabelCounter++}"
-                "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.removeFirst() }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
+                "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.$removeOp }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
             }
+        }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "rfold" && args.size == 2) {
+            return "${ctx.recvAtom}.asReversed().fold(${args[0]}, ${args[1]})"
+        }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_mut_slice" && args.isEmpty()) {
+            return "${ctx.recvAtom}.toMutableList()"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"

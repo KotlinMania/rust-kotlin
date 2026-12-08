@@ -834,7 +834,7 @@ tryIntoFromOnlyTargetsBySrc:
   UInt: "Long I128 ULong U128"
   ULong: "I128 U128"
 
-coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
+coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
 nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal AddressableArrayLocal"
 peekMacroMethods: "peek peek2 peek3"
 callbackWrapMethods: "map map_err and_then or_else"

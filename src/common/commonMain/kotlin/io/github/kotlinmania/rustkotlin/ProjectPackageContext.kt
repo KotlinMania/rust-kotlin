@@ -658,6 +658,7 @@ public data class FileHeaderContext(
     public val externalCrateFnReturnTypes: Map<String, String> = emptyMap(),
     public val externalCrateFnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     public val externalTraitConstTypes: Map<String, String> = emptyMap(),
+    public val externalCrateStructFieldTypes: Map<String, String> = emptyMap(),
     public val testClassName: String? = null,
     public val sourceFilePath: String? = null,
     public val rootProjectNamespace: String? = null,
@@ -715,6 +716,7 @@ public data class FileHeaderContext(
             externalCrateFnReturnTypes = abi.fnReturnTypes,
             externalCrateFnParamSimpleTypes = abi.fnParamSimpleTypes,
             externalTraitConstTypes = abi.traitConstTypes,
+            externalCrateStructFieldTypes = abi.structFieldTypes,
         )
 
     internal fun withCrateMetadata(crateMetadata: CrateRawAbiMetadata): FileHeaderContext =
@@ -1027,6 +1029,7 @@ internal fun inferFileHeaderContextWithResolvers(
         externalCrateFnReturnTypes = externalAbi.fnReturnTypes,
         externalCrateFnParamSimpleTypes = externalAbi.fnParamSimpleTypes,
         externalTraitConstTypes = externalAbi.traitConstTypes,
+        externalCrateStructFieldTypes = externalAbi.structFieldTypes,
         sourceFilePath = inputPath,
         rootProjectNamespace = resolvedProps?.projectNamespace,
     )

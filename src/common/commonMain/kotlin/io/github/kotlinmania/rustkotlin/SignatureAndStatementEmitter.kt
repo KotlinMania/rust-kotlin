@@ -955,8 +955,18 @@ private fun KotlinJ2KEmitter.extractPointeeRenderedFromSynType(
     synTy: SynType?,
     selfTypeName: String?,
 ): String? {
+    val unwrapped = synTy?.let(::unwrapSynType)
+    val isMut =
+        (unwrapped is SynType.Ptr && unwrapped.mutability is PointerMutability.Mut) ||
+            (unwrapped is SynType.Reference && unwrapped.mutability != null)
     val innerSyn = extractOuterPointerElemSynType(synTy)
-    val rendered = innerSyn?.let { renderType(it, selfTypeName).trim() } ?: return null
+    val rawRendered = innerSyn?.let { renderType(it, selfTypeName).trim() } ?: return null
+    val rendered =
+        if (isMut && rawRendered.startsWith("List<")) {
+            "MutableList<${rawRendered.removePrefix("List<")}"
+        } else {
+            rawRendered
+        }
     return rendered.takeIf { it.isNotEmpty() && it != "CVoid" && it != "*" && it != "Any?" }
 }
 

@@ -3738,7 +3738,7 @@ class BTreeBatchTranslationTest {
         assertFalse("Residual : $coreNs.ops.trytrait.Residual<" in arrayModKt, arrayModKt)
 
         val drainKt = renderCore(7, "array.drain")
-        assertContains(drainKt, "dropInPlace<List<T>>(")
+        assertContains(drainKt, "dropInPlace<MutableList<T>>(")
         assertContains(drainKt, "conjureZst<T>()")
         assertFalse("conjureZst<T>(typeLayoutT" in drainKt, drainKt)
 
@@ -7592,5 +7592,200 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "this.value.deque.asMut<VecDeque<T, Global>>()")
         assertContains(allocKt, "run<R> { var tryFoldAcc")
         assertContains(allocKt, "Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked(")
+    }
+
+    @Test
+    fun wave49WhenVarHoistBufReadEmptySimpleIntoIterRangeAndTransposeBufWriterDrainPartitionPointUtilAndIter() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val utilSrc =
+            """
+            pub struct Split<B>(B, u8);
+            pub struct Lines<B>(B);
+            pub fn split<B>(buf: B, byte: u8) -> Split<B> {
+                Split(buf, byte)
+            }
+            pub fn lines<B>(buf: B) -> Lines<B> {
+                Lines(buf)
+            }
+            """.trimIndent()
+        val btreeMapSrc =
+            """
+            pub struct Range<K, V>(K, V);
+            """.trimIndent()
+        val allocSrc =
+            """
+            use core::io::IoSlice;
+            use core::mem::{ManuallyDrop, MaybeUninit};
+            use core::ops::{Range, Try};
+            use crate::util::{Split, Lines, split, lines};
+
+            pub trait BufRead: Sized {
+                fn fill_buf(&mut self) -> &[u8];
+                fn split(self, byte: u8) -> Split<Self>
+                where
+                    Self: Sized,
+                {
+                    split(self, byte)
+                }
+                fn lines(self) -> Lines<Self>
+                where
+                    Self: Sized,
+                {
+                    lines(self)
+                }
+            }
+
+            pub struct WriterPanicked {
+                buf: Vec<u8>,
+            }
+            pub struct BufWriter<W: core::io::Write> {
+                buf: Vec<u8>,
+                panicked: bool,
+                inner: W,
+            }
+            impl<W: core::io::Write> BufWriter<W> {
+                pub fn get_mut(&mut self) -> &mut W {
+                    &mut self.inner
+                }
+                pub fn into_parts(self) -> Result<Vec<u8>, WriterPanicked> {
+                    let mut this = ManuallyDrop::new(self);
+                    let buf = core::mem::take(&mut this.buf);
+                    let res = if !this.panicked { Ok(buf) } else { Err(WriterPanicked { buf }) };
+                    res
+                }
+                pub fn backshift(&mut self, written: usize) {
+                    self.buf.as_mut_slice().copy_within(written.., 0);
+                }
+                pub fn write_first(&mut self, bufs: &[IoSlice<'_>]) -> Result<usize, ()> {
+                    let mut iter = bufs.iter();
+                    if let Some(buf) = iter.by_ref().find(|&b| !b.is_empty()) {
+                        let _ = self.get_mut().write(buf);
+                        Ok(buf.len())
+                    } else {
+                        Ok(0)
+                    }
+                }
+                pub fn try_new_buf(inner: W) -> Result<BufWriter<W>, ()> {
+                    let buf = Vec::try_with_capacity(64).map_err(|_| ())?;
+                    Ok(BufWriter { buf, panicked: false, inner })
+                }
+            }
+
+            pub struct TakeExt<T> {
+                pub limit: u64,
+                pub inner: T,
+            }
+            impl<T> TakeExt<T> {
+                pub fn is_done(&self) -> bool {
+                    self.limit == 0
+                }
+            }
+            pub fn fill_uninit_bytes(unfilled: &mut [MaybeUninit<u8>]) {
+                unfilled.write_filled(0);
+            }
+
+            pub struct Drain<T> {
+                pub remaining: usize,
+            }
+            impl<T> Drain<T> {
+                pub fn drop_with_guard(&mut self) {
+                    struct DropGuard<'a, T>(&'a mut Drain<T>);
+                    let guard = DropGuard(self);
+                    if guard.0.remaining != 0 {
+                        guard.0.remaining = 0;
+                    }
+                }
+            }
+
+            pub fn find_partition<T>(back: &[T], pred: impl Fn(&T) -> bool) -> usize {
+                back.partition_point(pred)
+            }
+            pub fn drop_slice_ptr<T>(back: &mut [T], begin: usize) {
+                let drop_back: *mut [T] = &mut back[begin..];
+                let drop_front = unsafe { back.get_unchecked_mut(begin..) as *mut _ };
+                unsafe {
+                    core::ptr::drop_in_place(drop_back);
+                    core::ptr::drop_in_place(drop_front);
+                };
+            }
+            pub struct ArrayIter<T>(Vec<MaybeUninit<T>>);
+            impl<T> ArrayIter<T> {
+                pub fn new_unchecked<const N: usize>(buf: [MaybeUninit<T>; N], alive: Range<usize>) -> Self {
+                    let _ = (buf, alive);
+                    ArrayIter(Vec::new())
+                }
+            }
+            pub fn into_iter_chunk<T, const N: usize>(flag: bool, init: usize) -> Result<[T; N], ArrayIter<T>> {
+                let raw_arr = [const { MaybeUninit::uninit() }; N];
+                if flag {
+                    Ok(unsafe { raw_arr.transpose().assume_init() })
+                } else {
+                    Err(ArrayIter::new_unchecked(raw_arr, 0..init))
+                }
+            }
+
+            pub struct DequeIter<'a, T> {
+                i1: core::slice::IterMut<'a, T>,
+            }
+            impl<'a, T> DequeIter<'a, T> {
+                pub fn as_mut_slice_ref(&mut self) -> &mut [T] {
+                    self.i1.as_mut_slice()
+                }
+                pub fn rfold_items<B>(&mut self, init: B, f: impl FnMut(B, &mut T) -> B) -> B {
+                    self.i1.rfold(init, f)
+                }
+                pub fn advance_back(&mut self, n: usize) -> Result<(), core::num::NonZero<usize>> {
+                    self.i1.advance_back_by(n)
+                }
+                pub fn try_rfold_items<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, &mut T) -> R,
+                    R: Try<Output = B>,
+                {
+                    let acc = self.i1.try_rfold(init, &mut f)?;
+                    self.i1.try_rfold(acc, f)
+                }
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("util.rs" to utilSrc, "collections/btree/map.rs" to btreeMapSrc, "alloc_wave49.rs" to allocSrc),
+                splitModuleRoots = true,
+            )
+        val allocKt =
+            renderSingleKotlinFile(
+                allocSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.io.wave49",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    externalCrateFnParamSimpleTypes = mapOf("Write.write#1" to listOf("List<UByte>")),
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertContains(allocKt, "split((this as T), byte)")
+        assertContains(allocKt, "lines((this as T))")
+        assertContains(allocKt, "Result.Ok<Vec<UByte, Global>, WriterPanicked>(buf)")
+        assertContains(allocKt, "Result.Err<Vec<UByte, Global>, WriterPanicked>(WriterPanicked(buf = buf))")
+        assertContains(allocKt, "this.buf.asSlice().copyWithin(")
+        assertContains(allocKt, "this.getMut().get().write(buf.deref())")
+        assertContains(allocKt, "Vec.tryWithCapacity<UByte>(64)")
+        assertFalse("when (val matchVal = run { var " in allocKt, allocKt)
+        assertFalse("when (val tryBranch = (run<R> { var " in allocKt, allocKt)
+        assertContains(allocKt, "this.limit == 0uL")
+        assertContains(allocKt, ": UByte = 0u.toUByte()")
+        assertContains(allocKt, "guard.value.remaining")
+        assertFalse("guard.first.remaining" in allocKt, allocKt)
+        assertContains(allocKt, "import $coreNs.slice.partitionPoint")
+        assertContains(allocKt, "dropInPlace<MutableList<T>>(dropBack)")
+        assertContains(allocKt, "dropInPlace<MutableList<T>>(dropFront)")
+        assertContains(allocKt, "rawArr.map { it.assumeInit() }")
+        assertFalse("import $allocNs.collections.btree.map.Range" in allocKt, allocKt)
+        assertContains(allocKt, "this.i1.toMutableList()")
+        assertContains(allocKt, "this.i1.asReversed().fold(init, f)")
+        assertContains(allocKt, "this.i1.removeLast()")
     }
 }

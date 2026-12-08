@@ -3143,7 +3143,13 @@ internal fun KotlinJ2KEmitter.renderPointerType(ptr: SynType.Ptr, selfTypeName: 
     val prevParam = inExternParamType
     inExternParamType = false
     return try {
-        val pointee = renderType(ptr.elem, selfTypeName)
+        val rawPointee = renderType(ptr.elem, selfTypeName)
+        val pointee =
+            if (ptr.mutability is PointerMutability.Mut && rawPointee.startsWith("List<")) {
+                "MutableList<${rawPointee.removePrefix("List<")}"
+            } else {
+                rawPointee
+            }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val ptrClass = if (ptr.mutability is PointerMutability.Mut) "MutPtr" else "ConstPtr"
         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.$ptrClass")

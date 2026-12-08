@@ -439,6 +439,7 @@ internal data class ExternalCrateAbiMetadata(
     val fnReturnTypes: Map<String, String> = emptyMap(),
     val fnParamSimpleTypes: Map<String, List<String>> = emptyMap(),
     val traitConstTypes: Map<String, String> = emptyMap(),
+    val structFieldTypes: Map<String, String> = emptyMap(),
 )
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
@@ -4467,6 +4468,7 @@ internal fun discoverExternalCrateAbiFromDisk(
     val fnReturnTypes = linkedMapOf<String, String>()
     val fnParamSimpleTypes = linkedMapOf<String, List<String>>()
     val traitConstTypes = linkedMapOf<String, String>()
+    val structFieldTypes = linkedMapOf<String, String>()
 
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
@@ -4485,6 +4487,7 @@ internal fun discoverExternalCrateAbiFromDisk(
                 fnReturnTypes = fnReturnTypes,
                 fnParamSimpleTypes = fnParamSimpleTypes,
                 traitConstTypes = traitConstTypes,
+                structFieldTypes = structFieldTypes,
             ).scan()
         }
         if (pkgMapBySym.isNotEmpty()) {
@@ -4515,6 +4518,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             fnReturnTypes = fnReturnTypes,
             fnParamSimpleTypes = fnParamSimpleTypes,
             traitConstTypes = traitConstTypes,
+            structFieldTypes = structFieldTypes,
         )
     if (symbolPackages.isNotEmpty()) {
         diskExternalCrateAbiCache.put(cacheKey, metadata)
@@ -4541,6 +4545,7 @@ internal class ExternalKotlinSymbolWalker(
     private val fnReturnTypes: MutableMap<String, String>,
     private val fnParamSimpleTypes: MutableMap<String, List<String>>,
     private val traitConstTypes: MutableMap<String, String>,
+    private val structFieldTypes: MutableMap<String, String> = linkedMapOf(),
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -4700,6 +4705,7 @@ internal class ExternalKotlinSymbolWalker(
                 if ("data" in modifiers && declKw == "class" && countPrimaryCtorProperties(openParenIdx, closeParenIdx) == 2) {
                     twoFieldClasses += clsName
                 }
+                inspectPrimaryCtorFieldTypes(clsName, packageName, openParenIdx, closeParenIdx)
             }
         } else if (ownerCls != null && !inCompanion && clsName != null && "public" in modifiers) {
             inspectNestedVariantDeclaration(
@@ -5156,7 +5162,7 @@ internal class ExternalKotlinSymbolWalker(
             val isTrackedSimple =
                 normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
                     normalizedTy in setOf("ConstPtr", "MutPtr") ||
-                    (normalizedTy.startsWith("List<") && normalizedTy.endsWith(">")) ||
+                    ((normalizedTy.startsWith("List<") || normalizedTy.startsWith("MutableList<")) && normalizedTy.endsWith(">")) ||
                     normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds")
             types += if (isTrackedSimple) normalizedTy else ""
         }
@@ -5166,6 +5172,55 @@ internal class ExternalKotlinSymbolWalker(
             fnParamSimpleTypes.putIfMissing(paramKey, types)
             fnParamSimpleTypes.putIfMissing("$packageName.$arityKey", types)
             fnParamSimpleTypes.putIfMissing("$packageName.$paramKey", types)
+        }
+    }
+
+    private fun inspectPrimaryCtorFieldTypes(
+        ownerCls: String,
+        packageName: String,
+        openParenIdx: Int,
+        closeParenIdx: Int,
+    ) {
+        for (range in splitTopLevelCommaTokenRanges(openParenIdx + 1, closeParenIdx)) {
+            val rangeEnd = range.last + 1
+            var k = skipLeadingAnnotations(nextNonTriviaIndex(range.first, rangeEnd), rangeEnd)
+            var sawPropKw = false
+            var propName: String? = null
+            var colonIdx = -1
+            var eqIdx = -1
+            while (k < rangeEnd) {
+                val id = identTextAt(k)
+                when {
+                    colonIdx < 0 && id in setOf("val", "var") -> sawPropKw = true
+                    colonIdx < 0 && sawPropKw && propName == null && id != null -> propName = id
+                    punctAt(k) == ':' && colonIdx < 0 -> colonIdx = k
+                    punctAt(k) == '=' && colonIdx >= 0 && eqIdx < 0 -> eqIdx = k
+                }
+                k = nextNonTriviaIndex(k + 1, rangeEnd)
+            }
+            if (!sawPropKw || propName == null || colonIdx < 0) continue
+            val tyStart = nextNonTriviaIndex(colonIdx + 1, if (eqIdx > colonIdx) eqIdx else rangeEnd)
+            val tyEndLimit = if (eqIdx > colonIdx) eqIdx else rangeEnd
+            var tyFirstStart = -1
+            var tyLastEnd = -1
+            for (idx in tyStart until tyEndLimit) {
+                val tok = tokens[idx]
+                if (!isTriviaToken(tok)) {
+                    if (tyFirstStart < 0) tyFirstStart = tok.start
+                    tyLastEnd = tok.end
+                }
+            }
+            if (tyFirstStart < 0 || tyLastEnd <= tyFirstStart) continue
+            val rawTy = source.substring(tyFirstStart, tyLastEnd).trim().removePrefix("kotlin.")
+            val cleanTy = rawTy.removeSuffix("?").trim()
+            if (cleanTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
+                cleanTy in setOf("ConstPtr", "MutPtr", "NonNull") ||
+                ((cleanTy.startsWith("List<") || cleanTy.startsWith("MutableList<")) && cleanTy.endsWith(">"))
+            ) {
+                val simpleKey = "$ownerCls.$propName"
+                structFieldTypes.putIfMissing(simpleKey, rawTy)
+                structFieldTypes.putIfMissing("$packageName.$simpleKey", rawTy)
+            }
         }
     }
 

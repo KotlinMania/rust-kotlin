@@ -8,6 +8,7 @@ import io.github.kotlinmania.rustkotlin.reused.starlark.FormatToken
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FieldValue
+import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Item
@@ -278,9 +279,15 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.controlflow.ControlFlow")
                 val innerAtom = if (isAtomicPostfixReceiver(expr.expr, inner)) inner else "($inner)"
-                "when (val tryBranch = $innerAtom.branch()) { " +
-                    "is ControlFlow.Continue -> tryBranch.value; " +
-                    "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) }"
+                if (innerAtom.contains("var ")) {
+                    "run { val tryBranch = $innerAtom.branch(); when (tryBranch) { " +
+                        "is ControlFlow.Continue -> tryBranch.value; " +
+                        "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) } }"
+                } else {
+                    "when (val tryBranch = $innerAtom.branch()) { " +
+                        "is ControlFlow.Continue -> tryBranch.value; " +
+                        "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) }"
+                }
             } else if (exprBase == "ControlFlow" || (exprBase == null && enclosingBase == "ControlFlow")) {
                 val cfPair = enclosingParsed?.takeIf { !it.isNullable }?.pairArgsOf("ControlFlow")
                 val cfFirstArg = cfPair?.first
@@ -664,13 +671,14 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         currentExpectedNumericKind = savedKind
                         currentExpectedParseTargetType = savedParseTarget
                     }
-                if ("Range" !in inspector.declaredTypeNames &&
-                    "Range" !in importedSimpleNameToPkg
-                ) {
-                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Range")
-                }
-                "Range(start = $startRendered, end = $endRendered)"
+                val rangeCtor =
+                    if ("Range" in inspector.declaredTypeNames) {
+                        "Range"
+                    } else {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        bindOrQualifyResolvedCrossSymbol("$coreNs.ops.range.Range")
+                    }
+                "$rangeCtor(start = $startRendered, end = $endRendered)"
             } else {
                 val startKind = exprStart?.let { inferExprNumericKind(it, selfTypeName) }
                 val endKind = exprEnd?.let { inferExprNumericKind(it, selfTypeName) }
@@ -982,7 +990,14 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
     }
     val knownArity =
         effectiveBaseTy?.let {
-            inspector.tupleStructArityByType[it] ?: headerContext.externalCrateTupleStructArity[it]
+            inspector.tupleStructArityByType[it]
+                ?: headerContext.externalCrateTupleStructArity[it]
+                ?: (
+                    activeLocalBlockItems
+                        .filterIsInstance<Item.Struct>()
+                        .firstOrNull { st -> !itemHasDocOnlyCfg(st) && rustTypeIdentToKotlin(st.ident.toString()) == it }
+                        ?.fields as? Fields.Unnamed
+                )?.fields?.unnamed?.size
         }
     if (knownArity != null) {
         return tupleFieldPropertyName(index, knownArity)

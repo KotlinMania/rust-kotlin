@@ -2168,15 +2168,24 @@ private fun KotlinJ2KEmitter.tryRenderLetCondIf(
                 )
             }
         val elsePart = if (ifExpr.elseBranch == null) "" else " else $elseBody"
+        val subjectHasVar = rhsText.contains("var ")
         when {
             isPlainSome ->
-                "when (val $subjectVar = $rhsText) {\n${armIndent}null -> $elseBody\n${armIndent}else -> $thenBlock\n$indent}"
+                if (subjectHasVar) {
+                    "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}when ($subjectVar) {\n$armIndent    null -> $elseBody\n$armIndent    else -> $thenBlock\n$armIndent}\n$indent}"
+                } else {
+                    "when (val $subjectVar = $rhsText) {\n${armIndent}null -> $elseBody\n${armIndent}else -> $thenBlock\n$indent}"
+                }
             boolCond != null -> {
                 val failure = if (unwrappedPat is Pat.Tuple) " else $elseBody" else elsePart
                 "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if ($boolCond) $thenBlock$failure\n$indent}"
             }
             typeCheckTarget != null ->
-                "when (val $subjectVar = $rhsText) {\n${armIndent}is $typeCheckTarget -> $thenBlock\n${armIndent}else -> $elseBody\n$indent}"
+                if (subjectHasVar) {
+                    "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}when ($subjectVar) {\n$armIndent    is $typeCheckTarget -> $thenBlock\n$armIndent    else -> $elseBody\n$armIndent}\n$indent}"
+                } else {
+                    "when (val $subjectVar = $rhsText) {\n${armIndent}is $typeCheckTarget -> $thenBlock\n${armIndent}else -> $elseBody\n$indent}"
+                }
             else -> {
                 "run {\n${armIndent}val $subjectVar = $rhsText\n${armIndent}if (true) $thenBlock$elsePart\n$indent}"
             }
@@ -2907,8 +2916,25 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
                     patConditions.any { KotlinCodeTokenIndex(it).hasIdent(subjectVar) } ||
                         renderedArms.any { KotlinCodeTokenIndex(it).hasIdent(subjectVar) }
                 )
-        val whenHeader = if (subjectVarUsed) "val $subjectVar = $subject" else subject
+        val hoistVarSubject = subjectVarUsed && subject.contains("var ")
+        val whenHeader =
+            when {
+                hoistVarSubject -> subjectVar
+                subjectVarUsed -> "val $subjectVar = $subject"
+                else -> subject
+            }
         val sb = StringBuilder()
+        if (hoistVarSubject) {
+            sb
+                .append("run {\n")
+                .append(armIndent)
+                .append("val ")
+                .append(subjectVar)
+                .append(" = ")
+                .append(subject)
+                .append('\n')
+                .append(armIndent)
+        }
         sb.append("when (").append(whenHeader).append(") {\n")
         for (renderedArm in renderedArms) {
             sb.append(renderedArm).append('\n')
@@ -2926,6 +2952,9 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
             sb.append(armIndent).append("else -> error(\"unreachable\")\n")
         }
         sb.append(indent).append("}")
+        if (hoistVarSubject) {
+            sb.append('\n').append(indent).append('}')
+        }
         sb.toString()
     }
 }
