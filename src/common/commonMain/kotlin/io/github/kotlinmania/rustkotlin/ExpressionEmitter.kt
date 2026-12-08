@@ -365,7 +365,9 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         manuallyDroppedPayload ?: baseRenderedTy
                             ?: if ((expr.base as? Expr.Path)?.path?.isIdent("self") == true) selfTypeName else null
                     val cleanBaseTy = effectiveBaseTy?.removeSuffix("?")?.trim()
-                    if (cleanBaseTy == "List<Any?>" ||
+                    if (idx == 0 && cleanBaseTy != null && cleanBaseTy in activeTypeParamNames) {
+                        safeBase
+                    } else if (cleanBaseTy == "List<Any?>" ||
                         cleanBaseTy?.startsWith("List<") == true ||
                         (idx >= 3 && cleanBaseTy?.startsWith("List<") != false)
                     ) {

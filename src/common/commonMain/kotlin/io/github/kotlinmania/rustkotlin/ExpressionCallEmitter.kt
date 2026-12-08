@@ -2074,11 +2074,25 @@ internal class CallLoweringContext(
                     } else {
                         "(${renderedArgList[0]}).deref()"
                     }
+                } else if (renderedArgList[0].trim() == "this" &&
+                    emitter.inTraitDefaultMethodBody &&
+                    emitter.currentTraitSelfTypeParam != null &&
+                    ownerSimple !=
+                    emitter.currentEnclosingTraitDecl
+                        ?.ident
+                        ?.cleanIdent()
+                        ?.let(::rustTypeIdentToKotlin)
+                ) {
+                    emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                    "(this as ${emitter.currentTraitSelfTypeParam})"
                 } else {
                     renderedArgList[0]
                 }
             val recvAtom =
-                if (needsUfcsDeref || emitter.isAtomicPostfixReceiver(rawArgs[0], effectiveRecvRendered)) {
+                if (needsUfcsDeref ||
+                    (effectiveRecvRendered.startsWith("(") && effectiveRecvRendered.endsWith(")")) ||
+                    emitter.isAtomicPostfixReceiver(rawArgs[0], effectiveRecvRendered)
+                ) {
                     effectiveRecvRendered
                 } else {
                     "($effectiveRecvRendered)"

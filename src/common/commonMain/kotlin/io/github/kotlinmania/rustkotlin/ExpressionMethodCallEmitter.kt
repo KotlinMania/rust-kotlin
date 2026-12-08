@@ -807,6 +807,18 @@ private class MethodCallLoweringContext(
                 } else {
                     null
                 }
+                ?: recvOwnerSimple
+                    ?.takeIf { it in emitter.activeTypeParamNames }
+                    ?.let { tp ->
+                        emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { tr ->
+                            emitter
+                                .lookupDeclaredTraitAst(tr)
+                                ?.items
+                                ?.filterIsInstance<TraitItem.Fn>()
+                                ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
+                                ?.sig
+                        }
+                    }
                 ?: emitter.currentEnclosingTraitDecl
                     ?.takeIf { receiver == "this" || recvOwnerSimple == emitter.currentTraitSelfTypeParam }
                     ?.items
@@ -1117,15 +1129,20 @@ private class MethodCallLoweringContext(
                                     emitter.currentExpectedParseTargetType = prevParseTarget
                                 }
                             }
+                        val adapterCoercedArg =
+                            methodSig
+                                ?.let { emitter.resolveSignatureRequiredTraitForArg(it, argIdx, selfTypeName) }
+                                ?.let { req -> emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, req, selfTypeName) }
+                                ?: renderedArg
                         val coercedArg =
                             when {
                                 sigPtrKind != null ->
-                                    emitter.coerceRenderedExprToPointerKind(argExpr, renderedArg, sigPtrKind, selfTypeName)
+                                    emitter.coerceRenderedExprToPointerKind(argExpr, adapterCoercedArg, sigPtrKind, selfTypeName)
                                 recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
-                                    coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                                    coerceMutPtrArgToConstPtr(adapterCoercedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
                                 sigSimpleTy != null ->
-                                    emitter.coerceExprViaDerefIfNeeded(argExpr, renderedArg, sigSimpleTy, selfTypeName)
-                                else -> renderedArg
+                                    emitter.coerceExprViaDerefIfNeeded(argExpr, adapterCoercedArg, sigSimpleTy, selfTypeName)
+                                else -> adapterCoercedArg
                             }
                         val targetCollectionTy = sigSimpleTy ?: concreteParseTarget
                         coerceUByteArrayArgToCollection(
@@ -2798,7 +2815,15 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         val receiver = ctx.receiver
         val args = ctx.renderedValueArgs
         val noTypeArgs = ctx.typeArgs.isEmpty()
-        if ((rawMethod == "push" || rawMethod == "extend") && !ctx.isVecReceiver && args.size == 1 && noTypeArgs) {
+        val recvSimple =
+            (emitter.currentTypedLocals[receiver] ?: ctx.inferredRecvTy)
+                ?.removeSuffix("?")
+                ?.simpleKotlinTypeName()
+        val isExtendTraitReceiver =
+            rawMethod == "extend" &&
+                recvSimple != null &&
+                "Extend" in emitter.currentTypeParamTraitBounds[recvSimple].orEmpty()
+        if ((rawMethod == "push" || rawMethod == "extend") && !ctx.isVecReceiver && !isExtendTraitReceiver && args.size == 1 && noTypeArgs) {
             val defaultWitness =
                 emitter.currentTypeParamWitnessCalls.entries
                     .mapNotNull { if (it.key.second == "default" && it.value !in args) it.value else null }

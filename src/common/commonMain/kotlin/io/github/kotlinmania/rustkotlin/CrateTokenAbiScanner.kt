@@ -1063,6 +1063,50 @@ private class CrateAbiSessionScanner(
             }
         }
         val pubUseGlobsOut = rawPubUseGlobs.mapValues { (_, prefixes) -> prefixes.distinct() }
+        val declaredTraitSimpleNamesForPromoted = declaredTraitAsts.keys.mapTo(hashSetOf()) { it.substringAfterLast('.') }
+        fun scannerTraitHasTransitiveSupertrait(candidateKt: String, targetSuperKt: String): Boolean {
+            if (candidateKt == targetSuperKt) return false
+            val visited = hashSetOf<String>()
+            val queue = ArrayDeque<String>()
+            queue.addLast(candidateKt)
+            while (queue.isNotEmpty()) {
+                val cur = queue.removeFirst()
+                if (!visited.add(cur)) continue
+                for (sup in traitSupertraits[cur].orEmpty()) {
+                    if (sup == targetSuperKt) return true
+                    queue.addLast(sup)
+                }
+            }
+            return false
+        }
+        for ((traitKey, traitAst) in declaredTraitAsts) {
+            if ('.' in traitKey) continue
+            val traitSubpkg = declaredTraitSubpkgs[traitKey] ?: continue
+            val assocs = traitDefaultlessAssocTypes[traitKey].orEmpty()
+            if (assocs.isEmpty() || !traitAst.generics.params.isEmpty()) continue
+            val superNames = traitSupertraits[traitKey].orEmpty().toSet()
+            for (tItem in traitAst.items) {
+                if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem)) continue
+                if (traitDefaultFnNeedsAssocPromotion(
+                        tItem = tItem,
+                        traitName = traitKey,
+                        assocTypeNames = assocs,
+                        declaredSuperTraitNames = superNames,
+                        isSubtraitOfCurrentTrait = { cand -> scannerTraitHasTransitiveSupertrait(cand, traitKey) },
+                        isImplicitTraitPath = { path ->
+                            val bKt = path.lastKotlinTypeName()
+                            bKt != null && bKt in RUST_STD_IMPLICIT_SUPERTRAITS && bKt !in declaredTraitSimpleNamesForPromoted
+                        },
+                    )
+                ) {
+                    val ktFn = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                    companionExtensionSubpackages.getOrPut("$traitKey.$ktFn") { mutableListOf() }.let { list ->
+                        if (traitSubpkg !in list) list += traitSubpkg
+                    }
+                    instanceMethodKeys += "$traitKey.$ktFn"
+                }
+            }
+        }
 
         return CrateRawAbiMetadata(
             selfCrateAliases = selfAliases,

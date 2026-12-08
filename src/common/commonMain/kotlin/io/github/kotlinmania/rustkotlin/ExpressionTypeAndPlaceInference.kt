@@ -1387,11 +1387,16 @@ private class ExprTypeInferenceEngine(
         if (fnPath.qself == null &&
             lastCallIdent == "default" &&
             expr.args.isEmpty() &&
-            callSegments.size == 2 &&
-            callSegments[0].cleanIdent() == "Self" &&
-            !selfTypeName.isNullOrEmpty()
+            callSegments.size == 2
         ) {
-            return selfTypeName
+            val firstSeg = callSegments[0].cleanIdent()
+            if (firstSeg == "Self" && !selfTypeName.isNullOrEmpty()) {
+                return selfTypeName
+            }
+            val firstKt = rustTypeIdentToKotlin(firstSeg)
+            if (firstKt in emitter.activeTypeParamNames) {
+                return firstKt
+            }
         }
         if (fnPath.qself == null &&
             lastCallIdent == "read" &&
@@ -4033,6 +4038,62 @@ internal data class ConditionalTraitArgumentRequirement(
     val traitPath: Path,
     val borrowedMethods: Set<String>? = null,
 )
+
+internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
+    sig: Signature,
+    argIdx: Int,
+    selfTypeName: String?,
+): ConditionalTraitArgumentRequirement? {
+    val rawParam = sig.typedParamSynTypeAt(argIdx) ?: return null
+    var unwrapped = unwrapSynType(rawParam)
+    while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
+    fun isKnownTraitName(trKt: String): Boolean =
+        trKt in inspector.declaredTraitsByName ||
+            trKt in headerContext.crateTraitSupertraits ||
+            trKt in headerContext.crateTraitDefaultlessAssocTypes ||
+            trKt in headerContext.crateSelfParameterizedTraits ||
+            headerContext.crateOwnerImplementedTraits.values.any { trKt in it } ||
+            headerContext.crateCrossFileTraitImpls.values.any { specs -> specs.any { it.traitSimpleName == trKt } }
+    fun knownRequirement(path: Path): ConditionalTraitArgumentRequirement? =
+        path.lastKotlinTypeName()?.takeIf(::isKnownTraitName)?.let { ConditionalTraitArgumentRequirement(path) }
+    fun requirementFromBounds(bounds: List<TypeParamBound>): ConditionalTraitArgumentRequirement? =
+        bounds
+            .filterIsInstance<TypeParamBound.Trait>()
+            .singleOrNull { it.maybe == null && !isImplicitStdlibSupertraitPath(it.path) }
+            ?.path
+            ?.let { knownRequirement(it) }
+    return when (unwrapped) {
+        is SynType.TraitObject -> requirementFromBounds(unwrapped.bounds.toList())
+        is SynType.ImplTrait -> requirementFromBounds(unwrapped.bounds.toList())
+        is SynType.Path -> {
+            val singleSeg = unwrapped.unqualifiedPath()?.singleSegment() ?: return null
+            if (singleSeg.arguments !is PathArguments.None) return null
+            val identKt = rustTypeIdentToKotlin(singleSeg.ident.toString())
+            if (isKnownTraitName(identKt)) return knownRequirement(unwrapped.path)
+            val sigGenerics = sig.generics
+            val tpNames = collectGenericTypeParamNames(sigGenerics)
+            if (identKt !in tpNames) return null
+            val nonImplicit = linkedMapOf<String, Path>()
+            fun recordTraitBound(bound: TypeParamBound) {
+                if (bound is TypeParamBound.Trait && bound.maybe == null && !isImplicitStdlibSupertraitPath(bound.path)) {
+                    bound.path.lastKotlinTypeName()?.let { nonImplicit[it] = bound.path }
+                }
+            }
+            for (gp in sigGenerics.params.toList()) {
+                if (gp is GenericParam.TypeParam && rustTypeIdentToKotlin(gp.ident.toString()) == identKt) {
+                    gp.bounds.toList().forEach(::recordTraitBound)
+                }
+            }
+            for (pred in sigGenerics.wherePredicatesList()) {
+                if (pred is WherePredicate.TypePredicate && renderType(pred.boundedTy, selfTypeName) == identKt) {
+                    pred.bounds.toList().forEach(::recordTraitBound)
+                }
+            }
+            nonImplicit.values.singleOrNull()?.let(::knownRequirement)
+        }
+        else -> null
+    }
+}
 
 internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
     calleeExpr: Expr,

@@ -849,7 +849,28 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         val rawArith =
             if (isEqOp) {
                 val eqLeft = rewriteEmptyListEqualitySide(left, inferExprRenderedType(rightOperand, selfTypeName))
-                val eqRight = rewriteEmptyListEqualitySide(right, inferExprRenderedType(leftOperand, selfTypeName))
+                val eqRightRaw = rewriteEmptyListEqualitySide(right, inferExprRenderedType(leftOperand, selfTypeName))
+                val eqRight =
+                    if ((eqRightRaw.startsWith("ControlFlow.Continue(") || eqRightRaw.startsWith("ControlFlow.Break(")) &&
+                        !eqRightRaw.substringBefore('(').contains('<')
+                    ) {
+                        val cfArgs =
+                            inferExprRenderedType(leftOperand, selfTypeName)
+                                ?.asKotlinRenderedType()
+                                ?.pairArgsOf("ControlFlow")
+                                ?: Regex("""ControlFlow\.fromOutput<([^,<>]+),\s*([^<>]+)>""")
+                                    .find(eqLeft)
+                                    ?.let { it.groupValues[1].trim() to it.groupValues[2].trim() }
+                        if (cfArgs != null && cfArgs.first != "*" && cfArgs.second != "*") {
+                            val ctorHead = eqRightRaw.substringBefore('(')
+                            val ctorArgs = eqRightRaw.substringAfter('(')
+                            "$ctorHead<${cfArgs.first}, ${cfArgs.second}>($ctorArgs"
+                        } else {
+                            eqRightRaw
+                        }
+                    } else {
+                        eqRightRaw
+                    }
                 renderNullLiteralEqualityFold(eqLeft, eqRight, negate = expr.op is BinOp.Ne)
                     ?: if (headerContext.isBatchCrateOutput && eqRight.contains('\n')) {
                         "$eqLeft $op\n$indent    ${eqRight.replace("\n", "\n    ")}"

@@ -5823,10 +5823,296 @@ class BTreeBatchTranslationTest {
         assertContains(iterKt, "import $coreNs.iter.adapters.asIterator")
         assertContains(iterKt, "import $coreNs.iter.adapters.byrefsized.asIterator")
         assertContains(iterKt, "import $coreNs.iter.adapters.map.asIterator")
-        assertContains(iterKt, "ByRefSized((this as SelfType)).asIterator()")
+        assertContains(iterKt, "ByRefSized(this).asIterator()")
         assertContains(iterKt, "{ i -> i.asIterator().collect(fromIterBFn) }")
         assertContains(iterKt, "kmCompareValues(x, y)")
         assertContains(iterKt, "kmPartialCompareValues(x, y)")
         assertContains(iterKt, "(a as PartialOrd<Item>).le(b)")
+    }
+
+    @Test
+    fun wave39PromotedAssocTraitDefaultsControlFlowEqSpecIterEqCastAndExtendMapAsIteratorLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "clone.rs" to
+                    """
+                    pub trait Clone {
+                        fn clone(&self) -> Self;
+                    }
+                    """.trimIndent(),
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> {
+                        Continue(C),
+                        Break(B),
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    pub trait Residual<O> {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub type ChangeOutputType<T, V> = <<T as Try>::Residual as Residual<V>>::TryType;
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub trait FromIterator<A>: Sized {
+                        fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+                    }
+                    pub trait Extend<A> {
+                        fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+                    }
+                    impl<T, ExtendT> FromIterator<(T,)> for (ExtendT,)
+                    where
+                        ExtendT: Default + Extend<T>,
+                    {
+                        fn from_iter<Iter: IntoIterator<Item = (T,)>>(iter: Iter) -> Self {
+                            let mut res = ExtendT::default();
+                            res.extend(iter.into_iter().map(|t| t.0));
+                            (res,)
+                        }
+                    }
+                    impl<A, B, ExA: Extend<A>, ExB: Extend<B>> Extend<(A, B)> for (ExA, ExB) {
+                        fn extend<Iter: IntoIterator<Item = (A, B)>>(&mut self, _iter: Iter) {}
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                        fn rfind<P>(&mut self, _predicate: P) -> Option<Self::Item>
+                        where
+                            Self: Sized,
+                            P: FnMut(&Self::Item) -> bool,
+                        { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Map<I, F> { iter: I, f: F }
+                    impl<I, F> Map<I, F> {
+                        pub fn new(iter: I, f: F) -> Map<I, F> { Map { iter, f } }
+                    }
+                    impl<B, I: Iterator, F> Iterator for Map<I, F>
+                    where
+                        F: FnMut(I::Item) -> B,
+                    {
+                        type Item = B;
+                        fn next(&mut self) -> Option<B> { self.iter.next().map(&mut self.f) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/copied.rs" to
+                    """
+                    use crate::array;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Copied<I> { it: I }
+                    impl<I> Copied<I> {
+                        pub fn new(it: I) -> Copied<I> { Copied { it } }
+                    }
+                    impl<'a, I, T: 'a + Copy> Iterator for Copied<I>
+                    where
+                        I: Iterator<Item = &'a T>,
+                    {
+                        type Item = T;
+                        fn next(&mut self) -> Option<T> { None }
+                    }
+                    pub trait SpecNextChunk<'a, T: 'a + Copy>: Iterator<Item = &'a T> {
+                        fn spec_next_chunk<const N: usize>(&mut self) -> Option<T>;
+                    }
+                    impl<'a, I, T: 'a + Copy> SpecNextChunk<'a, T> for I
+                    where
+                        I: Iterator<Item = &'a T>,
+                    {
+                        fn spec_next_chunk<const N: usize>(&mut self) -> Option<T> {
+                            array::iter_next_chunk(&mut self.copied())
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    """.trimIndent(),
+                "iter/adapters/cycle.rs" to
+                    """
+                    pub struct Cycle<I> { orig: I }
+                    impl<I: Clone> Cycle<I> {
+                        pub fn new(orig: I) -> Cycle<I> { Cycle { orig } }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/intersperse.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Intersperse<I: Iterator> where I::Item: Clone { iter: I, sep: I::Item }
+                    impl<I: Iterator> Intersperse<I> where I::Item: Clone {
+                        pub fn new(iter: I, sep: I::Item) -> Intersperse<I> { Intersperse { iter, sep } }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Flatten<I: Iterator<Item: IntoIterator>> { iter: I }
+                    impl<I: Iterator<Item: IntoIterator>> Flatten<I> {
+                        pub fn new(iter: I) -> Flatten<I> { Flatten { iter } }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::adapters::copied::Copied;
+                    use crate::iter::adapters::cycle::Cycle;
+                    use crate::iter::adapters::flatten::Flatten;
+                    use crate::iter::adapters::intersperse::Intersperse;
+                    use crate::iter::adapters::map::Map;
+                    use crate::iter::traits::collect::{Extend, IntoIterator};
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::ops::control_flow::ControlFlow;
+                    use crate::ops::try_trait::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn map<B, F>(self, f: F) -> Map<Self, F> where Self: Sized, F: FnMut(Self::Item) -> B { Map::new(self, f) }
+                        fn find<P>(&mut self, _predicate: P) -> Option<Self::Item> where Self: Sized, P: FnMut(&Self::Item) -> bool { None }
+                        fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        { R::from_output(init) }
+                        fn all<F>(&mut self, f: F) -> bool
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item) -> bool,
+                        {
+                            fn check<T>(mut f: impl FnMut(T) -> bool) -> impl FnMut((), T) -> ControlFlow<()> {
+                                move |(), x| {
+                                    if f(x) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+                                }
+                            }
+                            self.try_fold((), check(f)) == ControlFlow::Continue(())
+                        }
+                        fn intersperse(self, separator: Self::Item) -> Intersperse<Self>
+                        where
+                            Self: Sized,
+                            Self::Item: Clone,
+                        {
+                            Intersperse::new(self, separator)
+                        }
+                        fn flatten(self) -> Flatten<Self>
+                        where
+                            Self: Sized,
+                            Self::Item: IntoIterator,
+                        {
+                            Flatten::new(self)
+                        }
+                        fn cycle(self) -> Cycle<Self>
+                        where
+                            Self: Sized + Clone,
+                        {
+                            Cycle::new(self)
+                        }
+                        fn copied<'a, T: 'a + Copy>(self) -> Copied<Self>
+                        where
+                            Self: Sized + Iterator<Item = &'a T>,
+                        {
+                            Copied::new(self)
+                        }
+                        fn unzip<A, B, FromA, FromB>(self) -> (FromA, FromB)
+                        where
+                            FromA: Default + Extend<A>,
+                            FromB: Default + Extend<B>,
+                            Self: Sized + Iterator<Item = (A, B)>,
+                        {
+                            let mut unzipped: (FromA, FromB) = (Default::default(), Default::default());
+                            unzipped.extend(self);
+                            unzipped
+                        }
+                        fn partition_in_place<'a, T: 'a, P>(mut self, mut predicate: P) -> usize
+                        where
+                            Self: Sized + DoubleEndedIterator<Item = &'a mut T>,
+                            P: FnMut(&T) -> bool,
+                        {
+                            let _ = self.find(|x| predicate(x));
+                            let _ = self.rfind(|x| predicate(x));
+                            0
+                        }
+                        fn eq_by<I, F>(self, other: I, eq: F) -> bool
+                        where
+                            Self: Sized,
+                            I: IntoIterator,
+                            F: FnMut(Self::Item, I::Item) -> bool,
+                        {
+                            fn compare<X, Y>(mut eq: impl FnMut(X, Y) -> bool) -> impl FnMut(X, Y) -> ControlFlow<()> {
+                                move |x, y| if eq(x, y) { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+                            }
+                            SpecIterEq::spec_iter_eq(self, other.into_iter(), compare(eq))
+                        }
+                    }
+                    trait SpecIterEq<B: Iterator>: Iterator {
+                        fn spec_iter_eq<F>(self, b: B, f: F) -> bool
+                        where
+                            F: FnMut(Self::Item, <B as Iterator>::Item) -> ControlFlow<()>;
+                    }
+                    impl<A: Iterator, B: Iterator> SpecIterEq<B> for A {
+                        fn spec_iter_eq<F>(self, _b: B, _f: F) -> bool
+                        where
+                            F: FnMut(Self::Item, <B as Iterator>::Item) -> ControlFlow<()>,
+                        { true }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val iterKt = renderCore(11, "iter.traits.iterator")
+        assertContains(iterKt, "== ControlFlow.Continue<Unit, Unit>(Unit)")
+        assertContains(iterKt, "(this as SelfType).specIterEq(other.intoIter(), compare(eq))")
+        assertContains(iterKt, "SelfType.intersperse(separator: Item): Intersperse<SelfType, Item>")
+        assertContains(iterKt, "Item : Clone<Item>")
+        assertContains(iterKt, "SelfType.flatten(): Flatten<SelfType, Item, IntoIter>")
+        assertContains(iterKt, "Item : IntoIterator<*, IntoIter>")
+        assertContains(iterKt, "SelfType.cycle(): Cycle<SelfType>")
+        assertContains(iterKt, "SelfType : Clone<SelfType>")
+        assertContains(iterKt, "SelfType.copied(): Copied<SelfType>")
+        assertContains(iterKt, "SelfType.unzip(")
+        assertContains(iterKt, "SelfType.partitionInPlace(predicate: (T) -> Boolean): Int")
+
+        val copiedKt = renderCore(6, "iter.adapters.copied")
+        assertContains(copiedKt, "import $coreNs.iter.traits.iterator.copied")
+        assertContains(copiedKt, "iterNextChunk(this.copied().asIterator(), n)")
+
+        val collectKt = renderCore(3, "iter.traits.collect")
+        assertContains(collectKt, "import $coreNs.iter.adapters.map.asIterator")
+        assertContains(collectKt, "res.extend(iter.intoIter().map({ t -> t }).asIterator())")
     }
 }

@@ -26,6 +26,7 @@ import io.github.kotlinmania.syn.Safety
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitBoundModifiers
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.TypeParamBoundList
@@ -1513,12 +1514,31 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                     }
                 }
                 is TraitItem.Fn -> {
-                    if (!isLocalItem &&
-                        tItem.default != null &&
-                        tItem.sig.hasSelfReceiver() &&
-                        item.generics.params.isEmpty() &&
-                        assocTypeNames.isEmpty() &&
-                        traitDefaultFnHasExtraSelfTraitBound(tItem, declaredSuperTraitNames)
+                    val isPromotedAssocDefaultFn =
+                        !isLocalItem &&
+                            tItem.default != null &&
+                            tItem.sig.hasSelfReceiver() &&
+                            item.generics.params.isEmpty() &&
+                            assocTypeNames.isNotEmpty() &&
+                            traitDefaultFnNeedsAssocPromotion(
+                                tItem = tItem,
+                                traitName = traitName,
+                                assocTypeNames = assocTypeNames,
+                                declaredSuperTraitNames = declaredSuperTraitNames,
+                                isSubtraitOfCurrentTrait = { candidateKt ->
+                                    traitHasTransitiveSupertrait(candidateKt, traitName)
+                                },
+                                isImplicitTraitPath = this::isImplicitStdlibSupertraitPath,
+                            )
+                    if (isPromotedAssocDefaultFn ||
+                        (
+                            !isLocalItem &&
+                                tItem.default != null &&
+                                tItem.sig.hasSelfReceiver() &&
+                                item.generics.params.isEmpty() &&
+                                assocTypeNames.isEmpty() &&
+                                traitDefaultFnHasExtraSelfTraitBound(tItem, declaredSuperTraitNames)
+                        )
                     ) {
                         promotedSelfBoundDefaultFns += tItem
                         continue
@@ -1766,6 +1786,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                     renderPromotedSelfBoundTraitDefaultExtension(
                         traitItem = item,
                         traitName = traitName,
+                        assocTypeNames = assocTypeNames,
                         tItem = tItem,
                         indent = indent,
                         scopeSignatures = promotedExtSigs,
@@ -1783,6 +1804,89 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         currentTypeParamAssocBindings = prevTypeParamAssocBindings
         activeConstParamNames = prevTraitConstParams
         activeTypeParamNames = prevTraitTypeParams
+    }
+}
+
+private fun KotlinJ2KEmitter.traitHasTransitiveSupertrait(
+    candidateTraitKt: String,
+    targetSupertraitKt: String,
+): Boolean {
+    if (candidateTraitKt == targetSupertraitKt) return false
+    val visited = hashSetOf<String>()
+    val queue = ArrayDeque<String>()
+    queue.addLast(candidateTraitKt)
+    while (queue.isNotEmpty()) {
+        val cur = queue.removeFirst()
+        if (!visited.add(cur)) continue
+        val supers =
+            inspector.traitSupertraits[cur].orEmpty() +
+                headerContext.crateTraitSupertraits[cur].orEmpty() +
+                lookupDeclaredTraitAst(cur)
+                    ?.supertraits
+                    ?.toList()
+                    .orEmpty()
+                    .filterIsInstance<TypeParamBound.Trait>()
+                    .filter { it.maybe == null }
+                    .mapNotNull { it.path.lastKotlinTypeName() }
+        for (sup in supers) {
+            if (sup == targetSupertraitKt) return true
+            queue.addLast(sup)
+        }
+    }
+    return false
+}
+
+internal fun traitDefaultFnNeedsAssocPromotion(
+    tItem: TraitItem.Fn,
+    traitName: String,
+    assocTypeNames: Collection<String>,
+    declaredSuperTraitNames: Set<String>,
+    isSubtraitOfCurrentTrait: (String) -> Boolean,
+    isImplicitTraitPath: (Path) -> Boolean,
+): Boolean {
+    if (tItem.default == null || !tItem.sig.hasSelfReceiver() || assocTypeNames.isEmpty()) return false
+    val wherePreds =
+        tItem.sig.generics.whereClause
+            ?.predicates
+            ?.toList()
+            ?: return false
+    val assocSet = assocTypeNames.toSet()
+    val nonPromotedAssocBounds = setOf("Ord", "PartialOrd", "PartialEq", "Eq")
+    return wherePreds.any { pred ->
+        if (pred !is WherePredicate.TypePredicate) return@any false
+        val boundedUnwrapped = unwrapSynType(pred.boundedTy)
+        val singleIdent = singleUnqualifiedPathIdent(boundedUnwrapped)
+        if (singleIdent == "Self") {
+            pred.bounds.toList().any { b ->
+                if (b !is TypeParamBound.Trait || b.maybe != null) return@any false
+                if (b.path.lastIdentText() in IGNORED_TRAIT_BOUNDS || isImplicitTraitPath(b.path)) return@any false
+                val angleArgs =
+                    (
+                        b.path.segments
+                            .last()
+                            ?.arguments as? PathArguments.AngleBracketed
+                    )?.args
+                        ?.toList()
+                        .orEmpty()
+                if (angleArgs.any { it is GenericArgument.AssocTypeArg }) return@any true
+                val bKt = b.path.lastKotlinTypeName() ?: return@any false
+                bKt != traitName &&
+                    bKt !in declaredSuperTraitNames &&
+                    !isSubtraitOfCurrentTrait(bKt)
+            }
+        } else {
+            val p = (boundedUnwrapped as? SynType.Path)?.takeIf { it.qself == null } ?: return@any false
+            val segs = p.path.segments.toList()
+            if (segs.size != 2 || segs[0].cleanIdent() != "Self") return@any false
+            val assocKt = rustTypeIdentToKotlin(segs[1].cleanIdent())
+            if (assocKt !in assocSet) return@any false
+            pred.bounds.toList().any { b ->
+                if (b !is TypeParamBound.Trait || b.maybe != null) return@any false
+                if (b.path.lastIdentText() in IGNORED_TRAIT_BOUNDS || isImplicitTraitPath(b.path)) return@any false
+                val bKt = b.path.lastKotlinTypeName() ?: return@any false
+                bKt !in nonPromotedAssocBounds
+            }
+        }
     }
 }
 
@@ -1808,9 +1912,33 @@ private fun KotlinJ2KEmitter.traitDefaultFnHasExtraSelfTraitBound(
     }
 }
 
+private fun rewriteSelfAssocInWherePredicate(
+    pred: WherePredicate,
+    assocSet: Set<String>,
+): WherePredicate {
+    val folder =
+        object : Fold() {
+            override fun foldType(t: SynType): SynType {
+                val folded = super.foldType(t)
+                if (folded is SynType.Path && folded.qself == null) {
+                    val segs = folded.path.segments.toList()
+                    if (segs.size == 2 && segs[0].cleanIdent() == "Self") {
+                        val assocKt = rustTypeIdentToKotlin(segs[1].cleanIdent())
+                        if (assocKt in assocSet) {
+                            return SynType.Path(null, Path.from(Ident.new(assocKt, Span.callSite())))
+                        }
+                    }
+                }
+                return folded
+            }
+        }
+    return folder.foldWherePredicate(pred)
+}
+
 private fun KotlinJ2KEmitter.renderPromotedSelfBoundTraitDefaultExtension(
     traitItem: Item.Trait,
     traitName: String,
+    assocTypeNames: List<String>,
     tItem: TraitItem.Fn,
     indent: String,
     scopeSignatures: MutableMap<String, Int>,
@@ -1818,7 +1946,9 @@ private fun KotlinJ2KEmitter.renderPromotedSelfBoundTraitDefaultExtension(
     val defaultBlock = tItem.default ?: return ""
     val fnTpNames = collectGenericTypeParamNames(tItem.sig.generics)
     val selfTp = if ("SelfType" !in fnTpNames) "SelfType" else "SelfT"
+    val assocSet = assocTypeNames.toSet()
     val extraSelfBounds = mutableListOf<TypeParamBound.Trait>()
+    val assocEqualities = linkedMapOf<String, SynType>()
     val remainingPreds = WherePredicateList()
     tItem.sig.generics.whereClause
         ?.predicates
@@ -1829,17 +1959,90 @@ private fun KotlinJ2KEmitter.renderPromotedSelfBoundTraitDefaultExtension(
                 for (b in pred.bounds.toList()) {
                     if (b is TypeParamBound.Trait && b.maybe == null) {
                         extraSelfBounds += b
+                        val angleArgs =
+                            (
+                                b.path.segments
+                                    .last()
+                                    ?.arguments as? PathArguments.AngleBracketed
+                            )?.args
+                                ?.toList()
+                                .orEmpty()
+                        for (ga in angleArgs) {
+                            if (ga is GenericArgument.AssocTypeArg) {
+                                val assocKt = rustTypeIdentToKotlin(ga.assoc.ident.cleanIdent())
+                                if (assocKt in assocSet && assocKt !in assocEqualities) {
+                                    assocEqualities[assocKt] = ga.assoc.ty
+                                }
+                            }
+                        }
                     }
                 }
+            } else if (pred is WherePredicate.TypePredicate && assocSet.isNotEmpty() && assocEqualities.isEmpty()) {
+                remainingPreds.push(rewriteSelfAssocInWherePredicate(pred, assocSet)) { Comma.default() }
             } else {
                 remainingPreds.push(pred) { Comma.default() }
             }
         }
-    val templateBound = extraSelfBounds.firstOrNull() ?: return ""
+    val hasExplicitTraitOrSubtraitSelfBound =
+        extraSelfBounds.any { b ->
+            val bKt = b.path.lastKotlinTypeName() ?: return@any false
+            bKt == traitName || traitHasTransitiveSupertrait(bKt, traitName)
+        }
     val boundList = TypeParamBoundList()
-    boundList.push(templateBound.copy(path = Path.from(traitItem.ident))) { Plus.default() }
+    val syntheticTraitPath =
+        if (assocTypeNames.isNotEmpty() && assocEqualities.isEmpty()) {
+            val angleArgs =
+                io.github.kotlinmania.syn
+                    .GenericArgumentList()
+            for (assocKt in assocTypeNames) {
+                angleArgs.push(
+                    GenericArgument.AssocTypeArg(
+                        io.github.kotlinmania.syn.AssocType(
+                            ident = Ident.new(assocKt, Span.callSite()),
+                            generics = null,
+                            eqToken =
+                                io.github.kotlinmania.syn.token.Eq
+                                    .default(),
+                            ty = SynType.Path(null, Path.from(Ident.new(assocKt, Span.callSite()))),
+                        ),
+                    ),
+                ) { Comma.default() }
+            }
+            val segList = PathSegmentList()
+            segList.push(
+                io.github.kotlinmania.syn.PathSegment(
+                    ident = traitItem.ident,
+                    arguments =
+                        PathArguments.AngleBracketed(
+                            colon2Token = null,
+                            ltToken =
+                                io.github.kotlinmania.syn.token.Lt
+                                    .default(),
+                            args = angleArgs,
+                            gtToken =
+                                io.github.kotlinmania.syn.token.Gt
+                                    .default(),
+                        ),
+                ),
+            ) { PathSep.default() }
+            Path(leadingColon = null, segments = segList)
+        } else {
+            Path.from(traitItem.ident)
+        }
+    val syntheticTraitBound =
+        TypeParamBound.Trait(
+            parenToken = null,
+            lifetimes = null,
+            modifiers = TraitBoundModifiers(),
+            maybe = null,
+            path = syntheticTraitPath,
+        )
+    if (!hasExplicitTraitOrSubtraitSelfBound) {
+        boundList.push(syntheticTraitBound) { Plus.default() }
+    }
     for (b in extraSelfBounds) {
-        if (b.path.lastKotlinTypeName() != traitName) {
+        val bKt = b.path.lastKotlinTypeName()
+        if (bKt != traitName || hasExplicitTraitOrSubtraitSelfBound) {
             boundList.push(b) { Plus.default() }
         }
     }
@@ -1853,37 +2056,71 @@ private fun KotlinJ2KEmitter.renderPromotedSelfBoundTraitDefaultExtension(
         )
     val ownerParams = GenericParamList()
     ownerParams.push(selfParam) { Comma.default() }
+    if (assocTypeNames.isNotEmpty() && assocEqualities.isEmpty()) {
+        for (assocKt in assocTypeNames) {
+            if (assocKt !in fnTpNames) {
+                ownerParams.push(
+                    GenericParam.TypeParam(
+                        attrs = mutableListOf(),
+                        ident = Ident.new(assocKt, Span.callSite()),
+                        colonToken = null,
+                        bounds = TypeParamBoundList(),
+                        default = null,
+                    ),
+                ) { Comma.default() }
+            }
+        }
+    }
     val syntheticOwnerGenerics = Generics.default().copy(params = ownerParams)
     val cleanWhere =
         tItem.sig.generics.whereClause?.let { wc ->
             if (remainingPreds.isEmpty()) null else wc.copy(predicates = remainingPreds)
         }
     val cleanSig = tItem.sig.copy(generics = tItem.sig.generics.copy(whereClause = cleanWhere))
-    return withFunctionRenderScope(
-        sig = cleanSig,
-        selfTypeName = selfTp,
-        ownerGenerics = syntheticOwnerGenerics,
-        implGenerics = syntheticOwnerGenerics,
-        updateEnclosingFunctionName = false,
-    ) {
-        val sigParts =
-            renderFunctionSignatureParts(
-                sig = cleanSig,
-                visPrefix = "public ",
-                openPrefix = "",
-                selfTypeName = selfTp,
-                ownerGenerics = syntheticOwnerGenerics,
-                implGenerics = syntheticOwnerGenerics,
-                scopeSignatures = scopeSignatures,
-                isInterfaceMethod = false,
-                asTopLevelExtension = true,
-                fnBlock = defaultBlock,
-            ) ?: return@withFunctionRenderScope ""
-        val fnDoc = renderKDocFromAttributes(tItem.attrs, indent)
-        val retType = extractReturnSynType(cleanSig.output)
-        val shadows = computeReassignedParamShadows(cleanSig, defaultBlock, "$indent    ", selfTypeName = selfTp)
-        val body = renderBlock(defaultBlock, indent, selfTypeName = selfTp, returnType = retType, leadingInjectedLines = shadows, allowExpressionBody = true)
-        "$fnDoc$indent${sigParts.header} $body"
+    val prevEnclTrait = currentEnclosingTraitDecl
+    val prevTraitAssocNames = currentTraitAssocParamNames
+    val prevImplAssocs = currentImplAssocTypes
+    currentEnclosingTraitDecl = null
+    currentTraitAssocParamNames = emptySet()
+    currentImplAssocTypes =
+        if (assocEqualities.isNotEmpty()) {
+            prevImplAssocs + assocEqualities
+        } else if (assocTypeNames.isNotEmpty()) {
+            prevImplAssocs + assocTypeNames.associateWith { SynType.Path(null, Path.from(Ident.new(it, Span.callSite()))) }
+        } else {
+            prevImplAssocs
+        }
+    return try {
+        withFunctionRenderScope(
+            sig = cleanSig,
+            selfTypeName = selfTp,
+            ownerGenerics = syntheticOwnerGenerics,
+            implGenerics = syntheticOwnerGenerics,
+            updateEnclosingFunctionName = false,
+        ) {
+            val sigParts =
+                renderFunctionSignatureParts(
+                    sig = cleanSig,
+                    visPrefix = "public ",
+                    openPrefix = "",
+                    selfTypeName = selfTp,
+                    ownerGenerics = syntheticOwnerGenerics,
+                    implGenerics = syntheticOwnerGenerics,
+                    scopeSignatures = scopeSignatures,
+                    isInterfaceMethod = false,
+                    asTopLevelExtension = true,
+                    fnBlock = defaultBlock,
+                ) ?: return@withFunctionRenderScope ""
+            val fnDoc = renderKDocFromAttributes(tItem.attrs, indent)
+            val retType = extractReturnSynType(cleanSig.output)
+            val shadows = computeReassignedParamShadows(cleanSig, defaultBlock, "$indent    ", selfTypeName = selfTp)
+            val body = renderBlock(defaultBlock, indent, selfTypeName = selfTp, returnType = retType, leadingInjectedLines = shadows, allowExpressionBody = true)
+            "$fnDoc$indent${sigParts.header} $body"
+        }
+    } finally {
+        currentEnclosingTraitDecl = prevEnclTrait
+        currentTraitAssocParamNames = prevTraitAssocNames
+        currentImplAssocTypes = prevImplAssocs
     }
 }
 
