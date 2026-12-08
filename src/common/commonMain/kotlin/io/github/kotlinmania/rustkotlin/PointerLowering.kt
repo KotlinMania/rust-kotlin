@@ -1099,9 +1099,19 @@ internal fun KotlinJ2KEmitter.sourceAssociatedBinding(
         }
         return pattern.toTokenStream().toString() == actual.toTokenStream().toString()
     }
+    val ownerKtHint =
+        (unwrapSynType(owner) as? SynType.Path)
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.lastKotlinTypeName()
+    val crossFileTraitImpls =
+        if (ownerKtHint != null) {
+            CrateFnAstRegistry.lookupTraitImplAsts(headerContext.crateFnAstRegistryKey, ownerKtHint)
+        } else {
+            emptyList()
+        }
     val candidates =
-        sameFileLayoutIndex()
-            .traitImpls
+        (sameFileLayoutIndex().traitImpls + crossFileTraitImpls)
             .mapNotNull { implementation ->
                 if (trait != null && implementation.traitPath?.path?.lastIdentText() != trait) return@mapNotNull null
                 val binding =

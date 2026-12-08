@@ -1872,13 +1872,19 @@ internal class CallLoweringContext(
             val hasStandaloneExtensionImpl =
                 emitter.headerContext.crateStandaloneTraitImplSubpackages.keys
                     .any { it.first == ownerSimple }
+            val isUnconstrainedBlanketTraitUfcs =
+                recvOwnerSimple in emitter.activeTypeParamNames &&
+                    ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()
+            val isCrossNominalTrait =
+                emitter.hasCrateDeclaredTrait(ownerSimple) && !emitter.isNonNominalOnlyTrait(ownerSimple)
             if (ownerPkg != null &&
                 ownerPkg != emitter.headerContext.packageName &&
                 methodBase.isNotEmpty() &&
+                (!isCrossNominalTrait || isUnconstrainedBlanketTraitUfcs) &&
                 (
                     recvOwnerSimple == null ||
                         hasStandaloneExtensionImpl ||
-                        (recvOwnerSimple in emitter.activeTypeParamNames && ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty())
+                        isUnconstrainedBlanketTraitUfcs
                 )
             ) {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$ownerPkg.$methodBase")
@@ -1901,15 +1907,54 @@ internal class CallLoweringContext(
                     ?.filterIsInstance<GenericArgument.TypeArg>()
                     ?.map { it.type }
                     .orEmpty()
-            val methodWitnessTarget =
-                if (ownerSimple in emitter.activeTypeParamNames) {
-                    emitter.currentTypeParamTraitBounds[ownerSimple].orEmpty().firstNotNullOfOrNull { tr ->
-                        emitter.crossFileTraitMethodWitnessTarget(tr, rawMethodName)
+            val sameFileTraitImplsForRecv =
+                if (ownerSimple in emitter.inspector.declaredTraitsByName && recvOwnerSimple != null) {
+                    emitter.file.items.filterIsInstance<Item.Impl>().filter { impl ->
+                        !itemHasDocOnlyCfg(impl) &&
+                            emitter.renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName() == recvOwnerSimple &&
+                            impl.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == rawMethodName }
                     }
                 } else {
-                    recvOwnerSimple?.let { emitter.sameFileUniqueMethodWitnessTarget(it, rawMethodName) }
-                        ?: emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethodName)
+                    emptyList()
                 }
+            val matchingSpecTraitImpl =
+                sameFileTraitImplsForRecv.firstOrNull { impl ->
+                    impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
+                }
+            val specImplIndex = if (matchingSpecTraitImpl != null) sameFileTraitImplsForRecv.indexOf(matchingSpecTraitImpl) else -1
+            val disambiguatedSpecMethod =
+                if (matchingSpecTraitImpl != null && specImplIndex > 0) {
+                    val renamed =
+                        emitter.disambiguateReceiverTraitImplFnName(
+                            traitPath = matchingSpecTraitImpl.traitPath!!.path,
+                            fnName = methodBase,
+                            selfSynType = matchingSpecTraitImpl.selfType,
+                            selfTypeName = selfTypeName,
+                        )
+                    renamed.takeIf { it != methodBase }
+                } else {
+                    null
+                }
+            val specTraitFnTarget =
+                if (disambiguatedSpecMethod != null && matchingSpecTraitImpl != null) {
+                    val fnItem =
+                        matchingSpecTraitImpl.items.firstOrNull { m ->
+                            m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == rawMethodName
+                        } as? ImplItem.Fn
+                    fnItem?.let { Triple(it.sig, it.block, matchingSpecTraitImpl.generics) }
+                } else {
+                    null
+                }
+            val methodWitnessTarget =
+                specTraitFnTarget
+                    ?: if (ownerSimple in emitter.activeTypeParamNames) {
+                        emitter.currentTypeParamTraitBounds[ownerSimple].orEmpty().firstNotNullOfOrNull { tr ->
+                            emitter.crossFileTraitMethodWitnessTarget(tr, rawMethodName)
+                        }
+                    } else {
+                        recvOwnerSimple?.let { emitter.sameFileUniqueMethodWitnessTarget(it, rawMethodName) }
+                            ?: emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethodName)
+                    }
             val restRenderedArgs = renderedArgList.drop(1)
             val forwardedWitnessArgs =
                 if (methodWitnessTarget != null) {
@@ -1929,7 +1974,13 @@ internal class CallLoweringContext(
                     emptyList()
                 }
             val restArgs = (restRenderedArgs + forwardedWitnessArgs).joinToString(", ")
-            return "$recvAtom.$methodPart($restArgs)"
+            val effectiveMethodPart =
+                if (disambiguatedSpecMethod != null) {
+                    disambiguatedSpecMethod + calleeShape.typeArgsSuffix
+                } else {
+                    methodPart
+                }
+            return "$recvAtom.$effectiveMethodPart($restArgs)"
         }
         return null
     }

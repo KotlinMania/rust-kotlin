@@ -2377,6 +2377,28 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
             }
         }
+        if (rawMethod == "sort_by" &&
+            args.size == 1 &&
+            ctx.typeArgs.isEmpty() &&
+            !ctx.isVecReceiver &&
+            (
+                ctx.receiver in emitter.currentMutableListLocals ||
+                    ctx.localOrInferredRecvTy?.startsWith("MutableList<") == true
+            )
+        ) {
+            val cbClosure = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0]) as? Expr.Closure
+            if (cbClosure != null && cbClosure.inputs.size == 2) {
+                val renderedCb = args[0].trim()
+                if (renderedCb.startsWith("{") && renderedCb.endsWith("}") && "->" in renderedCb) {
+                    val arrowIdx = renderedCb.indexOf("->")
+                    val paramsHead = renderedCb.substring(1, arrowIdx).trim()
+                    val bodyTail = renderedCb.substring(arrowIdx + 2, renderedCb.length - 1).trim()
+                    if (bodyTail.isNotEmpty() && !bodyTail.contains('\n')) {
+                        return "${ctx.recvAtom}.sortWith(Comparator { $paramsHead -> ($bodyTail).toInt() })"
+                    }
+                }
+            }
+        }
         if ((rawMethod == "push_str" || (rawMethod == "push" && !ctx.isVecReceiver)) && args.size == 1) {
             emitter.tryRenderStringAppendMethod(expr, receiver, args[0], ctx.selfTypeName)?.let { return it }
         }
@@ -2524,6 +2546,9 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 val callArgsText = (listOf(recvAtom) + witnessArgs).joinToString(", ")
                 return "$fnCall($callArgsText)"
             }
+        }
+        if (rawRecvAtom.endsWith(".iterator()")) {
+            return "$recvAtom.toMutableList()"
         }
         return null
     }

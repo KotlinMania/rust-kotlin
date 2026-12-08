@@ -158,6 +158,7 @@ internal data class CrateFnAstSnapshot(
     val standaloneStaticTraitMethods: Map<Pair<String, String>, List<CrateStandaloneStaticTraitMethod>> = emptyMap(),
     val inherentStaticMethods: Set<Pair<String, String>> = emptySet(),
     val structGenericsByKtName: Map<String, Generics> = emptyMap(),
+    val traitImplAstsByOwnerKt: Map<String, List<Item.Impl>> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -215,6 +216,12 @@ internal object CrateFnAstRegistry {
         ktName: String,
     ): Generics? =
         if (key == null) null else registry[key]?.structGenericsByKtName?.get(ktName)
+
+    fun lookupTraitImplAsts(
+        key: String?,
+        ownerKt: String,
+    ): List<Item.Impl> =
+        if (key == null) emptyList() else registry[key]?.traitImplAstsByOwnerKt?.get(ownerKt).orEmpty()
 
     fun lookupStandaloneTraitFn(
         key: String?,
@@ -882,6 +889,7 @@ private class CrateAbiSessionScanner(
     private val crateImplMethodOverloadCandidates =
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
+    private val crateTraitImplAstsByOwnerKt = linkedMapOf<String, MutableList<Item.Impl>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
     private val nonBlanketTraitImplNames = linkedSetOf<String>()
@@ -1005,6 +1013,7 @@ private class CrateAbiSessionScanner(
                         standaloneStaticTraitMethods,
                         inherentStaticMethods,
                         crateStructGenericsCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
+                        crateTraitImplAstsByOwnerKt.mapValues { (_, list) -> list.toList() },
                     ),
                 )
                 key
@@ -1797,6 +1806,14 @@ private class CrateAbiSessionScanner(
         val assocItems = item.items.filterIsInstance<ImplItem.AssocType>()
         if (assocItems.isEmpty()) return
         val unwrappedSelf = unwrapSynType(item.selfType)
+        val selfOwnerKt =
+            (unwrappedSelf as? SynType.Path)
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.lastKotlinTypeName()
+        if (selfOwnerKt != null && selfOwnerKt !in implTpNames) {
+            crateTraitImplAstsByOwnerKt.getOrPut(selfOwnerKt) { mutableListOf() }.add(item)
+        }
         val blanketTpName =
             (unwrappedSelf as? SynType.Path)
                 ?.takeIf {

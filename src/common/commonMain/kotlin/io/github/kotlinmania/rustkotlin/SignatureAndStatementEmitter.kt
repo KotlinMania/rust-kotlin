@@ -2734,7 +2734,28 @@ private class TypeParamWitnessAnalyzer(
                 if (matchingBoundPath != null) {
                     buildTraitBoundTypeSubstitutions(traitDecl, matchingBoundPath)
                 } else {
-                    emptyMap()
+                    val singleTraitParam =
+                        traitDecl.generics.params
+                            .toList()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .singleOrNull()
+                            ?.ident
+                            ?.cleanIdent()
+                            ?.takeIf { rustTypeIdentToKotlin(it) !in orderedTypeParams }
+                    if (singleTraitParam != null) {
+                        mapOf(
+                            singleTraitParam to
+                                SynType.Path(
+                                    null,
+                                    Path.from(
+                                        io.github.kotlinmania.procmacro2.Ident
+                                            .new(actualTp, Span.callSite()),
+                                    ),
+                                ),
+                        )
+                    } else {
+                        emptyMap()
+                    }
                 }
             val methodOnlyRawNames =
                 matchedFn.sig.generics.params

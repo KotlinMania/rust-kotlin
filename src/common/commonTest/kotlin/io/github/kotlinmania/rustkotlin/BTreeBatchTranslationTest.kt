@@ -2240,4 +2240,122 @@ class BTreeBatchTranslationTest {
         assertFalse(btreeKt.contains("iter.iterator().map("))
         assertFalse(btreeKt.contains("iter.iterator().collect("))
     }
+
+    @Test
+    fun wave18FuseImplZipImplUfcsDispatchTakeRepeatItemStepBySetupWitnessAndSortByLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Repeat<A> { element: A }
+                    impl<A> Iterator for Repeat<A> {
+                        type Item = A;
+                        fn next(&mut self) -> Option<A> { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::iter::sources::repeat::Repeat;
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Take<I> { iter: I, n: usize }
+                    impl<I: Iterator> Iterator for Take<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+                    }
+                    impl<T> DoubleEndedIterator for Take<Repeat<T>> {
+                        fn next_back(&mut self) -> Option<Self::Item> { self.next() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/fuse.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Fuse<I> { iter: Option<I> }
+                    impl<I: Iterator> Iterator for Fuse<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { FuseImpl::next(self) }
+                    }
+                    trait FuseImpl<I: Iterator> {
+                        fn next(&mut self) -> Option<I::Item>;
+                    }
+                    impl<I: Iterator> FuseImpl<I> for Fuse<I> {
+                        fn next(&mut self) -> Option<I::Item> { self.iter.as_mut()?.next() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/step_by.rs" to
+                    """
+                    pub struct StepBy<I> { iter: I }
+                    pub trait SpecRangeSetup<T> {
+                        fn setup(inner: T, step: usize) -> T;
+                    }
+                    impl<I> StepBy<I> {
+                        pub fn new(iter: I, step: usize) -> StepBy<I> {
+                            let iter = <I as SpecRangeSetup<I>>::setup(iter, step);
+                            StepBy { iter }
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val takeKt = renderCore(3, "iter.adapters.take")
+        assertContains(takeKt, "Take<Repeat<T>>.nextBack(): T?")
+
+        val fuseKt = renderCore(4, "iter.adapters.fuse")
+        assertContains(fuseKt, "this.nextI()")
+        assertFalse(fuseKt.contains("Fuse<I>.next(): Item? where I : Iterator<I, Item> = this.next()"))
+
+        val stepByKt = renderCore(5, "iter.adapters.stepby")
+        assertContains(stepByKt, "setupIFn: (I, Int) -> I")
+
+        val sortKt =
+            renderSingleKotlinFile(
+                """
+                pub fn from_iter_sort<K, V, T: IntoIterator<Item = (K, V)>>(iter: T) -> usize {
+                    let mut inputs: Vec<_> = iter.into_iter().collect();
+                    inputs.sort_by(|a, b| a.0.cmp(&b.0));
+                    inputs.len()
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(sortKt, "iter.toMutableList()")
+        assertContains(sortKt, "inputs.sortWith(Comparator { a, b -> (")
+        assertContains(sortKt, ").toInt() })")
+    }
 }

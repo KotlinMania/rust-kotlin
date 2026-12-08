@@ -1312,7 +1312,81 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
                             val prevAssoc = emitter.currentImplAssocTypes
                             emitter.currentImplAssocTypes = emptyMap()
                             return try {
-                                emitter.renderType(ownerAssocSyn, ctx.selfTypeName)
+                                val selfParsedArgs =
+                                    ctx.selfTypeName
+                                        .removeSuffix("?")
+                                        .trim()
+                                        .asKotlinRenderedType()
+                                        ?.typeArgs
+                                        .orEmpty()
+                                val selfFormalParams =
+                                    if (selfParsedArgs.isNotEmpty()) {
+                                        emitter.file.items
+                                            .firstNotNullOfOrNull { item ->
+                                                when (item) {
+                                                    is Item.Struct if rustTypeIdentToKotlin(item.ident.cleanIdent()) == selfBase ->
+                                                        item.generics.params.toList()
+                                                    is Item.Enum if rustTypeIdentToKotlin(item.ident.cleanIdent()) == selfBase ->
+                                                        item.generics.params.toList()
+                                                    else -> null
+                                                }
+                                            }?.filterIsInstance<GenericParam.TypeParam>()
+                                            ?.map { it.ident.cleanIdent() }
+                                            .orEmpty()
+                                    } else {
+                                        emptyList()
+                                    }
+                                val formalToActualRendered =
+                                    if (selfFormalParams.size == selfParsedArgs.size && selfFormalParams.isNotEmpty()) {
+                                        selfFormalParams.zip(selfParsedArgs).toMap()
+                                    } else {
+                                        emptyMap()
+                                    }
+                                val unwrappedOwnerAssoc = unwrapSynType(ownerAssocSyn)
+                                val resolvedDirectProjected =
+                                    if (formalToActualRendered.isNotEmpty() &&
+                                        unwrappedOwnerAssoc is SynType.Path &&
+                                        unwrappedOwnerAssoc.qself == null &&
+                                        unwrappedOwnerAssoc.path.segments.size == 2
+                                    ) {
+                                        val assocSegs = unwrappedOwnerAssoc.path.segments.toList()
+                                        val actualOwnerRendered = formalToActualRendered[assocSegs[0].cleanIdent()]?.trim()
+                                        val projAssocKt = rustTypeIdentToKotlin(assocSegs[1].cleanIdent())
+                                        if (actualOwnerRendered != null && actualOwnerRendered.isNotEmpty()) {
+                                            val projOwnerHead = actualOwnerRendered.headKotlinTypePath().simpleKotlinTypeName()
+                                            if (projOwnerHead !in emitter.activeTypeParamNames) {
+                                                val fromSourceAssoc =
+                                                    renderedKotlinTypeToSynType(actualOwnerRendered)
+                                                        ?.let { emitter.sourceAssociatedBinding(it, assocSegs[1].cleanIdent()) }
+                                                        ?.let { emitter.renderType(it, ctx.selfTypeName) }
+                                                fromSourceAssoc ?: run {
+                                                    val target =
+                                                        emitter.scopedAbiKeysForRenderedType(projOwnerHead).firstNotNullOfOrNull {
+                                                            emitter.headerContext.crateOwnerAssocTypeTargets[it]?.get(projAssocKt)
+                                                        } ?: emitter.headerContext.crateOwnerAssocTypeTargets[projOwnerHead]?.get(projAssocKt)
+                                                    target?.let { emitter.renderAssociatedTypeTarget(it, actualOwnerRendered) }
+                                                }
+                                            } else {
+                                                null
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                val substitutedSyn =
+                                    if (resolvedDirectProjected == null && formalToActualRendered.isNotEmpty()) {
+                                        val argMap =
+                                            formalToActualRendered.entries
+                                                .mapNotNull { (formal, actual) ->
+                                                    renderedKotlinTypeToSynType(actual)?.let { formal to it }
+                                                }.toMap()
+                                        if (argMap.isNotEmpty()) substituteSourceType(ownerAssocSyn, argMap) else ownerAssocSyn
+                                    } else {
+                                        ownerAssocSyn
+                                    }
+                                resolvedDirectProjected ?: emitter.renderType(substitutedSyn, ctx.selfTypeName)
                             } finally {
                                 emitter.currentImplAssocTypes = prevAssoc
                                 emitter.activeQSelfAssocResolutions.remove(cycleKey)
