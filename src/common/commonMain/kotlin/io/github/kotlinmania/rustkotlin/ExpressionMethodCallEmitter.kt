@@ -2095,8 +2095,16 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (unwrappedRecv is Expr.Unary && unwrappedRecv.op is UnOp.Deref) {
                 val innerTy = emitter.inferExprRenderedType(unwrappedRecv.expr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
                 val mdPayload = emitter.rustManuallyDropPayload(innerTy)?.removeSuffix("?")?.trim()
-                if (mdPayload != null && !receiver.endsWith(".deref()")) {
-                    val derefRecv = "${ctx.recvAtom}.deref()"
+                if (mdPayload != null) {
+                    val alreadyDerefed = receiver.trim().removeSurrounding("(", ")").endsWith(".deref()")
+                    val derefRecv =
+                        if (alreadyDerefed) {
+                            receiver
+                        } else {
+                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.manuallydrop.deref")
+                            "${ctx.recvAtom}.deref()"
+                        }
                     val cloneWitness = emitter.currentTypeParamWitnessCalls[mdPayload to "clone"]
                     return if (cloneWitness != null) "$cloneWitness($derefRecv)" else "$derefRecv.clone()"
                 }

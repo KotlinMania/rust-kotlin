@@ -7,12 +7,14 @@ import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -391,6 +393,81 @@ internal class CallLoweringContext(
                 pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit")
             ) {
                 callee = "$callee<$inferredPointee>"
+            }
+        }
+        if (explicitGenericArgs.isEmpty() &&
+            '<' !in callee &&
+            plainFuncPath != null &&
+            plainFuncPath.qself == null &&
+            '.' in plainCalleeBase &&
+            plainCalleeBase
+                .substringBeforeLast('.')
+                .substringAfterLast('.')
+                .firstOrNull()
+                ?.isUpperCase() == true
+        ) {
+            val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.')
+            val canonicalOwner = emitter.resolveTypeAliasOwnerName(ownerSimple)
+            val rawCallMethod = plainFuncPath.path.lastCleanIdent()
+            if (rawCallMethod != null && canonicalOwner !in setOf("Option", "Result", "ControlFlow", "Vec", "Box", "NonNull", "MaybeUninit", "ManuallyDrop", "PhantomData")) {
+                val targetPair: Pair<Signature, Generics?>? =
+                    emitter
+                        .sameFileUniqueImplMethod(canonicalOwner, rawCallMethod)
+                        ?.takeIf { !it.first.sig.hasSelfReceiver() }
+                        ?.let { it.first.sig to it.second }
+                        ?: CrateFnAstRegistry
+                            .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, canonicalOwner, rawCallMethod)
+                            ?.takeIf { !it.first.hasSelfReceiver() }
+                            ?.let { it.first to it.third }
+                if (targetPair != null) {
+                    val (calleeSig, calleeOwnerGen) = targetPair
+                    val combinedRawParams = calleeOwnerGen?.params?.toList().orEmpty() + calleeSig.generics.params.toList()
+                    val hasDefaultedOrConstParam =
+                        combinedRawParams.any { p ->
+                            (p is GenericParam.TypeParam && p.default != null) || p is GenericParam.ConstParam
+                        }
+                    val formalTps =
+                        combinedRawParams
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                            .distinct()
+                    if (formalTps.isNotEmpty() && !hasDefaultedOrConstParam) {
+                        val typedInputs = calleeSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+                        val paramRenderedTypes = typedInputs.map { emitter.renderType(it.patType.ty, selfTypeName = null) }
+                        val paramIdents =
+                            paramRenderedTypes.flatMapTo(hashSetOf()) { KotlinTokenWalker(it).collectFilteredIdentifiers() }
+                        val retSyn = extractReturnSynType(calleeSig.output)
+                        val retTpl = retSyn?.let { emitter.renderType(it, selfTypeName = null) }
+                        val retIdents = retTpl?.let { KotlinTokenWalker(it).collectFilteredIdentifiers().toSet() }.orEmpty()
+                        val hasUninferableTp = formalTps.any { it !in paramIdents && it in retIdents }
+                        if (hasUninferableTp) {
+                            val bindings = linkedMapOf<String, String>()
+                            val formalSet = formalTps.toSet()
+                            for (i in 0 until minOf(nonUnitArgs.size, paramRenderedTypes.size)) {
+                                val argTy =
+                                    emitter.inferExprRenderedType(nonUnitArgs[i], selfTypeName)?.removeSuffix("?")?.trim()
+                                        ?: continue
+                                emitter.extractExpectedTypeParamBindings(paramRenderedTypes[i], argTy, formalSet, bindings)
+                            }
+                            val expectedRet = savedParseTarget ?: emitter.currentEnclosingReturnRenderedType
+                            if (expectedRet != null && retTpl != null) {
+                                emitter.extractExpectedTypeParamBindings(retTpl, expectedRet, formalSet, bindings)
+                            }
+                            for (tp in formalTps) {
+                                if (tp !in bindings && tp in emitter.activeTypeParamNames) {
+                                    bindings[tp] = tp
+                                }
+                            }
+                            val resolvedArgs =
+                                formalTps.mapNotNull { tp ->
+                                    bindings[tp]?.takeIf { b -> b.isNotEmpty() && b !in setOf("*", "Any", "Any?", "Nothing") }
+                                }
+                            if (resolvedArgs.size == formalTps.size) {
+                                callee = "$callee<${resolvedArgs.joinToString(", ")}>"
+                            }
+                        }
+                    }
+                }
             }
         }
         return renderFinalCallWithAdapters(plainCalleeBase, explicitGenericArgs, fullArgs, savedParseTarget, subslicePreStmts, subslicePostStmts)

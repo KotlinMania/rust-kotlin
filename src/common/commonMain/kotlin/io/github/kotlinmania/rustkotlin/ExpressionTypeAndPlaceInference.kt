@@ -1471,6 +1471,30 @@ private class ExprTypeInferenceEngine(
                 if (penultTypeArgs.isNotEmpty()) "$ownerKt<${penultTypeArgs.joinToString(", ")}>" else ownerKt
             resolveImplMethodReturnType(canonicalOwner, methodKt, fallbackSelfType = fallbackCanonicalWithPenult)?.let { return it }
             resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = fallbackOwnerWithPenult)?.let { return it }
+            val crateMethodSig =
+                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, canonicalOwner, lastRaw)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, canonicalOwner, methodKt)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, lastRaw)
+            val crateReturnsTuple =
+                (crateMethodSig?.first?.output as? ReturnType.TypeReturn)?.ty?.let(::unwrapSynType) is SynType.Tuple
+            if (crateMethodSig != null && crateReturnsTuple && !crateMethodSig.first.hasSelfReceiver() && callArgs.isNotEmpty()) {
+                val explicitLastArgs =
+                    (lastSeg.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.map { it.type }
+                        .orEmpty()
+                emitter
+                    .substituteCallReturnType(
+                        sig = crateMethodSig.first,
+                        implGenerics = crateMethodSig.third,
+                        implSelfType = null,
+                        explicitTypeArgs = explicitLastArgs,
+                        callArgs = callArgs,
+                        selfTypeName = selfTypeName,
+                    )?.let { return it }
+            }
             val matchedDirectSig =
                 emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.takeIf { (_, sig) ->
                     val typedArity = sig.inputs.toList().count { it is FnArg.Typed }

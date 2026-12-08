@@ -3633,10 +3633,23 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             ?.asKotlinRenderedType()
             ?.typeArgs
             .orEmpty()
+    val effectiveRecvTypeArgs =
+        if (recvTypeArgs.size < ownerTypeParams.size && recvTypeArgs.isNotEmpty()) {
+            val nested =
+                recvTypeArgs[0]
+                    .removeSuffix("?")
+                    .trim()
+                    .asKotlinRenderedType()
+                    ?.typeArgs
+                    .orEmpty()
+            if (nested.size >= ownerTypeParams.size) nested else recvTypeArgs
+        } else {
+            recvTypeArgs
+        }
     val ownerRecvBindings =
         buildMap {
-            for (i in 0 until minOf(ownerTypeParams.size, recvTypeArgs.size)) {
-                val arg = recvTypeArgs[i].trim()
+            for (i in 0 until minOf(ownerTypeParams.size, effectiveRecvTypeArgs.size)) {
+                val arg = effectiveRecvTypeArgs[i].trim()
                 if (arg.isNotEmpty() && arg != "*") {
                     put(ownerTypeParams[i], arg)
                 }
@@ -4920,6 +4933,18 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                     addAll(KotlinTokenWalker(p.substringAfter(": ")).collectFilteredIdentifiers())
                 }
                 addAll(KotlinTokenWalker(renderedReturnType).collectFilteredIdentifiers())
+                fun collectLargeTupleIdents(synTy: SynType?) {
+                    val u = synTy?.let(::unwrapSynType) ?: return
+                    if (u is SynType.Tuple && u.elems.size > 3) {
+                        for (elem in u.elems.toList()) {
+                            addAll(KotlinTokenWalker(renderType(elem, selfTypeName)).collectFilteredIdentifiers())
+                        }
+                    }
+                }
+                collectLargeTupleIdents(standaloneSelfSynType)
+                for (inp in sig.inputs.toList()) {
+                    if (inp is FnArg.Typed) collectLargeTupleIdents(inp.patType.ty)
+                }
             }
         val bodyExplicitIdents = linkedSetOf<String>()
         object : Visit() {

@@ -1917,9 +1917,13 @@ private fun executeTranslate(
             }
 
         val cargoDiscovery =
-            discoverCargoDependenciesFromDisk(
-                anchorPath = metadataRoot ?: entry.inputPath,
-            )
+            if (isRustLangSelfProject(finalNamespace, null)) {
+                CargoDependencyDiscoveryResult()
+            } else {
+                discoverCargoDependenciesFromDisk(
+                    anchorPath = metadataRoot ?: entry.inputPath,
+                )
+            }
         artifactWriter.registerCargoDiscovery(cargoDiscovery)
         val mergedCrateNamespaces = cargoDiscovery.crateNamespaces + inferredHeader.crateNamespaces
         val pathDependenciesByNamespace =

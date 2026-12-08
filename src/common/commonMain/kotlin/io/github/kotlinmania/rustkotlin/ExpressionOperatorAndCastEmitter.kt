@@ -998,7 +998,12 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                 val derefOperandTy = inferExprRenderedType(operandExpr, selfTypeName)?.removeSuffix("?")?.trim()
                 val firstHop = derefOperandTy?.let { resolveDirectDerefTarget(it) }
                 if (firstHop != null) {
-                    registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
+                    if (rustManuallyDropPayload(derefOperandTy) != null) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.manuallydrop.deref")
+                    } else {
+                        registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
+                    }
                 }
                 val secondHop = firstHop?.let { resolveDirectDerefTarget(it) }
                 if (!isRustReferenceValueExpr(operandExpr, selfTypeName) &&

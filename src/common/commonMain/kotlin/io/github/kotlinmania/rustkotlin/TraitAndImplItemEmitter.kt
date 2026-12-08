@@ -1128,7 +1128,7 @@ private class ErasedDefaultBodyKotlinTokenChecker(
             val nextIdx = nextNonTriviaIndex(idx + 1)
             val nextPunct = anyPunctAt(nextIdx)
             if (nextPunct == '=' && anyPunctAt(nextIdx + 1) != '=') return true
-            if (anyPunctAt(prevIdx)?.let { it in "!+-*/%" } == true) return true
+            if (nextPunct != '.' && anyPunctAt(prevIdx)?.let { it in "!+-*/%" } == true) return true
             if (nextPunct != null && nextPunct in "+-*/%") return true
             if (anyIdentAt(nextIdx) in SHIFT_INFIX_OPS) return true
             if (checkReturnThis && isBareReturnedThisAt(idx)) return true
@@ -3527,7 +3527,7 @@ private fun KotlinJ2KEmitter.tryRenderSliceIndexOverloads(
     val tpPrefix = if (renderedTps.isEmpty()) "" else "<${renderedTps.joinToString(", ")}> "
     val elemRendered = renderType(elemSyn, selfTypeName)
     val sliceRendered = if (isMutRet) "MutableList<$elemRendered>" else "List<$elemRendered>"
-    val rawBody = renderBlock(item.block, indent, selfTypeName = selfTypeName, returnType = null)
+    val rawBody = renderBlock(item.block, indent, selfTypeName = selfTypeName, returnType = elemSyn)
     val accessRegex = Regex("""(?:\.asMutSlice\(\)|\.asSlice\(\))?\.getUnchecked(?:Mut)?\(\s*${Regex.escape(idxKt)}\s*\)""")
     if (!accessRegex.containsMatchIn(rawBody)) return null
 

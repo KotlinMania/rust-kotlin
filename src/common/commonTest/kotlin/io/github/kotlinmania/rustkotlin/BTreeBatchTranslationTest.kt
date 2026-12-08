@@ -706,4 +706,78 @@ class BTreeBatchTranslationTest {
         assertContains(btreeKt, "keys.subList(start, keys.size)")
         assertContains(btreeKt, "res.okValue()!!")
     }
+
+    @Test
+    fun wave5IsPartitionedIteratorFindCollectTupleParamsGuardOrAndFactoryTypeArgsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val iterRs =
+            """
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                fn all<F: FnMut(Self::Item) -> bool>(&mut self, _f: F) -> bool { true }
+                fn any<F: FnMut(Self::Item) -> bool>(&mut self, _f: F) -> bool { false }
+                fn find<P: FnMut(&Self::Item) -> bool>(&mut self, _predicate: P) -> Option<Self::Item> { None }
+                fn is_partitioned<P>(mut self, mut predicate: P) -> bool
+                where
+                    Self: Sized,
+                    P: FnMut(Self::Item) -> bool,
+                {
+                    self.all(&mut predicate) || !self.any(predicate)
+                }
+            }
+            pub struct Rev<T> { iter: T }
+            impl<I: Iterator> Rev<I> {
+                pub fn find_rev<P: FnMut(&I::Item) -> bool>(&mut self, predicate: P) -> Option<I::Item> {
+                    self.iter.find(predicate)
+                }
+            }
+            """.trimIndent()
+        val iterKt =
+            renderSingleKotlinFile(
+                iterRs,
+                FileHeaderContext(
+                    packageName = "$coreNs.iterator",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(iterKt, "this.all(predicate) || !this.any(predicate)")
+        assertContains(iterKt, "this.iter.find(predicate)")
+        assertFalse(iterKt.contains("this.iter.indexOf("), iterKt)
+
+        val guardAndFactoryRs =
+            """
+            use core::ops::Bound::{self, Included, Excluded};
+            pub trait Allocator {}
+            pub struct NodeRef<K, V> { _m: core::marker::PhantomData<(K, V)> }
+            impl<K, V> NodeRef<K, V> {
+                pub fn new<A: Allocator>(_alloc: A) -> NodeRef<K, V> {
+                    NodeRef { _m: core::marker::PhantomData }
+                }
+            }
+            pub fn make_node<K, V, A: Allocator>(alloc: A) -> NodeRef<K, V> {
+                let n = NodeRef::new(alloc);
+                n
+            }
+            pub fn check_bounds<Q: Ord>(start: Bound<Q>, end: Bound<Q>) -> bool {
+                match (start, end) {
+                    (Included(s) | Excluded(s), Included(e) | Excluded(e)) if s > e => true,
+                    _ => false,
+                }
+            }
+            """.trimIndent()
+        val gfKt =
+            renderSingleKotlinFile(
+                guardAndFactoryRs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs)),
+            ).text
+        assertContains(gfKt, "NodeRef.new<K, V, A>(alloc)")
+        assertContains(gfKt, "kmCompareValues(")
+        assertContains(gfKt, "as? Included")
+    }
 }

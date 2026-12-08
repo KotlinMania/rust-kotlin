@@ -999,8 +999,55 @@ private class PatternGuardAccessCollector(
                     onElem = { sub, access -> collect(sub, access, out, allowSmartCast) },
                 )
             is Pat.Or -> {
-                u.cases.toList().firstOrNull()?.let { firstCase ->
-                    collect(firstCase, subjectText, out, allowSmartCast = false, subjectType = subjectType)
+                val cases = u.cases.toList()
+                val caseMaps =
+                    cases.map { c ->
+                        linkedMapOf<String, PatternGuardBinding>().also { m ->
+                            collect(c, subjectText, m, allowSmartCast = false, subjectType = subjectType)
+                        }
+                    }
+                val firstMap = caseMaps.firstOrNull()
+                if (firstMap != null) {
+                    val effectiveSubjTy =
+                        subjectType?.takeIf { it.isNotEmpty() }
+                            ?: emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
+                    val inferredElemFromSubject =
+                        effectiveSubjTy
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.singleOrNull()
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    for ((rawName, firstBinding) in firstMap) {
+                        val allAccesses = caseMaps.mapNotNull { it[rawName]?.access }.distinct()
+                        val safeAccess =
+                            if (allAccesses.size > 1 && allAccesses.all { it.startsWith("($subjectText as ") && ")!!" !in it }) {
+                                val chain =
+                                    allAccesses.mapIndexed { idx, acc ->
+                                        if (idx < allAccesses.lastIndex) {
+                                            val closeIdx = acc.indexOf(')')
+                                            if (closeIdx > 0) {
+                                                val castHead = acc.substring(0, closeIdx).replaceFirst(" as ", " as? ")
+                                                val suffix = acc.substring(closeIdx + 1)
+                                                "$castHead)?$suffix"
+                                            } else {
+                                                acc
+                                            }
+                                        } else {
+                                            acc
+                                        }
+                                    }
+                                "(${chain.joinToString(" ?: ")})"
+                            } else {
+                                firstBinding.access
+                            }
+                        out[rawName] =
+                            PatternGuardBinding(
+                                access = safeAccess,
+                                renderedType = firstBinding.renderedType ?: inferredElemFromSubject,
+                            )
+                    }
                 }
             }
             is Pat.Guard -> collect(u.pat, subjectText, out, allowSmartCast, subjectType)
