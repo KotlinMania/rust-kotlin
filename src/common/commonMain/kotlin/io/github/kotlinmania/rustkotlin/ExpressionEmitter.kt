@@ -619,17 +619,44 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 }
                 "Range(start = $startRendered, end = $endRendered)"
             } else {
-                val start = exprStart?.let { renderExpr(it, indent, selfTypeName) }
-                val end = exprEnd?.let { renderExpr(it, indent, selfTypeName) }
+                val startKind = exprStart?.let { inferExprNumericKind(it, selfTypeName) }
+                val endKind = exprEnd?.let { inferExprNumericKind(it, selfTypeName) }
+                val start =
+                    exprStart?.let {
+                        if (startKind == null && endKind != null) {
+                            renderTypedNumericInitializer(it, endKind, indent, selfTypeName)
+                        } else {
+                            renderExpr(it, indent, selfTypeName)
+                        }
+                    }
+                val end =
+                    exprEnd?.let {
+                        if (endKind == null && startKind != null) {
+                            renderTypedNumericInitializer(it, startKind, indent, selfTypeName)
+                        } else {
+                            renderExpr(it, indent, selfTypeName)
+                        }
+                    }
                 val op =
                     when (expr.limits) {
                         is RangeLimits.HalfOpen -> " until "
                         is RangeLimits.Closed -> ".."
                     }
+                val zeroForEnd =
+                    when (endKind) {
+                        NumericKind.U8 -> "0u.toUByte()"
+                        NumericKind.U16 -> "0u.toUShort()"
+                        NumericKind.U32 -> "0u"
+                        NumericKind.U64, NumericKind.U128 -> "0uL"
+                        NumericKind.I8 -> "0.toByte()"
+                        NumericKind.I16 -> "0.toShort()"
+                        NumericKind.I64, NumericKind.I128 -> "0L"
+                        else -> "0"
+                    }
                 when {
                     start != null && end != null -> "$start$op$end"
                     start != null -> "$start${op}Int.MAX_VALUE"
-                    end != null -> "0$op$end"
+                    end != null -> "$zeroForEnd$op$end"
                     else -> "0 until 0"
                 }
             }

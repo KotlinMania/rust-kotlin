@@ -422,6 +422,7 @@ internal data class CrateRawAbiMetadata(
     val rustPreludePath: List<String>? = null,
     val bridgedReceiverExtensions: Map<CrossFileTraitImplSpec, Set<String>> = emptyMap(),
     val typeAliasTargetOwners: Map<String, String> = emptyMap(),
+    val assocProjectingTypeAliases: Map<String, String> = emptyMap(),
     val unitStructs: Set<String> = emptySet(),
 )
 
@@ -849,6 +850,7 @@ private class CrateAbiSessionScanner(
     private val companionExtensionSubpackages = linkedMapOf<String, MutableList<String>>()
     private val bridgedReceiverExtensions = linkedMapOf<CrossFileTraitImplSpec, MutableSet<String>>()
     private val typeAliasTargetOwners = linkedMapOf<String, String>()
+    private val assocProjectingTypeAliases = linkedMapOf<String, String>()
     private val unitStructs = linkedSetOf<String>()
     private val derefTargetSpecs = linkedMapOf<String, CrateDerefTargetSpec>()
     private val fromImplPairs = linkedSetOf<Pair<String, String>>()
@@ -1126,6 +1128,7 @@ private class CrateAbiSessionScanner(
             rustPreludePath = rootFile?.rustPreludePath(),
             bridgedReceiverExtensions = bridgedReceiverExtensions.mapValues { (_, methods) -> methods.toSet() },
             typeAliasTargetOwners = typeAliasTargetOwners.toMap(),
+            assocProjectingTypeAliases = assocProjectingTypeAliases.toMap(),
             unitStructs = unitStructs.toSet(),
         )
     }
@@ -3925,6 +3928,13 @@ private class CrateAbiSessionScanner(
                                     typeAliasTargetOwners.putIfMissing(aliasKt, targetOwnerKt)
                                     if (currentSubpkg.isNotEmpty()) {
                                         typeAliasTargetOwners.putIfMissing("$currentSubpkg.$aliasKt", targetOwnerKt)
+                                    }
+                                }
+                                val unwrappedAliasTy = unwrapSynType(i.ty) as? SynType.Path
+                                if (unwrappedAliasTy?.qself != null) {
+                                    val projectedAssocKt = unwrappedAliasTy.path.lastKotlinTypeName()
+                                    if (projectedAssocKt != null && projectedAssocKt != aliasKt) {
+                                        assocProjectingTypeAliases.putIfMissing(aliasKt, projectedAssocKt)
                                     }
                                 }
                                 aliasKt.takeIf { i.vis !is Visibility.Inherited }

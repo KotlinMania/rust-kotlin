@@ -920,6 +920,11 @@ internal class TypePathLoweringContext(
             } else {
                 mappedRawBaseIdent
             }
+        if (ktBaseIdent !in emitter.inspector.declaredTypeNames) {
+            emitter.headerContext.crateAssocProjectingTypeAliases[ktBaseIdent]?.let { assocTarget ->
+                return assocTarget
+            }
+        }
         if (rawSegments.size == 1 &&
             prefixQualifier.isEmpty() &&
             externalQualifiedOverride == null &&
@@ -1239,6 +1244,12 @@ internal class TypePathLoweringContext(
                                 bounded in emitter.activeTypeParamNames &&
                                 emitter.isStarProjectableSelfBoundTrait(ktBaseIdent, traitDecl)
                         add(if (useStarSelf) "*" else bounded)
+                    } else if (bounded == null &&
+                        !emitter.suppressTraitAssocPlaceholders &&
+                        emitter.isSelfParameterizedTraitName(ktBaseIdent) &&
+                        ktBaseIdent !in emitter.activeTypeParamNames
+                    ) {
+                        add("*")
                     }
                     addAll(finalAssocs)
                     addAll(emitter.sourceAssociatedArguments(path, selfTypeName))

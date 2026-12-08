@@ -2991,4 +2991,155 @@ class BTreeBatchTranslationTest {
         assertContains(flattenKt, "ItemU")
         assertContains(flattenKt, "IntoIter : Iterator<*, ItemU>")
     }
+
+    @Test
+    fun wave25FnSubstDisambiguationStarSelfIteratorChangeOutputTypeIfResultTypeArgsRangeCoercionAndMutArrayRecvLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub trait Residual<O> {
+                        type TryType;
+                    }
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                    }
+                    pub(crate) type ChangeOutputType<T: Try<Residual: Residual<V>>, V> =
+                        <T::Residual as Residual<V>>::TryType;
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::{DummyIter, Iterator};
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub struct DummyInto;
+                    impl IntoIterator for DummyInto {
+                        type Item = usize;
+                        type IntoIter = DummyIter;
+                        fn into_iter(self) -> DummyIter { DummyIter }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/zip.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Zip<A, B> { a: A, b: B }
+                    impl<A: Iterator, B: Iterator> Iterator for Zip<A, B> {
+                        type Item = (A::Item, B::Item);
+                        fn next(&mut self) -> Option<Self::Item> { None }
+                        fn fold<Acc, F>(self, init: Acc, mut f: F) -> Acc
+                        where
+                            F: FnMut(Acc, Self::Item) -> Acc,
+                        {
+                            init
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Map<I, F> { iter: I, f: F }
+                    pub struct FlattenCompat<I, U> { iter: I, inner: Option<U> }
+                    pub struct FlatMap<I, U: IntoIterator, F> {
+                        inner: FlattenCompat<Map<I, F>, <U as IntoIterator>::IntoIter>,
+                    }
+                    impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
+                        type Item = U::Item;
+                        fn next(&mut self) -> Option<Self::Item> { None }
+                        fn fold<Acc, Fold>(self, init: Acc, fold: Fold) -> Acc
+                        where
+                            Fold: FnMut(Acc, Self::Item) -> Acc,
+                        {
+                            init
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::{ChangeOutputType, Residual, Try};
+                    pub struct IntoIter<T, const N: usize> { inner: [T; N] }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        pub fn new_unchecked(arr: [T; N]) -> Self { IntoIter { inner: arr } }
+                    }
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    pub fn try_from_fn<R, const N: usize, F>(cb: F) -> ChangeOutputType<R, [R::Output; N]>
+                    where
+                        R: Try<Residual: Residual<[R::Output; N]>>,
+                        F: FnMut(usize) -> R,
+                    {
+                        loop {}
+                    }
+                    pub fn split_chunk<T, const N: usize>(flag: bool, arr: [T; N]) -> Result<[T; N], IntoIter<T, N>> {
+                        if flag {
+                            Err(IntoIter::new_unchecked(arr))
+                        } else {
+                            Ok(arr)
+                        }
+                    }
+                    pub fn loop_u8(remaining: u8) -> usize {
+                        let mut acc = 0usize;
+                        for _ in 0..remaining {
+                            acc += 1;
+                        }
+                        acc
+                    }
+                    impl<T, const N: usize> [T; N] {
+                        pub fn as_mut_slice(&mut self) -> &mut [T] {
+                            self
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val zipKt = renderCore(3, "iter.adapters.zip")
+        assertContains(zipKt, "f: (Acc, Pair<ItemA, ItemB>) -> Acc")
+        assertFalse("Pair<Item, Item>" in zipKt, zipKt)
+
+        val flattenKt = renderCore(4, "iter.adapters.flatten")
+        assertContains(flattenKt, "(FlatMap<I, U, (ItemI) -> U, ItemU, IntoIter>).fold")
+        assertContains(flattenKt, "fold: (Acc, ItemU) -> Acc")
+
+        val arrayKt = renderCore(5, "array")
+        assertContains(arrayKt, "iter: Iterator<*, T>")
+        assertFalse("import $coreNs.ops.trytrait.ChangeOutputType" in arrayKt, arrayKt)
+        assertFalse("ChangeOutputType" in arrayKt, arrayKt)
+        assertContains(arrayKt, "): TryType")
+        assertContains(arrayKt, "Result.Err<List<T>, IntoIter<T>>(")
+        assertContains(arrayKt, "0u.toUByte() until remaining")
+        assertContains(arrayKt, "MutableList<T>.asMutSlice")
+    }
 }

@@ -337,6 +337,28 @@ internal class FunctionRenderScopeSnapshot private constructor(
         emitter.currentNullableLocals = emptySet()
         emitter.currentSmartCastNonNullLocals = emptySet()
         emitter.currentIntoSubstitutedParams = emptySet()
+        val combinedTypeParams =
+            prevTypeParams +
+                emitter.collectGenericTypeParamNames(ownerGenerics) +
+                emitter.collectGenericTypeParamNames(implGenerics) +
+                emitter.collectGenericTypeParamNames(sig.generics)
+        emitter.activeTypeParamNames = combinedTypeParams
+        val preCombinedParams =
+            mergeGenericParamsWithImplBounds(
+                base = emitter.mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = true),
+                implGenerics = if (implGenerics != null && implGenerics !== ownerGenerics) implGenerics else null,
+            )
+        val preLiftedSpec =
+            emitter.liftDisambiguatedAssocTypesFromBounds(
+                combinedParams = preCombinedParams,
+                ownerWhere = ownerGenerics?.whereClause,
+                fnWhere = sig.generics.whereClause,
+                implWhere = if (implGenerics !== ownerGenerics) implGenerics?.whereClause else null,
+                ownerTypeSimpleName = selfTypeName?.simpleKotlinTypeName(),
+            )
+        if (preLiftedSpec.byOwnerAndAssoc.isNotEmpty()) {
+            emitter.currentAssocParamNameByOwner = prevAssocParamNameByOwner + preLiftedSpec.byOwnerAndAssoc
+        }
         val intoSubstTps = linkedSetOf<String>()
         val mergedSubsts =
             buildMap {
@@ -364,11 +386,6 @@ internal class FunctionRenderScopeSnapshot private constructor(
             emitter.substitutedTypeParamTypes = prevSubst + mergedSubsts
         }
         emitter.currentIntoSubstitutedTypeParams = prevIntoSubstTps + intoSubstTps
-        val combinedTypeParams =
-            prevTypeParams +
-                emitter.collectGenericTypeParamNames(ownerGenerics) +
-                emitter.collectGenericTypeParamNames(implGenerics) +
-                emitter.collectGenericTypeParamNames(sig.generics)
         emitter.activeTypeParamNames = combinedTypeParams - emitter.substitutedTypeParamTypes.keys
         emitter.activeConstParamNames =
             prevConstParams +

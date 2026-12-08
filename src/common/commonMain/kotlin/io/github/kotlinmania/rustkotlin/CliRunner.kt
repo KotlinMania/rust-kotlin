@@ -2066,6 +2066,7 @@ private fun executeTranslate(
                 cratePubUseGlobs = crateMetadata.pubUseGlobs,
                 crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
                 crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
+                crateAssocProjectingTypeAliases = crateMetadata.assocProjectingTypeAliases,
                 crateUnitStructs = crateMetadata.unitStructs,
                 crateDerefTargetSpecs = crateMetadata.derefTargetSpecs,
                 crateFromImplPairs = crateMetadata.fromImplPairs,

@@ -239,13 +239,15 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
     val expectedFromTarget = resolveEnclosingResultTypeArguments(currentExpectedParseTargetType)
     val expectedFromReturn = resolveEnclosingResultTypeArguments(currentEnclosingReturnRenderedType)
     val expected =
-        if (expectedFromTarget != null &&
-            expectedFromReturn != null &&
-            ('*' in expectedFromTarget.first || '*' in expectedFromTarget.second) &&
-            '*' !in expectedFromReturn.first &&
-            '*' !in expectedFromReturn.second
-        ) {
-            expectedFromReturn
+        if (expectedFromTarget != null && expectedFromReturn != null) {
+            fun preferMoreSpecific(targetTy: String, returnTy: String): String =
+                when {
+                    '*' in targetTy && '*' !in returnTy -> returnTy
+                    '<' !in targetTy && '<' in returnTy && targetTy.trim() == returnTy.headKotlinTypePath().trim() -> returnTy
+                    else -> targetTy
+                }
+            preferMoreSpecific(expectedFromTarget.first, expectedFromReturn.first) to
+                preferMoreSpecific(expectedFromTarget.second, expectedFromReturn.second)
         } else {
             expectedFromTarget ?: expectedFromReturn
         }

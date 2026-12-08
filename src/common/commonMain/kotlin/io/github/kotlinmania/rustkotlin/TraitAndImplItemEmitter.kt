@@ -2398,25 +2398,38 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevStandaloneSelfTy = currentStandaloneImplSelfSynType
     val prevStandaloneReceiverlessTargets = currentStandaloneImplReceiverlessFnTargets
     val prevAssocTypes = currentImplAssocTypes
+    val prevAssocParamNameByOwner = currentAssocParamNameByOwner
     val prevInTopLevelExtension = inTopLevelExtensionImpl
+    val implLiftedSpec =
+        liftDisambiguatedAssocTypesFromBounds(
+            combinedParams = implGenerics.params.toList(),
+            ownerWhere = null,
+            fnWhere = null,
+            implWhere = implGenerics.whereClause,
+        )
+    if (implLiftedSpec.byOwnerAndAssoc.isNotEmpty()) {
+        currentAssocParamNameByOwner = prevAssocParamNameByOwner + implLiftedSpec.byOwnerAndAssoc
+    }
     val implSubst =
-        if (closureRecv != null) {
-            mapOf(closureRecv.first to closureRecv.second)
-        } else {
-            val rawSelfPathName =
-                (unwrapSynType(item.selfType) as? SynType.Path)
-                    ?.takeIf { it.qself == null && it.path.segments.size == 1 }
-                    ?.path
-                    ?.lastKotlinTypeName()
-            extractFnTraitSubstitutions(
-                implGenerics.params.toList(),
-                implGenerics.whereClause,
-                null,
-            ).let { raw ->
-                if (rawSelfPathName != null && rawSelfPathName in raw) {
-                    raw - rawSelfPathName
-                } else {
-                    raw
+        withGenericParamScope(implGenerics) {
+            if (closureRecv != null) {
+                mapOf(closureRecv.first to closureRecv.second)
+            } else {
+                val rawSelfPathName =
+                    (unwrapSynType(item.selfType) as? SynType.Path)
+                        ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                        ?.path
+                        ?.lastKotlinTypeName()
+                extractFnTraitSubstitutions(
+                    implGenerics.params.toList(),
+                    implGenerics.whereClause,
+                    null,
+                ).let { raw ->
+                    if (rawSelfPathName != null && rawSelfPathName in raw) {
+                        raw - rawSelfPathName
+                    } else {
+                        raw
+                    }
                 }
             }
         }
@@ -2817,6 +2830,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         renderedMembers.joinToString("\n\n")
     } finally {
         currentImplAssocTypes = prevAssocTypes
+        currentAssocParamNameByOwner = prevAssocParamNameByOwner
         currentStandaloneImplTraitPath = prevStandaloneTraitPath
         currentStandaloneImplSelfSynType = prevStandaloneSelfTy
         currentStandaloneImplReceiverlessFnTargets = prevStandaloneReceiverlessTargets
@@ -3779,7 +3793,18 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                 asTopLevelExtension = asTopLevelExtension,
                 isCompanionMember = isCompanionMember,
                 fnBlock = item.block,
-                extensionReceiverType = if (hasWritableSliceReceiver) "kotlin.reflect.KMutableProperty0<$selfTypeName>" else null,
+                extensionReceiverType =
+                    when {
+                        hasWritableSliceReceiver -> "kotlin.reflect.KMutableProperty0<$selfTypeName>"
+                        asTopLevelExtension &&
+                            !isCompanionMember &&
+                            selfTypeName != null &&
+                            selfTypeName.startsWith("List<") &&
+                            currentStandaloneImplSelfSynType?.let(::unwrapSynType) is SynType.Array &&
+                            ((item.sig.inputs.firstOrNull() as? FnArg.Receiver)?.kind as? ReceiverKind.Reference)?.mutability != null ->
+                            "Mutable$selfTypeName"
+                        else -> null
+                    },
             ) ?: return@withFunctionRenderScope ""
         val sigHeader = sigParts.header
         val sb = StringBuilder()

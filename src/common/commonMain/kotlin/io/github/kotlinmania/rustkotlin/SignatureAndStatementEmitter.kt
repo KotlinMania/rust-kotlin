@@ -153,6 +153,14 @@ internal fun collectDisambiguatedAssocTypesFromBounds(
                         occurrences += ownerTp to assoc
                     }
                 }
+                val constraintAngle = lastSeg.arguments as? PathArguments.AngleBracketed
+                if (constraintAngle != null) {
+                    for (ga in constraintAngle.args.toList()) {
+                        if (ga is GenericArgument.ConstraintArg) {
+                            inspectBounds(null, ga.constraint.bounds.toList())
+                        }
+                    }
+                }
             }
         }
     }
@@ -4827,6 +4835,17 @@ private fun KotlinJ2KEmitter.collectNominalBoundLiftedAssocNames(
                     if (trKt !in headerContext.crateNonNominalOnlyTraits && trKt !in suppressedForOwner) {
                         for (assoc in lookupTraitDefaultlessAssocTypes(trKt, b.path)) {
                             add(ownerTpKt?.let { currentAssocParamNameByOwner[it to assoc] } ?: assoc)
+                        }
+                    }
+                    val constraintAngle =
+                        b.path.segments
+                            .last()
+                            ?.arguments as? PathArguments.AngleBracketed
+                    if (constraintAngle != null) {
+                        for (ga in constraintAngle.args.toList()) {
+                            if (ga is GenericArgument.ConstraintArg) {
+                                addFromBounds(null, ga.constraint.bounds.toList())
+                            }
                         }
                     }
                 }
