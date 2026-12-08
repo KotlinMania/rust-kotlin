@@ -2388,7 +2388,34 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         ) {
             val cbClosure = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0]) as? Expr.Closure
             if (cbClosure != null && cbClosure.inputs.size == 2) {
-                val renderedCb = args[0].trim()
+                val elemTy =
+                    ctx.localOrInferredRecvTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.takeIf { it.simpleName in setOf("MutableList", "List") && it.typeArgs.size == 1 }
+                        ?.typeArgs
+                        ?.first()
+                        ?.trim()
+                val renderedCb =
+                    if (!elemTy.isNullOrEmpty()) {
+                        val cbInputs = cbClosure.inputs.toList()
+                        val p0Raw = emitter.extractRawParamIdent(cbInputs[0])
+                        val p1Raw = emitter.extractRawParamIdent(cbInputs[1])
+                        if (p0Raw != null && p1Raw != null) {
+                            emitter.withComprehensionTypedScope {
+                                val extra = linkedMapOf<String, String>()
+                                if (p0Raw != "_") extra[rustValueIdentToKotlin(p0Raw)] = elemTy
+                                if (p1Raw != "_") extra[rustValueIdentToKotlin(p1Raw)] = elemTy
+                                emitter.currentTypedLocals = emitter.currentTypedLocals + extra
+                                emitter.renderExpr(cbClosure, ctx.indent, ctx.selfTypeName).trim()
+                            }
+                        } else {
+                            args[0].trim()
+                        }
+                    } else {
+                        args[0].trim()
+                    }
                 if (renderedCb.startsWith("{") && renderedCb.endsWith("}") && "->" in renderedCb) {
                     val arrowIdx = renderedCb.indexOf("->")
                     val paramsHead = renderedCb.substring(1, arrowIdx).trim()
@@ -2869,13 +2896,35 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
         asTypedInitializer: Boolean,
     ): String {
         val emitter = ctx.emitter
-        val optionElemKind = ctx.inferredRecvTy?.let(emitter::resolveNumericKind) ?: return preRendered
-        if (asTypedInitializer) {
-            return emitter.renderTypedNumericInitializer(argExpr, optionElemKind, ctx.indent, ctx.selfTypeName)
+        val optionElemTy =
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+        val optionElemKind = optionElemTy?.let(emitter::resolveNumericKind)
+        if (optionElemKind != null) {
+            if (asTypedInitializer) {
+                return emitter.renderTypedNumericInitializer(argExpr, optionElemKind, ctx.indent, ctx.selfTypeName)
+            }
+            return emitter.withExpectedTargetAndKind(emitter.currentExpectedParseTargetType, optionElemKind) {
+                emitter.renderExpr(argExpr, ctx.indent, ctx.selfTypeName)
+            }
         }
-        return emitter.withExpectedTargetAndKind(emitter.currentExpectedParseTargetType, optionElemKind) {
-            emitter.renderExpr(argExpr, ctx.indent, ctx.selfTypeName)
+        if (optionElemTy != null &&
+            '<' in optionElemTy &&
+            (ctx.rawMethod == "get_or_insert_with" || ctx.rawMethod == "unwrap_or_else" || ctx.rawMethod == "or_else")
+        ) {
+            val prevDepth = emitter.callArgumentNestingDepth
+            emitter.callArgumentNestingDepth = prevDepth + 1
+            return try {
+                emitter.withExpectedTargetAndKind(optionElemTy, null) {
+                    emitter.renderExpr(argExpr, ctx.indent, ctx.selfTypeName)
+                }
+            } finally {
+                emitter.callArgumentNestingDepth = prevDepth
+            }
         }
+        return preRendered
     }
 }
 

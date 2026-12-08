@@ -902,7 +902,26 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             when (classifyDerefPlaceKind(inner, selfTypeName, includeRefCellGuard = true)) {
                 DerefPlaceKind.RAW_POINTER -> {
                     val pointeeLayout = resolveRawPointerPointeeLayout(inner, selfTypeName)
-                    return "($pointeeLayout).readNative((${renderExpr(inner, indent, selfTypeName)}).rawAddress)"
+                    val ptrRendered = renderExpr(inner, indent, selfTypeName)
+                    if (!headerContext.rawAbiMode &&
+                        pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
+                        pointeeLayout.endsWith(">()")
+                    ) {
+                        val pointeeTy =
+                            pointeeLayout
+                                .removePrefix("UnresolvedTypeLayout<")
+                                .removeSuffix(">()")
+                                .trim()
+                        if (pointeeTy.isNotEmpty() &&
+                            pointeeTy !in setOf("*", "Any", "Any?", "Unit", "Nothing") &&
+                            resolveNumericKind(pointeeTy) == null
+                        ) {
+                            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                            return "rustDerefPtr<$pointeeTy>($ptrRendered)"
+                        }
+                    }
+                    return "($pointeeLayout).readNative(($ptrRendered).rawAddress)"
                 }
                 DerefPlaceKind.MUTABLE_REFERENCE -> return "(${renderExpr(inner, indent, selfTypeName)}).read()"
                 DerefPlaceKind.MUTABLE_PLACE -> return "(${renderExpr(inner, indent, selfTypeName)}).get()"
@@ -1163,8 +1182,16 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             when {
                 mutableReferencePointeeType(sourceType) != null -> "($source).reborrow()"
                 rawPointerPointeeType(sourceType) != null -> {
-                    val pointeeTy = rawPointerPointeeType(sourceType)!!.trim()
                     val pointeeLayout = resolveRawPointerPointeeLayout(deref.expr, selfTypeName)
+                    val layoutPointeeTy =
+                        if (pointeeLayout.startsWith("UnresolvedTypeLayout<") && pointeeLayout.endsWith(">()")) {
+                            pointeeLayout.removePrefix("UnresolvedTypeLayout<").removeSuffix(">()").trim()
+                        } else {
+                            null
+                        }
+                    val pointeeTy =
+                        layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                            ?: rawPointerPointeeType(sourceType)!!.trim()
                     val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
                     if (!expectsMutRef &&

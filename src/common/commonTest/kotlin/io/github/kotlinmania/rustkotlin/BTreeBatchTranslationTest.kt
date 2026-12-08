@@ -2358,4 +2358,58 @@ class BTreeBatchTranslationTest {
         assertContains(sortKt, "inputs.sortWith(Comparator { a, b -> (")
         assertContains(sortKt, ").toInt() })")
     }
+
+    @Test
+    fun wave19MemReplaceInPlaceGetOrInsertWithTargetShadowedTuplePtrDerefAndMutArraySortByLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val mapKt =
+            renderSingleKotlinFile(
+                """
+                use core::mem;
+                pub struct NodeRef<K, V>(K, V);
+                impl<K, V> NodeRef<K, V> {
+                    pub fn new() -> Self { loop {} }
+                }
+                pub struct Holder<K, V> {
+                    root: Option<NodeRef<K, V>>,
+                    length: usize,
+                }
+                impl<K, V> Holder<K, V> {
+                    pub fn clear(&mut self) {
+                        let _ = Holder {
+                            root: mem::replace(&mut self.root, None),
+                            length: mem::replace(&mut self.length, 0),
+                        };
+                    }
+                    pub fn ensure_root(&mut self) -> &mut NodeRef<K, V> {
+                        self.root.get_or_insert_with(|| NodeRef::new())
+                    }
+                }
+                pub fn from_array<K, V, const N: usize>(mut arr: [(K, V); N]) -> usize {
+                    arr.sort_by(|a, b| a.0.cmp(&b.0));
+                    arr.len()
+                }
+                pub fn shadow_tuple_ptr<K, V>(pair: (&mut K, &mut V)) -> (&mut K, &mut V) {
+                    let (k, v) = pair;
+                    let (k, v) = (k as *mut _, v as *mut _);
+                    unsafe { (&mut *k, &mut *v) }
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(mapKt, "(this.length).also { this.length = 0 }")
+        assertContains(mapKt, "(this.root).also { this.root = null }")
+        assertContains(mapKt, "NodeRef.new<K, V>()")
+        assertContains(mapKt, "val arr1 = arr.toMutableList()")
+        assertContains(mapKt, "arr1.sortWith(Comparator { a, b -> (kmCompareValues(a.first, b.first)")
+        assertContains(mapKt, "rustDerefPtr<K>(k1)")
+        assertContains(mapKt, "rustDerefPtr<V>(v1)")
+    }
 }

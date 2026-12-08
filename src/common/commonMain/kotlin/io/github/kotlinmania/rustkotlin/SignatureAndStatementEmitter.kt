@@ -6112,6 +6112,20 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                         if (ktName in currentNullableLocals) currentNullableLocals = currentNullableLocals + shadowKt
                     }
                     shadows += "${innerIndent}var $shadowKt = $ktName"
+                } else if (unwrapSynType(arg.patType.ty) is SynType.Array) {
+                    val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
+                    val curTy = currentTypedLocals[ktName]?.trim()
+                    if (curTy != null && curTy.startsWith("List<") && blockCallsInPlaceSliceMutator(block, rawParam)) {
+                        val shadowKt =
+                            if (headerContext.isBatchCrateOutput) {
+                                bindScopedValueIdent(rawParam, arg.patType.pat.span(), mutable = false, baseKotlinName = ktName)
+                            } else {
+                                ktName
+                            }
+                        currentTypedLocals = currentTypedLocals + (shadowKt to "MutableList<${curTy.removePrefix("List<")}")
+                        currentMutableListLocals = currentMutableListLocals + shadowKt
+                        shadows += "${innerIndent}val $shadowKt = $ktName.toMutableList()"
+                    }
                 }
             } else if (rawParam == null) {
                 appendDestructuredParamLines(
@@ -6132,6 +6146,26 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
 
 internal fun KotlinJ2KEmitter.blockReassignsIdent(block: Block, targetRawIdent: String): Boolean =
     IdentReassignmentScanner(this, targetRawIdent).also { it.visitBlock(block) }.mutated
+
+private val IN_PLACE_SLICE_MUTATOR_METHODS =
+    setOf("sort_by", "sort", "sort_unstable", "sort_unstable_by", "sort_by_key", "sort_unstable_by_key", "reverse", "swap", "rotate_left", "rotate_right")
+
+private fun KotlinJ2KEmitter.blockCallsInPlaceSliceMutator(block: Block, targetRawIdent: String): Boolean {
+    var found = false
+    object : Visit() {
+        override fun visitExprMethodCall(e: Expr.MethodCall) {
+            if (found) return
+            if (e.method.cleanIdent() in IN_PLACE_SLICE_MUTATOR_METHODS &&
+                singlePlainPathCleanIdent(e.receiver) == targetRawIdent
+            ) {
+                found = true
+                return
+            }
+            super.visitExprMethodCall(e)
+        }
+    }.visitBlock(block)
+    return found
+}
 
 internal fun KotlinJ2KEmitter.exprMentionsControlFlowConstructor(expr: Expr): Boolean {
     var found = false

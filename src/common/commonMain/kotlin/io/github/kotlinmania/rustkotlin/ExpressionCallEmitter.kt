@@ -3385,6 +3385,61 @@ private object MemTakeCallRule : CalleeDispatchRule() {
     }
 }
 
+private object MemReplaceCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        if (ctx.nonUnitArgs.size != 2) return null
+        val emitter = ctx.emitter
+        val segs =
+            ctx.plainFuncPath
+                ?.takeIf { it.qself == null }
+                ?.path
+                ?.segments
+                ?.toList()
+                .orEmpty()
+        if (segs.lastOrNull()?.cleanIdent() != "replace") return null
+        val importedPkg = emitter.importedSimpleNameToPkg["replace"]
+        val resolvedBinding = emitter.scopeBuilder.resolveModuleBinding("replace")?.importedPath
+        val isMemReplace =
+            (segs.size >= 2 && segs[segs.lastIndex - 1].cleanIdent() == "mem") ||
+                (
+                    segs.size == 1 &&
+                        ctx.calleeBase == "replace" &&
+                        (
+                            importedPkg?.let { it.endsWith(".core.mem") || it.endsWith(".mem") || it == "mem" } == true ||
+                                resolvedBinding?.let { it.endsWith(".mem.replace") || it == "mem.replace" } == true ||
+                                emitter.extraTypePathImports.any { it.endsWith(".core.mem.replace") || it.endsWith(".mem.replace") } ||
+                                emitter.headerContext.packageName?.endsWith(".core.mem") == true
+                        )
+                )
+        if (!isMemReplace) return null
+        val rawArg0 = ctx.nonUnitArgs[0]
+        val mutRefTarget =
+            (emitter.unwrapParenOrGroupExpr(rawArg0) as? Expr.Reference)
+                ?.takeIf { it.mutability != null }
+                ?.expr
+                ?.let(emitter::unwrapParenOrGroupExpr)
+                ?: return null
+        val isSimpleAssignablePlace =
+            mutRefTarget is Expr.Path ||
+                (
+                    mutRefTarget is Expr.Field &&
+                        emitter.unwrapParenOrGroupExpr(mutRefTarget.base).let { b ->
+                            b is Expr.Path || b is Expr.Field
+                        }
+                )
+        if (!isSimpleAssignablePlace) return null
+        val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
+        if (renderedPlace.startsWith("RustMutableReference(")) return null
+        val placeTy = emitter.inferExprRenderedType(mutRefTarget, ctx.selfTypeName)?.trim()
+        val placeKind = placeTy?.removeSuffix("?")?.trim()?.let(emitter::resolveNumericKind)
+        val renderedNewVal =
+            emitter.withExpectedTargetAndKind(placeTy ?: emitter.currentExpectedParseTargetType, placeKind) {
+                emitter.renderExpr(ctx.nonUnitArgs[1], ctx.indent, ctx.selfTypeName)
+            }
+        return "($renderedPlace).also { $renderedPlace = $renderedNewVal }"
+    }
+}
+
 private object YamlCalleePatternDispatchRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? =
         tryRenderDeclarativeCalleeRules(
@@ -3862,6 +3917,7 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
         MemTakeCallRule,
+        MemReplaceCallRule,
         TransparentBoxNewCallRule,
         RustManuallyDropCallRule,
         YamlCalleePatternDispatchRule,

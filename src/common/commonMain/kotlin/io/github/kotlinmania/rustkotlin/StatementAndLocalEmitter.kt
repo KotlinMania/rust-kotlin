@@ -1487,6 +1487,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     inferredLocalNumKind: NumericKind? = null,
     pat: Pat? = null,
     preInferredInitType: String? = null,
+    preBindTupleElemSynTypes: List<SynType?> = emptyList(),
 ) {
     if (patText.startsWith("(")) {
         fun isConcreteTupleElemType(ty: String?): Boolean =
@@ -1515,7 +1516,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 val elemExpr = initElems[idx]
                 val elemTy = inferExprRenderedType(elemExpr, selfTypeName) ?: inferExprNumericKind(elemExpr, selfTypeName)?.let(this::numericKindToPureTypeName)
                 if (isConcreteTupleElemType(elemTy)) currentTypedLocals = currentTypedLocals + (ktName to elemTy!!)
-                sourceInitializerType(elemExpr)?.let { synTy ->
+                (preBindTupleElemSynTypes.getOrNull(idx) ?: sourceInitializerType(elemExpr))?.let { synTy ->
                     currentSourceParameterTypes = currentSourceParameterTypes + (ktName to synTy)
                 }
             }
@@ -2486,6 +2487,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             }
         }
     val preBindInitType = if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
+    val preBindTupleElemSynTypes =
+        if (diverge == null && unwrapTransparentPat(pat) is Pat.Tuple) {
+            (unwrapParenOrGroupExpr(initExpr) as? Expr.Tuple)
+                ?.elems
+                ?.toList()
+                ?.map { sourceInitializerType(it) }
+                .orEmpty()
+        } else {
+            emptyList()
+        }
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
     var inferredMapInitType: String? = null
@@ -2615,7 +2626,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     currentAddressableLocals = currentAddressableLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
-    recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else inferredMapInitType ?: preBindInitType)
+    recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else inferredMapInitType ?: preBindInitType, preBindTupleElemSynTypes = preBindTupleElemSynTypes)
     recordLocalClosureParamSynTypes(patText, initExpr)
     if (!patText.startsWith("(")) {
         val isStdVecRhs =

@@ -1343,21 +1343,31 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
                                         emptyMap()
                                     }
                                 val unwrappedOwnerAssoc = unwrapSynType(ownerAssocSyn)
-                                val resolvedDirectProjected =
-                                    if (formalToActualRendered.isNotEmpty() &&
-                                        unwrappedOwnerAssoc is SynType.Path &&
-                                        unwrappedOwnerAssoc.qself == null &&
-                                        unwrappedOwnerAssoc.path.segments.size == 2
-                                    ) {
+                                val projectedOwnerAndAssoc: Pair<String, String>? =
+                                    if (formalToActualRendered.isNotEmpty() && unwrappedOwnerAssoc is SynType.Path) {
+                                        val qself = unwrappedOwnerAssoc.qself
                                         val assocSegs = unwrappedOwnerAssoc.path.segments.toList()
-                                        val actualOwnerRendered = formalToActualRendered[assocSegs[0].cleanIdent()]?.trim()
-                                        val projAssocKt = rustTypeIdentToKotlin(assocSegs[1].cleanIdent())
+                                        when {
+                                            qself == null && assocSegs.size == 2 ->
+                                                assocSegs[0].cleanIdent() to assocSegs[1].cleanIdent()
+                                            qself != null && assocSegs.isNotEmpty() ->
+                                                singleUnqualifiedPathIdent(unwrapSynType(qself.ty))?.let { it to assocSegs.last().cleanIdent() }
+                                            else -> null
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                val resolvedDirectProjected =
+                                    if (projectedOwnerAndAssoc != null) {
+                                        val (rawFormalOwner, rawProjAssoc) = projectedOwnerAndAssoc
+                                        val actualOwnerRendered = formalToActualRendered[rawFormalOwner]?.trim()
+                                        val projAssocKt = rustTypeIdentToKotlin(rawProjAssoc)
                                         if (actualOwnerRendered != null && actualOwnerRendered.isNotEmpty()) {
                                             val projOwnerHead = actualOwnerRendered.headKotlinTypePath().simpleKotlinTypeName()
                                             if (projOwnerHead !in emitter.activeTypeParamNames) {
                                                 val fromSourceAssoc =
                                                     renderedKotlinTypeToSynType(actualOwnerRendered)
-                                                        ?.let { emitter.sourceAssociatedBinding(it, assocSegs[1].cleanIdent()) }
+                                                        ?.let { emitter.sourceAssociatedBinding(it, rawProjAssoc) }
                                                         ?.let { emitter.renderType(it, ctx.selfTypeName) }
                                                 fromSourceAssoc ?: run {
                                                     val target =
