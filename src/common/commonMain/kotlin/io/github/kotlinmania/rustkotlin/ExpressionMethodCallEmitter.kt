@@ -2529,6 +2529,17 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     "($receiver ?: $initExpr)"
                 }
             }
+            rawMethod == "insert" && args.size == 1 -> {
+                val initExpr = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = true)
+                val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
+                val isAssignableRecv = unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field
+                if (isAssignableRecv) {
+                    "($initExpr).also { $receiver = it }"
+                } else {
+                    initExpr
+                }
+            }
+            rawMethod == "as_mut" && args.isEmpty() -> receiver
             rawMethod == "get_or_insert" && args.size == 1 -> {
                 val initExpr = renderWithOptionElemKind(ctx, ctx.allMethodArgs[0], args[0], asTypedInitializer = true)
                 val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
@@ -2579,7 +2590,18 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
         val isEager = ctx.rawMethod == "ok_or" && !emitter.isSideEffectFreeExpr(arg0Expr)
         val res = emitter.sourceResultName()
         val expectedRes = rustResultTypeArguments(emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
-        val okTy = ctx.inferredRecvTy?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" } ?: expectedRes?.first
+        val rawOkTy = ctx.inferredRecvTy?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" }
+        val okTy =
+            when {
+                rawOkTy != null &&
+                    '<' !in rawOkTy &&
+                    expectedRes?.first != null &&
+                    '<' in expectedRes.first &&
+                    expectedRes.first.headKotlinTypePath().simpleKotlinTypeName() == rawOkTy.headKotlinTypePath().simpleKotlinTypeName() ->
+                    expectedRes.first
+                rawOkTy != null -> rawOkTy
+                else -> expectedRes?.first
+            }
         val rawErrArg =
             if (ctx.rawMethod == "ok_or_else") {
                 (emitter.unwrapParenOrGroupExpr(arg0Expr) as? Expr.Closure)?.body ?: arg0Expr
@@ -2587,9 +2609,18 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                 arg0Expr
             }
         val inferredErr = emitter.inferExprRenderedType(rawErrArg, ctx.selfTypeName)?.trim()
+        val rawErrTy = inferredErr?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" }
         val errTy =
-            inferredErr?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" }
-                ?: expectedRes?.second
+            when {
+                rawErrTy != null &&
+                    '<' !in rawErrTy &&
+                    expectedRes?.second != null &&
+                    '<' in expectedRes.second &&
+                    expectedRes.second.headKotlinTypePath().simpleKotlinTypeName() == rawErrTy.headKotlinTypePath().simpleKotlinTypeName() ->
+                    expectedRes.second
+                rawErrTy != null -> rawErrTy
+                else -> expectedRes?.second
+            }
         val resSuffix = buildExplicitResultTypeArgsSuffix(okTy, errTy)
         return ctx.renderOptionEagerEvaluation(
             isEager = isEager,
@@ -2947,15 +2978,17 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             ?.map { it.type }
             .orEmpty()
     val methodWitnessTarget =
-        emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
-            ?: inferredRecvOwnerSimple
-                ?.takeIf { it in emitter.activeTypeParamNames }
-                ?.let { tp ->
-                    emitter.currentTypeParamTraitBounds[tp].orEmpty().firstNotNullOfOrNull { tr ->
-                        emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
-                            ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
-                    }
+        if (inferredRecvOwnerSimple != null && inferredRecvOwnerSimple in emitter.activeTypeParamNames) {
+            emitter.currentTypeParamTraitBounds[inferredRecvOwnerSimple].orEmpty().firstNotNullOfOrNull { tr ->
+                emitter.sameFileUniqueMethodWitnessTarget(tr, rawMethod)
+                    ?: emitter.crossFileTraitMethodWitnessTarget(tr, rawMethod)
+            } ?: emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
+        } else {
+            emitter.sameFileUniqueMethodWitnessTarget(inferredRecvOwnerSimple, rawMethod)
+                ?: inferredRecvOwnerSimple?.takeIf { it == "ControlFlow" || rawMethod == "into_try" }?.let { owner ->
+                    CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, owner, rawMethod)
                 }
+        }
     val methodLiftingSpec =
         inferredRecvOwnerSimple?.let { emitter.resolveFnGenericLiftingSpec("$it.$method", selfTypeName) }
     val inferredNoTurbofishMethodTypeArgs: List<Pair<String, SynType>> =
@@ -3013,16 +3046,45 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         }
     val forwardedMethodWitnessArgs =
         rawForwardedMethodWitnessArgs.ifEmpty {
-            if (rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2) {
-                val retTp =
-                    (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
-                        ?.removeSuffix("?")
-                        ?.trim()
-                val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
-                val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
-                if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
-            } else {
-                emptyList()
+            when {
+                rawMethod in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") && allMethodArgs.size == 2 -> {
+                    val foldArgRet =
+                        emitter
+                            .inferExprRenderedType(allMethodArgs[1], selfTypeName)
+                            ?.trim()
+                            ?.takeIf { "->" in it }
+                            ?.substringAfterLast("->")
+                            ?.trim()
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    val retTp =
+                        foldArgRet
+                            ?: (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                    if (retTp?.headKotlinTypePath() == "ControlFlow") {
+                        listOf("{ wArg0 -> ControlFlow.fromOutput(wArg0) }", "{ wArg0 -> ControlFlow.fromResidual(wArg0) }")
+                    } else {
+                        val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                        val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+                        if (fromOut != null && fromRes != null) listOf(fromOut, fromRes) else emptyList()
+                    }
+                }
+                rawMethod == "into_try" && allMethodArgs.isEmpty() -> {
+                    val retTp =
+                        (methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                    val fromOut =
+                        retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                            ?: emitter.currentTypeParamWitnessCalls.entries
+                                .filter { it.key.second == "from_output" }
+                                .map { it.value }
+                                .distinct()
+                                .singleOrNull()
+                    if (fromOut != null) listOf(fromOut) else emptyList()
+                }
+                else -> emptyList()
             }
         }
     val valueArgs =
@@ -4045,7 +4107,7 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val isEligibleRecv =
-        (recvBase != null && recvBase in activeTypeParamNames && currentTypeParamWitnessCalls.none { it.key.first == recvBase }) ||
+        (recvBase != null && recvBase in activeTypeParamNames && currentTypeParamWitnessCalls[recvBase to rawMethod] == null) ||
             cleanRecvTy in KOTLIN_BUILTIN_CMP_TYPES ||
             (allowWhenRecvUninferred && cleanRecvTy == null)
     if (!isEligibleRecv) return null

@@ -1588,8 +1588,23 @@ private class CrossModulePathTargetResolver(
                 return null
             }
         }
-        if (!inTypePosition && rawSegStrings.size == 2 && !isKnownExternalCrateRoot(firstRaw)) {
-            return null
+        if (rawSegStrings.size == 2 && !isKnownExternalCrateRoot(firstRaw)) {
+            if (!inTypePosition) return null
+            val nsPrefix = emitter.currentNamespacePrefix()
+            val leafKt = mapImportLeafIdent(rawSegStrings[1], forceTypeLeaf = true)
+            val firstModKt = rustModuleIdentToKotlin(firstRaw)
+            val inlineSubpkgs =
+                headerContext.crateFlattenedInlineModules.entries
+                    .filter { (k, _) -> k == firstModKt || k.endsWith(".$firstModKt") }
+                    .map { it.value }
+                    .toSet()
+            val symSubpkgs = headerContext.crateSymbolSubpackages[leafKt].orEmpty()
+            val matchedSubpkg =
+                emitter.resolveBestSubpackageAmong(symSubpkgs.filter { it in inlineSubpkgs })
+                    ?: emitter.resolveBestSubpackageAmong(symSubpkgs).takeIf { inlineSubpkgs.isNotEmpty() }
+            if (nsPrefix != null && matchedSubpkg != null) {
+                return qualifyInCrate(nsPrefix, matchedSubpkg, leafKt) to emptyList()
+            }
         }
         val midSegs = rawSegStrings.drop(1).dropLast(1)
         if (midSegs.all { it.removePrefix("r#").firstOrNull()?.isLowerCase() == true }) {

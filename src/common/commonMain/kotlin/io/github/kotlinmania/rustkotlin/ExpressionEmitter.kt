@@ -681,7 +681,13 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.TryBlock -> {
             val innerBlock = renderBlockAsExpression(expr.block, indent, selfTypeName)
             val retTp = currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()
-            val fromOutputWitness = retTp?.let { currentTypeParamWitnessCalls[it to "from_output"] }
+            val fromOutputWitness =
+                retTp?.let { currentTypeParamWitnessCalls[it to "from_output"] }
+                    ?: currentTypeParamWitnessCalls.entries
+                        .filter { it.key.second == "from_output" }
+                        .map { it.value }
+                        .distinct()
+                        .singleOrNull()
             if (fromOutputWitness != null) "$fromOutputWitness($innerBlock)" else innerBlock
         }
         is Expr.Yield -> {
@@ -1220,15 +1226,30 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         val rawInputCount = expr.inputs.toList().size
         val params =
             expr.inputs.toList().mapIndexedNotNull { idx, pat ->
+                val mutIdentPat = unwrapTransparentPat(pat) as? Pat.Ident
+                val rawMutIdent =
+                    mutIdentPat
+                        ?.takeIf { it.mutability != null && it.subpat == null }
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                        ?.takeIf { it != "_" }
                 val renderedParam =
-                    renderClosureParam(
-                        pat = pat,
-                        idx = idx,
-                        selfTypeName = selfTypeName,
-                        nestedTuple = false,
-                        hoistedDestructurings = hoistedDestructurings,
-                        allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
-                    ).let { if (it.isEmpty() && rawInputCount > 1) "_" else it }
+                    if (rawMutIdent != null && exprReassignsIdent(expr.body, rawMutIdent)) {
+                        val ktLocal = bindScopedValueIdent(rawMutIdent, mutIdentPat.ident.span(), mutable = true)
+                        val initParam = "${ktLocal}Init"
+                        hoistedDestructurings += "var $ktLocal = $initParam"
+                        initParam
+                    } else {
+                        renderClosureParam(
+                            pat = pat,
+                            idx = idx,
+                            selfTypeName = selfTypeName,
+                            nestedTuple = false,
+                            hoistedDestructurings = hoistedDestructurings,
+                            allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
+                        )
+                    }.let { if (it.isEmpty() && rawInputCount > 1) "_" else it }
                         .takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
                 if (prevTupleElemType != null && pat is Pat.Tuple) {
                     val boundNames =

@@ -887,4 +887,140 @@ class BTreeBatchTranslationTest {
         assertContains(btreeWave6Kt, "NodeRef.newLeaf<K, V, A>(a)")
         assertContains(btreeWave6Kt, "lateinit var openNode: NodeRef<K, V>")
     }
+
+    @Test
+    fun wave7TryFoldControlFlowIntersperseClosureMutOptionInsertAsMutAndVariantStarProjectionLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val iterRs =
+            """
+            pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+            impl<B, C> ControlFlow<B, C> {
+                pub fn from_output(c: C) -> Self { ControlFlow::Continue(c) }
+                pub fn from_residual(b: ControlFlow<B, !>) -> Self { loop {} }
+                pub fn from_try<R: Try<Output = C>>(r: R) -> ControlFlow<R, C> {
+                    match R::branch(r) {
+                        ControlFlow::Continue(c) => ControlFlow::Continue(c),
+                        ControlFlow::Break(b) => ControlFlow::Break(R::from_residual(b)),
+                    }
+                }
+                pub fn into_try<R: Try<Output = C>>(self) -> R { loop {} }
+            }
+            pub trait Clone { fn clone(&self) -> Self; }
+            pub trait Try {
+                type Output;
+                type Residual;
+                fn from_output(output: Self::Output) -> Self;
+                fn from_residual(residual: Self::Residual) -> Self;
+                fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+            }
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> R,
+                    R: Try<Output = B>,
+                {
+                    R::from_output(init)
+                }
+                fn fold<B, F>(self, init: B, _f: F) -> B
+                where
+                    Self: Sized,
+                    F: FnMut(B, Self::Item) -> B,
+                {
+                    init
+                }
+            }
+            pub struct TakeWhile<I, P> { iter: I, flag: bool, predicate: P }
+            impl<I: Iterator, P: FnMut(&I::Item) -> bool> Iterator for TakeWhile<I, P> {
+                type Item = I::Item;
+                fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+                fn try_fold<Acc, Fold, R>(&mut self, init: Acc, fold: Fold) -> R
+                where
+                    Self: Sized,
+                    Fold: FnMut(Acc, Self::Item) -> R,
+                    R: Try<Output = Acc>,
+                {
+                    fn check<'a, T, Acc, R: Try<Output = Acc>>(
+                        flag: &'a mut bool,
+                        p: &'a mut impl FnMut(&T) -> bool,
+                        mut fold: impl FnMut(Acc, T) -> R + 'a,
+                    ) -> impl FnMut(Acc, T) -> ControlFlow<R, Acc> + 'a {
+                        move |acc, x| {
+                            if p(&x) {
+                                ControlFlow::from_try(fold(acc, x))
+                            } else {
+                                *flag = true;
+                                ControlFlow::Break(try { acc })
+                            }
+                        }
+                    }
+                    if self.flag {
+                        try { init }
+                    } else {
+                        let flag = &mut self.flag;
+                        let p = &mut self.predicate;
+                        self.iter.try_fold(init, check(flag, p, fold)).into_try()
+                    }
+                }
+            }
+            pub struct IntersperseWith<I: Iterator, G> { iter: I, separator: G }
+            impl<I: Iterator, G: FnMut() -> I::Item> IntersperseWith<I, G> {
+                pub fn new(iter: I, separator: G) -> Self {
+                    Self { iter, separator }
+                }
+            }
+            pub fn accum_fold<I: Iterator, B, F: FnMut(B, I::Item) -> B>(mut iter: I, init: B, mut f: F) -> B {
+                iter.fold(init, |mut accum, x| {
+                    accum = f(accum, x);
+                    accum
+                })
+            }
+            """.trimIndent()
+        val iterKt =
+            renderSingleKotlinFile(
+                iterRs,
+                FileHeaderContext(
+                    packageName = "$coreNs.adapters",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(iterKt, "branchRFn: (R) -> ControlFlow<Residual, C>")
+        assertContains(iterKt, "ControlFlow.Break(fromOutputRFn(acc))")
+        assertContains(iterKt, "ControlFlow.fromOutput(wArg0)")
+        assertContains(iterKt, "ControlFlow.fromResidual(wArg0)")
+        assertContains(iterKt, ".intoTry(fromOutputRFn)")
+        assertContains(iterKt, "): IntersperseWith<I, () -> Item, Item>")
+        assertContains(iterKt, "var accum = accumInit")
+
+        val optAndMatchRs =
+            """
+            pub enum ForceResult<L, I> { Leaf(L), Internal(I) }
+            pub struct Node { pub x: i32 }
+            pub struct Map { pub root: Option<Node> }
+            pub fn init_and_unwrap(map: &mut Map) -> &mut Node {
+                let _ = map.root.insert(Node { x: 1 });
+                map.root.as_mut().unwrap()
+            }
+            pub fn pair_match(a: ForceResult<i32, i32>, b: ForceResult<i32, i32>) -> i32 {
+                match (a, b) {
+                    (ForceResult::Internal(x), ForceResult::Internal(y)) => x + y,
+                    _ => 0,
+                }
+            }
+            """.trimIndent()
+        val optKt =
+            renderSingleKotlinFile(
+                optAndMatchRs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs)),
+            ).text
+        assertContains(optKt, ".also { map.root = it }")
+        assertContains(optKt, "map.root!!")
+        assertContains(optKt, "is ForceResult.Internal<*, *>")
+    }
 }

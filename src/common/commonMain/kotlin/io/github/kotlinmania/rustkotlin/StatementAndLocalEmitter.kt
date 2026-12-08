@@ -2753,7 +2753,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
         singleTupleVariantLetElseType != null && divergeBody != null -> {
             val tryVar = scopeBuilder.bindLocal("_try", "tryVariant", initExpr.span()).kotlinName
-            val checkTy = starProjectedVariantIsType(singleTupleVariantLetElseType)
+            val checkTy = starProjectedVariantIsType(singleTupleVariantLetElseType, bareForWhenBranch = true)
             val valueAccess =
                 if ("<*" in checkTy) {
                     val expectedArity = lookupEnumVariantTypeArity(singleTupleVariantLetElseType)

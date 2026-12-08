@@ -2369,7 +2369,9 @@ private class TypeParamWitnessAnalyzer(
                 }
 
                 override fun visitExprTryBlock(e: Expr.TryBlock) {
-                    val retTp = tryReturnTypeParam
+                    val retTp =
+                        tryReturnTypeParam
+                            ?: orderedTypeParams.singleOrNull { tp -> "Try" in boundsByTp[tp].orEmpty() }
                     if (retTp != null) {
                         discovered.getOrPut(retTp to "from_output") { retTp }
                     }
@@ -2377,7 +2379,9 @@ private class TypeParamWitnessAnalyzer(
                 }
 
                 override fun visitExprTry(e: Expr.Try) {
-                    val retTp = tryReturnTypeParam
+                    val retTp =
+                        tryReturnTypeParam
+                            ?: orderedTypeParams.singleOrNull { tp -> "Try" in boundsByTp[tp].orEmpty() }
                     if (retTp != null) {
                         discovered.getOrPut(retTp to "from_residual") { retTp }
                     }
@@ -2792,6 +2796,17 @@ private class TypeParamWitnessAnalyzer(
                             ?: "Residual".takeIf { it in orderedTypeParams }
                             ?: "Any?"
                     "($resTy) -> $actualTp"
+                }
+                rawMethod == "branch" && "Try" in boundsByTp[actualTp].orEmpty() -> {
+                    val outTy =
+                        assocBindingsByTp[actualTp]?.get("Output")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Output".takeIf { it in orderedTypeParams }
+                            ?: "Any?"
+                    val resTy =
+                        assocBindingsByTp[actualTp]?.get("Residual")?.let { emitter.renderType(it, selfTypeName = actualTp) }
+                            ?: "Residual".takeIf { it in orderedTypeParams }
+                            ?: "Any?"
+                    "($actualTp) -> ControlFlow<$resTy, $outTy>"
                 }
                 else ->
                     traitSigPair?.first
@@ -3672,15 +3687,25 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             for (i in 0 until minOf(ownerTypeParams.size, effectiveRecvTypeArgs.size)) {
                 val rawArg = effectiveRecvTypeArgs[i].trim()
                 val rawArgHead = rawArg.headKotlinTypePath().simpleKotlinTypeName()
+                val selfFallbackArg = selfFallbackTypeArgs.getOrNull(i)?.trim().orEmpty()
                 val isUnsubstitutedFormal =
                     rawArgHead == ownerTypeParams[i] &&
                         rawArgHead !in activeTypeParamNames &&
-                        rawArgHead !in inspector.declaredTypeNames &&
-                        rawArgHead !in headerContext.crateSymbolSubpackages &&
-                        rawArgHead !in importedSimpleNameToPkg
+                        (
+                            (
+                                selfFallbackArg.isNotEmpty() &&
+                                    selfFallbackArg != rawArg &&
+                                    selfFallbackArg != "*"
+                            ) ||
+                                (
+                                    rawArgHead !in inspector.declaredTypeNames &&
+                                        rawArgHead !in headerContext.crateSymbolSubpackages &&
+                                        rawArgHead !in importedSimpleNameToPkg
+                                )
+                        )
                 val arg =
                     if (isUnsubstitutedFormal) {
-                        selfFallbackTypeArgs.getOrNull(i)?.trim().orEmpty()
+                        selfFallbackArg
                     } else {
                         rawArg
                     }
@@ -3800,15 +3825,36 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
             }
         val mappedRaw = (targetArgSyn?.let(::unwrapSynType) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
         val hasNeverShortCircuitWrapArg =
-            ws.rawMethodName in setOf("from_output", "from_residual") &&
+            ws.rawMethodName in setOf("from_output", "from_residual", "branch") &&
                 rawCallArgs.any { argExpr ->
                     val callExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Call ?: return@any false
                     val segs = (unwrapParenOrGroupExpr(callExpr.func) as? Expr.Path)?.path?.cleanIdentStrings() ?: return@any false
                     segs.takeLast(2) in setOf(listOf("NeverShortCircuit", "wrap_mut_1"), listOf("NeverShortCircuit", "wrap_mut_2"))
                 }
+        val tryFoldArgReturnTarget: String? =
+            if (!hasNeverShortCircuitWrapArg &&
+                ws.rawMethodName in setOf("from_output", "from_residual", "branch") &&
+                calleeSig.ident.cleanIdent() in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold") &&
+                rawCallArgs.size >= 2
+            ) {
+                val foldArgTy = inferExprRenderedType(rawCallArgs[1], selfTypeName)?.trim()
+                if (foldArgTy != null && "->" in foldArgTy) {
+                    foldArgTy
+                        .substringAfterLast("->")
+                        .trim()
+                        .removeSuffix("?")
+                        .trim()
+                        .takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
         val fullTargetRendered =
             when {
                 hasNeverShortCircuitWrapArg -> null
+                tryFoldArgReturnTarget != null -> tryFoldArgReturnTarget
                 mappedRaw == "Self" -> selfTypeName?.trim()
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).trim()
                 ownerRecvBinding != null -> ownerRecvBinding.trim()
@@ -3820,6 +3866,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
         val mappedKt =
             when {
                 hasNeverShortCircuitWrapArg -> "NeverShortCircuit"
+                tryFoldArgReturnTarget != null -> tryFoldArgReturnTarget.headKotlinTypePath()
                 mappedRaw == "Self" -> selfTypeName?.headKotlinTypePath() ?: "Self"
                 targetArgSyn != null -> renderType(targetArgSyn, selfTypeName).headKotlinTypePath()
                 ownerRecvBinding != null -> ownerRecvBinding.headKotlinTypePath()
@@ -3845,7 +3892,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 "{ ${params.joinToString(", ")} -> $selfPrefix.$ktMethod(${params.joinToString(", ")}) }"
                             }
                         }
-                    } else if ((targetArgSyn != null || ownerRecvBinding != null || retInferredBinding != null || liftedOwnerAssocBinding != null || hasNeverShortCircuitWrapArg) &&
+                    } else if ((targetArgSyn != null || ownerRecvBinding != null || retInferredBinding != null || liftedOwnerAssocBinding != null || hasNeverShortCircuitWrapArg || tryFoldArgReturnTarget != null) &&
                         mappedKt.isNotEmpty() &&
                         mappedKt !in activeTypeParamNames
                     ) {
@@ -4426,7 +4473,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         currentTraitAssocParamNames = currentTraitAssocParamNames + liftedAssocs
     }
     val suppressedWitnessBounds = linkedMapOf<String, MutableSet<String>>()
-    val witnessSpecs =
+    val rawWitnessSpecs =
         precomputedWitnessSpecs
             ?: collectTypeParamWitnessSpecs(
                 sig = sig,
@@ -4439,6 +4486,20 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                 suppressedBoundsOut = suppressedWitnessBounds,
                 extraOrderedTypeParams = (liftedAssocs + currentTraitAssocParamNames).distinct(),
             )
+    val isAttachedSupertraitOverrideForWitness =
+        !asTopLevelExtension &&
+            !isCompanionMember &&
+            !isInterfaceMethod &&
+            !selfTypeName.isNullOrBlank() &&
+            currentAttachedImplTraitPath?.lastCleanIdent()?.let(::rustTypeIdentToKotlin)?.let { tr ->
+                tr in currentAttachedStructSuperTraitBaseNames
+            } == true
+    val witnessSpecs =
+        if (isAttachedSupertraitOverrideForWitness) {
+            rawWitnessSpecs.filterNot { it.rawMethodName == "clone" }
+        } else {
+            rawWitnessSpecs
+        }
     if (suppressedWitnessBounds.isNotEmpty()) currentWitnessedTraitBounds = suppressedWitnessBounds
     if (witnessSpecs.isNotEmpty()) {
         currentTypeParamWitnessCalls =
@@ -4881,11 +4942,23 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
         } else {
             null
         }
+    val effectiveSelfTypeNameForRet =
+        if (selfTypeName != null && substitutedTypeParamTypes.isNotEmpty()) {
+            KotlinTokenWalker(selfTypeName).tokens.joinToString("") { tok ->
+                if (tok is KotlinLexToken.Ident) {
+                    substitutedTypeParamTypes[tok.rawText] ?: tok.rawText
+                } else {
+                    tok.rawText
+                }
+            }
+        } else {
+            selfTypeName
+        }
     val renderedReturnType =
         try {
             selfTypeName?.headKotlinTypePath()?.let { owner ->
                 if (fnBlock != null) mutablePlaceReturnType(owner, rawFnName) else null
-            } ?: implTraitResultOverride ?: retType?.let { renderType(it, selfTypeName) } ?: "Unit"
+            } ?: implTraitResultOverride ?: retType?.let { renderType(it, effectiveSelfTypeNameForRet) } ?: "Unit"
         } finally {
             inExternAbiSignature = prevExternRet
         }

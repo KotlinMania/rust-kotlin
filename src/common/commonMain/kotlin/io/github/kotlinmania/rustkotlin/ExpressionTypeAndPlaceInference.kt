@@ -518,9 +518,15 @@ private class ExprTypeInferenceEngine(
         if (core is Expr.MethodCall) {
             val m = core.method.toString()
             if (m in NON_OPTION_METHOD_NAMES) return false
-            if (m == "as_ref" && core.args.isEmpty()) {
+            if ((m == "as_ref" || m == "as_mut") && core.args.isEmpty()) {
                 val recvTy = emitter.inferExprRenderedType(core.receiver, selfTypeName)?.trim()
-                if (recvTy != null && (rawPointerPointeeType(recvTy) != null || recvTy.headKotlinTypePath() in setOf("ConstPtr", "MutPtr"))) {
+                if (recvTy != null &&
+                    (
+                        recvTy.endsWith("?") ||
+                            rawPointerPointeeType(recvTy) != null ||
+                            recvTy.headKotlinTypePath() in setOf("ConstPtr", "MutPtr")
+                    )
+                ) {
                     return true
                 }
             }
@@ -2099,6 +2105,7 @@ private class ExprTypeInferenceEngine(
                         ?.trim()
                         ?.asKotlinRenderedType()
                         ?.singleArgOf("AsRef", "AsMut")
+                        ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
                 }
             }
             (rawMethod == "cast_mut" || rawMethod == "cast_const") && expr.args.isEmpty() -> {
