@@ -157,6 +157,7 @@ internal data class CrateFnAstSnapshot(
     val methodResultErrorPaths: Map<Pair<String, String>, List<String>> = emptyMap(),
     val standaloneStaticTraitMethods: Map<Pair<String, String>, List<CrateStandaloneStaticTraitMethod>> = emptyMap(),
     val inherentStaticMethods: Set<Pair<String, String>> = emptySet(),
+    val structGenericsByKtName: Map<String, Generics> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -208,6 +209,12 @@ internal object CrateFnAstRegistry {
         rawMethod: String,
     ): List<Pair<SynType, Triple<Signature, Block, Generics>>> =
         if (key == null) emptyList() else registry[key]?.implMethodOverloadsByOwnerAndRawName?.get(ownerSimple to rawMethod).orEmpty()
+
+    fun lookupStructGenerics(
+        key: String?,
+        ktName: String,
+    ): Generics? =
+        if (key == null) null else registry[key]?.structGenericsByKtName?.get(ktName)
 
     fun lookupStandaloneTraitFn(
         key: String?,
@@ -874,6 +881,7 @@ private class CrateAbiSessionScanner(
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
     private val crateImplMethodOverloadCandidates =
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
+    private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
     private val nonBlanketTraitImplNames = linkedSetOf<String>()
@@ -996,6 +1004,7 @@ private class CrateAbiSessionScanner(
                         methodResultErrorPaths,
                         standaloneStaticTraitMethods,
                         inherentStaticMethods,
+                        crateStructGenericsCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                     ),
                 )
                 key
@@ -2132,6 +2141,9 @@ private class CrateAbiSessionScanner(
                             concreteScalarTransparentLayoutOwners += scopedKey
                         }
                         ownersBySimple.getOrPut(ktName) { mutableListOf() }.add(meta)
+                        if (item is Item.Struct || item is Item.Enum) {
+                            crateStructGenericsCandidates.getOrPut(ktName) { mutableListOf() }.add(generics)
+                        }
                         fileNominalNames.getOrPut(fileIdx) { linkedSetOf() }.add(ktName)
                         if (item is Item.Enum && generics.params.isEmpty()) {
                             for (variant in item.variants.toList()) {

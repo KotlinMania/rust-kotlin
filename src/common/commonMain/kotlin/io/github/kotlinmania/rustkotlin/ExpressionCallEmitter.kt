@@ -382,12 +382,18 @@ internal class CallLoweringContext(
             )
         ) {
             val rawArg0 = emitter.unwrapParenOrGroupExpr(nonUnitArgs[0])
-            val inferredPointee =
+            val rawInferredPointee =
                 when (rawArg0) {
                     is Expr.Reference -> emitter.inferExprRenderedType(rawArg0.expr, selfTypeName)
                     is Expr.Cast -> (unwrapSynType(rawArg0.ty) as? SynType.Ptr)?.let { emitter.renderType(it.elem, selfTypeName) }
                     else -> emitter.inferExprRenderedType(rawArg0, selfTypeName)
-                }?.removeSuffix("?")?.trim()
+                }?.trim()
+            val inferredPointee =
+                if (rawArg0 is Expr.Reference && rawInferredPointee != null && rawInferredPointee.endsWith("?")) {
+                    rawInferredPointee
+                } else {
+                    rawInferredPointee?.removeSuffix("?")?.trim()
+                }
             val pointeeHead = inferredPointee?.headKotlinTypePath()?.simpleKotlinTypeName()
             if (!inferredPointee.isNullOrEmpty() &&
                 pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit") &&
@@ -1320,7 +1326,9 @@ internal class CallLoweringContext(
                 ?: resolveCalleeEnumVariantTupleFieldType(calleeShape.basePath, argIdx)
                 ?: expectedParamSimpleType?.takeIf {
                     val clean = it.removeSuffix("?").trim()
-                    clean.startsWith("Pair<") || clean.startsWith("Triple<")
+                    clean.startsWith("Pair<") ||
+                        clean.startsWith("Triple<") ||
+                        (isTransmuteOrDefaultCall && clean in emitter.activeTypeParamNames)
                 }
                 ?: identityReturnTarget
                 ?: resolveSimdPeerParseTarget(argIdx, rawCallSegs, isTransmuteOrConversionArg)

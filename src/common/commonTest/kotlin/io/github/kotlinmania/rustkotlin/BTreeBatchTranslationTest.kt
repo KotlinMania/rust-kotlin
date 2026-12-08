@@ -1642,4 +1642,153 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, "import $coreNs.ops.range.Bound")
         assertFalse(mapKt.contains("import io.github.kotlinmania.btree.range.Bound"))
     }
+
+    @Test
+    fun wave13PeekableOptionTakeChainDefaultSkipMayHaveSideEffectNodeLenMutAndMergeIterInnerLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "option.rs" to
+                    """
+                    pub enum Option<T> { None, Some(T) }
+                    impl<T> Option<T> {
+                        pub fn take(&mut self) -> Option<T> { Option::None }
+                    }
+                    """.trimIndent(),
+                "default.rs" to "pub trait Default { fn default() -> Self; }",
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                    }
+                    pub trait TrustedRandomAccessNoCoerce {
+                        const MAY_HAVE_SIDE_EFFECT: bool;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/peekable.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Peekable<I: Iterator> {
+                        iter: I,
+                        peeked: Option<Option<I::Item>>,
+                    }
+                    impl<I: Iterator> Peekable<I> {
+                        pub fn take_peek(&mut self) -> Option<I::Item> {
+                            match self.peeked.take() {
+                                Some(Some(v)) => Some(v),
+                                Some(None) => None,
+                                None => self.iter.next(),
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/chain.rs" to
+                    """
+                    use crate::default::Default;
+                    pub struct Chain<A, B> { a: Option<A>, b: Option<B> }
+                    impl<A, B> Chain<A, B> {
+                        pub fn new(a: A, b: B) -> Self { Self { a: Some(a), b: Some(b) } }
+                    }
+                    impl<A: Default, B: Default> Default for Chain<A, B> {
+                        fn default() -> Self {
+                            Chain::new(Default::default(), Default::default())
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/skip.rs" to
+                    """
+                    use crate::iter::traits::iterator::{Iterator, TrustedRandomAccessNoCoerce};
+                    pub struct Skip<I> { iter: I, n: usize }
+                    impl<I: TrustedRandomAccessNoCoerce> TrustedRandomAccessNoCoerce for Skip<I> {
+                        const MAY_HAVE_SIDE_EFFECT: bool = I::MAY_HAVE_SIDE_EFFECT;
+                    }
+                    impl<I: Iterator> Skip<I> {
+                        pub fn check_side_effect(&self) -> bool where Self: TrustedRandomAccessNoCoerce {
+                            Self::MAY_HAVE_SIDE_EFFECT
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val peekKt =
+            renderSingleKotlinFile(
+                coreFiles[3].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.peekable",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(peekKt, "matchVal is Option.Some && matchVal.value != null")
+        assertFalse(peekKt.contains("as Option.Some<*>"))
+
+        val chainKt =
+            renderSingleKotlinFile(
+                coreFiles[4].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.chain",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(chainKt, "Chain.new(defaultAFn(), defaultBFn())")
+
+        val skipKt =
+            renderSingleKotlinFile(
+                coreFiles[5].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.skip",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(skipKt, "mayHaveSideEffectSkipVal: Boolean")
+        assertFalse(skipKt.contains("Skip.MAY_HAVE_SIDE_EFFECT"))
+
+        val btreeFiles =
+            listOf(
+                "merge_iter.rs" to
+                    """
+                    pub struct MergeIterInner<I: core::iter::Iterator> {
+                        a: I,
+                        b: I,
+                        peeked: Option<I::Item>,
+                    }
+                    """.trimIndent(),
+                "set.rs" to
+                    """
+                    use super::merge_iter::MergeIterInner;
+                    pub struct Iter<T>(core::marker::PhantomData<T>);
+                    impl<T> core::iter::Iterator for Iter<T> {
+                        type Item = T;
+                        fn next(&mut self) -> Option<T> { None }
+                    }
+                    pub struct Union<T>(MergeIterInner<Iter<T>>);
+                    """.trimIndent(),
+            )
+        val btreeMeta = buildCrateRawAbiMetadataFromSources(btreeFiles, splitModuleRoots = true)
+        val setKt =
+            renderSingleKotlinFile(
+                btreeFiles[1].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.set",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(btreeMeta),
+            ).text
+        assertContains(setKt, "MergeIterInner<Iter<T>, T>")
+    }
 }

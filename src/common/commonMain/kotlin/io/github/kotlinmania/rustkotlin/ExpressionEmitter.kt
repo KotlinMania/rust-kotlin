@@ -1087,8 +1087,17 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                             ?.mapNotNull { (it as? GenericArgument.TypeArg)?.type?.let { ty -> renderType(ty, selfTypeName) } }
                             .orEmpty()
                     val expectedArgs =
-                        (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 })
-                            ?.removeSuffix("?")
+                        (
+                            currentExpectedParseTargetType
+                                ?: currentEnclosingReturnRenderedType?.takeIf {
+                                    callArgumentNestingDepth == 0 ||
+                                        it
+                                            .removeSuffix("?")
+                                            .trim()
+                                            .substringBefore('<')
+                                            .substringAfterLast('.') == ctorBase
+                                }
+                        )?.removeSuffix("?")
                             ?.trim()
                             ?.takeIf {
                                 it.substringBefore('<').substringAfterLast('.') == ctorBase && it.endsWith(">")

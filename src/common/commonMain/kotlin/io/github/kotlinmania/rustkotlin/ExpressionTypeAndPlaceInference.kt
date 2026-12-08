@@ -1255,6 +1255,35 @@ private class ExprTypeInferenceEngine(
         }
         val lastCallIdent = fnPath.path.lastCleanIdent()
         val callSegments = fnPath.path.segments.toList()
+        if (fnPath.qself == null &&
+            lastCallIdent == "read" &&
+            expr.args.len() == 1 &&
+            (
+                (callSegments.size == 1 && emitter.importedSimpleNameToPkg["read"]?.endsWith(".ptr") == true) ||
+                    (callSegments.size >= 2 && callSegments[callSegments.size - 2].cleanIdent() == "ptr")
+            )
+        ) {
+            val tfArg =
+                (callSegments.last().arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.firstOrNull()
+                    ?.let { emitter.renderType(it.type, selfTypeName) }
+            if (!tfArg.isNullOrEmpty()) return tfArg
+            val rawArg0 = emitter.unwrapParenOrGroupExpr(expr.args.toList()[0])
+            val pointee =
+                when (rawArg0) {
+                    is Expr.Reference -> emitter.inferExprRenderedType(rawArg0.expr, selfTypeName)
+                    is Expr.Cast -> (unwrapSynType(rawArg0.ty) as? SynType.Ptr)?.let { emitter.renderType(it.elem, selfTypeName) }
+                    else -> emitter.inferExprRenderedType(rawArg0, selfTypeName)?.let { rawPointerPointeeType(it) ?: it }
+                }?.trim()
+            if (!pointee.isNullOrEmpty() &&
+                pointee.headKotlinTypePath().simpleKotlinTypeName() !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit")
+            ) {
+                return pointee
+            }
+        }
         if (lastCallIdent == "to_string" && emitter.resolveRustToStringTrait(callSegments.dropLast(1).map { it.cleanIdent() }) != null) {
             return emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
         }
@@ -1756,6 +1785,10 @@ private class ExprTypeInferenceEngine(
             if (arg0 is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
                 return recvTy
             }
+            val ptrPointee = rawPointerPointeeType(recvTy)?.trim()
+            if (arg0 !is Expr.Range && ptrPointee != null && (ptrPointee.startsWith("List<") || ptrPointee.startsWith("MutableList<"))) {
+                emitter.extractIndexedElementRenderedType(ptrPointee, selfTypeName)?.let { return it }
+            }
         }
         if (expr.args.isEmpty() && expr.turbofish == null) {
             if (rawMethod == "ok") {
@@ -1781,7 +1814,10 @@ private class ExprTypeInferenceEngine(
                         ?: inner
                 return if (rawMethod == "as_mut_ptr") "MutPtr<$pointee>" else "ConstPtr<$pointee>"
             }
-            if (recvParsed != null && recvParsed.typeArgs.isNotEmpty()) {
+            if (recvParsed != null &&
+                recvParsed.typeArgs.isNotEmpty() &&
+                recvParsed.simpleName !in setOf("Option", "RustOption")
+            ) {
                 val recvOwner = emitter.resolveTypeAliasOwnerName(recvParsed.simpleName)
                 val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim().orEmpty()
                 val sameFileOverloads =
@@ -1816,14 +1852,15 @@ private class ExprTypeInferenceEngine(
                     out: MutableMap<String, String>,
                 ): Boolean {
                     val tClean = templateTy.trim().removeSuffix("?").trim()
-                    val aClean = actualTy.trim().removeSuffix("?").trim()
+                    val aRaw = actualTy.trim()
+                    val aClean = aRaw.removeSuffix("?").trim()
                     if (tClean.isEmpty() || aClean.isEmpty()) return false
                     if (tClean in formalSet) {
                         val existing = out[tClean]
                         return if (existing != null) {
                             existing.simpleKotlinTypeName() == aClean.simpleKotlinTypeName()
                         } else {
-                            out[tClean] = aClean
+                            out[tClean] = aRaw
                             true
                         }
                     }

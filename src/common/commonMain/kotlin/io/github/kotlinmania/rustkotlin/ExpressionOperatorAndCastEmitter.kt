@@ -187,6 +187,13 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
             if (retSyn is SynType.Reference && retSyn.mutability == null) {
                 return null
             }
+            if (retSyn is SynType.Reference &&
+                retSyn.mutability != null &&
+                mutablePlaceReturnType(ownerSimple, rawMethod) == null &&
+                resolveNumericKind(renderType(retSyn.elem, selfTypeName)) != null
+            ) {
+                return DerefPlaceKind.MUTABLE_REFERENCE
+            }
         }
     } else if (unwrapped is Expr.Call) {
         val retSyn = resolveCalleeExprReturnSynType(unwrapped.func, selfTypeName)?.let(::unwrapSynType)

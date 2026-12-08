@@ -429,6 +429,10 @@ private fun KotlinJ2KEmitter.computeReceiverExpectedParseTarget(
                 outerTarget
             }
         }
+        "ok_or", "ok_or_else" -> {
+            val outerTarget = methodEntryParseTarget ?: if (callArgumentNestingDepth == 0) currentEnclosingReturnRenderedType else null
+            rustResultTypeArguments(outerTarget)?.first?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+        }
         "map_err", "or_else", "or", "assume_init", "assume_init_read" ->
             methodEntryParseTarget ?: currentEnclosingReturnRenderedType
         else -> null
@@ -955,6 +959,19 @@ private class MethodCallLoweringContext(
                                     emitter.renderExpr(argExpr, indent, selfTypeName)
                                 } finally {
                                     emitter.currentClosureExpectedParamTypes = prevClosureExpectedParamTys
+                                    emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
+                                }
+                            } else if (cleanMethod == "map" &&
+                                argIdx == 0 &&
+                                emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure &&
+                                emitter.isKnownNullableOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
+                                !methodEntryParseTarget.isNullOrEmpty()
+                            ) {
+                                val prevClosureExpectedRetTy = emitter.currentClosureExpectedReturnType
+                                try {
+                                    emitter.currentClosureExpectedReturnType = methodEntryParseTarget.removeSuffix("?").trim()
+                                    emitter.renderExpr(argExpr, indent, selfTypeName)
+                                } finally {
                                     emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
                                 }
                             } else {
@@ -2135,6 +2152,20 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && ctx.allMethodArgs.size == 1) {
             val recvListTy = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
             val arg0Unwrapped = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+            val ptrListPointee = rawPointerPointeeType(recvListTy)?.trim()
+            if (ptrListPointee != null &&
+                (ptrListPointee.startsWith("List<") || ptrListPointee.startsWith("MutableList<")) &&
+                arg0Unwrapped !is Expr.Range &&
+                args.size == 1
+            ) {
+                val idxKind = emitter.inferExprNumericKind(ctx.allMethodArgs[0], ctx.selfTypeName)
+                if (idxKind != null && idxKind !in setOf(NumericKind.F16, NumericKind.F32, NumericKind.F64, NumericKind.F128)) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.rustDerefPtr")
+                    val idxExpr = if (idxKind == NumericKind.I32) args[0] else "(${args[0]}).toInt()"
+                    return "(rustDerefPtr<$ptrListPointee>(${ctx.recvAtom}))[$idxExpr]"
+                }
+            }
             if (recvListTy != null && (recvListTy.startsWith("List<") || recvListTy.startsWith("MutableList<"))) {
                 if (arg0Unwrapped is Expr.Range) {
                     val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }

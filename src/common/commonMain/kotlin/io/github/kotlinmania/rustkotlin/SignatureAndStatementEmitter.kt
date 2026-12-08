@@ -1503,8 +1503,11 @@ private class TypeParamWitnessAnalyzer(
         val tpBounds = boundsByTp[actualTp].orEmpty()
         val bounded = expandTraitDeclsWithSupertraits(tpBounds)
         val hasDirectTpReceiver =
-            selfTypeName?.headKotlinTypePath() == actualTp ||
-                localRenderedTypes.values.any { it == actualTp }
+            actualTp in orderedTypeParams &&
+                (
+                    selfTypeName?.headKotlinTypePath() == actualTp ||
+                        localRenderedTypes.values.any { it == actualTp }
+                )
         if (hasDirectTpReceiver) {
             val inDirectBound =
                 bounded.any { traitDecl ->
@@ -1836,6 +1839,66 @@ private class TypeParamWitnessAnalyzer(
                                 val targetArg = qself?.ty ?: SynType.Path(null, Path.from(segs[0].ident))
                                 val (blanketSig, blanketBlock) = emitter.syntheticBlanketImplConstFn(blanketSpec)
                                 propagateCalleeWitnesses(blanketSig, blanketBlock, listOf(targetArg))
+                            } else if (qself == null && segs.size == 2 && segs[0].cleanIdent() == "Self") {
+                                val selfBase = selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                                if (!selfBase.isNullOrEmpty() &&
+                                    selfBase !in orderedTypeParams &&
+                                    constRaw !in emitter.inspector.declaredConstNames
+                                ) {
+                                    val selfWhereTraits =
+                                        sig.generics.whereClause
+                                            ?.predicates
+                                            ?.toList()
+                                            .orEmpty()
+                                            .filterIsInstance<WherePredicate.TypePredicate>()
+                                            .filter { pred ->
+                                                (unwrapSynType(pred.boundedTy) as? SynType.Path)
+                                                    ?.takeIf { it.qself == null }
+                                                    ?.path
+                                                    ?.singleSegment()
+                                                    ?.cleanIdent() == "Self"
+                                            }.flatMap { pred ->
+                                                pred.bounds
+                                                    .toList()
+                                                    .filterIsInstance<TypeParamBound.Trait>()
+                                                    .filter { it.maybe == null }
+                                            }
+                                    val matchingSelfTrait =
+                                        selfWhereTraits.firstOrNull { tb ->
+                                            val trKt = tb.path.lastKotlinTypeName() ?: return@firstOrNull false
+                                            val decl = emitter.lookupDeclaredTraitAst(trKt, tb.path) ?: return@firstOrNull false
+                                            decl.items.any { tItem ->
+                                                tItem is TraitItem.Const &&
+                                                    !traitItemHasDocOnlyCfg(tItem) &&
+                                                    tItem.ident.cleanIdent() == constRaw
+                                            }
+                                        }
+                                    if (matchingSelfTrait != null) {
+                                        val trKt = matchingSelfTrait.path.lastKotlinTypeName()!!
+                                        val hasStaticConstOnSelf =
+                                            emitter.file.items.filterIsInstance<Item.Impl>().any { imp ->
+                                                !itemHasDocOnlyCfg(imp) &&
+                                                    emitter.extractDirectOwnerTypeName(imp.selfType, imp.generics) == selfBase &&
+                                                    imp.items.filterIsInstance<ImplItem.Const>().any { c ->
+                                                        c.ident.cleanIdent() == constRaw &&
+                                                            imp.generics.params.toList().none { gp ->
+                                                                val gRaw =
+                                                                    when (gp) {
+                                                                        is GenericParam.TypeParam -> gp.ident.cleanIdent()
+                                                                        is GenericParam.ConstParam -> gp.ident.cleanIdent()
+                                                                        else -> null
+                                                                    }
+                                                                gRaw != null && synNodeMentionsRawIdent(gRaw) { v -> v.visitExpr(c.expr) }
+                                                            }
+                                                    }
+                                            }
+                                        if (!hasStaticConstOnSelf) {
+                                            boundsByTp.getOrPut(selfBase) { linkedSetOf() } += trKt
+                                            boundTraitPathsByTp.getOrPut(selfBase) { mutableListOf() } += matchingSelfTrait.path
+                                            discovered.getOrPut(selfBase to constRaw) { selfBase }
+                                        }
+                                    }
+                                }
                             }
                         }
                         val lastSeg = segs.lastOrNull()
@@ -2144,6 +2207,41 @@ private class TypeParamWitnessAnalyzer(
                                     explicitTypeArgs = explicitTypeArgs,
                                     callArgs = callArgs,
                                 )
+                                if (defaultBoundedParams.size > 1 && callArgs.isNotEmpty() && ownerSimple != null) {
+                                    val calleeSig =
+                                        emitter.sameFileUniqueImplMethod(ownerSimple, lastSeg.cleanIdent())?.first?.sig
+                                            ?: CrateFnAstRegistry
+                                                .lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerSimple, lastSeg.cleanIdent())
+                                                ?.first
+                                    if (calleeSig != null) {
+                                        val typedInputs = calleeSig.inputs.toList().filterIsInstance<FnArg.Typed>()
+                                        for ((idx, argExpr) in callArgs.withIndex()) {
+                                            val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Call ?: continue
+                                            val argPath =
+                                                (emitter.unwrapParenOrGroupExpr(unwrappedArg.func) as? Expr.Path)
+                                                    ?.takeIf { it.qself == null }
+                                                    ?.path
+                                                    ?.cleanIdentStrings()
+                                            if (argPath == listOf("Default", "default")) {
+                                                val paramSyn =
+                                                    typedInputs
+                                                        .getOrNull(idx)
+                                                        ?.patType
+                                                        ?.ty
+                                                        ?.let(::unwrapSynType) as? SynType.Path
+                                                val paramTp =
+                                                    paramSyn
+                                                        ?.takeIf { it.qself == null && it.path.segments.size == 1 }
+                                                        ?.path
+                                                        ?.firstCleanIdent()
+                                                        ?.let(::rustTypeIdentToKotlin)
+                                                if (paramTp != null && paramTp in defaultBoundedParams) {
+                                                    discovered.getOrPut(paramTp to "default") { paramTp }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             } else if (penultClean.firstOrNull()?.isLowerCase() == true) {
                                 emitter.sameFileUniqueTopFn(lastSeg.cleanIdent())?.let { targetFn ->
                                     val callArgSyns = e.args.toList().map { inferLocalCallArgSynType(it) }

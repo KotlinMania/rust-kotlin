@@ -1016,7 +1016,18 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
             } else {
                 null
             }
-        val declGenerics = declaration?.generics ?: enumDecl?.generics
+        val crossFileGenerics =
+            if (declaration == null && enumDecl == null) {
+                CrateFnAstRegistry
+                    .lookupStructGenerics(headerContext.crateFnAstRegistryKey, rustTypeIdentToKotlin(rawIdent))
+                    ?.takeIf { g ->
+                        val explicitCount = segment.arguments.angleTypeArgs().size
+                        explicitCount > 0 && explicitCount == g.typeParamIdentNames().size
+                    }
+            } else {
+                null
+            }
+        val declGenerics = declaration?.generics ?: enumDecl?.generics ?: crossFileGenerics
         if (declGenerics == null) {
             val rawFirstArgSyn = segment.arguments.firstAngleTypeArg()
             val renderedFirst = rawFirstArgSyn?.let { renderType(it, selfType) }
