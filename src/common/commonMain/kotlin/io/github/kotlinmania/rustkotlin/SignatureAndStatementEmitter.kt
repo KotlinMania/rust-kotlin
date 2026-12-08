@@ -5174,6 +5174,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                             inputs.any { it is FnArg.Typed && synTypeReferencesIdent(it.patType.ty, rawConst) } ||
                                 synTypeReferencesIdent(rawReturnSynType, rawConst) ||
                                 synTypeReferencesIdent(currentStandaloneImplSelfSynType, rawConst) ||
+                                synTypeReferencesIdent(currentAttachedImplSelfSynType, rawConst) ||
                                 genericsMentionIdent(ownerGenerics ?: implGenerics, rawConst)
                         )
                     ) {
@@ -5201,11 +5202,24 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             paramTypeSignatureKeys += eraseTypeForSignatureKey(ws.kotlinFnType)
         }
     }
+    val isFixedInterfaceOverride =
+        !asTopLevelExtension &&
+            !isCompanionMember &&
+            !isInterfaceMethod &&
+            (
+                "override" in openPrefix ||
+                    fnName in currentStructOverrideMethodNames ||
+                    (currentAttachedImplTraitPath?.lastCleanIdent() == "Drop" && fnName == "drop" && inputs.count { it is FnArg.Typed } == 0)
+            )
     val layoutParams =
-        (
-            CoreIntrinsicLowering.coreIntrinsicSignatureParameters(sig, fnBlock, ownerGenerics ?: implGenerics, selfTypeName, this) +
-                genericFactorySignatureParameters(sig, fnBlock, selfTypeName)
-        ).distinctBy { it.first }
+        if (isFixedInterfaceOverride) {
+            emptyList()
+        } else {
+            (
+                CoreIntrinsicLowering.coreIntrinsicSignatureParameters(sig, fnBlock, ownerGenerics ?: implGenerics, selfTypeName, this) +
+                    genericFactorySignatureParameters(sig, fnBlock, selfTypeName)
+            ).distinctBy { it.first }
+        }
     for ((layoutName, layoutType) in layoutParams) {
         appendLayoutParam(layoutName, layoutType)
     }

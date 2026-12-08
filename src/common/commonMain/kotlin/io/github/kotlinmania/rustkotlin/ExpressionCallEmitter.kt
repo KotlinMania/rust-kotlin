@@ -395,6 +395,22 @@ internal class CallLoweringContext(
                     rawInferredPointee?.removeSuffix("?")?.trim()
                 }
             val pointeeHead = inferredPointee?.headKotlinTypePath()?.simpleKotlinTypeName()
+            if (rawArg0 !is Expr.Reference &&
+                rawArg0 !is Expr.Cast &&
+                !inferredPointee.isNullOrEmpty() &&
+                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "RustMutableReference", "Any", "Nothing", "Unit") &&
+                renderedArgList.size == 1 &&
+                !renderedArgList[0].endsWith("Ptr()") &&
+                !renderedArgList[0].contains(".asPtr()") &&
+                !renderedArgList[0].contains(".asConstPtr()") &&
+                !renderedArgList[0].contains(".asMutPtr()") &&
+                !renderedArgList[0].contains(".elementConstPtr(") &&
+                !renderedArgList[0].contains(".elementMutPtr(") &&
+                !renderedArgList[0].startsWith("ConstPtr(") &&
+                !renderedArgList[0].startsWith("MutPtr(")
+            ) {
+                return renderedArgList[0]
+            }
             if (!inferredPointee.isNullOrEmpty() &&
                 pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit") &&
                 !emitter.hasOutOfScopeTypeNames(inferredPointee)

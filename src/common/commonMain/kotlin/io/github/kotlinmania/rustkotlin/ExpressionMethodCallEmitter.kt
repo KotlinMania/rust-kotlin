@@ -3719,10 +3719,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         val hopTy = curTy ?: break
                         val targetOwner = hopTy.headKotlinTypePath()
                         val targetSimple = targetOwner.simpleKotlinTypeName()
+                        val resolvedTargetSimple = emitter.resolveTypeAliasOwnerName(targetSimple)
                         if (targetOwner.isEmpty() || !visitedTargets.add(hopTy)) break
                         val hasDirectTargetMethod =
                             method in emitter.inspector.instanceMethodsByType[targetOwner].orEmpty() ||
                                 method in emitter.inspector.instanceMethodsByType[targetSimple].orEmpty() ||
+                                method in emitter.inspector.instanceMethodsByType[resolvedTargetSimple].orEmpty() ||
                                 emitter
                                     .sameFileUniqueImplMethod(targetOwner, rawMethod)
                                     ?.first
@@ -3733,21 +3735,30 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     ?.first
                                     ?.sig
                                     ?.hasSelfReceiver() == true ||
+                                (
+                                    resolvedTargetSimple != targetSimple &&
+                                        emitter
+                                            .sameFileUniqueImplMethod(resolvedTargetSimple, rawMethod)
+                                            ?.first
+                                            ?.sig
+                                            ?.hasSelfReceiver() == true
+                                ) ||
                                 emitter.hasCrossFileDirectReceiverMethod(targetOwner, method, rawMethod) ||
                                 emitter.hasCrossFileDirectReceiverMethod(targetSimple, method, rawMethod) ||
+                                (resolvedTargetSimple != targetSimple && emitter.hasCrossFileDirectReceiverMethod(resolvedTargetSimple, method, rawMethod)) ||
                                 (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
                         for (implItem in sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>()) {
                             if (!itemHasDocOnlyCfg(implItem) &&
                                 implItem.traitPath != null &&
-                                emitter.extractDirectOwnerTypeName(implItem.selfType, implItem.generics) == targetSimple
+                                emitter.extractDirectOwnerTypeName(implItem.selfType, implItem.generics).let { it == targetSimple || it == resolvedTargetSimple }
                             ) {
                                 implItem.traitPath!!.path.lastKotlinTypeName()?.let { trKt ->
                                     implTraitsToCheck += trKt to (implItem.traitPath!!.path as Path?)
                                 }
                             }
                         }
-                        for (scopedKey in emitter.scopedAbiKeysForRenderedType(hopTy) + listOfNotNull(targetSimple.takeIf { it.isNotEmpty() })) {
+                        for (scopedKey in (emitter.scopedAbiKeysForRenderedType(hopTy) + listOfNotNull(targetSimple.takeIf { it.isNotEmpty() }, resolvedTargetSimple.takeIf { it.isNotEmpty() })).distinct()) {
                             for (trKt in emitter.headerContext.crateOwnerImplementedTraits[scopedKey].orEmpty()) {
                                 implTraitsToCheck += trKt to null
                             }

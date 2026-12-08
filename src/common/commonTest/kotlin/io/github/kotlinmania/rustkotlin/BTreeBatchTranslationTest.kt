@@ -3142,4 +3142,125 @@ class BTreeBatchTranslationTest {
         assertContains(arrayKt, "0u.toUByte() until remaining")
         assertContains(arrayKt, "MutableList<T>.asMutSlice")
     }
+
+    @Test
+    fun wave26DropOverrideLayoutTraitSelfBoundPromotionDefaultConstParamPtrReadValueAndDerefAliasLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/drop.rs" to
+                    """
+                    pub trait Drop {
+                        fn drop(&mut self);
+                    }
+                    """.trimIndent(),
+                "ops/deref.rs" to
+                    """
+                    pub trait Deref {
+                        type Target;
+                        fn deref(&self) -> &Self::Target;
+                    }
+                    """.trimIndent(),
+                "mem/manually_drop.rs" to
+                    """
+                    use crate::ops::deref::Deref;
+                    pub struct ManuallyDrop<T> { value: T }
+                    impl<T> Deref for ManuallyDrop<T> {
+                        type Target = T;
+                        fn deref(&self) -> &T { &self.value }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
+                        fn by_ref(&mut self) -> &mut Self { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/zip.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub unsafe trait TrustedRandomAccessNoCoerce {
+                        const MAY_HAVE_SIDE_EFFECT: bool;
+                        fn size(&self) -> usize
+                        where
+                            Self: Iterator,
+                        {
+                            self.size_hint().0
+                        }
+                    }
+                    """.trimIndent(),
+                "array/drain.rs" to
+                    """
+                    use crate::ops::drop::Drop;
+                    pub struct Drain<T> { ptr: *mut T }
+                    impl<T> Drop for Drain<T> {
+                        fn drop(&mut self) {
+                            let _ = core::mem::size_of::<T>();
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    use crate::mem::manually_drop::ManuallyDrop;
+                    pub struct PolymorphicIter<T> { inner: T }
+                    impl<T> PolymorphicIter<T> {
+                        pub fn len(&self) -> usize { 0 }
+                    }
+                    type InnerSized<T, const N: usize> = PolymorphicIter<[T; N]>;
+                    pub struct IntoIter<T, const N: usize> {
+                        inner: ManuallyDrop<InnerSized<T, N>>,
+                        buf: [T; N],
+                    }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        pub fn len(&self) -> usize {
+                            self.inner.len()
+                        }
+                        pub fn get_unchecked_val(&mut self, idx: usize) -> T {
+                            let elem_ref = &self.buf[idx];
+                            unsafe { core::ptr::read(elem_ref) }
+                        }
+                    }
+                    impl<T, const N: usize> Default for IntoIter<T, N> {
+                        fn default() -> Self {
+                            loop {}
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val zipKt = renderCore(4, "iter.adapters.zip")
+        assertContains(zipKt, "SelfType.size(): Int")
+        assertContains(zipKt, "SelfType : TrustedRandomAccessNoCoerce")
+        assertContains(zipKt, "SelfType : Iterator<")
+
+        val drainKt = renderCore(5, "array.drain")
+        assertContains(drainKt, "override fun drop()")
+        assertFalse("override fun drop(typeLayoutT" in drainKt, drainKt)
+
+        val iterKt = renderCore(6, "array.iter")
+        assertContains(iterKt, "this.inner.deref().len()")
+        assertContains(iterKt, "n: Int = 0")
+        assertFalse("read(elemRef)" in iterKt, iterKt)
+    }
 }

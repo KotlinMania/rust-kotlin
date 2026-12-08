@@ -1,6 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.Ident
+import io.github.kotlinmania.procmacro2.Span
 import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
@@ -1432,6 +1433,13 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         val traitSignatures = linkedMapOf<String, Int>()
         val members = mutableListOf<String>()
         val companionDefaultMethods = mutableListOf<String>()
+        val promotedSelfBoundDefaultFns = mutableListOf<TraitItem.Fn>()
+        val declaredSuperTraitNames =
+            item.supertraits
+                .toList()
+                .filterIsInstance<TypeParamBound.Trait>()
+                .mapNotNull { it.path.lastKotlinTypeName() }
+                .toSet()
         val traitMethodOwnerGenerics = augmentTraitOwnerGenericsWithAssocBounds(item)
         for (tItem in item.items) {
             if (traitItemHasDocOnlyCfg(tItem)) continue
@@ -1454,6 +1462,16 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                     }
                 }
                 is TraitItem.Fn -> {
+                    if (!isLocalItem &&
+                        tItem.default != null &&
+                        tItem.sig.hasSelfReceiver() &&
+                        item.generics.params.isEmpty() &&
+                        assocTypeNames.isEmpty() &&
+                        traitDefaultFnHasExtraSelfTraitBound(tItem, declaredSuperTraitNames)
+                    ) {
+                        promotedSelfBoundDefaultFns += tItem
+                        continue
+                    }
                     withFunctionRenderScope(sig = tItem.sig, selfTypeName = memberSelfType, updateEnclosingFunctionName = false) {
                         val sigHeader =
                             renderFunctionSignature(
@@ -1617,6 +1635,22 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         if (members.isNotEmpty()) {
             sb.append(" {\n${members.joinToString("\n\n")}\n$indent}")
         }
+        if (promotedSelfBoundDefaultFns.isNotEmpty()) {
+            val promotedExtSigs = linkedMapOf<String, Int>()
+            for (tItem in promotedSelfBoundDefaultFns) {
+                val renderedExt =
+                    renderPromotedSelfBoundTraitDefaultExtension(
+                        traitItem = item,
+                        traitName = traitName,
+                        tItem = tItem,
+                        indent = indent,
+                        scopeSignatures = promotedExtSigs,
+                    )
+                if (renderedExt.isNotBlank()) {
+                    sb.append("\n\n").append(renderedExt)
+                }
+            }
+        }
         sb.toString()
     } finally {
         currentEnclosingTraitDecl = prevEnclosingTrait
@@ -1624,6 +1658,107 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
         currentTraitAssocParamNames = prevTraitAssoc
         activeConstParamNames = prevTraitConstParams
         activeTypeParamNames = prevTraitTypeParams
+    }
+}
+
+private fun KotlinJ2KEmitter.traitDefaultFnHasExtraSelfTraitBound(
+    tItem: TraitItem.Fn,
+    declaredSuperTraitNames: Set<String>,
+): Boolean {
+    val wherePreds =
+        tItem.sig.generics.whereClause
+            ?.predicates
+            ?.toList()
+            ?: return false
+    return wherePreds.any { pred ->
+        pred is WherePredicate.TypePredicate &&
+            singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy)) == "Self" &&
+            pred.bounds.toList().any { b ->
+                b is TypeParamBound.Trait &&
+                    b.maybe == null &&
+                    !isImplicitStdlibSupertraitPath(b.path) &&
+                    b.path.lastIdentText() !in IGNORED_TRAIT_BOUNDS &&
+                    b.path.lastKotlinTypeName() !in declaredSuperTraitNames
+            }
+    }
+}
+
+private fun KotlinJ2KEmitter.renderPromotedSelfBoundTraitDefaultExtension(
+    traitItem: Item.Trait,
+    traitName: String,
+    tItem: TraitItem.Fn,
+    indent: String,
+    scopeSignatures: MutableMap<String, Int>,
+): String {
+    val defaultBlock = tItem.default ?: return ""
+    val fnTpNames = collectGenericTypeParamNames(tItem.sig.generics)
+    val selfTp = if ("SelfType" !in fnTpNames) "SelfType" else "SelfT"
+    val extraSelfBounds = mutableListOf<TypeParamBound.Trait>()
+    val remainingPreds = WherePredicateList()
+    tItem.sig.generics.whereClause
+        ?.predicates
+        ?.toList()
+        .orEmpty()
+        .forEach { pred ->
+            if (pred is WherePredicate.TypePredicate && singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy)) == "Self") {
+                for (b in pred.bounds.toList()) {
+                    if (b is TypeParamBound.Trait && b.maybe == null) {
+                        extraSelfBounds += b
+                    }
+                }
+            } else {
+                remainingPreds.push(pred) { Comma.default() }
+            }
+        }
+    val templateBound = extraSelfBounds.firstOrNull() ?: return ""
+    val boundList = TypeParamBoundList()
+    boundList.push(templateBound.copy(path = Path.from(traitItem.ident))) { Plus.default() }
+    for (b in extraSelfBounds) {
+        if (b.path.lastKotlinTypeName() != traitName) {
+            boundList.push(b) { Plus.default() }
+        }
+    }
+    val selfParam =
+        GenericParam.TypeParam(
+            attrs = mutableListOf(),
+            ident = Ident.new(selfTp, Span.callSite()),
+            colonToken = Colon.default(),
+            bounds = boundList,
+            default = null,
+        )
+    val ownerParams = GenericParamList()
+    ownerParams.push(selfParam) { Comma.default() }
+    val syntheticOwnerGenerics = Generics.default().copy(params = ownerParams)
+    val cleanWhere =
+        tItem.sig.generics.whereClause?.let { wc ->
+            if (remainingPreds.isEmpty()) null else wc.copy(predicates = remainingPreds)
+        }
+    val cleanSig = tItem.sig.copy(generics = tItem.sig.generics.copy(whereClause = cleanWhere))
+    return withFunctionRenderScope(
+        sig = cleanSig,
+        selfTypeName = selfTp,
+        ownerGenerics = syntheticOwnerGenerics,
+        implGenerics = syntheticOwnerGenerics,
+        updateEnclosingFunctionName = false,
+    ) {
+        val sigParts =
+            renderFunctionSignatureParts(
+                sig = cleanSig,
+                visPrefix = "public ",
+                openPrefix = "",
+                selfTypeName = selfTp,
+                ownerGenerics = syntheticOwnerGenerics,
+                implGenerics = syntheticOwnerGenerics,
+                scopeSignatures = scopeSignatures,
+                isInterfaceMethod = false,
+                asTopLevelExtension = true,
+                fnBlock = defaultBlock,
+            ) ?: return@withFunctionRenderScope ""
+        val fnDoc = renderKDocFromAttributes(tItem.attrs, indent)
+        val retType = extractReturnSynType(cleanSig.output)
+        val shadows = computeReassignedParamShadows(cleanSig, defaultBlock, "$indent    ", selfTypeName = selfTp)
+        val body = renderBlock(defaultBlock, indent, selfTypeName = selfTp, returnType = retType, leadingInjectedLines = shadows, allowExpressionBody = true)
+        "$fnDoc$indent${sigParts.header} $body"
     }
 }
 
