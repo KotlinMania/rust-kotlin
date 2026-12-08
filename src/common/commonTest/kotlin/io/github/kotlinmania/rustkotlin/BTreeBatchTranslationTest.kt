@@ -8929,7 +8929,7 @@ class BTreeBatchTranslationTest {
     }
 
     @Test
-    fun `wave55 clears Splice Drain ambiguity, DropGuard, Cursor mutSliceInit, Read DropGuard deref, and Error Box lowering`() {
+    fun wave55SpliceDrainDropGuardCursorMutSliceInitReadDerefAndErrorBox() {
         val coreNs = "io.github.kotlinmania.rustlang.core"
         val allocNs = "io.github.kotlinmania.rustlang.alloc"
         val extCoreKt =
