@@ -743,7 +743,18 @@ private class MethodCallLoweringContext(
                 recvOwnerSimple != null &&
                 recvOwnerSimple in emitter.headerContext.crateDerefTargetSpecs
         if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
-            emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
+            val matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
+            if (!matchedCompanionExt) {
+                val resolvedOwner = emitter.resolveTypeAliasOwnerName(recvOwnerSimple)
+                val hasDirectMember =
+                    method in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty() ||
+                        method in emitter.inspector.instanceMethodsByType[resolvedOwner].orEmpty() ||
+                        emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
+                        emitter.scopedAbiKeysForRenderedType(resolvedOwner).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys }
+                if (!hasDirectMember) {
+                    emitter.registerUniqueCrateExtensionImportIfNeeded(method)
+                }
+            }
         } else if (recvOwnerSimple == null && method.isNotEmpty()) {
             emitter.registerUniqueCrateExtensionImportIfNeeded(method)
         }
@@ -2030,7 +2041,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         }
         if ((rawMethod == "max" || rawMethod == "min") && args.size == 1 && ctx.recvNumericKindForMethod == null) {
             val recvSimple =
-                ctx.inferredRecvTy
+                ctx.localOrInferredRecvTy
                     ?.removeSuffix("?")
                     ?.trim()
                     ?.simpleKotlinTypeName()
@@ -2052,6 +2063,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val expectedType = ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
             val targetTy = expectedType?.removeSuffix("?")?.trim()
             val recvRendered = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
+            if (recvRendered?.headKotlinTypePath()?.simpleKotlinTypeName() == "NonZero") return "$receiver.get()"
             if (emitter.isRenderedRustOwnedString(recvRendered) && emitter.isRenderedRustOwnedString(targetTy)) return receiver
             if (expectedType != null) {
                 emitter.tryResolveRustPathDependencyFromIntoCall(expr.receiver, expectedType, ctx.recvAtom, ctx.selfTypeName)?.let { return it }

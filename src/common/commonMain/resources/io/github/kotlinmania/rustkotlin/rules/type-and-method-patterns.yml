@@ -1006,7 +1006,7 @@ zeroArgSelfProducerMethods:
   - "epsilon min_positive_value max_finite min_finite"
 
 externalOverridableStdlibTraits:
-  - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator"
+  - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator Extend"
   - "BitOr BitAnd BitXor Not Add Sub Mul Div Rem Neg Shl Shr PanicPayload"
   - "AsRef AsMut Borrow BorrowMut"
 

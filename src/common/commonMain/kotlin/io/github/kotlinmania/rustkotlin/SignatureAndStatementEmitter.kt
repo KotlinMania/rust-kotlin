@@ -4723,8 +4723,38 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             seenCount = scopeSignatures[sigKey] ?: 0
         }
     }
-    scopeSignatures[sigKey] = seenCount + 1
-    if (seenCount > 0) return null
+    val kotlinOverloadKey =
+        if (asTopLevelExtension && hasReceiver && !isErasedRefOpsForwarding && '<' in receiverPrefix) {
+            val tpSet = activeTypeParamNames
+            val normRecv =
+                KotlinTokenWalker(receiverPrefix.removeSuffix("."))
+                    .tokens
+                    .joinToString("") { tok ->
+                        when (tok) {
+                            is KotlinLexToken.Ident -> if (tok.rawText in tpSet) "_TP" else tok.rawText
+                            is KotlinLexToken.Whitespace, is KotlinLexToken.Newline -> ""
+                            else -> tok.rawText
+                        }
+                    }
+            "kotlin-overload:$normRecv.$effectiveFnName(${paramTypeSignatureKeys.joinToString(",")})"
+        } else {
+            null
+        }
+    var jvmNamePrefix = ""
+    if (seenCount > 0 && kotlinOverloadKey != null && (scopeSignatures[kotlinOverloadKey] ?: 0) == 0) {
+        scopeSignatures[sigKey] = seenCount + 1
+        scopeSignatures[kotlinOverloadKey] = 1
+        val recvBase = receiverKey.removeSuffix(".").substringAfterLast('.').filter { it.isLetterOrDigit() }
+        val fnClean = effectiveFnName.removeSurrounding("`")
+        val fnCap = fnClean.replaceFirstChar { it.uppercase() }
+        jvmNamePrefix = "@kotlin.jvm.JvmName(\"${recvBase}${fnCap}Overload${seenCount + 1}\") "
+    } else {
+        scopeSignatures[sigKey] = seenCount + 1
+        if (kotlinOverloadKey != null && seenCount == 0) {
+            scopeSignatures[kotlinOverloadKey] = 1
+        }
+        if (seenCount > 0) return null
+    }
 
     val retType = extractReturnSynType(sig.output)
     val prevExternRet = inExternAbiSignature
@@ -5147,7 +5177,7 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
             }
         }
     return RenderedFunctionSignature(
-        header = "${visPrefix}${effectiveOpenPrefix}${operatorPrefix}${infixPrefix}${inlinePrefix}fun ${typeParamsPart}${receiverPrefix}$effectiveFnName(${finalParams.joinToString(", ")})${retTypeStr}$whereClause",
+        header = "${jvmNamePrefix}${visPrefix}${effectiveOpenPrefix}${operatorPrefix}${infixPrefix}${inlinePrefix}fun ${typeParamsPart}${receiverPrefix}$effectiveFnName(${finalParams.joinToString(", ")})${retTypeStr}$whereClause",
         effectiveFnName = effectiveFnName,
         paramForwardArgs = paramForwardArgs,
         typeParamNames = typeParamNames,

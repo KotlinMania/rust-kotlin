@@ -521,4 +521,65 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(tcpKt, "import $allocNs.io.read.Read")
     }
+
+    @Test
+    fun specializedGenericOverloadsExtendOverrideNonZeroIntoAndPtrReadLowerCleanly() {
+        val nodeRs =
+            """
+            use core::num::NonZero;
+            pub struct Leaf;
+            pub struct Internal;
+            pub struct LeafOrInternal;
+            pub struct NodeRef<B, K, V, Type> {
+                pub height: usize,
+                _m: core::marker::PhantomData<(B, K, V, Type)>,
+            }
+            impl<B, K, V> NodeRef<B, K, V, Leaf> {
+                pub fn forget_type(self) -> NodeRef<B, K, V, LeafOrInternal> {
+                    NodeRef { height: self.height, _m: core::marker::PhantomData }
+                }
+            }
+            impl<B, K, V> NodeRef<B, K, V, Internal> {
+                pub fn forget_type(self) -> NodeRef<B, K, V, LeafOrInternal> {
+                    NodeRef { height: self.height, _m: core::marker::PhantomData }
+                }
+                pub fn from_height(h: NonZero<usize>) -> usize {
+                    h.into()
+                }
+            }
+            """.trimIndent()
+        val setRs =
+            """
+            use core::ptr;
+            pub struct MySet<T>(T);
+            impl<T> Extend<T> for MySet<T> {
+                fn extend<I: IntoIterator<Item = T>>(&mut self, _iter: I) {}
+            }
+            impl<T> MySet<T> {
+                pub unsafe fn read_self(&mut self) -> MySet<T> {
+                    unsafe { ptr::read(self) }
+                }
+            }
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("node.rs" to nodeRs, "set.rs" to setRs),
+                splitModuleRoots = true,
+            )
+        val nodeHeader =
+            header.withCrateMetadata(metadata).copy(
+                packageName = "$namespace.node",
+                crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+            )
+        val nodeKt = renderSingleKotlinFile(nodeRs, nodeHeader).text
+        assertContains(nodeKt, "NodeRef<B, K, V, Leaf>.forgetType()")
+        assertContains(nodeKt, "NodeRef<B, K, V, Internal>.forgetType()")
+        assertContains(nodeKt, "@kotlin.jvm.JvmName(\"NodeRefForgetTypeOverload2\")")
+        assertContains(nodeKt, "h.get()")
+
+        val setKt = renderSingleKotlinFile(setRs, nodeHeader.copy(packageName = "$namespace.set")).text
+        assertContains(setKt, "override fun <")
+        assertContains(setKt, "extend(")
+        assertContains(setKt, "read<MySet<T>>(")
+    }
 }

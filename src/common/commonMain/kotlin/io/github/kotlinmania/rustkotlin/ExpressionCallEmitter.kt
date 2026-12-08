@@ -371,6 +371,28 @@ internal class CallLoweringContext(
         tryRenderStandaloneCompanionTraitStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+        if (explicitGenericArgs.isEmpty() &&
+            nonUnitArgs.size == 1 &&
+            '<' !in callee &&
+            (
+                (plainCalleeBase == "read" && emitter.importedSimpleNameToPkg["read"]?.endsWith(".ptr") == true) ||
+                    plainCalleeBase.endsWith(".ptr.read")
+            )
+        ) {
+            val rawArg0 = emitter.unwrapParenOrGroupExpr(nonUnitArgs[0])
+            val inferredPointee =
+                when (rawArg0) {
+                    is Expr.Reference -> emitter.inferExprRenderedType(rawArg0.expr, selfTypeName)
+                    is Expr.Cast -> (unwrapSynType(rawArg0.ty) as? SynType.Ptr)?.let { emitter.renderType(it.elem, selfTypeName) }
+                    else -> emitter.inferExprRenderedType(rawArg0, selfTypeName)
+                }?.removeSuffix("?")?.trim()
+            val pointeeHead = inferredPointee?.headKotlinTypePath()?.simpleKotlinTypeName()
+            if (!inferredPointee.isNullOrEmpty() &&
+                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit")
+            ) {
+                callee = "$callee<$inferredPointee>"
+            }
+        }
         return renderFinalCallWithAdapters(plainCalleeBase, explicitGenericArgs, fullArgs, savedParseTarget, subslicePreStmts, subslicePostStmts)
     }
 
@@ -2184,14 +2206,14 @@ private fun KotlinJ2KEmitter.resolveCalleeFormalTypeParamNames(
     return emptyList()
 }
 
-internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase: String) {
-    if ('.' !in plainCalleeBase) return
+internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase: String): Boolean {
+    if ('.' !in plainCalleeBase) return false
     val ownerPart = plainCalleeBase.substringBeforeLast('.')
     val methodPart = plainCalleeBase.substringAfterLast('.')
-    if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
+    if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return false
     val ownerSimple = ownerPart.simpleKotlinTypeName()
-    if (ownerSimple.isEmpty()) return
-    if (ownerSimple in inspector.declaredTraitsByName) return
+    if (ownerSimple.isEmpty()) return false
+    if (ownerSimple in inspector.declaredTraitsByName) return false
     val resolvedOwnerSimple = resolveTypeAliasOwnerName(ownerSimple)
     val extKey = "$ownerSimple.$methodPart"
     val resolvedExtKey = "$resolvedOwnerSimple.$methodPart"
@@ -2205,7 +2227,7 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
         }
     val extSubpkgs = headerContext.crateCompanionExtensionSubpackages["$effectiveOwnerSimple.$methodPart"]
     if (extSubpkgs != null) {
-        val nsPrefix = currentNamespacePrefix() ?: return
+        val nsPrefix = currentNamespacePrefix() ?: return false
         val curSub = currentSubpackageString()
         val ownerPkg =
             if ('.' in ownerPart && effectiveOwnerSimple == ownerSimple) {
@@ -2224,7 +2246,7 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
                 if (ownerSub != null && ownerSub in extSubpkgs) {
                     ownerSub
                 } else if (ownerSub != null && "$ownerSub.$effectiveOwnerSimple.$methodPart" in headerContext.crateInstanceMethodKeys) {
-                    return
+                    return true
                 } else {
                     extSubpkgs.singleOrNull()
                 }
@@ -2246,12 +2268,12 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
             val fq = if (effectiveSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$effectiveSubpkg.$methodPart"
             CoreIntrinsicLowering.registerCoreImport(this, fq)
         }
-        return
+        return true
     }
     val externalPkgs =
         headerContext.externalCompanionExtensionPackages[extKey]
             ?: (if (resolvedOwnerSimple != ownerSimple) headerContext.externalCompanionExtensionPackages[resolvedExtKey] else null)
-            ?: return
+            ?: return false
     val ownerPkg =
         if ('.' in ownerPart) {
             ownerPart.substringBeforeLast('.')
@@ -2263,9 +2285,10 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
             ownerPkg
         } else {
             externalPkgs.firstOrNull()
-        } ?: return
-    if (targetExtPkg == headerContext.packageName) return
+        } ?: return false
+    if (targetExtPkg == headerContext.packageName) return true
     CoreIntrinsicLowering.registerCoreImport(this, "$targetExtPkg.$methodPart")
+    return true
 }
 
 private val COMMON_UNINFERRED_EXTENSION_SKIP_NAMES =
