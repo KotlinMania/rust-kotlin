@@ -254,7 +254,7 @@ coreExtensionImportRoutes:
     subpkg: "slice"
     symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut getMut getUnchecked getUncheckedMut copyFromSlice asAscii asPtr asMutPtr"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
-  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
+  - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
   - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }
   - { condition: always, subpkg: "fmt", symbols: "fmt writeFmt" }
   - condition: atomicIdent

@@ -114,8 +114,9 @@ internal fun collectDisambiguatedAssocTypesFromBounds(
 ): LiftedAssocSpec {
     val existingParams = combinedParams.mapNotNull(GenericParam::asKotlinTypeParamName).toSet()
     val occurrences = mutableListOf<Pair<String?, String>>()
+    val intoIterOwnerByConstraint = mutableListOf<Pair<String?, String>>()
 
-    fun inspectBounds(ownerTp: String?, bounds: List<TypeParamBound>) {
+    fun inspectBounds(ownerTp: String?, bounds: List<TypeParamBound>, skipAssocs: Set<String> = emptySet()) {
         val allBoundAssocs = linkedSetOf<String>()
         for (b in bounds) {
             if (b is TypeParamBound.Trait) {
@@ -149,7 +150,7 @@ internal fun collectDisambiguatedAssocTypesFromBounds(
                         else -> continue
                     }
                 for (assoc in lookupDefaultlessAssocs(ktTrait, b.path)) {
-                    if (assoc !in boundAssocs && assoc != ownerTypeSimpleName && assoc !in existingParams) {
+                    if (assoc !in boundAssocs && assoc !in skipAssocs && assoc != ownerTypeSimpleName && assoc !in existingParams) {
                         occurrences += ownerTp to assoc
                     }
                 }
@@ -157,7 +158,15 @@ internal fun collectDisambiguatedAssocTypesFromBounds(
                 if (constraintAngle != null) {
                     for (ga in constraintAngle.args.toList()) {
                         if (ga is GenericArgument.ConstraintArg) {
-                            inspectBounds(null, ga.constraint.bounds.toList())
+                            val caAssocKt = rustTypeIdentToKotlin(ga.constraint.ident.cleanIdent())
+                            val childSkip =
+                                if (ktTrait == "IntoIterator" && caAssocKt == "IntoIter") {
+                                    intoIterOwnerByConstraint += ownerTp to caAssocKt
+                                    skipAssocs + "Item"
+                                } else {
+                                    skipAssocs
+                                }
+                            inspectBounds(null, ga.constraint.bounds.toList(), skipAssocs = childSkip)
                         }
                     }
                 }
@@ -201,6 +210,15 @@ internal fun collectDisambiguatedAssocTypesFromBounds(
         }
         if (targetName !in lifted) {
             lifted += targetName
+        }
+    }
+    for ((ownerTp, caAssocKt) in intoIterOwnerByConstraint) {
+        if (ownerTp != null) {
+            val ownerItemName = byOwnerAndAssoc[ownerTp to "Item"]
+            val liftedIntoIterName = byOwnerAndAssoc[ownerTp to caAssocKt] ?: caAssocKt
+            if (ownerItemName != null && (liftedIntoIterName to "Item") !in byOwnerAndAssoc) {
+                byOwnerAndAssoc[liftedIntoIterName to "Item"] = ownerItemName
+            }
         }
     }
     return LiftedAssocSpec(lifted, byOwnerAndAssoc, ownerByLiftedName)
@@ -1004,7 +1022,7 @@ private fun KotlinJ2KEmitter.extractWrapperPointeeFromRenderedType(
     }
 }
 
-private fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
+internal fun KotlinJ2KEmitter.inferErasedPointerPointeeRenderedType(
     argExpr: Expr,
     selfTypeName: String?,
 ): String? {
@@ -3861,12 +3879,14 @@ internal fun renderedKotlinTypeToSynType(renderedRaw: String): SynType? {
 internal fun unifyCalleeParamTypeBindings(
     calleeSig: Signature,
     callerArgSynTypes: List<SynType?>,
+    extraTypeParamNames: Set<String> = emptySet(),
 ): Map<String, SynType> {
     val calleeParamNames =
         calleeSig.generics.params
             .toList()
             .filterIsInstance<GenericParam.TypeParam>()
             .mapTo(linkedSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+            .apply { addAll(extraTypeParamNames) }
     if (calleeParamNames.isEmpty()) return emptyMap()
     val out = linkedMapOf<String, SynType>()
 
@@ -4312,7 +4332,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         ?: sourceInitializerType(argExpr)
                         ?: inferExprRenderedType(argExpr, selfTypeName)?.let(::renderedKotlinTypeToSynType)
                 }
-            val unified = unifyCalleeParamTypeBindings(calleeSig, argSyns).toMutableMap()
+            val unified = unifyCalleeParamTypeBindings(calleeSig, argSyns, extraTypeParamNames = ownerOnlyTypeParamNames).toMutableMap()
             for ((paramIdx, formalTp) in extractStrippedPointerParamTypeParams(calleeSig)) {
                 if (formalTp in unified) continue
                 val argExpr = rawCallArgs.getOrNull(paramIdx) ?: continue

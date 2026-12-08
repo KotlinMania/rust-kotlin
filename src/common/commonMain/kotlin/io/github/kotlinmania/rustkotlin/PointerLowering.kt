@@ -1077,7 +1077,32 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
         val substitutions = parameters.zip(nonConstAngleTypeArgs).toMap()
         sourceAssociatedParameters(declGenerics).map { parameter ->
             val actual = parameter.projectedOwner?.let { resolveLayoutType(it, substitutions) } ?: substitutions[parameter.owner]
-            val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) }
+            val scopeAssocBinding =
+                actual?.let { actTy ->
+                    val u = unwrapSynType(actTy)
+                    val pathSegs =
+                        (u as? SynType.Path)
+                            ?.takeIf { it.qself == null }
+                            ?.path
+                            ?.segments
+                            ?.toList()
+                            .orEmpty()
+                    when (pathSegs.size) {
+                        1 -> {
+                            val keyKt = rustTypeIdentToKotlin(pathSegs[0].cleanIdent())
+                            currentTypeParamAssocBindings[keyKt]?.get(parameter.associated)
+                        }
+                        2 -> {
+                            val ownerKt = rustTypeIdentToKotlin(pathSegs[0].cleanIdent())
+                            val assocKt = rustTypeIdentToKotlin(pathSegs[1].cleanIdent())
+                            val liftedOwnerKt = resolveLiftedAssocParamName(ownerKt, assocKt)
+                            liftedOwnerKt?.let { currentTypeParamAssocBindings[it]?.get(parameter.associated) }
+                                ?: currentTypeParamAssocBindings[assocKt]?.get(parameter.associated)
+                        }
+                        else -> null
+                    }
+                }
+            val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) } ?: scopeAssocBinding
             when {
                 binding != null -> renderType(binding, selfType)
                 parameter.trait == "ToOwned" && parameter.associated == "Owned" && actual != null -> {

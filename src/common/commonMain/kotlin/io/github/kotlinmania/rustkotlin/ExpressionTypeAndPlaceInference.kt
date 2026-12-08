@@ -1202,8 +1202,9 @@ private class ExprTypeInferenceEngine(
                         rawCalleeSegs.takeLast(2) == listOf("slice", "from_raw_parts_mut")
                 )
         if (isFromRawPartsCall) {
-            val ptrTy = emitter.inferExprRenderedType(expr.args.toList()[0], selfTypeName)
-            val elem = rawPointerPointeeType(ptrTy)
+            val arg0 = expr.args.toList()[0]
+            val ptrTy = emitter.inferExprRenderedType(arg0, selfTypeName)
+            val elem = rawPointerPointeeType(ptrTy) ?: emitter.inferErasedPointerPointeeRenderedType(arg0, selfTypeName)
             if (elem != null) {
                 return if (rawCalleeSegs.last().endsWith("_mut")) "MutableList<$elem>" else "List<$elem>"
             }

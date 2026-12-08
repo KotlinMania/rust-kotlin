@@ -993,8 +993,37 @@ private class MethodCallLoweringContext(
                                         it !in emitter.activeTypeParamNames
                                 }
                             }
+                        val someCallInnerArg =
+                            if (cleanMethod == "extend" &&
+                                argIdx == 0 &&
+                                allMethodArgs.size == 1 &&
+                                "Some" !in emitter.inspector.declaredTypeNames &&
+                                emitter.hasCrateDeclaredTrait("IntoIterator")
+                            ) {
+                                (emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.Call)
+                                    ?.takeIf { call ->
+                                        call.args.len() == 1 &&
+                                            (emitter.unwrapParenOrGroupExpr(call.func) as? Expr.Path)
+                                                ?.takeIf { it.qself == null }
+                                                ?.path
+                                                ?.lastCleanIdent() == "Some"
+                                    }?.args
+                                    ?.first()
+                            } else {
+                                null
+                            }
                         val renderedArg =
-                            if (expectsAtomicArg) {
+                            if (someCallInnerArg != null) {
+                                val oncePkg = emitter.resolveCrateSubpackageTargetPkg("once")
+                                val onceRef =
+                                    if (oncePkg != null) {
+                                        emitter.bindOrQualifyResolvedCrossSymbol("$oncePkg.once")
+                                    } else {
+                                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                                        emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.iter.sources.once.once")
+                                    }
+                                "$onceRef(${emitter.renderExpr(someCallInnerArg, indent, selfTypeName)})"
+                            } else if (expectsAtomicArg) {
                                 emitter.renderTypedNumericInitializer(argExpr, atomicArgKind, indent, selfTypeName)
                             } else if (closureExpectation != null) {
                                 val prevClosureExpectedParamTys = emitter.currentClosureExpectedParamTypes

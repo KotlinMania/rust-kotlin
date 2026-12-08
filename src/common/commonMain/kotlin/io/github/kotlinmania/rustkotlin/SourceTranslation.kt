@@ -1622,7 +1622,25 @@ private class BlanketImplAndOwnerMatcher(
                 emitter.isImplicitStdlibSupertraitPath(path) &&
                     !(isDeclaredTraitInterface && path.lastKotlinTypeName() in setOf("Default", "Hasher"))
             }
-        if (hasExtraBounds) {
+        val hasNonNominalImplBound =
+            impl.traitPath != null &&
+                (
+                    impl.generics.params
+                        .toList()
+                        .filterIsInstance<GenericParam.TypeParam>()
+                        .flatMap { it.bounds.toList() } +
+                        impl.generics.whereClause
+                            ?.predicates
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<WherePredicate.TypePredicate>()
+                            .flatMap { it.bounds.toList() }
+                ).any { bound ->
+                    bound is TypeParamBound.Trait &&
+                        bound.maybe == null &&
+                        bound.path.lastKotlinTypeName()?.let(emitter::isNonNominalOnlyTrait) == true
+                }
+        if (hasExtraBounds || hasNonNominalImplBound) {
             if (impl.traitPath != null) return null
             val activeImplItems = impl.items.filterNot(::implItemHasDocOnlyCfg)
             if (activeImplItems.none { it is ImplItem.Const } &&

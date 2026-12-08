@@ -1418,6 +1418,22 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                     } else {
                         sbList
                     }
+                val withIntoIterSuper =
+                    if (!headerContext.rawAbiMode &&
+                        traitName == "Iterator" &&
+                        selfParamName != null &&
+                        "Item" in assocTypeNames &&
+                        hasCrateDeclaredTrait("IntoIterator") &&
+                        withDropSuper.none { it.headKotlinTypePath().simpleKotlinTypeName() == "IntoIterator" }
+                    ) {
+                        val intoIterRef =
+                            resolveCrateSubpackageTargetPkg("IntoIterator")
+                                ?.let { pkg -> bindOrQualifyResolvedCrossSymbol("$pkg.IntoIterator") }
+                                ?: "IntoIterator"
+                        withDropSuper + "$intoIterRef<Item, $selfParamName>"
+                    } else {
+                        withDropSuper
+                    }
                 val baseWc =
                     renderWhereClause(
                         item.generics.whereClause,
@@ -1426,7 +1442,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         extraDeclaredNames = setOfNotNull(selfParamName) + assocTypeNames,
                     )
                 val mergedWc = mergeWhereClauses(baseWc, assocWhereClauses)
-                withDropSuper to mergedWc
+                withIntoIterSuper to mergedWc
             }
 
         sb.append("${indent}${vis}interface $traitName$typeParams")
@@ -2210,6 +2226,17 @@ private fun KotlinJ2KEmitter.appendSyntheticCoreTraitBridges(
     ) {
         members += "$indent    public override fun close(): Unit = drop()"
     }
+    if (!headerContext.rawAbiMode &&
+        traitName == "Iterator" &&
+        "Item" in assocTypeNames &&
+        hasCrateDeclaredTrait("IntoIterator") &&
+        reserveUniqueSignature(traitSignatures, "intoIter()")
+    ) {
+        val selfTypeParam = memberSelfType.headKotlinTypePath().simpleKotlinTypeName()
+        if (selfTypeParam.isNotEmpty() && selfTypeParam != traitName) {
+            members += "$indent    @Suppress(\"UNCHECKED_CAST\")\n$indent    public override fun intoIter(): $selfTypeParam = this as $selfTypeParam"
+        }
+    }
     if (!hasCrateDeclaredTrait("Iterator") && "Iterator" !in inspector.declaredTraitsByName) {
         extractIteratorSupertraitSpec(item.supertraits.toList(), memberSelfType)?.let { iterSuperSpec ->
             if (reserveUniqueSignature(traitSignatures, "next()")) {
@@ -2638,6 +2665,25 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     if (isAttachedDynTraitCompanionImplFor(item) != null) {
         return ""
     }
+    if (!isLocalItem &&
+        !headerContext.rawAbiMode &&
+        item.traitPath?.path?.lastKotlinTypeName() == "IntoIterator" &&
+        hasCrateDeclaredTrait("Iterator")
+    ) {
+        val selfTpIdent = singleUnqualifiedPathIdent(unwrapSynType(item.selfType))
+        val isBlanketIteratorImpl =
+            selfTpIdent != null &&
+                item.generics.params
+                    .toList()
+                    .filterIsInstance<GenericParam.TypeParam>()
+                    .any { gp ->
+                        gp.ident.cleanIdent() == selfTpIdent &&
+                            gp.bounds.toList().any { b -> b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == "Iterator" }
+                    }
+        if (isBlanketIteratorImpl) {
+            return ""
+        }
+    }
     val implGenerics = projectStandaloneSelfTraitBound(item)
     val writableSliceReceivers = borrowedSliceReceiverMethods(item).filterValues { it }.keys
     val implComments = (renderLeadingTrivia(item, indent) + renderKDocFromAttributes(item.attrs, indent)).trimEnd()
@@ -2648,6 +2694,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     val prevStandaloneReceiverlessTargets = currentStandaloneImplReceiverlessFnTargets
     val prevAssocTypes = currentImplAssocTypes
     val prevAssocParamNameByOwner = currentAssocParamNameByOwner
+    val prevTypeParamAssocBindings = currentTypeParamAssocBindings
     val prevInTopLevelExtension = inTopLevelExtensionImpl
     val implLiftedSpec =
         liftDisambiguatedAssocTypesFromBounds(
@@ -2658,6 +2705,10 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
         )
     if (implLiftedSpec.byOwnerAndAssoc.isNotEmpty()) {
         currentAssocParamNameByOwner = prevAssocParamNameByOwner + implLiftedSpec.byOwnerAndAssoc
+    }
+    val implExplicitAssocBindings = collectExplicitAssocBindingsFromGenerics(implGenerics)
+    if (implExplicitAssocBindings.isNotEmpty()) {
+        currentTypeParamAssocBindings = prevTypeParamAssocBindings + implExplicitAssocBindings
     }
     val implSubst =
         withGenericParamScope(implGenerics) {
@@ -3091,12 +3142,55 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
     } finally {
         currentImplAssocTypes = prevAssocTypes
         currentAssocParamNameByOwner = prevAssocParamNameByOwner
+        currentTypeParamAssocBindings = prevTypeParamAssocBindings
         currentStandaloneImplTraitPath = prevStandaloneTraitPath
         currentStandaloneImplSelfSynType = prevStandaloneSelfTy
         currentStandaloneImplReceiverlessFnTargets = prevStandaloneReceiverlessTargets
         inTopLevelExtensionImpl = prevInTopLevelExtension
         substitutedTypeParamTypes = prevSubst
     }
+}
+
+private fun collectExplicitAssocBindingsFromGenerics(generics: Generics): Map<String, Map<String, SynType>> {
+    val out = linkedMapOf<String, MutableMap<String, SynType>>()
+    fun record(ownerKey: String, bounds: List<TypeParamBound>) {
+        for (b in bounds) {
+            if (b !is TypeParamBound.Trait || b.maybe != null) continue
+            val angleArgs =
+                (
+                    b.path.segments
+                        .last()
+                        ?.arguments as? PathArguments.AngleBracketed
+                )?.args
+                    ?.toList()
+                    .orEmpty()
+            for (ga in angleArgs) {
+                when (ga) {
+                    is GenericArgument.AssocTypeArg -> {
+                        val assocKt = rustTypeIdentToKotlin(ga.assoc.ident.cleanIdent())
+                        out.getOrPut(ownerKey, ::linkedMapOf).getOrPut(assocKt) { ga.assoc.ty }
+                    }
+                    is GenericArgument.ConstraintArg -> {
+                        val assocKt = rustTypeIdentToKotlin(ga.constraint.ident.cleanIdent())
+                        record(assocKt, ga.constraint.bounds.toList())
+                    }
+                    else -> {}
+                }
+            }
+        }
+    }
+    for (gp in generics.params.toList()) {
+        if (gp is GenericParam.TypeParam) {
+            record(rustTypeIdentToKotlin(gp.ident.cleanIdent()), gp.bounds.toList())
+        }
+    }
+    for (pred in generics.wherePredicatesList()) {
+        if (pred is WherePredicate.TypePredicate) {
+            val tpKt = singleUnqualifiedPathIdent(unwrapSynType(pred.boundedTy))?.let(::rustTypeIdentToKotlin) ?: continue
+            record(tpKt, pred.bounds.toList())
+        }
+    }
+    return out.mapValues { it.value.toMap() }
 }
 
 private fun KotlinJ2KEmitter.projectStandaloneSelfTraitBound(item: Item.Impl): Generics {

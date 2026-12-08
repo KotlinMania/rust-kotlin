@@ -1306,10 +1306,15 @@ internal class TypePathLoweringContext(
         if (bounded == null) return false
         if (bounded == associated) return true
         if (bounded in emitter.currentTraitAssocParamNames && associated !in projectedAssociatedNames) {
-            val ownedByOtherParam =
+            val ownedByBounded =
                 emitter.currentAssocParamNameByOwner.entries.any { (key, liftedName) ->
-                    liftedName == associated && key.first != bounded
+                    liftedName == associated && key.first == bounded
                 }
+            val ownedByOtherParam =
+                !ownedByBounded &&
+                    emitter.currentAssocParamNameByOwner.entries.any { (key, liftedName) ->
+                        liftedName == associated && key.first != bounded
+                    }
             if ((associated !in emitter.activeTypeParamNames && associated !in emitter.currentTraitAssocParamNames) || ownedByOtherParam) {
                 return true
             }
@@ -1888,7 +1893,7 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
             traitKt != null &&
             (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits &&
             !(
-                qselfHead in activeTypeParamNames &&
+                (qselfHead in activeTypeParamNames || qselfHead in currentTraitAssocParamNames) &&
                     (
                         assocKt in activeTypeParamNames ||
                             assocKt in currentTraitAssocParamNames ||
@@ -2424,6 +2429,34 @@ internal class TypeParameterClauseEmitter(
                             !b.startsWith("SimdElement")
                         ) {
                             clauses += "$boundedTy : $b"
+                            if (bound is TypeParamBound.Trait &&
+                                bound.maybe == null &&
+                                bound.path.lastKotlinTypeName() in setOf("TrustedLen", "FusedIterator") &&
+                                emitter.hasCrateDeclaredTrait("Iterator")
+                            ) {
+                                val itemAssocTy =
+                                    (
+                                        bound.path.segments
+                                            .last()
+                                            ?.arguments as? PathArguments.AngleBracketed
+                                    )?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                        ?.firstOrNull { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) == "Item" }
+                                        ?.assoc
+                                        ?.ty
+                                if (itemAssocTy != null) {
+                                    val renderedItem = emitter.renderType(itemAssocTy, selfTypeName).trim()
+                                    if (renderedItem.isNotEmpty() && !boundMentionsPrunedName(renderedItem, prunedBoundArgNames)) {
+                                        val iterRef =
+                                            emitter
+                                                .resolveCrateSubpackageTargetPkg("Iterator")
+                                                ?.let { pkg -> emitter.bindOrQualifyResolvedCrossSymbol("$pkg.Iterator") }
+                                                ?: "Iterator"
+                                        clauses += "$boundedTy : $iterRef<$boundedTy, $renderedItem>"
+                                    }
+                                }
+                            }
                         }
                     }
                 } finally {

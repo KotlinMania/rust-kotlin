@@ -3750,7 +3750,7 @@ class BTreeBatchTranslationTest {
         val iterInnerKt = renderCore(9, "array.iter.iterinner")
         assertContains(iterInnerKt, "PolymorphicIter<MutableList<MaybeUninit<T>>>.asMutSlice")
         assertContains(iterInnerKt, "data = MutableList(n) { MaybeUninit.uninit(UnresolvedTypeLayout<T>()) }")
-        assertContains(iterInnerKt, "PolymorphicIter.empty(")
+        assertContains(iterInnerKt, "PolymorphicIter.empty<T>(")
         assertFalse("PolymorphicIter.empty<MutableList<" in iterInnerKt, iterInnerKt)
     }
 
@@ -4056,5 +4056,325 @@ class BTreeBatchTranslationTest {
         assertContains(flattenKt, "class Flatten<I : Iterator<I, Item>, Item, IntoIter>")
         assertContains(flattenKt, "FlattenCompat<I, IntoIter>")
         assertContains(flattenKt, "Item : IntoIterator<*, IntoIter>")
+    }
+
+    @Test
+    fun wave33AdaptersFromTryFlattenAssocBindingsDrainSliceDropIterInnerEmptyAndCollectExtendLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    use crate::ops::Try;
+                    pub enum ControlFlow<B, C = ()> {
+                        Continue(C),
+                        Break(B),
+                    }
+                    impl<R: Try> ControlFlow<R, R::Output> {
+                        pub fn from_try(r: R) -> Self {
+                            match R::branch(r) {
+                                ControlFlow::Continue(v) => ControlFlow::Continue(v),
+                                ControlFlow::Break(v) => ControlFlow::Break(R::from_residual(v)),
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::ops::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            let mut accum = init;
+                            while let Some(x) = self.next() {
+                                accum = f(accum, x)?;
+                            }
+                            try { accum }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/marker.rs" to
+                    """
+                    use crate::iter::Iterator;
+                    pub unsafe trait TrustedLen: Iterator {}
+                    """.trimIndent(),
+                "iter/sources/once.rs" to
+                    """
+                    use crate::iter::Iterator;
+                    pub struct Once<T>(Option<T>);
+                    pub fn once<T>(value: T) -> Once<T> { Once(Some(value)) }
+                    impl<T> Iterator for Once<T> {
+                        type Item = T;
+                        fn next(&mut self) -> Option<T> { self.0.take() }
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::{Iterator, TrustedLen};
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    impl<I: Iterator> IntoIterator for I {
+                        type Item = I::Item;
+                        type IntoIter = I;
+                        fn into_iter(self) -> I { self }
+                    }
+                    pub trait Extend<A> {
+                        fn extend<T: IntoIterator<Item = A>>(&mut self, iter: T);
+                        fn extend_one(&mut self, item: A) {
+                            self.extend(Some(item));
+                        }
+                    }
+                    fn default_extend<ExtendT, I, T>(collection: &mut ExtendT, iter: I)
+                    where
+                        ExtendT: Extend<T>,
+                        I: IntoIterator<Item = T>,
+                    {
+                        trait SpecExtend<I> {
+                            fn extend(&mut self, iter: I);
+                        }
+                        impl<ExtendT, I, T> SpecExtend<I> for ExtendT
+                        where
+                            ExtendT: Extend<T>,
+                            I: TrustedLen<Item = T>,
+                        {
+                            fn extend(&mut self, mut iter: I) {
+                                let _ = iter.next();
+                            }
+                        }
+                        collection.extend(iter.into_iter());
+                    }
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    use crate::iter::Iterator;
+                    use crate::ops::{ControlFlow, Try};
+                    pub struct GenericShunt<'a, I, R> {
+                        iter: I,
+                        residual: &'a mut Option<R>,
+                    }
+                    impl<I, R> Iterator for GenericShunt<'_, I, R>
+                    where
+                        I: Iterator<Item: Try<Residual = R>>,
+                    {
+                        type Item = <I::Item as Try>::Output;
+                        fn next(&mut self) -> Option<Self::Item> { None }
+                        fn try_fold<B, F, T>(&mut self, init: B, mut f: F) -> T
+                        where
+                            F: FnMut(B, Self::Item) -> T,
+                            T: Try<Output = B>,
+                        {
+                            self.iter.try_fold(init, |acc, x| match Try::branch(x) {
+                                ControlFlow::Continue(x) => ControlFlow::from_try(f(acc, x)),
+                                ControlFlow::Break(r) => {
+                                    *self.residual = Some(r);
+                                    ControlFlow::Break(try { acc })
+                                }
+                            });
+                            T::from_output(init)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::{DoubleEndedIterator, IntoIterator, Iterator};
+                    pub struct FlattenCompat<I, U> {
+                        iter: I,
+                        front: Option<U>,
+                    }
+                    pub struct FlatMap<I, U: IntoIterator, F> {
+                        inner: FlattenCompat<I, U::IntoIter>,
+                        f: F,
+                    }
+                    impl<I: DoubleEndedIterator, U, F> DoubleEndedIterator for FlatMap<I, U, F>
+                    where
+                        F: FnMut(I::Item) -> U,
+                        U: IntoIterator<IntoIter: DoubleEndedIterator>,
+                    {
+                        fn next_back(&mut self) -> Option<U::Item> {
+                            None
+                        }
+                    }
+                    pub struct Flatten<I: Iterator<Item: IntoIterator>> {
+                        inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+                    }
+                    impl<I, U> Iterator for Flatten<I>
+                    where
+                        I: Iterator<Item: IntoIterator<IntoIter = U, Item = U::Item>>,
+                        U: Iterator,
+                    {
+                        type Item = U::Item;
+                        fn next(&mut self) -> Option<U::Item> { None }
+                    }
+                    """.trimIndent(),
+                "array/iter/iter_inner.rs" to
+                    """
+                    use crate::mem::MaybeUninit;
+                    trait PartialDrop {
+                        unsafe fn partial_drop(&mut self, len: usize);
+                    }
+                    impl<T> PartialDrop for [MaybeUninit<T>] {
+                        unsafe fn partial_drop(&mut self, _len: usize) {
+                            unsafe { self.assume_init_drop(); }
+                        }
+                    }
+                    pub struct PolymorphicIter<DATA: ?Sized>
+                    where
+                        DATA: PartialDrop,
+                    {
+                        data: DATA,
+                    }
+                    impl<DATA: ?Sized> Drop for PolymorphicIter<DATA>
+                    where
+                        DATA: PartialDrop,
+                    {
+                        fn drop(&mut self) {
+                            unsafe { self.data.partial_drop(0); }
+                        }
+                    }
+                    impl<T, const N: usize> PolymorphicIter<[MaybeUninit<T>; N]> {
+                        pub fn empty() -> Self {
+                            loop {}
+                        }
+                    }
+                    trait SpecPolymorphicIterClone<const N: usize> {
+                        fn spec_clone(this: &PolymorphicIter<[MaybeUninit<Self>; N]>) -> PolymorphicIter<[MaybeUninit<Self>; N]>
+                        where
+                            Self: Sized;
+                    }
+                    impl<T: Clone, const N: usize> SpecPolymorphicIterClone<N> for T {
+                        default fn spec_clone(this: &PolymorphicIter<[MaybeUninit<Self>; N]>) -> PolymorphicIter<[MaybeUninit<Self>; N]> {
+                            let new = PolymorphicIter::<[MaybeUninit<T>; N]>::empty();
+                            let _ = this;
+                            new
+                        }
+                    }
+                    impl<T: Copy, const N: usize> SpecPolymorphicIterClone<N> for T {
+                        fn spec_clone(this: &PolymorphicIter<[MaybeUninit<Self>; N]>) -> PolymorphicIter<[MaybeUninit<Self>; N]> {
+                            let new = PolymorphicIter::<[MaybeUninit<T>; N]>::empty();
+                            let _ = this;
+                            new
+                        }
+                    }
+                    impl<T: Clone, const N: usize> Clone for PolymorphicIter<[MaybeUninit<T>; N]> {
+                        fn clone(&self) -> Self {
+                            SpecPolymorphicIterClone::<N>::spec_clone(self)
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    use crate::array::iter::iter_inner::PolymorphicIter;
+                    use crate::iter::IntoIterator;
+                    use crate::mem::MaybeUninit;
+                    type InnerSized<T, const N: usize> = PolymorphicIter<[MaybeUninit<T>; N]>;
+                    pub struct IntoIter<T, const N: usize> {
+                        inner: InnerSized<T, N>,
+                    }
+                    impl<T, const N: usize> IntoIterator for [T; N] {
+                        type Item = T;
+                        type IntoIter = IntoIter<T, N>;
+                        fn into_iter(self) -> IntoIter<T, N> {
+                            IntoIter::empty()
+                        }
+                    }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        pub fn new(array: [T; N]) -> Self {
+                            IntoIterator::into_iter(array)
+                        }
+                        pub fn empty() -> Self {
+                            let inner = InnerSized::empty();
+                            IntoIter { inner }
+                        }
+                    }
+                    """.trimIndent(),
+                "array/drain.rs" to
+                    """
+                    use crate::ptr::{NonNull, drop_in_place, from_raw_parts_mut};
+                    pub struct Drain<T> {
+                        ptr: NonNull<T>,
+                    }
+                    impl<T> Drop for Drain<T> {
+                        fn drop(&mut self) {
+                            let slice = unsafe { from_raw_parts_mut(self.ptr.as_ptr(), 1) };
+                            unsafe { drop_in_place(NonNull::from(slice).as_ptr()); }
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val iterTraitKt = renderCore(2, "iter.traits.iterator")
+        assertContains(iterTraitKt, "interface Iterator<T, Item> : IntoIterator<Item, T>")
+        assertContains(iterTraitKt, "public override fun intoIter(): T = this as T")
+
+        val collectKt = renderCore(6, "iter.traits.collect")
+        assertContains(collectKt, "this.extend(once(item))")
+        assertContains(collectKt, "I : TrustedLen, I : Iterator<I, T>")
+        assertFalse("I.intoIter(): I = this" in collectKt, collectKt)
+
+        val adaptersKt = renderCore(7, "iter.adapters")
+        assertContains(adaptersKt, "ControlFlow.fromTry(f(acc, x1), branchTFn, fromResidualTFn)")
+        assertFalse("import $coreNs.ops.trytrait.branch" in adaptersKt, adaptersKt)
+
+        val flattenKt = renderCore(8, "iter.adapters.flatten")
+        assertContains(flattenKt, "public var inner: FlattenCompat<I, IntoIter>")
+        assertContains(flattenKt, "Flatten<I, ItemI, U>.next()")
+        assertContains(flattenKt, "IntoIter : DoubleEndedIterator<*, ItemU>")
+        assertFalse("DoubleEndedIterator<*, Item>" in flattenKt, flattenKt)
+
+        val iterInnerKt = renderCore(9, "array.iter.iterinner")
+        assertContains(iterInnerKt, "import $coreNs.mem.maybeuninit.assumeInitDrop")
+        assertContains(iterInnerKt, "PolymorphicIter.empty<T>(n)")
+        assertContains(iterInnerKt, "specPolymorphicIterCloneSpecCloneT(this, n)")
+        assertFalse("PolymorphicIter.empty<MutableList<MaybeUninit<T>>>" in iterInnerKt, iterInnerKt)
+
+        val arrayIterKt = renderCore(10, "array.iter")
+        assertContains(arrayIterKt, "array.intoIterFromTArrayn(n)")
+        assertContains(arrayIterKt, "PolymorphicIter.empty<T>(n)")
+
+        val drainKt = renderCore(11, "array.drain")
+        assertContains(drainKt, "dropInPlace<MutableList<T>>(NonNull.from(slice).asPtr())")
     }
 }

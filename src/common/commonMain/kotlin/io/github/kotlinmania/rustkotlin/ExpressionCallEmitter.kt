@@ -2003,6 +2003,7 @@ internal class CallLoweringContext(
                     .any { it.first == ownerSimple }
             val isUnconstrainedBlanketTraitUfcs =
                 recvOwnerSimple in emitter.activeTypeParamNames &&
+                    recvOwnerSimple !in emitter.currentTraitAssocParamNames &&
                     ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()
             val isCrossNominalTrait =
                 emitter.hasCrateDeclaredTrait(ownerSimple) && !emitter.isNonNominalOnlyTrait(ownerSimple)
@@ -2037,9 +2038,13 @@ internal class CallLoweringContext(
                     ?.map { it.type }
                     .orEmpty()
             val sameFileTraitImplsForRecv =
-                if (ownerSimple in emitter.inspector.declaredTraitsByName && recvOwnerSimple != null) {
+                if (recvOwnerSimple != null) {
                     emitter.file.items.filterIsInstance<Item.Impl>().filter { impl ->
                         !itemHasDocOnlyCfg(impl) &&
+                            (
+                                ownerSimple in emitter.inspector.declaredTraitsByName ||
+                                    impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
+                            ) &&
                             emitter.renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName() == recvOwnerSimple &&
                             impl.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.cleanFnName() == rawMethodName }
                     }
@@ -2051,8 +2056,11 @@ internal class CallLoweringContext(
                     impl.traitPath?.path?.lastKotlinTypeName() == ownerSimple
                 }
             val specImplIndex = if (matchingSpecTraitImpl != null) sameFileTraitImplsForRecv.indexOf(matchingSpecTraitImpl) else -1
+            val isSameFileArrayTraitImpl =
+                matchingSpecTraitImpl != null &&
+                    unwrapSynType(matchingSpecTraitImpl.selfType) is SynType.Array
             val disambiguatedSpecMethod =
-                if (matchingSpecTraitImpl != null && specImplIndex > 0) {
+                if (matchingSpecTraitImpl != null && (specImplIndex > 0 || isSameFileArrayTraitImpl)) {
                     val renamed =
                         emitter.disambiguateReceiverTraitImplFnName(
                             traitPath = matchingSpecTraitImpl.traitPath!!.path,
@@ -2102,7 +2110,13 @@ internal class CallLoweringContext(
                 } else {
                     emptyList()
                 }
-            val restArgs = (restRenderedArgs + forwardedWitnessArgs).joinToString(", ")
+            val arrayConstArgs =
+                if (isSameFileArrayTraitImpl) {
+                    matchingSpecTraitImpl.generics.kotlinConstParamNames().filter { it in emitter.activeConstParamNames }
+                } else {
+                    emptyList()
+                }
+            val restArgs = (restRenderedArgs + arrayConstArgs + forwardedWitnessArgs).joinToString(", ")
             val effectiveMethodPart =
                 if (disambiguatedSpecMethod != null) {
                     disambiguatedSpecMethod + calleeShape.typeArgsSuffix
@@ -2144,6 +2158,11 @@ internal class CallLoweringContext(
                     expectedOwnerHead != null &&
                         emitter.renderImplSelfTypeForInspection(impl).headKotlinTypePath().simpleKotlinTypeName() == expectedOwnerHead
                 } ?: staticImpls.singleOrNull()
+                    ?: staticImpls.firstOrNull { impl ->
+                        singleUnqualifiedPathIdent(unwrapSynType(impl.selfType))
+                            ?.let(::rustTypeIdentToKotlin)
+                            ?.let { tp -> tp in impl.generics.kotlinTypeParamNames() } == true
+                    }
             if (matchingStaticImpl != null) {
                 val disambiguated =
                     emitter.disambiguateReceiverlessTraitImplFnName(
@@ -2151,7 +2170,10 @@ internal class CallLoweringContext(
                         fnName = methodBase,
                         selfSynType = matchingStaticImpl.selfType,
                     )
-                return "$disambiguated(${renderedArgList.joinToString(", ")})"
+                val constArgs =
+                    matchingStaticImpl.generics.kotlinConstParamNames().filter { it in emitter.activeConstParamNames }
+                val allArgs = (renderedArgList + constArgs).joinToString(", ")
+                return "$disambiguated($allArgs)"
             }
         }
         return null
@@ -2508,7 +2530,94 @@ internal class CallLoweringContext(
                                 liftSpec.formalTypeParams.size >= penultTypeArgs.size &&
                                 liftSpec.liftedAssocs.isEmpty()
                             ) {
-                                val penultRendered = penultTypeArgs.map { emitter.renderType(it.type, selfTypeName).trim() }
+                                val ownerRawForImpl = pathSegs[pathSegs.size - 2].cleanIdent()
+                                val ownerKtForImpl =
+                                    if (ownerRawForImpl == "Self") {
+                                        selfTypeName?.simpleKotlinTypeName()
+                                    } else {
+                                        emitter.resolveTypeAliasOwnerName(rustTypeIdentToKotlin(ownerRawForImpl))
+                                    }
+                                val rawMethodForImpl = pathSegs.last().cleanIdent()
+                                val matchedImplForPenult =
+                                    ownerKtForImpl?.let { oKt ->
+                                        emitter.file.items.filterIsInstance<Item.Impl>().firstOrNull { impl ->
+                                            !itemHasDocOnlyCfg(impl) &&
+                                                impl.traitPath == null &&
+                                                (unwrapSynType(impl.selfType) as? SynType.Path)
+                                                    ?.takeIf { it.qself == null }
+                                                    ?.path
+                                                    ?.lastKotlinTypeName() == oKt &&
+                                                impl.items.any { m ->
+                                                    m is ImplItem.Fn &&
+                                                        !implItemHasDocOnlyCfg(m) &&
+                                                        !m.sig.hasSelfReceiver() &&
+                                                        m.sig.cleanFnName() == rawMethodForImpl
+                                                }
+                                        }
+                                    }
+                                val implSelfAngleArgs =
+                                    (matchedImplForPenult?.selfType?.let(::unwrapSynType) as? SynType.Path)
+                                        ?.path
+                                        ?.segments
+                                        ?.last()
+                                        ?.arguments
+                                        ?.let { it as? PathArguments.AngleBracketed }
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.map { it.type }
+                                        .orEmpty()
+                                val unifiedPenultRendered: List<String>? =
+                                    if (implSelfAngleArgs.size == penultTypeArgs.size &&
+                                        implSelfAngleArgs.any { singleUnqualifiedPathIdent(unwrapSynType(it)) == null }
+                                    ) {
+                                        val implParamSet = liftSpec.prependedOwnerTypeParams.toSet()
+                                        val bindings = linkedMapOf<String, SynType>()
+                                        fun unifyPat(pat: SynType, act: SynType) {
+                                            val p = unwrapSynType(pat)
+                                            val a = unwrapSynType(act)
+                                            val pIdent = singleUnqualifiedPathIdent(p)?.let(::rustTypeIdentToKotlin)
+                                            if (pIdent != null && pIdent in implParamSet && pIdent !in bindings) {
+                                                bindings[pIdent] = a
+                                                return
+                                            }
+                                            when {
+                                                p is SynType.Array && a is SynType.Array -> unifyPat(p.elem, a.elem)
+                                                p is SynType.Slice && a is SynType.Slice -> unifyPat(p.elem, a.elem)
+                                                p is SynType.Reference && a is SynType.Reference -> unifyPat(p.elem, a.elem)
+                                                p is SynType.Path && a is SynType.Path && p.qself == null && a.qself == null -> {
+                                                    val pArgs =
+                                                        (
+                                                            p.path.segments
+                                                                .last()
+                                                                ?.arguments as? PathArguments.AngleBracketed
+                                                        )?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>().orEmpty()
+                                                    val aArgs =
+                                                        (
+                                                            a.path.segments
+                                                                .last()
+                                                                ?.arguments as? PathArguments.AngleBracketed
+                                                        )?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>().orEmpty()
+                                                    if (pArgs.size == aArgs.size) {
+                                                        pArgs.zip(aArgs).forEach { (pa, aa) -> unifyPat(pa.type, aa.type) }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        implSelfAngleArgs.zip(penultTypeArgs).forEach { (pat, act) -> unifyPat(pat, act.type) }
+                                        if (liftSpec.prependedOwnerTypeParams.all { it in bindings }) {
+                                            liftSpec.prependedOwnerTypeParams.map { tp ->
+                                                emitter.renderType(bindings[tp]!!, selfTypeName).trim()
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                val penultRendered =
+                                    unifiedPenultRendered
+                                        ?: penultTypeArgs.map { emitter.renderType(it.type, selfTypeName).trim() }
                                 if (penultRendered.none { it.isEmpty() || it == "*" || it == "Any?" }) {
                                     val trailingWildcards = List(liftSpec.formalTypeParams.size - penultRendered.size) { "_" }
                                     "<${(penultRendered + trailingWildcards).joinToString(", ")}>"
@@ -2518,11 +2627,26 @@ internal class CallLoweringContext(
                             } else if (pathSegs.size >= 2) {
                                 val rawMethod = pathSegs.last().cleanIdent()
                                 val ownerRaw = pathSegs[pathSegs.size - 2].cleanIdent()
-                                val ownerKt = if (ownerRaw == "Self") selfTypeName?.simpleKotlinTypeName() else rustTypeIdentToKotlin(ownerRaw)
+                                val ownerKt =
+                                    if (ownerRaw == "Self") {
+                                        selfTypeName?.simpleKotlinTypeName()
+                                    } else {
+                                        emitter.resolveTypeAliasOwnerName(rustTypeIdentToKotlin(ownerRaw))
+                                    }
                                 val sameFileCompanion =
                                     ownerKt
                                         ?.let { emitter.sameFileUniqueImplMethod(it, rawMethod) }
                                         ?.takeIf { !it.first.sig.hasSelfReceiver() && extractReturnSynType(it.first.sig.output) == null }
+                                val crossFileZeroArgCompanion =
+                                    if (sameFileCompanion == null && ownerKt != null && rawArgs.isEmpty()) {
+                                        val ktMethod = rustFunctionIdentToKotlin(rawMethod)
+                                        (
+                                            CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)
+                                                ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, ktMethod)
+                                        )?.takeIf { !it.first.hasSelfReceiver() }
+                                    } else {
+                                        null
+                                    }
                                 if (sameFileCompanion != null) {
                                     val allTps =
                                         (
@@ -2543,6 +2667,37 @@ internal class CallLoweringContext(
                                         allTps.any { it !in paramIdents }
                                     ) {
                                         "<${allTps.joinToString(", ")}>"
+                                    } else {
+                                        ""
+                                    }
+                                } else if (crossFileZeroArgCompanion != null) {
+                                    val allTps =
+                                        (
+                                            crossFileZeroArgCompanion.third.params.toList() +
+                                                crossFileZeroArgCompanion.first.generics.params
+                                                    .toList()
+                                        ).filterIsInstance<GenericParam.TypeParam>()
+                                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                            .distinct()
+                                    val aliasTypeParams =
+                                        if (ownerRaw != "Self") {
+                                            val aliasKt = rustTypeIdentToKotlin(ownerRaw)
+                                            emitter.file.items
+                                                .filterIsInstance<Item.ItemType>()
+                                                .firstOrNull { rustTypeIdentToKotlin(it.ident.cleanIdent()) == aliasKt }
+                                                ?.generics
+                                                ?.kotlinTypeParamNames()
+                                        } else {
+                                            null
+                                        }
+                                    val effectiveTps =
+                                        if (aliasTypeParams != null && aliasTypeParams.size == allTps.size && aliasTypeParams.all { it in emitter.activeTypeParamNames }) {
+                                            aliasTypeParams
+                                        } else {
+                                            allTps
+                                        }
+                                    if (effectiveTps.isNotEmpty() && effectiveTps.all { it in emitter.activeTypeParamNames }) {
+                                        "<${effectiveTps.joinToString(", ")}>"
                                     } else {
                                         ""
                                     }
