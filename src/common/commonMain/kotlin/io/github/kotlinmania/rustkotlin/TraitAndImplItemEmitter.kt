@@ -1576,6 +1576,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                 val prevTraitSelfParam = currentTraitSelfTypeParam
                                 val prevNeedsCastSuppress = currentTraitDefaultMethodNeedsUncheckedCastSuppress
                                 val prevExtraSelfBounds = currentTraitMethodExtraSelfBounds
+                                val prevExtraAssocBounds = currentTraitMethodExtraAssocBounds
                                 val extraSelfBounds =
                                     withBoundedTypeScope(boundedType = memberSelfType, allowStarSelfProjection = false) {
                                         tItem.sig.generics.whereClause
@@ -1593,10 +1594,35 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                                 }
                                             }
                                     }
+                                val extraAssocBounds =
+                                    linkedMapOf<String, MutableList<Pair<String, String>>>().apply {
+                                        for (pred in tItem.sig.generics.whereClause
+                                            ?.predicates
+                                            ?.toList()
+                                            .orEmpty()
+                                            .filterIsInstance<WherePredicate.TypePredicate>()) {
+                                            val p = (unwrapSynType(pred.boundedTy) as? SynType.Path)?.takeIf { it.qself == null } ?: continue
+                                            val segs = p.path.segments.toList()
+                                            if (segs.size != 2 || segs[0].cleanIdent() != "Self") continue
+                                            val assocKt = rustTypeIdentToKotlin(segs[1].cleanIdent())
+                                            if (assocKt !in currentTraitAssocParamNames) continue
+                                            withBoundedTypeScope(boundedType = assocKt, allowStarSelfProjection = false) {
+                                                for (b in pred.bounds.toList()) {
+                                                    val tb = (b as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: continue
+                                                    val trKt = tb.path.lastKotlinTypeName() ?: continue
+                                                    val rendered = renderTypeParamBound(tb, selfTypeName = assocKt) ?: continue
+                                                    if (rendered != "Any" && !rendered.contains("->")) {
+                                                        getOrPut(assocKt, ::mutableListOf).add(trKt to rendered)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                 inTraitDefaultMethodBody = true
                                 currentTraitSelfTypeParam = selfParamName
                                 currentTraitDefaultMethodNeedsUncheckedCastSuppress = false
                                 currentTraitMethodExtraSelfBounds = extraSelfBounds
+                                currentTraitMethodExtraAssocBounds = extraAssocBounds
                                 var needsCastSuppress = false
                                 val body =
                                     try {
@@ -1607,6 +1633,7 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                         currentTraitSelfTypeParam = prevTraitSelfParam
                                         currentTraitDefaultMethodNeedsUncheckedCastSuppress = prevNeedsCastSuppress
                                         currentTraitMethodExtraSelfBounds = prevExtraSelfBounds
+                                        currentTraitMethodExtraAssocBounds = prevExtraAssocBounds
                                     }
                                 val suppressPrefix = if (needsCastSuppress) "@Suppress(\"UNCHECKED_CAST\")\n$indent    " else ""
                                 val isInvalidBody =
@@ -3361,6 +3388,32 @@ private fun KotlinJ2KEmitter.isRedundantAutoTraitDynForwardingImpl(item: Item.Im
     }
 }
 
+private fun KotlinJ2KEmitter.extractUnspecializedNominalOwnerIgnoringParamNames(
+    selfTy: SynType,
+    implGenerics: Generics,
+): String? {
+    val seg = (unwrapSynType(selfTy) as? SynType.Path)?.unqualifiedPath()?.singleSegment() ?: return null
+    val rawSeg = seg.ident.toString()
+    if (rawSeg in PRIMITIVE_TYPE_NAMES) return null
+    val name = rustTypeIdentToKotlin(rawSeg)
+    if (name !in inspector.attachableTypeNames) return null
+    val ownerDeclGenerics = inspector.attachableGenericsByName[name] ?: return null
+    val ownerDeclParams = ownerDeclGenerics.params.toList()
+    if (ownerDeclParams.any { it is GenericParam.ConstParam }) return null
+    val ownerTpCount = ownerDeclParams.count { it is GenericParam.TypeParam }
+    val implTpNames = implGenerics.kotlinTypeParamNames().toSet()
+    val angleArgs = (seg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+    val suppliedTypeArgs = angleArgs.filterIsInstance<GenericArgument.TypeArg>()
+    if (suppliedTypeArgs.size != ownerTpCount) return null
+    val seen = hashSetOf<String>()
+    for (ta in suppliedTypeArgs) {
+        val rawIdent = singleUnqualifiedPathIdent(unwrapSynType(ta.type)) ?: return null
+        val ktIdent = rustTypeIdentToKotlin(rawIdent)
+        if (ktIdent !in implTpNames || !seen.add(ktIdent)) return null
+    }
+    return if (name in implTpNames) null else name
+}
+
 internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
     impl: Item.Impl,
     scopeItems: List<Item> = (TranslationSession.sharedModuleFile?.items ?: file.items),
@@ -3368,7 +3421,10 @@ internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
     if (isDocOnlyCfgAttribute(impl.attrs)) return null
     val traitPath = impl.traitPath?.path ?: return null
     if (unwrapSynType(impl.selfType) is SynType.Reference) return null
-    val ownerBase = extractDirectOwnerTypeName(impl.selfType, impl.generics, scopeItems) ?: return null
+    val ownerBase =
+        extractDirectOwnerTypeName(impl.selfType, impl.generics, scopeItems)
+            ?: extractUnspecializedNominalOwnerIgnoringParamNames(impl.selfType, impl.generics)
+            ?: return null
     if (ownerBase !in inspector.attachableTypeNames) return null
     val ownerDeclGenerics = inspector.attachableGenericsByName[ownerBase] ?: return null
     if (!declaresExtraNonImplicitImplTraitBounds(impl, ownerDeclGenerics, this::isImplicitStdlibSupertraitPath)) {
@@ -3491,7 +3547,7 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
             }
         if (hasLocalIterAdapter) return "asIterator"
         if ("$ownerBase.asIterator" in headerContext.crateCompanionExtensionSubpackages) {
-            registerCompanionExtensionImportIfNeeded("$ownerBase.asIterator")
+            registerCompanionExtensionImportIfNeeded("$ownerBase.asIterator", overloadable = true)
             return "asIterator"
         }
     }

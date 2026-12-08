@@ -790,6 +790,27 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     ) {
         val lAtom = if (isAtomicPostfixReceiver(leftOperand, left)) left else "($left)"
         if (expr.op is BinOp.Eq) "$lAtom.contentEquals($right)" else "!$lAtom.contentEquals($right)"
+    } else if (inTraitDefaultMethodBody &&
+        (expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge) &&
+        currentTraitMethodExtraAssocBounds.isNotEmpty() &&
+        run {
+            val lClean = inferExprRenderedType(leftOperand, selfTypeName)?.removeSuffix("?")?.trim()
+            lClean != null &&
+                currentTraitMethodExtraAssocBounds[lClean].orEmpty().any { it.first == "PartialOrd" }
+        }
+    ) {
+        val lClean = inferExprRenderedType(leftOperand, selfTypeName)!!.removeSuffix("?").trim()
+        val partialOrdTarget = currentTraitMethodExtraAssocBounds[lClean]!!.first { it.first == "PartialOrd" }.second
+        currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+        val cmpMethod =
+            when (expr.op) {
+                is BinOp.Lt -> "lt"
+                is BinOp.Le -> "le"
+                is BinOp.Gt -> "gt"
+                is BinOp.Ge -> "ge"
+                else -> "le"
+            }
+        "($left as $partialOrdTarget).$cmpMethod($right)"
     } else if ("core" in headerContext.crateNamespaces &&
         (expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge) &&
         run {

@@ -1602,9 +1602,11 @@ private class ExprTypeInferenceEngine(
                     raw.isNotEmpty() && raw.first().isUpperCase() && raw !in inspector.declaredTopLevelFnRawNames -> {
                         val ktType = rustTypeIdentToKotlin(raw)
                         val knownCrateType =
-                            emitter.scopedAbiKeysForRenderedType(ktType).any {
-                                it in headerContext.crateSymbolSubpackages || "$it.value" in headerContext.crateStructFieldTypes
-                            }
+                            ktType in headerContext.crateSymbolSubpackages ||
+                                ktType in emitter.importedSimpleNameToPkg ||
+                                emitter.scopedAbiKeysForRenderedType(ktType).any {
+                                    it in headerContext.crateSymbolSubpackages || "$it.value" in headerContext.crateStructFieldTypes
+                                }
                         if (ktType in inspector.declaredTypeNames || knownCrateType) {
                             ktType
                         } else {
@@ -2441,7 +2443,20 @@ private class ExprTypeInferenceEngine(
                             return "Iterator<$elemTy>"
                         rawMethod in setOf("iter", "iter_mut", "into_iter") && expr.args.isEmpty() ->
                             return "ArrayDeque<$elemTy>"
-                        rawMethod == "map" && expr.args.size == 1 -> {
+                        rawMethod == "map" && expr.args.size == 1 &&
+                            !(
+                                emitter.lookupDeclaredTraitAst("Iterator") != null &&
+                                    (
+                                        (
+                                            recvRendered in emitter.activeTypeParamNames &&
+                                                emitter.currentTypeParamTraitBounds[recvRendered].orEmpty().any {
+                                                    it == "Iterator" || it == "DoubleEndedIterator" || it == "ExactSizeIterator"
+                                                }
+                                        ) ||
+                                            recvRendered.simpleKotlinTypeName() == "Iterator" ||
+                                            emitter.resolveConditionalTraitAdapterMethod(recvRendered.simpleKotlinTypeName(), "Iterator") == "asIterator"
+                                    )
+                            ) -> {
                             val closureExpr = expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Closure
                             val cbTy = closureExpr?.let { emitter.inferTaggedOptionClosureReturnType(it, elemTy, selfTypeName) }
                             if (!cbTy.isNullOrEmpty()) return "List<$cbTy>"
@@ -2580,7 +2595,9 @@ private class ExprTypeInferenceEngine(
                 } else {
                     "Result<*>"
                 }
-            (rawMethod == "cloned" || rawMethod == "copied" || rawMethod == "clone") && expr.args.isEmpty() -> lazyRecvType
+            rawMethod == "clone" && expr.args.isEmpty() -> lazyRecvType
+            (rawMethod == "cloned" || rawMethod == "copied") && expr.args.isEmpty() ->
+                lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) } ?: lazyRecvType
             rawMethod == "cast" && expr.args.isEmpty() -> {
                 val recvTy = lazyRecvType
                 val recvHead =
@@ -2856,6 +2873,34 @@ private class ExprTypeInferenceEngine(
                 )?.let { return it }
             extractReturnSynType(sig.output)?.let { retSyn ->
                 return emitter.renderType(retSyn, selfTypeName = recvTy)
+            }
+        }
+        if (rawOwnerKt in emitter.activeTypeParamNames) {
+            val visitedTraits = hashSetOf<String>()
+            val queue = ArrayDeque<String>()
+            emitter.currentTypeParamTraitBounds[rawOwnerKt].orEmpty().forEach(queue::addLast)
+            while (queue.isNotEmpty()) {
+                val trKt = queue.removeFirst()
+                if (!visitedTraits.add(trKt)) continue
+                val trDecl = emitter.lookupDeclaredTraitAst(trKt)
+                val tFn =
+                    trDecl
+                        ?.items
+                        ?.filterIsInstance<TraitItem.Fn>()
+                        ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
+                if (tFn != null) {
+                    extractReturnSynType(tFn.sig.output)?.let { retSyn ->
+                        return emitter.renderType(retSyn, selfTypeName = recvTy)
+                    }
+                }
+                headerContext.crateFnReturnTypes["$trKt.$methodKt"]?.let { return it }
+                trDecl?.supertraits?.toList().orEmpty().forEach { b ->
+                    (b as? TypeParamBound.Trait)
+                        ?.takeIf { it.maybe == null }
+                        ?.path
+                        ?.lastKotlinTypeName()
+                        ?.let(queue::addLast)
+                }
             }
         }
         return null
@@ -4066,6 +4111,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
             if (raw.size == 1) {
                 val binding = scopeBuilder.resolveModuleBinding(raw.single())
                 binding?.takeUnless { it.isModuleImport }?.importedPath
+                    ?: importedSimpleNameToPkg[methodKt]?.let { "$it.$methodKt" }
             } else {
                 val crossModuleTarget = resolveCrossModulePathTarget(raw)
                 if (crossModuleTarget != null && crossModuleTarget.second.isNotEmpty()) return null

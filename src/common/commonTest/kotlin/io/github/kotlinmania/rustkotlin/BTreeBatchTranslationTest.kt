@@ -5509,4 +5509,324 @@ class BTreeBatchTranslationTest {
         assertFalse("U.Item" in flattenKt, flattenKt)
         assertContains(flattenKt, "flatten(fold1: (Acc, Item) -> R, fromOutputRFn: (Acc) -> R, fromResidualRFn: (Residual) -> R)")
     }
+
+    @Test
+    fun wave38OverloadableAsIteratorRevAdapterCopiedIterNextChunkFlattenNewTryCollectAndTraitAssocOrdBoundsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                    }
+                    pub trait Residual<O> {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub type ChangeOutputType<T, V> = <<T as Try>::Residual as Residual<V>>::TryType;
+                    """.trimIndent(),
+                "cmp.rs" to
+                    """
+                    pub enum Ordering { Less, Equal, Greater }
+                    pub trait PartialOrd<Rhs = Self> {
+                        fn partial_cmp(&self, other: &Rhs) -> Option<Ordering>;
+                        fn le(&self, other: &Rhs) -> bool { true }
+                    }
+                    pub trait Ord: PartialOrd<Self> {
+                        fn cmp(&self, other: &Self) -> Ordering;
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub trait FromIterator<A>: Sized {
+                        fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/by_ref_sized.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct ByRefSized<'a, I>(pub &'a mut I);
+                    impl<I: Iterator> Iterator for ByRefSized<'_, I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.0.next() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::{ChangeOutputType, Residual, Try};
+                    pub struct GenericShunt<'a, I, R> {
+                        iter: I,
+                        residual: &'a mut Option<R>,
+                    }
+                    impl<I, R, T> Iterator for GenericShunt<'_, I, R>
+                    where
+                        I: Iterator<Item = T>,
+                        T: Try<Residual = R>,
+                    {
+                        type Item = T::Output;
+                        fn next(&mut self) -> Option<T::Output> { None }
+                    }
+                    pub(crate) fn try_process<I, T, R, F, U>(iter: I, mut f: F) -> ChangeOutputType<I::Item, U>
+                    where
+                        I: Iterator<Item = T>,
+                        T: Try<Output = T, Residual = R>,
+                        R: Residual<U>,
+                        F: FnMut(GenericShunt<'_, I, R>) -> U,
+                    {
+                        let mut residual = None;
+                        let shunt = GenericShunt { iter, residual: &mut residual };
+                        let value = f(shunt);
+                        match residual {
+                            Some(r) => Try::from_residual(r),
+                            None => Try::from_output(value),
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Map<I, F> { iter: I, f: F }
+                    impl<I, F> Map<I, F> {
+                        pub fn new(iter: I, f: F) -> Map<I, F> { Map { iter, f } }
+                    }
+                    impl<B, I: Iterator, F> Iterator for Map<I, F>
+                    where
+                        F: FnMut(I::Item) -> B,
+                    {
+                        type Item = B;
+                        fn next(&mut self) -> Option<B> { self.iter.next().map(&mut self.f) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/rev.rs" to
+                    """
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Rev<T> { iter: T }
+                    impl<T> Rev<T> {
+                        pub fn new(iter: T) -> Rev<T> { Rev { iter } }
+                    }
+                    impl<I> Iterator for Rev<I>
+                    where
+                        I: DoubleEndedIterator,
+                    {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.iter.next_back() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Take<I> { iter: I, n: usize }
+                    impl<I> Take<I> {
+                        pub fn new(iter: I, n: usize) -> Take<I> { Take { iter, n } }
+                    }
+                    impl<I: Iterator> Iterator for Take<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    """.trimIndent(),
+                "iter/adapters/copied.rs" to
+                    """
+                    use crate::array;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Copied<I> { it: I }
+                    impl<I> Copied<I> {
+                        pub fn new(it: I) -> Copied<I> { Copied { it } }
+                    }
+                    impl<'a, I, T: 'a + Copy> Iterator for Copied<I>
+                    where
+                        I: Iterator<Item = &'a T>,
+                    {
+                        type Item = T;
+                        fn next(&mut self) -> Option<T> { None }
+                    }
+                    pub trait SpecNextChunk<'a, T: 'a + Copy>: Iterator<Item = &'a T> {
+                        fn spec_next_chunk<const N: usize>(&mut self) -> Option<T>;
+                    }
+                    impl<'a, I, T: 'a + Copy> SpecNextChunk<'a, T> for I
+                    where
+                        I: Iterator<Item = &'a T>,
+                    {
+                        fn spec_next_chunk<const N: usize>(&mut self) -> Option<T> {
+                            array::iter_next_chunk(&mut self.copied())
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/array_chunks.rs" to
+                    """
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    pub struct ArrayChunks<I> { iter: I }
+                    impl<I: DoubleEndedIterator> ArrayChunks<I> {
+                        pub fn take_rev_chunk(&mut self, rem: usize) -> Option<I::Item> {
+                            self.iter.by_ref().rev().take(rem).next_chunk::<4>()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct FlattenCompat<I, U> { iter: I, frontiter: Option<U> }
+                    impl<I: Iterator, U> FlattenCompat<I, U> {
+                        fn new(iter: I) -> FlattenCompat<I, U> {
+                            FlattenCompat { iter, frontiter: None }
+                        }
+                    }
+                    pub struct Flatten<I: Iterator<Item: IntoIterator>> {
+                        inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+                    }
+                    impl<I: Iterator<Item: IntoIterator>> Flatten<I> {
+                        pub fn new(iter: I) -> Flatten<I> {
+                            Flatten { inner: FlattenCompat::new(iter) }
+                        }
+                    }
+                    impl<I> Default for Flatten<I>
+                    where
+                        I: Default + Iterator<Item: IntoIterator>,
+                    {
+                        fn default() -> Self {
+                            Flatten::new(Default::default())
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::cmp::{Ord, Ordering, PartialOrd};
+                    use crate::iter::adapters::by_ref_sized::ByRefSized;
+                    use crate::iter::adapters::copied::Copied;
+                    use crate::iter::adapters::map::Map;
+                    use crate::iter::adapters::rev::Rev;
+                    use crate::iter::adapters::take::Take;
+                    use crate::iter::adapters::try_process;
+                    use crate::iter::traits::collect::{FromIterator, IntoIterator};
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::ops::try_trait::{ChangeOutputType, Residual, Try};
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn map<B, F>(self, f: F) -> Map<Self, F> where Self: Sized, F: FnMut(Self::Item) -> B { Map::new(self, f) }
+                        fn rev(self) -> Rev<Self> where Self: Sized + DoubleEndedIterator { Rev::new(self) }
+                        fn take(self, n: usize) -> Take<Self> where Self: Sized { Take::new(self, n) }
+                        fn copied<'a, T: 'a + Copy>(self) -> Copied<Self> where Self: Sized + Iterator<Item = &'a T> { Copied::new(self) }
+                        fn next_chunk<const N: usize>(&mut self) -> Option<Self::Item> where Self: Sized { self.next() }
+                        fn collect<B: FromIterator<Self::Item>>(self) -> B where Self: Sized { FromIterator::from_iter(self) }
+                        fn try_collect<B>(&mut self) -> ChangeOutputType<Self::Item, B>
+                        where
+                            Self: Sized,
+                            Self::Item: Try<Residual: Residual<B>>,
+                            B: FromIterator<<Self::Item as Try>::Output>,
+                        {
+                            try_process(ByRefSized(self), |i| i.collect())
+                        }
+                        fn max(self) -> Option<Self::Item> where Self: Sized { self.next() }
+                        fn max_by_key<B: Ord, F>(self, f: F) -> Option<B> where Self: Sized, F: FnMut(Self::Item) -> B {
+                            self.map(f).max()
+                        }
+                        fn cmp_by<I, F>(self, _other: I, _cmp: F) -> Ordering
+                        where
+                            Self: Sized,
+                            I: IntoIterator<Item = Self::Item>,
+                            F: FnMut(Self::Item, Self::Item) -> Ordering,
+                        { Ordering::Equal }
+                        fn cmp<I>(self, other: I) -> Ordering
+                        where
+                            Self: Sized,
+                            I: IntoIterator<Item = Self::Item>,
+                            Self::Item: Ord,
+                        {
+                            self.cmp_by(other, |x, y| x.cmp(&y))
+                        }
+                        fn partial_cmp_by<I, F>(self, _other: I, _cmp: F) -> Option<Ordering>
+                        where
+                            Self: Sized,
+                            I: IntoIterator<Item = Self::Item>,
+                            F: FnMut(Self::Item, Self::Item) -> Option<Ordering>,
+                        { None }
+                        fn partial_cmp<I>(self, other: I) -> Option<Ordering>
+                        where
+                            Self: Sized,
+                            I: IntoIterator<Item = Self::Item>,
+                            Self::Item: PartialOrd,
+                        {
+                            self.partial_cmp_by(other, |x, y| x.partial_cmp(&y))
+                        }
+                        fn is_sorted_by<F>(self, _compare: F) -> bool
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item, Self::Item) -> bool,
+                        { true }
+                        fn is_sorted(self) -> bool
+                        where
+                            Self: Sized,
+                            Self::Item: PartialOrd,
+                        {
+                            self.is_sorted_by(|a, b| a <= b)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val revKt = renderCore(7, "iter.adapters.rev")
+        assertContains(revKt, "class RevIteratorAdapter<")
+        assertContains(revKt, ".asIterator(): RevIteratorAdapter<")
+
+        val arrayChunksKt = renderCore(11, "iter.adapters.arraychunks")
+        assertContains(arrayChunksKt, "import $coreNs.iter.adapters.rev.asIterator")
+        assertContains(arrayChunksKt, "import $coreNs.iter.adapters.take.asIterator")
+        assertContains(arrayChunksKt, "this.iter.byRef().rev().asIterator().take(rem).asIterator().nextChunk(4)")
+
+        val copiedKt = renderCore(10, "iter.adapters.copied")
+        assertContains(copiedKt, "iterNextChunk(this.copied().asIterator(), n)")
+
+        val flattenKt = renderCore(12, "iter.adapters.flatten")
+        assertFalse("IntoIter : Iterator<IntoIter, Item>" in flattenKt, flattenKt)
+
+        val iterKt = renderCore(13, "iter.traits.iterator")
+        assertContains(iterKt, "import $coreNs.iter.adapters.asIterator")
+        assertContains(iterKt, "import $coreNs.iter.adapters.byrefsized.asIterator")
+        assertContains(iterKt, "import $coreNs.iter.adapters.map.asIterator")
+        assertContains(iterKt, "ByRefSized((this as SelfType)).asIterator()")
+        assertContains(iterKt, "{ i -> i.asIterator().collect(fromIterBFn) }")
+        assertContains(iterKt, "kmCompareValues(x, y)")
+        assertContains(iterKt, "kmPartialCompareValues(x, y)")
+        assertContains(iterKt, "(a as PartialOrd<Item>).le(b)")
+    }
 }

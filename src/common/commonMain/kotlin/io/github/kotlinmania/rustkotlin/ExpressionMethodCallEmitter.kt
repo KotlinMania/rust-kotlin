@@ -807,6 +807,12 @@ private class MethodCallLoweringContext(
                 } else {
                     null
                 }
+                ?: emitter.currentEnclosingTraitDecl
+                    ?.takeIf { receiver == "this" || recvOwnerSimple == emitter.currentTraitSelfTypeParam }
+                    ?.items
+                    ?.filterIsInstance<TraitItem.Fn>()
+                    ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
+                    ?.sig
         val methodTypedInputs: List<FnArg.Typed>? =
             methodSig
                 ?.inputs
@@ -3604,6 +3610,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 ?: inferredRecvOwnerSimple?.takeIf { it == "ControlFlow" || rawMethod == "into_try" }?.let { owner ->
                     CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, owner, rawMethod)
                 }
+                ?: inferredRecvOwnerSimple
+                    ?.takeIf { emitter.resolveConditionalTraitAdapterMethod(it, "Iterator") == "asIterator" }
+                    ?.let { emitter.crossFileTraitMethodWitnessTarget("Iterator", rawMethod) }
         }
     val methodLiftingSpec =
         inferredRecvOwnerSimple?.let { emitter.resolveFnGenericLiftingSpec("$it.$method", selfTypeName) }
@@ -4177,6 +4186,24 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         } else {
                             null
                         }
+                    val extraAssocBoundTarget =
+                        if (extraSelfBoundTarget == null &&
+                            emitter.inTraitDefaultMethodBody &&
+                            recvTrimmed != "this" &&
+                            recvCleanTy != null &&
+                            emitter.currentTraitMethodExtraAssocBounds.isNotEmpty()
+                        ) {
+                            emitter.currentTraitMethodExtraAssocBounds[recvCleanTy]
+                                .orEmpty()
+                                .firstOrNull { (subTraitKt, _) ->
+                                    val trDecl = emitter.lookupDeclaredTraitAst(subTraitKt)
+                                    trDecl?.items?.any { ti ->
+                                        ti is TraitItem.Fn && !traitItemHasDocOnlyCfg(ti) && ti.sig.hasSelfReceiver() && ti.sig.cleanFnName() == rawMethod
+                                    } == true
+                                }?.second
+                        } else {
+                            null
+                        }
                     val recvOwnerSimple = recvCleanTy?.headKotlinTypePath()?.simpleKotlinTypeName()?.takeIf(String::isNotEmpty)
                     val needsConditionalIterAdapter =
                         recvOwnerSimple != null &&
@@ -4199,6 +4226,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                     } else if (extraSelfBoundTarget != null) {
                         emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
                         "(this as $extraSelfBoundTarget).$method$effectiveTypeArgs($args)"
+                    } else if (extraAssocBoundTarget != null) {
+                        emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                        "($receiver as $extraAssocBoundTarget).$method$effectiveTypeArgs($args)"
                     } else if (needsConditionalIterAdapter) {
                         val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
                         "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"

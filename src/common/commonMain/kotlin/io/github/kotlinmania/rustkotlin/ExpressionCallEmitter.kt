@@ -362,7 +362,15 @@ internal class CallLoweringContext(
                             val expectedSimple =
                                 paramSynTy?.let { emitter.renderType(it, selfTypeName) }
                                     ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
-                            emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
+                            if (expectedSimple == null &&
+                                plainCalleeBase.firstOrNull()?.isUpperCase() == true &&
+                                '.' !in plainCalleeBase
+                            ) {
+                                emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
+                                "(this as ${emitter.currentTraitSelfTypeParam})"
+                            } else {
+                                emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
+                            }
                         }
                     }
                 }
@@ -2974,7 +2982,10 @@ private fun KotlinJ2KEmitter.resolveCalleeFormalTypeParamNames(
     return emptyList()
 }
 
-internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase: String): Boolean {
+internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
+    plainCalleeBase: String,
+    overloadable: Boolean = false,
+): Boolean {
     if ('.' !in plainCalleeBase) return false
     val ownerPart = plainCalleeBase.substringBeforeLast('.')
     val methodPart = plainCalleeBase.substringAfterLast('.')
@@ -3059,6 +3070,9 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
         if (effectiveSubpkg != null && effectiveSubpkg != curSub) {
             val fq = if (effectiveSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$effectiveSubpkg.$methodPart"
             CoreIntrinsicLowering.registerCoreImport(this, fq)
+            if (overloadable) {
+                overloadableExtensionImports += "import $fq"
+            }
         }
         return true
     }
@@ -3079,7 +3093,11 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(plainCall
             externalPkgs.firstOrNull()
         } ?: return false
     if (targetExtPkg == headerContext.packageName) return true
-    CoreIntrinsicLowering.registerCoreImport(this, "$targetExtPkg.$methodPart")
+    val fqExt = "$targetExtPkg.$methodPart"
+    CoreIntrinsicLowering.registerCoreImport(this, fqExt)
+    if (overloadable) {
+        overloadableExtensionImports += "import $fqExt"
+    }
     return true
 }
 

@@ -3607,8 +3607,30 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                                     .distinct()
                                     .singleOrNull()
                         val boundSelfType = inferredTraitOwner ?: assocName
+                        val unliftedSelfAssocs =
+                            decl.items
+                                .filterIsInstance<TraitItem.AssocType>()
+                                .map { it.ident.cleanIdent() }
+                                .filter { it != rawAssocName && it !in scopedSelfAssocs }
+                                .toSet()
                         try {
                             for (b in item.bounds.toList()) {
+                                if (unliftedSelfAssocs.isNotEmpty()) {
+                                    var mentionsUnliftedSelfAssoc = false
+                                    object : Visit() {
+                                        override fun visitPath(p: Path) {
+                                            val pSegs = p.segments.toList()
+                                            if (pSegs.size >= 2 &&
+                                                pSegs[0].cleanIdent() == "Self" &&
+                                                pSegs[1].cleanIdent() in unliftedSelfAssocs
+                                            ) {
+                                                mentionsUnliftedSelfAssoc = true
+                                            }
+                                            super.visitPath(p)
+                                        }
+                                    }.visitTypeParamBound(b)
+                                    if (mentionsUnliftedSelfAssoc) continue
+                                }
                                 val rendered = renderTypeParamBound(b, boundSelfType) ?: continue
                                 val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
                                 val hasDanglingProjection =

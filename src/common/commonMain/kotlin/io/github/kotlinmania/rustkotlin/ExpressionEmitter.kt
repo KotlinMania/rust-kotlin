@@ -1488,7 +1488,26 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                 currentNullableLocals - renderedParam
                             }
                     }
-                    if (inferredParamTy != null) "$renderedParam: $inferredParamTy" else renderedParam
+                    val canEmitExplicitInferredParamTy =
+                        inferredParamTy != null &&
+                            run {
+                                val typeTokens =
+                                    Regex("""\b([A-Z][A-Za-z0-9_]*)\b""")
+                                        .findAll(inferredParamTy)
+                                        .map { it.groupValues[1] }
+                                        .toList()
+                                typeTokens.all { tok ->
+                                    if (tok.length == 1) {
+                                        tok in activeTypeParamNames || tok in inspector.declaredTypeNames || tok in importedSimpleNameToPkg
+                                    } else {
+                                        val isLocalRawGenericClass =
+                                            tok in inspector.attachableGenericsByName &&
+                                                inspector.attachableGenericsByName[tok]!!.kotlinTypeParamNames().isNotEmpty()
+                                        !isLocalRawGenericClass || inferredParamTy.contains("$tok<")
+                                    }
+                                }
+                            }
+                    if (canEmitExplicitInferredParamTy) "$renderedParam: $inferredParamTy" else renderedParam
                 }
             }
         scopeBuilder.scopeData.mutScope(scopeBuilder.topScopeId()).setParamCount(params.size)

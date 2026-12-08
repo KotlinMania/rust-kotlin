@@ -197,6 +197,7 @@ internal class KotlinJ2KEmitter(
     internal val synthesizedSamFnPtrByName = sharedSamFnPtrByName ?: linkedMapOf<String, SynType.FnPtr>()
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
+    internal val overloadableExtensionImports = linkedSetOf<String>()
     internal val runtimeDeficitReports = linkedSetOf<String>()
     internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
@@ -263,6 +264,7 @@ internal class KotlinJ2KEmitter(
     internal var currentTypeParamBoundTraitPaths: Map<String, List<Path>> = emptyMap()
     internal var currentEnclosingTraitDecl: Item.Trait? = null
     internal var currentTraitMethodExtraSelfBounds: List<Pair<String, String>> = emptyList()
+    internal var currentTraitMethodExtraAssocBounds: Map<String, List<Pair<String, String>>> = emptyMap()
     internal var currentStructOverrideMethodNames: Set<String> = emptySet()
     internal var currentStructOverrideMethodArities: Set<Pair<String, Int>> = emptySet()
     internal var currentAttachedStructSuperTraitBaseNames: Set<String> = emptySet()
@@ -1207,6 +1209,7 @@ private class KotlinFileImportSynthesizer(
 
         val usesExternalCore = !headerContext.isDocExample
         val stdlibOverloadExtImports = hashSetOf<String>()
+        stdlibOverloadExtImports.addAll(emitter.overloadableExtensionImports)
         for (imp in combinedExtraTypeImports) {
             if (isCoreOverloadableImport(imp, activeCoreNs)) {
                 stdlibOverloadExtImports += imp
