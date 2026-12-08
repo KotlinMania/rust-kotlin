@@ -722,10 +722,21 @@ private class MethodCallLoweringContext(
                         .toList()
                         .count { it is GenericArgument.TypeArg }
                 val ownerKey = recvOwnerSimple?.let(emitter::resolveTypeAliasOwnerName) ?: recvOwnerSimple
+                val uniqueCrateExtOwner =
+                    if (ownerKey == null) {
+                        emitter.headerContext.crateInstanceMethodKeys
+                            .filter { it.endsWith(".$method") }
+                            .map { it.substringBeforeLast('.').substringAfterLast('.') }
+                            .distinct()
+                            .singleOrNull()
+                    } else {
+                        null
+                    }
+                val lookupOwner = ownerKey ?: uniqueCrateExtOwner
                 val crateSig =
-                    if (ownerKey != null) {
-                        CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKey, rawMethod)
-                            ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKey, method)
+                    if (lookupOwner != null) {
+                        CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, lookupOwner, rawMethod)
+                            ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, lookupOwner, method)
                     } else {
                         null
                     }
@@ -1101,8 +1112,16 @@ private class MethodCallLoweringContext(
                 !emitter.hasDeclaredOptionEnum() &&
                     !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
                     emitter.isKnownNullableOptionExpr(expr.receiver, receiver, selfTypeName) &&
-                    receiver.all { it.isLetterOrDigit() || it == '_' || it == '.' } &&
-                    (expr.receiver is Expr.Field || (expr.receiver is Expr.Path && receiver != "cell"))
+                    (
+                        (
+                            receiver.all { it.isLetterOrDigit() || it == '_' || it == '.' } &&
+                                (expr.receiver is Expr.Field || (expr.receiver is Expr.Path && receiver != "cell"))
+                        ) ||
+                            (
+                                expr.receiver is Expr.Field &&
+                                    receiver.matches(Regex("""\(?[A-Za-z_][A-Za-z0-9_]*\)?\.deref\(\)\.[A-Za-z_][A-Za-z0-9_]*"""))
+                            )
+                    )
             "dequeIter" -> isDequeIterReceiver
             "dequeOrIter" ->
                 receiver in emitter.currentDequeLocals ||
@@ -1626,9 +1645,19 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
 
 private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
-        if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         val emitter = ctx.emitter
         val receiver = ctx.receiver
+        if (receiver.endsWith(".iterator()") && ctx.expr.turbofish == null) {
+            val baseIterable = receiver.removeSuffix(".iterator()")
+            if (ctx.rawMethod in setOf("cloned", "copied") && ctx.allMethodArgs.isEmpty()) {
+                return baseIterable
+            }
+            if (ctx.rawMethod == "map" && ctx.allMethodArgs.size == 1) {
+                val cbArg = emitter.renderExpr(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)
+                return "$baseIterable.map($cbArg)"
+            }
+        }
+        if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         if (ctx.rawMethod == "next") {
             val recvHead =
                 ctx.inferredRecvTy
@@ -2366,7 +2395,13 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         val explicitCollectTarget = rawTypeArgs.removePrefix("<").removeSuffix(">").trim()
         val fallbackTarget = (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)?.trim().orEmpty()
         val effectiveCollectTarget = explicitCollectTarget.ifEmpty { fallbackTarget }
-        val recvAtom = ctx.recvAtom
+        val rawRecvAtom = ctx.recvAtom
+        val recvAtom =
+            if (rawRecvAtom.endsWith(".iterator()")) {
+                rawRecvAtom.removeSuffix(".iterator()")
+            } else {
+                rawRecvAtom
+            }
         if (emitter.isRenderedRustOwnedString(effectiveCollectTarget)) {
             val owner = emitter.bindOrQualifyResolvedCrossSymbol(emitter.headerContext.ownedRustStringPath())
             val elementType = ctx.inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
@@ -2382,7 +2417,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
             return "Vec.from($recvAtom.toList())"
         }
-        if (explicitCollectTarget == "List<*>" || effectiveCollectTarget.startsWith("List<") || effectiveCollectTarget.startsWith("MutableList<")) {
+        if (explicitCollectTarget == "List<*>" ||
+            effectiveCollectTarget.startsWith("List<") ||
+            effectiveCollectTarget.startsWith("MutableList<") ||
+            (rawRecvAtom.endsWith(".iterator()") && effectiveCollectTarget.isEmpty())
+        ) {
             return "$recvAtom.toMutableList()"
         }
         if (isMapRenderedType(effectiveCollectTarget)) return "$recvAtom.toMap(LinkedHashMap())"

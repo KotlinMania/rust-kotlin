@@ -4042,8 +4042,6 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                     foldArgTy
                         .substringAfterLast("->")
                         .trim()
-                        .removeSuffix("?")
-                        .trim()
                         .takeIf { it.isNotEmpty() }
                 } else if (foldArgExpr is Expr.Closure && exprMentionsControlFlowConstructor(foldArgExpr.body)) {
                     "ControlFlow"
@@ -4122,6 +4120,16 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
                                 }
                                 "{ wArg0 -> $mappedKt.tryFrom(wArg0) }"
+                            }
+                        } else if (isNullableTarget && ws.rawMethodName in setOf("from_output", "from_residual", "branch")) {
+                            when (ws.rawMethodName) {
+                                "from_output" -> "{ wArg0 -> wArg0 }"
+                                "from_residual" -> "{ null }"
+                                else -> {
+                                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.controlflow.ControlFlow")
+                                    "{ wArg0 -> if (wArg0 != null) ControlFlow.Continue(wArg0) else ControlFlow.Break(Unit) }"
+                                }
                             }
                         } else {
                             val ktMethod = rustMethodIdentToKotlin(ws.rawMethodName)

@@ -2565,10 +2565,36 @@ private class ExprPathResolutionEmitter(
     private fun tryRenderSingleValuePositionSegment(singleRaw: String): String? {
         val cleanSingle = singleRaw.removePrefix("r#")
         if (singleRaw == "Ok" && "Ok" !in inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum()) {
-            return "{ ${emitter.sourceResultName()}.Ok(it) }"
+            val resName = emitter.sourceResultName()
+            val resultArgs =
+                rustResultTypeArguments(emitter.currentExpectedParseTargetType)
+                    ?: rustResultTypeArguments(emitter.currentEnclosingReturnRenderedType)?.takeIf { it.second == "Unit" }
+            val typeSuffix =
+                if (resultArgs != null &&
+                    isUsableExplicitResultTypeArg(resultArgs.first) &&
+                    isUsableExplicitResultTypeArg(resultArgs.second)
+                ) {
+                    "<${resultArgs.first}, ${resultArgs.second}>"
+                } else {
+                    ""
+                }
+            return "{ $resName.Ok$typeSuffix(it) }"
         }
         if (singleRaw == "Err" && "Err" !in inspector.declaredTypeNames && !emitter.hasDeclaredResultEnum()) {
-            return "{ ${emitter.sourceResultName()}.Err(it) }"
+            val resName = emitter.sourceResultName()
+            val resultArgs =
+                rustResultTypeArguments(emitter.currentExpectedParseTargetType)
+                    ?: rustResultTypeArguments(emitter.currentEnclosingReturnRenderedType)?.takeIf { it.first == "Unit" }
+            val typeSuffix =
+                if (resultArgs != null &&
+                    isUsableExplicitResultTypeArg(resultArgs.first) &&
+                    isUsableExplicitResultTypeArg(resultArgs.second)
+                ) {
+                    "<${resultArgs.first}, ${resultArgs.second}>"
+                } else {
+                    ""
+                }
+            return "{ $resName.Err$typeSuffix(it) }"
         }
         if (singleRaw == "Some" && "Some" !in inspector.declaredTypeNames && !emitter.hasDeclaredOptionEnum()) {
             return "{ it }"

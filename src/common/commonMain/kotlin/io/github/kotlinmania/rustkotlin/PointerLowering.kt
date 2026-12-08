@@ -1596,7 +1596,23 @@ private class SourceAstTypeInferrer(
             is Expr.Struct -> SynType.Path(source.qself, source.path).takeIf { emitter.localReprCStruct(it) != null }
             is Expr.Call -> CoreIntrinsicLowering.inferCoreIntrinsicReturnSynType(source, emitter) ?: inferFnCallInitializer(source)
             is Expr.MethodCall -> inferMethodCallInitializer(source)
-            is Expr.Cast -> emitter.resolveInferredFnPtrCastType(source, null) ?: source.ty
+            is Expr.Cast -> {
+                val resolvedCast = emitter.resolveInferredFnPtrCastType(source, null) ?: source.ty
+                val castPtr = unwrapSynType(resolvedCast) as? SynType.Ptr
+                if (castPtr != null && unwrapSynType(castPtr.elem) is SynType.Infer) {
+                    val srcElem =
+                        inferInitializer(source.expr)?.let { inferredSrc ->
+                            when (val unwrappedSrc = unwrapSynType(inferredSrc)) {
+                                is SynType.Reference -> unwrappedSrc.elem
+                                is SynType.Ptr -> unwrappedSrc.elem
+                                else -> unwrappedSrc
+                            }
+                        }
+                    if (srcElem != null) castPtr.copy(elem = srcElem) else resolvedCast
+                } else {
+                    resolvedCast
+                }
+            }
             is Expr.Repeat -> inferInitializer(source.expr)?.let { SynType.Array(it, source.len) }
             is Expr.Array -> inferArrayLiteralInitializer(source, expression)
             is Expr.Tuple -> {

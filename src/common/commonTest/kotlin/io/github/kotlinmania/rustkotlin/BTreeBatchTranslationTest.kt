@@ -2108,4 +2108,136 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(mapKt, "import io.github.kotlinmania.btree.navigate.upperBound")
     }
+
+    @Test
+    fun wave17RepeatNResultErrArgsTakeOptionTryWitnessNominalTraitImportAndBTreeIteratorsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub enum ControlFlow<B, C> { Continue(C), Break(B) }
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "num/nonzero.rs" to
+                    """
+                    pub struct NonZero<T>(T);
+                    impl<T> NonZero<T> {
+                        pub fn new(n: T) -> Option<Self> { Some(Self(n)) }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::ops::try_trait::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                        where
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            let mut accum = init;
+                            while let Some(x) = self.next() {
+                                accum = f(accum, x)?;
+                            }
+                            try { accum }
+                        }
+                        fn find_map<B, F>(&mut self, f: F) -> Option<B>
+                        where
+                            F: FnMut(Self::Item) -> Option<B>;
+                    }
+                    """.trimIndent(),
+                "iter/range.rs" to
+                    """
+                    pub struct RangeStep;
+                    impl RangeStep {
+                        pub fn find_map(&mut self) {}
+                    }
+                    """.trimIndent(),
+                "iter/sources/repeat_n.rs" to
+                    """
+                    use crate::num::nonzero::NonZero;
+                    pub fn advance_empty(skip: usize) -> Result<(), NonZero<usize>> {
+                        NonZero::new(skip).map(Err).unwrap_or(Ok(()))
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Take<I> { iter: I, n: usize }
+                    impl<I: Iterator> Take<I> {
+                        pub fn spec_for_each<F: FnMut(I::Item)>(mut self, f: F) {
+                            fn check<Item>(mut action: impl FnMut(Item)) -> impl FnMut(usize, Item) -> Option<usize> {
+                                move |more, x| {
+                                    action(x);
+                                    more.checked_sub(1)
+                                }
+                            }
+                            self.iter.try_fold(self.n, check(f));
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter_map.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct FilterMap<I, F> { iter: I, f: F }
+                    impl<B, I: Iterator, F: FnMut(I::Item) -> Option<B>> FilterMap<I, F> {
+                        pub fn next_item(&mut self) -> Option<B> { self.iter.find_map(&mut self.f) }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val repeatNKt = renderCore(4, "iter.sources.repeatn")
+        assertContains(repeatNKt, "Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(it)")
+
+        val takeKt = renderCore(5, "iter.adapters.take")
+        assertContains(takeKt, "{ wArg0 -> wArg0 }")
+        assertContains(takeKt, "{ null }")
+        assertFalse(takeKt.contains("Int.fromOutput"))
+
+        val filterMapKt = renderCore(6, "iter.adapters.filtermap")
+        assertFalse(filterMapKt.contains("import $coreNs.iter.range.findMap"))
+
+        val btreeKt =
+            renderSingleKotlinFile(
+                """
+                pub fn collect_and_map<K, V, I: IntoIterator<Item = (K, V)>>(iter: I) -> Vec<(K, V)> {
+                    let mapped = iter.into_iter().map(|(k, v)| (k, v));
+                    let _ = mapped;
+                    iter.into_iter().collect()
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(btreeKt, "iter.map(")
+        assertFalse(btreeKt.contains("iter.iterator().map("))
+        assertFalse(btreeKt.contains("iter.iterator().collect("))
+    }
 }

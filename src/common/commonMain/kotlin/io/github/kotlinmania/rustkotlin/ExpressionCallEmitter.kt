@@ -2677,6 +2677,20 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES && !(methodPart == "push" && argCount >= 2)) return
     if (methodPart in importedSimpleNameToPkg) return
     if (inspector.declaredTopLevelFnRawNames.any { rustFunctionIdentToKotlin(it) == methodPart }) return
+    val inScopeNominalTraits =
+        (importedSimpleNameToPkg.keys + currentTypeParamTraitBounds.values.flatten() + inspector.declaredTraitsByName.keys)
+            .filter { hasCrateDeclaredTrait(it) && !isNonNominalOnlyTrait(it) }
+    if (inScopeNominalTraits.any { tr ->
+            lookupDeclaredTraitAst(tr)?.items?.any { tItem ->
+                tItem is TraitItem.Fn &&
+                    !traitItemHasDocOnlyCfg(tItem) &&
+                    tItem.sig.hasSelfReceiver() &&
+                    rustFunctionIdentToKotlin(tItem.sig.ident.toString()) == methodPart
+            } == true
+        }
+    ) {
+        return
+    }
     val nsPrefix = currentNamespacePrefix() ?: return
     val curSub = currentSubpackageString()
     val suffix = ".$methodPart"
@@ -4156,6 +4170,16 @@ internal fun KotlinJ2KEmitter.wrapMapCallbackArg(
             }
         }
         return renderedArg
+    }
+    val resName = sourceResultName()
+    if (trimmed == "$resName.Ok" || trimmed == "$resName.Err") {
+        val resultArgs = rustResultTypeArguments(currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
+        if (resultArgs != null &&
+            isUsableExplicitResultTypeArg(resultArgs.first) &&
+            isUsableExplicitResultTypeArg(resultArgs.second)
+        ) {
+            return "{ $trimmed<${resultArgs.first}, ${resultArgs.second}>(it) }"
+        }
     }
     return "{ $trimmed(it) }"
 }
