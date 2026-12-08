@@ -4958,6 +4958,7 @@ internal class ExternalKotlinSymbolWalker(
                 afterParenIdx = closeParen + 1,
                 endExclusive = endExclusive,
                 recordNullableAndTwoField = false,
+                ownerClassName = if (inCompanion) null else ownerCls,
             )
             return
         }
@@ -4979,6 +4980,7 @@ internal class ExternalKotlinSymbolWalker(
         afterParenIdx: Int,
         endExclusive: Int,
         recordNullableAndTwoField: Boolean,
+        ownerClassName: String? = null,
     ) {
         val colonIdx = nextNonTriviaIndex(afterParenIdx, endExclusive)
         if (punctAt(colonIdx) != ':') return
@@ -5038,7 +5040,8 @@ internal class ExternalKotlinSymbolWalker(
         } else if (resultEndLimit > 0) {
             val sliceText = source.substring(retTokens.first().start, retTokens[resultEndLimit - 1].end).trim()
             val cleanSimple = sliceText.removePrefix("kotlin.").trim()
-            if (cleanSimple in EXTERNAL_SIMPLE_RETURN_SCALARS) {
+            val isOwnerClassTp = ownerClassName != null && cleanSimple in classTypeParams[ownerClassName].orEmpty()
+            if (cleanSimple in EXTERNAL_SIMPLE_RETURN_SCALARS || isOwnerClassTp) {
                 val scalarTy = cleanSimple + if (hasTrailingQuestion) "?" else ""
                 fnReturnTypes.putIfMissing(returnKey, scalarTy)
                 fnReturnTypes.putIfMissing("$packageName.$returnKey", scalarTy)

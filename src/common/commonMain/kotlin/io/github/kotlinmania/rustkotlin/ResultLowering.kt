@@ -275,7 +275,21 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
             if (payload == null || (payload is Expr.Tuple && payload.elems.isEmpty())) {
                 "Unit"
             } else {
-                renderTypedNumericInitializer(payload, expectedPayload?.let { resolveNumericKind(it) } ?: currentExpectedNumericKind, indent, selfType)
+                val renderedPayload = renderTypedNumericInitializer(payload, expectedPayload?.let { resolveNumericKind(it) } ?: currentExpectedNumericKind, indent, selfType)
+                val cleanExpectedPayload = expectedPayload?.removeSuffix("?")?.trim()
+                if (cleanExpectedPayload == "UByteArray" && !renderedPayload.endsWith(".toUByteArray()")) {
+                    val inferredPayloadTy = inferExprRenderedType(payload, selfType)?.removeSuffix("?")?.trim()
+                    val returnsListUByte =
+                        inferredPayloadTy in setOf("List<UByte>", "MutableList<UByte>") ||
+                            renderedPayload.startsWith("MaybeUninit.arrayAssumeInit(")
+                    if (returnsListUByte) {
+                        "${atomicRecvExpr(payload, renderedPayload)}.toUByteArray()"
+                    } else {
+                        renderedPayload
+                    }
+                } else {
+                    renderedPayload
+                }
             }
         } finally {
             currentExpectedParseTargetType = previousExpected

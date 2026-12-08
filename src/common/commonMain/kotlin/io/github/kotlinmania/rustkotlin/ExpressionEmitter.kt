@@ -152,7 +152,7 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
         return renderStructPrimitiveArrayFieldInit(containerExpr, resolvedArrayTy, indent, selfTypeName)
     }
     val elemParseTarget =
-        targetTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+        (targetTy ?: effectiveContainerTy)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?: elems?.let { inferTaggedOptionSiblingElementType(it, selfTypeName) }
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
@@ -558,10 +558,27 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 currentEnclosingReturnRenderedType = elemTarget
                 currentExpectedNumericKind = elemNumKind
                 return try {
-                    if (elemNumKind != null) {
-                        renderTypedNumericInitializer(elems[idx], elemNumKind, indent, selfTypeName)
+                    val renderedElem =
+                        if (elemNumKind != null) {
+                            renderTypedNumericInitializer(elems[idx], elemNumKind, indent, selfTypeName)
+                        } else {
+                            renderExpr(elems[idx], indent, selfTypeName)
+                        }
+                    if (elemTarget
+                            .removeSuffix("?")
+                            .trim()
+                            .headKotlinTypePath()
+                            .simpleKotlinTypeName() == "ConstPtr" &&
+                        inferExprRenderedType(elems[idx], selfTypeName)
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.headKotlinTypePath()
+                            ?.simpleKotlinTypeName() == "MutPtr" &&
+                        !renderedElem.endsWith(".asConstPtr()")
+                    ) {
+                        "${atomicRecvExpr(elems[idx], renderedElem)}.asConstPtr()"
                     } else {
-                        renderExpr(elems[idx], indent, selfTypeName)
+                        renderedElem
                     }
                 } finally {
                     currentExpectedParseTargetType = savedParseTarget

@@ -3693,27 +3693,53 @@ private fun KotlinJ2KEmitter.projectStandaloneSelfTraitBound(item: Item.Impl): G
     val actualArgNames = actualArgs.map { singleUnqualifiedPathIdent(it) ?: return generics }
     if (actualArgNames.toSet() != actualParamNames || actualArgNames.size != generics.params.size) return generics
     val moduleItems = TranslationSession.sharedModuleFile?.items ?: file.items
-    if (rustTypeIdentToKotlin(owner) !in inspector.attachableTypeNames) return generics
+    val ownerKt = rustTypeIdentToKotlin(owner)
     val provider =
-        moduleItems.filterIsInstance<Item.Impl>().singleOrNull { candidate ->
-            val candidatePath = candidate.traitPath?.path ?: return@singleOrNull false
-            candidate !== item && !itemHasDocOnlyCfg(candidate) &&
-                candidate.selfType.unqualifiedPath()?.lastCleanIdent() == owner &&
-                candidatePath.lastKotlinTypeName()?.let { lookupDeclaredTraitAst(it, candidatePath) } == requiredTrait
-        } ?: return generics
-    if (provider.traitPath
-            ?.path
-            ?.segments
-            ?.last()
-            ?.arguments !is PathArguments.None
-    ) {
-        return generics
+        if (ownerKt in inspector.attachableTypeNames) {
+            moduleItems.filterIsInstance<Item.Impl>().singleOrNull { candidate ->
+                val candidatePath = candidate.traitPath?.path ?: return@singleOrNull false
+                candidate !== item && !itemHasDocOnlyCfg(candidate) &&
+                    candidate.selfType.unqualifiedPath()?.lastCleanIdent() == owner &&
+                    candidatePath.lastKotlinTypeName()?.let { lookupDeclaredTraitAst(it, candidatePath) } == requiredTrait
+            }
+        } else {
+            null
+        }
+    val providerGenerics: Generics
+    val formalNames: List<String>
+    if (provider != null) {
+        if (provider.traitPath
+                ?.path
+                ?.segments
+                ?.last()
+                ?.arguments !is PathArguments.None
+        ) {
+            return generics
+        }
+        val (providerOwner, formalArgs) = nominalOwner(provider) ?: return generics
+        if (providerOwner != owner || formalArgs.size != actualArgs.size) return generics
+        formalNames = formalArgs.map { singleUnqualifiedPathIdent(it) ?: return generics }
+        providerGenerics = provider.generics
+    } else {
+        val crossProviderGenerics =
+            requiredTrait.items
+                .filterIsInstance<TraitItem.Fn>()
+                .firstNotNullOfOrNull { tFn ->
+                    val rawFn = tFn.sig.ident.cleanIdent()
+                    val scopedOwnerKeys = scopedAbiKeysForRenderedType(ownerKt) + ownerKt
+                    scopedOwnerKeys.firstNotNullOfOrNull { oKey ->
+                        CrateFnAstRegistry
+                            .lookupMethod(headerContext.crateFnAstRegistryKey, oKey, rawFn)
+                            ?.third
+                    }
+                } ?: return generics
+        val crossTpNames = crossProviderGenerics.typeParamIdentNames()
+        if (crossTpNames.size != actualArgs.size) return generics
+        formalNames = crossTpNames
+        providerGenerics = crossProviderGenerics
     }
-    val (providerOwner, formalArgs) = nominalOwner(provider) ?: return generics
-    if (providerOwner != owner || formalArgs.size != actualArgs.size) return generics
-    val formalNames = formalArgs.map { singleUnqualifiedPathIdent(it) ?: return generics }
-    if (formalNames.toSet() != provider.generics.typeParamIdentNames().toSet() || formalNames.size != provider.generics.params.size) return generics
-    if (provider.generics.wherePredicatesList().any { predicate ->
+    if (formalNames.toSet() != providerGenerics.typeParamIdentNames().toSet() || formalNames.size != providerGenerics.params.size) return generics
+    if (providerGenerics.wherePredicatesList().any { predicate ->
             predicate !is WherePredicate.TypePredicate || singleUnqualifiedPathIdent(predicate.boundedTy) !in formalNames
         }
     ) {
@@ -3728,7 +3754,7 @@ private fun KotlinJ2KEmitter.projectStandaloneSelfTraitBound(item: Item.Impl): G
     val boundsByParam =
         actualArgNames.zip(formalNames).associate { (actual, formal) ->
             actual to
-                collectBoundsForNamedGenericParam(provider.generics, rustTypeIdentToKotlin(formal)).map { bound ->
+                collectBoundsForNamedGenericParam(providerGenerics, rustTypeIdentToKotlin(formal)).map { bound ->
                     folder.foldTypeParamBound(bound.deepCopy())
                 }
         }

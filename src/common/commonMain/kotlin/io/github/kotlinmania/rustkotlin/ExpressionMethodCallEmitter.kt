@@ -1001,6 +1001,24 @@ private class MethodCallLoweringContext(
                                             null
                                         }
                                     }
+                                    rawMethod in setOf("fold", "rfold") &&
+                                        allMethodArgs.size == 2 &&
+                                        argIdx == 1 &&
+                                        inferredRecvTy != null -> {
+                                        val elemTy = inferredRecvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
+                                        val accTy =
+                                            emitter
+                                                .inferExprRenderedType(allMethodArgs[0], selfTypeName)
+                                                ?.removeSuffix("?")
+                                                ?.trim()
+                                                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                                        val paramMap =
+                                            buildMap {
+                                                if (accTy != null) put(0, accTy)
+                                                if (!elemTy.isNullOrEmpty() && elemTy !in setOf("Any", "Any?", "*")) put(1, elemTy)
+                                            }
+                                        if (paramMap.isNotEmpty()) paramMap to accTy else null
+                                    }
                                     else -> null
                                 }
                             } else {
@@ -1052,9 +1070,20 @@ private class MethodCallLoweringContext(
                             } else {
                                 null
                             }
+                        val fillSliceElemTarget =
+                            if (rawMethod == "fill" && argIdx == 0 && allMethodArgs.size == 1) {
+                                localOrInferredRecvTy
+                                    ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                            } else {
+                                null
+                            }
                         val concreteParseTarget =
                             if (!rangeBoundsElemTy.isNullOrEmpty()) {
                                 "RangeBounds<$rangeBoundsElemTy>"
+                            } else if (fillSliceElemTarget != null) {
+                                fillSliceElemTarget
                             } else {
                                 sigSimpleTy?.takeIf {
                                     it !in setOf("Any", "Any?") &&
@@ -3150,6 +3179,43 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     .distinct()
                     .singleOrNull()
             if (defaultWitness != null) return "$receiver.${ctx.method}($defaultWitness)"
+        }
+        if (noTypeArgs && recvSimple != null) {
+            val extParamShape = emitter.headerContext.externalCrateFnConstParams["$recvSimple.${ctx.method}"]
+            val trailingParam = extParamShape?.second?.lastOrNull()
+            if (extParamShape != null &&
+                extParamShape.first == args.size + 1 &&
+                trailingParam != null &&
+                trailingParam.startsWith("default") &&
+                trailingParam.endsWith("Fn") &&
+                trailingParam.length > "defaultFn".length
+            ) {
+                val tpName = trailingParam.removePrefix("default").removeSuffix("Fn")
+                val recvRendered = (emitter.currentTypedLocals[receiver] ?: ctx.inferredRecvTy)?.removeSuffix("?")?.trim()
+                val recvTypeArgs = recvRendered?.asKotlinRenderedType()?.typeArgs.orEmpty()
+                val classTps = emitter.headerContext.externalCrateClassTypeParams[recvSimple].orEmpty()
+                val tpIdx = classTps.indexOf(tpName)
+                val actualTy =
+                    recvTypeArgs.getOrNull(if (tpIdx >= 0) tpIdx else 0)?.trim()
+                val witnessArg =
+                    if (actualTy != null && actualTy in emitter.activeTypeParamNames) {
+                        emitter.currentTypeParamWitnessCalls[actualTy to "default"]
+                    } else {
+                        val defExpr =
+                            when (actualTy) {
+                                "UByte" -> "0u.toUByte()"
+                                "UShort" -> "0u.toUShort()"
+                                "Byte" -> "0.toByte()"
+                                "Short" -> "0.toShort()"
+                                else -> actualTy?.let { emitter.resolveDefaultTraitExpr(it) }
+                            }
+                        defExpr?.let { "$trailingParam = { $it }" }
+                    }
+                if (witnessArg != null) {
+                    val allArgs = (args + witnessArg).joinToString(", ")
+                    return "$receiver.${ctx.method}($allArgs)"
+                }
+            }
         }
         if (rawMethod == "map" && ctx.allMethodArgs.size == 1 && args.size == 1) {
             if (emitter.isTransparentWrapperOrIdentityMapArg(ctx.allMethodArgs[0])) return receiver

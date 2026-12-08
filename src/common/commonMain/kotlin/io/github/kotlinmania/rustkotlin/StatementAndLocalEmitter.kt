@@ -2445,6 +2445,15 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     LocalBindingLowering.tryLowerSpecialStorage(this, local, indent, selfTypeName, remainingStmts)?.let { return it }
     val explicitLocalAnnotation = extractLocalTypeAnnotation(pat, selfTypeName)
     val unwrappedInitExpr = unwrapParenOrGroupExpr(initExpr)
+    val unwrappedArrayInit =
+        when (unwrappedInitExpr) {
+            is Expr.Array, is Expr.Repeat -> unwrappedInitExpr
+            is Expr.Reference -> unwrapParenOrGroupExpr(unwrappedInitExpr.expr).takeIf { it is Expr.Array || it is Expr.Repeat }
+            else -> null
+        }
+    val hasWildcardSliceAnnotation =
+        explicitLocalAnnotation == null ||
+            explicitLocalAnnotation in setOf("List<*>", "MutableList<*>", "List<Any?>", "MutableList<Any?>")
     val inferredArrayTarget =
         if (explicitLocalAnnotation == null && (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat)) {
             val allowPartialRangeSlice =
@@ -2457,6 +2466,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             )
                 ?: inferUntypedNullLocalFromStructFieldInit(pat, remainingStmts, selfTypeName)
                 ?: inferBorrowedBufUninitArrayTarget(pat, remainingStmts, selfTypeName)
+        } else if (hasWildcardSliceAnnotation && unwrappedArrayInit != null) {
+            inferBorrowedBufUninitArrayTarget(pat, remainingStmts, selfTypeName)
         } else {
             null
         }
@@ -2494,7 +2505,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             null
         }
     val expectedTarget =
-        explicitLocalAnnotation
+        explicitLocalAnnotation?.takeUnless { hasWildcardSliceAnnotation && inferredArrayTarget != null }
             ?: inferredArrayTarget
             ?: inferredTaggedOptionTarget
             ?: inferredAsRefTarget
@@ -4866,7 +4877,8 @@ private fun KotlinJ2KEmitter.inferBorrowedBufUninitArrayTarget(
     remainingStmts: List<Stmt>,
     selfTypeName: String?,
 ): String? {
-    val rawLocal = (unwrapTransparentPat(pat) as? Pat.Ident)?.ident?.cleanIdent() ?: return null
+    val corePat = (pat as? Pat.TypeAscription)?.pat ?: pat
+    val rawLocal = (unwrapTransparentPat(corePat) as? Pat.Ident)?.ident?.cleanIdent() ?: return null
     for (stmt in remainingStmts) {
         val nextLocal = stmt as? Stmt.Local ?: continue
         val targetAnn = extractLocalTypeAnnotation(nextLocal.pat, selfTypeName)?.removeSuffix("?")?.trim() ?: continue

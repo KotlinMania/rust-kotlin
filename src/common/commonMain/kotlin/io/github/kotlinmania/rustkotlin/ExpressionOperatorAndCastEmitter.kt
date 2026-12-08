@@ -1200,9 +1200,29 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
     } else {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val place = unwrapParenOrGroupExpr(expr.expr)
+        if (place is Expr.Array || place is Expr.Repeat) {
+            val prevTarget = currentExpectedParseTargetType
+            val cleanPrev = prevTarget?.removeSuffix("?")?.trim()
+            val mutTarget =
+                when {
+                    cleanPrev == null -> "MutableList<*>"
+                    cleanPrev.startsWith("List<") -> "MutableList<${cleanPrev.removePrefix("List<")}"
+                    else -> prevTarget
+                }
+            currentExpectedParseTargetType = mutTarget
+            return try {
+                renderExpr(place, indent, selfTypeName)
+            } finally {
+                currentExpectedParseTargetType = prevTarget
+            }
+        }
         if (place is Expr.Index) {
             val rangeExpr = unwrapParenOrGroupExpr(place.index) as? Expr.Range
             if (rangeExpr != null) {
+                val indexedExpr = unwrapParenOrGroupExpr(place.expr)
+                if (indexedExpr is Expr.Array && indexedExpr.elems.isEmpty() && rangeExpr.start == null && rangeExpr.end == null) {
+                    return "mutableListOf()"
+                }
                 val base = renderExpr(place.expr, indent, selfTypeName)
                 val baseTy = inferExprRenderedType(place.expr, selfTypeName)?.removeSuffix("?")?.trim()
                 if (isMutableVecExpr(place.expr, base, selfTypeName)) {
@@ -1370,7 +1390,26 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         renderExpr(expr.expr, indent, selfTypeName)
                     }
                 }
-                else -> renderExpr(expr.expr, indent, selfTypeName)
+                else -> {
+                    val innerDeref = unwrapParenOrGroupExpr(deref.expr) as? Expr.Unary
+                    if (innerDeref?.op is UnOp.Deref) {
+                        val operandTy = inferExprRenderedType(innerDeref.expr, selfTypeName)?.removeSuffix("?")?.trim()
+                        val operandOwner = operandTy?.simpleKotlinTypeName()
+                        val hasDerefMut =
+                            operandOwner != null &&
+                                (
+                                    "derefMut" in inspector.instanceMethodsByType[operandOwner].orEmpty() ||
+                                        "$operandOwner.derefMut" in headerContext.crateInstanceMethodKeys ||
+                                        "$operandOwner.derefMut" in headerContext.externalCrateFnParamSimpleTypes ||
+                                        operandOwner == "IoSliceMut"
+                                )
+                        if (hasDerefMut) {
+                            val renderedOp = renderExpr(innerDeref.expr, indent, selfTypeName)
+                            return "${atomicRecvExpr(innerDeref.expr, renderedOp)}.derefMut()"
+                        }
+                    }
+                    renderExpr(expr.expr, indent, selfTypeName)
+                }
             }
         } else {
             if (local == null) {

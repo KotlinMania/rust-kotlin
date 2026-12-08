@@ -1324,6 +1324,15 @@ private class ExprTypeInferenceEngine(
         ) {
             return registerCorePtrType(isMut = rawCalleeSegs.last().endsWith("_mut"), pointee = null)
         }
+        val isSliceRangeCall =
+            expr.args.len() == 2 &&
+                (
+                    rawCalleeSegs.takeLast(2) == listOf("slice", "range") ||
+                        (rawCalleeSegs == listOf("range") && emitter.importedSimpleNameToPkg["range"]?.endsWith(".slice") == true)
+                )
+        if (isSliceRangeCall) {
+            return "Range<Int>"
+        }
         val isFromRawPartsCall =
             expr.args.len() == 2 &&
                 (
@@ -1891,8 +1900,11 @@ private class ExprTypeInferenceEngine(
             }
             val matchedDirectSig =
                 emitter.resolveMethodSignatureForOwner(ownerKt, methodKt)?.takeIf { (_, sig) ->
+                    val totalArity = sig.inputs.toList().size
                     val typedArity = sig.inputs.toList().count { it is FnArg.Typed }
-                    typedArity == callArgs.size || emitter.selectBlanketTraitDefaultSpec(ownerKt, methodKt, callArgs.size, selfTypeName) == null
+                    val arityMatches = if (sig.hasSelfReceiver()) totalArity == callArgs.size else typedArity == callArgs.size
+                    arityMatches &&
+                        (typedArity == callArgs.size || totalArity == callArgs.size || emitter.selectBlanketTraitDefaultSpec(ownerKt, methodKt, callArgs.size, selfTypeName) == null)
                 }
             matchedDirectSig?.let { (resolvedOwner, sig) ->
                 val resolvedOwnerWithPenult =
@@ -2027,8 +2039,24 @@ private class ExprTypeInferenceEngine(
             val targetHead = (target?.let(::unwrapSynType) as? SynType.Path)?.path?.lastIdentText()
             if (target == null || targetHead == "Vec") {
                 val recvTy = emitter.inferExprRenderedType(expr.receiver, selfTypeName)?.removeSuffix("?")?.trim()
-                val elemTy = recvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
-                if (elemTy != null) return "MutableList<$elemTy>"
+                val explicitVecElem =
+                    (target?.let(::unwrapSynType) as? SynType.Path)
+                        ?.path
+                        ?.segments
+                        ?.last()
+                        ?.arguments
+                        ?.let { it as? PathArguments.AngleBracketed }
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        ?.firstOrNull()
+                        ?.type
+                        ?.takeUnless { it is SynType.Infer }
+                        ?.let { emitter.renderType(it, selfTypeName).trim() }
+                val elemTy =
+                    recvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                        ?: explicitVecElem
+                if (elemTy != null) return if (targetHead == "Vec") "Vec<$elemTy, Global>" else "MutableList<$elemTy>"
             }
         }
         if (expr.turbofish == null &&

@@ -516,10 +516,31 @@ internal class CallLoweringContext(
             "repeatN" !in emitter.inspector.declaredTopLevelFnRawNames
         ) {
             val valTy = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
-            if (valTy != null &&
-                valTy in emitter.activeTypeParamNames &&
-                "Clone" !in emitter.currentTypeParamTraitBounds[valTy].orEmpty()
-            ) {
+            val ownerSimple = selfTypeName?.simpleKotlinTypeName()
+            val ownerStructGen =
+                ownerSimple?.let {
+                    emitter.file.findStructByKotlinName(it)?.generics
+                        ?: emitter.file.items
+                            .filterIsInstance<Item.Enum>()
+                            .firstOrNull { e -> rustTypeIdentToKotlin(e.ident.cleanIdent()) == it }
+                            ?.generics
+                }
+            val ownerClassTpHasClone =
+                if (valTy != null && ownerStructGen != null && valTy in ownerStructGen.typeParamIdentNames().map(::rustTypeIdentToKotlin)) {
+                    emitter.collectBoundsForNamedGenericParam(ownerStructGen, valTy, ownerSimple).any { b ->
+                        b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == "Clone"
+                    }
+                } else {
+                    null
+                }
+            val lacksKotlinCloneBound =
+                valTy != null &&
+                    valTy in emitter.activeTypeParamNames &&
+                    (
+                        "Clone" !in emitter.currentTypeParamTraitBounds[valTy].orEmpty() ||
+                            ownerClassTpHasClone == false
+                    )
+            if (lacksKotlinCloneBound) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.clone.clone")
                 val valAtom = emitter.atomicRecvExpr(nonUnitArgs[0], renderedArgList[0])
@@ -5011,7 +5032,21 @@ private fun tryRenderDeclarativeCalleeRules(
                     "allocNs" -> allocNs
                     "resName" -> emitter.sourceResultName()
                     "fmtErr" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
-                    "arg0" -> arg(0)
+                    "arg0" -> {
+                        val baseArg0 = arg(0)
+                        if (callee.endsWith("MaybeUninit.new") && ctx.nonUnitArgs.isNotEmpty()) {
+                            val expectedElemTy =
+                                emitter.resolveMaybeUninitElementRenderedType(ctx.expr, callee, ctx.selfTypeName)
+                            val elemNumKind = emitter.resolveNumericKind(expectedElemTy.removeSuffix("?").trim())
+                            if (elemNumKind != null) {
+                                emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], elemNumKind, ctx.indent, ctx.selfTypeName)
+                            } else {
+                                baseArg0
+                            }
+                        } else {
+                            baseArg0
+                        }
+                    }
                     "arg1" -> arg(1)
                     "arg2" -> arg(2)
                     "rawArg0" -> rawArg(0)

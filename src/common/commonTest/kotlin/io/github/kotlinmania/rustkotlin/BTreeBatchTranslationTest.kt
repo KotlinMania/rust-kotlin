@@ -8633,4 +8633,298 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "copyNonoverlapping<T>(src, dst, count)")
         assertContains(waveKt, "): Iterator<T>")
     }
+
+    @Test
+    fun `wave54 clears remaining vecdeque errors and alloc io cursor generic read defects`() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val extCoreCursorKt =
+            """
+            package $coreNs.io.cursor
+            public open class Cursor<T>(public var inner: T, public var pos: ULong) {
+                public open fun getRef(): T = this.inner
+                public open fun position(): ULong = this.pos
+                public open fun setPosition(pos: ULong) { this.pos = pos }
+            }
+            public fun Cursor<List<UByte>>.split(): Pair<List<UByte>, List<UByte>> = Pair(emptyList(), emptyList())
+            """.trimIndent()
+        val extCoreBorrowedCursorKt =
+            """
+            package $coreNs.io.borrowedbuf
+            public open class BorrowedCursor<T> {
+                public open fun ensureInit(defaultTFn: () -> T): MutableList<T> = mutableListOf()
+            }
+            """.trimIndent()
+        val extCoreIoSliceKt =
+            """
+            package $coreNs.io.ioslice
+            public open class IoSlice {
+                public open fun deref(): List<UByte> = emptyList()
+                public companion object {
+                    public fun new(buf: List<UByte>): IoSlice = IoSlice()
+                }
+            }
+            public open class IoSliceMut {
+                public open fun deref(): List<UByte> = emptyList()
+                public open fun derefMut(): MutableList<UByte> = mutableListOf()
+            }
+            """.trimIndent()
+        val extPkgMap = linkedMapOf<String, LinkedHashSet<String>>()
+        val extRetTypes = linkedMapOf<String, String>()
+        val extParamTypes = linkedMapOf<String, List<String>>()
+        val extClassTps = linkedMapOf<String, List<String>>()
+        val extConstParams = linkedMapOf<String, Pair<Int, List<String>>>()
+        for (ktSrc in listOf(extCoreCursorKt, extCoreBorrowedCursorKt, extCoreIoSliceKt)) {
+            ExternalKotlinSymbolWalker(
+                sourceText = ktSrc,
+                expectedCrateNs = coreNs,
+                pkgMapBySym = extPkgMap,
+                twoFieldResultFns = linkedSetOf(),
+                nullableReturnFns = linkedSetOf(),
+                fnConstParams = extConstParams,
+                tupleStructArity = linkedMapOf(),
+                enumVariantTypeArity = linkedMapOf(),
+                unitEnumVariants = linkedSetOf(),
+                companionExtensionPackages = linkedMapOf(),
+                fnReturnTypes = extRetTypes,
+                fnParamSimpleTypes = extParamTypes,
+                traitConstTypes = linkedMapOf(),
+                classTypeParams = extClassTps,
+            ).scan()
+        }
+        kotlin.test.assertEquals("T", extRetTypes["Cursor.getRef"])
+        kotlin.test.assertEquals("Pair<List<UByte>, List<UByte>>", extRetTypes["Cursor.split"])
+
+        val vecIntoIterSrc = "pub struct IntoIter<T>(core::marker::PhantomData<T>);\n"
+        val vecSpliceSrc = "pub struct Splice<'a, I: Iterator> { pub inner: &'a mut I }\n"
+        val vdSpliceSrc =
+            """
+            use crate::vec::Vec;
+            pub struct Drain<'a, T, A>(&'a mut T, core::marker::PhantomData<A>);
+            impl<'a, T, A> Drain<'a, T, A> {
+                pub fn fill<I: Iterator<Item = T>>(&mut self, iter: &mut I) -> bool {
+                    let _ = iter.next();
+                    true
+                }
+            }
+            pub struct Splice<'a, I: Iterator, A = crate::alloc::Global> {
+                pub drain: Drain<'a, I::Item, A>,
+                pub replace_with: I,
+            }
+            impl<I: Iterator, A> Splice<'_, I, A> {
+                pub fn finish(&mut self) {
+                    let mut collected = self.replace_with.by_ref().collect::<Vec<I::Item>>().into_iter();
+                    let _ = self.drain.fill(&mut collected);
+                }
+            }
+            """.trimIndent()
+        val vdSpecFromIterSrc =
+            """
+            pub struct VecDeque<T>(core::marker::PhantomData<T>);
+            pub trait SpecFromIter<T, I> {
+                fn spec_from_iter(iter: I) -> Self;
+            }
+            impl<T> SpecFromIter<T, crate::vec::IntoIter<T>> for VecDeque<T> {
+                fn spec_from_iter(iterator: crate::vec::IntoIter<T>) -> Self {
+                    iterator.into_vecdeque()
+                }
+            }
+            """.trimIndent()
+        val vdModSrc =
+            """
+            use core::ops::RangeBounds;
+            use core::slice;
+            use self::splice::Splice;
+            pub struct VecDeque<T, A = crate::alloc::Global> {
+                pub ptr: *mut T,
+                pub alloc: A,
+            }
+            impl<T, A> VecDeque<T, A> {
+                pub fn ptr(&self) -> *mut T { self.ptr }
+                pub fn reserve(&mut self, _n: usize) {}
+                pub fn len(&self) -> usize { 0 }
+                pub fn nonoverlapping_ranges(&self, count: usize) -> [(*const T, *mut T, usize); 2] {
+                    let ptr = self.ptr();
+                    let src_ptr = ptr;
+                    let dst_ptr = ptr;
+                    [(src_ptr, dst_ptr, count), (core::ptr::null(), core::ptr::null_mut(), 0)]
+                }
+                pub fn splice<R, I>(&mut self, _range: R, replace_with: I) -> Splice<'_, I::IntoIter, A>
+                where
+                    R: RangeBounds<usize>,
+                    I: IntoIterator<Item = T>,
+                {
+                    let _ = replace_with;
+                    todo!()
+                }
+                pub fn copy_range<R: RangeBounds<usize>>(&mut self, src: R) {
+                    let range = slice::range(src, ..self.len());
+                    self.reserve(range.len());
+                }
+            }
+            impl<T: Clone, A> VecDeque<T, A> {
+                pub fn extend_clones(&mut self, value: T, extra: usize) {
+                    let _ = core::iter::repeat_n(value, extra);
+                }
+            }
+            """.trimIndent()
+        val readTraitSrc =
+            """
+            use core::io::{BorrowedCursor, IoSliceMut, Result};
+            use core::mem::MaybeUninit;
+            pub struct Take<T>(pub T);
+            pub trait Read {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+                fn take(self) -> Take<Self> where Self: Sized { Take(self) }
+                fn read_array<const N: usize>(&mut self) -> Result<[u8; N]> where Self: Sized {
+                    let mut buf = [MaybeUninit::uninit(); N];
+                    let _ = &mut buf;
+                    Ok(unsafe { MaybeUninit::array_assume_init(buf) })
+                }
+            }
+            pub trait BufRead: Read {
+                fn fill_buf(&mut self) -> Result<&[u8]>;
+                fn split(self, _byte: u8) -> usize where Self: Sized { 0 }
+            }
+            pub fn default_read_vectored<F>(read: F, bufs: &mut [IoSliceMut<'_>]) -> Result<usize>
+            where
+                F: FnOnce(&mut [u8]) -> Result<usize>,
+            {
+                let buf = bufs.iter_mut().find(|b| !b.is_empty()).map_or(&mut [][..], |b| &mut **b);
+                read(buf)
+            }
+            pub fn default_read_buf<F>(read: F, mut cursor: BorrowedCursor<'_, u8>) -> Result<()>
+            where
+                F: FnOnce(&mut [u8]) -> Result<usize>,
+            {
+                let _ = read(cursor.ensure_init())?;
+                Ok(())
+            }
+            """.trimIndent()
+        val bufReaderSrc =
+            """
+            use crate::io::read::Read;
+            use core::io::Result;
+            pub struct BufReader<R> { pub inner: R }
+            impl<R: Read + ?Sized> Read for BufReader<R> {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                    self.inner.read(buf)
+                }
+            }
+            """.trimIndent()
+        val cursorSrc =
+            """
+            use core::io::{Cursor, IoSlice, Result};
+            use core::mem::MaybeUninit;
+            use crate::io::read::{BufRead, Read};
+            impl<T> Read for Cursor<T> where T: AsRef<[u8]> {
+                fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+                    let s = Cursor::split(self).1;
+                    self.set_position(self.get_ref().as_ref().len() as u64);
+                    Ok(s.len())
+                }
+            }
+            impl<T> BufRead for Cursor<T> where T: AsRef<[u8]> {
+                fn fill_buf(&mut self) -> Result<&[u8]> {
+                    Ok(Cursor::split(self).1)
+                }
+            }
+            pub fn fill_spare(spare: &mut [MaybeUninit<u8>], diff: usize) {
+                unsafe {
+                    spare.get_unchecked_mut(..diff).fill(core::mem::MaybeUninit::new(0));
+                }
+            }
+            pub fn sum_slices(bufs: &[IoSlice<'_>]) -> usize {
+                bufs.iter().fold(0usize, |a, b| a.saturating_add(b.len()))
+            }
+            """.trimIndent()
+        val genericSrc =
+            """
+            use core::io::{BorrowedBuf, IoSlice, Result};
+            use core::mem::MaybeUninit;
+            use crate::io::buffered::bufreader::BufReader;
+            use crate::io::read::Read;
+            pub trait BufferedReaderSpec {
+                fn copy_to(&mut self) -> Result<u64>;
+            }
+            impl<I> BufferedReaderSpec for BufReader<I> where Self: Read, I: ?Sized {
+                fn copy_to(&mut self) -> Result<u64> {
+                    let _ = self.read(&mut []);
+                    Ok(0)
+                }
+            }
+            pub fn make_io_slices(front: &[u8], back: &[u8]) {
+                let bufs = &mut [IoSlice::new(front), IoSlice::new(back)];
+                let _ = bufs;
+            }
+            pub fn stack_buf() {
+                let buf: &mut [_] = &mut [MaybeUninit::uninit(); 8];
+                let mut buf: BorrowedBuf<'_, u8> = buf.into();
+                let _ = buf;
+            }
+            """.trimIndent()
+
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "alloc.rs" to "pub struct Global;",
+                    "vec/into_iter.rs" to vecIntoIterSrc,
+                    "vec/splice.rs" to vecSpliceSrc,
+                    "collections/vec_deque/splice.rs" to vdSpliceSrc,
+                    "collections/vec_deque/spec_from_iter.rs" to vdSpecFromIterSrc,
+                    "collections/vec_deque/mod.rs" to vdModSrc,
+                    "io/read.rs" to readTraitSrc,
+                    "io/buffered/bufreader.rs" to bufReaderSrc,
+                    "io/cursor.rs" to cursorSrc,
+                    "io/copy/generic.rs" to genericSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        fun mkCtx(subpkg: String): FileHeaderContext =
+            FileHeaderContext(
+                packageName = "$allocNs.$subpkg",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = allocNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+                externalCrateSymbolPackages = mapOf("core" to extPkgMap.mapValues { it.value.toList() }),
+                externalCrateFnReturnTypes = extRetTypes,
+                externalCrateFnParamSimpleTypes = extParamTypes,
+                externalCrateClassTypeParams = extClassTps,
+                externalCrateFnConstParams = extConstParams,
+            ).withCrateMetadata(allocMeta)
+
+        val spliceKt = renderSingleKotlinFile(vdSpliceSrc, mkCtx("collections.vecdeque.splice")).text
+        assertContains(spliceKt, "object : Iterator<Item>")
+
+        val specFromIterKt = renderSingleKotlinFile(vdSpecFromIterSrc, mkCtx("collections.vecdeque.specfromiter")).text
+        assertContains(specFromIterKt, "iterator: ArrayDeque<T>")
+        assertFalse("vec.intoiter.IntoIter" in specFromIterKt, specFromIterKt)
+
+        val vdKt = renderSingleKotlinFile(vdModSrc, mkCtx("collections.vecdeque")).text
+        assertContains(vdKt, "Triple(srcPtr.asConstPtr(), dstPtr, count)")
+        assertContains(vdKt, "): Splice<Iterator<T>, A, T>")
+        assertContains(vdKt, "rngLen")
+        assertContains(vdKt, "List(extra) { value.clone() }")
+
+        val readKt = renderSingleKotlinFile(readTraitSrc, mkCtx("io.read")).text
+        assertContains(readKt, "(MaybeUninit.arrayAssumeInit(buf)).toUByteArray()")
+        assertContains(readKt, "mutableListOf<UByte>()")
+        assertContains(readKt, "b.derefMut()")
+        assertContains(readKt, "cursor.ensureInit(defaultTFn = { 0u.toUByte() })")
+
+        val cursorKt = renderSingleKotlinFile(cursorSrc, mkCtx("io.cursor")).text
+        assertContains(cursorKt, "this.split().second")
+        assertFalse("field1" in cursorKt, cursorKt)
+        assertContains(cursorKt, "this.getRef().len().toULong()")
+        assertFalse("getRef().asRef()" in cursorKt, cursorKt)
+        assertContains(cursorKt, "MaybeUninit.new(0u.toUByte(), PrimitiveLayouts.U8)")
+        assertContains(cursorKt, "b.deref().size")
+
+        val genericKt = renderSingleKotlinFile(genericSrc, mkCtx("io.copy.generic")).text
+        assertContains(genericKt, "public fun <I : Read<I>> BufReader<I>.copyTo()")
+        assertContains(genericKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
+        assertContains(genericKt, "MaybeUninit.uninit(PrimitiveLayouts.U8)")
+    }
 }

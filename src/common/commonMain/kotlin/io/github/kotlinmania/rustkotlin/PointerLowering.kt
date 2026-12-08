@@ -1060,11 +1060,14 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
             }
         val crossFileGenerics =
             if (declaration == null && enumDecl == null && ktRaw != "NonZero" && ktRaw != "Atomic") {
-                CrateFnAstRegistry
-                    .lookupStructGenerics(headerContext.crateFnAstRegistryKey, ktRaw)
-                    ?.takeIf { g ->
-                        nonConstAngleTypeArgs.isNotEmpty() && nonConstAngleTypeArgs.size == g.typeParamIdentNames().size
-                    }
+                val scopedCandidates = scopedAbiKeysForRenderedType(ktRaw) + ktRaw
+                scopedCandidates.firstNotNullOfOrNull { key ->
+                    CrateFnAstRegistry
+                        .lookupStructGenerics(headerContext.crateFnAstRegistryKey, key)
+                        ?.takeIf { g ->
+                            nonConstAngleTypeArgs.isNotEmpty() && nonConstAngleTypeArgs.size == g.typeParamIdentNames().size
+                        }
+                }
             } else {
                 null
             }
@@ -1099,13 +1102,30 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
                             val liftedOwnerKt = resolveLiftedAssocParamName(ownerKt, assocKt)
                             liftedOwnerKt?.let { currentTypeParamAssocBindings[it]?.get(parameter.associated) }
                                 ?: currentTypeParamAssocBindings[assocKt]?.get(parameter.associated)
+                                ?: if (assocKt == "IntoIter" && parameter.associated == "Item") {
+                                    currentTypeParamAssocBindings[ownerKt]?.get("Item")
+                                } else {
+                                    null
+                                }
                         }
                         else -> null
                     }
                 }
             val binding = actual?.let { sourceAssociatedBinding(it, parameter.associated, parameter.trait) } ?: scopeAssocBinding
+            val renderedIteratorItem =
+                if (binding == null && parameter.associated == "Item" && actual != null) {
+                    renderType(actual, selfType)
+                        .removeSuffix("?")
+                        .trim()
+                        .asKotlinRenderedType()
+                        ?.singleArgOf("Iterator", "Iterable")
+                        ?.takeIf { it.isNotEmpty() && it != "*" }
+                } else {
+                    null
+                }
             when {
                 binding != null -> renderType(binding, selfType)
+                renderedIteratorItem != null -> renderedIteratorItem
                 parameter.trait == "ToOwned" && parameter.associated == "Owned" && actual != null -> {
                     val unwrappedActual = unwrapSynType(actual)
                     val pathIdent = singleUnqualifiedPathIdent(unwrappedActual)?.removePrefix("r#")

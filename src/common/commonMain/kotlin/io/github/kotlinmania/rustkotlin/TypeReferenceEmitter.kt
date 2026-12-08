@@ -1705,22 +1705,24 @@ private object StdlibContainerAndPrimitiveTypePathRule : TypePathLoweringRule() 
         val rawSegments = ctx.rawSegments
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
-        val isCrateInsideCore =
+        val isAllocVecIntoIter =
             rawSegments.size >= 2 &&
                 rawSegments.first().ident.toString() == "crate" &&
+                (emitter.headerContext.packageName == allocNs || emitter.headerContext.packageName?.startsWith("$allocNs.") == true) &&
+                rawName == "IntoIter" &&
+                rawSegments.any { it.ident.toString() == "vec" } &&
+                rawName !in emitter.inspector.declaredTypeNames
+        val isCrateInsideCore =
+            isAllocVecIntoIter ||
                 (
-                    emitter.headerContext.packageName == coreNs ||
-                        emitter.headerContext.packageName?.startsWith("$coreNs.") == true ||
-                        (
-                            (emitter.headerContext.packageName == allocNs || emitter.headerContext.packageName?.startsWith("$allocNs.") == true) &&
-                                rawName == "IntoIter" &&
-                                rawSegments.any { it.ident.toString() == "vec" }
-                        )
-                ) &&
-                rawSegments.drop(1).dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } &&
-                rawName !in emitter.inspector.declaredTypeNames &&
-                emitter.headerContext.crateSymbolSubpackages[rustTypeIdentToKotlin(rawName)]
-                    ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") || pkg == "${rawSegments[rawSegments.size - 2].ident}.intoiter" } != false
+                    rawSegments.size >= 2 &&
+                        rawSegments.first().ident.toString() == "crate" &&
+                        (emitter.headerContext.packageName == coreNs || emitter.headerContext.packageName?.startsWith("$coreNs.") == true) &&
+                        rawSegments.drop(1).dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } &&
+                        rawName !in emitter.inspector.declaredTypeNames &&
+                        emitter.headerContext.crateSymbolSubpackages[rustTypeIdentToKotlin(rawName)]
+                            ?.none { pkg -> pkg.endsWith(".${rawSegments[rawSegments.size - 2].ident}") || pkg == "${rawSegments[rawSegments.size - 2].ident}.intoiter" } != false
+                )
         val isStdlibUnqualified =
             (ctx.prefixQualifier.isEmpty() && ctx.externalQualifiedOverride == null) ||
                 rawSegments.dropLast(1).all { it.ident.toString() in STDLIB_TYPE_PATH_PREFIXES } ||
