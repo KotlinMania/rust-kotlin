@@ -1205,7 +1205,12 @@ private class MethodCallLoweringContext(
     private fun matchesReceiverGuard(guard: String): Boolean {
         val headerCtx = emitter.headerContext
         return when (guard) {
-            "any", "fmtOrQueue" -> true
+            "any" -> true
+            "fmtOrQueue" ->
+                !(
+                    rawMethod in setOf("pop_front", "pop_back", "push_front", "push_back", "front", "back") &&
+                        inferredRecvTy?.removeSuffix("?")?.trim()?.headKotlinTypePath() == "VecDeque"
+                )
             "potentialOption" ->
                 !emitter.hasDeclaredOptionEnum() &&
                     !emitter.isKnownTaggedOptionExpr(expr.receiver, receiver, selfTypeName) &&
@@ -2559,6 +2564,22 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
+        if (rawMethod == "assume_init" && args.isEmpty() && ctx.typeArgs.isEmpty()) {
+            val innerCall = emitter.unwrapParenOrGroupExpr(ctx.effectiveReceiverExpr) as? Expr.MethodCall
+            if (innerCall != null && innerCall.method.cleanIdent() == "transpose" && innerCall.args.isEmpty()) {
+                val baseTy = emitter.inferExprRenderedType(innerCall.receiver, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                val elemHead =
+                    baseTy
+                        ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                        ?.headKotlinTypePath()
+                        ?.simpleKotlinTypeName()
+                if (elemHead == "MaybeUninit") {
+                    val baseRendered = emitter.renderExpr(innerCall.receiver, ctx.indent, ctx.selfTypeName)
+                    val baseAtom = if (emitter.isAtomicPostfixReceiver(innerCall.receiver, baseRendered)) baseRendered else "($baseRendered)"
+                    return "$baseAtom.map { it.assumeInit() }"
+                }
+            }
+        }
         if (rawMethod in setOf("assume_init_drop", "assume_init_ref", "assume_init_mut") &&
             args.isEmpty() &&
             ctx.typeArgs.isEmpty()
@@ -2911,8 +2932,21 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             ctx.isDequeIterReceiver ||
                 ctx.inferredRecvTy?.startsWith("ArrayDeque<") == true ||
                 (receiver == "this" && ctx.selfTypeName?.startsWith("ArrayDeque<") == true)
-        if (isArrayDequeRecv && noTypeArgs && rawMethod == "advance_by" && args.size == 1 && emitter.currentDirectStmtExpr === ctx.expr) {
-            return "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.removeFirst() }"
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "advance_by" && args.size == 1) {
+            val isDiscardedDirectStmt =
+                emitter.currentDirectStmtExpr === ctx.expr &&
+                    emitter.currentDirectTailReturnExpr !== ctx.expr
+            return if (isDiscardedDirectStmt) {
+                "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.removeFirst() }"
+            } else {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.result.Result")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.num.nonzero.NonZero")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.num.nonzero.NonZeroUsizeInner")
+                val advN = "advN${emitter.closureLabelCounter++}"
+                val advAvail = "advAvail${emitter.closureLabelCounter++}"
+                "run { val $advN = ${args[0]}; val $advAvail = ${ctx.recvAtom}.size; repeat(minOf($advN, $advAvail)) { ${ctx.recvAtom}.removeFirst() }; if ($advN <= $advAvail) Result.Ok<Unit, NonZero<Int, NonZeroUsizeInner>>(Unit) else Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked($advN - $advAvail)) }"
+            }
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"
@@ -4127,7 +4161,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         val hasUserMethod = recvOwnerSimple != null && method in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty()
         val isStorageOrMaybeUninit =
             receiver.startsWith("MaybeUninit.") ||
-                unwrapMaybeUninitRenderedInner(recvType) != null ||
+                recvType?.asKotlinRenderedType()?.simpleName == "MaybeUninit" ||
                 receiver in emitter.currentAddressableLocals.values
         val isPrimitiveArrayReceiver = recvOwnerSimple in PRIMITIVE_ARRAY_TYPES
         val isKnownSliceOrArrayType =

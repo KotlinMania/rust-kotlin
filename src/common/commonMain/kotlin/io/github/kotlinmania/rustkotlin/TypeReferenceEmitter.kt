@@ -2599,6 +2599,19 @@ internal class TypeParameterClauseEmitter(
                     emitter.inspector.declaredTraitsByName[ktTrait]
                         ?: CrateTraitAstRegistry.lookup(emitter.headerContext.crateTraitAstRegistryKey)[ktTrait]
                 )?.items?.none { it is TraitItem.Fn } == true
+        if (!forImplOrTraitType && ktTrait in emitter.headerContext.crateNonNominalOnlyTraits) {
+            val superTraits =
+                emitter
+                    .lookupDeclaredTraitAst(ktTrait, bound.path)
+                    ?.supertraits
+                    ?.toList()
+                    .orEmpty()
+            for (sup in superTraits) {
+                val renderedSup = renderTypeParamBound(sup, forImplOrTraitType = false, projectedAssociatedNames = projectedAssociatedNames)
+                if (renderedSup != null) return renderedSup
+            }
+            return null
+        }
         if (isPrivateSealedBound ||
             (
                 last in IGNORED_TRAIT_BOUNDS &&
@@ -2610,10 +2623,6 @@ internal class TypeParameterClauseEmitter(
             isFixedScalarCodecAssocTrait(last, ktTrait, bound.path) ||
             isDocHiddenUnitMarkerTrait(ktTrait, bound.path) ||
             isZeroMethodTypeLevelResidual ||
-            (
-                !forImplOrTraitType &&
-                    ktTrait in emitter.headerContext.crateNonNominalOnlyTraits
-            ) ||
             (boundedTp != null && ktTrait in emitter.currentWitnessedTraitBounds[boundedTp].orEmpty())
         ) {
             return null

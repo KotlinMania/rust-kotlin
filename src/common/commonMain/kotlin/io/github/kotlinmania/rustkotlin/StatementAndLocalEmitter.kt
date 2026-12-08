@@ -1462,13 +1462,21 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
     closure: Expr.Closure,
     remainingStmts: List<Stmt>,
     selfTypeName: String?,
-): Map<Int, String> {
+): Pair<Map<Int, String>, String?> {
+    fun unwrapInferClosureParamIdent(pat: Pat): Pat.Ident? {
+        val u = unwrapTransparentPat(pat)
+        if (u is Pat.Ident) return u
+        if (u is Pat.TypeAscription && synTypeContainsInfer(u.ty)) {
+            return unwrapTransparentPat(u.pat) as? Pat.Ident
+        }
+        return null
+    }
     val inputs = closure.inputs.toList()
     val untypedIdxs =
         inputs.mapIndexedNotNull { idx, pat ->
-            idx.takeIf { unwrapTransparentPat(pat) is Pat.Ident }
+            idx.takeIf { unwrapInferClosureParamIdent(pat) != null }
         }
-    if (untypedIdxs.isEmpty()) return emptyMap()
+    if (untypedIdxs.isEmpty()) return emptyMap<Int, String>() to null
     val untypedIdxSet = untypedIdxs.toSet()
 
     fun isConcreteParamType(ty: String?): Boolean {
@@ -1479,6 +1487,7 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
     }
 
     val inferred = linkedMapOf<Int, String>()
+    var inferredReturnType: String? = null
     val callSiteScanner =
         object : ScopedBlockAstVisitor() {
             override fun visitExprCall(e: Expr.Call) {
@@ -1511,12 +1520,34 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
                             getFnLookupIndex().entriesByKey[calleeRaw]?.singleOrNull()?.sig
                                 ?: CrateFnAstRegistry.lookupTopFn(headerContext.crateFnAstRegistryKey, calleeRaw)?.sig
                         if (calleeSig != null) {
-                            val expected = extractClosureExpectedParamAndReturnTypes(calleeSig, passedArgIdx, selfTypeName)?.first.orEmpty()
+                            val closureExp = extractClosureExpectedParamAndReturnTypes(calleeSig, passedArgIdx, selfTypeName)
+                            val expected = closureExp?.first.orEmpty()
                             for (idx in untypedIdxs) {
                                 if (idx in inferred) continue
                                 val cand = expected[idx]
                                 if (isConcreteParamType(cand)) {
                                     inferred[idx] = cand!!.trim()
+                                }
+                            }
+                            if (inferredReturnType == null) {
+                                val rawRet = closureExp?.second?.trim()
+                                val cfPair = rawRet?.asKotlinRenderedType()?.pairArgsOf("ControlFlow")
+                                if (cfPair != null) {
+                                    val calleeTps = calleeSig.generics.kotlinTypeParamNames().toSet()
+                                    val enclRet = currentEnclosingReturnRenderedType?.trim()
+                                    val cfBreak =
+                                        if (cfPair.first in calleeTps && cfPair.first !in activeTypeParamNames) {
+                                            enclRet?.takeIf { it.isNotEmpty() && it != "Unit" } ?: cfPair.first
+                                        } else {
+                                            cfPair.first
+                                        }
+                                    val cfCont =
+                                        if (cfPair.second in calleeTps && cfPair.second !in activeTypeParamNames) {
+                                            "Nothing"
+                                        } else {
+                                            cfPair.second
+                                        }
+                                    inferredReturnType = "ControlFlow<$cfBreak, $cfCont>"
                                 }
                             }
                         }
@@ -1530,7 +1561,7 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
     if (inferred.size < untypedIdxSet.size) {
         val rawParamByIdx =
             untypedIdxs.mapNotNull { idx ->
-                val raw = (unwrapTransparentPat(inputs[idx]) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#")
+                val raw = unwrapInferClosureParamIdent(inputs[idx])?.ident?.toString()?.removePrefix("r#")
                 raw?.takeIf { it.isNotEmpty() && it != "_" }?.let { idx to it }
             }
         val idxByRaw = rawParamByIdx.associate { (idx, raw) -> raw to idx }
@@ -1554,7 +1585,7 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
             bodyScanner.visitExpr(closure.body)
         }
     }
-    return inferred
+    return inferred to inferredReturnType
 }
 
 internal fun KotlinJ2KEmitter.recordLocalInferredType(
@@ -2435,18 +2466,22 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
 
     val localClosureRawName = (unwrapTransparentPat(pat) as? Pat.Ident)?.ident?.toString()?.removePrefix("r#")
-    val inferredLocalClosureParamTys =
+    val (inferredLocalClosureParamTys, inferredLocalClosureReturnTy) =
         if (localClosureRawName != null && unwrappedInitExpr is Expr.Closure) {
             inferLocalClosureParamTypes(localClosureRawName, unwrappedInitExpr, remainingStmts, selfTypeName)
         } else {
-            emptyMap()
+            emptyMap<Int, String>() to null
         }
     val unwrappedPat = unwrapTransparentPat(pat)
     val isWildOrUnusedUnderscore =
         unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
     val prevClosureInferredParamTys = currentClosureInferredParamTypes
+    val prevClosureExpectedRetTy = currentClosureExpectedReturnType
     if (inferredLocalClosureParamTys.isNotEmpty()) {
         currentClosureInferredParamTypes = inferredLocalClosureParamTys
+    }
+    if (inferredLocalClosureReturnTy != null && currentClosureExpectedReturnType == null) {
+        currentClosureExpectedReturnType = inferredLocalClosureReturnTy
     }
     val prevDirectStmtForWild = currentDirectStmtExpr
     if (isWildOrUnusedUnderscore && diverge == null && explicitLocalAnnotation == null) {
@@ -2460,6 +2495,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } finally {
             currentDirectStmtExpr = prevDirectStmtForWild
             currentClosureInferredParamTypes = prevClosureInferredParamTys
+            currentClosureExpectedReturnType = prevClosureExpectedRetTy
         }
     if (explicitLocalAnnotation != null) {
         rhs = coerceExprViaDerefIfNeeded(initExpr, rhs, explicitLocalAnnotation, selfTypeName)
@@ -4613,7 +4649,7 @@ private fun KotlinJ2KEmitter.unwrapExternDispatchMacroExpr(expr: Expr): io.githu
     }
 }
 
-private fun synTypeContainsInfer(ty: SynType): Boolean =
+internal fun synTypeContainsInfer(ty: SynType): Boolean =
     when (ty) {
         is SynType.Infer -> true
         is SynType.Paren -> synTypeContainsInfer(ty.elem)

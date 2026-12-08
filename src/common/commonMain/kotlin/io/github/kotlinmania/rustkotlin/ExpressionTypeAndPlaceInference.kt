@@ -719,7 +719,11 @@ private class ExprTypeInferenceEngine(
         val fieldExpr = core as? Expr.Field
         val namedField = (fieldExpr?.member as? Member.Named)?.ident?.toString()?.let(::rustFieldIdentToKotlin)
         if (fieldExpr != null && namedField != null && headerContext.crateNullableStructFields.isNotEmpty()) {
-            val baseTy = emitter.inferExprRenderedType(fieldExpr.base, selfTypeName)?.removeSuffix("?")?.trim()
+            val rawBaseTy = emitter.inferExprRenderedType(fieldExpr.base, selfTypeName)
+            val baseTy =
+                (mutableReferencePointeeType(rawBaseTy) ?: mutablePlaceValueType(rawBaseTy) ?: rawBaseTy)
+                    ?.removeSuffix("?")
+                    ?.trim()
             val baseSimple = baseTy?.simpleKotlinTypeName()
             if (baseSimple != null &&
                 (
@@ -822,6 +826,15 @@ private class ExprTypeInferenceEngine(
                 if (mutableReferencePointeeType(pointerType) != null) return pointerType
                 val pointee = rawPointerPointeeType(pointerType)
                 if (pointee != null && !emitter.readsRawPointerBorrowAsValue()) {
+                    val pointeeLayout = emitter.resolveRawPointerPointeeLayout(place.expr, selfTypeName)
+                    if (pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
+                        pointee.isNotEmpty() &&
+                        pointee != "*" &&
+                        pointee != "Any?" &&
+                        emitter.resolveNumericKind(pointee) == null
+                    ) {
+                        return pointee
+                    }
                     return "RustMutableReference<$pointee>"
                 }
             }
@@ -1013,7 +1026,11 @@ private class ExprTypeInferenceEngine(
             if (tupleFieldTy != null) return emitter.renderType(tupleFieldTy, selfTypeName)
         }
         val baseReferenceTy = emitter.inferExprRenderedType(expr.base, selfTypeName) ?: return null
-        val baseCarrier = mutableReferencePointeeType(baseReferenceTy) ?: refCellGuardPointeeType(baseReferenceTy) ?: baseReferenceTy
+        val baseCarrier =
+            mutableReferencePointeeType(baseReferenceTy)
+                ?: mutablePlaceValueType(baseReferenceTy)
+                ?: refCellGuardPointeeType(baseReferenceTy)
+                ?: baseReferenceTy
         val baseTy =
             (emitter.rustManuallyDropPayload(baseCarrier) ?: baseCarrier)
                 .removeSuffix("?")
@@ -2040,26 +2057,40 @@ private class ExprTypeInferenceEngine(
             ) {
                 val recvOwner = emitter.resolveTypeAliasOwnerName(recvParsed.simpleName)
                 val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim().orEmpty()
-                val sameFileOverloads =
-                    if (emitter.mutablePlaceReturnType(recvOwner, rawMethod) != null ||
-                        emitter.mutablePlaceReturnType(recvParsed.simpleName, rawMethod) != null
-                    ) {
-                        emptyList()
-                    } else {
-                        emitter.file.items
-                            .filterIsInstance<Item.Impl>()
-                            .filter { !itemHasDocOnlyCfg(it) && it.traitPath == null }
-                            .mapNotNull { impl ->
-                                val directOwner = emitter.extractDirectOwnerTypeName(impl.selfType, impl.generics)
-                                if (directOwner != recvOwner && directOwner != recvParsed.simpleName) return@mapNotNull null
-                                val fn =
-                                    impl.items
-                                        .filterIsInstance<ImplItem.Fn>()
-                                        .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
-                                        ?: return@mapNotNull null
-                                impl.selfType to Triple(fn.sig, fn.block, impl.generics)
-                            }
+                val mutablePlaceRet =
+                    emitter.mutablePlaceReturnType(recvOwner, rawMethod)
+                        ?: emitter.mutablePlaceReturnType(recvParsed.simpleName, rawMethod)
+                if (mutablePlaceRet != null) {
+                    val crateMethod =
+                        CrateFnAstRegistry
+                            .lookupMethod(headerContext.crateFnAstRegistryKey, recvOwner, rawMethod)
+                            ?.takeIf { it.first.hasSelfReceiver() }
+                    if (crateMethod != null) {
+                        val formalTps =
+                            crateMethod.third.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                        if (formalTps.size == recvParsed.typeArgs.size && formalTps.isNotEmpty()) {
+                            return substituteTypeParamsLexical(mutablePlaceRet, formalTps.zip(recvParsed.typeArgs).toMap())
+                        }
                     }
+                    return mutablePlaceRet
+                }
+                val sameFileOverloads =
+                    emitter.file.items
+                        .filterIsInstance<Item.Impl>()
+                        .filter { !itemHasDocOnlyCfg(it) && it.traitPath == null }
+                        .mapNotNull { impl ->
+                            val directOwner = emitter.extractDirectOwnerTypeName(impl.selfType, impl.generics)
+                            if (directOwner != recvOwner && directOwner != recvParsed.simpleName) return@mapNotNull null
+                            val fn =
+                                impl.items
+                                    .filterIsInstance<ImplItem.Fn>()
+                                    .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
+                                    ?: return@mapNotNull null
+                            impl.selfType to Triple(fn.sig, fn.block, impl.generics)
+                        }
                 val crossFileOverloads =
                     CrateFnAstRegistry
                         .lookupMethodOverloads(headerContext.crateFnAstRegistryKey, recvOwner, rawMethod)
@@ -2814,8 +2845,12 @@ private class ExprTypeInferenceEngine(
         receiverType: String,
     ): String? {
         val recvTy =
-            (mutableReferencePointeeType(receiverType) ?: refCellGuardPointeeType(receiverType) ?: receiverType)
-                .removeSuffix("?")
+            (
+                mutableReferencePointeeType(receiverType)
+                    ?: mutablePlaceValueType(receiverType)
+                    ?: refCellGuardPointeeType(receiverType)
+                    ?: receiverType
+            ).removeSuffix("?")
                 .trim()
         val recvParsed = recvTy.asKotlinRenderedType()
         if (isMapRenderedType(recvTy) &&
@@ -3391,6 +3426,33 @@ internal fun KotlinJ2KEmitter.mutablePlaceReturnType(
         return "RustMutableReference<${liveField.second}>"
     }
     mutablePlaceAccessorType(owner, method)?.let { return it }
+    if (owner !in inspector.declaredTypeNames) {
+        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, owner, method)?.let { (crateSig, crateBlock, _) ->
+            val crateOut = (crateSig.output as? ReturnType.TypeReturn)?.ty
+            if (crateOut is SynType.Reference &&
+                crateOut.mutability != null &&
+                unwrapSynType(crateOut.elem) !is SynType.Slice
+            ) {
+                val singleStmt = crateBlock.stmts.singleOrNull() as? Stmt.ExprStmt
+                val singleRef =
+                    singleStmt
+                        ?.takeIf { it.semiToken == null }
+                        ?.expr
+                        ?.let(::unwrapParenOrGroupExpr) as? Expr.Reference
+                val refField =
+                    singleRef
+                        ?.takeIf { it.mutability != null }
+                        ?.expr
+                        ?.let(::unwrapParenOrGroupExpr) as? Expr.Field
+                if (refField != null &&
+                    refField.member is Member.Named &&
+                    singlePlainPathCleanIdent(unwrapParenOrGroupExpr(refField.base)) == "self"
+                ) {
+                    return "kotlin.reflect.KMutableProperty0<${renderType(crateOut.elem, owner)}>"
+                }
+            }
+        }
+    }
     val key = owner to method
     if (!visiting.add(key)) return null
     try {
@@ -3576,6 +3638,12 @@ internal fun KotlinJ2KEmitter.resolveMaybeUninitElementRenderedType(
     }
     currentEnclosingReturnRenderedType?.trim()?.takeIf { it.isNotEmpty() && it != "Unit" }?.let { ret ->
         unwrapMaybeUninitRenderedInner(ret)?.let { return it }
+        rustResultOkPayloadType(ret)?.let { okTy ->
+            unwrapMaybeUninitRenderedInner(okTy)?.let { return it }
+            extractIndexedElementRenderedType(okTy, selfTypeName)?.let { elem ->
+                return unwrapMaybeUninitRenderedInner(elem) ?: elem
+            }
+        }
         if (ownerBase.isNullOrEmpty() || ret.headKotlinTypePath() != ownerBase) return ret
     }
     return "UByte"
@@ -4681,6 +4749,18 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     if (currentEnclosingFunctionName == "deref" && renderedExpr == "this") return renderedExpr
     val trimmedExpr = renderedExpr.trim()
     if (trimmedExpr == "null" || trimmedExpr.startsWith("error(") || trimmedExpr.startsWith("\"")) return renderedExpr
+    val inferredActual = inferExprRenderedType(sourceExpr, selfTypeName)?.trim()
+    val mutablePlaceInner = mutablePlaceValueType(inferredActual)
+    if (mutablePlaceInner != null &&
+        mutablePlaceValueType(cleanExpected) == null &&
+        !trimmedExpr.endsWith(".get()")
+    ) {
+        val cleanInner = mutablePlaceInner.removeSuffix("?").trim()
+        if (cleanInner == cleanExpected || cleanInner.headKotlinTypePath() == cleanExpected.headKotlinTypePath()) {
+            val atom = if (isAtomicPostfixReceiver(sourceExpr, trimmedExpr)) trimmedExpr else "($trimmedExpr)"
+            return "$atom.get()"
+        }
+    }
 
     val isTraitBoundedTypeParamTarget =
         requiredTrait != null &&

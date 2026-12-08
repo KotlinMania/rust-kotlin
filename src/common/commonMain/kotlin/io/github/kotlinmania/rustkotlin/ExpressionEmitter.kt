@@ -566,7 +566,15 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
         is Expr.Range -> {
             val expectedRangeParsed = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType).asKotlinRenderedType()
             val elemTy = expectedRangeParsed?.singleArgOf("RangeInclusive")
-            val halfOpenRangeElemTy = expectedRangeParsed?.singleArgOf("Range")
+            val halfOpenRangeElemTy =
+                expectedRangeParsed?.singleArgOf("Range")
+                    ?: if (expectedRangeParsed?.simpleName == "Range" && expectedRangeParsed.typeArgs.isEmpty()) {
+                        expr.start?.let { inferExprRenderedType(it, selfTypeName) }
+                            ?: expr.end?.let { inferExprRenderedType(it, selfTypeName) }
+                            ?: "Int"
+                    } else {
+                        null
+                    }
             val exprStart = expr.start
             val exprEnd = expr.end
             val rangeBoundsElem = expectedRangeParsed?.singleArgOf("RangeBounds")
@@ -592,8 +600,6 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         currentExpectedNumericKind = savedKind
                         currentExpectedParseTargetType = savedParseTarget
                     }
-                val startField = startRendered?.let { "private val rStart: $rangeBoundsElem = $it; " }.orEmpty()
-                val endField = endRendered?.let { "private val rEnd: $rangeBoundsElem = $it; " }.orEmpty()
                 val startBoundExpr = if (startRendered != null) "Bound.Included(rStart)" else "Bound.Unbounded()"
                 val endBoundExpr =
                     when {
@@ -601,7 +607,14 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         expr.limits is RangeLimits.Closed -> "Bound.Included(rEnd)"
                         else -> "Bound.Excluded(rEnd)"
                     }
-                return "object : RangeBounds<$rangeBoundsElem> { $startField${endField}override fun startBound(): Bound<$rangeBoundsElem> = $startBoundExpr; override fun endBound(): Bound<$rangeBoundsElem> = $endBoundExpr }"
+                val objExpr =
+                    "object : RangeBounds<$rangeBoundsElem> { override fun startBound(): Bound<$rangeBoundsElem> = $startBoundExpr; override fun endBound(): Bound<$rangeBoundsElem> = $endBoundExpr }"
+                val hoistedBounds =
+                    buildList {
+                        startRendered?.let { add("val rStart: $rangeBoundsElem = $it") }
+                        endRendered?.let { add("val rEnd: $rangeBoundsElem = $it") }
+                    }
+                return if (hoistedBounds.isEmpty()) objExpr else "run { ${hoistedBounds.joinToString("; ")}; $objExpr }"
             }
             if (exprStart == null && exprEnd == null && currentExpectedParseTargetType?.trim() == "RangeFull") {
                 if ("RangeFull" !in inspector.declaredTypeNames) {
@@ -1433,6 +1446,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                             nestedTuple = false,
                             hoistedDestructurings = hoistedDestructurings,
                             allocateTupleTemp = { "tuple${nestedTupleCounter++}" },
+                            expectedParamTypes = prevClosureExpectedParamTypes,
+                            inferredParamTypes = prevClosureInferredParamTypes,
                         )
                     }.let { if (it.isEmpty() && rawInputCount > 1) "_" else it }
                         .takeIf { it.isNotEmpty() && (it != "_" || rawInputCount > 1) }
@@ -1693,6 +1708,8 @@ internal fun KotlinJ2KEmitter.renderClosureParam(
     nestedTuple: Boolean = false,
     hoistedDestructurings: MutableList<String> = mutableListOf(),
     allocateTupleTemp: () -> String = { "tuple$idx" },
+    expectedParamTypes: Map<Int, String> = emptyMap(),
+    inferredParamTypes: Map<Int, String> = emptyMap(),
 ): String =
     when (pat) {
         is Pat.Ident -> {
@@ -1706,7 +1723,16 @@ internal fun KotlinJ2KEmitter.renderClosureParam(
         }
         is Pat.TypeAscription -> {
             val name = renderClosureParam(pat.pat, idx, selfTypeName, nestedTuple, hoistedDestructurings, allocateTupleTemp)
-            val ty = renderType(pat.ty, selfTypeName)
+            val ty =
+                if (synTypeContainsInfer(pat.ty)) {
+                    expectedParamTypes[idx]
+                        ?: inferredParamTypes[idx]
+                        ?: currentClosureExpectedParamTypes[idx]
+                        ?: currentClosureInferredParamTypes[idx]
+                        ?: renderType(pat.ty, selfTypeName)
+                } else {
+                    renderType(pat.ty, selfTypeName)
+                }
             if (name.isEmpty()) "" else "$name: $ty"
         }
         is Pat.Wild -> ""

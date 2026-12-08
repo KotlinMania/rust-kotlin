@@ -14,6 +14,7 @@ import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -376,12 +377,15 @@ internal class CallLoweringContext(
                             val expectedSimple =
                                 paramSynTy?.let { emitter.renderType(it, selfTypeName) }
                                     ?: resolveCalleeParamSimpleTypes(plainCalleeBase)?.getOrNull(idx)
+                            val selfTp = emitter.currentTraitSelfTypeParam!!
+                            val enclRetMentionsSelfTp =
+                                emitter.currentEnclosingReturnRenderedType?.let { KotlinTokenWalker(it).containsIdentifier(selfTp) } == true
                             if (expectedSimple == null &&
-                                plainCalleeBase.firstOrNull()?.isUpperCase() == true &&
+                                (plainCalleeBase.firstOrNull()?.isUpperCase() == true || enclRetMentionsSelfTp) &&
                                 '.' !in plainCalleeBase
                             ) {
                                 emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
-                                "(this as ${emitter.currentTraitSelfTypeParam})"
+                                "(this as $selfTp)"
                             } else {
                                 emitter.castTraitDefaultThisToSelfIfNeeded(arg, expectedSimple, allowTypeParamTarget = true)
                             }
@@ -568,6 +572,46 @@ internal class CallLoweringContext(
                 !emitter.hasOutOfScopeTypeNames(inferredPointee)
             ) {
                 callee = "$callee<$inferredPointee>"
+            }
+        }
+        if (explicitGenericArgs.isEmpty() &&
+            nonUnitArgs.size == 2 &&
+            renderedArgList.size == 2 &&
+            plainFuncPath?.qself == null &&
+            plainFuncPath?.path?.cleanIdentStrings()?.takeLast(2) == listOf("slice", "range")
+        ) {
+            val boundArg = emitter.unwrapParenOrGroupExpr(nonUnitArgs[1])
+            val boundEndExpr =
+                if (boundArg is Expr.Range && boundArg.start == null && boundArg.end != null && boundArg.limits is RangeLimits.HalfOpen) {
+                    emitter.renderTypedNumericInitializer(boundArg.end!!, NumericKind.I32, indent, selfTypeName)
+                } else {
+                    "(${renderedArgList[1]}).last + 1"
+                }
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.Bound")
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.range.Range")
+            val rArg = renderedArgList[0]
+            return "run { val sliceBoundEnd = $boundEndExpr; val sliceStart = when (val sb = ($rArg).startBound()) { is Bound.Included -> sb.value; is Bound.Excluded -> sb.value + 1; is Bound.Unbounded -> 0 }; val sliceEnd = when (val eb = ($rArg).endBound()) { is Bound.Included -> eb.value + 1; is Bound.Excluded -> eb.value; is Bound.Unbounded -> sliceBoundEnd }; check(sliceStart <= sliceEnd && sliceEnd <= sliceBoundEnd); Range(sliceStart, sliceEnd) }"
+        }
+        if (explicitGenericArgs.isEmpty() &&
+            renderedArgList.size == 1 &&
+            '<' !in callee &&
+            (plainCalleeBase in setOf("ControlFlow.Break", "ControlFlow.Continue") || plainCalleeBase.endsWith(".ControlFlow.Break") || plainCalleeBase.endsWith(".ControlFlow.Continue"))
+        ) {
+            val expectedCf =
+                listOfNotNull(savedParseTarget, emitter.currentClosureExpectedReturnType, emitter.currentEnclosingReturnRenderedType)
+                    .firstNotNullOfOrNull { ty ->
+                        ty
+                            .removeSuffix("?")
+                            .trim()
+                            .asKotlinRenderedType()
+                            ?.pairArgsOf("ControlFlow")
+                    }
+            if (expectedCf != null) {
+                val suffix = buildExplicitResultTypeArgsSuffix(expectedCf.first, expectedCf.second)
+                if (suffix.isNotEmpty()) {
+                    callee = "$callee$suffix"
+                }
             }
         }
         if (explicitGenericArgs.isEmpty() &&
@@ -1335,7 +1379,13 @@ internal class CallLoweringContext(
     fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
         val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null
         val segments = path.path.segments.toList()
-        if (segments.isEmpty() || segments.any { it.arguments !is PathArguments.None } || nonUnitArgs.size != rawArgs.size) return null
+        val hasDisallowedArgs =
+            if (path.qself != null && path.qself!!.position > 0) {
+                segments.drop(path.qself!!.position).any { it.arguments !is PathArguments.None }
+            } else {
+                segments.any { it.arguments !is PathArguments.None }
+            }
+        if (segments.isEmpty() || hasDisallowedArgs || nonUnitArgs.size != rawArgs.size) return null
         val method = segments.last().cleanIdent()
         val qself = path.qself
         val owners =
@@ -1392,13 +1442,16 @@ internal class CallLoweringContext(
             }
         val relativeOwner = owner.removePrefix("$namespace.")
         if (explicitTrait == null && CrateFnAstRegistry.hasInherentStaticMethod(registry, relativeOwner, method)) return null
-        val selected =
+        fun selectCandidate(
+            candidateRelativeOwner: String,
+            candidateExplicitTrait: String?,
+        ): CrateStandaloneStaticTraitMethod? =
             CrateFnAstRegistry
-                .lookupStandaloneStaticTraitMethods(registry, relativeOwner, method)
+                .lookupStandaloneStaticTraitMethods(registry, candidateRelativeOwner, method)
                 .filter { candidate ->
                     if (candidate.arity != rawArgs.size) return@filter false
                     val trait = "$namespace.${candidate.trait}"
-                    if (explicitTrait != null) return@filter explicitTrait == trait
+                    if (candidateExplicitTrait != null) return@filter candidateExplicitTrait == trait
                     val locallyDeclared =
                         trait.substringBeforeLast('.') == header.packageName &&
                             visibleItems.any {
@@ -1410,7 +1463,32 @@ internal class CallLoweringContext(
                             emitter.resolveKotlinImportPath(aliasedPath, forceTypeLeaf = true) == trait
                         }
                 }.distinctBy { it.sourceSubpkg to it.kotlinName }
-                .singleOrNull() ?: return null
+                .singleOrNull()
+        val selected =
+            selectCandidate(relativeOwner, explicitTrait)
+                ?: if (explicitTrait == null &&
+                    method != "default" &&
+                    emitter.callArgumentNestingDepth == 0
+                ) {
+                    val inferredOwnerNames =
+                        listOfNotNull(
+                            emitter.currentExpectedParseTargetType?.headKotlinTypePath()?.takeIf { it.isNotEmpty() },
+                            emitter.currentEnclosingReturnRenderedType?.headKotlinTypePath()?.takeIf { it.isNotEmpty() },
+                            selfTypeName?.headKotlinTypePath()?.takeIf { it.isNotEmpty() },
+                        ).distinct()
+                    inferredOwnerNames.firstNotNullOfOrNull { ownerSimple ->
+                        val resolvedTarget = resolveStaticCallType(listOf(ownerSimple))
+                        if (resolvedTarget != null && resolvedTarget.startsWith("$namespace.")) {
+                            selectCandidate(resolvedTarget.removePrefix("$namespace."), owner)
+                                ?.takeIf { it.kotlinName != emitter.currentEnclosingFunctionName }
+                        } else {
+                            null
+                        }
+                    }
+                } else {
+                    null
+                }
+                ?: return null
         val pkg = if (selected.sourceSubpkg.isEmpty()) namespace else "$namespace.${selected.sourceSubpkg}"
         return ResolvedStaticTraitCall("$pkg.${selected.kotlinName}", selected.nominalReturnType?.let { "$namespace.$it" })
     }
@@ -1442,7 +1520,9 @@ internal class CallLoweringContext(
                 emitter.headerContext.crateFnParamSimpleTypes
             }
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
-            byFn["$k#${rawArgs.size}"] ?: byFn[k]?.takeIf { it.size == rawArgs.size }
+            byFn["$k#${rawArgs.size}"]
+                ?: byFn[k]?.takeIf { it.size == rawArgs.size }
+                ?: byFn[k]?.takeIf { it.size > rawArgs.size && it.drop(rawArgs.size).all { p -> p == "Int" } }?.take(rawArgs.size)
         }
     }
 
@@ -1754,7 +1834,7 @@ internal class CallLoweringContext(
                     ownerKt in setOf("PartialOrd", "Ord", "PartialEq", "Eq") ||
                     ownerKt in emitter.inspector.declaredTraitsByName ||
                     emitter.hasCrateDeclaredTrait(ownerKt)
-            if (isTraitOrPrimOwner && leafRaw.firstOrNull()?.isLowerCase() == true) {
+            if (isTraitOrPrimOwner && leafRaw.trimStart('_').firstOrNull()?.isLowerCase() == true) {
                 val expectedParams =
                     resolveClosureArgExpectationForCall(argIdx, paramSynTy, rawCallSegs, callExpectedResultTy)?.first
                 val arity = expectedParams?.keys?.maxOrNull()?.plus(1) ?: expectedParams?.size ?: 0
@@ -1860,6 +1940,10 @@ internal class CallLoweringContext(
                     val clean = it.removeSuffix("?").trim()
                     clean.startsWith("Pair<") ||
                         clean.startsWith("Triple<") ||
+                        (
+                            unwrappedArg is Expr.Range &&
+                                clean.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds")
+                        ) ||
                         (isTransmuteOrDefaultCall && clean in emitter.activeTypeParamNames)
                 }
                 ?: identityReturnTarget

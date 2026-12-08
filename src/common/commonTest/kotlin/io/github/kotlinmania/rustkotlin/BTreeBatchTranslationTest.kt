@@ -1252,8 +1252,8 @@ class BTreeBatchTranslationTest {
         val mapKt = rendered.getValue("map.rs")
         assertContains(mapKt, "import $coreNs.ops.range.Bound")
         val entryKt = rendered.getValue("entry.rs")
-        assertContains(entryKt, ".also { map.root = it }")
-        assertContains(entryKt, "map.root!!")
+        assertContains(entryKt, ".also { (map).get().root = it }")
+        assertContains(entryKt, "(map).get().root!!")
         val nodeKt = rendered.getValue("node.rs")
         assertContains(nodeKt, "0u.toUShort()")
         assertContains(nodeKt, "Box<LeafNode<K, V>, A>")
@@ -7145,5 +7145,240 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "this.iter().map { it.clone() }")
         assertContains(allocKt, "iter.asSequence().mapIndexed { index, item -> Pair(index, item) }")
         assertContains(allocKt, "for (tryFoldItem")
+    }
+
+    @Test
+    fun wave47ZeroErrorTargetsLineWriterWrappedIndexBufReadExtractIfBufferIntoIterIterAndCmp() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val cmpSrc =
+            """
+            use crate::cmp::{Ordering, PartialOrd, Ord};
+            use crate::ops::ControlFlow;
+
+            type AlwaysBreak<B> = ControlFlow<B, !>;
+
+            pub trait Ord {
+                fn cmp(&self, other: &Self) -> Ordering;
+            }
+            trait UnsignedBytewiseOrd: Ord {}
+            impl UnsignedBytewiseOrd for u8 {}
+
+            fn chaining_impl<A: PartialOrd, B, C>(
+                left: &[A],
+                right: &[A],
+                elem_chain: impl Fn(&A, &A) -> ControlFlow<B, ()>,
+                len_chain: impl Fn(&usize, &usize) -> ControlFlow<B, C>,
+            ) -> ControlFlow<B, C> {
+                for i in 0..left.len() {
+                    elem_chain(&left[i], &right[i])?;
+                }
+                len_chain(&left.len(), &right.len())
+            }
+            pub fn partial_compare_slices<A: PartialOrd>(left: &[A], right: &[A]) -> Option<Ordering> {
+                let elem_chain = |a, b| match PartialOrd::partial_cmp(a, b) {
+                    Some(Ordering::Equal) => ControlFlow::Continue(()),
+                    non_eq => ControlFlow::Break(non_eq),
+                };
+                let len_chain = |a: &_, b: &_| ControlFlow::Break(usize::partial_cmp(a, b));
+                let AlwaysBreak::Break(b) = chaining_impl(left, right, elem_chain, len_chain);
+                b
+            }
+            pub fn chain_less_slices<A: PartialOrd>(left: &[A], right: &[A]) -> ControlFlow<bool, ()> {
+                chaining_impl(left, right, PartialOrd::__chaining_less, usize::__chaining_less)
+            }
+            pub trait SliceChain {
+                fn chaining_less(left: &[Self], right: &[Self]) -> ControlFlow<bool, ()>;
+            }
+            impl<A: PartialOrd + UnsignedBytewiseOrd> SliceChain for A {
+                fn chaining_less(left: &[Self], right: &[Self]) -> ControlFlow<bool, ()> {
+                    let _ = (left, right);
+                    ControlFlow::Continue(())
+                }
+            }
+            """.trimIndent()
+        val cmpMeta = buildCrateRawAbiMetadataFromSources(listOf("slice/cmp.rs" to cmpSrc), splitModuleRoots = true)
+        val cmpKt =
+            renderSingleKotlinFile(
+                cmpSrc,
+                FileHeaderContext(
+                    packageName = "$coreNs.slice.cmp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(cmpMeta),
+            ).text
+        assertContains(cmpKt, "{ a: Int, b: Int -> ControlFlow.Break<Ordering?, Nothing>(")
+        assertContains(cmpKt, "ControlFlow.Continue<Ordering?, Unit>(Unit)")
+        assertContains(cmpKt, "ControlFlow.Break<Ordering?, Unit>(nonEq)")
+        assertContains(cmpKt, "{ p0: A, p1: A -> p0.chainingLess(p1) }")
+        assertContains(cmpKt, "{ p0: Int, p1: Int -> p0.chainingLess(p1) }")
+        assertContains(cmpKt, "A : Ord<A>")
+
+        val bufWriterSrc =
+            """
+            pub struct BufWriter<W> {
+                inner: W,
+            }
+            impl<W> BufWriter<W> {
+                pub fn get_mut(&mut self) -> &mut W {
+                    &mut self.inner
+                }
+            }
+            """.trimIndent()
+        val specFromIterSrc =
+            """
+            use super::VecDeque;
+            pub trait SpecFromIter<T, I> {
+                fn spec_from_iter(iterator: I) -> Self;
+            }
+            impl<T, I: Iterator<Item = T>> SpecFromIter<T, I> for VecDeque<T> {
+                fn spec_from_iter(iterator: I) -> Self {
+                    let _ = iterator;
+                    VecDeque { items: Vec::new() }
+                }
+            }
+            """.trimIndent()
+        val allocSrc =
+            """
+            use core::mem::MaybeUninit;
+            use core::ops::{Add, Range, RangeBounds};
+            use core::slice;
+            use crate::bufwriter::BufWriter;
+            use self::spec_from_iter::SpecFromIter;
+
+            pub struct WrappedIndex(usize);
+            impl WrappedIndex {
+                pub fn add(&self, offset: usize) -> WrappedIndex {
+                    WrappedIndex(self.0 + offset)
+                }
+            }
+            impl Add<usize> for WrappedIndex {
+                type Output = usize;
+                fn add(self, rhs: usize) -> usize {
+                    self.0 + rhs
+                }
+            }
+            pub struct LineWriter<W> {
+                inner: BufWriter<W>,
+            }
+            impl<W> LineWriter<W> {
+                pub fn get_mut(&mut self) -> &mut W {
+                    self.inner.get_mut()
+                }
+            }
+            pub struct Split<B>(B, u8);
+            pub fn make_split<B>(buf: B, byte: u8) -> Split<B> {
+                Split(buf, byte)
+            }
+            pub trait BufRead: Sized {
+                fn split(self, byte: u8) -> Split<Self> {
+                    make_split(self, byte)
+                }
+            }
+            pub struct Buffer {
+                buf: Box<[MaybeUninit<u8>]>,
+                pos: usize,
+                filled: usize,
+            }
+            impl Buffer {
+                pub fn backshift(&mut self) {
+                    self.buf.copy_within(self.pos..self.filled, 0);
+                }
+            }
+            pub fn resolve_range<R: RangeBounds<usize>>(range: R, old_len: usize) -> (usize, usize) {
+                let Range { start, end } = slice::range(range, ..old_len);
+                (start, end)
+            }
+            pub struct VecDeque<T> {
+                pub items: Vec<T>,
+            }
+            impl<T> VecDeque<T> {
+                pub fn pop_front(&mut self) -> Option<T> { None }
+                fn buffer_range(&mut self) -> *mut [T] { core::ptr::slice_from_raw_parts_mut(core::ptr::null_mut(), 0) }
+                pub fn range_mut_slices(&mut self) -> (core::slice::IterMut<'_, T>, core::slice::IterMut<'_, T>) {
+                    let (a, b) = unsafe { (&mut *self.buffer_range(), &mut *self.buffer_range()) };
+                    (a.iter_mut(), b.iter_mut())
+                }
+            }
+            impl<T> core::iter::FromIterator<T> for VecDeque<T> {
+                fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> VecDeque<T> {
+                    SpecFromIter::spec_from_iter(iter.into_iter())
+                }
+            }
+            pub struct ArrayIter<T>(Vec<MaybeUninit<T>>);
+            impl<T> ArrayIter<T> {
+                pub fn new_unchecked<const N: usize>(buf: [MaybeUninit<T>; N], alive: Range<usize>) -> Self {
+                    let _ = (buf, alive);
+                    ArrayIter(Vec::new())
+                }
+            }
+            pub struct IntoIter<T> {
+                inner: VecDeque<T>,
+            }
+            impl<T> IntoIter<T> {
+                pub fn next(&mut self) -> Option<T> {
+                    self.inner.pop_front()
+                }
+                pub fn next_chunk<const N: usize>(&mut self, flag: bool, init: usize) -> Result<[T; N], ArrayIter<T>> {
+                    let raw_arr = [const { MaybeUninit::uninit() }; N];
+                    if flag {
+                        Ok(unsafe { raw_arr.transpose().assume_init() })
+                    } else {
+                        Err(ArrayIter::new_unchecked(raw_arr, 0..init))
+                    }
+                }
+            }
+            pub struct DequeIter<'a, T> {
+                i1: core::slice::Iter<'a, T>,
+            }
+            impl<'a, T> DequeIter<'a, T> {
+                pub fn advance_by(&mut self, n: usize) -> Result<(), NonZero<usize>> {
+                    let rem = self.i1.advance_by(n);
+                    match rem {
+                        Ok(()) => Ok(()),
+                        Err(k) => self.i1.advance_by(k.get()),
+                    }
+                }
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "bufwriter.rs" to bufWriterSrc,
+                    "collections/vec_deque/spec_from_iter.rs" to specFromIterSrc,
+                    "collections/vec_deque/mod.rs" to allocSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val allocKt =
+            renderSingleKotlinFile(
+                allocSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.collections.vecdeque",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertFalse("class WrappedIndex" in allocKt && ": Add<Int, Int>" in allocKt, allocKt)
+        assertContains(allocKt, "this.inner.getMut().get()")
+        assertContains(allocKt, "makeSplit((this as T), byte)")
+        assertContains(allocKt, "import $coreNs.slice.copyWithin")
+        assertContains(allocKt, "run { val rStart: Int = this.pos; val rEnd: Int = this.filled; object : RangeBounds<Int>")
+        assertContains(allocKt, "val sliceBoundEnd = oldLen")
+        assertContains(allocKt, "Range(sliceStart, sliceEnd)")
+        assertContains(allocKt, "this.inner.popFront()")
+        assertFalse("this.inner.removeFirstOrNull()" in allocKt, allocKt)
+        assertContains(allocKt, "NonZero.newUnchecked(")
+        assertContains(allocKt, "MaybeUninit.uninit(UnresolvedTypeLayout<T>())")
+        assertContains(allocKt, "rawArr.map { it.assumeInit() }")
+        assertContains(allocKt, "ArrayIter.newUnchecked(rawArr, Range(start = 0, end = init)")
+        assertContains(allocKt, "specFromIterVecDequeT(iter)")
+        assertFalse("(a).read()" in allocKt, allocKt)
     }
 }

@@ -414,11 +414,40 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
                 }
             }
         }
+    val inherentMethodReturnByNameArity =
+        buildMap<Pair<String, Int>, String> {
+            for (candidate in attachedImpls) {
+                if (candidate.traitPath != null || isDocOnlyCfgAttribute(candidate.attrs)) continue
+                for (fn in candidate.items.filterIsInstance<ImplItem.Fn>()) {
+                    if (implItemHasDocOnlyCfg(fn) || !fn.sig.hasSelfReceiver()) continue
+                    val ktName = rustMethodIdentToKotlin(fn.sig.cleanFnName())
+                    val paramCount =
+                        fn.sig.inputs
+                            .toList()
+                            .count { it is FnArg.Typed }
+                    val retTy = extractReturnSynType(fn.sig.output)?.let { renderType(it, selfTypeWithGenerics).trim() } ?: "Unit"
+                    getOrPut(ktName to paramCount) { retTy }
+                }
+            }
+        }
     for (impl in attachedImpls) {
         if (isDocOnlyCfgAttribute(impl.attrs)) continue
         val path = impl.traitPath?.path ?: continue
         val rawTrait = path.lastIdentText() ?: continue
         if (rawTrait in IGNORED_TRAIT_BOUNDS || isImplicitStdlibSupertraitPath(path)) continue
+        val hasInherentReturnCollision =
+            impl.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                if (implItemHasDocOnlyCfg(fn) || !fn.sig.hasSelfReceiver()) return@any false
+                val ktName = rustMethodIdentToKotlin(fn.sig.cleanFnName())
+                val paramCount =
+                    fn.sig.inputs
+                        .toList()
+                        .count { it is FnArg.Typed }
+                val inherentRet = inherentMethodReturnByNameArity[ktName to paramCount] ?: return@any false
+                val traitRet = extractReturnSynType(fn.sig.output)?.let { renderType(it, selfTypeWithGenerics).trim() } ?: "Unit"
+                inherentRet != traitRet && traitRet != "Self"
+            }
+        if (hasInherentReturnCollision) continue
         val rendered =
             withBoundedTypeScope(boundedType = selfTypeWithGenerics, suppressAssocs = true, allowStarSelfProjection = false) {
                 renderPathAsType(path, selfTypeName = selfTypeWithGenerics)

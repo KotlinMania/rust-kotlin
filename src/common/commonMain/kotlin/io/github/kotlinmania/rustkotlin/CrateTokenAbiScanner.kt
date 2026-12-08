@@ -2477,15 +2477,14 @@ private class CrateAbiSessionScanner(
                 return (modules + name).joinToString(".")
             }
             fun recordStandaloneStaticMethod(impl: Item.Impl, member: ImplItem.Fn, kotlinName: String) {
-                if (!impl.generics.params.isEmpty() ||
-                    !member.sig.generics.params
+                if (!member.sig.generics.params
                         .isEmpty()
                 ) {
                     return
                 }
-                val owner = localTypeIdentity(nominalPath(impl.selfType))?.takeIf { it in declaredNominalTypes } ?: return
+                val selfPath = unwrapSynType(impl.selfType).unqualifiedPath() ?: return
+                val owner = localTypeIdentity(resolveTypePath(selfPath))?.takeIf { it in declaredNominalTypes } ?: return
                 val traitPath = impl.traitPath?.path ?: return
-                if (traitPath.segments.toList().any { it.arguments !is PathArguments.None }) return
                 val trait = localTypeIdentity(resolveTypePath(traitPath)) ?: return
                 val rawName = member.sig.cleanFnName()
                 val arity = member.sig.inputs.size
@@ -2499,7 +2498,9 @@ private class CrateAbiSessionScanner(
                 if (declared) {
                     val returnType = extractReturnSynType(member.sig.output)
                     val nominalReturn =
-                        if (returnType?.unqualifiedPath()?.isIdent("Self") == true) {
+                        if (!impl.generics.params.isEmpty()) {
+                            null
+                        } else if (returnType?.unqualifiedPath()?.isIdent("Self") == true) {
                             owner
                         } else {
                             localTypeIdentity(nominalPath(returnType))?.takeIf { it in declaredNominalTypes }
