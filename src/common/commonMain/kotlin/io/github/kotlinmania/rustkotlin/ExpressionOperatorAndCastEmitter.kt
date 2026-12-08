@@ -200,7 +200,7 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
         mutableReferencePointeeType(renderedTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
         mutablePlaceValueType(renderedTy) != null -> DerefPlaceKind.MUTABLE_PLACE
         includeRefCellGuard && refCellGuardPointeeType(renderedTy) != null -> DerefPlaceKind.REF_CELL_GUARD
-        renderedTy == null && unwrapped is Expr.MethodCall && unwrapped.args.isEmpty() -> {
+        (renderedTy == null || resolveNumericKind(renderedTy) != null) && unwrapped is Expr.MethodCall && unwrapped.args.isEmpty() -> {
             val rawM = unwrapped.method.toString().removePrefix("r#")
             val ktM = rustFunctionIdentToKotlin(rawM)
             val matchingReturns =
@@ -461,6 +461,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             mutableReferencePointeeType(innerRenderedTy)
                 ?: mutablePlaceValueType(innerRenderedTy)
                 ?: rawPointerPointeeType(innerRenderedTy)
+                ?: innerRenderedTy.takeIf { derefCompoundKind == DerefPlaceKind.MUTABLE_REFERENCE }
         val placeNumKind = placePointeeTy?.let(::resolveNumericKind)
         val rhs =
             if (placeNumKind != null) {

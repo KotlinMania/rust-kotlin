@@ -390,7 +390,8 @@ internal class CallLoweringContext(
                 }?.removeSuffix("?")?.trim()
             val pointeeHead = inferredPointee?.headKotlinTypePath()?.simpleKotlinTypeName()
             if (!inferredPointee.isNullOrEmpty() &&
-                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit")
+                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit") &&
+                !emitter.hasOutOfScopeTypeNames(inferredPointee)
             ) {
                 callee = "$callee<$inferredPointee>"
             }
@@ -3218,20 +3219,40 @@ private object MemTakeCallRule : CalleeDispatchRule() {
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() && it != "Any" && it != "Unit" }
                 ?: return null
-        val defaultArg =
-            emitter.currentTypeParamWitnessCalls[unwrappedArgTy to "default"]
-                ?: run {
-                    val defaultExpr =
-                        when (unwrappedArgTy) {
-                            "Byte" -> "0.toByte()"
-                            "Short" -> "0.toShort()"
-                            "UByte" -> "0u.toUByte()"
-                            "UShort" -> "0u.toUShort()"
-                            else -> emitter.resolveDefaultTraitExpr(unwrappedArgTy)
-                        }
-                    defaultExpr?.let { "{ $it }" }
+        val witnessDefaultFn = emitter.currentTypeParamWitnessCalls[unwrappedArgTy to "default"]
+        val directDefaultExpr =
+            if (witnessDefaultFn == null) {
+                when (unwrappedArgTy) {
+                    "Byte" -> "0.toByte()"
+                    "Short" -> "0.toShort()"
+                    "UByte" -> "0u.toUByte()"
+                    "UShort" -> "0u.toUShort()"
+                    else -> emitter.resolveDefaultTraitExpr(unwrappedArgTy)
                 }
-                ?: return null
+            } else {
+                null
+            }
+        val defaultArg = witnessDefaultFn ?: directDefaultExpr?.let { "{ $it }" } ?: return null
+        val mutRefTarget =
+            (emitter.unwrapParenOrGroupExpr(rawArg0) as? Expr.Reference)
+                ?.takeIf { it.mutability != null }
+                ?.expr
+                ?.let(emitter::unwrapParenOrGroupExpr)
+        val isSimpleAssignablePlace =
+            mutRefTarget is Expr.Path ||
+                (
+                    mutRefTarget is Expr.Field &&
+                        emitter.unwrapParenOrGroupExpr(mutRefTarget.base).let { b ->
+                            b is Expr.Path || b is Expr.Field
+                        }
+                )
+        if (isSimpleAssignablePlace) {
+            val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
+            val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
+            if (resetValue != null && !renderedPlace.startsWith("RustMutableReference(")) {
+                return "($renderedPlace).also { $renderedPlace = $resetValue }"
+            }
+        }
         return "${ctx.callee}(${ctx.renderArg(0)}, $defaultArg)"
     }
 }

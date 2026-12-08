@@ -128,7 +128,12 @@ internal fun KotlinJ2KEmitter.registerCrateSubpackageSymbolImport(
 }
 
 internal fun KotlinJ2KEmitter.ensureCrateSubpackageTypeImport(typeName: String) {
-    if (typeName in inspector.declaredTypeNames || typeName in importedSimpleNameToPkg) return
+    if (typeName in inspector.declaredTypeNames ||
+        typeName in importedSimpleNameToPkg ||
+        scopeBuilder.resolveModuleBinding(typeName) != null
+    ) {
+        return
+    }
     val pkg = resolveCrateSubpackageTargetPkg(typeName)
     if (pkg != null) {
         registerCrateSubpackageSymbolImport(typeName, pkg)
@@ -2740,9 +2745,12 @@ private class ExprPathResolutionEmitter(
                     rawIdent.first().isLowerCase() &&
                     rawIdent !in PRIMITIVE_TYPE_NAMES &&
                     rawIdent != "self" &&
+                    cleanIdent != "drop" &&
                     !scopeBuilder.isImportedModuleInScope(rawIdent) &&
                     localKotlinName == null &&
                     cleanIdent !in inspector.declaredTopLevelFnRawNames &&
+                    rawTypeKt !in inspector.declaredTraitsByName &&
+                    !emitter.hasCrateDeclaredTrait(rawTypeKt) &&
                     (
                         rawTypeKt in inspector.declaredTypeNames ||
                             rawTypeKt in emitter.importedSimpleNameToPkg ||

@@ -524,6 +524,7 @@ internal fun KotlinJ2KEmitter.liftDefaultlessAssocTypesFromBounds(
         declaredTraitNames = inspector.declaredTraitsByName.filterValues { it.items.isNotEmpty() }.keys,
         isIgnoredTraitBound = { rawIdent, ktTrait, path ->
             ktTrait !in inspector.declaredTypeNames &&
+                !hasCrateDeclaredTrait(ktTrait) &&
                 rawIdent !in ITERATOR_ASSOC_TRAITS &&
                 (rawIdent == "IntoIterator" || isImplicitStdlibSupertraitPath(path))
         },
@@ -4648,8 +4649,12 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
 
     val intoIterBoundedTypeParams = linkedSetOf<String>()
 
+    val hasNominalIntoIteratorTrait =
+        "IntoIterator" in inspector.declaredTypeNames || hasCrateDeclaredTrait("IntoIterator")
+
     fun hasIntoIterTraitBound(bounds: List<TypeParamBound>): Boolean =
-        bounds.any { (it as? TypeParamBound.Trait)?.path?.lastIdentText() == "IntoIterator" }
+        !hasNominalIntoIteratorTrait &&
+            bounds.any { (it as? TypeParamBound.Trait)?.path?.lastIdentText() == "IntoIterator" }
     for (gp in combinedParams) {
         if (gp is GenericParam.TypeParam && hasIntoIterTraitBound(gp.bounds.toList())) {
             intoIterBoundedTypeParams += rustTypeIdentToKotlin(gp.ident.toString())

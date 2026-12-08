@@ -267,6 +267,13 @@ internal fun KotlinJ2KEmitter.unwrapZeroArgClosureText(renderedClosure: String):
         val inner = trimmed.substring(1, trimmed.length - 1).trim()
         return if ('\n' !in inner && ';' !in inner) inner else "run $trimmed"
     }
+    if (trimmed.endsWith("}") && "@{" in trimmed) {
+        val atIdx = trimmed.indexOf("@{")
+        val label = trimmed.substring(0, atIdx)
+        if (label.isNotEmpty() && label.all { it.isLetterOrDigit() || it == '_' }) {
+            return "run $trimmed"
+        }
+    }
     if (trimmed.startsWith("::")) return "${trimmed.removePrefix("::")}()"
     if ("::" in trimmed) return "${trimmed.replaceFirst("::", ".")}()"
     return "$trimmed()"
@@ -1776,6 +1783,95 @@ private class ExprTypeInferenceEngine(
             }
             if (recvParsed != null && recvParsed.typeArgs.isNotEmpty()) {
                 val recvOwner = emitter.resolveTypeAliasOwnerName(recvParsed.simpleName)
+                val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim().orEmpty()
+                val sameFileOverloads =
+                    if (emitter.mutablePlaceReturnType(recvOwner, rawMethod) != null ||
+                        emitter.mutablePlaceReturnType(recvParsed.simpleName, rawMethod) != null
+                    ) {
+                        emptyList()
+                    } else {
+                        emitter.file.items
+                            .filterIsInstance<Item.Impl>()
+                            .filter { !itemHasDocOnlyCfg(it) && it.traitPath == null }
+                            .mapNotNull { impl ->
+                                val directOwner = emitter.extractDirectOwnerTypeName(impl.selfType, impl.generics)
+                                if (directOwner != recvOwner && directOwner != recvParsed.simpleName) return@mapNotNull null
+                                val fn =
+                                    impl.items
+                                        .filterIsInstance<ImplItem.Fn>()
+                                        .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
+                                        ?: return@mapNotNull null
+                                impl.selfType to Triple(fn.sig, fn.block, impl.generics)
+                            }
+                    }
+                val crossFileOverloads =
+                    CrateFnAstRegistry
+                        .lookupMethodOverloads(headerContext.crateFnAstRegistryKey, recvOwner, rawMethod)
+                        .filter { it.second.first.hasSelfReceiver() }
+                val allOverloads = (sameFileOverloads + crossFileOverloads)
+                fun matchSelfTemplate(
+                    templateTy: String,
+                    actualTy: String,
+                    formalSet: Set<String>,
+                    out: MutableMap<String, String>,
+                ): Boolean {
+                    val tClean = templateTy.trim().removeSuffix("?").trim()
+                    val aClean = actualTy.trim().removeSuffix("?").trim()
+                    if (tClean.isEmpty() || aClean.isEmpty()) return false
+                    if (tClean in formalSet) {
+                        val existing = out[tClean]
+                        return if (existing != null) {
+                            existing.simpleKotlinTypeName() == aClean.simpleKotlinTypeName()
+                        } else {
+                            out[tClean] = aClean
+                            true
+                        }
+                    }
+                    val tParsed = tClean.asKotlinRenderedType() ?: return tClean.simpleKotlinTypeName() == aClean.simpleKotlinTypeName()
+                    val aParsed = aClean.asKotlinRenderedType() ?: return tClean.simpleKotlinTypeName() == aClean.simpleKotlinTypeName()
+                    if (tParsed.simpleName != aParsed.simpleName) return false
+                    if (tParsed.typeArgs.size != aParsed.typeArgs.size) return false
+                    for ((ta, aa) in tParsed.typeArgs.zip(aParsed.typeArgs)) {
+                        if (!matchSelfTemplate(ta, aa, formalSet, out)) return false
+                    }
+                    return true
+                }
+                for ((implSelfSyn, candidateMethod) in allOverloads) {
+                    val formalTps =
+                        candidateMethod.third.params
+                            .toList()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    val retSyn = extractReturnSynType(candidateMethod.first.output) ?: continue
+                    val formalSet = formalTps.toSet()
+                    val savedExtraImports = emitter.extraTypePathImports.toList()
+                    val savedImportedPkgs = emitter.importedSimpleNameToPkg.toMap()
+                    val renderedImplSelf = emitter.renderType(implSelfSyn, selfTypeName).removeSuffix("?").trim()
+                    val subst = linkedMapOf<String, String>()
+                    val matched =
+                        cleanRecv.isNotEmpty() &&
+                            matchSelfTemplate(renderedImplSelf, cleanRecv, formalSet, subst)
+                    if (!matched) {
+                        emitter.extraTypePathImports.clear()
+                        emitter.extraTypePathImports.addAll(savedExtraImports)
+                        emitter.importedSimpleNameToPkg.clear()
+                        emitter.importedSimpleNameToPkg.putAll(savedImportedPkgs)
+                        continue
+                    }
+                    val renderedRet = emitter.renderType(retSyn, cleanRecv)
+                    val substituted = if (subst.isNotEmpty()) substituteTypeParamsLexical(renderedRet, subst) else renderedRet
+                    val remainingUnbound =
+                        KotlinTokenWalker(substituted)
+                            .collectFilteredIdentifiers()
+                            .any { it in formalSet && it !in emitter.activeTypeParamNames && it !in subst }
+                    if (!remainingUnbound && substituted.isNotEmpty() && substituted !in setOf("Any", "Any?", "*")) {
+                        return substituted
+                    }
+                    emitter.extraTypePathImports.clear()
+                    emitter.extraTypePathImports.addAll(savedExtraImports)
+                    emitter.importedSimpleNameToPkg.clear()
+                    emitter.importedSimpleNameToPkg.putAll(savedImportedPkgs)
+                }
                 val crateMethod =
                     CrateFnAstRegistry
                         .lookupMethod(headerContext.crateFnAstRegistryKey, recvOwner, rawMethod)
@@ -1801,46 +1897,6 @@ private class ExprTypeInferenceEngine(
                         val tpIdx = formalTps.indexOf(retSimple)
                         if (tpIdx >= 0) {
                             return recvParsed.typeArgs[tpIdx].trim()
-                        }
-                    } else if (retSyn != null && formalTps.isNotEmpty()) {
-                        val cleanRecv = lazyRecvType?.removeSuffix("?")?.trim().orEmpty()
-                        val renderedRet = emitter.renderType(retSyn, cleanRecv.ifEmpty { null })
-                        val formalSet = formalTps.toSet()
-                        val subst = linkedMapOf<String, String>()
-                        if (formalTps.size == recvParsed.typeArgs.size) {
-                            formalTps.zip(recvParsed.typeArgs).forEach { (f, a) ->
-                                val cleanA = a.trim()
-                                if (cleanA.isNotEmpty() && cleanA != "*") subst[f] = cleanA
-                            }
-                        } else if (cleanRecv.isNotEmpty()) {
-                            val matchTemplates =
-                                buildList {
-                                    add(renderedRet)
-                                    emitter.resolveEnclosingResultTypeArguments(renderedRet)?.let { (okTy, errTy) ->
-                                        add(okTy)
-                                        add(errTy)
-                                    }
-                                }
-                            for (tpl in matchTemplates) {
-                                if (tpl.simpleKotlinTypeName() == recvParsed.simpleName) {
-                                    emitter.extractExpectedTypeParamBindings(
-                                        templateTy = tpl,
-                                        expectedTy = cleanRecv,
-                                        calleeTypeParams = formalSet,
-                                        out = subst,
-                                    )
-                                }
-                            }
-                        }
-                        if (subst.isNotEmpty()) {
-                            val substituted = substituteTypeParamsLexical(renderedRet, subst)
-                            val remainingUnbound =
-                                KotlinTokenWalker(substituted)
-                                    .collectFilteredIdentifiers()
-                                    .any { it in formalSet && it !in emitter.activeTypeParamNames && it !in subst }
-                            if (!remainingUnbound && substituted.isNotEmpty() && substituted !in setOf("Any", "Any?", "*")) {
-                                return substituted
-                            }
                         }
                     }
                 }

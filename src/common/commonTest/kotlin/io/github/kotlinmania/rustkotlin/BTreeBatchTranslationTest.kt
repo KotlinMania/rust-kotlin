@@ -1503,4 +1503,143 @@ class BTreeBatchTranslationTest {
         assertContains(navKt, "isSetValVFn: () -> Boolean = { isSetValV<V>() }")
         assertContains(navKt, "this.extract(RangeFull())")
     }
+
+    @Test
+    fun wave12IntoIteratorChainClosureMemTakeDropSkipLenBoundAndOverloadedHandleReadLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/drop.rs" to "pub trait Drop { fn drop(&mut self); }",
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
+                    }
+                    """.trimIndent(),
+                "iter/traits/exact_size.rs" to
+                    """
+                    use super::iterator::Iterator;
+                    pub trait ExactSizeIterator: Iterator {
+                        fn len(&self) -> usize {
+                            let (lower, _upper) = self.size_hint();
+                            lower
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use super::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/chain.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Chain<A, B> { a: Option<A>, b: Option<B> }
+                    impl<A, B> Chain<A, B> {
+                        pub fn new(a: A, b: B) -> Self { Self { a: Some(a), b: Some(b) } }
+                    }
+                    pub fn chain<A, B>(a: A, b: B) -> Chain<A::IntoIter, B::IntoIter>
+                    where
+                        A: IntoIterator,
+                        B: IntoIterator<Item = A::Item>,
+                    {
+                        Chain::new(a.into_iter(), b.into_iter())
+                    }
+                    impl<A, B> Iterator for Chain<A, B>
+                    where
+                        A: Iterator,
+                        B: Iterator<Item = A::Item>,
+                    {
+                        type Item = A::Item;
+                        fn next(&mut self) -> Option<A::Item> {
+                            self.a.as_mut().and_then(Iterator::next).or_else(|| self.b.as_mut()?.next())
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/skip.rs" to
+                    """
+                    use crate::iter::traits::exact_size::ExactSizeIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Skip<I> { iter: I, n: usize }
+                    impl<I: Iterator> Iterator for Skip<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> {
+                            let _s = core::mem::take(&mut self.n);
+                            let v = self.iter.next();
+                            if let Some(x) = v { drop(x); }
+                            None
+                        }
+                    }
+                    impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {}
+                    impl<I: ExactSizeIterator> Skip<I> {
+                        pub fn remaining(&self) -> usize { self.len() }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val chainKt =
+            renderSingleKotlinFile(
+                coreFiles[4].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.chain",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(chainKt, "Chain.new(a.intoIter(), b.intoIter())")
+        assertContains(chainKt, "run closure@{")
+        assertFalse(chainKt.contains("}())"))
+
+        val skipKt =
+            renderSingleKotlinFile(
+                coreFiles[5].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.skip",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(skipKt, "(this.n).also { this.n = 0 }")
+        assertContains(skipKt, "drop(x)")
+        assertFalse(skipKt.contains("Drop(x)"))
+        assertContains(skipKt, "Skip<I>.len(): Int")
+
+        val btreeFiles =
+            listOf(
+                "range.rs" to "pub enum Bound<T> { Included(T), Excluded(T), Unbounded }",
+                "map.rs" to
+                    """
+                    use core::ops::Bound;
+                    pub fn make_inc(x: i32) -> Bound<i32> { Bound::Included(x) }
+                    """.trimIndent(),
+            )
+        val btreeMeta = buildCrateRawAbiMetadataFromSources(btreeFiles, splitModuleRoots = true)
+        val mapKt =
+            renderSingleKotlinFile(
+                btreeFiles[1].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(btreeMeta),
+            ).text
+        assertContains(mapKt, "import $coreNs.ops.range.Bound")
+        assertFalse(mapKt.contains("import io.github.kotlinmania.btree.range.Bound"))
+    }
 }

@@ -147,6 +147,7 @@ internal fun Item.ItemType.projectedTypeAliasSpec(): ProjectedTypeAliasSpec? {
 internal data class CrateFnAstSnapshot(
     val topFnsByRawName: Map<String, Item.Fn> = emptyMap(),
     val implMethodsByOwnerAndRawName: Map<Pair<String, String>, Triple<Signature, Block, Generics>> = emptyMap(),
+    val implMethodOverloadsByOwnerAndRawName: Map<Pair<String, String>, List<Pair<SynType, Triple<Signature, Block, Generics>>>> = emptyMap(),
     val blanketTraitConsts: List<Pair<String, BlanketTraitConstSpec>> = emptyList(),
     val blanketTraitDefaultFns: List<BlanketTraitDefaultFnSpec> = emptyList(),
     val standaloneTraitFnsByKtName: Map<String, CrateStandaloneTraitFnSpec> = emptyMap(),
@@ -167,6 +168,7 @@ internal object CrateFnAstRegistry {
     ) {
         if (snapshot.topFnsByRawName.isNotEmpty() ||
             snapshot.implMethodsByOwnerAndRawName.isNotEmpty() ||
+            snapshot.implMethodOverloadsByOwnerAndRawName.isNotEmpty() ||
             snapshot.blanketTraitConsts.isNotEmpty() ||
             snapshot.blanketTraitDefaultFns.isNotEmpty() ||
             snapshot.standaloneTraitFnsByKtName.isNotEmpty() ||
@@ -199,6 +201,13 @@ internal object CrateFnAstRegistry {
         rawMethod: String,
     ): Triple<Signature, Block, Generics>? =
         if (key == null) null else registry[key]?.implMethodsByOwnerAndRawName?.get(ownerSimple to rawMethod)
+
+    fun lookupMethodOverloads(
+        key: String?,
+        ownerSimple: String,
+        rawMethod: String,
+    ): List<Pair<SynType, Triple<Signature, Block, Generics>>> =
+        if (key == null) emptyList() else registry[key]?.implMethodOverloadsByOwnerAndRawName?.get(ownerSimple to rawMethod).orEmpty()
 
     fun lookupStandaloneTraitFn(
         key: String?,
@@ -863,6 +872,8 @@ private class CrateAbiSessionScanner(
     private val borrowedSliceMethods = linkedMapOf<String, MutableList<BorrowedSliceMethodSpec>>()
     private val projectedTypeAliasCandidates = linkedMapOf<String, MutableList<ProjectedTypeAliasSpec>>()
     private val crateImplMethodAstCandidates = linkedMapOf<Pair<String, String>, MutableList<Triple<Signature, Block, Generics>>>()
+    private val crateImplMethodOverloadCandidates =
+        linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
     private val nonBlanketTraitImplNames = linkedSetOf<String>()
@@ -975,6 +986,7 @@ private class CrateAbiSessionScanner(
                     CrateFnAstSnapshot(
                         uniqueTopFns,
                         uniqueImplMethods,
+                        crateImplMethodOverloadCandidates.mapValues { it.value.toList() },
                         pureBlanketTraitConsts,
                         crateBlanketTraitDefaultFns.toList(),
                         uniqueStandaloneTraitFns,
@@ -3407,13 +3419,20 @@ private class CrateAbiSessionScanner(
                                 ) {
                                     val signature = useAliases.qualify(implItem.sig, implTypeParams)
                                     val method = Triple(signature, implItem.block, item.generics)
+                                    val qualifiedSelf = useAliases.qualifyType(item.selfType, implTypeParams)
                                     crateImplMethodAstCandidates
                                         .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
                                         .add(method)
+                                    crateImplMethodOverloadCandidates
+                                        .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
+                                        .add(qualifiedSelf to method)
                                     if (ktFn != cleanRaw) {
                                         crateImplMethodAstCandidates
                                             .getOrPut(implOwnerKt to ktFn) { mutableListOf() }
                                             .add(method)
+                                        crateImplMethodOverloadCandidates
+                                            .getOrPut(implOwnerKt to ktFn) { mutableListOf() }
+                                            .add(qualifiedSelf to method)
                                     }
                                 }
                                 val prependedOwner = if (!implItem.sig.hasSelfReceiver()) ownerTps else emptyList()

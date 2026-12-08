@@ -2677,6 +2677,99 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                         }
                     }
                 }
+            } else if (selfBase.isNotEmpty() && selfBase in inspector.declaredTypeNames) {
+                val traitDecl = lookupDeclaredTraitAst(standaloneTraitKt, traitPath)
+                if (traitDecl != null) {
+                    val ownerAllImplementedRaw =
+                        file.items
+                            .filterIsInstance<Item.Impl>()
+                            .filter { other ->
+                                !itemHasDocOnlyCfg(other) &&
+                                    extractDirectOwnerTypeName(other.selfType, other.generics) == selfBase
+                            }.flatMap { other ->
+                                other.items
+                                    .filterIsInstance<ImplItem.Fn>()
+                                    .filterNot(::implItemHasDocOnlyCfg)
+                                    .map { it.sig.cleanFnName() }
+                            }.toHashSet()
+                    val defaultTraitFns =
+                        traitDecl.items
+                            .filterIsInstance<TraitItem.Fn>()
+                            .filter { tItem ->
+                                tItem.default != null &&
+                                    !traitItemHasDocOnlyCfg(tItem) &&
+                                    tItem.sig.hasSelfReceiver() &&
+                                    tItem.sig.cleanFnName() !in ownerAllImplementedRaw
+                            }.associateBy { it.sig.cleanFnName() }
+                    if (defaultTraitFns.isNotEmpty()) {
+                        val calledSelfMethods = linkedSetOf<String>()
+                        val callVisitor =
+                            object : Visit() {
+                                override fun visitExprMethodCall(e: Expr.MethodCall) {
+                                    val recv = unwrapParenOrGroupExpr(e.receiver)
+                                    if (recv is Expr.Path && recv.qself == null && recv.path.isIdent("self")) {
+                                        calledSelfMethods += e.method.toString().removePrefix("r#")
+                                    }
+                                    super.visitExprMethodCall(e)
+                                }
+                            }
+                        for (other in file.items.filterIsInstance<Item.Impl>()) {
+                            if (itemHasDocOnlyCfg(other)) continue
+                            if (extractDirectOwnerTypeName(other.selfType, other.generics) != selfBase) continue
+                            for (m in other.items.filterIsInstance<ImplItem.Fn>()) {
+                                if (!implItemHasDocOnlyCfg(m)) callVisitor.visitBlock(m.block)
+                            }
+                        }
+                        val needed = linkedSetOf<String>()
+                        val worklist = ArrayDeque(calledSelfMethods)
+                        while (worklist.isNotEmpty()) {
+                            val nextName = worklist.removeFirst()
+                            val tFn = defaultTraitFns[nextName] ?: continue
+                            if (!needed.add(nextName)) continue
+                            val nested = linkedSetOf<String>()
+                            val nestedVisitor =
+                                object : Visit() {
+                                    override fun visitExprMethodCall(e: Expr.MethodCall) {
+                                        val recv = unwrapParenOrGroupExpr(e.receiver)
+                                        if (recv is Expr.Path && recv.qself == null && recv.path.isIdent("self")) {
+                                            nested += e.method.toString().removePrefix("r#")
+                                        }
+                                        super.visitExprMethodCall(e)
+                                    }
+                                }
+                            nestedVisitor.visitBlock(tFn.default!!)
+                            worklist.addAll(nested)
+                        }
+                        val synthDefaultFns =
+                            defaultTraitFns.entries
+                                .filter { it.key in needed }
+                                .map { (_, tItem) ->
+                                    ImplItem.Fn(
+                                        attrs = tItem.attrs,
+                                        vis = Visibility.Inherited,
+                                        modifiers = tItem.modifiers,
+                                        sig = tItem.sig,
+                                        block = tItem.default!!,
+                                    )
+                                }
+                        if (synthDefaultFns.isNotEmpty()) {
+                            withGenericParamScope(filteredImplGenerics) {
+                                ImplBlockMemberEmitter(
+                                    emitter = this,
+                                    selfTypeName = selfTypeRendered,
+                                    ownerGenerics = filteredImplGenerics,
+                                    implGenerics = filteredImplGenerics,
+                                    indent = indent,
+                                    isLocalItem = isLocalItem,
+                                    asTopLevelExtension = true,
+                                    routeStaticsAndConstsToCompanion = false,
+                                    instanceMembers = renderedMembers,
+                                    instanceSignatures = scopeSignatures,
+                                ).emitItems(synthDefaultFns)
+                            }
+                        }
+                    }
+                }
             }
             if (item.items.isEmpty()) {
                 val blanketSelfParam = blanketTypeParamImplSelfParam(traitPath, item.selfType, implGenerics)

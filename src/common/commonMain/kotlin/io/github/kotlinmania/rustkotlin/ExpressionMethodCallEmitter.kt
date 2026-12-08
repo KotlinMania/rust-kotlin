@@ -1608,7 +1608,8 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
             if (receiver in emitter.currentIterableLocals) return "$receiver.iterator()"
             if (!emitter.isKnownNullableOptionExpr(ctx.expr.receiver, receiver, ctx.selfTypeName) &&
                 !emitter.hasDeclaredOptionEnum() &&
-                "IntoIterator" !in emitter.inspector.declaredTraitsByName
+                "IntoIterator" !in emitter.inspector.declaredTraitsByName &&
+                !emitter.hasCrateDeclaredTrait("IntoIterator")
             ) {
                 val recvTy = ctx.inferredRecvTy
                 if (recvTy != null &&
