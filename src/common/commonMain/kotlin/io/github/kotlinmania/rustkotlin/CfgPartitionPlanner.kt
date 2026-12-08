@@ -222,6 +222,7 @@ internal fun collectModuleCfgPartitions(
     val fileInnerPredsByPrefix = linkedMapOf<String, List<CfgNode>>()
     val parentPrefixByChildPrefix = linkedMapOf<String, String>()
     val declarations = mutableListOf<CfgModuleSourceDeclaration>()
+    val inlineModFeatures = linkedSetOf<String>()
     val sourcePathsByPrefix = linkedMapOf<String, String>()
     val sourcePaths = hashSetOf<String>()
 
@@ -250,6 +251,7 @@ internal fun collectModuleCfgPartitions(
             logicalChildBaseDir = childBaseDir,
             inheritedPreds = emptyList(),
             declarationsOut = declarations,
+            inlineFeaturesOut = inlineModFeatures,
         )
     }
 
@@ -288,7 +290,7 @@ internal fun collectModuleCfgPartitions(
             }
         }
 
-    val allPartitionedFeatures = linkedSetOf<String>()
+    val allPartitionedFeatures = linkedSetOf<String>().apply { addAll(inlineModFeatures) }
     val resolvedPartitions = linkedMapOf<String, List<CfgSourcePartition>>()
     val visiting = hashSetOf<String>()
 
@@ -665,6 +667,7 @@ private class ModulePartitionDeclScanner(
         inheritedPreds: List<CfgNode>,
         declarationsOut: MutableList<CfgModuleSourceDeclaration>,
         precedingArms: List<CfgNode> = emptyList(),
+        inlineFeaturesOut: MutableSet<String>? = null,
     ) {
         walkItemStream { idx, attrs ->
             if (hasCfgTestAttributeGroups(attrs, inheritedPreds)) {
@@ -713,14 +716,31 @@ private class ModulePartitionDeclScanner(
                     val bodyTokens = body.stream().toList()
                     val predicates = inheritedPreds + attrs.mapNotNull(::parseCfgAttrNode) + extractInnerCfgPredicates(bodyTokens)
                     if (predicates.none(CfgNode::isDocOnly)) {
+                        val logicalModPrefix = listOf(logicalChildBaseDir, name).filter(String::isNotEmpty).joinToString("/")
+                        if (inlineFeaturesOut != null &&
+                            name != "tests" &&
+                            predicates.isNotEmpty() &&
+                            predicates.none { it is CfgNode.BareFlag && it.name == "test" }
+                        ) {
+                            fun collectPositiveFeatures(node: CfgNode) {
+                                when (node) {
+                                    is CfgNode.KeyValue -> if (node.key == "feature") inlineFeaturesOut += node.value
+                                    is CfgNode.All -> node.children.forEach(::collectPositiveFeatures)
+                                    is CfgNode.Any -> node.children.forEach(::collectPositiveFeatures)
+                                    else -> Unit
+                                }
+                            }
+                            predicates.forEach(::collectPositiveFeatures)
+                        }
                         ModulePartitionDeclScanner(bodyTokens, cargoHarnessRoot).scan(
                             parentPrefix = parentPrefix,
                             relDir = moduleDir,
                             childBaseDir = moduleDir,
-                            logicalChildBaseDir = listOf(logicalChildBaseDir, name).filter(String::isNotEmpty).joinToString("/"),
+                            logicalChildBaseDir = logicalModPrefix,
                             inheritedPreds = predicates,
                             declarationsOut = declarationsOut,
                             precedingArms = precedingArms,
+                            inlineFeaturesOut = inlineFeaturesOut,
                         )
                     }
                     return@walkItemStream modIndex + 3
@@ -1011,7 +1031,7 @@ private fun CfgSourcePartition.targetSourceSet(): CfgSourcePartition.TargetSourc
         else -> null
     }
 
-private fun CfgSourcePartition.isSelectedBy(profile: CfgTargetProfile): Boolean {
+internal fun CfgSourcePartition.isSelectedBy(profile: CfgTargetProfile): Boolean {
     val requiredFeatures = (this as? CfgSourcePartition.Feature)?.requiredFeatures.orEmpty()
     val disabledFeatures =
         when (this) {
@@ -1131,6 +1151,7 @@ private fun classifyModulePredicates(
     if (active.isEmpty()) return unsupportedPartitions
     if (corePartitions in active) return corePartitions
     val alternativeTargets = combineComplementaryFeatureRoutes(active.flatten().distinct())
+    if (CfgSourcePartition.Core in alternativeTargets) return corePartitions
     if (alternativeTargets.map { it.targetSourceSet() }.filterNotNull().let { targets ->
             targets.size == alternativeTargets.size && targets.areDisjointTargetRoutes()
         }
@@ -1240,16 +1261,22 @@ internal fun CfgSourcePartition.TargetSourceSet.retainedRoutes(): List<CfgSource
 
 private fun combineComplementaryFeatureRoutes(partitions: List<CfgSourcePartition>): List<CfgSourcePartition> {
     val fallbacks = partitions.filterIsInstance<CfgSourcePartition.FeatureFallback>()
-    val combined = linkedMapOf<CfgSourcePartition, List<CfgSourcePartition.TargetSourceSet>>()
+    val combined = linkedMapOf<CfgSourcePartition, List<CfgSourcePartition>>()
     for (feature in partitions.filterIsInstance<CfgSourcePartition.Feature>()) {
         if (feature.disabledFeatures.isNotEmpty()) continue
-        val target = feature.target ?: continue
         val required = feature.requiredFeatures.singleOrNull() ?: continue
         val matching =
             fallbacks
                 .filter { fallback ->
                     fallback.disabledFeatures == setOf(required) && fallback.fallbackName == sanitizePartitionSlug(required)
                 }.associateBy { it.target }
+        val target = feature.target
+        if (target == null) {
+            val coreFallback = matching[null] ?: continue
+            combined[feature] = corePartitions
+            combined[coreFallback] = corePartitions
+            continue
+        }
         val routes = if (target in matching) listOf(target) else target.retainedRoutes()
         if (routes.all { it in matching }) {
             combined[feature] = routes

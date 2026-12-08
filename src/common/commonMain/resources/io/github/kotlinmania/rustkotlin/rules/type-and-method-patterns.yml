@@ -474,6 +474,8 @@ methodCallPatternRules:
     unlessSelfRecursive: "{coreNs}.str#rustChars"
     imports: ["{coreNs}.str.rustChars"]
     replace: "{recvAtom}.rustChars()"
+  - { receiver: stringOrCharSeq, match: "split_at", arity: 1, noTurbofish: true, replace: "run {{ val s = {recv}; val i = {idx0}; Pair(s.substring(0, i), s.substring(i)) }}" }
+  - { receiver: stringOrCharSeq, match: "bytes", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.encodeToByteArray().map {{ it.toUByte() }})" }
 
   - receiver: charOrCharLit
     match: "to_digit"

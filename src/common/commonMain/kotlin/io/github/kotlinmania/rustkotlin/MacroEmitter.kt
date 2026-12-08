@@ -328,7 +328,20 @@ private class MacroInvocationContext(
                 "coreNs" -> coreNs
                 "expr" -> renderStreamAsExpr(tokens)
                 "tryExpr" -> emitter.renderSourceResultTry(renderStreamAsExpr(tokens), "return")
-                "format" -> renderFormat()
+                "format" -> {
+                    val fmtText = renderFormat()
+                    if (macroName == "format_args" &&
+                        emitter.currentExpectedParseTargetType
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.simpleKotlinTypeName() == "Arguments"
+                    ) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.fmt.Arguments")
+                        "Arguments($fmtText)"
+                    } else {
+                        fmtText
+                    }
+                }
                 "ownedFormat" -> {
                     val owner = emitter.bindOrQualifyResolvedCrossSymbol(headerCtx.ownedRustStringPath())
                     "$owner.from(${renderFormat()})"
@@ -2848,7 +2861,11 @@ private class ExprPathResolutionEmitter(
                     if (rawIdent == "f32") emitter.kotlinF32TypeName() else rawTypeKt
                 rawIdent.first().isUpperCase() -> {
                     val ktSym = if (isSingleSegment) (emitter.samePackageUseRenames[rawTypeKt] ?: rawTypeKt) else rawTypeKt
-                    if (isSingleSegment && ktSym in emitter.activeTypeParamNames && ktSym in inspector.enumVariantSimpleNames) {
+                    if (isSingleSegment && isLast && asCallee && emitter.isKnownFunctionLeafIdent(cleanIdent)) {
+                        ktFnIdent
+                    } else if (isSingleSegment && ktSym in emitter.builtinShadowedEnumVariantOwners) {
+                        "${emitter.builtinShadowedEnumVariantOwners.getValue(ktSym)}.$ktSym"
+                    } else if (isSingleSegment && ktSym in emitter.activeTypeParamNames && ktSym in inspector.enumVariantSimpleNames) {
                         val ownerEnum =
                             selfSimpleBase?.takeIf { "$it.$ktSym" in inspector.enumVariantFieldTypes || ktSym in inspector.enumVariantSimpleNames }
                                 ?: inspector.enumVariantFieldTypes.keys

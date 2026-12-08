@@ -117,32 +117,46 @@ private fun includeModuleDeclarationSources(
     }
 }
 
-private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(plan: CrateCfgPartitionPlan): CrateRawAbiMetadata {
-    if (crossFileTraitImpls.isEmpty()) return this
+private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(
+    plan: CrateCfgPartitionPlan,
+    cfgProfile: CfgTargetProfile,
+): CrateRawAbiMetadata {
     val commonBySubpackage = mutableMapOf<String, Boolean>()
+    val selectedBySubpackage = mutableMapOf<String, Boolean>()
+    fun relPathForSubpackage(subpackage: String): String {
+        var prefix = ""
+        val rustSegments =
+            subpackage.split('.').filter(String::isNotEmpty).map { segment ->
+                prefix = if (prefix.isEmpty()) segment else "$prefix.$segment"
+                subpackageRawLeafNames[prefix] ?: segment
+            }
+        return if (rustSegments.isEmpty()) "lib.rs" else rustSegments.joinToString("/", postfix = ".rs")
+    }
     fun hasCommonRoute(subpackage: String): Boolean =
         commonBySubpackage.getOrPut(subpackage) {
-            var prefix = ""
-            val rustSegments =
-                subpackage.split('.').filter(String::isNotEmpty).map { segment ->
-                    prefix = if (prefix.isEmpty()) segment else "$prefix.$segment"
-                    subpackageRawLeafNames[prefix] ?: segment
-                }
-            val path = if (rustSegments.isEmpty()) "lib.rs" else rustSegments.joinToString("/", postfix = ".rs")
-            CfgSourcePartition.Core in plan.partitionsForRelPath(path)
+            CfgSourcePartition.Core in plan.partitionsForRelPath(relPathForSubpackage(subpackage))
+        }
+    fun isSelectedByProfile(subpackage: String): Boolean =
+        selectedBySubpackage.getOrPut(subpackage) {
+            plan.partitionsForRelPath(relPathForSubpackage(subpackage)).any { it.isSelectedBy(cfgProfile) }
         }
     val visible =
         crossFileTraitImpls
             .mapValues { (_, specs) ->
                 specs.filter { spec ->
-                    !hasCommonRoute(spec.ownerSubpkg) || (hasCommonRoute(spec.implSubpkg) && hasCommonRoute(spec.traitSubpkg))
+                    isSelectedByProfile(spec.implSubpkg) &&
+                        isSelectedByProfile(spec.traitSubpkg) &&
+                        (!hasCommonRoute(spec.ownerSubpkg) || (hasCommonRoute(spec.implSubpkg) && hasCommonRoute(spec.traitSubpkg)))
                 }
             }.filterValues { it.isNotEmpty() }
     val visibleSpecs = visible.values.flatten().toSet()
-    val standaloneExtensions = bridgedReceiverExtensions.filterKeys { it !in visibleSpecs }
-    if (standaloneExtensions.isEmpty()) return copy(crossFileTraitImpls = visible)
+    val standaloneExtensions = bridgedReceiverExtensions.filterKeys { it !in visibleSpecs && isSelectedByProfile(it.implSubpkg) }
 
-    val extensionSubpackages = companionExtensionSubpackages.toMutableMap()
+    val extensionSubpackages =
+        companionExtensionSubpackages
+            .mapValues { (_, subpkgs) -> subpkgs.filter(::isSelectedByProfile) }
+            .filterValues { it.isNotEmpty() }
+            .toMutableMap()
     for ((spec, methods) in standaloneExtensions) {
         for (method in methods) {
             extensionSubpackages[method] = (extensionSubpackages[method].orEmpty() + spec.implSubpkg).distinct()
@@ -1396,6 +1410,7 @@ private fun executeTranslate(
     val discovered = rawDiscovered.filterNot { normalizeLexicalPath(it.inputPath) in cargoOwnedTests }
     val partitionPlansByRoot = linkedMapOf<String, CrateCfgPartitionPlan>()
     val cfgDispatchersByInputPath = linkedMapOf<String, CfgModuleDispatcher>()
+    val preScannedDispatcherExportsByRoot = linkedMapOf<String, MutableList<Triple<String, String, String>>>()
     val disabledByRoot = mutableMapOf<String, Set<String>>()
     val disabledWithTestByRoot = mutableMapOf<String, Set<String>>()
     if (enableCfgPartitioning || (parsed.recursive && discovered.size > 1)) {
@@ -1407,6 +1422,19 @@ private fun executeTranslate(
             }
             if (enableCfgPartitioning) {
                 includeModuleDeclarationSources(relTextMap) { relPath -> readExistingOrNull("$discRoot/$relPath") }
+                val normalizedDiscRoot = discRoot.replace('\\', '/').trimEnd('/')
+                val discRootPrefix = "$normalizedDiscRoot/"
+                val allRootRustFiles = runCatching { collectRustFiles(listOf(discRoot)) }.getOrDefault(emptyList())
+                for (candidatePath in allRootRustFiles) {
+                    val normCand = candidatePath.replace('\\', '/')
+                    if (!normCand.startsWith(discRootPrefix)) continue
+                    val candRel = normCand.removePrefix(discRootPrefix)
+                    if (candRel in relTextMap) continue
+                    val candFile = candRel.substringAfterLast('/')
+                    if (isRustModuleRootFileName(candFile) || isDirectory(normCand.removeSuffix(".rs"))) {
+                        readExistingOrNull(candidatePath)?.let { relTextMap[candRel] = it }
+                    }
+                }
                 val rootProps =
                     resolveRustKotlinProperties(parsed.classicOutputPath ?: parsed.outputTarget)
                         ?: resolveRustKotlinProperties(discRoot)
@@ -1423,11 +1451,13 @@ private fun executeTranslate(
                         rawPlan
                     }
                 val inputRelPaths = entriesInRoot.mapTo(hashSetOf()) { it.relativePathFromDiscoveryRoot() }
-                for (entry in entriesInRoot) {
-                    val relativePath = entry.relativePathFromDiscoveryRoot()
+                val inputPathByRel = entriesInRoot.associate { it.relativePathFromDiscoveryRoot() to it.inputPath }
+                val allRelPaths = relTextMap.keys.toList()
+                for (relativePath in allRelPaths) {
+                    val fullPath = inputPathByRel[relativePath] ?: "$normalizedDiscRoot/$relativePath"
                     if (!isRustModuleRootFileName(relativePath.substringAfterLast('/')) ||
                         plan.partitionsForRelPath(relativePath) != listOf(CfgSourcePartition.Core) ||
-                        isTestSourcePath(entry.inputPath, parsed.outputTarget)
+                        isTestSourcePath(fullPath, parsed.outputTarget)
                     ) {
                         continue
                     }
@@ -1447,7 +1477,28 @@ private fun executeTranslate(
                                     }
                             },
                         ) ?: continue
-                    cfgDispatchersByInputPath[entry.inputPath] = dispatcher
+                    if (relativePath in inputPathByRel) {
+                        cfgDispatchersByInputPath[inputPathByRel.getValue(relativePath)] = dispatcher
+                    } else {
+                        val subpkg =
+                            relativePath
+                                .substringBeforeLast('/', missingDelimiterValue = "")
+                                .split('/')
+                                .filter(String::isNotEmpty)
+                                .joinToString(".", transform = ::rustModuleIdentToKotlin)
+                        val exports = preScannedDispatcherExportsByRoot.getOrPut(discRoot) { mutableListOf() }
+                        for (type in dispatcher.types) {
+                            val raw = type.alias ?: type.segments.last()
+                            exports += Triple(subpkg, raw, rustTypeIdentToKotlin(raw))
+                        }
+                        for (constant in dispatcher.constants.keys) {
+                            val raw = constant.alias ?: constant.segments.last()
+                            exports += Triple(subpkg, raw, rustConstIdentToKotlin(raw))
+                        }
+                        for (raw in dispatcher.functions) {
+                            exports += Triple(subpkg, raw, rustFunctionIdentToKotlin(raw))
+                        }
+                    }
                     dispatcher.refinedPosixBackendPath?.let { path ->
                         plan = plan.refinePosixBackend(path, dispatcher.targets)
                     }
@@ -1566,7 +1617,9 @@ private fun executeTranslate(
         val resolved =
             try {
                 val metadata = resolveCrateRawAbiMetadata(entry.inputPath, metadataRoot, rawAbi, true)
-                metadataRoot?.let(partitionPlansByRoot::get)?.let(metadata::withVisibleCrossFileTraitImpls) ?: metadata
+                metadataRoot?.let(partitionPlansByRoot::get)?.let { plan ->
+                    metadata.withVisibleCrossFileTraitImpls(plan, cfgProfile)
+                } ?: metadata
             } finally {
                 TranslationSession.cfgTargetProfile = prevCfg
                 TranslationSession.rawAbiMode = prevRaw
@@ -1791,6 +1844,9 @@ private fun executeTranslate(
     val batchSiblingSubpkgLeavesByRoot = linkedMapOf<String, MutableMap<String, String>>()
     val batchSiblingFlatModulesByRoot = linkedMapOf<String, MutableSet<String>>()
     val dispatcherExportsByRoot = linkedMapOf<String, MutableList<Triple<String, String, String>>>()
+    for ((discRoot, preExports) in preScannedDispatcherExportsByRoot) {
+        dispatcherExportsByRoot.getOrPut(discRoot) { mutableListOf() }.addAll(preExports)
+    }
     for (plan in plannedEntries) {
         val ent = plan.entry
         val discRoot = ent.discoveryRoot ?: continue

@@ -707,8 +707,10 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } else {
             null
         }
+    val isArithOp =
+        expr.op is BinOp.Add || expr.op is BinOp.Sub || expr.op is BinOp.Mul || expr.op is BinOp.Div || expr.op is BinOp.Rem
     val left =
-        if ((isCmpOp || isEqOp || isBitwiseOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
+        if ((isCmpOp || isEqOp || isBitwiseOp || isArithOp) && rightInferredKind != null && isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind)) {
             coerceRenderedNarrowLiteral(leftOperand, rawLeft, rightInferredKind)
         } else if (targetPairKind != null && leftInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(leftOperand, rawLeft, targetPairKind)
@@ -729,7 +731,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         } else if (isShiftOp && !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
             val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
             "$recv.toInt()"
-        } else if ((isCmpOp || isEqOp || isBitwiseOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
+        } else if ((isCmpOp || isEqOp || isBitwiseOp || isArithOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {
             coerceRenderedNarrowLiteral(rightOperand, rawRight, leftInferredKind)
         } else if (targetPairKind != null && rightInferredKind != targetPairKind) {
             coerceRenderedNumericExpr(rightOperand, rawRight, targetPairKind)

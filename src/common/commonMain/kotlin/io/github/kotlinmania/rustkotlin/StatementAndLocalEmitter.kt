@@ -2248,19 +2248,65 @@ private class UntypedLocalNumericKindInferrer(
     override fun visitExprReturn(e: Expr.Return) {
         if (inferred != null || shadowed) return
         val retExpr = e.expr
-        if (retExpr != null &&
-            emitter.currentClosureLabel == null &&
-            emitter.singlePlainPathCleanIdent(retExpr) == rawLocalIdent
-        ) {
-            emitter.currentEnclosingReturnRenderedType
-                ?.let(emitter::resolveNumericKind)
-                ?.takeIf(::matchesTargetKind)
-                ?.let {
-                    inferred = it
-                    return
+        if (retExpr != null && emitter.currentClosureLabel == null) {
+            if (emitter.singlePlainPathCleanIdent(retExpr) == rawLocalIdent) {
+                emitter.currentEnclosingReturnRenderedType
+                    ?.let(emitter::resolveNumericKind)
+                    ?.takeIf(::matchesTargetKind)
+                    ?.let {
+                        inferred = it
+                        return
+                    }
+            } else {
+                val unwrappedRet = emitter.unwrapParenOrGroupExpr(retExpr)
+                if (unwrappedRet is Expr.Tuple) {
+                    val slotIdx =
+                        unwrappedRet.elems.toList().indexOfFirst { elem ->
+                            emitter.singlePlainPathCleanIdent(elem) == rawLocalIdent
+                        }
+                    if (slotIdx >= 0) {
+                        val retParsed =
+                            emitter.currentEnclosingReturnRenderedType
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.asKotlinRenderedType()
+                        if (retParsed != null && retParsed.simpleName in setOf("Pair", "Triple")) {
+                            retParsed.typeArgs
+                                .getOrNull(slotIdx)
+                                ?.trim()
+                                ?.let(emitter::resolveNumericKind)
+                                ?.takeIf(::matchesTargetKind)
+                                ?.let {
+                                    inferred = it
+                                    return
+                                }
+                        }
+                    }
                 }
+            }
         }
         super.visitExprReturn(e)
+    }
+}
+
+private fun isUnsuffixedIntOrIntIfExpr(expr: Expr): Boolean {
+    val core = unwrapExprParens(expr)
+    return when (core) {
+        is Expr.Lit -> (core.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+        is Expr.Unary ->
+            (core.op is UnOp.Neg || core.op is UnOp.NotOp) &&
+                ((unwrapExprParens(core.expr) as? Expr.Lit)?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+        is Expr.If -> {
+            val thenTail = (core.thenBranch.stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr ?: return false
+            val elseExpr = core.elseBranch?.expr ?: return false
+            val elseTail =
+                when (val u = unwrapExprParens(elseExpr)) {
+                    is Expr.BlockExpr -> (u.block.stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr ?: return false
+                    else -> u
+                }
+            isUnsuffixedIntOrIntIfExpr(thenTail) && isUnsuffixedIntOrIntIfExpr(elseTail)
+        }
+        else -> false
     }
 }
 
@@ -2273,7 +2319,6 @@ internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
     if (remainingStmts.isEmpty()) return null
     val unwrappedPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
     val coreInit = unwrapParenOrGroupExpr(initExpr)
-    val isBitwiseNotInit = coreInit is Expr.Unary && coreInit.op is UnOp.NotOp
     val litExpr =
         when {
             coreInit is Expr.Lit -> coreInit
@@ -2281,10 +2326,9 @@ internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
                 unwrapParenOrGroupExpr(coreInit.expr) as? Expr.Lit
             else -> null
         }
-    val isUnsuffixedInt = (litExpr?.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
+    val isUnsuffixedInt = isUnsuffixedIntOrIntIfExpr(coreInit)
     val isUnsuffixedFloat = (litExpr?.lit as? Lit.Float)?.value?.suffix()?.isEmpty() == true
     if (!isUnsuffixedInt && !isUnsuffixedFloat) return null
-    if (unwrappedPat.mutability == null && !isBitwiseNotInit && !isUnsuffixedFloat) return null
     val rawLocalIdent = unwrappedPat.ident.toString().removePrefix("r#")
     val visitor = UntypedLocalNumericKindInferrer(this, rawLocalIdent, selfTypeName, wantFloat = isUnsuffixedFloat)
     visitor.infer(remainingStmts)?.let { return it }
@@ -2747,6 +2791,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
+    if (typeAnnotation == null &&
+        localNumKind != null &&
+        !patText.startsWith("(") &&
+        unwrappedInitExpr is Expr.If
+    ) {
+        typeAnnotation = numericKindToPureTypeName(localNumKind)
+    }
     var inferredMapInitType: String? = null
     if (typeAnnotation == null) {
         if (rhs == "mutableMapOf()") {
@@ -2851,6 +2902,28 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         ?: 0
                 if (ownerArity == 0) {
                     typeAnnotation = ownerKt
+                }
+            }
+        }
+        if (typeAnnotation == null) {
+            val rhsTrim = rhs.trim()
+            val dotPos = rhsTrim.indexOf('.')
+            if (dotPos > 0 && rhsTrim.indexOf('.', dotPos + 1) < 0 && '(' !in rhsTrim && '<' !in rhsTrim) {
+                val rhsOwner = rhsTrim.substring(0, dotPos)
+                val rhsVar = rhsTrim.substring(dotPos + 1)
+                if (rhsOwner.firstOrNull()?.isUpperCase() == true &&
+                    rhsVar.firstOrNull()?.isUpperCase() == true &&
+                    rhsOwner !in setOf("Option", "Result", "ControlFlow") &&
+                    enumOwnerContainsVariant(rhsOwner, rhsVar)
+                ) {
+                    val ownerArity =
+                        headerContext.crateEnumVariantTypeArity["$rhsOwner.$rhsVar"]
+                            ?: scopedAbiKeysForRenderedType(rhsOwner).firstNotNullOfOrNull { headerContext.crateEnumVariantTypeArity["$it.$rhsVar"] }
+                            ?: headerContext.externalEnumVariantTypeArity["$rhsOwner.$rhsVar"]
+                            ?: 0
+                    if (ownerArity == 0 && inspector.declaredTypeNames.let { rhsOwner !in it || inspector.enumVariantsByOwner[rhsOwner] != null }) {
+                        typeAnnotation = rhsOwner
+                    }
                 }
             }
         }

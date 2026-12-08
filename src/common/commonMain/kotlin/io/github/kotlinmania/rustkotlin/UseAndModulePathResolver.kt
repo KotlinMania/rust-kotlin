@@ -424,7 +424,11 @@ internal fun KotlinJ2KEmitter.isResolvedCrateSubpackageModule(resolvedImportPath
     val afterNs = resolvedImportPath.removePrefix("$nsPrefix.")
     if (afterNs in headerContext.crateFlattenedInlineModules) return true
     val parentSubpkg = afterNs.substringBeforeLast('.', missingDelimiterValue = "")
-    if (headerContext.crateSubpackageRawLeafNames[afterNs] == cleanRaw &&
+    if ((
+            headerContext.crateSubpackageRawLeafNames[afterNs] == cleanRaw ||
+                afterNs in headerContext.crateSubpackageRawLeafNames ||
+                headerContext.crateSymbolSubpackages.values.any { subpkgs -> afterNs in subpkgs }
+        ) &&
         parentSubpkg !in headerContext.crateSymbolSubpackages[rustFunctionIdentToKotlin(cleanRaw)].orEmpty()
     ) {
         return true
@@ -2640,7 +2644,19 @@ private class UseItemImportEmitter(
 
     fun isKnownFunctionLeafIdent(rawSeg: String): Boolean {
         val cleaned = rawSeg.removePrefix("r#").trim()
-        if (cleaned.isEmpty() || cleaned == "*" || cleaned.first().isUpperCase()) return false
+        if (cleaned.isEmpty() || cleaned == "*") return false
+        if (cleaned.first().isUpperCase()) {
+            if (cleaned in inspector.declaredTopLevelFnRawNames) return true
+            val fnKt = rustFunctionIdentToKotlin(cleaned)
+            val typeKt = rustTypeIdentToKotlin(cleaned)
+            val constKt = rustConstIdentToKotlin(cleaned)
+            return fnKt != cleaned &&
+                fnKt in headerContext.crateSymbolSubpackages &&
+                typeKt !in headerContext.crateSymbolSubpackages &&
+                constKt !in headerContext.crateSymbolSubpackages &&
+                cleaned !in inspector.declaredTypeNames &&
+                cleaned !in inspector.declaredConstNames
+        }
         if (cleaned in inspector.declaredTopLevelFnRawNames) return true
         if (cleaned in inspector.declaredConstNames || cleaned in inspector.declaredTypeNames) return false
         val fnKt = rustFunctionIdentToKotlin(cleaned)
@@ -2729,6 +2745,16 @@ private class UseItemImportEmitter(
         if (!isModuleImport && !isKnownSubpkgModule && leaf.alias != null) {
             recordSamePackageRenameIfNeeded(kotlinName, normalizedPath)
         }
+        if (!isModuleImport &&
+            !isKnownSubpkgModule &&
+            leaf.alias == null &&
+            kotlinName in KOTLIN_BUILTIN_QUALIFY_SIMPLE_TYPE_NAMES
+        ) {
+            val ownerSeg = normalizedPath.substringBeforeLast('.', missingDelimiterValue = "").substringAfterLast('.', missingDelimiterValue = "")
+            if (ownerSeg.firstOrNull()?.isUpperCase() == true) {
+                emitter.builtinShadowedEnumVariantOwners[kotlinName] = ownerSeg
+            }
+        }
         scopeBuilder.bindModuleImport(
             rawName = boundRawName,
             kotlinName = kotlinName,
@@ -2793,6 +2819,13 @@ private class UseItemImportEmitter(
             for (leaf in leaves) {
                 val segs = leaf.segments
                 val root = segs.firstOrNull()
+                if (isStdOrSelfStdCrate(root) && segs.size == 4 && segs[1] == "io" && segs[2] == "prelude" && segs[3] == "*") {
+                    val stdRoot = if (root == "crate") "crate" else "std"
+                    for (sym in listOf("BufRead", "Read", "Seek", "Write")) {
+                        add(UseLeaf(segments = listOf(stdRoot, "io", sym), alias = null, isSelfImport = false))
+                    }
+                    continue
+                }
                 if (isStdOrSelfStdCrate(root) && segs.size == 5 && segs[1] == "os" && segs[3] == "prelude" && segs[4] == "*") {
                     val stdRoot = if (root == "crate") "crate" else "std"
                     val osSyms =
@@ -2910,6 +2943,14 @@ private class UseItemImportEmitter(
                     }
                 }
             val localBoundIdent = aliasIdent ?: finalSimpleName
+            val importPkgLastSeg = importPkg.substringAfterLast('.', missingDelimiterValue = "")
+            if (leaf.alias == null &&
+                localBoundIdent in KOTLIN_BUILTIN_QUALIFY_SIMPLE_TYPE_NAMES &&
+                importPkgLastSeg.firstOrNull()?.isUpperCase() == true
+            ) {
+                emitter.builtinShadowedEnumVariantOwners[localBoundIdent] = importPkgLastSeg
+                continue
+            }
             val coreMappedBoundLeaf =
                 !headerContext.rawAbiMode &&
                     localBoundIdent in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS

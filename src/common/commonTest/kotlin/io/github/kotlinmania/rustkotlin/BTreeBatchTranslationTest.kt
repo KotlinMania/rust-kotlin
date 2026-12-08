@@ -9461,4 +9461,351 @@ class BTreeBatchTranslationTest {
         ).scan()
         assertContains(serdePkgs["Deserialize"].orEmpty(), "io.github.kotlinmania.serdecore.de")
     }
+
+    @Test
+    fun wave57StdPartitionAndWave45ZeroErrorFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. unicode-ident: cross-file const CHUNK: usize must NOT emit redundant CHUNK.toInt()
+        val uiTablesSrc =
+            """
+            #[repr(C, align(8))]
+            pub(crate) struct Align8<T>(pub(crate) T);
+            pub(crate) const CHUNK: usize = 64;
+            pub(crate) static TRIE_START: Align8<[u8; 4]> = Align8([1, 2, 3, 4]);
+            pub(crate) static LEAF: Align8<[u8; 4]> = Align8([1, 2, 3, 4]);
+            """.trimIndent()
+        val uiLibSrc =
+            """
+            use crate::tables::{CHUNK, LEAF, TRIE_START};
+            static ZERO: u8 = 0;
+            pub fn is_xid_start(ch: char) -> bool {
+                let chunk = *TRIE_START.0.get(ch as usize / 8 / CHUNK).unwrap_or(&ZERO);
+                let offset = chunk as usize * CHUNK / 2 + ch as usize / 8 % CHUNK;
+                unsafe { LEAF.0.get_unchecked(offset) }.wrapping_shr(ch as u32 % 8) & 1 != 0
+            }
+            """.trimIndent()
+        val uiMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("tables.rs" to uiTablesSrc, "lib.rs" to uiLibSrc),
+                splitModuleRoots = true,
+            )
+        val uiKt =
+            renderSingleKotlinFile(
+                uiLibSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodeident",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodeident",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    scalarChar = true,
+                ).withCrateMetadata(uiMeta),
+            ).text
+        assertFalse("CHUNK.toInt()" in uiKt, uiKt)
+
+        // 2. unicode-width: Align32<[[u8; 4]; 2]> double index -> UByte shift/and, RustChar/UByte.into(),
+        //    wrapping_add_signed, WidthInfo::COMBINING_LONG_SOLIDUS_OVERLAY in match, Pair<Byte, _> if-width,
+        //    and --scalar-char String.chars().rfold(...)
+        val uwSrc =
+            """
+            #[repr(align(32))]
+            struct Align32<T>(T);
+            static WIDTH_LEAVES: Align32<[[u8; 4]; 2]> = Align32([[1, 2, 3, 4], [5, 6, 7, 8]]);
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            pub struct WidthInfo(u16);
+            impl WidthInfo {
+                pub const DEFAULT: Self = WidthInfo(0);
+                pub const COMBINING_LONG_SOLIDUS_OVERLAY: Self = WidthInfo(1);
+            }
+            pub fn lookup_width(c: char) -> (u8, WidthInfo) {
+                let cp = c as usize;
+                let packed_widths = WIDTH_LEAVES.0[0][cp >> 2 & 0x3];
+                let width = packed_widths >> (2 * (cp & 0x3)) & 0x3;
+                if width < 3 {
+                    (width, WidthInfo::DEFAULT)
+                } else {
+                    (2, WidthInfo::COMBINING_LONG_SOLIDUS_OVERLAY)
+                }
+            }
+            pub fn single_char_width(c: char) -> Option<usize> {
+                Some(lookup_width(c).0.into())
+            }
+            pub fn width_in_str(c: char, next_info: WidthInfo) -> (i8, WidthInfo) {
+                if matches!(next_info, WidthInfo::COMBINING_LONG_SOLIDUS_OVERLAY) {
+                    let width = if c == 'a' { 0 } else { 2 };
+                    return (width, WidthInfo::DEFAULT);
+                }
+                let cp: u32 = c.into();
+                if cp > 0 {
+                    return (1, WidthInfo::DEFAULT);
+                }
+                (0, WidthInfo::DEFAULT)
+            }
+            pub fn str_width(s: &str) -> usize {
+                s.chars().rfold((0usize, WidthInfo::DEFAULT), |(sum, next_info), c| {
+                    let (add, info) = width_in_str(c, next_info);
+                    (sum.wrapping_add_signed(add as isize), info)
+                }).0
+            }
+            """.trimIndent()
+        val uwKt =
+            renderSingleKotlinFile(
+                uwSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodewidth.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodewidth",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    scalarChar = true,
+                ),
+            ).text
+        assertContains(uwKt, "packedWidths.toUInt() shr")
+        assertContains(uwKt, ".toUByte()")
+        assertContains(uwKt, "WidthInfo.COMBINING_LONG_SOLIDUS_OVERLAY")
+        assertFalse("WidthInfo.combiningLongSolidusOverlay" in uwKt, uwKt)
+        assertContains(uwKt, "val cp: UInt = c.value")
+        assertContains(uwKt, "val width: Byte =")
+        assertContains(uwKt, "(lookupWidth(c).first).toInt()")
+        assertContains(uwKt, "ArrayDeque<RustChar>")
+        assertContains(uwKt, ".asReversed().fold(")
+        assertFalse("wrappingAddSigned" in uwKt, uwKt)
+
+        // 3. unicode-segmentation: immutable lookup_interval -> 0x80u, UShort + 1 -> 1u.toUShort(),
+        //    TABLE[range] -> .slice(range), uppercase pub fn Alphabetic -> alphabetic, no pkg-only import,
+        //    var cat: WordCat = WordCat.WcAny, and --scalar-char char_indices()
+        val usDerivedSrc = "pub fn Alphabetic(_c: char) -> bool { true }"
+        val usWordTableSrc =
+            """
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            pub enum WordCat { WC_Any, WC_ZWJ }
+            pub use self::WordCat::*;
+            pub const WORD_CAT_LOOKUP: &[u16] = &[0, 1, 2];
+            pub const WORD_CAT_TABLE: &[(char, char, WordCat)] = &[('a', 'z', WordCat::WC_Any)];
+            pub fn word_category(c: char) -> usize {
+                let lookup_interval = 0x80;
+                let idx = (c as u32 / lookup_interval) as usize;
+                let range = WORD_CAT_LOOKUP.get(idx..idx + 2).map(|r| r[0] as usize..(r[1] + 1) as usize).unwrap_or(0..1);
+                let slice = &WORD_CAT_TABLE[range];
+                let lower = idx as u32 * lookup_interval;
+                let upper = lower + lookup_interval - 1;
+                (slice.len() as u32 + upper) as usize
+            }
+            """.trimIndent()
+        val usUtilSrc =
+            """
+            use crate::tables::derived_property;
+            use crate::tables::derived_property::Alphabetic;
+            use crate::tables::word as wd;
+            pub fn check_alpha(c: char, s: &str) -> bool {
+                let mut cat = wd::WC_Any;
+                cat = wd::WC_ZWJ;
+                let _ = cat;
+                for (_i, ch) in s.char_indices() {
+                    if !Alphabetic(ch) { return false; }
+                }
+                let _ = derived_property::Alphabetic(c);
+                s.chars().next_back().is_some()
+            }
+            """.trimIndent()
+        val usMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "tables/derived_property.rs" to usDerivedSrc,
+                    "tables/word.rs" to usWordTableSrc,
+                    "util.rs" to usUtilSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val usWordKt =
+            renderSingleKotlinFile(
+                usWordTableSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodesegmentation.tables.word",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodesegmentation",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    scalarChar = true,
+                ).withCrateMetadata(usMeta),
+            ).text
+        assertContains(usWordKt, "val lookupInterval = 0x80u")
+        assertContains(usWordKt, "WORD_CAT_TABLE.slice(range)")
+        val usUtilKt =
+            renderSingleKotlinFile(
+                usUtilSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodesegmentation.util",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodesegmentation",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    scalarChar = true,
+                ).withCrateMetadata(usMeta),
+            ).text
+        assertFalse("import io.github.kotlinmania.unicodesegmentation.tables.derivedproperty\n" in usUtilKt, usUtilKt)
+        assertContains(usUtilKt, "import io.github.kotlinmania.unicodesegmentation.tables.derivedproperty.alphabetic")
+        assertContains(usUtilKt, "alphabetic(ch)")
+        assertContains(usUtilKt, "var cat: WordCat = WordCat.WcAny")
+        assertContains(usUtilKt, "ArrayDeque<Pair<Int, RustChar>>")
+        assertContains(usUtilKt, ".removeLastOrNull()")
+
+        // 4. glob: PatternToken::Char import suppressed so kotlin.Char is never shadowed
+        val globSrc =
+            """
+            pub enum PatternToken { AnyChar, Char(char) }
+            use PatternToken::{AnyChar, Char};
+            pub fn make(c: char) -> PatternToken {
+                let _ = AnyChar;
+                Char(c)
+            }
+            """.trimIndent()
+        val globKt =
+            renderSingleKotlinFile(
+                globSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.glob",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.glob",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertFalse("import io.github.kotlinmania.glob.PatternToken.Char" in globKt, globKt)
+        assertContains(globKt, "PatternToken.Char(c)")
+
+        // 5. log: Ordering activates sync.atomic extensions, format_args! -> Arguments, Iterator tail -> .iterator()
+        val logSrc =
+            """
+            use core::fmt::Arguments;
+            use core::sync::atomic::Ordering;
+            pub struct Record<'a> { pub args: Arguments<'a> }
+            pub fn set_level(n: usize) {
+                MAX_LEVEL.store(n, Ordering::Relaxed);
+            }
+            pub fn make_rec() -> Record<'static> {
+                Record { args: format_args!("") }
+            }
+            pub fn iter_levels() -> impl Iterator<Item = usize> {
+                (1..6).map(|i| i)
+            }
+            """.trimIndent()
+        val logKt =
+            renderSingleKotlinFile(
+                logSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.log",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.log",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(logKt, "import $coreNs.sync.atomic.store")
+        assertContains(logKt, "Arguments(\"\")")
+        assertContains(logKt, ".iterator()")
+
+        // 6. std io::prelude::*, NonZero::new(*ptr), digest Box<dyn Trait> no .deref(), base64ct E::Unpadded::decode,
+        //    ExternalKotlinSymbolWalker default-public serdecore, libm dual-cfg Core, pathdiff inline feature mod
+        val stdTcpSrc =
+            """
+            use crate::io::prelude::*;
+            pub fn use_read<R: Read>(_r: &mut R) {}
+            """.trimIndent()
+        val stdTcpKt =
+            renderSingleKotlinFile(
+                stdTcpSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.net.tcp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(stdTcpKt, "import $allocNs.io.read.Read")
+
+        val digestSrc =
+            """
+            pub trait DynDigest {
+                fn box_clone(&self) -> Box<dyn DynDigest>;
+            }
+            impl Clone for Box<dyn DynDigest> {
+                fn clone(&self) -> Self {
+                    self.box_clone()
+                }
+            }
+            """.trimIndent()
+        val digestKt =
+            renderSingleKotlinFile(
+                digestSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.digest",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.digest",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertFalse("boxClone().deref()" in digestKt, digestKt)
+
+        val serdeDefaultPublicPkgs = linkedMapOf<String, LinkedHashSet<String>>()
+        ExternalKotlinSymbolWalker(
+            sourceText = "package io.github.kotlinmania.serdecore.ser\ninterface Serialize {\n    fun serialize()\n}\n",
+            expectedCrateNs = "io.github.kotlinmania.serde",
+            pkgMapBySym = serdeDefaultPublicPkgs,
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = linkedMapOf(),
+            fnParamSimpleTypes = linkedMapOf(),
+            traitConstTypes = linkedMapOf(),
+        ).scan()
+        assertContains(serdeDefaultPublicPkgs["Serialize"].orEmpty(), "io.github.kotlinmania.serdecore.ser")
+
+        val libmPlan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "math/mod.rs" to
+                        """
+                        #[cfg(feature = "unstable-public-internals")]
+                        pub mod support;
+                        #[cfg(not(feature = "unstable-public-internals"))]
+                        pub(crate) mod support;
+                        """.trimIndent(),
+                    "math/support/mod.rs" to "pub fn helper() {}",
+                ),
+            )
+        assertTrue(libmPlan.partitionsForRelPath("math/support/mod.rs") == listOf(CfgSourcePartition.Core))
+
+        val pathdiffPlan =
+            collectModuleCfgPartitions(
+                mapOf(
+                    "lib.rs" to
+                        """
+                        pub fn diff_paths() {}
+                        #[cfg(feature = "camino")]
+                        mod utf8_paths {
+                            pub fn diff_utf8_paths() {}
+                        }
+                        """.trimIndent(),
+                ),
+            )
+        assertContains(pathdiffPlan.allPartitionedFeatures, "camino")
+    }
 }

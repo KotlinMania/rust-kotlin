@@ -13,6 +13,8 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PathSegment
+import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.Signature
@@ -21,6 +23,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
+import io.github.kotlinmania.syn.token.PathSep
 
 private val HOMOGENEOUS_BINARY_SIMD_INTRINSICS: Set<String>
     get() = activeRules().words("homogeneousBinarySimdIntrinsics")
@@ -1440,7 +1443,21 @@ internal class CallLoweringContext(
         val matchedSpec =
             emitter.selectBlanketTraitDefaultSpec(ownerSimple, ktMethod, arity, selfTypeName)
                 ?: return null
-        val ownerIdentSeg = Path.from(Ident.new(ownerPart.headKotlinTypePath(), Span.callSite()))
+        val ownerPathSegs = ownerPart.headKotlinTypePath().split('.').filter(String::isNotEmpty)
+        val ownerIdentSeg =
+            if (ownerPathSegs.size == 1) {
+                Path.from(Ident.new(ownerPathSegs[0], Span.callSite()))
+            } else {
+                Path(
+                    leadingColon = null,
+                    segments =
+                        PathSegmentList().apply {
+                            for (segName in ownerPathSegs) {
+                                push(PathSegment(Ident.new(segName, Span.callSite()), PathArguments.None)) { PathSep.default() }
+                            }
+                        },
+                )
+            }
         val ownerSyn = SynType.Path(null, ownerIdentSeg)
         val extraTypeArgs =
             explicitGenericArgs
@@ -2085,14 +2102,24 @@ internal class CallLoweringContext(
                 val parsedTarget = cleanTarget.asKotlinRenderedType()
                 val targetOwner = parsedTarget?.headPath?.simpleKotlinTypeName()
                 val lastCallSeg = rawCallSegs.lastOrNull()
-                if (lastCallSeg == "new") {
+                if (lastCallSeg == "new" || lastCallSeg == "new_unchecked") {
                     val calleeOwner = if (rawCallSegs.size >= 2) rawCallSegs[rawCallSegs.size - 2] else null
-                    if (calleeOwner == "Box" &&
+                    if (lastCallSeg == "new" &&
+                        calleeOwner == "Box" &&
                         "Box" !in emitter.inspector.declaredTypeNames &&
                         targetOwner != "Box"
                     ) {
                         cleanTarget
-                    } else if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
+                    } else if (targetOwner == "NonZero" &&
+                        (calleeOwner == null || calleeOwner == "NonZero")
+                    ) {
+                        parsedTarget
+                            .typeArgs
+                            .firstOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    } else if (lastCallSeg == "new" &&
+                        targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
                         (calleeOwner == null || calleeOwner == targetOwner)
                     ) {
                         parsedTarget
@@ -2929,9 +2956,20 @@ internal class CallLoweringContext(
                     ownerSimple !in emitter.currentTypeParamTraitBounds[recvOwnerSimple].orEmpty()
             val isCrossNominalTrait =
                 emitter.hasCrateDeclaredTrait(ownerSimple) && !emitter.isNonNominalOnlyTrait(ownerSimple)
+            val ownerPkgIsExternalWithoutTopLevelMethod =
+                ownerPkg != null &&
+                    emitter.headerContext.crateNamespaces.entries.any { (crateKey, ns) ->
+                        val cleanNs = ns.trim().removeSuffix(".")
+                        cleanNs.isNotEmpty() &&
+                            (ownerPkg == cleanNs || ownerPkg.startsWith("$cleanNs.")) &&
+                            emitter.headerContext.externalCrateSymbolPackages[crateKey]?.let { symMap ->
+                                ownerPkg !in symMap[methodBase].orEmpty()
+                            } == true
+                    }
             if (ownerPkg != null &&
                 ownerPkg != emitter.headerContext.packageName &&
                 methodBase.isNotEmpty() &&
+                !ownerPkgIsExternalWithoutTopLevelMethod &&
                 (!isCrossNominalTrait || isUnconstrainedBlanketTraitUfcs) &&
                 (
                     recvOwnerSimple == null ||

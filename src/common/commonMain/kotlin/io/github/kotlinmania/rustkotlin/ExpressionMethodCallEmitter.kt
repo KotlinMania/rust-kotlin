@@ -1306,7 +1306,63 @@ private class MethodCallLoweringContext(
                                         "Iterable { $rangeBoundsAdaptedArg }"
                                     paramTraits.any { it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator") } &&
                                         (argHead == "ArrayDeque" || rangeBoundsAdaptedArg in emitter.currentDequeLocals) -> {
-                                        val dqElem = argClean?.asKotlinRenderedType()?.singleArgOf("ArrayDeque") ?: "Any?"
+                                        val iterBoundItemTy =
+                                            if (effectiveSigParamTy != null && resolvedSigForIter != null) {
+                                                emitter
+                                                    .collectBoundsForNamedGenericParam(
+                                                        resolvedSigForIter.generics,
+                                                        effectiveSigParamTy,
+                                                        recvOwnerSimple ?: selfTypeName,
+                                                    ).filterIsInstance<TypeParamBound.Trait>()
+                                                    .firstNotNullOfOrNull { tb ->
+                                                        val lastSeg =
+                                                            tb.path.segments
+                                                                .toList()
+                                                                .lastOrNull()
+                                                        if (lastSeg?.cleanIdent() in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator")) {
+                                                            (lastSeg?.arguments as? PathArguments.AngleBracketed)
+                                                                ?.args
+                                                                ?.toList()
+                                                                ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                                                ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                                                ?.assoc
+                                                                ?.ty
+                                                                ?.let { emitter.renderType(it, recvOwnerSimple ?: selfTypeName).trim() }
+                                                        } else {
+                                                            null
+                                                        }
+                                                    }?.let { rawItem ->
+                                                        val recvTypeArgs = inferredRecvTy?.asKotlinRenderedType()?.typeArgs.orEmpty()
+                                                        val ownerFormals =
+                                                            recvOwnerSimple
+                                                                ?.let { owner ->
+                                                                    val ownerGenerics =
+                                                                        emitter.file.findStructByKotlinName(owner)?.generics
+                                                                            ?: emitter.scopedAbiKeysForRenderedType(owner).firstNotNullOfOrNull { scopedKey ->
+                                                                                CrateFnAstRegistry.lookupStructGenerics(emitter.headerContext.crateFnAstRegistryKey, scopedKey)
+                                                                            } ?: CrateFnAstRegistry.lookupStructGenerics(emitter.headerContext.crateFnAstRegistryKey, owner)
+                                                                    ownerGenerics
+                                                                        ?.params
+                                                                        ?.toList()
+                                                                        .orEmpty()
+                                                                        .filterIsInstance<GenericParam.TypeParam>()
+                                                                        .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                                                }.orEmpty()
+                                                        if (recvTypeArgs.isNotEmpty() && ownerFormals.size >= recvTypeArgs.size) {
+                                                            val subst = ownerFormals.zip(recvTypeArgs).toMap()
+                                                            substituteTypeParamsLexical(rawItem, subst)
+                                                        } else {
+                                                            rawItem
+                                                        }
+                                                    }?.takeIf { it.isNotEmpty() && it != "*" }
+                                            } else {
+                                                null
+                                            }
+                                        val dqElem =
+                                            argClean?.asKotlinRenderedType()?.singleArgOf("ArrayDeque")
+                                                ?: argClean?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                                                ?: iterBoundItemTy
+                                                ?: "Any?"
                                         val dqTmp = "dqIt${emitter.closureLabelCounter++}"
                                         "run { val $dqTmp = $rangeBoundsAdaptedArg; object : Iterator<$dqElem> { override fun hasNext(): Boolean = $dqTmp.isNotEmpty(); override fun next(): $dqElem = $dqTmp.removeFirst() } }"
                                     }
@@ -1384,7 +1440,7 @@ private class MethodCallLoweringContext(
                                     receiver.matches(Regex("""\(?[A-Za-z_][A-Za-z0-9_]*\)?\.deref\(\)\.[A-Za-z_][A-Za-z0-9_]*"""))
                             )
                     )
-            "dequeIter" -> isDequeIterReceiver
+            "dequeIter" -> isDequeIterReceiver || inferredRecvTy?.removeSuffix("?")?.trim()?.startsWith("ArrayDeque<") == true
             "dequeOrIter" ->
                 receiver in emitter.currentDequeLocals ||
                     isDequeIterReceiver ||
@@ -2464,8 +2520,93 @@ private object ConcreteNumericDispatchMethodRule : MethodLoweringRule() {
 }
 
 private object DeclarativePostArgMethodRule : MethodLoweringRule() {
-    override fun tryRender(ctx: MethodCallLoweringContext): String? =
-        ctx.tryRenderDeclarativeMethodRules(activeRules().postArgMethodRulesByName, preArg = false)
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        val emitter = ctx.emitter
+        val args = ctx.renderedValueArgs
+        val receiver = ctx.receiver
+        val noTypeArgs = ctx.typeArgs.isEmpty()
+        if (ctx.rawMethod in setOf("wrapping_add_signed", "wrapping_sub_signed") &&
+            args.size == 1 &&
+            noTypeArgs &&
+            emitter.headerContext.packageName?.startsWith("${ctx.coreNs}.num") != true
+        ) {
+            val recvKind =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let(emitter::resolveNumericKind)
+                    ?: emitter.inferExprNumericKind(ctx.effectiveReceiverExpr, ctx.selfTypeName)
+            val argKind =
+                ctx.allMethodArgs.firstOrNull()?.let { emitter.inferExprNumericKind(it, ctx.selfTypeName) }
+            val effectiveKind =
+                recvKind ?: when (argKind) {
+                    NumericKind.I8 -> NumericKind.U8
+                    NumericKind.I16 -> NumericKind.U16
+                    NumericKind.I32 -> NumericKind.I32
+                    NumericKind.I64 -> NumericKind.U64
+                    else -> null
+                }
+            if (effectiveKind != null && effectiveKind.isIntegerNumericKind()) {
+                val op = if (ctx.rawMethod == "wrapping_add_signed") "+" else "-"
+                val a0 = args[0]
+                return when (effectiveKind) {
+                    NumericKind.I32, NumericKind.I64 -> "(${ctx.recvAtom} $op ($a0))"
+                    NumericKind.U32 -> "(${ctx.recvAtom} $op ($a0).toUInt())"
+                    NumericKind.U64 -> "(${ctx.recvAtom} $op ($a0).toULong())"
+                    NumericKind.U8 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toUByte())"
+                    NumericKind.U16 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toUShort())"
+                    NumericKind.I8 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toByte())"
+                    NumericKind.I16 -> "((${ctx.recvAtom}.toInt() $op ($a0).toInt()).toShort())"
+                    else -> "(${ctx.recvAtom} $op ($a0))"
+                }
+            }
+        }
+        if (noTypeArgs && args.isEmpty() && ctx.rawMethod == "chars" && emitter.headerContext.scalarChar &&
+            ctx.inferredRecvTy?.removeSuffix("?")?.trim() in setOf("String", "CharSequence")
+        ) {
+            CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.char.RustChar")
+            val sTmp = "scStr${emitter.closureLabelCounter++}"
+            val outTmp = "scOut${emitter.closureLabelCounter++}"
+            val iTmp = "scIdx${emitter.closureLabelCounter++}"
+            val hiTmp = "scHi${emitter.closureLabelCounter++}"
+            val loTmp = "scLo${emitter.closureLabelCounter++}"
+            return "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<RustChar>($sTmp.length); var $iTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length) { val $loTmp = $sTmp[$iTmp + 1].code; if ($loTmp in 0xDC00..0xDFFF) { $outTmp.addLast(RustChar((0x10000 + (($hiTmp - 0xD800) shl 10) + ($loTmp - 0xDC00)).toUInt())); $iTmp += 2; continue } }; $outTmp.addLast(RustChar($hiTmp.toUInt())); $iTmp += 1 }; $outTmp }"
+        }
+        if (noTypeArgs && args.isEmpty() && ctx.rawMethod == "char_indices" &&
+            ctx.inferredRecvTy?.removeSuffix("?")?.trim() in setOf("String", "CharSequence")
+        ) {
+            val sTmp = "ciStr${emitter.closureLabelCounter++}"
+            val outTmp = "ciOut${emitter.closureLabelCounter++}"
+            val iTmp = "ciIdx${emitter.closureLabelCounter++}"
+            val bTmp = "ciByte${emitter.closureLabelCounter++}"
+            val hiTmp = "ciHi${emitter.closureLabelCounter++}"
+            val chTmp = "ciCh${emitter.closureLabelCounter++}"
+            return if (emitter.headerContext.scalarChar) {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.char.RustChar")
+                "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<Pair<Int, RustChar>>($sTmp.length); var $iTmp = 0; var $bTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; val $chTmp = if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) { val cp = 0x10000 + (($hiTmp - 0xD800) shl 10) + ($sTmp[$iTmp + 1].code - 0xDC00); $iTmp += 2; RustChar(cp.toUInt()) } else { $iTmp += 1; RustChar($hiTmp.toUInt()) }; $outTmp.addLast(Pair($bTmp, $chTmp)); $bTmp += $chTmp.lenUtf8() }; $outTmp }"
+            } else {
+                "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<Pair<Int, Char>>($sTmp.length); var $iTmp = 0; var $bTmp = 0; while ($iTmp < $sTmp.length) { val $chTmp = $sTmp[$iTmp]; $outTmp.addLast(Pair($bTmp, $chTmp)); val cCode = $chTmp.code; $bTmp += if (cCode < 0x80) 1 else if (cCode < 0x800) 2 else 3; $iTmp += 1 }; $outTmp }"
+            }
+        }
+        val recvSeqHead =
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
+        val isSequenceRecv =
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+                (recvSeqHead == "Sequence" || receiver.endsWith(".rustChars()"))
+        if (isSequenceRecv && noTypeArgs) {
+            when {
+                ctx.rawMethod == "next" && args.isEmpty() -> return "${ctx.recvAtom}.firstOrNull()"
+                ctx.rawMethod == "next_back" && args.isEmpty() -> return "${ctx.recvAtom}.lastOrNull()"
+                ctx.rawMethod == "rev" && args.isEmpty() -> return "${ctx.recvAtom}.toList().asReversed()"
+                ctx.rawMethod == "rfold" && args.size == 2 -> return "${ctx.recvAtom}.toList().asReversed().fold(${args[0]}, ${args[1]})"
+            }
+        }
+        return ctx.tryRenderDeclarativeMethodRules(activeRules().postArgMethodRulesByName, preArg = false)
+    }
 }
 
 private object FmtAndCollectionTransformRule : MethodLoweringRule() {
@@ -2692,6 +2833,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     }
                     recvSimple == "CString" && targetSimple == "CStr" ->
                         return "${ctx.recvAtom}.asCStr()"
+                    recvSimple == "RustChar" && targetSimple == "UInt" ->
+                        return "${ctx.recvAtom}.value"
+                    emitter.resolveNumericKind(recvSimple) != null && emitter.resolveNumericKind(targetSimple) != null ->
+                        return emitter.convertNumericReceiver(ctx.recvAtom, targetSimple, emitter.resolveNumericKind(recvSimple))
                     else -> {
                         emitter.tryResolveStandaloneFromIntoCall(recvRendered, targetTy, ctx.recvAtom)?.let { return it }
                         val matchesExternalFrom =

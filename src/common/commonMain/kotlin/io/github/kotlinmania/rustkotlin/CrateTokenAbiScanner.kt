@@ -4801,17 +4801,18 @@ internal class ExternalKotlinSymbolWalker(
             return null
         }
 
+        val isEffectivelyPublic = modifiers.none { it in setOf("private", "internal", "protected") }
         return when (declKw) {
             "class", "interface", "object" ->
                 inspectTypeLikeDeclaration(cur, declKw, modifiers, endExclusive, packageName, ownerCls, inCompanion)
             "fun" -> {
-                if ("public" in modifiers) {
+                if (isEffectivelyPublic) {
                     inspectPublicFunctionDeclaration(cur, endExclusive, packageName, ownerCls, inCompanion)
                 }
                 null
             }
             "typealias", "val", "var" -> {
-                if ("public" in modifiers) {
+                if (isEffectivelyPublic) {
                     inspectPublicPropertyOrAlias(cur, declKw, endExclusive, packageName, ownerCls, inCompanion)
                 }
                 null
@@ -4862,7 +4863,8 @@ internal class ExternalKotlinSymbolWalker(
             ctorScan = afterName
         }
 
-        if (ownerCls == null && clsName != null && "public" in modifiers) {
+        val isEffectivelyPublic = modifiers.none { it in setOf("private", "internal", "protected") }
+        if (ownerCls == null && clsName != null && isEffectivelyPublic) {
             pkgMapBySym.getOrPut(clsName) { linkedSetOf() } += packageName
             if (typeParamSlice != null) {
                 val parsedTpNames =

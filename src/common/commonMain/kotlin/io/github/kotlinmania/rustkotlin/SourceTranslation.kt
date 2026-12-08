@@ -201,6 +201,7 @@ internal class KotlinJ2KEmitter(
     internal val runtimeDeficitReports = linkedSetOf<String>()
     internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
+    internal val builtinShadowedEnumVariantOwners = linkedMapOf<String, String>()
     internal val usedExperimentalBitwiseOps = linkedSetOf<String>()
     internal val unavailableExternalCrates = linkedSetOf<String>()
     internal var currentDirectStmtExpr: Expr? = null
@@ -488,6 +489,7 @@ internal class KotlinJ2KEmitter(
             )
         child.importedSimpleNameToPkg.putAll(importedSimpleNameToPkg)
         child.samePackageUseRenames.putAll(samePackageUseRenames)
+        child.builtinShadowedEnumVariantOwners.putAll(builtinShadowedEnumVariantOwners)
         val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
         extraTypePathImports.addAll(child.extraTypePathImports)
         hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
@@ -1251,7 +1253,14 @@ private class KotlinFileImportSynthesizer(
             combinedExtraTypeImports += "import $activeCoreNs.char.RustChar"
         }
         if (usesExternalCore && !headerContext.rawAbiMode) {
-            for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens)) {
+            val hasAtomicOrderingImport =
+                bodyTokens.hasIdent("Ordering") &&
+                    (
+                        emitter.importedSimpleNameToPkg["Ordering"] == "$activeCoreNs.sync.atomic" ||
+                            extraImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") } ||
+                            combinedExtraTypeImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") }
+                    )
+            for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens, hasAtomicOrderingImport)) {
                 if (canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {
@@ -1380,13 +1389,14 @@ private class KotlinFileImportSynthesizer(
     private fun buildCoreExtensionSymbols(
         activeCoreNs: String,
         bodyTokens: KotlinCodeTokenIndex,
+        hasAtomicOrderingImport: Boolean = false,
     ): List<Pair<String, String>> =
         buildList {
             for (route in activeRules().coreImportRoutes("coreExtensionImportRoutes")) {
                 val active =
                     when (route.condition) {
                         "always" -> true
-                        "atomicIdent" -> bodyTokens.hasAtomicTypeIdent
+                        "atomicIdent" -> bodyTokens.hasAtomicTypeIdent || hasAtomicOrderingImport
                         "mutPtrIdent" ->
                             bodyTokens.hasIdent("MutPtr") ||
                                 bodyTokens.hasIdent("asMutPtr") ||

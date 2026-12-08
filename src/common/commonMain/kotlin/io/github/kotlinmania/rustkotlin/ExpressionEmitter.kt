@@ -471,7 +471,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     }
                 } else {
                     val idx = renderExpr(indexExpr, indent, selfTypeName)
-                    if (isVecBase) {
+                    val idxRenderedTy = inferExprRenderedType(indexExpr, selfTypeName)?.removeSuffix("?")?.trim()
+                    val baseTyForIdx = asRefInnerBaseTy ?: rawBaseTy
+                    if (idxRenderedTy == "IntRange") {
+                        val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                        when {
+                            isVecBase -> "$baseAtom.asSlice().slice($idx)"
+                            baseTyForIdx == "String" -> "$baseAtom.substring($idx)"
+                            baseTyForIdx != null && baseTyForIdx in PRIMITIVE_ARRAY_TYPES -> "$baseAtom.sliceArray($idx)"
+                            else -> "$baseAtom.slice($idx)"
+                        }
+                    } else if (isVecBase) {
                         val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
                         val idxNorm =
                             if (inferExprNumericKind(indexExpr, selfTypeName).let { it != null && it != NumericKind.I32 }) {
@@ -481,7 +491,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             }
                         "$baseAtom.get($idxNorm)"
                     } else {
-                        val ownerBase = (asRefInnerBaseTy ?: rawBaseTy)?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        val ownerBase = baseTyForIdx?.headKotlinTypePath()?.simpleKotlinTypeName()
                         val hasExplicitIndexMethod =
                             ownerBase != null &&
                                 ownerBase !in setOf("List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "String", "Vec") &&

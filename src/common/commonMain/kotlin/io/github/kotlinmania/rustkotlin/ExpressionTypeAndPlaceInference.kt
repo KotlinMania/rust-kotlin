@@ -816,6 +816,18 @@ private class ExprTypeInferenceEngine(
                 val elemTy = expr.elems.toList().firstNotNullOfOrNull { emitter.inferExplicitArrayElementRenderedType(it, selfTypeName) }
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
             }
+            is Expr.Range ->
+                if (expr.start != null && expr.end != null) {
+                    val boundKind = inferNumericKind(expr.start!!) ?: inferNumericKind(expr.end!!)
+                    when (boundKind) {
+                        NumericKind.I64 -> "LongRange"
+                        NumericKind.U32 -> "UIntRange"
+                        NumericKind.U64 -> "ULongRange"
+                        else -> "IntRange"
+                    }
+                } else {
+                    null
+                }
             else -> null
         }
 
@@ -896,8 +908,10 @@ private class ExprTypeInferenceEngine(
             val constTy = ktConst?.let { inspector.declaredConstTypes[it] }
             if (constTy != null) return emitter.renderType(constTy, selfTypeName)
             if (segs.size == 1) {
-                val ktLocal = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                emitter.currentTypedLocals[ktLocal]?.let { return it }
+                val ktLocal =
+                    scopeBuilder.resolveLocalKotlinName(raw)
+                        ?: if (emitter.isScreamingSnakeIdent(raw)) null else rustValueIdentToKotlin(raw)
+                ktLocal?.let { emitter.currentTypedLocals[it] }?.let { return it }
                 val localFn =
                     emitter.activeLocalBlockItems
                         .filterIsInstance<Item.Fn>()
@@ -1142,9 +1156,38 @@ private class ExprTypeInferenceEngine(
                     val tupleArgs = baseTy.asKotlinRenderedType()?.typeArgs
                     tupleArgs?.getOrNull(idx)?.let { return it }
                 }
+                fun substituteUnnamedTupleFieldArgs(rawRendered: String): String {
+                    val actualArgs = baseTy.asKotlinRenderedType()?.typeArgs.orEmpty()
+                    if (actualArgs.isEmpty()) return rawRendered
+                    val structGenerics =
+                        emitter.file.findStructByKotlinName(ownerKt)?.generics
+                            ?: emitter.scopedAbiKeysForRenderedType(baseTy).firstNotNullOfOrNull { scopedKey ->
+                                CrateFnAstRegistry.lookupStructGenerics(headerContext.crateFnAstRegistryKey, scopedKey)
+                            } ?: CrateFnAstRegistry.lookupStructGenerics(headerContext.crateFnAstRegistryKey, ownerKt)
+                    val formalParams =
+                        structGenerics
+                            ?.params
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    if (formalParams.isEmpty()) return rawRendered
+                    val subst =
+                        buildMap {
+                            formalParams.zip(actualArgs).forEach { (formal, actual) ->
+                                val cleanActual = actual.trim()
+                                if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
+                                    put(formal, cleanActual)
+                                }
+                            }
+                        }
+                    return if (subst.isNotEmpty()) substituteTypeParamsLexical(rawRendered, subst) else rawRendered
+                }
                 val arity = inspector.tupleStructArityByType[ownerKt]
                 val primaryField = if (arity != null) tupleFieldPropertyName(idx, arity) else emitter.tupleAccessMemberName(expr.base, idx, selfTypeName)
-                inspector.structFieldSynTypesByType[ownerKt]?.get(primaryField)?.let { return emitter.renderType(it, ownerKt) }
+                inspector.structFieldSynTypesByType[ownerKt]?.get(primaryField)?.let {
+                    return substituteUnnamedTupleFieldArgs(emitter.renderType(it, ownerKt))
+                }
                 val localTupleStruct =
                     emitter.activeLocalBlockItems
                         .filterIsInstance<Item.Struct>()
@@ -1155,10 +1198,14 @@ private class ExprTypeInferenceEngine(
                     ?.toList()
                     ?.getOrNull(idx)
                     ?.ty
-                    ?.let { return emitter.renderType(it, ownerKt) }
+                    ?.let { return substituteUnnamedTupleFieldArgs(emitter.renderType(it, ownerKt)) }
                 if (idx == 0 && primaryField != "value") {
-                    inspector.structFieldSynTypesByType[ownerKt]?.get("value")?.let { return emitter.renderType(it, ownerKt) }
-                    inspector.structFieldSynTypesByType[ownerKt]?.get("field0")?.let { return emitter.renderType(it, ownerKt) }
+                    inspector.structFieldSynTypesByType[ownerKt]?.get("value")?.let {
+                        return substituteUnnamedTupleFieldArgs(emitter.renderType(it, ownerKt))
+                    }
+                    inspector.structFieldSynTypesByType[ownerKt]?.get("field0")?.let {
+                        return substituteUnnamedTupleFieldArgs(emitter.renderType(it, ownerKt))
+                    }
                 }
                 val candidateFields = if (idx == 0 && primaryField != "value") listOf(primaryField, "value") else listOf(primaryField)
                 val rawFieldTy =
@@ -2734,7 +2781,9 @@ private class ExprTypeInferenceEngine(
                     return registerCorePtrType(isMut = true, pointee = innerTy)
                 }
                 rawMethod == "chars" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->
-                    return "$coreNs.str.iter.Chars"
+                    return if (headerContext.scalarChar) "ArrayDeque<RustChar>" else "Sequence<Char>"
+                rawMethod == "char_indices" && expr.args.isEmpty() && (recvRendered == "String" || recvRendered == "CharSequence") ->
+                    return if (headerContext.scalarChar) "ArrayDeque<Pair<Int, RustChar>>" else "ArrayDeque<Pair<Int, Char>>"
                 (recvRendered == "Chars" || recvRendered?.endsWith(".Chars") == true) && expr.args.isEmpty() ->
                     when (rawMethod) {
                         "next" -> return "Char?"
@@ -2836,6 +2885,10 @@ private class ExprTypeInferenceEngine(
                             expr.args.size == 1 &&
                             expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) !is Expr.Range ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                        (rawMethod == "get" || rawMethod == "get_mut") &&
+                            expr.args.size == 1 &&
+                            expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) is Expr.Range ->
+                            return if (rawMethod == "get_mut") "MutableList<$elemTy>?" else "List<$elemTy>?"
                         (rawMethod == "first" || rawMethod == "first_mut" || rawMethod == "last" || rawMethod == "last_mut") &&
                             expr.args.isEmpty() ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
@@ -3536,8 +3589,10 @@ private class ExprTypeInferenceEngine(
             when {
                 segs.size == 1 && raw == "self" -> (emitter.currentTypedLocals["this"] ?: selfTypeName)?.let(emitter::resolveNumericKind)
                 segs.size == 1 -> {
-                    val ktLocal = scopeBuilder.resolveLocalKotlinName(raw) ?: rustValueIdentToKotlin(raw)
-                    emitter.currentTypedLocals[ktLocal]?.let(emitter::resolveNumericKind)
+                    val ktLocal =
+                        scopeBuilder.resolveLocalKotlinName(raw)
+                            ?: if (emitter.isScreamingSnakeIdent(raw)) null else rustValueIdentToKotlin(raw)
+                    ktLocal?.let { emitter.currentTypedLocals[it] }?.let(emitter::resolveNumericKind)
                 }
                 else -> null
             }
@@ -5187,12 +5242,39 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         }
     }
 
-    var curTy =
+    val initialCurTy =
         (
             currentTypedLocals[trimmedExpr]
                 ?: inferExprRenderedType(sourceExpr, selfTypeName)
                 ?: if (trimmedExpr == "this") selfTypeName else null
-        )?.removeSuffix("?")?.trim() ?: return renderedExpr
+        )?.removeSuffix("?")?.trim()
+    if (cleanExpected.asKotlinRenderedType()?.simpleName == "Iterator" &&
+        !hasCrateDeclaredTrait("Iterator") &&
+        !trimmedExpr.endsWith(".iterator()")
+    ) {
+        val unwrappedSrc = unwrapParenOrGroupExpr(sourceExpr)
+        val curSimple = initialCurTy?.asKotlinRenderedType()?.simpleName
+        val isKotlinIterableOrRange =
+            curSimple in
+                setOf("List", "MutableList", "IntRange", "LongRange", "UIntRange", "ULongRange", "CharRange", "Iterable", "MutableIterable", "Collection", "Set", "ArrayDeque") ||
+                unwrappedSrc is Expr.Range ||
+                (
+                    unwrappedSrc is Expr.MethodCall &&
+                        unwrappedSrc.method.toString().removePrefix("r#") in setOf("map", "filter", "filter_map", "flat_map", "rev", "take", "skip") &&
+                        (
+                            trimmedExpr.contains(".map(") ||
+                                trimmedExpr.contains(".filter(") ||
+                                trimmedExpr.contains(".asReversed()") ||
+                                trimmedExpr.contains(" until ") ||
+                                trimmedExpr.contains("..")
+                        )
+                )
+        if (isKotlinIterableOrRange) {
+            val atom = if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) renderedExpr else "($renderedExpr)"
+            return "$atom.iterator()"
+        }
+    }
+    var curTy = initialCurTy ?: return renderedExpr
     if (curTy == "StringBuilder" && cleanExpected == "String") {
         val atom = if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) renderedExpr else "($renderedExpr)"
         return "$atom.toString()"
@@ -5230,6 +5312,15 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     for (hop in 1..4) {
         val nextTy = resolveDirectDerefTarget(curTy)?.removeSuffix("?")?.trim() ?: return renderedExpr
         if (nextTy == curTy) return renderedExpr
+        if (curTy.headKotlinTypePath().simpleKotlinTypeName() == "Box" &&
+            "Box" !in inspector.declaredTypeNames &&
+            (
+                nextTy.simpleKotlinTypeName() in inspector.declaredTraitsByName ||
+                    nextTy.simpleKotlinTypeName() in headerContext.crateTraitSupertraits
+            )
+        ) {
+            return renderedExpr
+        }
         hopOwners += curTy.headKotlinTypePath()
         if (matchesExpectedDerefTarget(nextTy)) {
             for (owner in hopOwners) {

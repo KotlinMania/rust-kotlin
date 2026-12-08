@@ -334,7 +334,10 @@ internal abstract class MatchPatternTraversal(
             val target = emitter.starProjectedVariantIsType(patType)
             return if (includeSubjectReceiver) "$subjectText is $target" else "is $target"
         }
-        val exprText = emitter.renderPathAsExpression(path, selfTypeName, asCallee = asCallee)
+        val effectiveAsCallee =
+            asCallee &&
+                !(segs.size >= 2 && emitter.isScreamingSnakeIdent(segs.last().cleanIdent()))
+        val exprText = emitter.renderPathAsExpression(path, selfTypeName, asCallee = effectiveAsCallee)
         return if (includeSubjectReceiver) "$subjectText == $exprText" else exprText
     }
 
