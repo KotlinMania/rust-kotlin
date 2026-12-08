@@ -3689,6 +3689,17 @@ internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
             impl.items.any { it is ImplItem.Fn && !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next" }
         return if (hasItemAssoc && hasNextFn) ownerBase to traitKt else null
     }
+    if (traitKt == "DoubleEndedIterator") {
+        val hasNextBackFn =
+            impl.items.any { it is ImplItem.Fn && !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next_back" }
+        val hasMatchingIterImpl =
+            scopeItems.filterIsInstance<Item.Impl>().any { other ->
+                val otherPath = other.traitPath?.path ?: return@any false
+                otherPath.lastKotlinTypeName() == "Iterator" &&
+                    isEligibleConditionalTraitImplForAdapter(other, scopeItems) == (ownerBase to "Iterator")
+            }
+        return if (hasNextBackFn && hasMatchingIterImpl) ownerBase to traitKt else null
+    }
     if (traitDecl.generics.params
             .toList()
             .any { it is GenericParam.ConstParam } ||
@@ -3780,18 +3791,20 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
     borrowedMethods: Set<String>? = null,
     expectedTraitPath: Path? = null,
 ): String? {
-    if (traitKt in setOf("Iterator", "IntoIterator")) {
+    if (traitKt in setOf("Iterator", "IntoIterator", "DoubleEndedIterator")) {
+        val targetAdapterTrait = if (traitKt == "DoubleEndedIterator") "DoubleEndedIterator" else "Iterator"
+        val adapterMethodName = "as$targetAdapterTrait"
         val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
-        val hasLocalIterAdapter =
+        val hasLocalAdapter =
             scopeItems.filterIsInstance<Item.Impl>().any { impl ->
                 val path = impl.traitPath?.path ?: return@any false
-                path.lastKotlinTypeName() == "Iterator" &&
-                    isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to "Iterator")
+                path.lastKotlinTypeName() == targetAdapterTrait &&
+                    isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to targetAdapterTrait)
             }
-        if (hasLocalIterAdapter) return "asIterator"
-        if ("$ownerBase.asIterator" in headerContext.crateCompanionExtensionSubpackages) {
-            registerCompanionExtensionImportIfNeeded("$ownerBase.asIterator", overloadable = true)
-            return "asIterator"
+        if (hasLocalAdapter) return adapterMethodName
+        if ("$ownerBase.$adapterMethodName" in headerContext.crateCompanionExtensionSubpackages) {
+            registerCompanionExtensionImportIfNeeded("$ownerBase.$adapterMethodName", overloadable = true)
+            return adapterMethodName
         }
     }
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
@@ -3812,6 +3825,54 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
                 )
         }
     return if (matching) "as$traitKt" else null
+}
+
+internal fun KotlinJ2KEmitter.resolveSingleNullableWrapperField(wrapperSimple: String): String? {
+    file.findStructByKotlinName(wrapperSimple)?.let { st ->
+        val tp = st.generics.kotlinTypeParamNames().singleOrNull() ?: return null
+        val fields =
+            (st.fields as? Fields.Named)
+                ?.fields
+                ?.named
+                ?.toList()
+                .orEmpty()
+        val f = fields.singleOrNull() ?: return null
+        val fSeg = (unwrapSynType(f.ty) as? SynType.Path)?.path?.segments?.last() ?: return null
+        if (fSeg.cleanIdent() == "Option") {
+            val innerArg =
+                (fSeg.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                    ?.singleOrNull()
+                    ?.type
+                    ?.let(::unwrapSynType)
+            val innerIdent = innerArg?.let(::singleUnqualifiedPathIdent)?.let(::rustTypeIdentToKotlin)
+            if (innerIdent == tp) return rustFieldIdentToKotlin(f.ident.toString())
+        }
+        return null
+    }
+    val singleField =
+        scopedAbiKeysForRenderedType(wrapperSimple)
+            .firstNotNullOfOrNull { headerContext.crateStructFieldNames[it] }
+            ?.singleOrNull()
+            ?: headerContext.crateStructFieldNames[wrapperSimple]?.singleOrNull()
+    if (singleField != null) {
+        val isNullable =
+            scopedAbiKeysForRenderedType(wrapperSimple).any { "$it.$singleField" in headerContext.crateNullableStructFields } ||
+                "$wrapperSimple.$singleField" in headerContext.crateNullableStructFields
+        if (isNullable) return singleField
+    }
+    val prefix = "$wrapperSimple."
+    val directFields =
+        headerContext.crateStructFieldTypes.entries
+            .filter { (k, _) -> k.startsWith(prefix) && '.' !in k.removePrefix(prefix) }
+    val onlyField = directFields.singleOrNull() ?: return null
+    val rawVal = onlyField.value.trim()
+    if (!rawVal.endsWith("?")) return null
+    val base = rawVal.removeSuffix("?").trim()
+    val isSingleTp = base.isNotEmpty() && base.first().isUpperCase() && base.all { it.isLetterOrDigit() || it == '_' }
+    return if (isSingleTp) onlyField.key.removePrefix(prefix) else null
 }
 
 private fun KotlinJ2KEmitter.computeConditionalAdapterVisibility(
@@ -3877,18 +3938,102 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
         if (baseAdapterName in inspector.declaredTypeNames) "${baseAdapterName}Bridge" else baseAdapterName
     if (!reserveUniqueSignature(scopeSignatures, "type:$adapterName")) return emptyList()
 
-    if (traitKt == "Iterator") {
+    if (traitKt in setOf("Iterator", "DoubleEndedIterator")) {
+        val isDoubleEnded = traitKt == "DoubleEndedIterator"
+        val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+        val iterImplForItem =
+            if (isDoubleEnded) {
+                scopeItems.filterIsInstance<Item.Impl>().firstOrNull { other ->
+                    val otherPath = other.traitPath?.path ?: return@firstOrNull false
+                    otherPath.lastKotlinTypeName() == "Iterator" &&
+                        isEligibleConditionalTraitImplForAdapter(other, scopeItems) == (ownerBase to "Iterator")
+                } ?: return emptyList()
+            } else {
+                item
+            }
         val nextImplFn =
-            item.items
+            iterImplForItem.items
                 .filterIsInstance<ImplItem.Fn>()
                 .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next" }
                 ?: return emptyList()
-        val itemAssocSyn =
-            item.items
+        val nextBackImplFn =
+            if (isDoubleEnded) {
+                item.items
+                    .filterIsInstance<ImplItem.Fn>()
+                    .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next_back" }
+                    ?: return emptyList()
+            } else {
+                null
+            }
+        val rawItemAssocSyn =
+            iterImplForItem.items
                 .filterIsInstance<ImplItem.AssocType>()
                 .firstOrNull { !implItemHasDocOnlyCfg(it) && it.ident.cleanIdent() == "Item" }
                 ?.ty
                 ?: return emptyList()
+        val itemAssocSyn =
+            if (isDoubleEnded) {
+                val nextBackRetOpt =
+                    extractReturnSynType(nextBackImplFn!!.sig.output)
+                        ?.let(::unwrapSynType)
+                        ?.let { ret ->
+                            val seg = (ret as? SynType.Path)?.path?.segments?.last()
+                            if (seg?.cleanIdent() == "Option") {
+                                (seg.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                                    ?.singleOrNull()
+                                    ?.type
+                            } else {
+                                null
+                            }
+                        }
+                val isSelfItemProj =
+                    (nextBackRetOpt?.let(::unwrapSynType) as? SynType.Path)
+                        ?.takeIf { it.qself == null }
+                        ?.path
+                        ?.cleanIdentStrings() == listOf("Self", "Item")
+                if (nextBackRetOpt != null && !isSelfItemProj) {
+                    nextBackRetOpt
+                } else {
+                    val iterArgs =
+                        (
+                            (unwrapSynType(iterImplForItem.selfType) as? SynType.Path)
+                                ?.path
+                                ?.segments
+                                ?.last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericArgument.TypeArg>()
+                            .mapNotNull { singleUnqualifiedPathIdent(unwrapSynType(it.type)) }
+                    val deArgs =
+                        (
+                            (unwrapSynType(item.selfType) as? SynType.Path)
+                                ?.path
+                                ?.segments
+                                ?.last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericArgument.TypeArg>()
+                            .map { it.type }
+                    if (iterArgs.size == deArgs.size && iterArgs.isNotEmpty()) {
+                        val subst = iterArgs.zip(deArgs).toMap()
+                        object : SynTypeProjectionFolder() {
+                            override fun rewriteUnqualifiedTypePath(type: SynType, segments: List<io.github.kotlinmania.syn.PathSegment>): SynType? =
+                                singleUnqualifiedPathIdent(type)?.let(subst::get)?.deepCopy()
+                        }.foldType(rawItemAssocSyn.deepCopy())
+                    } else {
+                        rawItemAssocSyn
+                    }
+                }
+            } else {
+                rawItemAssocSyn
+            }
         val adapterVis = computeConditionalAdapterVisibility(ownerBase, traitDecl, item.generics)
         val fnSubst =
             extractFnTraitSubstitutions(
@@ -3957,31 +4102,45 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
                 inspectCalleeSignatureWitnesses(
                     calleeSig = nextImplFn.sig,
                     calleeBlock = nextImplFn.block,
-                    ownerGenerics = item.generics,
+                    ownerGenerics = iterImplForItem.generics,
                     calleeSelfTypeName = cleanSelfType,
                 ).isNotEmpty()
             if (nextHasWitness) return emptyList()
+            if (nextBackImplFn != null &&
+                inspectCalleeSignatureWitnesses(
+                    calleeSig = nextBackImplFn.sig,
+                    calleeBlock = nextBackImplFn.block,
+                    ownerGenerics = item.generics,
+                    calleeSelfTypeName = cleanSelfType,
+                ).isNotEmpty()
+            ) {
+                return emptyList()
+            }
             val adapterBody = mutableListOf<String>()
             adapterBody += "$indent    public override fun next(): $itemRendered? = this.value.next()"
             val sizeHintImplFn =
-                item.items
+                iterImplForItem.items
                     .filterIsInstance<ImplItem.Fn>()
                     .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "size_hint" }
             if (sizeHintImplFn != null &&
                 inspectCalleeSignatureWitnesses(
                     calleeSig = sizeHintImplFn.sig,
                     calleeBlock = sizeHintImplFn.block,
-                    ownerGenerics = item.generics,
+                    ownerGenerics = iterImplForItem.generics,
                     calleeSelfTypeName = cleanSelfType,
                 ).isEmpty()
             ) {
                 adapterBody += "$indent    public override fun sizeHint(): Pair<Int, Int?> = this.value.sizeHint()"
             }
+            if (isDoubleEnded) {
+                adapterBody += "$indent    public override fun nextBack(): $itemRendered? = this.value.nextBack()"
+            }
+            val adapterMethodName = if (isDoubleEnded) "asDoubleEndedIterator" else "asIterator"
             val out = mutableListOf<String>()
             out += "${indent}${adapterVis}class $adapterName$typeParams(\n$indent    public val value: $cleanSelfType,\n$indent) : $iterTraitRef$whereClause {\n${adapterBody.joinToString("\n\n")}\n$indent}"
             val recvKey = computeReceiverSignatureKey("$extReceiver.")
-            if (reserveUniqueSignature(scopeSignatures, "${recvKey}asIterator()")) {
-                out += "${indent}${adapterVis}fun $extTypePrefix$extReceiver.asIterator(): $adapterType$whereClause = $adapterType(this)"
+            if (reserveUniqueSignature(scopeSignatures, "${recvKey}$adapterMethodName()")) {
+                out += "${indent}${adapterVis}fun $extTypePrefix$extReceiver.$adapterMethodName(): $adapterType$whereClause = $adapterType(this)"
             }
             out
         } finally {
@@ -4825,17 +4984,28 @@ internal fun KotlinJ2KEmitter.renderInlineStandaloneTraitSelfAdapter(
                 .filterIsInstance<ImplItem.Fn>()
                 .filterNot(::implItemHasDocOnlyCfg)
                 .mapTo(hashSetOf()) { it.sig.cleanFnName() }
+        val implRawTpNames =
+            implItem.generics.params
+                .toList()
+                .filterIsInstance<GenericParam.TypeParam>()
+                .mapTo(hashSetOf()) { it.ident.cleanIdent() }
         for (tItem in traitDecl.items) {
             if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || !tItem.sig.hasSelfReceiver()) continue
             val rawName = tItem.sig.cleanFnName()
             if (tItem.default != null && rawName !in implFnRawNames) continue
             val baseKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
             val siblingName = "$baseKt$disambigSuffix"
+            val safeSig =
+                renameCollidingSynthesizedMethodTypeParams(
+                    tItem.sig,
+                    Block(Brace.default(), emptyList()),
+                    implRawTpNames,
+                ).first
             val memberParts =
-                withGenericParamScope(tItem.sig.generics) {
+                withGenericParamScope(safeSig.generics) {
                     withSignatureInspectionDefScope {
                         renderFunctionSignatureParts(
-                            sig = tItem.sig,
+                            sig = safeSig,
                             visPrefix = "public ",
                             openPrefix = "override ",
                             selfTypeName = selfTypeName,
@@ -4857,7 +5027,7 @@ internal fun KotlinJ2KEmitter.renderInlineStandaloneTraitSelfAdapter(
                             implTpNames
                         } else {
                             val methodOwnTps =
-                                tItem.sig.generics
+                                safeSig.generics
                                     .kotlinTypeParamNames()
                                     .toSet()
                             val liftedMethodTps = methodTps.filter { it !in methodOwnTps }

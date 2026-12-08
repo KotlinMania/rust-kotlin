@@ -1028,16 +1028,26 @@ internal class ModuleTokenTreeScanner(
                     }
                 }
             } else if (bodyGroup != null) {
-                RustItemHeaderTokenScanner.parseRecordFieldsFromGroup(
-                    bodyGroup = bodyGroup,
-                    rawAbiMode = rawAbiMode,
-                    structFieldTypesOut = sink.structFieldTypes,
-                    ownerKtType = ktType,
-                    subpkg = subpkg,
-                    isUnion = isUnion,
-                    excludedTypeParamNames = genTypeParams,
-                    nullableStructFieldsOut = sink.nullableStructFields,
-                )
+                val parsedFields =
+                    RustItemHeaderTokenScanner.parseRecordFieldsFromGroup(
+                        bodyGroup = bodyGroup,
+                        rawAbiMode = rawAbiMode,
+                        structFieldTypesOut = sink.structFieldTypes,
+                        ownerKtType = ktType,
+                        subpkg = subpkg,
+                        isUnion = isUnion,
+                        excludedTypeParamNames = genTypeParams,
+                        nullableStructFieldsOut = sink.nullableStructFields,
+                    )
+                if (!isUnion && parsedFields.isNotEmpty()) {
+                    val fieldList = parsedFields.map { it.ktName }
+                    if (subpkg.isNotEmpty()) {
+                        sink.structFieldNames.putIfMissing("$subpkg.$ktType", fieldList)
+                    }
+                    if (sink.symbolSubpackages[ktType].orEmpty().size <= 1) {
+                        sink.structFieldNames.putIfMissing(ktType, fieldList)
+                    }
+                }
             }
         }
         return cursor.skipAfterItemHeader(kwIdx + 1)

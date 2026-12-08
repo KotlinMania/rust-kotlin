@@ -557,6 +557,148 @@ internal class CallLoweringContext(
             }
         }
         if (explicitGenericArgs.isEmpty() &&
+            nonUnitArgs.size == 1 &&
+            renderedArgList.size == 1 &&
+            '<' !in callee &&
+            plainFuncPath != null &&
+            plainFuncPath.qself == null &&
+            '.' in plainCalleeBase
+        ) {
+            val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.')
+            val rawCallMethod = plainFuncPath.path.lastCleanIdent()
+            val ownerStruct = emitter.file.findStructByKotlinName(ownerSimple)
+            val ownerStructTps = ownerStruct?.generics?.kotlinTypeParamNames().orEmpty()
+            val namedFields =
+                (ownerStruct?.fields as? Fields.Named)
+                    ?.fields
+                    ?.named
+                    ?.toList()
+                    .orEmpty()
+            val arg0OwnerSimple =
+                emitter
+                    .inferExprRenderedType(nonUnitArgs[0], selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.simpleKotlinTypeName()
+            if (ownerStruct != null &&
+                rawCallMethod != null &&
+                ownerStructTps.isNotEmpty() &&
+                namedFields.isNotEmpty() &&
+                arg0OwnerSimple != null &&
+                arg0OwnerSimple !in emitter.activeTypeParamNames
+            ) {
+                val implMethod =
+                    emitter
+                        .sameFileUniqueImplMethod(ownerSimple, rawCallMethod)
+                        ?.takeIf { !it.first.sig.hasSelfReceiver() }
+                if (implMethod != null) {
+                    val (fnItem, implGen) = implMethod
+                    val mergedGen = emitter.mergeGenerics(implGen, fnItem.sig.generics)
+                    val param0Ident =
+                        fnItem.sig
+                            .typedParamSynTypeAt(0)
+                            ?.let(::unwrapSynType)
+                            ?.let(::singleUnqualifiedPathIdent)
+                            ?.let(::rustTypeIdentToKotlin)
+                    val param0Bounds =
+                        if (param0Ident != null && param0Ident in ownerStructTps) {
+                            emitter
+                                .collectBoundsForNamedGenericParam(mergedGen, param0Ident)
+                                .filterIsInstance<TypeParamBound.Trait>()
+                                .filter { it.maybe == null }
+                                .mapNotNull { it.path.lastKotlinTypeName() }
+                        } else {
+                            emptyList()
+                        }
+                    val reqAdapter =
+                        when {
+                            "DoubleEndedIterator" in param0Bounds ->
+                                emitter.resolveConditionalTraitAdapterMethod(arg0OwnerSimple, "DoubleEndedIterator")
+                            "Iterator" in param0Bounds ->
+                                emitter.resolveConditionalTraitAdapterMethod(arg0OwnerSimple, "Iterator")
+                            else -> null
+                        }
+                    if (param0Ident != null && reqAdapter != null) {
+                        val fieldKinds =
+                            namedFields.map { f ->
+                                val fKt = rustFieldIdentToKotlin(f.ident.toString())
+                                val uTy = unwrapSynType(f.ty)
+                                val directTp = singleUnqualifiedPathIdent(uTy)?.let(::rustTypeIdentToKotlin)
+                                if (directTp == param0Ident) {
+                                    Triple(fKt, "", "")
+                                } else {
+                                    val pSeg = (uTy as? SynType.Path)?.path?.segments?.last()
+                                    val wrapSimple = pSeg?.cleanIdent()?.let(::rustTypeIdentToKotlin)
+                                    val wrapArg =
+                                        (pSeg?.arguments as? PathArguments.AngleBracketed)
+                                            ?.args
+                                            ?.toList()
+                                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                                            ?.singleOrNull()
+                                            ?.type
+                                            ?.let(::unwrapSynType)
+                                            ?.let(::singleUnqualifiedPathIdent)
+                                            ?.let(::rustTypeIdentToKotlin)
+                                    val wrapInnerField =
+                                        if (wrapSimple != null && wrapArg == param0Ident) {
+                                            emitter.resolveSingleNullableWrapperField(wrapSimple)
+                                        } else {
+                                            null
+                                        }
+                                    if (wrapSimple != null && wrapInnerField != null) {
+                                        Triple(fKt, wrapSimple, wrapInnerField)
+                                    } else {
+                                        Triple(fKt, null, null)
+                                    }
+                                }
+                            }
+                        val adaptedFields = fieldKinds.filter { it.second != null }
+                        if (adaptedFields.size == 1) {
+                            val expectedParsed =
+                                savedParseTarget
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.asKotlinRenderedType()
+                                    ?.takeIf { it.simpleName == ownerSimple && it.typeArgs.size == ownerStructTps.size }
+                            val liftedSpec =
+                                emitter.liftDisambiguatedAssocTypesFromBounds(
+                                    combinedParams = mergedGen.params.toList(),
+                                    ownerWhere = mergedGen.whereClause,
+                                    fnWhere = null,
+                                )
+                            val mergedTpNames = mergedGen.kotlinTypeParamNames()
+                            val explicitTpParts =
+                                if (expectedParsed != null && mergedTpNames.size > 1) {
+                                    val expectedByTp = ownerStructTps.zip(expectedParsed.typeArgs.map(String::trim)).toMap()
+                                    val liftedPlaceholders = List(liftedSpec.orderedNames.size) { "_" }
+                                    val tpArgs =
+                                        mergedTpNames.map { tp ->
+                                            if (tp == param0Ident) "_" else (expectedByTp[tp] ?: "_")
+                                        }
+                                    (liftedPlaceholders + tpArgs).joinToString(", ", prefix = "<", postfix = ">")
+                                } else {
+                                    ""
+                                }
+                            val arg0Atom = emitter.atomicRecvExpr(nonUnitArgs[0], renderedArgList[0])
+                            val extraArgs =
+                                (constValueArgs + layoutArgs + forwardedWitnesses + namedTrailingLayoutArgs)
+                                    .filter(String::isNotEmpty)
+                            val callArgs = (listOf("$arg0Atom.$reqAdapter()") + extraArgs).joinToString(", ")
+                            val tmp = "adapted${emitter.closureLabelCounter++}"
+                            val ctorArgs =
+                                fieldKinds.joinToString(", ") { (fKt, wrapSimple, wrapField) ->
+                                    when {
+                                        wrapSimple == null -> "$tmp.$fKt"
+                                        wrapSimple.isEmpty() -> "$tmp.$fKt.value"
+                                        else -> "$wrapSimple($tmp.$fKt.$wrapField?.value)"
+                                    }
+                                }
+                            return "$callee$explicitTpParts($callArgs).let { $tmp -> $ownerSimple($ctorArgs) }"
+                        }
+                    }
+                }
+            }
+        }
+        if (explicitGenericArgs.isEmpty() &&
             '<' !in callee &&
             plainFuncPath != null &&
             plainFuncPath.qself == null &&
@@ -1699,6 +1841,17 @@ internal class CallLoweringContext(
                 rawCallSegs.takeLast(2) == listOf("CString", "from_vec_unchecked")
         if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
             return "$finalCoerced.toString()"
+        }
+        if (derefTargetTy?.startsWith("MutableList<") == true &&
+            !finalCoerced.endsWith(".toMutableList()") &&
+            !finalCoerced.startsWith("mutableListOf(") &&
+            !finalCoerced.startsWith("MutableList(") &&
+            (
+                finalCoerced.trim() in emitter.currentAddressableLocals ||
+                    (argInferredTy?.startsWith("List<") == true && !argInferredTy.startsWith("MutableList<"))
+            )
+        ) {
+            return "${emitter.atomicRecvExpr(argExpr, finalCoerced)}.toMutableList()"
         }
         val expectsFnFromCalleeBound =
             paramSynTy != null &&

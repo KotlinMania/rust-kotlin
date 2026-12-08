@@ -6307,4 +6307,277 @@ class BTreeBatchTranslationTest {
         assertContains(takeKt, "Take(this.iter.asIterator(), this.n)")
         assertContains(takeKt, "finally { this.n = ")
     }
+
+    @Test
+    fun wave42CollectTupleTypeParamCollisionCopiedDequeAndFlattenAdapters() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> { fn from_residual(residual: R) -> Self; }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "mem/maybe_uninit.rs" to
+                    """
+                    pub struct MaybeUninit<T> { value: T }
+                    impl<T> MaybeUninit<T> {
+                        pub const fn uninit() -> Self { unimplemented!() }
+                        pub unsafe fn array_assume_init<const N: usize>(array: [Self; N]) -> [T; N] { unimplemented!() }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    use crate::mem::maybe_uninit::MaybeUninit;
+                    use crate::ops::range::Range;
+                    pub struct IntoIter<T, const N: usize> { alive: Range<usize> }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        pub const unsafe fn new_unchecked(buffer: [MaybeUninit<T>; N], initialized: Range<usize>) -> Self {
+                            unimplemented!()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::adapters::fuse::Fuse;
+                    use crate::iter::adapters::map::Map;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn map<B, F>(self, f: F) -> Map<Self, F> where Self: Sized, F: FnMut(Self::Item) -> B {
+                            Map::new(self, f)
+                        }
+                        fn fuse(self) -> Fuse<Self> where Self: Sized {
+                            Fuse::new(self)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/traits/double_ended.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait DoubleEndedIterator: Iterator {
+                        fn next_back(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/marker.rs" to
+                    """
+                    pub unsafe trait TrustedFused {}
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    pub unsafe trait SourceIter {
+                        type Source;
+                        unsafe fn as_inner(&mut self) -> &mut Self::Source;
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub trait Extend<A> {
+                        fn extend<I: IntoIterator<Item = A>>(&mut self, iter: I);
+                        fn extend_one(&mut self, item: A) {}
+                    }
+                    fn default_extend<A, E: Extend<A>, Iter: IntoIterator<Item = A>>(target: &mut E, iter: Iter) {
+                        for item in iter.into_iter() {
+                            target.extend_one(item);
+                        }
+                    }
+                    impl<A, B, C, D, E, F, G, H, I, ExA, ExB, ExC, ExD, ExE, ExF, ExG, ExH, ExI>
+                        Extend<(A, B, C, D, E, F, G, H, I)>
+                        for (ExA, ExB, ExC, ExD, ExE, ExF, ExG, ExH, ExI)
+                    where
+                        ExA: Extend<A>, ExB: Extend<B>, ExC: Extend<C>, ExD: Extend<D>,
+                        ExE: Extend<E>, ExF: Extend<F>, ExG: Extend<G>, ExH: Extend<H>, ExI: Extend<I>,
+                    {
+                        fn extend<Iter: IntoIterator<Item = (A, B, C, D, E, F, G, H, I)>>(&mut self, iter: Iter) {
+                            default_extend(self, iter);
+                        }
+                        fn extend_one(&mut self, item: (A, B, C, D, E, F, G, H, I)) {
+                            self.0.extend_one(item.0);
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/fuse.rs" to
+                    """
+                    use crate::iter::adapters::SourceIter;
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::iter::traits::marker::TrustedFused;
+                    pub struct Fuse<I> { pub iter: Option<I> }
+                    impl<I> Fuse<I> {
+                        pub fn new(iter: I) -> Fuse<I> { Fuse { iter: Some(iter) } }
+                    }
+                    impl<I: Iterator> Iterator for Fuse<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { None }
+                    }
+                    impl<I: DoubleEndedIterator> DoubleEndedIterator for Fuse<I> {
+                        fn next_back(&mut self) -> Option<I::Item> { None }
+                    }
+                    unsafe impl<I> SourceIter for Fuse<I> where I: SourceIter + TrustedFused {
+                        type Source = I::Source;
+                        unsafe fn as_inner(&mut self) -> &mut I::Source {
+                            self.iter.as_mut().unwrap().as_inner()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map.rs" to
+                    """
+                    use crate::iter::adapters::SourceIter;
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::iter::traits::marker::TrustedFused;
+                    pub struct Map<I, F> { pub iter: I, pub f: F }
+                    impl<I, F> Map<I, F> {
+                        pub fn new(iter: I, f: F) -> Map<I, F> { Map { iter, f } }
+                    }
+                    impl<B, I: Iterator, F: FnMut(I::Item) -> B> Iterator for Map<I, F> {
+                        type Item = B;
+                        fn next(&mut self) -> Option<B> { self.iter.next().map(&mut self.f) }
+                    }
+                    impl<B, I: DoubleEndedIterator, F: FnMut(I::Item) -> B> DoubleEndedIterator for Map<I, F> {
+                        fn next_back(&mut self) -> Option<B> { self.iter.next_back().map(&mut self.f) }
+                    }
+                    unsafe impl<I: TrustedFused, F> TrustedFused for Map<I, F> {}
+                    unsafe impl<I: SourceIter, F> SourceIter for Map<I, F> {
+                        type Source = I::Source;
+                        unsafe fn as_inner(&mut self) -> &mut I::Source { self.iter.as_inner() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::adapters::SourceIter;
+                    use crate::iter::adapters::fuse::Fuse;
+                    use crate::iter::adapters::map::Map;
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::double_ended::DoubleEndedIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::iter::traits::marker::TrustedFused;
+                    pub struct FlattenCompat<I, U> {
+                        pub iter: Fuse<I>,
+                        pub frontiter: Option<U>,
+                        pub backiter: Option<U>,
+                    }
+                    impl<I, U> FlattenCompat<I, U> where I: Iterator {
+                        pub fn new(iter: I) -> FlattenCompat<I, U> {
+                            FlattenCompat { iter: iter.fuse(), frontiter: None, backiter: None }
+                        }
+                    }
+                    impl<I, U> Iterator for FlattenCompat<I, U>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator,
+                    {
+                        type Item = U::Item;
+                        fn next(&mut self) -> Option<U::Item> { None }
+                    }
+                    impl<I, U> DoubleEndedIterator for FlattenCompat<I, U>
+                    where
+                        I: DoubleEndedIterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: DoubleEndedIterator,
+                    {
+                        fn next_back(&mut self) -> Option<U::Item> { None }
+                    }
+                    pub struct FlatMap<I, U: IntoIterator, F> {
+                        pub inner: FlattenCompat<Map<I, F>, U::IntoIter>,
+                    }
+                    impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> FlatMap<I, U, F> {
+                        pub fn new(iter: I, f: F) -> FlatMap<I, U, F> {
+                            FlatMap { inner: FlattenCompat::new(iter.map(f)) }
+                        }
+                    }
+                    impl<I: Iterator, U: IntoIterator, F: FnMut(I::Item) -> U> Iterator for FlatMap<I, U, F> {
+                        type Item = U::Item;
+                        fn next(&mut self) -> Option<U::Item> { self.inner.next() }
+                    }
+                    impl<I: DoubleEndedIterator, U: IntoIterator, F: FnMut(I::Item) -> U> DoubleEndedIterator for FlatMap<I, U, F>
+                    where
+                        U::IntoIter: DoubleEndedIterator,
+                    {
+                        fn next_back(&mut self) -> Option<U::Item> { self.inner.next_back() }
+                    }
+                    unsafe impl<I, U, F> SourceIter for FlatMap<I, U, F>
+                    where
+                        I: SourceIter + TrustedFused,
+                        U: IntoIterator,
+                    {
+                        type Source = I::Source;
+                        unsafe fn as_inner(&mut self) -> &mut I::Source { self.inner.iter.as_inner() }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/copied.rs" to
+                    """
+                    use crate::array;
+                    use crate::mem::maybe_uninit::MaybeUninit;
+                    use crate::ptr;
+                    pub trait SpecNextChunk<const N: usize, T> {
+                        fn spec_next_chunk(&mut self) -> Result<[T; N], array::iter::IntoIter<T, N>>;
+                    }
+                    impl<'a, const N: usize, T: 'a> SpecNextChunk<N, T> for crate::slice::Iter<'a, T> {
+                        fn spec_next_chunk(&mut self) -> Result<[T; N], array::iter::IntoIter<T, N>> {
+                            let mut raw_array = [const { MaybeUninit::uninit() }; N];
+                            let len = self.len();
+                            unsafe {
+                                ptr::copy_nonoverlapping(self.as_ref().as_ptr(), raw_array.as_mut_ptr() as *mut T, len);
+                                let _ = self.advance_by(len);
+                                Err(array::iter::IntoIter::new_unchecked(raw_array, 0..len))
+                            }
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val collectKt = renderCore(8, "iter.traits.collect")
+        assertContains(collectKt, "public override fun <IntoIter, I1 : IntoIterator<List<Any?>, IntoIter>> extend(iter1: I1)")
+        assertContains(collectKt, "this@extend.extend<IntoIter, A, B, C, D, E, F, G, H, I, ExA, ExB, ExC, ExD, ExE, ExF, ExG, ExH, ExI, I1>(iter1)")
+
+        val mapKt = renderCore(10, "iter.adapters.map")
+        assertContains(mapKt, "public class MapDoubleEndedIteratorAdapter<Item, B, I : DoubleEndedIterator<I, Item>>(")
+        assertContains(mapKt, "public override fun nextBack(): B? = this.value.nextBack()")
+        assertContains(mapKt, ").asDoubleEndedIterator(): MapDoubleEndedIteratorAdapter<Item, B, I>")
+
+        val flattenKt = renderCore(11, "iter.adapters.flatten")
+        assertContains(flattenKt, "import $coreNs.iter.adapters.map.asIterator")
+        assertContains(flattenKt, "import $coreNs.iter.adapters.map.asDoubleEndedIterator")
+        assertContains(flattenKt, "import $coreNs.iter.adapters.map.asInner")
+        assertContains(flattenKt, "FlattenCompat.new<_, _, IntoIter>(iter.map(f).asIterator()).let")
+        assertContains(flattenKt, "Fuse(recv1.iter.iter?.asIterator())")
+        assertContains(flattenKt, "Fuse(recv3.iter.iter?.asDoubleEndedIterator())")
+        assertContains(flattenKt, "object : SourceIter<Source>, TrustedFused { public override fun asInner(): Source = ")
+
+        val copiedKt = renderCore(12, "iter.adapters.copied")
+        assertContains(copiedKt, "this.toList().asPtr()")
+        assertContains(copiedKt, "repeat(minOf(len, this.size)) { this.removeFirst() }")
+        assertContains(copiedKt, "IntoIter.newUnchecked(rawArray.toMutableList(),")
+    }
 }

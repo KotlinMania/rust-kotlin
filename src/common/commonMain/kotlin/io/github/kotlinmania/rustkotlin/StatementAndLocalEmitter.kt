@@ -2415,9 +2415,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             emptyMap()
         }
+    val unwrappedPat = unwrapTransparentPat(pat)
+    val isWildOrUnusedUnderscore =
+        unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
     val prevClosureInferredParamTys = currentClosureInferredParamTypes
     if (inferredLocalClosureParamTys.isNotEmpty()) {
         currentClosureInferredParamTypes = inferredLocalClosureParamTys
+    }
+    val prevDirectStmtForWild = currentDirectStmtExpr
+    if (isWildOrUnusedUnderscore && diverge == null && explicitLocalAnnotation == null) {
+        currentDirectStmtExpr = initExpr
     }
     var rhs =
         try {
@@ -2425,6 +2432,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderTypedNumericInitializer(initExpr, localNumKind, indent, selfTypeName)
             }
         } finally {
+            currentDirectStmtExpr = prevDirectStmtForWild
             currentClosureInferredParamTypes = prevClosureInferredParamTys
         }
     if (explicitLocalAnnotation != null) {
@@ -2440,9 +2448,6 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }
     }
-    val unwrappedPat = unwrapTransparentPat(pat)
-    val isWildOrUnusedUnderscore =
-        unwrappedPat is Pat.Wild || (headerContext.isBatchCrateOutput && isUnusedUnderscoreIdentLocalPat(pat, remainingStmts))
     if (isWildOrUnusedUnderscore && diverge == null && explicitLocalAnnotation != null &&
         explicitLocalAnnotation !in setOf("Unit", "Any", "Any?", "*") &&
         '*' !in explicitLocalAnnotation

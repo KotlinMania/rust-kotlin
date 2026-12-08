@@ -2540,11 +2540,10 @@ private class ExprTypeInferenceEngine(
                 if (pointee != null) {
                     if (pointee.endsWith("?")) pointee else "$pointee?"
                 } else {
-                    lazyRecvType
-                        ?.removeSuffix("?")
-                        ?.trim()
-                        ?.asKotlinRenderedType()
+                    val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+                    parsedRecv
                         ?.singleArgOf("AsRef", "AsMut")
+                        ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
                         ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
                 }
             }

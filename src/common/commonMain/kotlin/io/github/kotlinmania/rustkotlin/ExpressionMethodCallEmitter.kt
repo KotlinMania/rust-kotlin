@@ -2846,6 +2846,16 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 return "ArrayDeque(($receiver).map(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}))"
             }
         }
+        val isArrayDequeRecv =
+            ctx.isDequeIterReceiver ||
+                ctx.inferredRecvTy?.startsWith("ArrayDeque<") == true ||
+                (receiver == "this" && ctx.selfTypeName?.startsWith("ArrayDeque<") == true)
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "advance_by" && args.size == 1 && emitter.currentDirectStmtExpr === ctx.expr) {
+            return "repeat(minOf(${args[0]}, ${ctx.recvAtom}.size)) { ${ctx.recvAtom}.removeFirst() }"
+        }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
+            return "${ctx.recvAtom}.toList()"
+        }
         return null
     }
 }
@@ -4299,45 +4309,32 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                     ti.sig.cleanFnName() == rawMethod
                             } == true
                     val specializedWrapperIterAdapterCall: String? =
-                        if (recvTrimmed == "this" &&
-                            emitter.currentStandaloneImplSelfSynType != null &&
-                            selfTypeName != null
-                        ) {
-                            val parsedSelf = selfTypeName.removeSuffix("?").trim().asKotlinRenderedType()
-                            val wrapperSimple = parsedSelf?.simpleName
-                            val innerArg = parsedSelf?.typeArgs?.singleOrNull()?.trim()
-                            val innerSimple = innerArg?.headKotlinTypePath()?.simpleKotlinTypeName()
-                            val wrapperStruct =
-                                wrapperSimple?.takeIf { innerSimple != null && innerSimple !in emitter.activeTypeParamNames }?.let {
-                                    emitter.file.findStructByKotlinName(it)
+                        run {
+                            val effectiveRecvTy =
+                                if (recvTrimmed == "this" && emitter.currentStandaloneImplSelfSynType != null) {
+                                    selfTypeName?.removeSuffix("?")?.trim()
+                                } else {
+                                    inferredRecvTy?.removeSuffix("?")?.trim()
                                 }
-                            val wrapperTp =
-                                wrapperStruct?.generics?.kotlinTypeParamNames()?.singleOrNull()
+                            val parsedRecv = effectiveRecvTy?.asKotlinRenderedType()
+                            val wrapperSimple = parsedRecv?.simpleName
+                            val wrapperStruct =
+                                wrapperSimple?.let { emitter.file.findStructByKotlinName(it) }
+                            val wrapperTps = wrapperStruct?.generics?.kotlinTypeParamNames().orEmpty()
                             val namedFields =
                                 (wrapperStruct?.fields as? Fields.Named)
                                     ?.fields
                                     ?.named
                                     ?.toList()
                                     .orEmpty()
-                            val iterFieldNames =
-                                if (wrapperTp != null) {
-                                    namedFields
-                                        .filter { f ->
-                                            singleUnqualifiedPathIdent(unwrapSynType(f.ty))?.let(::rustTypeIdentToKotlin) == wrapperTp
-                                        }.map { rustFieldIdentToKotlin(it.ident.toString()) }
-                                } else {
-                                    emptyList()
-                                }
-                            val innerParsed = innerArg?.asKotlinRenderedType()
-                            val innerHasPrimitiveTypeArg =
-                                innerParsed?.typeArgs.orEmpty().any { ta ->
-                                    val cleanTa = ta.trim().removeSuffix("?")
-                                    emitter.resolveNumericKind(cleanTa) != null || cleanTa in setOf("Boolean", "Char")
-                                }
-                            val hasGenericIterImplForMethod =
-                                wrapperSimple != null &&
-                                    wrapperStruct != null &&
-                                    emitter.file.items.any { itItem ->
+                            if (wrapperSimple != null &&
+                                wrapperStruct != null &&
+                                wrapperTps.isNotEmpty() &&
+                                parsedRecv.typeArgs.size == wrapperTps.size &&
+                                namedFields.isNotEmpty()
+                            ) {
+                                val matchingImpl =
+                                    emitter.file.items.firstOrNull { itItem ->
                                         itItem is Item.Impl &&
                                             !itemHasDocOnlyCfg(itItem) &&
                                             itItem.traitPath != null &&
@@ -4347,34 +4344,211 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                                 wrapperStruct.generics,
                                                 emitter::isImplicitStdlibSupertraitPath,
                                             ) &&
-                                            itItem.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.hasSelfReceiver() && m.sig.cleanFnName() == rawMethod }
+                                            itItem.items.any { m ->
+                                                m is ImplItem.Fn &&
+                                                    !implItemHasDocOnlyCfg(m) &&
+                                                    m.sig.hasSelfReceiver() &&
+                                                    m.sig.cleanFnName() == rawMethod
+                                            }
+                                    } as? Item.Impl
+                                if (matchingImpl != null) {
+                                    val candidateAdapters =
+                                        wrapperTps.indices.mapNotNull { tpIdx ->
+                                            val wrapperTp = wrapperTps[tpIdx]
+                                            val innerArg = parsedRecv.typeArgs[tpIdx].trim()
+                                            val innerSimple = innerArg.headKotlinTypePath().simpleKotlinTypeName()
+                                            if (innerSimple.isEmpty() || innerSimple in emitter.activeTypeParamNames) return@mapNotNull null
+                                            val innerParsed = innerArg.asKotlinRenderedType()
+                                            val innerHasPrimitiveTypeArg =
+                                                innerParsed?.typeArgs.orEmpty().any { ta ->
+                                                    val cleanTa = ta.trim().removeSuffix("?")
+                                                    emitter.resolveNumericKind(cleanTa) != null || cleanTa in setOf("Boolean", "Char")
+                                                }
+                                            if (innerHasPrimitiveTypeArg) return@mapNotNull null
+                                            val tpBounds =
+                                                emitter
+                                                    .collectBoundsForNamedGenericParam(matchingImpl.generics, wrapperTp)
+                                                    .filterIsInstance<TypeParamBound.Trait>()
+                                                    .filter { it.maybe == null }
+                                                    .mapNotNull { it.path.lastKotlinTypeName() }
+                                            val adapterMethod =
+                                                when {
+                                                    "DoubleEndedIterator" in tpBounds ->
+                                                        emitter.resolveConditionalTraitAdapterMethod(innerSimple, "DoubleEndedIterator")
+                                                    "Iterator" in tpBounds ->
+                                                        emitter.resolveConditionalTraitAdapterMethod(innerSimple, "Iterator")
+                                                    else -> null
+                                                } ?: return@mapNotNull null
+                                            Triple(wrapperTp, adapterMethod, innerSimple)
+                                        }
+                                    val chosen = candidateAdapters.singleOrNull()
+                                    if (chosen != null) {
+                                        val (wrapperTp, adapterMethod, _) = chosen
+                                        val fieldKinds =
+                                            namedFields.map { f ->
+                                                val fKt = rustFieldIdentToKotlin(f.ident.toString())
+                                                val uTy = unwrapSynType(f.ty)
+                                                val directTp = singleUnqualifiedPathIdent(uTy)?.let(::rustTypeIdentToKotlin)
+                                                if (directTp == wrapperTp) {
+                                                    Triple(fKt, "", "")
+                                                } else {
+                                                    val pSeg = (uTy as? SynType.Path)?.path?.segments?.last()
+                                                    val wrapSimple = pSeg?.cleanIdent()?.let(::rustTypeIdentToKotlin)
+                                                    val wrapArg =
+                                                        (pSeg?.arguments as? PathArguments.AngleBracketed)
+                                                            ?.args
+                                                            ?.toList()
+                                                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                                                            ?.singleOrNull()
+                                                            ?.type
+                                                            ?.let(::unwrapSynType)
+                                                            ?.let(::singleUnqualifiedPathIdent)
+                                                            ?.let(::rustTypeIdentToKotlin)
+                                                    val wrapInnerField =
+                                                        if (wrapSimple != null && wrapArg == wrapperTp) {
+                                                            emitter.resolveSingleNullableWrapperField(wrapSimple)
+                                                        } else {
+                                                            null
+                                                        }
+                                                    if (wrapSimple != null && wrapInnerField != null) {
+                                                        Triple(fKt, wrapSimple, wrapInnerField)
+                                                    } else {
+                                                        Triple(fKt, null, null)
+                                                    }
+                                                }
+                                            }
+                                        val adaptedFields = fieldKinds.filter { it.second != null }
+                                        if (adaptedFields.size == 1) {
+                                            val isThisRecv = recvTrimmed == "this"
+                                            val recvBinding = if (isThisRecv) "this" else "recv${emitter.closureLabelCounter++}"
+                                            val tmpName = "adapted${emitter.closureLabelCounter++}"
+                                            val ctorArgs =
+                                                fieldKinds.joinToString(", ") { (fKt, wrapSimple, wrapField) ->
+                                                    when {
+                                                        wrapSimple == null -> "$recvBinding.$fKt"
+                                                        wrapSimple.isEmpty() -> "$recvBinding.$fKt.$adapterMethod()"
+                                                        else -> "$wrapSimple($recvBinding.$fKt.$wrapField?.$adapterMethod())"
+                                                    }
+                                                }
+                                            val writebacks =
+                                                fieldKinds.mapNotNull { (fKt, wrapSimple, wrapField) ->
+                                                    when {
+                                                        wrapSimple == null -> "$recvBinding.$fKt = $tmpName.$fKt"
+                                                        wrapSimple.isEmpty() -> null
+                                                        else -> "$recvBinding.$fKt.$wrapField = $tmpName.$fKt.$wrapField?.value"
+                                                    }
+                                                }
+                                            if (isThisRecv && writebacks.isEmpty()) {
+                                                "$wrapperSimple($ctorArgs).$method$effectiveTypeArgs($args)"
+                                            } else {
+                                                val recvPrefix = if (isThisRecv) "" else "val $recvBinding = $receiver; "
+                                                val wbStr = writebacks.joinToString("; ")
+                                                if (wbStr.isEmpty()) {
+                                                    "run { ${recvPrefix}val $tmpName = $wrapperSimple($ctorArgs); $tmpName.$method$effectiveTypeArgs($args) }"
+                                                } else {
+                                                    "run { ${recvPrefix}val $tmpName = $wrapperSimple($ctorArgs); try { $tmpName.$method$effectiveTypeArgs($args) } finally { $wbStr } }"
+                                                }
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        null
                                     }
-                            if (wrapperSimple != null &&
-                                innerSimple != null &&
-                                !innerHasPrimitiveTypeArg &&
-                                iterFieldNames.size == 1 &&
-                                hasGenericIterImplForMethod &&
-                                emitter.resolveConditionalTraitAdapterMethod(innerSimple, "Iterator") == "asIterator"
-                            ) {
-                                val iterField = iterFieldNames.single()
-                                val allFieldNames = namedFields.map { rustFieldIdentToKotlin(it.ident.toString()) }
-                                val otherFields = allFieldNames.filter { it != iterField }
-                                val tmpName = "adapted${emitter.closureLabelCounter++}"
-                                val ctorArgs =
-                                    allFieldNames.joinToString(", ") { fn ->
-                                        if (fn == iterField) "this.$fn.asIterator()" else "this.$fn"
-                                    }
-                                if (otherFields.isEmpty()) {
-                                    "$wrapperSimple($ctorArgs).$method$effectiveTypeArgs($args)"
                                 } else {
-                                    val writebacks = otherFields.joinToString("; ") { fn -> "this.$fn = $tmpName.$fn" }
-                                    "run { val $tmpName = $wrapperSimple($ctorArgs); try { $tmpName.$method$effectiveTypeArgs($args) } finally { $writebacks } }"
+                                    null
+                                }
+                            } else if (wrapperSimple != null &&
+                                parsedRecv.typeArgs.size == 1 &&
+                                args.isEmpty() &&
+                                effectiveTypeArgs.isEmpty()
+                            ) {
+                                val wrapField = emitter.resolveSingleNullableWrapperField(wrapperSimple)
+                                val innerArg = parsedRecv.typeArgs[0].trim()
+                                val innerSimple = innerArg.headKotlinTypePath().simpleKotlinTypeName()
+                                val crateMethod =
+                                    if (wrapField != null && innerSimple.isNotEmpty() && innerSimple !in emitter.activeTypeParamNames) {
+                                        CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, wrapperSimple, rawMethod)
+                                            ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, wrapperSimple, method)
+                                    } else {
+                                        null
+                                    }
+                                if (wrapField != null &&
+                                    crateMethod != null &&
+                                    "$innerSimple.$method" in emitter.headerContext.crateCompanionExtensionSubpackages
+                                ) {
+                                    val (_, _, implGen) = crateMethod
+                                    val implTp = implGen.kotlinTypeParamNames().singleOrNull()
+                                    val bounds =
+                                        implTp
+                                            ?.let { emitter.collectBoundsForNamedGenericParam(implGen, it) }
+                                            .orEmpty()
+                                            .filterIsInstance<TypeParamBound.Trait>()
+                                            .filter { it.maybe == null }
+                                    val nonMarkerTraits = mutableListOf<Pair<String, Item.Trait>>()
+                                    val markerTraitNames = mutableListOf<String>()
+                                    var allBoundsSupported = bounds.isNotEmpty()
+                                    for (b in bounds) {
+                                        val tKt = b.path.lastKotlinTypeName()
+                                        val tDecl = tKt?.let { emitter.lookupDeclaredTraitAst(it, b.path) }
+                                        if (tKt == null || tDecl == null) {
+                                            allBoundsSupported = false
+                                            break
+                                        }
+                                        val reqFns =
+                                            tDecl.items
+                                                .filterIsInstance<TraitItem.Fn>()
+                                                .filter { !traitItemHasDocOnlyCfg(it) && it.default == null }
+                                        val reqConsts =
+                                            tDecl.items
+                                                .filterIsInstance<TraitItem.Const>()
+                                                .filter { !traitItemHasDocOnlyCfg(it) && it.default == null }
+                                        if (reqFns.isEmpty() && reqConsts.isEmpty() && tDecl.generics.params.isEmpty()) {
+                                            markerTraitNames += tKt
+                                        } else if (reqFns.size == 1 &&
+                                            reqConsts.isEmpty() &&
+                                            reqFns[0].sig.hasSelfReceiver() &&
+                                            reqFns[0].sig.inputs.size == 1 &&
+                                            reqFns[0].sig.cleanFnName() == rawMethod
+                                        ) {
+                                            nonMarkerTraits += tKt to tDecl
+                                        } else {
+                                            allBoundsSupported = false
+                                            break
+                                        }
+                                    }
+                                    val retTy = emitter.currentEnclosingReturnRenderedType?.trim()?.takeIf { it.isNotEmpty() }
+                                    if (allBoundsSupported && nonMarkerTraits.size == 1 && retTy != null) {
+                                        val (mainTraitKt, mainTraitDecl) = nonMarkerTraits[0]
+                                        val assocCount =
+                                            mainTraitDecl.items
+                                                .filterIsInstance<TraitItem.AssocType>()
+                                                .count { !traitItemHasDocOnlyCfg(it) && it.default == null }
+                                        val mainTraitType =
+                                            if (assocCount == 1 && mainTraitDecl.generics.params.isEmpty()) {
+                                                "$mainTraitKt<$retTy>"
+                                            } else if (assocCount == 0 && mainTraitDecl.generics.params.isEmpty()) {
+                                                mainTraitKt
+                                            } else {
+                                                null
+                                            }
+                                        if (mainTraitType != null) {
+                                            emitter.registerCompanionExtensionImportIfNeeded("$innerSimple.$method", overloadable = true)
+                                            val superList = (listOf(mainTraitType) + markerTraitNames).joinToString(", ")
+                                            val itemVar = "adaptedItem${emitter.closureLabelCounter++}"
+                                            "$wrapperSimple($recvAtom.$wrapField?.let { $itemVar -> object : $superList { public override fun $method(): $retTy = $itemVar.$method() } }).$method()"
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                } else {
+                                    null
                                 }
                             } else {
                                 null
                             }
-                        } else {
-                            null
                         }
                     val renderedCall =
                         if (isLocalGenericExtOnSelf) {

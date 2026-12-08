@@ -710,6 +710,7 @@ internal open class CrateTokenScanSink(
     val qualifiedAliasLeafTargets = linkedMapOf<String, Pair<String, String>>()
     val fnTypeSpecs = linkedMapOf<String, RawFnTypeTokenSpec>()
     val structFieldTypes = linkedMapOf<String, String>()
+    val structFieldNames = linkedMapOf<String, List<String>>()
     val nullableStructFields = linkedSetOf<String>()
     val symbolSubpackages = linkedMapOf<String, MutableSet<String>>()
     val flattenedInlineModules = linkedMapOf<String, String>()
@@ -870,7 +871,6 @@ private class CrateAbiSessionScanner(
     private val blanketSelfAssocTraits = linkedSetOf<Pair<String, String>>()
     private val standaloneTraitImplSubpackages = linkedMapOf<Pair<String, String>, String>()
     private val standaloneTraitImplReceiverMethods = linkedSetOf<Triple<String, String, String>>()
-    private val structFieldNames = linkedMapOf<String, List<String>>()
     private val companionFnArities = linkedMapOf<String, MutableSet<Int>>()
     private val crateStandaloneTraitFnCandidates = linkedMapOf<String, MutableList<CrateStandaloneTraitFnSpec>>()
     private val methodResultErrorCandidates = linkedMapOf<Pair<String, String>, MutableList<List<String>>>()
@@ -2808,14 +2808,14 @@ private class CrateAbiSessionScanner(
                                     val traitKt = rustTypeIdentToKotlin(rawTrait)
                                     val ownerKeyForIter = if (curSubpkg.isEmpty()) cOwnerKt else "$curSubpkg.$cOwnerKt"
                                     val ownerInSameFile = ownersByScopedKey[ownerKeyForIter]?.fileIdx == fileIdx
-                                    if (traitKt == "Iterator" &&
+                                    if (traitKt in setOf("Iterator", "DoubleEndedIterator") &&
                                         ownerInSameFile &&
                                         unwrapSynType(item.selfType) !is SynType.Reference &&
                                         item.generics.params
                                             .toList()
                                             .none { it is GenericParam.ConstParam }
                                     ) {
-                                        recordCompanionExtensionSubpkg(cOwnerKt, "asIterator", curSubpkg, isInstanceMethod = true)
+                                        recordCompanionExtensionSubpkg(cOwnerKt, "as$traitKt", curSubpkg, isInstanceMethod = true)
                                     }
                                     val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
                                     val registersDefaultForwardersForLocalOwner =
