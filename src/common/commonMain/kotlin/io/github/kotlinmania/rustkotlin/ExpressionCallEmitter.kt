@@ -1643,10 +1643,25 @@ internal class CallLoweringContext(
                 return "this.$methodPart()"
             }
         }
-        if (renderedArgList.isEmpty() || '.' !in plainCalleeBase) return null
-        val ownerSimple = plainCalleeBase.substringBeforeLast('.').substringAfterLast('.').trim()
-        val methodPart = calleeShape.memberName + calleeShape.typeArgsSuffix
-        val methodBase = calleeShape.memberName
+        if (renderedArgList.isEmpty()) return null
+        val rawTwoSegTpOwner =
+            if ('.' !in plainCalleeBase) {
+                plainFuncPath
+                    ?.takeIf { it.qself == null && it.path.segments.size == 2 }
+                    ?.path
+                    ?.segments
+                    ?.toList()
+                    ?.firstOrNull()
+                    ?.cleanIdent()
+                    ?.let(::rustTypeIdentToKotlin)
+                    ?.takeIf { it in emitter.activeTypeParamNames }
+            } else {
+                null
+            }
+        if ('.' !in plainCalleeBase && rawTwoSegTpOwner == null) return null
+        val ownerSimple = rawTwoSegTpOwner ?: plainCalleeBase.substringBeforeLast('.').substringAfterLast('.').trim()
+        val methodPart = if (rawTwoSegTpOwner != null) calleeShape.basePath + calleeShape.typeArgsSuffix else calleeShape.memberName + calleeShape.typeArgsSuffix
+        val methodBase = if (rawTwoSegTpOwner != null) calleeShape.basePath else calleeShape.memberName
         val traitDecl = emitter.lookupDeclaredTraitAst(ownerSimple)
         val isUfcsTraitReceiverCall =
             when {
@@ -1655,7 +1670,7 @@ internal class CallLoweringContext(
                     val boundTraits = emitter.currentTypeParamTraitBounds[ownerSimple].orEmpty()
                     val traitHasReceiverMethod =
                         boundTraits.any { tName ->
-                            emitter.lookupDeclaredTraitAst(tName)?.let { traitDeclHasReceiverMethod(it, methodBase, renderedArgList.size) } == true
+                            traitDeclHasReceiverMethodTransitive(tName, methodBase, renderedArgList.size)
                         }
                     (traitHasReceiverMethod || methodBase in KNOWN_STD_UFCS_RECEIVER_METHODS) &&
                         emitter.currentTypeParamWitnessCalls.none {
@@ -1816,8 +1831,14 @@ internal class CallLoweringContext(
                     ?.map { it.type }
                     .orEmpty()
             val methodWitnessTarget =
-                recvOwnerSimple?.let { emitter.sameFileUniqueMethodWitnessTarget(it, rawMethodName) }
-                    ?: emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethodName)
+                if (ownerSimple in emitter.activeTypeParamNames) {
+                    emitter.currentTypeParamTraitBounds[ownerSimple].orEmpty().firstNotNullOfOrNull { tr ->
+                        emitter.crossFileTraitMethodWitnessTarget(tr, rawMethodName)
+                    }
+                } else {
+                    recvOwnerSimple?.let { emitter.sameFileUniqueMethodWitnessTarget(it, rawMethodName) }
+                        ?: emitter.sameFileUniqueMethodWitnessTarget(ownerSimple, rawMethodName)
+                }
             val restRenderedArgs = renderedArgList.drop(1)
             val forwardedWitnessArgs =
                 if (methodWitnessTarget != null) {
@@ -2197,6 +2218,40 @@ internal class CallLoweringContext(
                                 } else {
                                     ""
                                 }
+                            } else if (pathSegs.size >= 2) {
+                                val rawMethod = pathSegs.last().cleanIdent()
+                                val ownerRaw = pathSegs[pathSegs.size - 2].cleanIdent()
+                                val ownerKt = if (ownerRaw == "Self") selfTypeName?.simpleKotlinTypeName() else rustTypeIdentToKotlin(ownerRaw)
+                                val sameFileCompanion =
+                                    ownerKt
+                                        ?.let { emitter.sameFileUniqueImplMethod(it, rawMethod) }
+                                        ?.takeIf { !it.first.sig.hasSelfReceiver() && extractReturnSynType(it.first.sig.output) == null }
+                                if (sameFileCompanion != null) {
+                                    val allTps =
+                                        (
+                                            sameFileCompanion.second.params.toList() +
+                                                sameFileCompanion.first.sig.generics.params
+                                                    .toList()
+                                        ).filterIsInstance<GenericParam.TypeParam>()
+                                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                                            .distinct()
+                                    val paramText =
+                                        sameFileCompanion.first.sig.inputs
+                                            .toList()
+                                            .filterIsInstance<FnArg.Typed>()
+                                            .joinToString(" ") { emitter.renderType(it.patType.ty, ownerKt) }
+                                    val paramIdents = KotlinTokenWalker(paramText).collectFilteredIdentifiers().toSet()
+                                    if (allTps.isNotEmpty() &&
+                                        allTps.all { it in emitter.activeTypeParamNames } &&
+                                        allTps.any { it !in paramIdents }
+                                    ) {
+                                        "<${allTps.joinToString(", ")}>"
+                                    } else {
+                                        ""
+                                    }
+                                } else {
+                                    ""
+                                }
                             } else {
                                 ""
                             }
@@ -2536,9 +2591,12 @@ private val COMMON_UNINFERRED_EXTENSION_SKIP_NAMES =
         "peekable",
     )
 
-internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(methodPart: String) {
+internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
+    methodPart: String,
+    argCount: Int = -1,
+) {
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
-    if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES) return
+    if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES && !(methodPart == "push" && argCount >= 2)) return
     if (methodPart in importedSimpleNameToPkg) return
     if (inspector.declaredTopLevelFnRawNames.any { rustFunctionIdentToKotlin(it) == methodPart }) return
     val nsPrefix = currentNamespacePrefix() ?: return
@@ -3422,6 +3480,40 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
         if (ctx.nonUnitArgs.size != 1) return null
         val arg0 = ctx.nonUnitArgs[0]
         val cb = ctx.calleeBase
+        val argRenderedTy = emitter.inferExprRenderedType(arg0, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+        val primitiveFromTarget =
+            when (cb) {
+                "Byte.from" -> "Byte"
+                "Short.from" -> "Short"
+                "Int.from" -> "Int"
+                "Long.from" -> "Long"
+                "UByte.from" -> "UByte"
+                "UShort.from" -> "UShort"
+                "UInt.from" -> "UInt"
+                "ULong.from" -> "ULong"
+                "Float.from" -> "Float"
+                "Double.from" -> "Double"
+                else -> null
+            }
+        if (primitiveFromTarget != null) {
+            val argKind = emitter.inferExprNumericKind(arg0, ctx.selfTypeName) ?: argRenderedTy?.let(emitter::resolveNumericKind)
+            if (argKind != null || argRenderedTy == "Boolean") {
+                val rendered =
+                    if (argKind != null) {
+                        emitter.renderTypedNumericInitializer(arg0, argKind, ctx.indent, ctx.selfTypeName)
+                    } else {
+                        ctx.renderArg(0)
+                    }
+                val argAtom = if (emitter.isAtomicPostfixReceiver(arg0, rendered)) rendered else "($rendered)"
+                return if (argRenderedTy == "Boolean") {
+                    val oneLit = emitter.convertNumericReceiver("1", primitiveFromTarget, NumericKind.I32)
+                    val zeroLit = emitter.convertNumericReceiver("0", primitiveFromTarget, NumericKind.I32)
+                    "(if ($rendered) $oneLit else $zeroLit)"
+                } else {
+                    emitter.convertNumericReceiver(argAtom, primitiveFromTarget, argKind)
+                }
+            }
+        }
         if (!emitter.headerContext.scalarChar) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
             if ("Char" !in emitter.inspector.declaredTypeNames &&
@@ -3464,7 +3556,6 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
                 }
             }
         }
-        val argRenderedTy = emitter.inferExprRenderedType(arg0, ctx.selfTypeName)?.removeSuffix("?")?.trim()
         if (cb == "UInt.from" &&
             (argRenderedTy?.let(emitter::isRuntimeRustCharType) == true || (emitter.unwrapParenOrGroupExpr(arg0) as? Expr.Lit)?.lit is Lit.Char)
         ) {

@@ -1176,7 +1176,13 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
         } else {
             if (local == null) {
                 val temporaryType = sourceInitializerType(place)
-                val expectedMutRefPointee = mutableReferencePointeeType(currentExpectedParseTargetType)
+                val expectedMutRefPointee =
+                    mutableReferencePointeeType(currentExpectedParseTargetType)
+                        ?: if (currentDirectTailReturnExpr === expr) {
+                            mutableReferencePointeeType(currentEnclosingReturnRenderedType)
+                        } else {
+                            null
+                        }
                 val layout =
                     when {
                         temporaryType != null && shouldUseAddressBackedMutableReference(temporaryType, selfTypeName) ->

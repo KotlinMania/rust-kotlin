@@ -1000,8 +1000,8 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(iterKt, "branchRFn: (R) -> ControlFlow<Residual, C>")
         assertContains(iterKt, "ControlFlow.Break(fromOutputRFn(acc))")
-        assertContains(iterKt, "ControlFlow.fromOutput(wArg0)")
-        assertContains(iterKt, "ControlFlow.fromResidual(wArg0)")
+        assertContains(iterKt, "ControlFlow.fromOutput<R, Acc>(wArg0)")
+        assertContains(iterKt, "ControlFlow.fromResidual<R, Acc>(wArg0)")
         assertContains(iterKt, ".intoTry(fromOutputRFn)")
         assertFalse(iterKt.contains("this.iter.tryFold(init, check(flag, p, fold, branchRFn, fromOutputRFn, fromResidualRFn), { wArg0 -> wArg0.branch() }"), iterKt)
         assertContains(iterKt, "): IntersperseWith<I, () -> Item, Item>")
@@ -1099,7 +1099,7 @@ class BTreeBatchTranslationTest {
                     portLintDirective = "none",
                 ),
             ).text
-        assertContains(mapWhileKt, "{ wArg0 -> ControlFlow.fromOutput(wArg0) }, { wArg0 -> ControlFlow.fromResidual(wArg0) }).intoTry(fromOutputRFn)")
+        assertContains(mapWhileKt, "ControlFlow.fromOutput<R, Acc>(wArg0) }, { wArg0: ControlFlow<R, Nothing> -> ControlFlow.fromResidual<R, Acc>(wArg0) }).intoTry(fromOutputRFn)")
         assertFalse(mapWhileKt.contains("wArg0.branch()"), mapWhileKt)
 
         val setAndSplitRs =
@@ -1264,5 +1264,110 @@ class BTreeBatchTranslationTest {
         assertContains(navKt, "isSetValVFn: () -> Boolean")
         assertContains(navKt, "okVal[0] as Int")
         assertContains(navKt, "okVal[4] as Long")
+    }
+
+    @Test
+    fun wave10CoreIterBranchCopyByRefSizedAndBTreeNodeLenMutNavigateLoopLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val markerRs =
+            """
+            pub trait Clone { fn clone(&self) -> Self; }
+            pub trait Copy: Clone {}
+            """.trimIndent()
+        val copiedRs =
+            """
+            use super::marker::Copy;
+            pub fn copy_fold<T: Copy, Acc>(mut f: impl FnMut(Acc, T) -> Acc) -> impl FnMut(Acc, T) -> Acc {
+                move |acc, elt| f(acc, elt)
+            }
+            """.trimIndent()
+        val byRefRs =
+            """
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+            }
+            pub struct ByRefSized<'a, I>(pub &'a mut I);
+            impl<I: Iterator> Iterator for ByRefSized<'_, I> {
+                type Item = I::Item;
+                fn next(&mut self) -> Option<Self::Item> {
+                    I::next(self.0)
+                }
+            }
+            """.trimIndent()
+        val coreMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("marker.rs" to markerRs, "copied.rs" to copiedRs, "by_ref_sized.rs" to byRefRs),
+                splitModuleRoots = true,
+            )
+        val coreHeader =
+            FileHeaderContext(
+                packageName = "$coreNs.copied",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = coreNs,
+                crateNamespaces = mapOf("core" to coreNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(coreMeta)
+        val copiedKt = renderSingleKotlinFile(copiedRs, coreHeader).text
+        assertContains(copiedKt, "T : Copy")
+        assertFalse(copiedKt.contains("Copy<"), copiedKt)
+
+        val byRefKt = renderSingleKotlinFile(byRefRs, coreHeader.copy(packageName = "$coreNs.byrefsized")).text
+        assertContains(byRefKt, "this.value.next()")
+        assertFalse(byRefKt.contains("nextIFn"), byRefKt)
+
+        val btreeNodeRs =
+            """
+            use alloc::boxed::Box;
+            pub trait Allocator {}
+            pub struct Mut;
+            pub struct Leaf;
+            pub struct Edge;
+            pub struct LeafNode<K, V> { pub len: u16, pub k: K, pub v: V }
+            impl<K, V> LeafNode<K, V> {
+                pub unsafe fn init(this: *mut Self) {
+                    unsafe { (&raw mut (*this).len).write(0); }
+                }
+                pub fn new<A: Allocator>(alloc: A) -> Box<Self, A> {
+                    let mut leaf = Box::new_uninit_in(alloc);
+                    unsafe {
+                        LeafNode::init(leaf.as_mut_ptr());
+                        leaf.assume_init()
+                    }
+                }
+            }
+            pub struct NodeRef<B, K, V, T> { pub leaf: LeafNode<K, V>, _m: core::marker::PhantomData<(B, T)> }
+            impl<K, V, T> NodeRef<Mut, K, V, T> {
+                pub fn len_mut(&mut self) -> &mut u16 { &mut self.leaf.len }
+            }
+            pub struct Handle<Node, Type> { pub node: Node, pub idx: usize, _m: core::marker::PhantomData<Type> }
+            impl<K, V> Handle<NodeRef<Mut, K, V, Leaf>, Edge> {
+                pub fn set_len(&mut self, n: u16) -> usize {
+                    *self.node.len_mut() = n;
+                    usize::from(n)
+                }
+            }
+            pub fn diverging_ok_loop(r: Result<i32, i32>) -> i32 {
+                match r {
+                    Ok(v) => {
+                        loop {
+                            return v;
+                        }
+                    }
+                    Err(e) => e,
+                }
+            }
+            """.trimIndent()
+        val nodeKt =
+            renderSingleKotlinFile(
+                btreeNodeRs,
+                header.copy(crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs)),
+            ).text
+        assertContains(nodeKt, "LeafNode.init<K, V>(Box.asMutPtr(leaf))")
+        assertContains(nodeKt, "(this.node.lenMut()).set(n)")
+        assertContains(nodeKt, "n.toInt()")
+        assertContains(nodeKt, "error(\"unreachable\")")
     }
 }

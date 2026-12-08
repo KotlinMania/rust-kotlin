@@ -426,7 +426,7 @@ internal fun closeTraitSupertraitMetadata(
         selfClosedChanged = false
         for ((ktTrait, superNames) in traitSupertraits) {
             val simpleTrait = ktTrait.substringAfterLast('.')
-            if (simpleTrait in selfParameterizedTraits) continue
+            if (simpleTrait == "Copy" || simpleTrait in selfParameterizedTraits) continue
             if (superNames.any { !skipImplicitSupertrait(it) && (it in selfParameterizedTraits || it in KNOWN_SELF_PARAMETERIZED_TRAITS) }) {
                 selfParameterizedTraits += simpleTrait
                 selfClosedChanged = true

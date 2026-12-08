@@ -325,6 +325,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     baseRenderedTy
                         ?.removeSuffix("?")
                         ?.trim()
+                        ?.asKotlinRenderedType()
+                        ?.simpleName == "Box" &&
+                        "Box" !in inspector.declaredTypeNames -> "($base).derefMut()"
+                    baseRenderedTy
+                        ?.removeSuffix("?")
+                        ?.trim()
                         ?.headKotlinTypePath()
                         ?.let {
                             it in STDLIB_SINGLE_ARG_DEREF_GUARDS &&

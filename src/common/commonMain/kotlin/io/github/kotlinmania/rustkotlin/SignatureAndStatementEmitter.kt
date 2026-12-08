@@ -1540,7 +1540,40 @@ private class TypeParamWitnessAnalyzer(
 
     private fun isWitnessMemberIdent(actualTp: String, rawMember: String): Boolean {
         val first = rawMember.firstOrNull() ?: return false
-        if (first.isLowerCase() || first == '_') return true
+        if (first.isLowerCase() || first == '_') {
+            if (rawMember == "branch") return true
+            val tpBounds = boundsByTp[actualTp].orEmpty()
+            if (tpBounds.isNotEmpty()) {
+                val visited = hashSetOf<String>()
+                val queue = ArrayDeque<String>()
+                tpBounds.forEach(queue::addLast)
+                while (queue.isNotEmpty()) {
+                    val tr = queue.removeFirst()
+                    if (!visited.add(tr)) continue
+                    if (emitter.isNonNominalOnlyTrait(tr)) continue
+                    val decl = emitter.lookupDeclaredTraitAst(tr)
+                    val hasNominalReceiverMethod =
+                        decl?.items?.any { tItem ->
+                            tItem is TraitItem.Fn &&
+                                !traitItemHasDocOnlyCfg(tItem) &&
+                                tItem.sig.hasSelfReceiver() &&
+                                tItem.sig.cleanFnName() == rawMember
+                        } == true
+                    if (hasNominalReceiverMethod) return false
+                    decl?.supertraits?.toList()?.forEach { bound ->
+                        (bound as? TypeParamBound.Trait)
+                            ?.takeIf { it.maybe == null }
+                            ?.path
+                            ?.lastKotlinTypeName()
+                            ?.let(queue::addLast)
+                    }
+                    emitter.headerContext.crateTraitSupertraits[tr]
+                        .orEmpty()
+                        .forEach(queue::addLast)
+                }
+            }
+            return true
+        }
         return findTraitConstRenderedType(actualTp, rawMember) != null
     }
 
@@ -2829,13 +2862,45 @@ private class TypeParamWitnessAnalyzer(
             rawMethod == "clone" ||
                 traitSigPair?.second == true ||
                 transitiveWitnessSpecs[keyPair]?.isInstanceMethod == true
+        val blanketDefaultExpr =
+            if (rawMethod == "clone") {
+                "{ it }"
+            } else {
+                val arity =
+                    fnType
+                        .substringAfter('(')
+                        .substringBeforeLast(") ->")
+                        .trim()
+                        .let { if (it.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(it).size }
+                val blanketSpec =
+                    if (arity == 0 && !isInstMethod) {
+                        CrateFnAstRegistry
+                            .lookupBlanketTraitDefaultFns(emitter.headerContext.crateFnAstRegistryKey, ktMethod, 0)
+                            .singleOrNull()
+                    } else {
+                        null
+                    }
+                if (blanketSpec != null) {
+                    val nsPrefix = emitter.currentNamespacePrefix()
+                    val fnRef =
+                        if (nsPrefix != null && blanketSpec.sourceSubpkg != emitter.currentSubpackageString()) {
+                            val pkg = if (blanketSpec.sourceSubpkg.isNullOrEmpty()) nsPrefix else "$nsPrefix.${blanketSpec.sourceSubpkg}"
+                            emitter.bindOrQualifyResolvedCrossSymbol("$pkg.${blanketSpec.helperFnName}")
+                        } else {
+                            blanketSpec.helperFnName
+                        }
+                    "{ $fnRef<$actualTp>() }"
+                } else {
+                    null
+                }
+            }
         return TypeParamWitnessSpec(
             keyTp = keyPair.first,
             actualTp = actualTp,
             rawMethodName = rawMethod,
             paramName = "${ktMethod}${actualTp}Fn",
             kotlinFnType = fnType,
-            defaultExpr = if (rawMethod == "clone") "{ it }" else null,
+            defaultExpr = blanketDefaultExpr,
             isInstanceMethod = isInstMethod,
         )
     }
@@ -3947,12 +4012,14 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     .trim()
                             val arity = if (fnParamsStr.isEmpty()) 0 else KotlinTokenWalker.splitTopLevelCommaList(fnParamsStr).size
                             if (ws.isInstanceMethod && arity >= 1) {
-                                val traitPkg =
+                                val boundTraitNames =
                                     (
                                         collectBoundsForNamedGenericParam(calleeSig.generics, ws.actualTp, selfTypeName) +
                                             ownerGenerics?.let { collectBoundsForNamedGenericParam(it, ws.actualTp, selfTypeName) }.orEmpty()
                                     ).filterIsInstance<TypeParamBound.Trait>()
-                                        .firstNotNullOfOrNull { tb -> tb.path.lastKotlinTypeName()?.let(::resolveCrateSubpackageTargetPkg) }
+                                        .mapNotNull { tb -> tb.path.lastKotlinTypeName() }
+                                val traitPkg = boundTraitNames.firstNotNullOfOrNull(::resolveCrateSubpackageTargetPkg)
+                                val hasNonNominalBoundTrait = boundTraitNames.any(::isNonNominalOnlyTrait)
                                 val nullableKtMethod = "${ktMethod}Nullable"
                                 val hasNullableExt =
                                     isNullableTarget &&
@@ -3964,7 +4031,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                         )
                                 val effKtMethod = if (hasNullableExt) nullableKtMethod else ktMethod
                                 registerCompanionExtensionImportIfNeeded("$mappedKt.$effKtMethod")
-                                (resolveCrateSubpackageTargetPkg(effKtMethod) ?: traitPkg)?.let { pkg ->
+                                (resolveCrateSubpackageTargetPkg(effKtMethod) ?: traitPkg.takeIf { hasNonNominalBoundTrait })?.let { pkg ->
                                     registerCrateSubpackageSymbolImport(effKtMethod, pkg, qualifyOnCollision = false)
                                 }
                                 val isSynthesizedSamTarget = mappedKt in synthesizedSamDeclarations || targetArgSyn?.let(::unwrapSynType) is SynType.FnPtr
@@ -4075,6 +4142,22 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                 } else {
                                     registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")
                                     "{ $mappedKt.$ktMethod() }"
+                                }
+                            } else if (mappedKt == "ControlFlow" && ws.rawMethodName in setOf("from_output", "from_residual") && arity == 1) {
+                                val cfBreak = expectedReturnRenderedType?.removeSuffix("?")?.trim()?.takeIf { it in activeTypeParamNames }
+                                val cfCont =
+                                    rawCallArgs
+                                        .firstOrNull()
+                                        ?.let { inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+                                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                                if (cfBreak != null && cfCont != null) {
+                                    if (ws.rawMethodName == "from_output") {
+                                        "{ wArg0: $cfCont -> ControlFlow.fromOutput<$cfBreak, $cfCont>(wArg0) }"
+                                    } else {
+                                        "{ wArg0: ControlFlow<$cfBreak, Nothing> -> ControlFlow.fromResidual<$cfBreak, $cfCont>(wArg0) }"
+                                    }
+                                } else {
+                                    "{ wArg0 -> ControlFlow.$ktMethod(wArg0) }"
                                 }
                             } else {
                                 registerCompanionExtensionImportIfNeeded("$mappedKt.$ktMethod")

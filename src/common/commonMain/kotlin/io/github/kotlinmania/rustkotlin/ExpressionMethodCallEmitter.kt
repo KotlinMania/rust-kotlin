@@ -752,11 +752,11 @@ private class MethodCallLoweringContext(
                         emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
                         emitter.scopedAbiKeysForRenderedType(resolvedOwner).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys }
                 if (!hasDirectMember) {
-                    emitter.registerUniqueCrateExtensionImportIfNeeded(method)
+                    emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size)
                 }
             }
         } else if (recvOwnerSimple == null && method.isNotEmpty()) {
-            emitter.registerUniqueCrateExtensionImportIfNeeded(method)
+            emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size)
         }
         val methodLookupKeys: List<String> =
             if (recvOwnerSimple != null && method.isNotEmpty()) {
@@ -951,7 +951,29 @@ private class MethodCallLoweringContext(
                                     if (argNumericKind != null) {
                                         emitter.renderTypedNumericInitializer(argExpr, argNumericKind, indent, selfTypeName)
                                     } else {
-                                        emitter.renderExpr(argExpr, indent, selfTypeName)
+                                        val rawRendered = emitter.renderExpr(argExpr, indent, selfTypeName)
+                                        val argInferredParsed =
+                                            if (concreteParseTarget != null &&
+                                                concreteParseTarget.simpleKotlinTypeName() != "Box" &&
+                                                "Box" !in emitter.inspector.declaredTypeNames
+                                            ) {
+                                                emitter
+                                                    .inferExprRenderedType(argExpr, selfTypeName)
+                                                    ?.removeSuffix("?")
+                                                    ?.trim()
+                                                    ?.asKotlinRenderedType()
+                                            } else {
+                                                null
+                                            }
+                                        if (argInferredParsed?.simpleName == "Box" &&
+                                            argInferredParsed.typeArgs.size == 2 &&
+                                            argInferredParsed.typeArgs[0].trim().simpleKotlinTypeName() == concreteParseTarget?.simpleKotlinTypeName()
+                                        ) {
+                                            val atom = if (emitter.isAtomicPostfixReceiver(argExpr, rawRendered)) rawRendered else "($rawRendered)"
+                                            "$atom.derefMut()"
+                                        } else {
+                                            rawRendered
+                                        }
                                     }
                                 } finally {
                                     emitter.currentExpectedParseTargetType = prevParseTarget

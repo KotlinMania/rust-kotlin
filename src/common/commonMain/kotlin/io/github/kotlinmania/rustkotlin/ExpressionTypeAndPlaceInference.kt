@@ -903,7 +903,37 @@ private class ExprTypeInferenceEngine(
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { return it }
                 }
-                inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt)?.let { return emitter.renderType(it, ownerKt) }
+                inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt)?.let { fieldSyn ->
+                    val rawRendered = emitter.renderType(fieldSyn, ownerKt)
+                    val parsedBase = baseTy.asKotlinRenderedType()
+                    val structDecl = emitter.file.findStructByKotlinName(ownerKt)
+                    val formalStructTps =
+                        structDecl
+                            ?.generics
+                            ?.params
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericParam.TypeParam>()
+                            .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                    if (parsedBase != null &&
+                        formalStructTps.isNotEmpty() &&
+                        parsedBase.typeArgs.size == formalStructTps.size
+                    ) {
+                        val subst =
+                            buildMap {
+                                for ((formal, actual) in formalStructTps.zip(parsedBase.typeArgs)) {
+                                    val cleanActual = actual.trim()
+                                    if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
+                                        put(formal, cleanActual)
+                                    }
+                                }
+                            }
+                        if (subst.isNotEmpty()) {
+                            return substituteTypeParamsLexical(rawRendered, subst)
+                        }
+                    }
+                    return rawRendered
+                }
                 lookupScopedCrateFieldType(baseTy, ownerKt, fieldKt)
                     ?: if (aliasedOwnerKt != null && aliasedOwnerKt != rawOwnerKt) {
                         lookupScopedCrateFieldType(aliasedOwnerKt, aliasedOwnerKt, fieldKt)
@@ -1709,6 +1739,12 @@ private class ExprTypeInferenceEngine(
             }
         }
         if (expr.args.isEmpty() && expr.turbofish == null) {
+            if (rawMethod == "ok") {
+                val resArgs = lazyRecvType?.let { emitter.resolveEnclosingResultTypeArguments(it) }
+                if (resArgs != null && resArgs.first.isNotEmpty() && resArgs.first != "*") {
+                    return if (resArgs.first.endsWith("?")) resArgs.first else "${resArgs.first}?"
+                }
+            }
             val recvParsed = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
             if (recvParsed?.simpleName == "Box" &&
                 recvParsed.typeArgs.isNotEmpty() &&
@@ -2127,6 +2163,20 @@ private class ExprTypeInferenceEngine(
                             .resolveDirectDerefTarget(recvRendered)
                             ?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName)?.trim() }
                     if (derefElem != null) return "ArrayDeque<$derefElem>"
+                }
+            }
+        }
+        val sameFileMethodSig =
+            lazyRecvType
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.simpleKotlinTypeName()
+                ?.let { owner -> emitter.sameFileUniqueImplMethod(owner, rawMethod)?.first?.sig }
+        if (sameFileMethodSig != null && sameFileMethodSig.hasSelfReceiver()) {
+            extractReturnSynType(sameFileMethodSig.output)?.let { retSyn ->
+                val unwrappedRet = unwrapSynType(retSyn) as? SynType.Path
+                if (unwrappedRet?.path?.lastCleanIdent() == "Option") {
+                    return emitter.renderType(retSyn, selfTypeName)
                 }
             }
         }

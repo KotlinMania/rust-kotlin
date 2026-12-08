@@ -45,6 +45,7 @@ internal fun KotlinJ2KEmitter.lookupDeclaredTraitAst(ktTrait: String, traitPath:
     )
 
 internal fun KotlinJ2KEmitter.isSelfParameterizedTraitName(ktTrait: String): Boolean {
+    if (ktTrait == "Copy") return false
     if (ktTrait in inspector.declaredTraitsByName) {
         return ktTrait in inspector.selfParameterizedTraits
     }
@@ -227,9 +228,19 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
             .orEmpty()
             .filterIsInstance<GenericArgument.TypeArg>()
             .map { renderType(it.type, selfType) }
+    val expectedFromTarget = resolveEnclosingResultTypeArguments(currentExpectedParseTargetType)
+    val expectedFromReturn = resolveEnclosingResultTypeArguments(currentEnclosingReturnRenderedType)
     val expected =
-        resolveEnclosingResultTypeArguments(currentExpectedParseTargetType)
-            ?: resolveEnclosingResultTypeArguments(currentEnclosingReturnRenderedType)
+        if (expectedFromTarget != null &&
+            expectedFromReturn != null &&
+            ('*' in expectedFromTarget.first || '*' in expectedFromTarget.second) &&
+            '*' !in expectedFromReturn.first &&
+            '*' !in expectedFromReturn.second
+        ) {
+            expectedFromReturn
+        } else {
+            expectedFromTarget ?: expectedFromReturn
+        }
     val typeArguments =
         when {
             explicit.size == 2 ->

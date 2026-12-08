@@ -3296,10 +3296,32 @@ internal fun KotlinJ2KEmitter.renderResultBranchBlock(
             val r = renderStmt(s, "$indent    ", selfTypeName, isTailReturn = false, localSignatures = localSigs)
             if (r.isNotBlank()) blockLines += r
         }
+        val lastStmtExpr = (bodyExpr.block.stmts.lastOrNull() as? Stmt.ExprStmt)?.expr?.let(::unwrapParenOrGroupExpr)
+        if (lastStmtExpr is Expr.Loop && !loopHasAnyOwnBreak(lastStmtExpr.body)) {
+            blockLines += "$indent    error(\"unreachable\")"
+        }
     } else {
         blockLines += "$indent    ${renderExpr(bodyExpr, "$indent    ", selfTypeName)}"
     }
     return if (blockLines.isEmpty()) "{}" else "{\n${blockLines.joinToString("\n")}\n$indent}"
+}
+
+private fun loopHasAnyOwnBreak(block: Block): Boolean {
+    var hasBreak = false
+    val visitor =
+        object : ScopedBlockAstVisitor(skipNestedClosures = true) {
+            override fun visitExprLoop(e: Expr.Loop) {}
+
+            override fun visitExprWhile(e: Expr.While) {}
+
+            override fun visitExprForLoop(e: Expr.ForLoop) {}
+
+            override fun visitExprBreak(e: Expr.Break) {
+                hasBreak = true
+            }
+        }
+    visitor.visitBlock(block)
+    return hasBreak
 }
 
 internal fun KotlinJ2KEmitter.expandOrArmsWithBindings(arms: List<Arm>): List<Arm> =
@@ -3977,6 +3999,14 @@ internal fun KotlinJ2KEmitter.resolveScrutineeRenderedType(
     if (dotIdx > 0) {
         val baseName = subjectText.substring(0, dotIdx)
         val memberName = subjectText.substring(dotIdx + 1)
+        if (memberName == "okValue()" || memberName == "errValue()") {
+            val baseType = resolveScrutineeRenderedType(baseName, selfTypeName, fallbackToSelf = false)
+            val resArgs = resolveEnclosingResultTypeArguments(baseType)
+            if (resArgs != null) {
+                val payload = if (memberName == "okValue()") resArgs.first else resArgs.second
+                if (payload.isNotEmpty() && payload != "*") return payload
+            }
+        }
         if (memberName == "value" || memberName == "unwrap()") {
             val unwrappedBase =
                 if (baseName.startsWith("(") && baseName.endsWith(")") && " as " in baseName) {
