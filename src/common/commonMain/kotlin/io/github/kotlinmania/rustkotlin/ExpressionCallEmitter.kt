@@ -456,6 +456,15 @@ internal class CallLoweringContext(
                         ?.value
             if (witness != null) return "$witness($fullArgs)"
         }
+        if (plainCalleeBase == "FromIterator.fromIter" || plainCalleeBase.endsWith(".FromIterator.fromIter")) {
+            val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
+            val witness =
+                retKey?.let { emitter.currentTypeParamWitnessCalls[it to "from_iter"] }
+                    ?: emitter.currentTypeParamWitnessCalls.entries
+                        .singleOrNull { it.key.second == "from_iter" }
+                        ?.value
+            if (witness != null) return "$witness($fullArgs)"
+        }
         if ((plainCalleeBase == "zip" || plainCalleeBase.endsWith(".zip")) &&
             explicitGenericArgs.isEmpty() &&
             nonUnitArgs.size == 2 &&

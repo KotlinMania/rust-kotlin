@@ -2593,7 +2593,7 @@ private class CrateAbiSessionScanner(
                                     bound != null &&
                                         bound in RUST_STD_IMPLICIT_SUPERTRAITS &&
                                         bound !in fileLocalOwners &&
-                                        bound !in declaredTraitSimpleNames
+                                        (rawTrait == null || bound !in declaredTraitSimpleNames)
                                 }
                             val attachesLocally =
                                 localOwnerGenerics != null && (!hasExtraImplBounds || hasAnyReceiverlessInherentFn)
@@ -2743,6 +2743,17 @@ private class CrateAbiSessionScanner(
                                 }
                                 if (rawTrait != null) {
                                     val traitKt = rustTypeIdentToKotlin(rawTrait)
+                                    val ownerKeyForIter = if (curSubpkg.isEmpty()) cOwnerKt else "$curSubpkg.$cOwnerKt"
+                                    val ownerInSameFile = ownersByScopedKey[ownerKeyForIter]?.fileIdx == fileIdx
+                                    if (traitKt == "Iterator" &&
+                                        ownerInSameFile &&
+                                        unwrapSynType(item.selfType) !is SynType.Reference &&
+                                        item.generics.params
+                                            .toList()
+                                            .none { it is GenericParam.ConstParam }
+                                    ) {
+                                        recordCompanionExtensionSubpkg(cOwnerKt, "asIterator", curSubpkg, isInstanceMethod = true)
+                                    }
                                     val traitDecl = declaredTraitAsts["$curSubpkg.$traitKt"] ?: declaredTraitAsts[traitKt]
                                     val registersDefaultForwardersForLocalOwner =
                                         traitDecl != null &&

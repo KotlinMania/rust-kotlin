@@ -2086,7 +2086,8 @@ private class TypeParamWitnessAnalyzer(
                             segs.size >= 2 &&
                             (
                                 (prevOwner == "Sum" && tailMethod == "sum") ||
-                                    (prevOwner == "Product" && tailMethod == "product")
+                                    (prevOwner == "Product" && tailMethod == "product") ||
+                                    (prevOwner == "FromIterator" && tailMethod == "from_iter")
                             )
                         ) {
                             val retTp =
@@ -2738,7 +2739,13 @@ private class TypeParamWitnessAnalyzer(
                     }
                     if (m in setOf("try_fold", "try_rfold", "spec_try_fold", "spec_try_rfold", "iter_try_fold", "iter_try_rfold") && argCount >= 2) {
                         val arg1Expr = e.args.toList().getOrNull(1)
-                        val arg1Ident = arg1Expr?.let { emitter.singlePlainPathCleanIdent(emitter.unwrapParenOrGroupExpr(it)) }
+                        val arg1Unwrapped =
+                            arg1Expr?.let { raw ->
+                                var cur = emitter.unwrapParenOrGroupExpr(raw)
+                                while (cur is Expr.Reference) cur = emitter.unwrapParenOrGroupExpr(cur.expr)
+                                cur
+                            }
+                        val arg1Ident = arg1Unwrapped?.let { emitter.singlePlainPathCleanIdent(it) }
                         val arg1Ty =
                             arg1Ident?.let { raw -> localRenderedTypes[rustValueIdentToKotlin(raw)] }
                                 ?: arg1Expr?.let { emitter.inferExprRenderedType(it, selfTypeName) }
@@ -3599,16 +3606,23 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                                     .map { it.first }
                                     .distinct()
                                     .singleOrNull()
-                        val boundSelfType = inferredTraitOwner ?: selfTypeName
+                        val boundSelfType = inferredTraitOwner ?: assocName
                         try {
                             for (b in item.bounds.toList()) {
                                 val rendered = renderTypeParamBound(b, boundSelfType) ?: continue
                                 val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
+                                val hasDanglingProjection =
+                                    '<' in rendered &&
+                                        KotlinTokenWalker.splitTopLevelCommaList(rendered.substringAfter('<').substringBeforeLast('>')).any { arg ->
+                                            val clean = arg.trim()
+                                            '.' in clean && clean.substringBefore('.') !in importedSimpleNameToPkg && !clean.startsWith("io.") && !clean.startsWith("kotlin.")
+                                        }
                                 if (rendered != "Any" &&
                                     rendered != assocName &&
                                     boundHeadSimple != assocName &&
                                     !rendered.contains("->") &&
                                     !rendered.startsWith("SimdElement") &&
+                                    !hasDanglingProjection &&
                                     rendered != inlineBound &&
                                     "$assocName : $rendered" !in existingWhereClause
                                 ) {

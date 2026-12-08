@@ -25,6 +25,7 @@ import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
+import io.github.kotlinmania.syn.TypeParamBound
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.parse2
 import io.github.kotlinmania.syn.token.PathSep
@@ -2586,9 +2587,34 @@ private class ExprPathResolutionEmitter(
                             ?.toList()
                             ?.count { it is FnArg.Typed }
                             ?.takeIf { it > 0 } ?: 1
+                    val firstArgExpectsImplIterator =
+                        topFn?.sig?.inputs?.toList()?.filterIsInstance<FnArg.Typed>()?.firstOrNull()?.patType?.ty?.let { rawTy ->
+                            var u = unwrapSynType(rawTy)
+                            while (u is SynType.Reference) u = unwrapSynType(u.elem)
+                            (u as? SynType.ImplTrait)?.bounds?.toList()?.any { b ->
+                                (b as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() == "Iterator"
+                            } == true
+                        } == true
+                    val wrapsFirstArgAsIterator =
+                        firstArgExpectsImplIterator &&
+                            selfTypeName != null &&
+                            emitter.resolveConditionalTraitAdapterMethod(
+                                selfTypeName.removeSurrounding("(", ")").headKotlinTypePath().simpleKotlinTypeName(),
+                                "Iterator",
+                            ) == "asIterator"
                     val lambdaParams = (0 until valueArity).map { idx -> if (valueArity == 1) "it" else "arg$idx" }
-                    val callArgs = (lambdaParams + constArgs).joinToString(", ")
-                    val paramDecl = if (valueArity == 1) "" else "${lambdaParams.joinToString(", ")} -> "
+                    val forwardedParams =
+                        lambdaParams.mapIndexed { idx, p ->
+                            if (idx == 0 && wrapsFirstArgAsIterator) "$p.asIterator()" else p
+                        }
+                    val callArgs = (forwardedParams + constArgs).joinToString(", ")
+                    val paramDecl =
+                        when {
+                            valueArity == 1 && wrapsFirstArgAsIterator ->
+                                "it: ${selfTypeName.removeSurrounding("(", ")")} -> "
+                            valueArity == 1 -> ""
+                            else -> "${lambdaParams.joinToString(", ")} -> "
+                        }
                     return "{ $paramDecl$boundHead$headTypeArgs($callArgs) }"
                 }
             }
@@ -2958,17 +2984,39 @@ private class ExprPathResolutionEmitter(
                         ?.toList()
                         ?.filterIsInstance<FnArg.Typed>()
                         .orEmpty()
+                val firstArgExpectsImplIterator =
+                    targetTopFn?.sig?.inputs?.toList()?.filterIsInstance<FnArg.Typed>()?.firstOrNull()?.patType?.ty?.let { rawTy ->
+                        var u = unwrapSynType(rawTy)
+                        while (u is SynType.Reference) u = unwrapSynType(u.elem)
+                        (u as? SynType.ImplTrait)?.bounds?.toList()?.any { b ->
+                            (b as? TypeParamBound.Trait)?.path?.lastKotlinTypeName() == "Iterator"
+                        } == true
+                    } == true
+                val wrapsFirstArgAsIterator =
+                    firstArgExpectsImplIterator &&
+                        selfTypeName != null &&
+                        emitter.resolveConditionalTraitAdapterMethod(
+                            selfTypeName.removeSurrounding("(", ")").headKotlinTypePath().simpleKotlinTypeName(),
+                            "Iterator",
+                        ) == "asIterator"
                 val lambdaParams =
                     (0 until fnSpec.valueArity).map { idx ->
-                        val paramTy =
-                            typedInputs
-                                .getOrNull(idx)
-                                ?.patType
-                                ?.ty
-                                ?.let { emitter.renderType(it, selfTypeName) }
-                        if (paramTy != null) "arg$idx: $paramTy" else "arg$idx"
+                        if (idx == 0 && wrapsFirstArgAsIterator) {
+                            "arg$idx: ${selfTypeName.removeSurrounding("(", ")")}"
+                        } else {
+                            val paramTy =
+                                typedInputs
+                                    .getOrNull(idx)
+                                    ?.patType
+                                    ?.ty
+                                    ?.let { emitter.renderType(it, selfTypeName) }
+                            if (paramTy != null) "arg$idx: $paramTy" else "arg$idx"
+                        }
                     }
-                val lambdaCallArgs = (0 until fnSpec.valueArity).map { "arg$it" }
+                val lambdaCallArgs =
+                    (0 until fnSpec.valueArity).map { idx ->
+                        if (idx == 0 && wrapsFirstArgAsIterator) "arg$idx.asIterator()" else "arg$idx"
+                    }
                 val extraArgs =
                     if (sameFileFn != null) {
                         val constArgs =

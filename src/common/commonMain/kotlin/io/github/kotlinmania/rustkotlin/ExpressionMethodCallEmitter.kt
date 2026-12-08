@@ -4177,12 +4177,31 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         } else {
                             null
                         }
+                    val recvOwnerSimple = recvCleanTy?.headKotlinTypePath()?.simpleKotlinTypeName()?.takeIf(String::isNotEmpty)
+                    val needsConditionalIterAdapter =
+                        recvOwnerSimple != null &&
+                            recvTrimmed != "this" &&
+                            recvOwnerSimple !in emitter.activeTypeParamNames &&
+                            method !in emitter.inspector.instanceMethodsByType[recvOwnerSimple].orEmpty() &&
+                            emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).none { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } &&
+                            "$recvOwnerSimple.$method" !in emitter.headerContext.crateCompanionExtensionSubpackages &&
+                            emitter.resolveConditionalTraitAdapterMethod(recvOwnerSimple, "Iterator") == "asIterator" &&
+                            emitter.lookupDeclaredTraitAst("Iterator")?.items?.any { ti ->
+                                ti is TraitItem.Fn &&
+                                    !traitItemHasDocOnlyCfg(ti) &&
+                                    ti.sig.hasSelfReceiver() &&
+                                    ti.default != null &&
+                                    ti.sig.cleanFnName() == rawMethod
+                            } == true
                     if (isLocalGenericExtOnSelf) {
                         emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
                         "(this as ${emitter.currentTraitSelfTypeParam}).$method$effectiveTypeArgs($args)"
                     } else if (extraSelfBoundTarget != null) {
                         emitter.currentTraitDefaultMethodNeedsUncheckedCastSuppress = true
                         "(this as $extraSelfBoundTarget).$method$effectiveTypeArgs($args)"
+                    } else if (needsConditionalIterAdapter) {
+                        val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
+                        "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"
                     } else if (emitter.inTraitDefaultMethodBody &&
                         emitter.currentTraitSelfTypeParam != null &&
                         recvTrimmed != "this" &&

@@ -252,7 +252,7 @@ coreExtensionImportRoutes:
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice asAscii asPtr asMutPtr asArray asMutArray"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
   - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
   - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }

@@ -1625,7 +1625,7 @@ private class StructDeclarationEmitter(
                         emitter = emitter,
                     )
             } else if (liveField != null) {
-                forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, extraMembers, extraCompanionMembers)
+                forceInternalPrimaryCtor = configureTransparentStructWrapper(liveField, typeParams, whereClause, extraMembers, extraCompanionMembers)
             } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode &&
                 (!isLocalItem || StructLayoutComputer.parseStructRepr(item.attrs).isReprC)
             ) {
@@ -1912,6 +1912,7 @@ private class StructDeclarationEmitter(
     private fun configureTransparentStructWrapper(
         liveField: Pair<String, String>,
         typeParams: String,
+        whereClause: String,
         extraMembers: MutableList<String>,
         extraCompanionMembers: MutableList<String>,
     ): Boolean {
@@ -1958,10 +1959,10 @@ private class StructDeclarationEmitter(
         if (transparentConcreteForSwift) {
             val fnTypeParams = if (typeParams.isNotEmpty()) "$typeParams " else ""
             extraCompanionMembers +=
-                "$indent        public operator fun ${fnTypeParams}invoke($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics = " +
+                "$indent        public operator fun ${fnTypeParams}invoke($fieldName: $fieldType, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics$whereClause = " +
                 "$selfTypeWithGenerics($fieldName, fieldLayout)"
             extraCompanionMembers +=
-                "$indent        public fun ${fnTypeParams}fromFieldStorage(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics = " +
+                "$indent        public fun ${fnTypeParams}fromFieldStorage(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): $selfTypeWithGenerics$whereClause = " +
                 "$selfTypeWithGenerics(fieldStorage, fieldLayout)"
             if (hasConcreteScalarTransparentLayout(item)) {
                 extraCompanionMembers +=

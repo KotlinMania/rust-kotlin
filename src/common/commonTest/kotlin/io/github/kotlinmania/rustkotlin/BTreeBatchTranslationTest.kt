@@ -5256,4 +5256,257 @@ class BTreeBatchTranslationTest {
         assertContains(iterKt, "productPFn(")
         assertContains(iterKt, "(this as T).specIterEq(")
     }
+
+    @Test
+    fun wave37PinAsMutAttachmentFlattenTransparentWhereAndRefFoldWitnessCollectFromIterAndConditionalIteratorAdaptersLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/deref.rs" to
+                    """
+                    pub trait Deref { type Target: ?Sized; fn deref(&self) -> &Self::Target; }
+                    pub trait DerefMut: Deref { fn deref_mut(&mut self) -> &mut Self::Target; }
+                    """.trimIndent(),
+                "pin.rs" to
+                    """
+                    use crate::ops::deref::DerefMut;
+                    pub struct Pin<Ptr> { pub pointer: Ptr }
+                    impl<Ptr: DerefMut> Pin<Ptr> {
+                        pub fn as_mut(&mut self) -> Pin<&mut Ptr::Target> { loop {} }
+                    }
+                    """.trimIndent(),
+                "ops/coroutine.rs" to
+                    """
+                    use crate::pin::Pin;
+                    pub trait Coroutine<R = ()> {
+                        fn resume(self: Pin<&mut Self>, arg: R);
+                    }
+                    pub fn step<G: Coroutine<()>>(mut g: Pin<&mut G>) {
+                        g.as_mut().resume(());
+                    }
+                    """.trimIndent(),
+                "ops/control_flow.rs" to
+                    """
+                    pub enum ControlFlow<B, C = ()> { Continue(C), Break(B) }
+                    """.trimIndent(),
+                "ops/try_trait.rs" to
+                    """
+                    use crate::ops::control_flow::ControlFlow;
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn branch(self) -> ControlFlow<Self::Residual, Self::Output>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    pub trait FromIterator<A>: Sized {
+                        fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    use crate::iter::adapters::map::Map;
+                    use crate::iter::adapters::take::Take;
+                    use crate::iter::traits::collect::FromIterator;
+                    use crate::ops::try_trait::Try;
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
+                        fn size_hint(&self) -> (usize, Option<usize>) { (0, None) }
+                        fn take(self, n: usize) -> Take<Self> where Self: Sized { Take::new(self, n) }
+                        fn map<B, F>(self, f: F) -> Map<Self, F> where Self: Sized, F: FnMut(Self::Item) -> B { Map::new(self, f) }
+                        fn next_chunk<const N: usize>(&mut self) -> Option<Self::Item> where Self: Sized { self.next() }
+                        fn max(self) -> Option<Self::Item> where Self: Sized { self.next() }
+                        fn try_fold<B, F, R>(&mut self, mut init: B, mut f: F) -> R
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> R,
+                            R: Try<Output = B>,
+                        {
+                            if let Some(x) = self.next() {
+                                init = f(init, x)?;
+                            }
+                            R::from_output(init)
+                        }
+                        fn collect<B: FromIterator<Self::Item>>(self) -> B where Self: Sized {
+                            FromIterator::from_iter(self)
+                        }
+                        fn map_then_max<B, F>(self, f: F) -> Option<B>
+                        where
+                            Self: Sized,
+                            F: FnMut(Self::Item) -> B,
+                        {
+                            self.map(f).max()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Map<I, F> { iter: I, f: F }
+                    impl<I, F> Map<I, F> {
+                        pub fn new(iter: I, f: F) -> Map<I, F> { Map { iter, f } }
+                    }
+                    impl<B, I: Iterator, F> Iterator for Map<I, F>
+                    where
+                        F: FnMut(I::Item) -> B,
+                    {
+                        type Item = B;
+                        fn next(&mut self) -> Option<B> { self.iter.next().map(&mut self.f) }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/take.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Take<I> { iter: I, n: usize }
+                    impl<I> Take<I> {
+                        pub fn new(iter: I, n: usize) -> Take<I> { Take { iter, n } }
+                    }
+                    impl<I: Iterator> Iterator for Take<I> {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub fn iter_next_chunk<T, const N: usize>(iter: &mut impl Iterator<Item = T>) -> Option<T> {
+                        iter.next()
+                    }
+                    impl<T: Clone, const N: usize> [T; N] {
+                        pub fn copy_from(&mut self, other: &[T; N]) {
+                            self.clone_from_slice(other);
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter.rs" to
+                    """
+                    use crate::array::iter_next_chunk;
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Filter<I, P> { iter: I, predicate: P }
+                    impl<I: Iterator, P> Iterator for Filter<I, P>
+                    where
+                        P: FnMut(&I::Item) -> bool,
+                    {
+                        type Item = I::Item;
+                        fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+                        fn next_chunk<const N: usize>(&mut self) -> Option<I::Item> {
+                            let f = iter_next_chunk::<Self::Item, N>;
+                            f(self)
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/array_chunks.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct ArrayChunks<I> { iter: I }
+                    impl<I: Iterator> ArrayChunks<I> {
+                        pub fn take_chunk(&mut self, rem: usize) -> Option<I::Item> {
+                            self.iter.by_ref().take(rem).next_chunk::<4>()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::traits::collect::IntoIterator;
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::Try;
+                    pub struct FlattenCompat<I, U> { iter: I, frontiter: Option<U> }
+                    #[repr(transparent)]
+                    pub struct Flatten<I: Iterator<Item: IntoIterator>> {
+                        inner: FlattenCompat<I, <I::Item as IntoIterator>::IntoIter>,
+                    }
+                    impl<I, U> Iterator for Flatten<I>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator,
+                    {
+                        type Item = U::Item;
+                        fn next(&mut self) -> Option<U::Item> { None }
+                    }
+                    impl<I> Default for Flatten<I>
+                    where
+                        I: Default + Iterator<Item: IntoIterator>,
+                    {
+                        fn default() -> Flatten<I> { loop {} }
+                    }
+                    impl<I, U> FlattenCompat<I, U>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator,
+                    {
+                        fn iter_try_fold<Acc, Fold, R>(&mut self, acc: Acc, _fold: Fold) -> R
+                        where
+                            Fold: FnMut(Acc, U) -> R,
+                            R: Try<Output = Acc>,
+                        {
+                            R::from_output(acc)
+                        }
+                        pub fn try_fold<Acc, Fold, R>(&mut self, init: Acc, fold: Fold) -> R
+                        where
+                            Fold: FnMut(Acc, U::Item) -> R,
+                            R: Try<Output = Acc>,
+                        {
+                            fn flatten<U: Iterator, Acc, R: Try<Output = Acc>>(
+                                mut fold: impl FnMut(Acc, U::Item) -> R,
+                            ) -> impl FnMut(Acc, U) -> R {
+                                move |acc, iter| iter.try_fold(acc, &mut fold)
+                            }
+                            self.iter_try_fold(init, flatten(fold))
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val coroutineKt = renderCore(2, "ops.coroutine")
+        assertFalse("import $coreNs.pin.asMut" in coroutineKt, coroutineKt)
+
+        val arrayKt = renderCore(9, "array")
+        assertContains(arrayKt, "import $coreNs.slice.cloneFromSlice")
+
+        val filterKt = renderCore(10, "iter.adapters.filter")
+        assertContains(filterKt, "class FilterIteratorAdapter<")
+        assertContains(filterKt, ".asIterator(): FilterIteratorAdapter<")
+        assertContains(filterKt, "iterNextChunk<Item, _>(arg0.asIterator(), n)")
+
+        val arrayChunksKt = renderCore(11, "iter.adapters.arraychunks")
+        assertContains(arrayChunksKt, "import $coreNs.iter.adapters.take.asIterator")
+        assertContains(arrayChunksKt, "this.iter.byRef().take(rem).asIterator().nextChunk(4)")
+
+        val iterKt = renderCore(6, "iter.traits.iterator")
+        assertContains(iterKt, "fromIterBFn(this)")
+        assertContains(iterKt, "this.map(f).asIterator().max()")
+
+        val flattenKt = renderCore(12, "iter.adapters.flatten")
+        assertContains(flattenKt, "): Flatten<I, Item, IntoIter> where Item : IntoIterator<*, IntoIter> =")
+        assertFalse("U.Item" in flattenKt, flattenKt)
+        assertContains(flattenKt, "flatten(fold1: (Acc, Item) -> R, fromOutputRFn: (Acc) -> R, fromResidualRFn: (Residual) -> R)")
+    }
 }

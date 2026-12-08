@@ -3377,16 +3377,23 @@ internal fun KotlinJ2KEmitter.isEligibleConditionalTraitImplForAdapter(
     val traitKt = traitPath.lastKotlinTypeName() ?: return null
     val traitDecl = lookupDeclaredTraitAst(traitKt, traitPath) ?: return null
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
+    if (impl.generics.params
+            .toList()
+            .any { it is GenericParam.ConstParam }
+    ) {
+        return null
+    }
+    if (traitKt == "Iterator") {
+        val hasItemAssoc =
+            impl.items.any { it is ImplItem.AssocType && !implItemHasDocOnlyCfg(it) && it.ident.cleanIdent() == "Item" }
+        val hasNextFn =
+            impl.items.any { it is ImplItem.Fn && !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next" }
+        return if (hasItemAssoc && hasNextFn) ownerBase to traitKt else null
+    }
     if (traitDecl.generics.params
             .toList()
             .any { it is GenericParam.ConstParam } ||
         lookupTraitDefaultlessAssocTypes(traitKt, traitPath).isEmpty().not()
-    ) {
-        return null
-    }
-    if (impl.generics.params
-            .toList()
-            .any { it is GenericParam.ConstParam }
     ) {
         return null
     }
@@ -3474,6 +3481,20 @@ internal fun KotlinJ2KEmitter.resolveConditionalTraitAdapterMethod(
     borrowedMethods: Set<String>? = null,
     expectedTraitPath: Path? = null,
 ): String? {
+    if (traitKt in setOf("Iterator", "IntoIterator")) {
+        val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
+        val hasLocalIterAdapter =
+            scopeItems.filterIsInstance<Item.Impl>().any { impl ->
+                val path = impl.traitPath?.path ?: return@any false
+                path.lastKotlinTypeName() == "Iterator" &&
+                    isEligibleConditionalTraitImplForAdapter(impl, scopeItems) == (ownerBase to "Iterator")
+            }
+        if (hasLocalIterAdapter) return "asIterator"
+        if ("$ownerBase.asIterator" in headerContext.crateCompanionExtensionSubpackages) {
+            registerCompanionExtensionImportIfNeeded("$ownerBase.asIterator")
+            return "asIterator"
+        }
+    }
     val selfParameterized = isSelfParameterizedTraitName(traitKt)
     if (selfParameterized && borrowedMethods == null) return null
     val scopeItems = TranslationSession.sharedModuleFile?.items ?: file.items
@@ -3556,6 +3577,121 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
     val adapterName =
         if (baseAdapterName in inspector.declaredTypeNames) "${baseAdapterName}Bridge" else baseAdapterName
     if (!reserveUniqueSignature(scopeSignatures, "type:$adapterName")) return emptyList()
+
+    if (traitKt == "Iterator") {
+        val nextImplFn =
+            item.items
+                .filterIsInstance<ImplItem.Fn>()
+                .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "next" }
+                ?: return emptyList()
+        val itemAssocSyn =
+            item.items
+                .filterIsInstance<ImplItem.AssocType>()
+                .firstOrNull { !implItemHasDocOnlyCfg(it) && it.ident.cleanIdent() == "Item" }
+                ?.ty
+                ?: return emptyList()
+        val adapterVis = computeConditionalAdapterVisibility(ownerBase, traitDecl, item.generics)
+        val fnSubst =
+            extractFnTraitSubstitutions(
+                item.generics.params.toList(),
+                item.generics.whereClause,
+                selfTypeRendered,
+            )
+        val prevSubst = substitutedTypeParamTypes
+        val prevAssocByOwner = currentAssocParamNameByOwner
+        val prevActiveTps = activeTypeParamNames
+        val prevTraitAssocs = currentTraitAssocParamNames
+        substitutedTypeParamTypes = prevSubst + fnSubst
+        val liftedSpec =
+            liftDisambiguatedAssocTypesFromBounds(
+                combinedParams = item.generics.params.toList(),
+                ownerWhere = item.generics.whereClause,
+                fnWhere = null,
+            )
+        val liftedAssocs = liftedSpec.orderedNames
+        val ownerTps =
+            item.generics.kotlinTypeParamNames().filter { it !in fnSubst }
+        val allParamNames = (liftedAssocs + ownerTps).distinct()
+        currentAssocParamNameByOwner = prevAssocByOwner + liftedSpec.byOwnerAndAssoc
+        activeTypeParamNames = prevActiveTps + allParamNames
+        currentTraitAssocParamNames = prevTraitAssocs + liftedAssocs
+        return try {
+            val cleanSelfType = renderType(item.selfType, selfTypeName = null).removeSurrounding("(", ")")
+            val extReceiver = if ("->" in cleanSelfType) "($cleanSelfType)" else cleanSelfType
+            val itemRendered = renderType(itemAssocSyn, selfTypeName = cleanSelfType)
+            val baseParamsRendered =
+                renderTypeParametersFromParams(
+                    params = item.generics.params.toList(),
+                    selfTypeName = cleanSelfType,
+                    excludeNames = fnSubst.keys,
+                    whereClauses = listOfNotNull(item.generics.whereClause),
+                ).removePrefix("<").removeSuffix(">")
+            val combinedParamParts = liftedAssocs + listOf(baseParamsRendered).filter(String::isNotEmpty)
+            val typeParams = if (combinedParamParts.isEmpty()) "" else "<${combinedParamParts.joinToString(", ")}>"
+            val typeArgs = if (allParamNames.isEmpty()) "" else "<${allParamNames.joinToString(", ")}>"
+            val baseWhere =
+                renderWhereClause(
+                    item.generics.whereClause,
+                    selfTypeName = cleanSelfType,
+                    ownerGenerics = item.generics,
+                    extraDeclaredNames = allParamNames.toSet(),
+                )
+            val extraWhere =
+                collectLiftedAssocExtraWhereClauses(
+                    liftedAssocs = liftedAssocs,
+                    combinedParams = item.generics.params.toList(),
+                    activeWhereClauses = listOfNotNull(item.generics.whereClause),
+                    selfTypeName = cleanSelfType,
+                    excludeNames = fnSubst.keys,
+                    existingWhereClause = baseWhere,
+                    ownerByLiftedName = liftedSpec.ownerByLiftedName,
+                )
+            val whereClause = mergeWhereClauses(baseWhere, extraWhere)
+            val extTypePrefix = if (typeParams.isEmpty()) "" else "$typeParams "
+            val adapterType = "$adapterName$typeArgs"
+            val iterTraitRef =
+                withBoundedTypeScope(boundedType = adapterType, suppressAssocs = true, allowStarSelfProjection = false) {
+                    val baseIter = renderPathAsType(traitPath, adapterType).headKotlinTypePath()
+                    "$baseIter<$adapterType, $itemRendered>"
+                }
+            val nextHasWitness =
+                inspectCalleeSignatureWitnesses(
+                    calleeSig = nextImplFn.sig,
+                    calleeBlock = nextImplFn.block,
+                    ownerGenerics = item.generics,
+                    calleeSelfTypeName = cleanSelfType,
+                ).isNotEmpty()
+            if (nextHasWitness) return emptyList()
+            val adapterBody = mutableListOf<String>()
+            adapterBody += "$indent    public override fun next(): $itemRendered? = this.value.next()"
+            val sizeHintImplFn =
+                item.items
+                    .filterIsInstance<ImplItem.Fn>()
+                    .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "size_hint" }
+            if (sizeHintImplFn != null &&
+                inspectCalleeSignatureWitnesses(
+                    calleeSig = sizeHintImplFn.sig,
+                    calleeBlock = sizeHintImplFn.block,
+                    ownerGenerics = item.generics,
+                    calleeSelfTypeName = cleanSelfType,
+                ).isEmpty()
+            ) {
+                adapterBody += "$indent    public override fun sizeHint(): Pair<Int, Int?> = this.value.sizeHint()"
+            }
+            val out = mutableListOf<String>()
+            out += "${indent}${adapterVis}class $adapterName$typeParams(\n$indent    public val value: $cleanSelfType,\n$indent) : $iterTraitRef$whereClause {\n${adapterBody.joinToString("\n\n")}\n$indent}"
+            val recvKey = computeReceiverSignatureKey("$extReceiver.")
+            if (reserveUniqueSignature(scopeSignatures, "${recvKey}asIterator()")) {
+                out += "${indent}${adapterVis}fun $extTypePrefix$extReceiver.asIterator(): $adapterType$whereClause = $adapterType(this)"
+            }
+            out
+        } finally {
+            substitutedTypeParamTypes = prevSubst
+            currentAssocParamNameByOwner = prevAssocByOwner
+            activeTypeParamNames = prevActiveTps
+            currentTraitAssocParamNames = prevTraitAssocs
+        }
+    }
 
     val adapterVis = if (selfParameterized) "internal " else computeConditionalAdapterVisibility(ownerBase, traitDecl, item.generics)
     val baseTpNames = item.generics.kotlinTypeParamNames()
