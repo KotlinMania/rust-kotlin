@@ -94,11 +94,12 @@ internal fun scanRootAliasesAndExternalReexports(
                         ?.removePrefix("r#")
                 if (orig != "self") {
                     externalCrateNames += orig
+                    val boundCrateName = rename?.takeIf { it != "_" } ?: orig
                     if (rename != null && rename != orig && rename != "_") {
                         externCrateAliases[rename] = orig
-                        if (!isLocalFileModule(rename)) {
-                            rootExternalModuleReexportsOut[rename] = orig
-                        }
+                    }
+                    if (!isLocalFileModule(boundCrateName)) {
+                        rootExternalModuleReexportsOut[boundCrateName] = orig
                     }
                 }
             }

@@ -557,8 +557,17 @@ internal class CallLoweringContext(
             renderedArgList.size == 1 &&
             "Box" !in emitter.inspector.declaredTypeNames
         ) {
+            val arg0Unwrapped = emitter.unwrapParenOrGroupExpr(nonUnitArgs[0])
+            val arg0IsUnboxedBoxNew =
+                arg0Unwrapped is Expr.Call &&
+                    !renderedArgList[0].trimStart().startsWith("Box.") &&
+                    (emitter.unwrapParenOrGroupExpr(arg0Unwrapped.func) as? Expr.Path)
+                        ?.takeIf { it.qself == null }
+                        ?.path
+                        ?.cleanIdentStrings()
+                        ?.takeLast(2) == listOf("Box", "new")
             val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
-            val arg0IsBox = arg0Ty?.asKotlinRenderedType()?.simpleName == "Box"
+            val arg0IsBox = !arg0IsUnboxedBoxNew && arg0Ty?.asKotlinRenderedType()?.simpleName == "Box"
             if (!arg0IsBox) {
                 val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
@@ -2071,25 +2080,47 @@ internal class CallLoweringContext(
                 null
             }
         val containerNewInnerTarget =
-            if (argIdx == 0 && rawCallSegs.lastOrNull() == "new" && callExpectedResultTy != null) {
+            if (argIdx == 0 && callExpectedResultTy != null) {
                 val cleanTarget = callExpectedResultTy.removeSuffix("?").trim()
                 val parsedTarget = cleanTarget.asKotlinRenderedType()
                 val targetOwner = parsedTarget?.headPath?.simpleKotlinTypeName()
-                val calleeOwner = if (rawCallSegs.size >= 2) rawCallSegs[rawCallSegs.size - 2] else null
-                if (calleeOwner == "Box" &&
-                    rawCallSegs.lastOrNull() == "new" &&
-                    "Box" !in emitter.inspector.declaredTypeNames &&
-                    targetOwner != "Box"
+                val lastCallSeg = rawCallSegs.lastOrNull()
+                if (lastCallSeg == "new") {
+                    val calleeOwner = if (rawCallSegs.size >= 2) rawCallSegs[rawCallSegs.size - 2] else null
+                    if (calleeOwner == "Box" &&
+                        "Box" !in emitter.inspector.declaredTypeNames &&
+                        targetOwner != "Box"
+                    ) {
+                        cleanTarget
+                    } else if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
+                        (calleeOwner == null || calleeOwner == targetOwner)
+                    ) {
+                        parsedTarget
+                            ?.typeArgs
+                            ?.singleOrNull()
+                            ?.trim()
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    } else {
+                        null
+                    }
+                } else if (rawArgs.size == 1 &&
+                    lastCallSeg != null &&
+                    targetOwner != null &&
+                    rustTypeIdentToKotlin(lastCallSeg) == targetOwner &&
+                    parsedTarget.typeArgs.size == 1 &&
+                    (
+                        emitter.inspector.tupleStructArityByType[targetOwner] == 1 ||
+                            emitter.headerContext.externalCrateTupleStructArity[targetOwner] == 1 ||
+                            emitter.scopedAbiKeysForRenderedType(targetOwner).any { k ->
+                                "$k.value" in emitter.headerContext.crateStructFieldTypes &&
+                                    "$k.field1" !in emitter.headerContext.crateStructFieldTypes
+                            }
+                    )
                 ) {
-                    cleanTarget
-                } else if (targetOwner in setOf("SyncUnsafeCell", "UnsafeCell", "Cell", "RefCell", "Mutex", "RwLock", "ManuallyDrop", "Box", "MaybeUninit") &&
-                    (calleeOwner == null || calleeOwner == targetOwner)
-                ) {
-                    parsedTarget
-                        ?.typeArgs
-                        ?.singleOrNull()
-                        ?.trim()
-                        ?.takeIf { it.isNotEmpty() && it != "*" }
+                    parsedTarget.typeArgs
+                        .single()
+                        .trim()
+                        .takeIf { it.isNotEmpty() && it != "*" }
                 } else {
                     null
                 }

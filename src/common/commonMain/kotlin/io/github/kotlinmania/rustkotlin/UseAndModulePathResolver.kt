@@ -606,6 +606,23 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
                     } else {
                         continue
                     }
+                val lastGlobRaw = globPrefix.lastOrNull()?.removePrefix("r#")
+                if (lastGlobRaw != null && lastGlobRaw.firstOrNull()?.isUpperCase() == true) {
+                    val enumKt = rustTypeIdentToKotlin(lastGlobRaw)
+                    val varKt = rustTypeIdentToKotlin(leafRaw)
+                    val enumSub =
+                        globPrefix.drop(1).dropLast(1).joinToString(".") {
+                            rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_'))
+                        }
+                    val scopedVarKey = if (enumSub.isEmpty()) "$enumKt.$varKt" else "$enumSub.$enumKt.$varKt"
+                    if (scopedVarKey in headerContext.crateEnumVariantTypeArity ||
+                        "$enumKt.$varKt" in headerContext.crateEnumVariantTypeArity ||
+                        scopedVarKey in headerContext.crateEnumVariantTupleFieldTypes ||
+                        "$enumKt.$varKt" in headerContext.crateEnumVariantTupleFieldTypes
+                    ) {
+                        return globPrefix + listOf(leafRaw) + tail
+                    }
+                }
                 if (targetSub == modSubpkg) continue
                 val declaredInTarget = ktCandidates.any { targetSub in headerContext.crateSymbolSubpackages[it].orEmpty() }
                 val reexportedInTarget =
@@ -2602,6 +2619,13 @@ private class UseItemImportEmitter(
         }
         if (boundRawAlias != null && boundRawAlias.first().isUpperCase() && boundRawAlias.any(Char::isLowerCase)) {
             return true
+        }
+        val trimmedScreaming = effectiveBound.trim('_')
+        if (trimmedScreaming.length >= 2 && KotlinNamingPolicy.Default.isScreamingSnakeCase(trimmedScreaming)) {
+            if (effectiveBound in headerContext.crateSymbolSubpackages) return false
+            val typeKt = rustTypeIdentToKotlin(effectiveBound)
+            if (typeKt in headerContext.crateSymbolSubpackages) return true
+            return false
         }
         val typeKt = rustTypeIdentToKotlin(effectiveBound)
         val fnKt = rustFunctionIdentToKotlin(effectiveBound)

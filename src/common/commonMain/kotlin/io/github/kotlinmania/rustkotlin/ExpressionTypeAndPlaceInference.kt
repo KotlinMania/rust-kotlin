@@ -911,6 +911,19 @@ private class ExprTypeInferenceEngine(
                     val fnOut = extractReturnSynType(localFn.sig.output)?.let { emitter.renderType(it, selfTypeName) } ?: "Unit"
                     return "($fnInputs) -> $fnOut"
                 }
+                val ktConstKey = KotlinNamingPolicy.Default.toConstIdentifier(raw)
+                val crateConstTy =
+                    if (emitter.isScreamingSnakeIdent(raw)) {
+                        emitter.scopedAbiKeysForRenderedType(ktConstKey).firstNotNullOfOrNull { headerContext.crateFnReturnTypes[it] }
+                            ?: emitter.resolveBestSubpackageForSymbol(ktConstKey)?.let { sub ->
+                                val k = if (sub.isEmpty()) ktConstKey else "$sub.$ktConstKey"
+                                headerContext.crateFnReturnTypes[k]
+                            }
+                            ?: headerContext.crateFnReturnTypes[ktConstKey]
+                    } else {
+                        null
+                    }
+                if (!crateConstTy.isNullOrEmpty()) return crateConstTy
                 return when {
                     raw in inspector.unitStructNames -> raw
                     isInCoreOrRustLangScope() -> emitter.resolveStdlibUnitStructValueExpr(listOf(raw))?.removeSuffix("()")
@@ -1148,7 +1161,31 @@ private class ExprTypeInferenceEngine(
                     inspector.structFieldSynTypesByType[ownerKt]?.get("field0")?.let { return emitter.renderType(it, ownerKt) }
                 }
                 val candidateFields = if (idx == 0 && primaryField != "value") listOf(primaryField, "value") else listOf(primaryField)
-                candidateFields.firstNotNullOfOrNull { fName -> lookupScopedCrateFieldType(baseTy, ownerKt, fName) }
+                val rawFieldTy =
+                    candidateFields.firstNotNullOfOrNull { fName -> lookupScopedCrateFieldType(baseTy, ownerKt, fName) }
+                        ?: return null
+                val actualArgs = baseTy.asKotlinRenderedType()?.typeArgs.orEmpty()
+                if (actualArgs.isNotEmpty()) {
+                    val bestSub = emitter.resolveBestSubpackageForSymbol(ownerKt)
+                    val lookupKeys =
+                        (
+                            emitter.scopedAbiKeysForRenderedType(ownerKt) +
+                                listOfNotNull(bestSub?.let { if (it.isEmpty()) ownerKt else "$it.$ownerKt" }, ownerKt)
+                        ).distinct()
+                    val structGen =
+                        lookupKeys.firstNotNullOfOrNull { k ->
+                            CrateFnAstRegistry.lookupStructGenerics(headerContext.crateFnAstRegistryKey, k)
+                        }
+                    val formalTps = structGen?.kotlinTypeParamNames().orEmpty()
+                    if (formalTps.size == actualArgs.size) {
+                        val subst = formalTps.zip(actualArgs.map(String::trim)).toMap()
+                        return substituteTypeParamsLexical(rawFieldTy, subst)
+                    }
+                    if (actualArgs.size == 1 && rawFieldTy.length == 1 && rawFieldTy[0] in 'A'..'Z') {
+                        return actualArgs[0].trim()
+                    }
+                }
+                rawFieldTy
             }
         }
     }
@@ -2147,7 +2184,10 @@ private class ExprTypeInferenceEngine(
             if (arg0 is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
                 return recvTy
             }
-            if (arg0 !is Expr.Range && recvTy != null && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<"))) {
+            if (arg0 !is Expr.Range &&
+                recvTy != null &&
+                (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<") || recvTy.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES)
+            ) {
                 val arg0TyHead = emitter.inferExprRenderedType(arg0, selfTypeName)?.headKotlinTypePath()?.simpleKotlinTypeName()
                 if (arg0TyHead == "IndexRange" || arg0TyHead == "Range" || arg0TyHead == "IntRange") {
                     return recvTy

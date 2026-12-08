@@ -4056,8 +4056,20 @@ private class CrateAbiSessionScanner(
                         when (i) {
                             is Item.Struct -> {
                                 val structKt = KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
-                                if (i.fields is Fields.Unit) {
-                                    unitStructs += structKt
+                                when (val f = i.fields) {
+                                    is Fields.Unit -> unitStructs += structKt
+                                    is Fields.Unnamed -> {
+                                        val unnamed = f.fields.unnamed.toList()
+                                        for ((idx, field) in unnamed.withIndex()) {
+                                            val fName = tupleFieldPropertyName(idx, unnamed.size)
+                                            val fTy = renderScannerConstOrStaticTypeQuick(field.ty, rawAbiMode) ?: continue
+                                            if (currentSubpkg.isNotEmpty()) {
+                                                structFieldTypes.putIfMissing("$currentSubpkg.$structKt.$fName", fTy)
+                                            }
+                                            structFieldTypes.putIfMissing("$structKt.$fName", fTy)
+                                        }
+                                    }
+                                    else -> Unit
                                 }
                                 if (isOpaqueFfiHandleStruct(i)) {
                                     opaqueFfiHandleStructs += structKt
@@ -4094,8 +4106,26 @@ private class CrateAbiSessionScanner(
                                 aliasKt.takeIf { i.vis !is Visibility.Inherited }
                             }
                             is Item.Fn -> rustFunctionIdentToKotlin(i.sig.ident.toString())
-                            is Item.Const -> KotlinNamingPolicy.Default.toConstIdentifier(i.ident.toString())
-                            is Item.Static -> rustValueIdentToKotlin(i.ident.toString())
+                            is Item.Const -> {
+                                val ktConst = KotlinNamingPolicy.Default.toConstIdentifier(i.ident.toString())
+                                renderScannerConstOrStaticTypeQuick(i.ty, rawAbiMode)?.let { renderedTy ->
+                                    recordAgreedReturnType(ktConst, renderedTy)
+                                    if (currentSubpkg.isNotEmpty()) {
+                                        recordAgreedReturnType("$currentSubpkg.$ktConst", renderedTy)
+                                    }
+                                }
+                                ktConst
+                            }
+                            is Item.Static -> {
+                                val ktStatic = KotlinNamingPolicy.Default.toConstIdentifier(i.ident.toString())
+                                renderScannerConstOrStaticTypeQuick(i.ty, rawAbiMode)?.let { renderedTy ->
+                                    recordAgreedReturnType(ktStatic, renderedTy)
+                                    if (currentSubpkg.isNotEmpty()) {
+                                        recordAgreedReturnType("$currentSubpkg.$ktStatic", renderedTy)
+                                    }
+                                }
+                                ktStatic
+                            }
                             is Item.ForeignMod -> {
                                 for (fi in i.items) {
                                     when (fi) {
@@ -4581,6 +4611,81 @@ internal fun discoverExternalCrateAbiFromDisk(
     return metadata
 }
 
+private fun renderScannerConstOrStaticTypeQuick(
+    ty: SynType,
+    rawAbiMode: Boolean,
+): String? =
+    when (val u = unwrapSynType(ty)) {
+        is SynType.Reference -> renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)
+        is SynType.Slice -> renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)?.let { "List<$it>" }
+        is SynType.Array -> {
+            val elemRaw = (unwrapSynType(u.elem) as? SynType.Path)?.takeIf { it.qself == null }?.path?.lastCleanIdent()
+            when (elemRaw) {
+                "u8" -> "UByteArray"
+                "i8" -> "ByteArray"
+                "u16" -> "UShortArray"
+                "i16" -> "ShortArray"
+                "u32" -> "UIntArray"
+                "i32", "isize", "usize" -> "IntArray"
+                "u64" -> "ULongArray"
+                "i64" -> "LongArray"
+                "f32" -> "FloatArray"
+                "f64" -> "DoubleArray"
+                "bool" -> "BooleanArray"
+                "char" -> "CharArray"
+                else -> renderScannerConstOrStaticTypeQuick(u.elem, rawAbiMode)?.let { "List<$it>" }
+            }
+        }
+        is SynType.Tuple -> {
+            val elems = u.elems.toList().mapNotNull { renderScannerConstOrStaticTypeQuick(it, rawAbiMode) }
+            when {
+                u.elems.isEmpty() -> "Unit"
+                elems.size == u.elems.size && elems.size == 2 -> "Pair<${elems[0]}, ${elems[1]}>"
+                elems.size == u.elems.size && elems.size == 3 -> "Triple<${elems[0]}, ${elems[1]}, ${elems[2]}>"
+                else -> null
+            }
+        }
+        is SynType.Path -> {
+            if (u.qself != null) {
+                null
+            } else {
+                val lastSeg =
+                    u.path.segments
+                        .toList()
+                        .lastOrNull()
+                val lastRaw = lastSeg?.cleanIdent()
+                if (lastRaw == null) {
+                    null
+                } else {
+                    val args =
+                        (lastSeg.arguments as? PathArguments.AngleBracketed)
+                            ?.args
+                            ?.toList()
+                            .orEmpty()
+                            .filterIsInstance<GenericArgument.TypeArg>()
+                            .mapNotNull { renderScannerConstOrStaticTypeQuick(it.type, rawAbiMode) }
+                    when (lastRaw) {
+                        "str", "String" -> "String"
+                        "bool" -> "Boolean"
+                        "char" -> "Char"
+                        else -> {
+                            val kind = SCANNER_RUST_TO_SCALAR_KIND[lastRaw]
+                            val ktName =
+                                kind?.let { SCANNER_SCALAR_DESCRIPTORS_BY_KIND[it]?.kotlinType }
+                                    ?: KotlinNamingPolicy.Default.toTypeIdentifier(lastRaw, allowRawAbi = rawAbiMode)
+                            when {
+                                ktName.isEmpty() -> null
+                                args.isNotEmpty() -> "$ktName<${args.joinToString(", ")}>"
+                                else -> ktName
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else -> null
+    }
+
 /**
  * Lexical Kotlin declaration walker extending [KotlinTokenWalker] to extract exported symbol
  * packages, tuple-struct arity, generic enum variant arity, non-default const parameter shapes,
@@ -4608,7 +4713,16 @@ internal class ExternalKotlinSymbolWalker(
 
     fun scan() {
         val packageName = parsePackageHeader() ?: return
-        if (packageName != expectedCrateNs && !packageName.startsWith("$expectedCrateNs.")) return
+        val groupPrefix = expectedCrateNs.substringBeforeLast('.', missingDelimiterValue = "")
+        val matchesExpectedPkg =
+            packageName == expectedCrateNs ||
+                packageName.startsWith("$expectedCrateNs.") ||
+                (
+                    !expectedCrateNs.startsWith("io.github.kotlinmania.rustlang.") &&
+                        groupPrefix.isNotEmpty() &&
+                        packageName.startsWith("$groupPrefix.")
+                )
+        if (!matchesExpectedPkg) return
         scanScope(
             startIdx = 0,
             endExclusive = tokens.size,

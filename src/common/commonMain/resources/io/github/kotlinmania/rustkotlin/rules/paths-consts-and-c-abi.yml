@@ -252,7 +252,7 @@ coreExtensionImportRoutes:
   - { condition: asciiCharIdent, subpkg: "ascii.asciichar", symbols: "asStr" }
   - condition: always
     subpkg: "slice"
-    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray"
+    symbols: "len splitAt splitFirst splitFirstMut splitLast splitLastMut splitAtMut splitFirstChunk splitFirstChunkMut splitLastChunk splitLastChunkMut getMut getUnchecked getUncheckedMut copyFromSlice cloneFromSlice asAscii asPtr asMutPtr asArray asMutArray binarySearch binarySearchBy binarySearchByKey partitionPoint"
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
   - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
   - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }
@@ -269,6 +269,8 @@ coreExtensionImportRoutes:
       - "checkedAddUnsigned checkedSubUnsigned checkedAddSigned checkedSubSigned checkedSignedDiff"
       - "overflowingAdd overflowingSub overflowingMul overflowingAddUnsigned overflowingSubUnsigned"
       - "overflowingAddSigned overflowingSubSigned wrappingAddUnsigned wrappingSubUnsigned"
+      - "wrappingAdd wrappingSub wrappingMul wrappingDiv wrappingRem wrappingShl wrappingShr"
+      - "checkedShl checkedShr overflowingShl overflowingShr"
       - "wrappingAddSigned wrappingSubSigned saturatingAdd saturatingSub saturatingMul"
       - "saturatingAddUnsigned saturatingSubUnsigned carryingAdd borrowingSub carryingMul carryingMulAdd"
       - "wideningMul absDiff divCeil nextMultipleOf checkedNextMultipleOf isMultipleOf midpoint"

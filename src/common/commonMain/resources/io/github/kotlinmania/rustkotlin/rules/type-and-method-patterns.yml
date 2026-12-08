@@ -516,6 +516,8 @@ methodCallPatternRules:
   - { receiver: set, match: "insert", minArity: 1, maxArity: 2, noTurbofish: true, argGuard: setInsertArgs, replace: "{recvAtom}.add({arg0})" }
   - { receiver: nonVecFieldOrNullableLocal, match: "clone_from", arity: 1, noTurbofish: true, replace: "{recv} = {arg0}" }
 
+  - { receiver: stringOrUninferred, match: "strip_prefix", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{recvAtom}.takeIf {{ it.startsWith({charArg0}) }}?.substring(1)" }
+  - { receiver: stringOrUninferred, match: "strip_suffix", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{recvAtom}.takeIf {{ it.endsWith({charArg0}) }}?.dropLast(1)" }
   - { receiver: stringOrUninferred, match: "strip_prefix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.startsWith({arg0}) }}?.removePrefix({arg0})" }
   - { receiver: stringOrUninferred, match: "strip_suffix", arity: 1, noTurbofish: true, replace: "{recvAtom}.takeIf {{ it.endsWith({arg0}) }}?.removeSuffix({arg0})" }
   - { receiver: stringSplitRecv, match: "trim_start_matches", arity: 1, noTurbofish: true, argGuard: charPatArg0, replace: "{derefStrRecv}.trimStart({charArg0})" }

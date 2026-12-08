@@ -938,7 +938,10 @@ private class CliArtifactWriter(
     private fun resolveRustLangArtifact(): DiscoveredKotlinCrateArtifact {
         val discovered =
             availableExternalArtifactsByNamespace.values.firstOrNull { it.artifact == "rust-lang-kotlin" }
-        return discovered
+        val resolvedVersion =
+            discovered?.version?.takeUnless { isSemverOlderThan(DEFAULT_RUST_LANG_KOTLIN_VERSION, it) }
+                ?: DEFAULT_RUST_LANG_KOTLIN_VERSION
+        return discovered?.copy(version = resolvedVersion)
             ?: DiscoveredKotlinCrateArtifact(
                 crateKey = "rust_lang",
                 group = "io.github.kotlinmania",

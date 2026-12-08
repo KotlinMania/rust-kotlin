@@ -1266,10 +1266,10 @@ private class MethodCallLoweringContext(
                                 val resolvedSigForIter =
                                     methodSig
                                         ?: recvOwnerSimple?.let { ownerName ->
-                                            val scopedOwners = emitter.scopedAbiKeysForRenderedType(ownerName) + ownerName
-                                            scopedOwners.firstNotNullOfOrNull { scopedKey ->
-                                                CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)?.first
-                                            }
+                                            emitter.sameFileUniqueImplMethod(ownerName, rawMethod)?.first?.sig
+                                                ?: (emitter.scopedAbiKeysForRenderedType(ownerName) + ownerName).firstNotNullOfOrNull { scopedKey ->
+                                                    CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)?.first
+                                                }
                                         }
                                 val effectiveSigParamTy =
                                     sigSimpleTy
@@ -1305,8 +1305,8 @@ private class MethodCallLoweringContext(
                                     "IntoIterator" in paramTraits && argIsKotlinIter ->
                                         "Iterable { $rangeBoundsAdaptedArg }"
                                     paramTraits.any { it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator") } &&
-                                        argHead == "ArrayDeque" -> {
-                                        val dqElem = argClean.asKotlinRenderedType()?.singleArgOf("ArrayDeque") ?: "Any?"
+                                        (argHead == "ArrayDeque" || rangeBoundsAdaptedArg in emitter.currentDequeLocals) -> {
+                                        val dqElem = argClean?.asKotlinRenderedType()?.singleArgOf("ArrayDeque") ?: "Any?"
                                         val dqTmp = "dqIt${emitter.closureLabelCounter++}"
                                         "run { val $dqTmp = $rangeBoundsAdaptedArg; object : Iterator<$dqElem> { override fun hasNext(): Boolean = $dqTmp.isNotEmpty(); override fun next(): $dqElem = $dqTmp.removeFirst() } }"
                                     }
@@ -3517,6 +3517,22 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     "${ctx.recvAtom}.map { it.clone() }"
                 } else {
                     "${ctx.recvAtom}.toList()"
+                }
+            }
+        }
+        if (noTypeArgs && !ctx.isVecReceiver && rawMethod in setOf("get_unchecked", "get_unchecked_mut") && args.size == 1 && ctx.allMethodArgs.size == 1) {
+            val cleanRecvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            if (cleanRecvTy?.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES) {
+                val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+                if (arg0 !is Expr.Range) {
+                    val idxKind = emitter.inferExprNumericKind(arg0, ctx.selfTypeName)
+                    val idxText =
+                        if (idxKind != null && idxKind != NumericKind.I32) {
+                            emitter.normalizeArrayLengthToIntExpr(args[0], arg0, ctx.selfTypeName)
+                        } else {
+                            args[0]
+                        }
+                    return "${ctx.recvAtom}[$idxText]"
                 }
             }
         }

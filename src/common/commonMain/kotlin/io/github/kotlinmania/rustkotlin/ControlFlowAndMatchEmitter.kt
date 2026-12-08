@@ -682,7 +682,7 @@ internal class SubjectMatchConditionEmitter(
                     "null"
                 }
             cleanRaw in emitter.inspector.declaredConstNames -> emitter.inspector.declaredConstNames.getValue(cleanRaw)
-            emitter.isScreamingSnakeIdent(raw) -> rustConstIdentToKotlin(raw)
+            emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) -> rustConstIdentToKotlin(raw)
             raw.first().isUpperCase() -> {
                 val ktVar = emitter.qualifyShadowedPatternVariantType(rustTypeIdentToKotlin(raw), subjectText, selfTypeName)
                 if (emitter.isGenericUnitEnumVariant(ktVar)) {
@@ -891,7 +891,7 @@ internal class PatternBooleanConditionEmitter(
                         "$subjectExpr == null"
                     }
                 raw in emitter.inspector.declaredConstNames -> "$subjectExpr == ${emitter.inspector.declaredConstNames.getValue(raw)}"
-                emitter.isScreamingSnakeIdent(raw) -> "$subjectExpr == ${rustConstIdentToKotlin(raw)}"
+                emitter.isScreamingSnakeIdent(raw) && !emitter.isKnownScreamingSnakeEnumVariant(raw) -> "$subjectExpr == ${rustConstIdentToKotlin(raw)}"
                 raw.first().isUpperCase() && pat.subpat == null -> {
                     val ktType = emitter.qualifyShadowedPatternVariantType(rustTypeIdentToKotlin(raw), subjectExpr, selfTypeName)
                     when {
@@ -4123,6 +4123,15 @@ internal fun KotlinJ2KEmitter.findActiveBlockEnumGlobOwner(variantKt: String): S
     activeBlockEnumGlobOwners.asReversed().firstOrNull { owner ->
         enumOwnerContainsVariant(owner, variantKt)
     }
+
+internal fun KotlinJ2KEmitter.isKnownScreamingSnakeEnumVariant(rawIdent: String): Boolean {
+    val clean = rawIdent.removePrefix("r#").trim()
+    if (clean.isEmpty() || clean in inspector.declaredConstNames) return false
+    val varKt = rustTypeIdentToKotlin(clean)
+    if (varKt in inspector.enumVariantSimpleNames || varKt in inspector.importedEnumVariantSimpleNames) return true
+    if (activeBlockEnumGlobOwners.isNotEmpty() && findActiveBlockEnumGlobOwner(varKt) != null) return true
+    return false
+}
 
 internal fun KotlinJ2KEmitter.qualifyShadowedPatternVariantType(
     variantType: String,

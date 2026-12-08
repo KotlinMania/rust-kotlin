@@ -2803,6 +2803,58 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             if (rhs == "$baseRet.new()" || rhs == "$baseRet.default()") typeAnnotation = unwrappedRet
         }
     }
+    if (keyword == "var" && typeAnnotation == null && !patText.startsWith("(") && diverge == null) {
+        val initBase = unwrapParenOrGroupExpr(initExpr)
+        val variantPath =
+            when (initBase) {
+                is Expr.Path -> if (initBase.qself == null) initBase.path else null
+                is Expr.Call -> (unwrapParenOrGroupExpr(initBase.func) as? Expr.Path)?.takeIf { it.qself == null }?.path
+                is Expr.Struct -> initBase.path
+                else -> null
+            }
+        val varSegs = variantPath?.segments?.toList().orEmpty()
+        if (varSegs.size >= 2) {
+            val rawOwner = varSegs[varSegs.lastIndex - 1].cleanIdent()
+            val rawVar = varSegs.last().cleanIdent()
+            val ownerKt = if (rawOwner == "Self") selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(rawOwner)
+            val varKt = rustTypeIdentToKotlin(rawVar)
+            if (ownerKt != null &&
+                ownerKt.firstOrNull()?.isUpperCase() == true &&
+                ownerKt !in setOf("Option", "Result", "ControlFlow") &&
+                enumOwnerContainsVariant(ownerKt, varKt)
+            ) {
+                val ownerArity =
+                    headerContext.crateEnumVariantTypeArity["$ownerKt.$varKt"]
+                        ?: scopedAbiKeysForRenderedType(ownerKt).firstNotNullOfOrNull { headerContext.crateEnumVariantTypeArity["$it.$varKt"] }
+                        ?: headerContext.externalEnumVariantTypeArity["$ownerKt.$varKt"]
+                        ?: 0
+                if (ownerArity == 0 && inspector.declaredTypeNames.let { ownerKt !in it || inspector.enumVariantsByOwner[ownerKt] != null }) {
+                    typeAnnotation = ownerKt
+                }
+            }
+        } else if (varSegs.size == 1) {
+            val rawVar = varSegs[0].cleanIdent()
+            val varKt = rustTypeIdentToKotlin(rawVar)
+            val ownerKt =
+                if (rawVar.firstOrNull()?.isUpperCase() == true && varKt !in inspector.declaredTypeNames) {
+                    findActiveBlockEnumGlobOwner(varKt)
+                        ?: inspector.enumVariantsByOwner.entries
+                            .singleOrNull { varKt in it.value }
+                            ?.key
+                } else {
+                    null
+                }
+            if (ownerKt != null && ownerKt !in setOf("Option", "Result", "ControlFlow")) {
+                val ownerArity =
+                    headerContext.crateEnumVariantTypeArity["$ownerKt.$varKt"]
+                        ?: scopedAbiKeysForRenderedType(ownerKt).firstNotNullOfOrNull { headerContext.crateEnumVariantTypeArity["$it.$varKt"] }
+                        ?: 0
+                if (ownerArity == 0) {
+                    typeAnnotation = ownerKt
+                }
+            }
+        }
+    }
     if (typeAnnotation == "RustAny" && inferExprRenderedType(initExpr, selfTypeName) != "RustAny" && !rhs.startsWith("RustAny.from(")) {
         rhs = "RustAny.from($rhs)"
     }

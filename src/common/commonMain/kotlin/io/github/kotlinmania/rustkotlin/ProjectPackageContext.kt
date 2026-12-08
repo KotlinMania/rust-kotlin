@@ -1825,12 +1825,29 @@ public fun ensureRustLangInLibsVersionsToml(
                     }
                 }
             }
+    val hasExistingRustLangBundle =
+        editor.findSectionBounds("bundles")?.let { bundleBounds ->
+            ((bundleBounds.first + 1)..bundleBounds.last).any { i ->
+                val view = editor.analyze(i)
+                view.assignmentKey() == "rust-lang-commonMain" && view.hasOpenBracketAfterEquals()
+            }
+        } == true
     val targetBundles =
         buildList {
             if (preferredBundle != null && preferredBundle != "rust-lang-commonMain") {
                 add(preferredBundle)
+                if (hasExistingRustLangBundle) {
+                    add("rust-lang-commonMain")
+                }
+            } else {
+                add("rust-lang-commonMain")
             }
-            add("rust-lang-commonMain")
+        }
+    val createMissing =
+        if (preferredBundle != null && preferredBundle != "rust-lang-commonMain") {
+            emptySet()
+        } else {
+            setOf("rust-lang-commonMain")
         }
     return ensureExternalLibraryInLibsVersionsToml(
         tomlText = tomlText,
@@ -1840,7 +1857,7 @@ public fun ensureRustLangInLibsVersionsToml(
         targetBundles = targetBundles,
         preferredVersionKey = "rustLang",
         preferredLibKey = "rust-lang-kotlin",
-        createMissingBundles = setOf("rust-lang-commonMain"),
+        createMissingBundles = createMissing,
     )
 }
 

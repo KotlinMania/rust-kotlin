@@ -9164,4 +9164,301 @@ class BTreeBatchTranslationTest {
         assertContains(errorKt, "Box.intoNonNull(Box.new(error))")
         assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
     }
+
+    @Test
+    fun wave56SpliceBoxAndWave4DownstreamFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+
+        // 1. Splice orphan same-file impl Drain::fill(&mut collected) + Box::into_non_null(Box::new(custom))
+        val vdDrainSrc =
+            """
+            pub struct Drain<'a, T: 'a> {
+                pub tail_len: usize,
+                _m: core::marker::PhantomData<&'a mut T>,
+            }
+            """.trimIndent()
+        val vdSpliceSrc =
+            """
+            use super::drain::Drain;
+            pub struct Splice<'a, I: Iterator + 'a> {
+                drain: Drain<'a, I::Item>,
+                replace_with: I,
+            }
+            impl<I: Iterator> Drop for Splice<'_, I> {
+                fn drop(&mut self) {
+                    let mut collected = self.replace_with.by_ref().collect::<Vec<I::Item>>().into_iter();
+                    if collected.len() > 0 {
+                        let _filled = self.drain.fill(&mut collected);
+                    }
+                }
+            }
+            impl<T> Drain<'_, T> {
+                unsafe fn fill<I: Iterator<Item = T>>(&mut self, replace_with: &mut I) -> bool {
+                    let _ = replace_with.next();
+                    true
+                }
+            }
+            """.trimIndent()
+        val errorSrc =
+            """
+            pub struct Custom;
+            impl Custom {
+                pub fn from_raw() -> Self { Custom }
+            }
+            pub fn wrap_box() {
+                let custom = Custom::from_raw();
+                let _c = Box::into_non_null(Box::new(custom));
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "collections/vec_deque/drain.rs" to vdDrainSrc,
+                    "collections/vec_deque/splice.rs" to vdSpliceSrc,
+                    "io/error.rs" to errorSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val spliceCtx =
+            FileHeaderContext(
+                packageName = "$allocNs.collections.vecdeque.splice",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = allocNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(allocMeta)
+        val spliceKt = renderSingleKotlinFile(vdSpliceSrc, spliceCtx).text
+        assertContains(spliceKt, "object : Iterator<Item>")
+
+        val errorCtx = spliceCtx.copy(packageName = "$allocNs.io.error")
+        val errorKt = renderSingleKotlinFile(errorSrc, errorCtx).text
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+
+        // 2. unicode-ident: Align8<UByteArray>, TRIE_START.value, LEAF.value[offset], CHUNK not PascalCased, wrappingShr import
+        val tablesSrc =
+            """
+            #[repr(C, align(8))]
+            pub(crate) struct Align8<T>(pub(crate) T);
+            pub(crate) const CHUNK: usize = 64;
+            pub(crate) static TRIE_START: Align8<[u8; 4]> = Align8([0x03, 0x09, 0x0D, 0x11]);
+            pub(crate) static LEAF: Align8<[u8; 4]> = Align8([0x00, 0xFF, 0x7F, 0x01]);
+            """.trimIndent()
+        val uidLibSrc =
+            """
+            mod tables;
+            use crate::tables::{CHUNK, LEAF, TRIE_START};
+            static ZERO: u8 = 0;
+            pub fn is_xid_start(ch: char) -> bool {
+                let chunk = *TRIE_START.0.get(ch as usize / 8 / CHUNK).unwrap_or(&ZERO);
+                let offset = chunk as usize * CHUNK / 2 + ch as usize / 8 % CHUNK;
+                unsafe { LEAF.0.get_unchecked(offset) }.wrapping_shr(ch as u32 % 8) & 1 != 0
+            }
+            """.trimIndent()
+        val uidMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("lib.rs" to uidLibSrc, "tables.rs" to tablesSrc),
+                splitModuleRoots = true,
+            )
+        val uidNs = "io.github.kotlinmania.unicodeident"
+        val fakeCoreExt = mapOf("core" to mapOf("Chunk" to listOf("$coreNs.slice")))
+        val uidTablesKt =
+            renderSingleKotlinFile(
+                tablesSrc,
+                FileHeaderContext(
+                    packageName = "$uidNs.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = uidNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    externalCrateSymbolPackages = fakeCoreExt,
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(uidMeta),
+            ).text
+        assertContains(uidTablesKt, "Align8(ubyteArrayOf(0x03u.toUByte(), 0x09u.toUByte(), 0x0Du.toUByte(), 0x11u.toUByte()))")
+
+        val uidFnKt =
+            renderSingleKotlinFile(
+                uidLibSrc,
+                FileHeaderContext(
+                    packageName = uidNs,
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = uidNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    externalCrateSymbolPackages = fakeCoreExt,
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(uidMeta),
+            ).text
+        assertContains(uidFnKt, "import $uidNs.tables.CHUNK")
+        assertContains(uidFnKt, "import $coreNs.num.wrappingShr")
+        assertContains(uidFnKt, "TRIE_START.value.getOrNull(")
+        assertContains(uidFnKt, "chunk.toInt() * CHUNK")
+        assertContains(uidFnKt, "(LEAF.value[offset]).wrappingShr(")
+        assertContains(uidFnKt, "and 1u.toUByte() != 0u.toUByte()")
+
+        // 3. unicode-segmentation: screaming-snake enum variants (GC_LV -> GcLv, gr::GC_ZWJ -> GraphemeCat.GcZwj) + binarySearchBy import
+        val segTablesGraphemeSrc =
+            """
+            pub use self::GraphemeCat::*;
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            pub enum GraphemeCat {
+                GC_Control,
+                GC_CR,
+                GC_LF,
+                GC_LV,
+                GC_ZWJ,
+            }
+            pub const TABLE: &[(char, char, GraphemeCat)] = &[('\n', '\n', GC_LF), ('\r', '\r', GC_CR), ('\u{ac00}', '\u{ac00}', GC_LV)];
+            pub fn lookup(c: char, r: &[(char, char, GraphemeCat)]) -> bool {
+                use core::cmp::Ordering::{Equal, Greater, Less};
+                r.binary_search_by(|&(lo, hi, _)| {
+                    if lo <= c && c <= hi { Equal } else if hi < c { Less } else { Greater }
+                }).is_ok()
+            }
+            """.trimIndent()
+        val segGraphemeSrc =
+            """
+            use crate::tables::grapheme::GraphemeCat;
+            pub fn check_pair(a: GraphemeCat, b: GraphemeCat) -> bool {
+                use crate::tables::grapheme::GraphemeCat::*;
+                match (a, b) {
+                    (GC_CR, GC_LF) => true,
+                    (GC_Control | GC_CR, _) => false,
+                    (GC_LV, _) => true,
+                    _ => false,
+                }
+            }
+            pub fn is_zwj(cat: GraphemeCat) -> bool {
+                use crate::tables::grapheme as gr;
+                cat == gr::GC_ZWJ
+            }
+            """.trimIndent()
+        val segMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("tables/grapheme.rs" to segTablesGraphemeSrc, "grapheme.rs" to segGraphemeSrc),
+                splitModuleRoots = true,
+            )
+        val segNs = "io.github.kotlinmania.unicodesegmentation"
+        val segTableGraphemeKt =
+            renderSingleKotlinFile(
+                segTablesGraphemeSrc,
+                FileHeaderContext(
+                    packageName = "$segNs.tables.grapheme",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = segNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(segMeta),
+            ).text
+        assertContains(segTableGraphemeKt, "import $coreNs.slice.binarySearchBy")
+        assertContains(segTableGraphemeKt, "Triple('\\n', '\\n', GcLf)")
+        assertContains(segTableGraphemeKt, "Triple('\\r', '\\r', GcCr)")
+        assertContains(segTableGraphemeKt, "Triple('\\uac00', '\\uac00', GcLv)")
+        assertFalse("GC_LF" in segTableGraphemeKt, segTableGraphemeKt)
+        assertFalse("GC_LV" in segTableGraphemeKt, segTableGraphemeKt)
+
+        val segGraphemeKt =
+            renderSingleKotlinFile(
+                segGraphemeSrc,
+                FileHeaderContext(
+                    packageName = "$segNs.grapheme",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = segNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(segMeta),
+            ).text
+        assertContains(segGraphemeKt, "GraphemeCat.GcCr")
+        assertContains(segGraphemeKt, "GraphemeCat.GcLf")
+        assertContains(segGraphemeKt, "GraphemeCat.GcLv")
+        assertContains(segGraphemeKt, "cat == GraphemeCat.GcZwj")
+        assertFalse("GC_CR" in segGraphemeKt, segGraphemeKt)
+        assertFalse("GC_ZWJ" in segGraphemeKt, segGraphemeKt)
+
+        // 4. semver: var pos: Position = Position.Major, strip_prefix('.') -> substring(1), extern crate alloc -> rustlang.alloc
+        val semverLibSrc =
+            """
+            extern crate alloc;
+            mod identifier;
+            mod parse;
+            """.trimIndent()
+        val semverIdSrc =
+            """
+            use crate::alloc::alloc::Layout;
+            pub fn mk_layout() -> Layout {
+                Layout::new::<u8>()
+            }
+            """.trimIndent()
+        val semverParseSrc =
+            """
+            #[derive(Copy, Clone)]
+            pub enum Position { Major, Minor, Patch }
+            pub fn parse_ver(text: &str) -> Option<&str> {
+                let mut pos = Position::Major;
+                let rest = text.strip_prefix('.')?;
+                pos = Position::Minor;
+                let _ = pos;
+                rest.strip_suffix('+')
+            }
+            """.trimIndent()
+        val semverMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("lib.rs" to semverLibSrc, "identifier.rs" to semverIdSrc, "parse.rs" to semverParseSrc),
+                splitModuleRoots = true,
+            )
+        val semverNs = "io.github.kotlinmania.semver"
+        val semverIdKt =
+            renderSingleKotlinFile(
+                semverIdSrc,
+                FileHeaderContext(
+                    packageName = "$semverNs.identifier",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = semverNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(semverMeta),
+            ).text
+        assertContains(semverIdKt, "import $allocNs.alloc.Layout")
+        assertFalse("$semverNs.alloc" in semverIdKt, semverIdKt)
+
+        val semverParseKt =
+            renderSingleKotlinFile(
+                semverParseSrc,
+                FileHeaderContext(
+                    packageName = "$semverNs.parse",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = semverNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(semverMeta),
+            ).text
+        assertContains(semverParseKt, "var pos: Position = Position.Major")
+        assertContains(semverParseKt, ".takeIf { it.startsWith('.') }?.substring(1)")
+        assertContains(semverParseKt, ".takeIf { it.endsWith('+') }?.dropLast(1)")
+
+        // 5. ExternalKotlinSymbolWalker indexes sibling serdecore packages under serde-kotlin
+        val serdePkgs = linkedMapOf<String, LinkedHashSet<String>>()
+        ExternalKotlinSymbolWalker(
+            sourceText = "package io.github.kotlinmania.serdecore.de\npublic interface Deserialize<T>\n",
+            expectedCrateNs = "io.github.kotlinmania.serde",
+            pkgMapBySym = serdePkgs,
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = linkedMapOf(),
+            fnParamSimpleTypes = linkedMapOf(),
+            traitConstTypes = linkedMapOf(),
+        ).scan()
+        assertContains(serdePkgs["Deserialize"].orEmpty(), "io.github.kotlinmania.serdecore.de")
+    }
 }

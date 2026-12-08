@@ -2677,7 +2677,9 @@ private class ExprPathResolutionEmitter(
         if (singleRaw == "Some" && "Some" !in inspector.declaredTypeNames && !emitter.hasDeclaredOptionEnum()) {
             return "{ it }"
         }
-        if (singleRaw.first().isUpperCase() && !emitter.isScreamingSnakeIdent(singleRaw)) {
+        if (singleRaw.first().isUpperCase() &&
+            (!emitter.isScreamingSnakeIdent(singleRaw) || emitter.isKnownScreamingSnakeEnumVariant(singleRaw))
+        ) {
             val rawKt = rustTypeIdentToKotlin(singleRaw)
             val singleTypeIdent = emitter.samePackageUseRenames[rawKt] ?: rawKt
             tryRenderUnitStructOrVariantValue(singleTypeIdent, listOf(singleRaw))?.let { return it }
@@ -2728,14 +2730,20 @@ private class ExprPathResolutionEmitter(
                     .firstNotNullOfOrNull { headerContext.crateEnumVariantTupleFieldTypes["$it.$varKt"]?.size }
                 ?: headerContext.crateEnumVariantTupleFieldTypes["$enumKt.$varKt"]?.size
 
-        if (fullParts.size >= 2 && isKnownEnumVariantPair(prevRaw, lastRaw)) {
+        val effectivePrevRaw =
+            if (fullParts.size >= 2 && prevRaw.firstOrNull()?.isLowerCase() == true) {
+                fullParts[fullParts.lastIndex - 1].substringAfterLast('.')
+            } else {
+                prevRaw
+            }
+        if (fullParts.size >= 2 && isKnownEnumVariantPair(effectivePrevRaw, lastRaw)) {
             val varKt = rustTypeIdentToKotlin(lastRaw)
             val prevRendered = fullParts[fullParts.lastIndex]
             val typeArgSuffix = prevRendered.indexOf('<').let { if (it >= 0) prevRendered.substring(it) else "" }
             fullParts[fullParts.lastIndex] = varKt + typeArgSuffix
             val joined = fullParts.joinToString(".")
-            if (!asCallee && prevRaw.first().isUpperCase()) {
-                val enumKt = selfBaseOrTypeIdent(prevRaw)
+            if (!asCallee && effectivePrevRaw.first().isUpperCase()) {
+                val enumKt = selfBaseOrTypeIdent(effectivePrevRaw)
                 val arity = resolveTupleVariantArity(enumKt, varKt)
                 if (arity != null && arity > 0) return renderTupleVariantConstructorLambda(joined, arity)
                 if (enumKt == "Option" &&
@@ -2823,7 +2831,7 @@ private class ExprPathResolutionEmitter(
                 isSingleSegment && isLast && arguments is PathArguments.None && cleanIdent in emitter.activeGuardBindingSubstitutions ->
                     emitter.activeGuardBindingSubstitutions.getValue(cleanIdent)
                 isSingleSegment && isLast && arguments is PathArguments.None && localKotlinName != null -> localKotlinName
-                isLast && emitter.isScreamingSnakeIdent(rawIdent) ->
+                isLast && emitter.isScreamingSnakeIdent(rawIdent) && !emitter.isKnownScreamingSnakeEnumVariant(rawIdent) ->
                     if (cleanIdent in inspector.declaredTopLevelFnRawNames ||
                         (asCallee && cleanIdent !in inspector.declaredConstNames && cleanIdent !in inspector.declaredTypeNames)
                     ) {

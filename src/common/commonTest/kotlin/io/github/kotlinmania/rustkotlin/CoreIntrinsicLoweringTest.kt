@@ -755,8 +755,16 @@ class CoreIntrinsicLoweringTest {
         assertContains(updated, """rustLang = "$DEFAULT_RUST_LANG_KOTLIN_VERSION"""")
         assertContains(updated, """rust-lang-kotlin = { module = "io.github.kotlinmania:rust-lang-kotlin", version.ref = "rustLang" }""")
         assertContains(updated, "demo-commonMain = [\n  \"km-io\",\n  \"rust-lang-kotlin\",\n]")
-        assertContains(updated, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
+        assertFalse(updated.contains("rust-lang-commonMain"))
         assertEquals(updated, ensureRustLangInLibsVersionsToml(updated, commonMainBundleName = "demo-commonMain"))
+
+        val noBundleToml =
+            """
+            [versions]
+            kotlin = "2.4.21"
+            """.trimIndent() + "\n"
+        val withFallbackBundle = ensureRustLangInLibsVersionsToml(noBundleToml)
+        assertContains(withFallbackBundle, "rust-lang-commonMain = [\n  \"rust-lang-kotlin\",\n]")
 
         val staleToml =
             """
