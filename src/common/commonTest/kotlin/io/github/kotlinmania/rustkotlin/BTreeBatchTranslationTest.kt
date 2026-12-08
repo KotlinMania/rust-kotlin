@@ -2639,4 +2639,125 @@ class BTreeBatchTranslationTest {
         assertContains(setKt, "arr1.sortWith(Comparator { a, b -> kmCompareValues(a, b) })")
         assertContains(setKt, "ArrayDeque(arr1)")
     }
+
+    @Test
+    fun wave22RecursiveTupleExtendNominalEmptyMatchNothingAssumeInitDropOpsRangeSubInterfaceAndOptionAndCmpLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/range.rs" to
+                    """
+                    pub struct Range<Idx> { pub start: Idx, pub end: Idx }
+                    """.trimIndent(),
+                "range/mod.rs" to
+                    """
+                    pub struct Range<Idx> { pub start: Idx, pub end: Idx }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    pub trait Extend<A> {
+                        fn extend_one(&mut self, item: A);
+                    }
+                    impl Extend<()> for () {
+                        fn extend_one(&mut self, _item: ()) {}
+                    }
+                    impl<A, B, ExA: Extend<A>, ExB: Extend<B>> Extend<(A, B)> for (ExA, ExB) {
+                        fn extend_one(&mut self, item: (A, B)) {
+                            self.0.extend_one(item.0);
+                            self.1.extend_one(item.1);
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use core::mem::MaybeUninit;
+                    pub trait SpecNextChunk<T>: Iterator<Item = T> {
+                        fn spec_next_chunk(&mut self) -> Option<T>;
+                    }
+                    pub struct TryFromSliceError(());
+                    impl From<core::convert::Infallible> for TryFromSliceError {
+                        fn from(x: core::convert::Infallible) -> TryFromSliceError {
+                            match x {}
+                        }
+                    }
+                    pub fn drop_slice<T>(arr: &mut [MaybeUninit<T>], n: usize) {
+                        unsafe { arr[..n].assume_init_drop(); }
+                    }
+                    pub fn make_range(n: usize) -> crate::ops::range::Range<usize> {
+                        0..n
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val collectKt =
+            renderSingleKotlinFile(
+                coreFiles[3].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.traits.collect",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(collectKt, "ExA : Extend<A>")
+        assertContains(collectKt, "ExB : Extend<B>")
+
+        val arrayKt =
+            renderSingleKotlinFile(
+                coreFiles[4].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.array",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertFalse("public fun next(): T?" in arrayKt, arrayKt)
+        assertContains(arrayKt, "error(\"unreachable\")")
+        assertContains(arrayKt, "import $coreNs.mem.maybeuninit.assumeInitDrop")
+        assertContains(arrayKt, "import $coreNs.ops.range.Range")
+
+        val setKt =
+            renderSingleKotlinFile(
+                """
+                use core::cmp::Ordering;
+                pub fn use_cmp<T, F: FnMut(&T, &T) -> Ordering>(_f: F) {}
+                pub struct SymDiff<T>(T);
+                impl<T: Ord> Iterator for SymDiff<T> {
+                    type Item = T;
+                    fn next(&mut self) -> Option<T> {
+                        use_cmp(Self::Item::cmp);
+                        let a: Option<T> = None;
+                        let b: Option<T> = None;
+                        if a.and(b).is_none() {
+                            return None;
+                        }
+                        None
+                    }
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.set",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(setKt, "kmCompareValues(a, b)")
+        assertContains(setKt, "if (a != null) b else null")
+    }
 }

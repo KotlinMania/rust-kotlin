@@ -860,6 +860,7 @@ private class CrateAbiSessionScanner(
     private val instanceMethodKeys = linkedSetOf<String>()
     private val ownerImplementedTraits = linkedMapOf<String, LinkedHashSet<String>>()
     private val nonNominalOnlyTraits = linkedSetOf<String>()
+    private val recursiveTupleBoundTraits = linkedSetOf<String>()
     private val ownerAssocTypeTargets = linkedMapOf<String, LinkedHashMap<String, Pair<String, String?>>>()
     private val traitImplAssocTypeTargets = linkedMapOf<String, Pair<String, String?>>()
     private val blanketSelfAssocTraits = linkedSetOf<Pair<String, String>>()
@@ -2883,6 +2884,24 @@ private class CrateAbiSessionScanner(
                                     .filterIsInstance<GenericParam.TypeParam>()
                                     .mapTo(hashSetOf()) { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
                             traitImplSelfTypes.getOrPut(traitKtForNonNom) { mutableListOf() }.add(item.selfType to implTpNames)
+                            if (unwrapSynType(item.selfType) is SynType.Tuple) {
+                                val hasSelfTraitBound =
+                                    item.generics.params.toList().any { gp ->
+                                        gp is GenericParam.TypeParam &&
+                                            gp.bounds.toList().any { b ->
+                                                b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == traitKtForNonNom
+                                            }
+                                    } ||
+                                        item.generics.whereClause?.predicates?.toList().orEmpty().any { pred ->
+                                            pred is WherePredicate.TypePredicate &&
+                                                pred.bounds.toList().any { b ->
+                                                    b is TypeParamBound.Trait && b.maybe == null && b.path.lastKotlinTypeName() == traitKtForNonNom
+                                                }
+                                        }
+                                if (hasSelfTraitBound) {
+                                    recursiveTupleBoundTraits += traitKtForNonNom
+                                }
+                            }
                             if (!isNonNominalImplSelfType(item.selfType, implTpNames) &&
                                 extractUnwrappedNominalOwnerName(item.selfType) in fileNominalNames[fileIdx].orEmpty()
                             ) {
@@ -3146,7 +3165,7 @@ private class CrateAbiSessionScanner(
                         impls.any { (selfTy, _) -> isOptionImplSelfType(selfTy) } &&
                         impls.none { (selfTy, tpNames) -> isBlanketTypeParamImplSelfType(selfTy, tpNames) } &&
                         !traitMethodReturnsOwnAssocType(traitKt)
-                if (allNonNominal || isCrossFileOptionOnlyTrait) {
+                if ((allNonNominal && traitKt !in recursiveTupleBoundTraits) || isCrossFileOptionOnlyTrait) {
                     nonNominalOnlyTraits += traitKt
                 }
             }

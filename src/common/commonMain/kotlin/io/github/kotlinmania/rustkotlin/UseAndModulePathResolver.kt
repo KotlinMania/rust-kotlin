@@ -262,6 +262,13 @@ internal fun KotlinJ2KEmitter.resolveBestSubpackageForSymbol(ktSymbol: String): 
     ) {
         return "mem"
     }
+    if (nsPrefix?.endsWith(".core") == true &&
+        !currentSubpackageString().let { it == "range" || it.startsWith("range.") } &&
+        ktSymbol in setOf("Range", "RangeInclusive", "RangeFrom", "RangeFull", "RangeTo", "RangeToInclusive", "RangeBounds", "Bound") &&
+        "ops.range" in headerContext.crateSymbolSubpackages[ktSymbol].orEmpty()
+    ) {
+        return "ops.range"
+    }
     val candidates = headerContext.crateSymbolSubpackages[ktSymbol] ?: return null
     return resolveBestSubpackageAmong(candidates)
 }

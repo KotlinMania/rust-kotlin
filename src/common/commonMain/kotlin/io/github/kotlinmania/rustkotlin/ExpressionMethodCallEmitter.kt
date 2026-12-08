@@ -2383,6 +2383,23 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
             }
         }
+        if (rawMethod in setOf("assume_init_drop", "assume_init_ref", "assume_init_mut") &&
+            args.isEmpty() &&
+            ctx.typeArgs.isEmpty()
+        ) {
+            val elemHead =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            if (elemHead == "MaybeUninit") {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.maybeuninit.${ctx.method}")
+                return "${ctx.recvAtom}.${ctx.method}()"
+            }
+        }
         if (rawMethod == "borrow" &&
             args.isEmpty() &&
             ctx.typeArgs.isEmpty() &&
@@ -2918,6 +2935,17 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
             }
             (rawMethod == "unwrap" || rawMethod == "unwrap_unchecked") && args.isEmpty() ->
                 if (atomicRecv == receiver) "$receiver!!" else "($atomicRecv)!!"
+            rawMethod == "and" && args.size == 1 -> {
+                val argExpr = ctx.allMethodArgs[0]
+                ctx.renderOptionEagerEvaluation(
+                    isEager = !emitter.isSideEffectFreeExpr(argExpr),
+                    argExpr = argExpr,
+                    argText = args[0],
+                    lazyExpr = "(if ($receiver != null) ${args[0]} else null)",
+                    someExpr = { _ -> args[0] },
+                    runtimeIfExpr = { recvTmp, argTmp -> "(if ($recvTmp != null) $argTmp else null)" },
+                )
+            }
             (rawMethod == "unwrap_or" || rawMethod == "or") && args.size == 1 -> {
                 val argExpr = ctx.allMethodArgs[0]
                 val fallbackArg = renderWithOptionElemKind(ctx, argExpr, args[0], asTypedInitializer = rawMethod == "unwrap_or")

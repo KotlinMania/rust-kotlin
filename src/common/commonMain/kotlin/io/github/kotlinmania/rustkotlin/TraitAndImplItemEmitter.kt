@@ -1961,15 +1961,17 @@ private fun KotlinJ2KEmitter.appendSyntheticCoreTraitBridges(
     ) {
         members += "$indent    public override fun close(): Unit = drop()"
     }
-    extractIteratorSupertraitSpec(item.supertraits.toList(), memberSelfType)?.let { iterSuperSpec ->
-        if (reserveUniqueSignature(traitSignatures, "next()")) {
-            members += "$indent    public fun next(): ${iterSuperSpec.itemType}?"
-        }
-        if (iterSuperSpec.hasDoubleEnded && reserveUniqueSignature(traitSignatures, "nextBack()")) {
-            members += "$indent    public fun nextBack(): ${iterSuperSpec.itemType}?"
-        }
-        if (iterSuperSpec.hasExactSize && reserveUniqueSignature(traitSignatures, "len()")) {
-            members += "$indent    public fun len(): Int"
+    if (!hasCrateDeclaredTrait("Iterator") && "Iterator" !in inspector.declaredTraitsByName) {
+        extractIteratorSupertraitSpec(item.supertraits.toList(), memberSelfType)?.let { iterSuperSpec ->
+            if (reserveUniqueSignature(traitSignatures, "next()")) {
+                members += "$indent    public fun next(): ${iterSuperSpec.itemType}?"
+            }
+            if (iterSuperSpec.hasDoubleEnded && reserveUniqueSignature(traitSignatures, "nextBack()")) {
+                members += "$indent    public fun nextBack(): ${iterSuperSpec.itemType}?"
+            }
+            if (iterSuperSpec.hasExactSize && reserveUniqueSignature(traitSignatures, "len()")) {
+                members += "$indent    public fun len(): Int"
+            }
         }
     }
 }

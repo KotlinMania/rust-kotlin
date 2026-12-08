@@ -3171,6 +3171,16 @@ private class ExprPathResolutionEmitter(
             }
             return "{ it.$methodKt() }"
         }
+        if (baseMethodKt == "cmp" &&
+            !emitter.hasCrateDeclaredTrait("Ord") &&
+            "Ord" !in inspector.declaredTypeNames &&
+            (cleanPrev in emitter.currentImplAssocTypes || cleanPrev in emitter.activeTypeParamNames || cleanPrev == "Ord")
+        ) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.cmp.Ordering")
+            return "{ a, b -> kmCompareValues(a, b).let { cmpSign -> when { cmpSign < 0 -> Ordering.Less; cmpSign > 0 -> Ordering.Greater; else -> Ordering.Equal } } }"
+        }
         val ownerKt = selfBaseOrTypeIdent(cleanPrev)
         val crateTraitAst =
             ownerKt.takeIf { it.isNotEmpty() }?.let {

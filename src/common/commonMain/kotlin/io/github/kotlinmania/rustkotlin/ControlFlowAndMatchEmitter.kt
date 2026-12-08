@@ -2817,7 +2817,11 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
     val subject = withNeutralConditionContext { renderExpr(expr.expr, indent, selfTypeName) }
     val arms = deduplicateComplementaryCfgArms(expr.arms)
     if (arms.isEmpty()) {
-        return "when ($subject) {}"
+        return if (subject.all { it.isLetterOrDigit() || it == '_' }) {
+            "error(\"unreachable\")"
+        } else {
+            "run { $subject; error(\"unreachable\") }"
+        }
     }
     tryRenderMutableSliceGetMutMatch(expr, arms, indent, selfTypeName)?.let { return it }
     val isSimpleSubject = subject.all { it.isLetterOrDigit() || it == '_' }
