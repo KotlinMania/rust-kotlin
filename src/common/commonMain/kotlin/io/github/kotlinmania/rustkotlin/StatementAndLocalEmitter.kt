@@ -1256,7 +1256,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                         currentExpectedParseTargetType = "Unit"
                     }
                     val prevDirectStmtExpr = currentDirectStmtExpr
-                    currentDirectStmtExpr = expr
+                    currentDirectStmtExpr = if (hasSemi || !isLastExecutableStmt || currentEnclosingReturnRenderedType == "Unit") expr else null
                     val rawRendered =
                         try {
                             renderExpr(expr, indent, selfTypeName)

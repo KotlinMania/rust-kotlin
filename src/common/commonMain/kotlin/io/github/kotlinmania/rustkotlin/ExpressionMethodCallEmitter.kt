@@ -1774,6 +1774,28 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                 return "$baseIterable.map($cbArg)"
             }
         }
+        if (ctx.rawMethod == "find" && ctx.allMethodArgs.size == 1 && ctx.expr.turbofish == null && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val innerCall = emitter.unwrapParenOrGroupExpr(ctx.effectiveReceiverExpr) as? Expr.MethodCall
+            if (innerCall != null && innerCall.method.cleanIdent() == "by_ref" && innerCall.args.isEmpty()) {
+                val baseTy = emitter.inferExprRenderedType(innerCall.receiver, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                val elemTy = baseTy?.asKotlinRenderedType()?.singleArgOf("ArrayDeque")?.trim()
+                if (!elemTy.isNullOrEmpty() && !emitter.hasOutOfScopeTypeNames(elemTy)) {
+                    val baseRendered = emitter.renderExpr(innerCall.receiver, ctx.indent, ctx.selfTypeName)
+                    val baseAtom = if (emitter.isAtomicPostfixReceiver(innerCall.receiver, baseRendered)) baseRendered else "($baseRendered)"
+                    val foundVar = "foundItem${emitter.closureLabelCounter++}"
+                    val curVar = "curItem${emitter.closureLabelCounter++}"
+                    val prevClosureInferred = emitter.currentClosureInferredParamTypes
+                    val predExpr =
+                        try {
+                            emitter.currentClosureInferredParamTypes = mapOf(0 to elemTy)
+                            emitter.renderExpr(ctx.allMethodArgs[0], ctx.indent, ctx.selfTypeName)
+                        } finally {
+                            emitter.currentClosureInferredParamTypes = prevClosureInferred
+                        }
+                    return "run { var $foundVar: $elemTy? = null; while ($baseAtom.isNotEmpty()) { val $curVar = $baseAtom.removeFirst(); if (($predExpr)($curVar)) { $foundVar = $curVar; break } }; $foundVar }"
+                }
+            }
+        }
         if (ctx.nonUnitArgs.isNotEmpty() || ctx.expr.turbofish != null) return null
         if (ctx.rawMethod == "enumerate") {
             val recvHead =
@@ -2951,6 +2973,25 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"
         }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "by_ref" && args.isEmpty()) {
+            return ctx.recvAtom
+        }
+        if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val recvHead = cleanRecv?.headKotlinTypePath()
+            when {
+                recvHead in setOf("List", "MutableList", "ArrayDeque") -> return "${ctx.recvAtom}.asReversed()"
+                recvHead == "Iterator" -> return "${ctx.recvAtom}.asSequence().toList().asReversed()"
+                recvHead == "Sequence" -> return "${ctx.recvAtom}.toList().asReversed()"
+            }
+        }
+        if (noTypeArgs && rawMethod == "find_map" && args.size == 1 && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val recvHead = cleanRecv?.headKotlinTypePath()
+            if (recvHead in setOf("List", "MutableList", "ArrayDeque", "Iterable", "Sequence")) {
+                return "${ctx.recvAtom}.firstNotNullOfOrNull(${args[0]})"
+            }
+        }
         if (noTypeArgs && rawMethod in setOf("cloned", "copied") && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
             val recvHead =
                 ctx.inferredRecvTy
@@ -3403,12 +3444,41 @@ private object NullAccumulatorFoldMethodRule : MethodLoweringRule() {
 
 private object PointerAsRefMethodRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
-        if (ctx.rawMethod != "as_ref" || ctx.renderedValueArgs.isNotEmpty() || ctx.typeArgs.isNotEmpty()) return null
+        if (ctx.rawMethod !in setOf("as_ref", "as_mut") || ctx.renderedValueArgs.isNotEmpty() || ctx.typeArgs.isNotEmpty()) return null
         val emitter = ctx.emitter
         val recvTy = ctx.inferredRecvTy?.trim() ?: return null
         val wrapperBase = recvTy.headKotlinTypePath()
         if (wrapperBase !in setOf("ConstPtr", "MutPtr", "NonNull")) return null
-        val recvPointee = rawPointerPointeeType(recvTy) ?: recvTy.asKotlinRenderedType()?.singleArgOf("NonNull")
+        val recvPointee =
+            rawPointerPointeeType(recvTy)
+                ?: recvTy.asKotlinRenderedType()?.singleArgOf("NonNull")
+                ?: if (wrapperBase == "NonNull") {
+                    val fieldExpr = emitter.unwrapParenOrGroupExpr(ctx.effectiveReceiverExpr) as? Expr.Field
+                    val baseOwner = fieldExpr?.base?.let { emitter.inferExprRenderedType(it, ctx.selfTypeName) }?.simpleKotlinTypeName()
+                    val fieldName = (fieldExpr?.member as? Member.Named)?.ident?.toString()?.let(::rustFieldIdentToKotlin)
+                    val fieldSyn =
+                        if (baseOwner != null && fieldName != null) {
+                            emitter.inspector.structFieldSynTypesByType[baseOwner]?.get(fieldName)
+                        } else {
+                            null
+                        }
+                    val nnArg =
+                        (
+                            fieldSyn
+                                ?.let(::unwrapSynType)
+                                ?.unqualifiedPath()
+                                ?.segments
+                                ?.last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.TypeArg>()
+                            ?.firstOrNull()
+                            ?.type
+                    nnArg?.let { emitter.renderType(it, ctx.selfTypeName).trim() }
+                } else {
+                    null
+                }
         fun isConcreteTarget(ty: String?): Boolean {
             val clean = ty?.removeSuffix("?")?.trim() ?: return false
             if (clean.isEmpty() || clean in setOf("Any", "Nothing", "CVoid", "Unit", "*")) return false
@@ -3428,9 +3498,9 @@ private object PointerAsRefMethodRule : MethodLoweringRule() {
             } ?: return null
         val layoutExpr = emitter.resolveRenderedTypeLayoutExpr(targetTy)
         return if (!layoutExpr.startsWith("UnresolvedTypeLayout")) {
-            "${ctx.recvAtom}.asRef<$targetTy>(typeLayoutT = $layoutExpr)"
+            "${ctx.recvAtom}.${ctx.method}<$targetTy>(typeLayoutT = $layoutExpr)"
         } else {
-            "${ctx.recvAtom}.asRef<$targetTy>()"
+            "${ctx.recvAtom}.${ctx.method}<$targetTy>()"
         }
     }
 }
@@ -4136,7 +4206,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         allMethodArgs.size == 2 &&
         effectiveAdjustedValueArgs.size == 2 &&
         effectiveForwardedWitnessArgs.size == 2 &&
-        inferredRecvTy?.removeSuffix("?")?.trim()?.let { it.startsWith("List<") || it.startsWith("MutableList<") } == true
+        inferredRecvTy?.removeSuffix("?")?.trim()?.let {
+            it.startsWith("List<") || it.startsWith("MutableList<") || it.startsWith("ArrayDeque<")
+        } == true
     ) {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ops.controlflow.ControlFlow")
@@ -4149,7 +4221,18 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         val fAtom = if (emitter.isAtomicPostfixReceiver(allMethodArgs[1], fStr)) fStr else "($fStr)"
         val outFn = effectiveForwardedWitnessArgs[0]
         val resFn = effectiveForwardedWitnessArgs[1]
-        return "run { var $accVar = $initExprStr; for ($itemVar in $seqExpr) { $accVar = when (val $brVar = $fAtom($accVar, $itemVar).branch()) { is ControlFlow.Continue -> $brVar.value; is ControlFlow.Break -> return@run ($resFn)($brVar.value) } }; ($outFn)($accVar) }"
+        val runTypeArg =
+            (
+                emitter.currentTypedLocals[outFn]?.substringAfterLast("->", "")?.trim()
+                    ?: outFn
+                        .takeIf { it.startsWith("fromOutput") && it.endsWith("Fn") }
+                        ?.removePrefix("fromOutput")
+                        ?.removeSuffix("Fn")
+                        ?.takeIf { it in emitter.activeTypeParamNames }
+            )?.takeIf { it.isNotEmpty() && !emitter.hasOutOfScopeTypeNames(it) }
+                ?.let { "<$it>" }
+                .orEmpty()
+        return "run$runTypeArg { var $accVar = $initExprStr; for ($itemVar in $seqExpr) { $accVar = when (val $brVar = $fAtom($accVar, $itemVar).branch()) { is ControlFlow.Continue -> $brVar.value; is ControlFlow.Break -> return@run ($resFn)($brVar.value) } }; ($outFn)($accVar) }"
     }
     val args = valueArgs.joinToString(", ")
     if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {

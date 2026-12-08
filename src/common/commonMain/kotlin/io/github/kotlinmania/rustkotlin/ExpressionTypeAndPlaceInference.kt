@@ -795,6 +795,7 @@ private class ExprTypeInferenceEngine(
                 }
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
+            is Expr.Const -> inferBlockTailType(expr.block.stmts)
             is Expr.If -> emitter.inferJointIfBranchResultType(expr, selfTypeName) ?: inferBlockTailType(expr.thenBranch.stmts)
             is Expr.Match -> inferMatchResultType(expr)
             is Expr.Loop -> inferLoopBreakValueType(expr.body)
@@ -1114,6 +1115,17 @@ private class ExprTypeInferenceEngine(
                 val arity = inspector.tupleStructArityByType[ownerKt]
                 val primaryField = if (arity != null) tupleFieldPropertyName(idx, arity) else emitter.tupleAccessMemberName(expr.base, idx, selfTypeName)
                 inspector.structFieldSynTypesByType[ownerKt]?.get(primaryField)?.let { return emitter.renderType(it, ownerKt) }
+                val localTupleStruct =
+                    emitter.activeLocalBlockItems
+                        .filterIsInstance<Item.Struct>()
+                        .firstOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == ownerKt }
+                (localTupleStruct?.fields as? Fields.Unnamed)
+                    ?.fields
+                    ?.unnamed
+                    ?.toList()
+                    ?.getOrNull(idx)
+                    ?.ty
+                    ?.let { return emitter.renderType(it, ownerKt) }
                 if (idx == 0 && primaryField != "value") {
                     inspector.structFieldSynTypesByType[ownerKt]?.get("value")?.let { return emitter.renderType(it, ownerKt) }
                     inspector.structFieldSynTypesByType[ownerKt]?.get("field0")?.let { return emitter.renderType(it, ownerKt) }
@@ -2634,10 +2646,59 @@ private class ExprTypeInferenceEngine(
                     if (pointee.endsWith("?")) pointee else "$pointee?"
                 } else {
                     val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+                    val nonNullFieldPointee =
+                        if (parsedRecv?.simpleName == "NonNull" && parsedRecv.typeArgs.isEmpty()) {
+                            val fieldExpr = emitter.unwrapParenOrGroupExpr(expr.receiver) as? Expr.Field
+                            val baseOwner = fieldExpr?.base?.let { emitter.inferExprRenderedType(it, selfTypeName) }?.simpleKotlinTypeName()
+                            val fieldName = (fieldExpr?.member as? Member.Named)?.ident?.toString()?.let(::rustFieldIdentToKotlin)
+                            val fieldSyn =
+                                if (baseOwner != null && fieldName != null) {
+                                    inspector.structFieldSynTypesByType[baseOwner]?.get(fieldName)
+                                } else {
+                                    null
+                                }
+                            val nnArg =
+                                (
+                                    fieldSyn
+                                        ?.let(::unwrapSynType)
+                                        ?.unqualifiedPath()
+                                        ?.segments
+                                        ?.last()
+                                        ?.arguments as? PathArguments.AngleBracketed
+                                )?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                                    ?.firstOrNull()
+                                    ?.type
+                            nnArg?.let { emitter.renderType(it, selfTypeName).trim() }
+                        } else {
+                            null
+                        }
                     parsedRecv
                         ?.singleArgOf("AsRef", "AsMut")
+                        ?: parsedRecv?.singleArgOf("NonNull")
+                        ?: nonNullFieldPointee
                         ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
                         ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
+                }
+            }
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+                rawMethod in setOf("filter", "take_while", "skip_while", "rev", "by_ref", "inspect", "take", "skip", "step_by", "enumerate", "find") &&
+                lazyRecvType?.removeSuffix("?")?.trim()?.let { cleanR ->
+                    val h = cleanR.headKotlinTypePath()
+                    h in setOf("List", "MutableList", "ArrayDeque", "Iterable", "Iterator", "Sequence") && !lazyRecvType!!.endsWith("?")
+                } == true -> {
+                val cleanR = lazyRecvType!!.trim()
+                val elemTy = emitter.extractIndexedElementRenderedType(cleanR, selfTypeName)?.trim()
+                when {
+                    elemTy.isNullOrEmpty() -> null
+                    rawMethod == "enumerate" && expr.args.isEmpty() ->
+                        if (cleanR.headKotlinTypePath() == "Iterator") "Sequence<Pair<Int, $elemTy>>" else "List<Pair<Int, $elemTy>>"
+                    rawMethod == "find" && expr.args.size == 1 ->
+                        if (elemTy.endsWith("?")) elemTy else "$elemTy?"
+                    rawMethod == "rev" && expr.args.isEmpty() ->
+                        "List<$elemTy>"
+                    else -> cleanR
                 }
             }
             (rawMethod == "cast_mut" || rawMethod == "cast_const") && expr.args.isEmpty() -> {
@@ -3431,7 +3492,8 @@ internal fun KotlinJ2KEmitter.mutablePlaceReturnType(
             val crateOut = (crateSig.output as? ReturnType.TypeReturn)?.ty
             if (crateOut is SynType.Reference &&
                 crateOut.mutability != null &&
-                unwrapSynType(crateOut.elem) !is SynType.Slice
+                unwrapSynType(crateOut.elem) !is SynType.Slice &&
+                unwrapSynType(crateOut.elem).unqualifiedPath()?.lastKotlinTypeName() != "Vec"
             ) {
                 val singleStmt = crateBlock.stmts.singleOrNull() as? Stmt.ExprStmt
                 val singleRef =
@@ -4695,10 +4757,12 @@ internal fun KotlinJ2KEmitter.castTraitDefaultThisToSelfIfNeeded(
     if (enclosingTraitName != null && expSimple == enclosingTraitName) return renderedExpr
     val starProjectableEnclosing =
         enclosingTraitName != null && isStarProjectableSelfBoundTrait(enclosingTraitName, currentEnclosingTraitDecl)
+    val enclRetMentionsSelfTp =
+        currentEnclosingReturnRenderedType?.let { KotlinTokenWalker(it).containsIdentifier(selfTp) } == true
     val matchesSelf = cleanExp == selfTp || cleanExp == "Self"
     val isTypeParamLike =
         allowTypeParamTarget &&
-            !starProjectableEnclosing &&
+            (!starProjectableEnclosing || enclRetMentionsSelfTp) &&
             expSimple.isNotEmpty() &&
             expSimple[0].isUpperCase() &&
             expSimple !in inspector.declaredTypeNames &&

@@ -5156,7 +5156,8 @@ internal class ExternalKotlinSymbolWalker(
             val isTrackedSimple =
                 normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
                     normalizedTy in setOf("ConstPtr", "MutPtr") ||
-                    (normalizedTy.startsWith("List<") && normalizedTy.endsWith(">"))
+                    (normalizedTy.startsWith("List<") && normalizedTy.endsWith(">")) ||
+                    normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds")
             types += if (isTrackedSimple) normalizedTy else ""
         }
         if (types.any { it.isNotEmpty() }) {

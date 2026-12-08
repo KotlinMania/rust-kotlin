@@ -653,7 +653,7 @@ internal class CallLoweringContext(
         if (explicitGenericArgs.isEmpty() && '<' !in callee) {
             val ptrGenericLeaf = plainCalleeBase.substringAfterLast('.')
             val isPtrGenericIntrinsic =
-                ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "write", "writeUnaligned", "writeVolatile", "dropInPlace", "swapNonoverlapping") &&
+                ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "write", "writeUnaligned", "writeVolatile", "dropInPlace", "swap", "swapNonoverlapping") &&
                     (
                         (plainCalleeBase == ptrGenericLeaf && emitter.importedSimpleNameToPkg[ptrGenericLeaf]?.endsWith(".ptr") == true) ||
                             plainCalleeBase == "ptr.$ptrGenericLeaf" ||
@@ -669,6 +669,9 @@ internal class CallLoweringContext(
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Nothing", "Unit") && !emitter.hasOutOfScopeTypeNames(it) }
                                 ?: inferPtrArgElemType(nonUnitArgs[0], renderedArgList[0])
+                        ptrGenericLeaf == "swap" && nonUnitArgs.size == 2 && renderedArgList.size == 2 ->
+                            inferPtrArgElemType(nonUnitArgs[0], renderedArgList[0])
+                                ?: inferPtrArgElemType(nonUnitArgs[1], renderedArgList[1])
                         ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "swapNonoverlapping") && nonUnitArgs.size == 3 && renderedArgList.size == 3 ->
                             inferPtrArgElemType(nonUnitArgs[0], renderedArgList[0])
                                 ?: inferPtrArgElemType(nonUnitArgs[1], renderedArgList[1])
@@ -2683,7 +2686,15 @@ internal class CallLoweringContext(
             }
             val ownerPkg =
                 emitter.importedSimpleNameToPkg[ownerSimple]
+                    ?: emitter.scopeBuilder
+                        .resolveModuleBinding(ownerSimple)
+                        ?.takeIf { !it.isModuleImport }
+                        ?.importedPath
+                        ?.substringBeforeLast('.', missingDelimiterValue = "")
+                        ?.takeIf { it.isNotEmpty() }
                     ?: emitter.resolveCrateSubpackageTargetPkg(ownerSimple)
+                    ?: emitter.headerContext.externalCrateSymbolPackages.values
+                        .firstNotNullOfOrNull { symMap -> symMap[ownerSimple]?.singleOrNull() }
                     ?: emitter.headerContext.crateStandaloneTraitImplSubpackages.entries
                         .firstOrNull { (k, _) -> k.first == ownerSimple }
                         ?.value
@@ -2710,7 +2721,11 @@ internal class CallLoweringContext(
                         isUnconstrainedBlanketTraitUfcs
                 )
             ) {
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$ownerPkg.$methodBase")
+                val fullMethodImport = "$ownerPkg.$methodBase"
+                CoreIntrinsicLowering.registerCoreImport(emitter, fullMethodImport)
+                if (isUnconstrainedBlanketTraitUfcs) {
+                    emitter.overloadableExtensionImports += "import $fullMethodImport"
+                }
             }
             val rawMethodName =
                 plainFuncPath
@@ -4268,6 +4283,14 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                         .default(),
                 )
             }
+        }
+        val externalTraitPkg =
+            emitter.headerContext.externalCrateSymbolPackages.values
+                .firstNotNullOfOrNull { symMap -> symMap[ownerKt]?.singleOrNull() }
+        if (externalTraitPkg != null && externalTraitPkg != emitter.headerContext.packageName) {
+            val fqExtMethod = "$externalTraitPkg.$methodKt"
+            CoreIntrinsicLowering.registerCoreImport(emitter, fqExtMethod)
+            emitter.overloadableExtensionImports += "import $fqExtMethod"
         }
         val syntheticCall =
             Expr.MethodCall(

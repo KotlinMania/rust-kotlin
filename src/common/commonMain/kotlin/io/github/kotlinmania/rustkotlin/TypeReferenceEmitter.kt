@@ -2600,15 +2600,48 @@ internal class TypeParameterClauseEmitter(
                         ?: CrateTraitAstRegistry.lookup(emitter.headerContext.crateTraitAstRegistryKey)[ktTrait]
                 )?.items?.none { it is TraitItem.Fn } == true
         if (!forImplOrTraitType && ktTrait in emitter.headerContext.crateNonNominalOnlyTraits) {
+            val traitAst = emitter.lookupDeclaredTraitAst(ktTrait, bound.path)
             val superTraits =
-                emitter
-                    .lookupDeclaredTraitAst(ktTrait, bound.path)
+                traitAst
                     ?.supertraits
                     ?.toList()
                     .orEmpty()
+            val formalTraitParams =
+                traitAst
+                    ?.generics
+                    ?.params
+                    ?.toList()
+                    .orEmpty()
+                    .filterIsInstance<GenericParam.TypeParam>()
+            val actualBoundTypeArgs =
+                (lastSeg.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    .orEmpty()
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .map { emitter.renderType(it.type, selfTypeName) }
+            val superSubst =
+                buildMap<String, String> {
+                    for ((idx, tp) in formalTraitParams.withIndex()) {
+                        val formalName = rustTypeIdentToKotlin(tp.ident.cleanIdent())
+                        val actual =
+                            actualBoundTypeArgs.getOrNull(idx)
+                                ?: tp.default?.let { defSyn ->
+                                    val renderedDef = emitter.renderType(defSyn.type, selfTypeName)
+                                    if (renderedDef == "Self" && boundedTp != null) boundedTp else renderedDef
+                                }
+                                ?: boundedTp
+                        if (actual != null && actual.isNotEmpty() && actual != formalName) {
+                            put(formalName, actual)
+                        }
+                    }
+                    if (boundedTp != null) put("Self", boundedTp)
+                }
             for (sup in superTraits) {
                 val renderedSup = renderTypeParamBound(sup, forImplOrTraitType = false, projectedAssociatedNames = projectedAssociatedNames)
-                if (renderedSup != null) return renderedSup
+                if (renderedSup != null) {
+                    return if (superSubst.isNotEmpty()) substituteTypeParamsLexical(renderedSup, superSubst) else renderedSup
+                }
             }
             return null
         }

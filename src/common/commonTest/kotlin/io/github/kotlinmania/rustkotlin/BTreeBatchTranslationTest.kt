@@ -7381,4 +7381,216 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "specFromIterVecDequeT(iter)")
         assertFalse("(a).read()" in allocKt, allocKt)
     }
+
+    @Test
+    fun wave48ZeroErrorTargetsCmpBufReadGenericDrainLineWriterShimBufWriterBufReaderAndVecDeque() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val cmpSrc =
+            """
+            pub trait PartialEq<Rhs = Self> {
+                fn eq(&self, other: &Rhs) -> bool;
+            }
+            trait BytewiseEq<Rhs = Self>: PartialEq<Rhs> {}
+            impl BytewiseEq for u8 {}
+            pub trait SlicePartialEq<B> {
+                fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool;
+            }
+            impl<A: BytewiseEq> SlicePartialEq<A> for A {
+                fn equal_same_length(lhs: *const A, rhs: *const A, len: usize) -> bool {
+                    let _ = (lhs, rhs, len);
+                    true
+                }
+            }
+            """.trimIndent()
+        val cmpMeta = buildCrateRawAbiMetadataFromSources(listOf("slice/cmp.rs" to cmpSrc), splitModuleRoots = true)
+        val cmpKt =
+            renderSingleKotlinFile(
+                cmpSrc,
+                FileHeaderContext(
+                    packageName = "$coreNs.slice.cmp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(cmpMeta),
+            ).text
+        assertContains(cmpKt, "A : PartialEq<A>")
+        assertFalse("A : PartialEq<Rhs>" in cmpKt, cmpKt)
+
+        val bufWriterSrc =
+            """
+            pub struct BufWriter<W> {
+                inner: W,
+                buf: Vec<u8>,
+            }
+            impl<W> BufWriter<W> {
+                pub fn get_mut(&mut self) -> &mut W {
+                    &mut self.inner
+                }
+                pub fn buffer_mut(&mut self) -> &mut Vec<u8> {
+                    &mut self.buf
+                }
+                pub fn write_to_buf(&mut self, buf: &[u8]) -> usize {
+                    buf.len()
+                }
+            }
+            """.trimIndent()
+        val utilSrc =
+            """
+            pub struct Split<B>(B, u8);
+            pub struct Lines<B>(B);
+            pub fn split<B>(buf: B, byte: u8) -> Split<B> {
+                Split(buf, byte)
+            }
+            pub fn lines<B>(buf: B) -> Lines<B> {
+                Lines(buf)
+            }
+            """.trimIndent()
+        val allocSrc =
+            """
+            use core::io::IoSlice;
+            use core::io::SizeHint;
+            use core::ops::Try;
+            use core::ptr::NonNull;
+            use crate::bufwriter::BufWriter;
+            use crate::util::{Split, Lines, split, lines};
+
+            pub trait BufRead: Sized {
+                fn fill_buf(&mut self) -> &[u8];
+                fn split(self, byte: u8) -> Split<Self> {
+                    split(self, byte)
+                }
+                fn lines(self) -> Lines<Self> {
+                    lines(self)
+                }
+            }
+            pub fn copy_from_buf<W>(writer: &mut BufWriter<W>) -> usize {
+                let buf = writer.buffer_mut();
+                buf.len()
+            }
+            pub struct BufReader<R> {
+                inner: R,
+            }
+            impl<R> BufReader<R> {
+                pub fn get_ref(&self) -> &R {
+                    &self.inner
+                }
+            }
+            impl<T> SizeHint for BufReader<T> {
+                fn lower_bound(&self) -> usize {
+                    SizeHint::lower_bound(self.get_ref())
+                }
+            }
+            pub struct LineWriterShim<'a, W> {
+                buffer: &'a mut BufWriter<W>,
+            }
+            impl<'a, W> LineWriterShim<'a, W> {
+                pub fn scan_and_buffer(&mut self, bufs: &[IoSlice<'_>]) -> (Option<usize>, usize) {
+                    let last = bufs.iter().enumerate().rev().find_map(|(i, buf)| {
+                        if buf.is_empty() { None } else { Some(i) }
+                    });
+                    let buffered: usize = bufs
+                        .iter()
+                        .filter(|buf| !buf.is_empty())
+                        .map(|buf| self.buffer.write_to_buf(buf))
+                        .sum();
+                    (last, buffered)
+                }
+                pub fn find_first_nonempty(&mut self, bufs: &[IoSlice<'_>]) -> usize {
+                    let mut iter = bufs.iter();
+                    if let Some(buf) = iter.by_ref().find(|&buf| !buf.is_empty()) {
+                        self.buffer.write_to_buf(buf)
+                    } else {
+                        0
+                    }
+                }
+            }
+            pub struct VecDeque<T> {
+                pub head: usize,
+                pub len: usize,
+            }
+            impl<T> VecDeque<T> {
+                fn ptr(&self) -> *mut T { core::ptr::null_mut() }
+                pub fn swap_elems(&mut self, i: usize, j: usize) {
+                    unsafe {
+                        core::ptr::swap(self.ptr().add(i), self.ptr().add(j));
+                    }
+                }
+                pub fn prepend<I: IntoIterator<Item = T>>(&mut self, other: I)
+                where
+                    I::IntoIter: DoubleEndedIterator,
+                {
+                    let _rev = other.into_iter().rev();
+                }
+            }
+            pub struct Drain<'a, T: 'a> {
+                deque: NonNull<VecDeque<T>>,
+            }
+            impl<T> Drop for Drain<'_, T> {
+                fn drop(&mut self) {
+                    struct DropGuard<'r, 'a, T>(&'r mut Drain<'a, T>);
+                    impl<T> Drop for DropGuard<'_, '_, T> {
+                        fn drop(&mut self) {
+                            let source_deque = unsafe { self.0.deque.as_mut() };
+                            let _h = source_deque.head;
+                        }
+                    }
+                    let _g = DropGuard(self);
+                }
+            }
+            pub struct DequeIter<'a, T> {
+                i1: core::slice::Iter<'a, T>,
+            }
+            impl<'a, T> DequeIter<'a, T> {
+                pub fn try_fold_items<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, &T) -> R,
+                    R: Try<Output = B>,
+                {
+                    let acc = self.i1.try_fold(init, &mut f)?;
+                    self.i1.try_fold(acc, f)
+                }
+                pub fn advance_arm(&mut self, flag: bool, n: usize) -> Result<(), core::num::NonZero<usize>> {
+                    if flag {
+                        Ok(())
+                    } else {
+                        self.i1.advance_by(n)
+                    }
+                }
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf("bufwriter.rs" to bufWriterSrc, "util.rs" to utilSrc, "alloc_wave48.rs" to allocSrc),
+                splitModuleRoots = true,
+            )
+        val allocKt =
+            renderSingleKotlinFile(
+                allocSrc,
+                FileHeaderContext(
+                    packageName = "$allocNs.io.wave48",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                    externalCrateSymbolPackages = mapOf("core" to mapOf("SizeHint" to listOf("$coreNs.io.sizehint"))),
+                ).withCrateMetadata(allocMeta),
+            ).text
+        assertContains(allocKt, "split((this as T), byte)")
+        assertContains(allocKt, "lines((this as T))")
+        assertContains(allocKt, "buf.len()")
+        assertFalse("buf.get().len()" in allocKt, allocKt)
+        assertContains(allocKt, "import $coreNs.io.sizehint.lowerBound")
+        assertContains(allocKt, ".asReversed().firstNotNullOfOrNull(")
+        assertContains(allocKt, "this.buffer.writeToBuf(buf.deref())")
+        assertContains(allocKt, "while (iter.isNotEmpty())")
+        assertContains(allocKt, "swap<T>(")
+        assertContains(allocKt, "other.iterator().asSequence().toList().asReversed()")
+        assertContains(allocKt, "this.value.deque.asMut<VecDeque<T, Global>>()")
+        assertContains(allocKt, "run<R> { var tryFoldAcc")
+        assertContains(allocKt, "Result.Err<Unit, NonZero<Int, NonZeroUsizeInner>>(NonZero.newUnchecked(")
+    }
 }
