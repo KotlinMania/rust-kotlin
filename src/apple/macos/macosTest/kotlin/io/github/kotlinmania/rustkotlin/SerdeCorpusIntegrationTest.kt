@@ -276,7 +276,7 @@ class SerdeCorpusIntegrationTest {
             val parseKt = translateStdout("parse")
             assertContains(parseKt, "public interface Parse<T>")
             assertContains(parseKt, "public fun parse(input: ParseStream): Result<T>")
-            assertContains(parseKt, "public interface Parser<out Output>")
+            assertContains(parseKt, "public interface Parser<Output>")
             assertContains(parseKt, "public fun <T> ((ParseStream) -> Result<T>).parse2(")
             assertFalse(parseKt.contains("typealias Output<T> = T"))
 
