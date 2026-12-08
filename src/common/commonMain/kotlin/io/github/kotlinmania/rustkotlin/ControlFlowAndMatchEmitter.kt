@@ -563,7 +563,12 @@ internal class SubjectMatchConditionEmitter(
                             "else"
                         }
                     }
-                    coreResultInfo != null -> "is ${coreResultInfo.first}<*, *>"
+                    coreResultInfo != null ->
+                        if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
+                            "is ${coreResultInfo.first}"
+                        } else {
+                            "is ${coreResultInfo.first}<*, *>"
+                        }
                     else -> {
                         val variantType = qualifiedVariantType(pat.path, subjectText)
                         if (emitter.plainTupleStructPatternArity(variantType) != null) {
@@ -646,7 +651,12 @@ internal class SubjectMatchConditionEmitter(
                     }
                     predicates.requiresBooleanCondition(pat) ->
                         PatternBooleanConditionEmitter(emitter, selfTypeName).render(pat, rhs, indent)
-                    coreResultInfo != null -> "$rhs is ${coreResultInfo.first}<*, *>"
+                    coreResultInfo != null ->
+                        if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
+                            "$rhs is ${coreResultInfo.first}"
+                        } else {
+                            "$rhs is ${coreResultInfo.first}<*, *>"
+                        }
                     else -> {
                         val variantType = qualifiedVariantType(pat.path, rhs)
                         if (emitter.plainTupleStructPatternArity(variantType) != null) {
@@ -866,7 +876,12 @@ internal class PatternBooleanConditionEmitter(
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
         if (coreResultInfo != null) {
-            val castType = "${coreResultInfo.first}<*, *>"
+            val castType =
+                if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
+                    coreResultInfo.first
+                } else {
+                    "${coreResultInfo.first}<*, *>"
+                }
             val elemRecv =
                 if (allowSmartCast && emitter.scopeBuilder.isSmartCastableLocalKotlinName(subjectExpr)) {
                     subjectExpr
@@ -1295,7 +1310,7 @@ internal class MatchArmBindingExtractor(
             if (nonWild.isNotEmpty()) {
                 buildList {
                     if (useCheckSmartCast) {
-                        add("${indent}check($subjectText is $castVariantType)")
+                        add("${indent}check($subjectText is $isVariantType)")
                     }
                     add("${indent}$bindingKeyword (${names.joinToString(", ")}) = $castTargetExpr")
                 }
@@ -3242,7 +3257,7 @@ internal fun KotlinJ2KEmitter.isGenericUnitEnumVariant(variantType: String): Boo
 internal fun KotlinJ2KEmitter.starProjectedVariantIsType(variantType: String): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
-    return parsed.withStarProjection(lookupEnumVariantTypeArity(variantType))
+    return parsed.headPath
 }
 
 internal fun KotlinJ2KEmitter.parameterizedVariantCastType(

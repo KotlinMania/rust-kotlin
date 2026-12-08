@@ -259,4 +259,77 @@ class BTreeBatchTranslationTest {
         assertContains(splitKt, "val lengthB: Int")
         assertFalse(splitKt.contains("val (lengthA, lengthB)"), splitKt)
     }
+
+    @Test
+    fun coreIteratorTraitsAndPeekableAdapterAndLocalTraitHoistingLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val iterRs =
+            """
+            pub trait Iterator {
+                type Item;
+                fn next(&mut self) -> Option<Self::Item>;
+                fn advance_by(&mut self, n: usize) -> Result<(), usize> {
+                    trait SpecAdvanceBy {
+                        fn spec_advance_by(&mut self, n: usize) -> Result<(), usize>;
+                    }
+                    impl<I: Iterator> SpecAdvanceBy for I {
+                        fn spec_advance_by(&mut self, n: usize) -> Result<(), usize> {
+                            Ok(())
+                        }
+                    }
+                    self.spec_advance_by(n)
+                }
+            }
+            pub trait TrustedLen: Iterator {}
+            """.trimIndent()
+        val doubleEndedRs =
+            """
+            use super::iterator::Iterator;
+            pub trait DoubleEndedIterator: Iterator {
+                fn next_back(&mut self) -> Option<Self::Item>;
+            }
+            """.trimIndent()
+        val peekableRs =
+            """
+            use super::iterator::Iterator;
+            pub trait MyMarker {}
+            pub struct Peekable<I: Iterator> {
+                iter: I,
+                peeked: Option<Option<I::Item>>,
+            }
+            impl<I: Iterator + MyMarker> MyMarker for Peekable<I> {}
+            """.trimIndent()
+        val metadata =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "iterator.rs" to iterRs,
+                    "double_ended.rs" to doubleEndedRs,
+                    "peekable.rs" to peekableRs,
+                ),
+                splitModuleRoots = true,
+            )
+        val baseCoreHeader =
+            FileHeaderContext(
+                packageName = "$coreNs.iterator",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = coreNs,
+                crateNamespaces = mapOf("core" to coreNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(metadata)
+
+        val iterKt = renderSingleKotlinFile(iterRs, baseCoreHeader).text
+        assertContains(iterKt, "private interface SpecAdvanceBy")
+        assertFalse(iterKt.contains("        interface SpecAdvanceBy"), iterKt)
+
+        val doubleEndedKt = renderSingleKotlinFile(doubleEndedRs, baseCoreHeader.copy(packageName = "$coreNs.doubleended")).text
+        assertContains(doubleEndedKt, "interface DoubleEndedIterator<")
+        assertContains(doubleEndedKt, ": Iterator<")
+        assertContains(doubleEndedKt, "import $coreNs.iterator.Iterator")
+
+        val peekableKt = renderSingleKotlinFile(peekableRs, baseCoreHeader.copy(packageName = "$coreNs.peekable")).text
+        assertContains(peekableKt, "public open class Peekable<I : Iterator<Item>, Item>")
+        assertContains(peekableKt, "class PeekableMyMarkerAdapter<I, Item>")
+        assertContains(peekableKt, "fun <I, Item> Peekable<I, Item>.asMyMarker()")
+    }
 }

@@ -1718,6 +1718,9 @@ private class CrateAbiSessionScanner(
             traitSupertraits = traitSupertraits,
             traitSupertraitBindings = traitSupertraitBindings,
             traitDefaultlessAssocTypes = traitDefaultlessAssocTypes,
+            skipImplicitSupertrait = { superKt ->
+                superKt in RUST_STD_IMPLICIT_SUPERTRAITS && superKt !in declaredTraitAsts
+            },
         )
         recordCrossFileTraitImpls(expandedFilesForFns)
         recordFnGenericLiftingSpecs(expandedFilesForFns)
@@ -3848,7 +3851,7 @@ private class CrateAbiSessionScanner(
             if (traitReferencesSelfOutsideReceiver(item)) {
                 selfParameterizedTraits += ktTrait
             }
-            val superEntries = extractTraitSupertraitBindings(item, allowRawAbi = rawAbiMode) { it !in sameFileTraitNames }
+            val superEntries = extractTraitSupertraitBindings(item, allowRawAbi = rawAbiMode) { false }
             if (superEntries.isNotEmpty()) {
                 val superNames = superEntries.map { it.first }.distinct()
                 traitSupertraits[ktTrait] = superNames

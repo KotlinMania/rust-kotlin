@@ -614,7 +614,9 @@ internal fun KotlinJ2KEmitter.renderItemType(
     }
     val rawIdent = item.ident.toString().removePrefix("r#")
     val rhs = renderTypeAliasRhs(rawIdent = rawIdent, ktName = name, ty = item.ty, hasTypeParams = typeParams.isNotEmpty())
-    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams") {
+    val aliasTpNames = item.generics.kotlinTypeParamNames().toSet()
+    val rhsProjectsTypeParam = '.' in rhs && rhs.substringBefore('.').trim() in aliasTpNames
+    if (rhs.isEmpty() || rhs == name || rhs == "$name$typeParams" || rhsProjectsTypeParam) {
         inspector.declaredTypeNames.remove(name)
         return ""
     }

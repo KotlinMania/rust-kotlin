@@ -149,7 +149,10 @@ internal class KotlinJ2KEmitter(
                 traitDefaultlessAssocTypes = sym.traitDefaultlessAssocTypes,
                 fallbackDefaultlessAssocTypes = headerContext.crateTraitDefaultlessAssocTypes,
                 skipImplicitSupertrait = { superKt ->
-                    superKt in RUST_STD_IMPLICIT_SUPERTRAITS && superKt !in sym.declaredTraitsByName
+                    superKt in RUST_STD_IMPLICIT_SUPERTRAITS &&
+                        superKt !in sym.declaredTraitsByName &&
+                        superKt !in headerContext.crateTraitDefaultlessAssocTypes &&
+                        superKt !in headerContext.crateSelfParameterizedTraits
                 },
             )
             sym.closeFfiReferencedTypeAliases()

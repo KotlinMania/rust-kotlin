@@ -1197,6 +1197,16 @@ internal class CallLoweringContext(
                     )
                 ) {
                     "CONST_PTR"
+                } else if (
+                    isStdlibMutPtrCallParam(rawCallSegs, paramSynTy, argIdx) ||
+                    (
+                        argIdx == 0 &&
+                            rawCallSegs.size == 1 &&
+                            rawCallSegs[0] in setOf("write", "write_unaligned", "write_volatile", "write_bytes", "replace", "drop_in_place") &&
+                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawCallSegs[0])]?.endsWith(".ptr") == true
+                    )
+                ) {
+                    "MUT_PTR"
                 } else {
                     val unwrappedParam = paramSynTy?.let(::unwrapSynType)
                     when {

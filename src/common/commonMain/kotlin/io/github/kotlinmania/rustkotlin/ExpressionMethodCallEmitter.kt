@@ -1992,6 +1992,26 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
+        if ((rawMethod == "max" || rawMethod == "min") && args.size == 1 && ctx.recvNumericKindForMethod == null) {
+            val recvSimple =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.simpleKotlinTypeName()
+            val hasDeclaredMaxMin =
+                emitter.inspector.instanceMethodsByType.values
+                    .any { rawMethod in it } ||
+                    emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$rawMethod") }
+            if ((recvSimple in emitter.activeTypeParamNames || (recvSimple == null && emitter.activeTypeParamNames.isNotEmpty() && !hasDeclaredMaxMin)) &&
+                !emitter.headerContext.rawAbiMode
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+                val arg0 = args[0]
+                val op = if (rawMethod == "max") ">=" else "<="
+                return "(if (kmCompareValues($receiver, $arg0) $op 0) $receiver else $arg0)"
+            }
+        }
         if (rawMethod == "into" && args.isEmpty()) {
             val expectedType = ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
             val targetTy = expectedType?.removeSuffix("?")?.trim()

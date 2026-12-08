@@ -315,8 +315,8 @@ class Round2AndWitnessLoweringTest {
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(singleRust), stdHeader)
         assertTrue("Gen.None" !in kt, "Did not expect bogus Gen.None in:\n$kt")
-        assertContains(kt, "(this as Gen.Pair<E>).field1 == null")
-        assertContains(kt, "as Gen.Ref<E>")
+        assertContains(kt, "is Gen.Pair")
+        assertContains(kt, "is Gen.Ref")
         assertTrue("extGet(name).inner" !in kt, "Did not expect .inner on raw pointer .cast() in:\n$kt")
         assertTrue("ivarAt<I>" !in kt, "Expected orphan type arg <I> to be stripped in:\n$kt")
         assertContains(kt, "CStr.fromPtr((p).asConstPtr())")
@@ -643,7 +643,7 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.defs.retainPtr" !in useSiteKt,
             "Did not expect receiverless inherent impl to register top-level companion extension import:\n$useSiteKt",
         )
-        assertContains(useSiteKt, "as Tagged.Pair<ConcreteTag>")
+        assertContains(useSiteKt, "is Tagged.Pair")
     }
 
     @Test
@@ -781,7 +781,7 @@ class Round2AndWitnessLoweringTest {
         )
         assertContains(consumerKt, "public data class ParseError(public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError)")
         assertContains(consumerKt, "public fun from(e: io.github.kotlinmania.sample.crate.src.helper.ParseError): WrapError")
-        assertContains(consumerKt, "as EncHelper.Pair<DefaultTag>")
+        assertContains(consumerKt, "is EncHelper.Pair")
 
         val extRust =
             """
@@ -2304,7 +2304,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "AsciiChar")
         assertContains(kt, "AsciiChar.Null")
         assertFalse("ascii.Char" in kt, kt)
-        assertContains(kt, "is ErrorData.Os<*>")
+        assertContains(kt, "is ErrorData.Os")
         assertFalse("is Inner.Os" in kt, kt)
         for (i in 0..7) {
             assertContains(kt, "segs[$i]")
@@ -3267,7 +3267,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Char.MIN_VALUE")
         assertContains(kt, "{ NonZero.new<NonZeroU8Inner, UByte>(it) }")
         assertContains(kt, "stepForwardCheckedNonZeroUByte(start, count)")
-        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<C>).value; else -> return null }")
+        assertContains(kt, "when (val tryVariant = d) { is ErrorData.Custom -> tryVariant.value; else -> return null }")
         assertContains(kt, "var selfRef = p.first")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.range.Range\n"))
     }
@@ -3377,7 +3377,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "this.start.clone().let { traitRecv0 -> traitRecv0.forwardChecked(traitRecv0, 1) }")
         assertFalse(kt.contains("Step.forwardChecked(this.start.clone(), 1)"))
         assertFalse(kt.contains("UShort.forwardChecked"))
-        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom<*> -> (tryVariant as ErrorData.Custom<CustomOwner>).value;")
+        assertContains(kt, "when (val tryVariant = this.repr.intoData()) { is ErrorData.Custom -> tryVariant.value;")
         assertContains(kt, "Char.MAX_VALUE.code.toUInt()")
         assertContains(kt, "UInt.forwardChecked(start.toBits(), count)?.let({ Ipv4Addr.fromBits(it) })")
         assertContains(collisionKt, "io.github.kotlinmania.rustlang.core.range.Range(start = s, end = e)")
@@ -3466,7 +3466,7 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.get")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.asAscii")
-        assertContains(kt, "ErrorData.Custom<CustomOwner>")
+        assertContains(kt, "is ErrorData.Custom")
         assertContains(kt, "this.write(bufs[0].deref())")
         assertContains(kt, "v4?.let({ IpAddr.V4(it) })")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.checkedMul as coreNumCheckedMul")

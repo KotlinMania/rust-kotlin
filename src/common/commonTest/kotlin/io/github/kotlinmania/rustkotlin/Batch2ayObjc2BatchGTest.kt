@@ -312,6 +312,7 @@ class Batch2ayObjc2BatchGTest {
             )
         val staticStrKt = generated.entries.firstOrNull { it.key.endsWith("StaticStr.kt") }?.value
         assertNotNull(staticStrKt, "Expected StaticStr.kt")
-        assertContains(staticStrKt, "as Helper.Item<Encoding>")
+        assertContains(staticStrKt, "is Helper.Item ->")
+        assertContains(staticStrKt, "val (inner) = matchVal")
     }
 }

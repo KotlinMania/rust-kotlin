@@ -1075,7 +1075,7 @@ internal class TypePathLoweringContext(
             (ktBaseIdent.length == 1 && ktBaseIdent[0] in 'A'..'Z') ||
             ktBaseIdent in emitter.inspector.enumVariantSimpleNames ||
             ktBaseIdent in emitter.inspector.importedEnumVariantSimpleNames ||
-            (ktBaseIdent in KOTLIN_STDLIB_SHADOWED_IMPORTS && rawName != "Float") ||
+            (ktBaseIdent in KOTLIN_STDLIB_SHADOWED_IMPORTS && rawName != "Float" && !(ktBaseIdent == "Iterator" && emitter.hasCrateDeclaredTrait("Iterator"))) ||
             emitter.headerContext.crateSymbolSubpackages.isEmpty()
         ) {
             return
@@ -2094,12 +2094,25 @@ internal class TypeParameterClauseEmitter(
                 excludeNames = excludeNames,
                 whereClauses = listOfNotNull(generics.whereClause),
             ).removePrefix("<").removeSuffix(">")
+        val declaredParamNames =
+            KotlinTokenWalker
+                .splitTopLevelCommaList(declared)
+                .map {
+                    it
+                        .substringBefore(':')
+                        .trim()
+                        .removePrefix("out ")
+                        .removePrefix("in ")
+                        .removePrefix("reified ")
+                        .trim()
+                }.filter(String::isNotEmpty)
+                .toSet()
         val associated =
             emitter
                 .sourceAssociatedParameters(generics, ownerSimple)
                 .map { it.associated }
                 .distinct()
-                .filter { it !in excludeNames }
+                .filter { it !in excludeNames && it !in declaredParamNames }
         val parts = listOf(declared).filter(String::isNotEmpty) + associated
         return if (parts.isEmpty()) "" else "<${parts.joinToString(", ")}>"
     }
@@ -2327,7 +2340,8 @@ internal class TypeParameterClauseEmitter(
         }
         if ((boundedTp != null || forImplOrTraitType) &&
             (last == "IntoIterator" || last in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator")) &&
-            ktTrait !in emitter.inspector.declaredTypeNames
+            ktTrait !in emitter.inspector.declaredTypeNames &&
+            !emitter.hasCrateDeclaredTrait(ktTrait)
         ) {
             val angleArgs = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList()
             val itemTy =

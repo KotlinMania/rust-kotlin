@@ -335,10 +335,10 @@ class ObjcExternMacrosTest {
         assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Primitive.*"))
         assertFalse(helperKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
         assertFalse(userKt.contains("import io.github.kotlinmania.sample.helper.Helper.*"))
-        assertContains(helperKt, "is Helper.Primitive<*>")
-        assertContains(helperKt, "is Helper.BitField<*>")
+        assertContains(helperKt, "is Helper.Primitive")
+        assertContains(helperKt, "is Helper.BitField")
         assertContains(helperKt, "val (size, _) =")
-        assertContains(userKt, "is Helper.BitField<*>")
+        assertContains(userKt, "is Helper.BitField")
         assertContains(userKt, "val (sz, _) =")
     }
 

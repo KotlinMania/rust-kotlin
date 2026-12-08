@@ -2815,7 +2815,10 @@ private class UseItemImportEmitter(
             val coreMappedFmtOrHashLeaf =
                 !headerContext.rawAbiMode &&
                     finalSimpleName in CORE_MAPPED_FORMER_ERASED_STDLIB_IMPORTS
+            val isCrateDeclaredIterTrait =
+                finalSimpleName == "Iterator" && emitter.hasCrateDeclaredTrait("Iterator")
             if (leaf.alias == null && root in STDLIB_CRATE_ROOTS &&
+                !isCrateDeclaredIterTrait &&
                 (
                     finalSimpleName in KOTLIN_STDLIB_SHADOWED_IMPORTS ||
                         (finalSimpleName in STDLIB_ERASED_OR_BUILTIN_IMPORTS && !coreMappedFmtOrHashLeaf)

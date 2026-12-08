@@ -459,6 +459,21 @@ private class BlockEmissionScope(
             if (itemInStmt is Item.Impl && emitter.extractAttachableDirectOwnerTypeName(itemInStmt, localScopeItems) in localAttachableNames) {
                 continue
             }
+            if (itemInStmt is Item.Trait) {
+                val traitKt = rustTypeIdentToKotlin(itemInStmt.ident.toString())
+                val key = "localTrait:$traitKt"
+                if (key !in emitter.synthesizedSamDeclarations) {
+                    val hoisted =
+                        emitter
+                            .renderItemTrait(itemInStmt, indent = "", isLocalItem = false)
+                            .replaceFirst("public interface ", "private interface ")
+                            .replaceFirst("internal interface ", "private interface ")
+                    if (hoisted.isNotBlank()) {
+                        emitter.synthesizedSamDeclarations[key] = hoisted
+                    }
+                }
+                continue
+            }
             val declName =
                 when (itemInStmt) {
                     is Item.Struct -> rustTypeIdentToKotlin(itemInStmt.ident.toString())

@@ -2919,9 +2919,65 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
     if (!reserveUniqueSignature(scopeSignatures, "type:$adapterName")) return emptyList()
 
     val adapterVis = if (selfParameterized) "internal " else computeConditionalAdapterVisibility(ownerBase, traitDecl, item.generics)
-    val typeParams = renderTypeParameters(item.generics, selfTypeName = selfTypeRendered)
-    val typeArgs = renderTypeArgumentsFromGenerics(item.generics)
-    val whereClause = renderWhereClause(item.generics.whereClause, selfTypeName = selfTypeRendered, ownerGenerics = item.generics)
+    val baseTpNames = item.generics.kotlinTypeParamNames()
+    val rawTypeParams = renderTypeParameters(item.generics, selfTypeName = selfTypeRendered)
+    val rawTypeArgs = renderTypeArgumentsFromGenerics(item.generics)
+    val existingParamNames =
+        KotlinTokenWalker
+            .splitTopLevelCommaList(rawTypeParams.removePrefix("<").removeSuffix(">"))
+            .map {
+                it
+                    .substringBefore(':')
+                    .trim()
+                    .removePrefix("out ")
+                    .removePrefix("in ")
+                    .trim()
+            }.filter(String::isNotEmpty)
+            .toSet()
+    val existingArgNames =
+        KotlinTokenWalker
+            .splitTopLevelCommaList(rawTypeArgs.removePrefix("<").removeSuffix(">"))
+            .map(String::trim)
+            .filter(String::isNotEmpty)
+            .toSet()
+    val synthesizedSelfTps =
+        selfTypeRendered
+            .asKotlinRenderedType()
+            ?.typeArgs
+            .orEmpty()
+            .map { it.trim().removeSuffix("?") }
+            .filter { arg ->
+                arg.isNotEmpty() &&
+                    arg.first().isUpperCase() &&
+                    arg.all { it.isLetterOrDigit() || it == '_' } &&
+                    arg !in baseTpNames &&
+                    arg !in inspector.declaredTypeNames &&
+                    arg !in importedSimpleNameToPkg &&
+                    arg !in headerContext.crateSymbolSubpackages &&
+                    arg !in setOf("Any", "Unit", "Nothing", "Boolean", "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Float", "Double", "Char", "String")
+            }.distinct()
+    val missingParamTps = synthesizedSelfTps.filter { it !in existingParamNames }
+    val missingArgTps = (existingParamNames + synthesizedSelfTps).filter { it !in existingArgNames }
+    val typeParams =
+        if (missingParamTps.isEmpty()) {
+            rawTypeParams
+        } else if (rawTypeParams.isEmpty()) {
+            "<${missingParamTps.joinToString(", ")}>"
+        } else {
+            "${rawTypeParams.removeSuffix(">")}, ${missingParamTps.joinToString(", ")}>"
+        }
+    val typeArgs =
+        if (missingArgTps.isEmpty()) {
+            rawTypeArgs
+        } else if (rawTypeArgs.isEmpty()) {
+            "<${missingArgTps.joinToString(", ")}>"
+        } else {
+            "${rawTypeArgs.removeSuffix(">")}, ${missingArgTps.joinToString(", ")}>"
+        }
+    val whereClause =
+        withGenericParamScope(item.generics, extraTypeParams = existingParamNames + synthesizedSelfTps) {
+            renderWhereClause(item.generics.whereClause, selfTypeName = selfTypeRendered, ownerGenerics = item.generics)
+        }
     val extTypePrefix = if (typeParams.isEmpty()) "" else "$typeParams "
 
     val prevStandaloneTrait = currentStandaloneImplTraitPath

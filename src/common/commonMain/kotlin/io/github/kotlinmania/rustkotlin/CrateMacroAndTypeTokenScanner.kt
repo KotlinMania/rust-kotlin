@@ -863,7 +863,10 @@ internal class ModuleTokenTreeScanner(
                     cursor.scanPubTypeDeclaration(baseIdx, subpkg, skippedByCfg, sink)
                 } else {
                     val rawIdent = cursor.identAt(baseIdx + 1)
-                    if (rawIdent != null && !skippedByCfg) {
+                    if (rawIdent != null &&
+                        !skippedByCfg &&
+                        rawIdent !in setOf("Item", "Output", "Source", "IntoIter", "Target", "Residual")
+                    ) {
                         sink.registerSymbol(KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode), subpkg)
                     }
                     cursor.skipAfterItemHeader(baseIdx + 1, semicolonOnly = true)

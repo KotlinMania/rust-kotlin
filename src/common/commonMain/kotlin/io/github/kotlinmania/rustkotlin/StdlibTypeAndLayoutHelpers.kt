@@ -391,6 +391,32 @@ internal fun isStdlibConstPtrCallParam(rawSegs: List<String>, paramSyn: SynType?
         )
 }
 
+private val STDLIB_MUT_PTR_FIRST_ARG_CALLS =
+    setOf(
+        "write",
+        "write_unaligned",
+        "write_volatile",
+        "write_bytes",
+        "replace",
+        "drop_in_place",
+    )
+
+private val STDLIB_MUT_PTR_TWO_ARG_CALLS =
+    setOf(
+        "swap",
+        "swap_nonoverlapping",
+    )
+
+internal fun isStdlibMutPtrCallParam(rawSegs: List<String>, paramSyn: SynType?, argIdx: Int): Boolean {
+    val unwrapped = paramSyn?.let(::unwrapSynType)
+    if (unwrapped is SynType.Ptr && unwrapped.mutability is PointerMutability.Mut) return true
+    val leaf = rawSegs.lastOrNull() ?: return false
+    val isPtrQual = rawSegs.getOrNull(rawSegs.lastIndex - 1) == "ptr"
+    if (isPtrQual && leaf in STDLIB_MUT_PTR_TWO_ARG_CALLS) return argIdx == 0 || argIdx == 1
+    if (isPtrQual && leaf in setOf("copy", "copy_nonoverlapping")) return argIdx == 1
+    return argIdx == 0 && (isPtrQual && leaf in STDLIB_MUT_PTR_FIRST_ARG_CALLS)
+}
+
 /** True when a raw pointer method parameter expects `ConstPtr`. */
 internal fun isStdlibConstPtrMethodParam(rawMethod: String, paramSyn: SynType?, argIdx: Int): Boolean {
     val unwrapped = paramSyn?.let(::unwrapSynType)

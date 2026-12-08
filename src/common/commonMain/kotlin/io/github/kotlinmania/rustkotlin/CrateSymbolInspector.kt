@@ -427,7 +427,7 @@ internal fun closeTraitSupertraitMetadata(
         for ((ktTrait, superNames) in traitSupertraits) {
             val simpleTrait = ktTrait.substringAfterLast('.')
             if (simpleTrait in selfParameterizedTraits) continue
-            if (superNames.any { it in selfParameterizedTraits || it in KNOWN_SELF_PARAMETERIZED_TRAITS }) {
+            if (superNames.any { !skipImplicitSupertrait(it) && (it in selfParameterizedTraits || it in KNOWN_SELF_PARAMETERIZED_TRAITS) }) {
                 selfParameterizedTraits += simpleTrait
                 selfClosedChanged = true
             }
@@ -1224,7 +1224,7 @@ internal class CrateSymbolInspector(
             if (traitReferencesSelfOutsideReceiver(i)) {
                 selfParameterizedTraits += ktTraitName
             }
-            val superEntries = extractTraitSupertraitBindings(i) { it !in declaredTypeNames }
+            val superEntries = extractTraitSupertraitBindings(i) { false }
             if (superEntries.isNotEmpty()) {
                 traitSupertraits[ktTraitName] = superEntries.map { it.first }.distinct()
                 traitSupertraitBindings[ktTraitName] = superEntries
