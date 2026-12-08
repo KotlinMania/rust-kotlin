@@ -6351,7 +6351,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                                 "AsMut" -> effectiveFnName == "asMut"
                                 "Borrow" -> effectiveFnName == "borrow"
                                 "BorrowMut" -> effectiveFnName == "borrowMut"
-                                "Extend" -> effectiveFnName == "extend" || effectiveFnName == "extendOne"
+                                "Extend" -> effectiveFnName == "extend" || effectiveFnName == "extendOne" || effectiveFnName == "extendReserve"
                                 else -> effectiveFnName == fnName
                             }
                     ) ||

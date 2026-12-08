@@ -8268,4 +8268,184 @@ class BTreeBatchTranslationTest {
         assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropB))")
         assertContains(kt, "dropInPlace<MutableList<T>>(dropB)")
     }
+
+    @Test
+    fun wave52ImplsCursorSpecExtendSpliceSpecFromIterVecDequeStructsAndCheckedNextMultipleOfLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val implsSrc =
+            """
+            use core::io::Write;
+            impl Read for &[u8] {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                    let _ = buf;
+                    *self = &self[0..];
+                    Ok(0)
+                }
+            }
+            impl<A: core::alloc::Allocator> Write for Vec<u8, A> {
+                fn write(&mut self, buf: &[u8]) -> Result<usize, core::io::error::Error> {
+                    Self::write_all(self, buf)?;
+                    Ok(buf.len())
+                }
+                fn write_all(&mut self, buf: &[u8]) -> Result<(), core::io::error::Error> {
+                    let _ = buf;
+                    Ok(())
+                }
+            }
+            """.trimIndent()
+        val vecSrc =
+            """
+            pub struct Vec<T, A = crate::alloc::Global>(T, A);
+            impl<T> core::iter::FromIterator<T> for Vec<T> {
+                fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+                    let _ = iter;
+                    loop {}
+                }
+            }
+            """.trimIndent()
+        val dequeSrc =
+            """
+            use core::cmp::Ordering;
+            use core::ops::{Add, Index};
+            use core::clone::TrivialClone;
+            use crate::vec::Vec;
+            pub struct WrappedIndex(usize);
+            impl WrappedIndex {
+                pub fn add(self, offset: usize) -> WrappedIndex { WrappedIndex(self.0 + offset) }
+            }
+            impl Add<usize> for WrappedIndex {
+                type Output = usize;
+                fn add(self, rhs: usize) -> usize { self.0 + rhs }
+            }
+            impl PartialOrd<usize> for WrappedIndex {
+                fn partial_cmp(&self, other: &usize) -> Option<Ordering> {
+                    self.0.partial_cmp(other)
+                }
+            }
+            pub struct Iter<T>(T);
+            impl<T> Iterator for Iter<T> {
+                type Item = T;
+                fn next(&mut self) -> Option<T> { None }
+            }
+            pub struct FakeDeque<T, A = crate::alloc::Global>(T, A);
+            impl<T, A> FakeDeque<T, A> {
+                pub fn get(&self, index: usize) -> Option<&T> { let _ = index; None }
+                pub fn iter(&self) -> Iter<T> { loop {} }
+                pub fn retain_idx(&mut self, cur: usize, f: impl Fn(&T) -> bool) -> bool {
+                    f(&self[cur])
+                }
+                pub fn partial_cmp_deque(&self, other: &Self) -> Option<Ordering> {
+                    self.iter().partial_cmp(other.iter())
+                }
+                pub fn cmp_deque(&self, other: &Self) -> Ordering {
+                    self.iter().cmp(other.iter())
+                }
+            }
+            impl<T, A> Index<usize> for FakeDeque<T, A> {
+                type Output = T;
+                fn index(&self, index: usize) -> &T { self.get(index).unwrap() }
+            }
+            impl<T, A> core::iter::Extend<T> for FakeDeque<T, A> {
+                fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) { let _ = iter; }
+                fn extend_reserve(&mut self, additional: usize) { let _ = additional; }
+            }
+            pub fn trivial_clone_fn<T: TrivialClone>(x: T) -> T { x }
+            """.trimIndent()
+        val waveSrc =
+            """
+            use core::iter::TrustedLen;
+            use crate::collections::vec_deque::FakeDeque;
+            use crate::vec::Vec;
+
+            pub fn read_cursor_split(c: &mut core::io::cursor::Cursor<&[u8]>, buf: &mut [u8]) -> Result<usize, core::io::error::Error> {
+                c.split().1.read(buf)
+            }
+            pub fn try_pos_to_usize(pos_mut: &mut u64) -> Result<usize, core::io::error::Error> {
+                let pos: usize = (*pos_mut).try_into().map_err(|_| core::io::error::Error::INVALID_UTF8)?;
+                Ok(pos)
+            }
+            pub fn write_box_slice<A: core::alloc::Allocator>(pos: &mut u64, inner: &mut Box<[u8], A>, buf: &[u8]) -> Result<usize, core::io::error::Error> {
+                core::io::cursor::slice_write(pos, inner, buf)
+            }
+            pub fn extend_iter<T, I: Iterator<Item = T>>(mut iter: I) -> Option<(usize, Option<usize>)> {
+                let _first = iter.next()?;
+                Some(iter.size_hint())
+            }
+            pub fn extend_trusted<T, I: TrustedLen<Item = T>>(iter: I) -> (usize, Option<usize>) {
+                iter.size_hint()
+            }
+            pub fn from_iter_deque<T, I: Iterator<Item = T>>(iterator: I) -> FakeDeque<T, crate::alloc::Global> {
+                Vec::from_iter(iterator).into()
+            }
+            pub fn next_multiple(s: usize) -> Option<usize> {
+                s.checked_next_multiple_of(8192)
+            }
+            """.trimIndent()
+        val fromImplSrc =
+            """
+            use crate::collections::vec_deque::FakeDeque;
+            use crate::vec::Vec;
+            impl<T, A> From<Vec<T, A>> for FakeDeque<T, A> {
+                fn from(other: Vec<T, A>) -> Self { let _ = other; loop {} }
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "alloc.rs" to "pub struct Global;",
+                    "io/impls.rs" to implsSrc,
+                    "vec/mod.rs" to vecSrc,
+                    "collections/vec_deque/mod.rs" to dequeSrc,
+                    "collections/vec_deque/from_impl.rs" to fromImplSrc,
+                    "wave52.rs" to waveSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        val extReturnTypes =
+            mapOf(
+                "Cursor.split" to "Pair<List<UByte>, List<UByte>>",
+            )
+        val extParamSimpleTypes =
+            mapOf(
+                "sliceWrite#3" to listOf("", "MutableList<UByte>", "List<UByte>"),
+            )
+        fun mkCtx(subpkg: String): FileHeaderContext =
+            FileHeaderContext(
+                packageName = "$allocNs.$subpkg",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = allocNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+                externalCrateFnReturnTypes = extReturnTypes,
+                externalCrateFnParamSimpleTypes = extParamSimpleTypes,
+            ).withCrateMetadata(allocMeta)
+
+        val implsKt = renderSingleKotlinFile(implsSrc, mkCtx("io.impls")).text
+        assertContains(implsKt, "this.writeAll(buf)")
+        assertFalse("Vec.writeAll(this, buf)" in implsKt, implsKt)
+
+        val dequeKt = renderSingleKotlinFile(dequeSrc, mkCtx("collections.vecdeque")).text
+        assertContains(dequeKt, "operator fun plus(rhs: Int): Int = this.addInt(rhs)")
+        assertContains(dequeKt, "operator fun compareTo(other: Int): Int")
+        assertContains(dequeKt, "f(this.index(cur))")
+        assertContains(dequeKt, "kmPartialCompareValues(")
+        assertContains(dequeKt, "kmCompareValues(")
+        assertContains(dequeKt, "override fun extendReserve(additional: Int)")
+        assertContains(dequeKt, "T : TrivialClone<T>")
+
+        val waveKt = renderSingleKotlinFile(waveSrc, mkCtx("wave52")).text
+        assertContains(waveKt, "c.split().second")
+        assertContains(waveKt, "::value.read(buf)")
+        assertContains(waveKt, "Int.tryFrom((posMut).read()).mapErr(")
+        assertContains(waveKt, "((inner).derefMut() as MutableList<UByte>)")
+        assertContains(waveKt, "I : Iterator<T>")
+        assertContains(waveKt, "if (iter.hasNext()) iter.next() else null")
+        assertContains(waveKt, "Pair(0, null)")
+        assertContains(waveKt, "I : TrustedLen, I : Iterator<T>")
+        assertFalse("TrustedLen<T>" in waveKt, waveKt)
+        assertContains(waveKt, "fromFakeDequeTA(fromIteratorFromIterVecT(Iterable { iterator }))")
+        assertContains(waveKt, "checkedAdd(")
+    }
 }

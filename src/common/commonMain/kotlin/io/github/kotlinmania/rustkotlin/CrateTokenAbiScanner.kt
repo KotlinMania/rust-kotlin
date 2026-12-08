@@ -160,6 +160,7 @@ internal data class CrateFnAstSnapshot(
     val structGenericsByKtName: Map<String, Generics> = emptyMap(),
     val traitImplAstsByOwnerKt: Map<String, List<Item.Impl>> = emptyMap(),
     val structFieldSynTypes: Map<Pair<String, String>, SynType> = emptyMap(),
+    val writableByteSliceExtMethodSubpkgs: Map<String, String> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -198,6 +199,12 @@ internal object CrateFnAstRegistry {
         fieldKt: String,
     ): SynType? =
         if (key == null) null else registry[key]?.structFieldSynTypes?.get(ownerKt to fieldKt)
+
+    fun lookupWritableByteSliceExtMethodSubpkg(
+        key: String?,
+        ktMethod: String,
+    ): String? =
+        if (key == null) null else registry[key]?.writableByteSliceExtMethodSubpkgs?.get(ktMethod)
 
     fun lookupBorrowedSliceMethods(key: String?, rawName: String): List<BorrowedSliceMethodSpec> =
         if (key == null) emptyList() else registry[key]?.borrowedSliceMethods?.get(rawName).orEmpty()
@@ -904,6 +911,7 @@ private class CrateAbiSessionScanner(
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
     private val crateStructFieldSynTypesCandidates = linkedMapOf<Pair<String, String>, MutableList<SynType>>()
+    private val crateWritableByteSliceExtMethodSubpkgs = linkedMapOf<String, String>()
     private val crateTraitImplAstsByOwnerKt = linkedMapOf<String, MutableList<Item.Impl>>()
     private val crateBlanketTraitConsts = mutableListOf<Pair<String, BlanketTraitConstSpec>>()
     private val crateBlanketTraitDefaultFns = mutableListOf<BlanketTraitDefaultFnSpec>()
@@ -1030,6 +1038,7 @@ private class CrateAbiSessionScanner(
                         crateStructGenericsCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                         crateTraitImplAstsByOwnerKt.mapValues { (_, list) -> list.toList() },
                         crateStructFieldSynTypesCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
+                        crateWritableByteSliceExtMethodSubpkgs.toMap(),
                     ),
                 )
                 key
@@ -2772,6 +2781,23 @@ private class CrateAbiSessionScanner(
                                                         ),
                                                     )
                                             }
+                                        }
+                                    }
+                                }
+                            }
+                            val selfRefSliceU8 =
+                                (unwrapSynType(item.selfType) as? SynType.Reference)?.let { refTy ->
+                                    refTy.mutability == null &&
+                                        (unwrapSynType(refTy.elem) as? SynType.Slice)?.let { sl ->
+                                            (unwrapSynType(sl.elem) as? SynType.Path)?.path?.lastIdentText() == "u8"
+                                        } == true
+                                } == true
+                            if (selfRefSliceU8) {
+                                for (memberItem in item.items) {
+                                    if (memberItem is ImplItem.Fn && !implItemHasDocOnlyCfg(memberItem) && memberItem.sig.hasSelfReceiver()) {
+                                        val ktFn = rustMethodIdentToKotlin(memberItem.sig.cleanFnName())
+                                        if (ktFn !in crateWritableByteSliceExtMethodSubpkgs) {
+                                            crateWritableByteSliceExtMethodSubpkgs[ktFn] = curSubpkg
                                         }
                                     }
                                 }
@@ -4965,7 +4991,7 @@ internal class ExternalKotlinSymbolWalker(
                 val tok = retTokens[pos]
                 val nextTok = retTokens[pos + 1]
                 tok is KotlinLexToken.Ident &&
-                    tok.rawText in setOf("Result", "RustResult") &&
+                    tok.rawText in setOf("Result", "RustResult", "Pair", "Triple") &&
                     nextTok is KotlinLexToken.Punct &&
                     nextTok.ch == '<' &&
                     (pos == 0 || (retTokens[pos - 1] as? KotlinLexToken.Punct)?.ch == '.')
@@ -4976,9 +5002,13 @@ internal class ExternalKotlinSymbolWalker(
             if (closeTok is KotlinLexToken.Punct && closeTok.ch == '>' && closeTok.start > openTok.end) {
                 val innerSlice = source.substring(openTok.end, closeTok.start)
                 val args = splitTopLevelCommaList(innerSlice)
-                if (args.size == 2) {
-                    val resultHead = (retTokens[angleOpenPos] as KotlinLexToken.Ident).rawText
+                val resultHead = (retTokens[angleOpenPos] as KotlinLexToken.Ident).rawText
+                if (resultHead in setOf("Result", "RustResult", "Pair") && args.size == 2) {
                     val resultType = "$resultHead<${args[0].trim()}, ${args[1].trim()}>" + if (hasTrailingQuestion) "?" else ""
+                    fnReturnTypes.putIfMissing(returnKey, resultType)
+                    fnReturnTypes.putIfMissing("$packageName.$returnKey", resultType)
+                } else if (resultHead == "Triple" && args.size == 3) {
+                    val resultType = "Triple<${args[0].trim()}, ${args[1].trim()}, ${args[2].trim()}>" + if (hasTrailingQuestion) "?" else ""
                     fnReturnTypes.putIfMissing(returnKey, resultType)
                     fnReturnTypes.putIfMissing("$packageName.$returnKey", resultType)
                 }

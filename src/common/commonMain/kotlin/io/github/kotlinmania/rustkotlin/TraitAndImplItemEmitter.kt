@@ -1021,18 +1021,95 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
     val hasSelfPartialCmp =
         implMatchesSelfOrderingTrait("PartialOrd", "partial_cmp") &&
             instanceSignatures.keys.any { it == "partialCmp($typeName)" || it == "partialCmp($ownerBaseName)" }
-    if (!hasSelfCmp && !hasSelfPartialCmp) return
-    if (!reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) return
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
     val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || isFinalClass
     val openMod = if (!useFinalAbiLayout && indent.isNotEmpty()) "open " else ""
-    instanceMembers +=
-        if (hasSelfCmp) {
-            "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.cmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; $ordName.Equal -> 0 }"
-        } else {
-            "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+    if ((hasSelfCmp || hasSelfPartialCmp) && reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) {
+        val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
+        instanceMembers +=
+            if (hasSelfCmp) {
+                "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.cmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; $ordName.Equal -> 0 }"
+            } else {
+                "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+            }
+    }
+    for (impl in attachedImpls) {
+        if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) continue
+        val traitSeg =
+            impl.traitPath
+                ?.path
+                ?.segments
+                ?.last() ?: continue
+        val traitName = traitSeg.ident.toString().removePrefix("r#")
+        if (traitName == "PartialOrd") {
+            val rhsSyn =
+                (traitSeg.arguments as? PathArguments.AngleBracketed)
+                    ?.args
+                    ?.toList()
+                    ?.singleOrNull()
+                    ?.let { (it as? GenericArgument.TypeArg)?.type }
+                    ?: continue
+            val rhsType = renderType(rhsSyn, selfTypeName = typeName).trim()
+            val rhsBase = rhsType.headKotlinTypePath().simpleKotlinTypeName()
+            if (rhsBase.isEmpty() || rhsBase == ownerBaseName) continue
+            val hasPartialCmp =
+                impl.items.any { fn ->
+                    fn is ImplItem.Fn &&
+                        !implItemHasDocOnlyCfg(fn) &&
+                        fn.sig.cleanFnName() == "partial_cmp" &&
+                        fn.sig.inputs.len() == 2 &&
+                        fn.sig.generics.params
+                            .isEmpty()
+                }
+            if (hasPartialCmp &&
+                instanceSignatures.keys.any { it == "partialCmp($rhsType)" || it == "partialCmp($rhsBase)" } &&
+                reserveUniqueSignature(instanceSignatures, "compareTo($rhsBase)")
+            ) {
+                val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
+                instanceMembers +=
+                    "${indent}public ${openMod}operator fun compareTo(other: $rhsType): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+            }
+        } else if (traitName == "Add" || traitName == "Sub") {
+            val rawOpFn = if (traitName == "Add") "add" else "sub"
+            val ktOp = if (traitName == "Add") "plus" else "minus"
+            val opFn =
+                impl.items.filterIsInstance<ImplItem.Fn>().firstOrNull { fn ->
+                    !implItemHasDocOnlyCfg(fn) &&
+                        fn.sig.cleanFnName() == rawOpFn &&
+                        fn.sig.inputs.len() == 2 &&
+                        fn.sig.generics.params
+                            .isEmpty()
+                } ?: continue
+            val rhsParamSyn =
+                (
+                    opFn.sig.inputs
+                        .toList()
+                        .getOrNull(1) as? FnArg.Typed
+                )?.patType?.ty ?: continue
+            val rhsType = renderType(rhsParamSyn, selfTypeName = typeName).trim()
+            val rhsBase = rhsType.headKotlinTypePath().simpleKotlinTypeName()
+            val outSyn =
+                (opFn.sig.output as? ReturnType.TypeReturn)?.ty
+                    ?: impl.items
+                        .filterIsInstance<ImplItem.AssocType>()
+                        .firstOrNull { it.ident.cleanIdent() == "Output" }
+                        ?.ty
+                    ?: continue
+            val outType = renderType(outSyn, selfTypeName = typeName).trim()
+            if (rhsBase.isEmpty() || outType.isEmpty()) continue
+            val disambiguatedTarget = "$rawOpFn$rhsBase"
+            val targetMethod =
+                when {
+                    instanceSignatures.keys.any { it == "$disambiguatedTarget($rhsType)" || it == "$disambiguatedTarget($rhsBase)" } -> disambiguatedTarget
+                    instanceSignatures.keys.any { it == "$rawOpFn($rhsType)" || it == "$rawOpFn($rhsBase)" } -> rawOpFn
+                    else -> null
+                } ?: continue
+            if (reserveUniqueSignature(instanceSignatures, "$ktOp($rhsBase)")) {
+                instanceMembers +=
+                    "${indent}public ${openMod}operator fun $ktOp(rhs: $rhsType): $outType = this.$targetMethod(rhs)"
+            }
         }
+    }
 }
 
 private fun matchesSelfAssocTypePath(t: SynType.Path, rawAssocName: String): Boolean {

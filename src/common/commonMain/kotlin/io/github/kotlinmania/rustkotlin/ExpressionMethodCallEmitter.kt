@@ -1232,8 +1232,40 @@ private class MethodCallLoweringContext(
                             } else {
                                 coercedArg
                             }
+                        val iterAdaptedArg =
+                            if (!emitter.hasCrateDeclaredTrait("Iterator") && sigSimpleTy != null && methodSig != null) {
+                                val paramTraits =
+                                    emitter
+                                        .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                        .filterIsInstance<TypeParamBound.Trait>()
+                                        .map { it.path.lastKotlinTypeName() }
+                                        .toSet()
+                                val argClean = argInferredForRange?.removeSuffix("?")?.trim()
+                                val argHead = argClean?.headKotlinTypePath()?.substringAfterLast('.')
+                                val argIsKotlinIter =
+                                    argHead == "Iterator" ||
+                                        (
+                                            argHead in emitter.activeTypeParamNames &&
+                                                emitter.currentTypeParamTraitBounds[argHead].orEmpty().any {
+                                                    it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                                }
+                                        )
+                                when {
+                                    "IntoIterator" in paramTraits && argIsKotlinIter ->
+                                        "Iterable { $rangeBoundsAdaptedArg }"
+                                    paramTraits.any { it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator") } &&
+                                        argHead == "ArrayDeque" -> {
+                                        val dqElem = argClean.asKotlinRenderedType()?.singleArgOf("ArrayDeque") ?: "Any?"
+                                        val dqTmp = "dqIt${emitter.closureLabelCounter++}"
+                                        "run { val $dqTmp = $rangeBoundsAdaptedArg; object : Iterator<$dqElem> { override fun hasNext(): Boolean = $dqTmp.isNotEmpty(); override fun next(): $dqElem = $dqTmp.removeFirst() } }"
+                                    }
+                                    else -> rangeBoundsAdaptedArg
+                                }
+                            } else {
+                                rangeBoundsAdaptedArg
+                            }
                         coerceUByteArrayArgToCollection(
-                            renderedArg = rangeBoundsAdaptedArg,
+                            renderedArg = iterAdaptedArg,
                             argInferredTy = argInferredForRange,
                             targetCollectionTy = targetCollectionTy,
                         )
@@ -1787,8 +1819,11 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
         val dstSimple =
             explicitDst
                 ?: stripStdlibType(rustResultTypeArguments(ctx.methodEntryParseTarget)?.first)
-                ?: if (ctx.methodEntryParseTarget == null && emitter.callArgumentNestingDepth == 0) {
-                    stripStdlibType(emitter.currentEnclosingReturnRenderedType?.let { rustResultTypeArguments(it)?.first ?: it })
+                ?: if (emitter.callArgumentNestingDepth == 0) {
+                    stripStdlibType(
+                        ctx.methodEntryParseTarget?.takeIf { stripStdlibType(it) != srcSimple }
+                            ?: emitter.currentEnclosingReturnRenderedType?.let { rustResultTypeArguments(it)?.first ?: it },
+                    )
                 } else {
                     null
                 }
@@ -1888,7 +1923,18 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                 recvHead == "Iterator" &&
                     ctx.inferredRecvTy?.startsWith("kotlin.collections.") != true &&
                     ("Iterator" in emitter.inspector.declaredTraitsByName || emitter.hasCrateDeclaredTrait("Iterator"))
-            if (recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") && !isRustCoreIteratorTrait) {
+            val isKotlinIteratorTypeParam =
+                !emitter.hasCrateDeclaredTrait("Iterator") &&
+                    recvHead != null &&
+                    recvHead in emitter.activeTypeParamNames &&
+                    recvHead != "IntoIter" &&
+                    recvHead !in emitter.currentTraitAssocParamNames &&
+                    emitter.currentTypeParamTraitBounds[recvHead].orEmpty().any {
+                        it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                    }
+            if ((recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") && !isRustCoreIteratorTrait) ||
+                isKotlinIteratorTypeParam
+            ) {
                 val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.expr.receiver)
                 val recvAtom = ctx.recvAtom
                 return if (unwrappedRecv is Expr.Path || unwrappedRecv is Expr.Field) {
@@ -2901,7 +2947,31 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
         if (explicitCollectTarget.startsWith("Vec<") || effectiveCollectTarget.startsWith("Vec<")) {
             val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
             CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
-            return "Vec.from($recvAtom.toList())"
+            val rawRecvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val recvIsKotlinIter =
+                !emitter.hasCrateDeclaredTrait("Iterator") &&
+                    (
+                        rawRecvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") ||
+                            (
+                                rawRecvHead != null &&
+                                    rawRecvHead in emitter.activeTypeParamNames &&
+                                    rawRecvHead != "IntoIter" &&
+                                    rawRecvHead !in emitter.currentTraitAssocParamNames &&
+                                    emitter.currentTypeParamTraitBounds[rawRecvHead].orEmpty().any {
+                                        it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                    }
+                            )
+                    )
+            return if (recvIsKotlinIter) {
+                "Vec.from($recvAtom.asSequence().toList())"
+            } else {
+                "Vec.from($recvAtom.toList())"
+            }
         }
         if (explicitCollectTarget == "List<*>" ||
             effectiveCollectTarget.startsWith("List<") ||
@@ -3083,7 +3153,6 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         if (noTypeArgs &&
             rawMethod in setOf("read", "read_exact", "read_buf", "read_buf_exact", "read_to_end", "read_to_string", "consume") &&
             ctx.inferredRecvTy?.removeSuffix("?")?.trim() == "List<UByte>" &&
-            KotlinTokenWalker(receiver.trim()).isSingleSimpleIdentifierOrThis() &&
             receiver.trim() != "this"
         ) {
             val ktMethod = rustMethodIdentToKotlin(rawMethod)
@@ -3102,11 +3171,35 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                                 (fn.sig.cleanFnName() == rawMethod || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == ktMethod)
                         }
                 }
-            if (hasSameFileSliceMutPlaceExt) {
+            val crateSliceExtSubpkg =
+                if (!hasSameFileSliceMutPlaceExt) {
+                    CrateFnAstRegistry.lookupWritableByteSliceExtMethodSubpkg(emitter.headerContext.crateFnAstRegistryKey, ktMethod)
+                } else {
+                    null
+                }
+            if (hasSameFileSliceMutPlaceExt || crateSliceExtSubpkg != null) {
+                if (crateSliceExtSubpkg != null) {
+                    val ns = emitter.currentNamespacePrefix()
+                    val fq =
+                        when {
+                            ns == null -> crateSliceExtSubpkg
+                            crateSliceExtSubpkg.isEmpty() -> "$ns.$ktMethod"
+                            else -> "$ns.$crateSliceExtSubpkg.$ktMethod"
+                        }
+                    if (fq.substringBeforeLast('.', "") != emitter.headerContext.packageName) {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, fq)
+                        emitter.overloadableExtensionImports += "import $fq"
+                    }
+                }
                 val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
                 val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
                 val callArgs = args.joinToString(", ")
-                return "run { val $boxTmp = object { var value: List<UByte> = $receiver }; val $resTmp = $boxTmp::value.$ktMethod($callArgs); $receiver = $boxTmp.value; $resTmp }"
+                val cleanRecv = receiver.trim()
+                return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
+                    "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$ktMethod($callArgs); $cleanRecv = $boxTmp.value; $resTmp }"
+                } else {
+                    "run { val $boxTmp = object { var value: List<UByte> = $receiver }; $boxTmp::value.$ktMethod($callArgs) }"
+                }
             }
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "__iterator_get_unchecked" && args.size == 1) {
@@ -3118,11 +3211,89 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_mut_slice", "into_slice") && args.isEmpty()) {
             return "${ctx.recvAtom}.toMutableList()"
         }
-        if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
+        if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_ref", "as_slice") && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"
         }
-        if (isArrayDequeRecv && noTypeArgs && rawMethod == "by_ref" && args.isEmpty()) {
-            return ctx.recvAtom
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "forget_remaining_elements_and_dealloc" && args.isEmpty()) {
+            return "${ctx.recvAtom}.clear()"
+        }
+        if (noTypeArgs && rawMethod == "by_ref" && args.isEmpty()) {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val isIterLikeRecv =
+                isArrayDequeRecv ||
+                    (
+                        !emitter.hasCrateDeclaredTrait("Iterator") &&
+                            (
+                                recvHead in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator", "Drain", "Iter", "IterMut", "IntoIter", "Splice") ||
+                                    (
+                                        recvHead != null &&
+                                            recvHead in emitter.activeTypeParamNames &&
+                                            "Read" !in emitter.currentTypeParamTraitBounds[recvHead].orEmpty() &&
+                                            emitter.currentTypeParamTraitBounds[recvHead].orEmpty().any {
+                                                it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                            }
+                                    )
+                            )
+                    )
+            if (isIterLikeRecv) {
+                return ctx.recvAtom
+            }
+        }
+        if (noTypeArgs && rawMethod == "checked_next_multiple_of" && args.size == 1) {
+            val recvKind =
+                ctx.inferredRecvTy?.let(emitter::resolveNumericKind)
+                    ?: emitter.inferExprNumericKind(ctx.effectiveReceiverExpr, ctx.selfTypeName)
+            val zeroLit =
+                when (recvKind) {
+                    NumericKind.I8 -> "0.toByte()"
+                    NumericKind.I16 -> "0.toShort()"
+                    NumericKind.I32 -> "0"
+                    NumericKind.I64 -> "0L"
+                    NumericKind.U8 -> "0u.toUByte()"
+                    NumericKind.U16 -> "0u.toUShort()"
+                    NumericKind.U32 -> "0u"
+                    NumericKind.U64 -> "0uL"
+                    else -> null
+                }
+            if (zeroLit != null) {
+                val lhsTmp = "mulLhs${emitter.closureLabelCounter++}"
+                val rhsTmp = "mulRhs${emitter.closureLabelCounter++}"
+                val remTmp = "mulRem${emitter.closureLabelCounter++}"
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.num.checkedAdd")
+                return "run { val $lhsTmp = ${ctx.recvAtom}; val $rhsTmp = ${args[0]}; if ($rhsTmp == $zeroLit) null else { val $remTmp = $lhsTmp % $rhsTmp; if ($remTmp == $zeroLit) $lhsTmp else $lhsTmp.checkedAdd(($rhsTmp - $remTmp)) } }"
+            }
+        }
+        if (noTypeArgs && rawMethod in setOf("partial_cmp", "cmp") && args.size == 1 && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val isCrateIterWithoutCmp =
+                recvHead in setOf("Iter", "IterMut", "IntoIter", "Drain") &&
+                    ctx.inferredRecvTy?.endsWith("?") != true &&
+                    rustMethodIdentToKotlin(rawMethod) !in emitter.inspector.instanceMethodsByType[recvHead].orEmpty()
+            if (isCrateIterWithoutCmp) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                val ordName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
+                val lhsIt = "cmpLhs${emitter.closureLabelCounter++}"
+                val rhsIt = "cmpRhs${emitter.closureLabelCounter++}"
+                val cmpRes = "cmpOrd${emitter.closureLabelCounter++}"
+                return if (rawMethod == "partial_cmp") {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmPartialCompareValues")
+                    "run { val $lhsIt = ${ctx.recvAtom}.iterator(); val $rhsIt = (${args[0]}).iterator(); var $cmpRes: $ordName? = $ordName.Equal; while ($lhsIt.hasNext() && $rhsIt.hasNext()) { val c = kmPartialCompareValues($lhsIt.next(), $rhsIt.next()); if (c == null) { $cmpRes = null; break } else if (c < 0) { $cmpRes = $ordName.Less; break } else if (c > 0) { $cmpRes = $ordName.Greater; break } }; if ($cmpRes == $ordName.Equal) when { $lhsIt.hasNext() -> $ordName.Greater; $rhsIt.hasNext() -> $ordName.Less; else -> $ordName.Equal } else $cmpRes }"
+                } else {
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+                    "run { val $lhsIt = ${ctx.recvAtom}.iterator(); val $rhsIt = (${args[0]}).iterator(); var $cmpRes: $ordName = $ordName.Equal; while ($lhsIt.hasNext() && $rhsIt.hasNext()) { val c = kmCompareValues($lhsIt.next(), $rhsIt.next()); if (c < 0) { $cmpRes = $ordName.Less; break } else if (c > 0) { $cmpRes = $ordName.Greater; break } }; if ($cmpRes == $ordName.Equal) when { $lhsIt.hasNext() -> $ordName.Greater; $rhsIt.hasNext() -> $ordName.Less; else -> $ordName.Equal } else $cmpRes }"
+                }
+            }
         }
         if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
@@ -3190,6 +3361,23 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     ?.removeSuffix("?")
                     ?.trim()
                     ?.asKotlinRenderedType()
+            val recvSimple = parsedRecv?.simpleName
+            if (!emitter.hasCrateDeclaredTrait("Iterator") &&
+                (
+                    recvSimple in setOf("Iterator", "MutableIterator", "ListIterator", "MutableListIterator") ||
+                        (
+                            recvSimple != null &&
+                                recvSimple in emitter.activeTypeParamNames &&
+                                recvSimple != "IntoIter" &&
+                                recvSimple !in emitter.currentTraitAssocParamNames &&
+                                emitter.currentTypeParamTraitBounds[recvSimple].orEmpty().any {
+                                    it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                }
+                        )
+                )
+            ) {
+                return "Pair(0, null)"
+            }
             if (parsedRecv != null && parsedRecv.simpleName in setOf("Range", "RangeIter") && parsedRecv.typeArgs.size == 1) {
                 val elemTy = parsedRecv.typeArgs[0].trim().removeSuffix("?")
                 val elemKind = emitter.resolveNumericKind(elemTy)

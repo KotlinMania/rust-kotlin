@@ -68,7 +68,7 @@ internal val STDLIB_DEFAULTLESS_ASSOC_TYPES: Map<String, List<String>>
 internal fun KotlinJ2KEmitter.lookupTraitDefaultlessAssocTypes(ktTrait: String, traitPath: Path? = null): List<String> {
     if (ktTrait in setOf("FusedIterator", "TrustedLen")) {
         val decl = lookupDeclaredTraitAst(ktTrait, traitPath)
-        if (decl != null && decl.items.isEmpty()) return emptyList()
+        if (decl == null || decl.items.isEmpty()) return emptyList()
     }
     lookupScopedTraitMetadata(
         ktTrait = ktTrait,

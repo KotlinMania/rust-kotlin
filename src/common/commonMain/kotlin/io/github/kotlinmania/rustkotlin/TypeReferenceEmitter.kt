@@ -1286,7 +1286,9 @@ internal class TypePathLoweringContext(
 
         val filteredArgs =
             rawArgList.filter { ga ->
-                ga !is GenericArgument.AssocTypeArg || declaredTraitAssocs == null || rustTypeIdentToKotlin(ga.assoc.ident.toString()) in declaredTraitAssocs
+                ga !is GenericArgument.AssocTypeArg ||
+                    (declaredTraitAssocs == null && ktBaseIdent !in setOf("TrustedLen", "FusedIterator")) ||
+                    (declaredTraitAssocs != null && rustTypeIdentToKotlin(ga.assoc.ident.toString()) in declaredTraitAssocs)
             }
         val rawSegNames = rawSegments.map { it.ident.toString().removePrefix("r#") }
         val explicitArgs = filteredArgs.mapNotNull { emitter.renderGenericArgument(it, selfTypeName) }
@@ -2450,8 +2452,7 @@ internal class TypeParameterClauseEmitter(
                             clauses += "$boundedTy : $b"
                             if (bound is TypeParamBound.Trait &&
                                 bound.maybe == null &&
-                                bound.path.lastKotlinTypeName() in setOf("TrustedLen", "FusedIterator") &&
-                                emitter.hasCrateDeclaredTrait("Iterator")
+                                bound.path.lastKotlinTypeName() in setOf("TrustedLen", "FusedIterator")
                             ) {
                                 val itemAssocTy =
                                     (
@@ -2467,12 +2468,16 @@ internal class TypeParameterClauseEmitter(
                                 if (itemAssocTy != null) {
                                     val renderedItem = emitter.renderType(itemAssocTy, selfTypeName).trim()
                                     if (renderedItem.isNotEmpty() && !boundMentionsPrunedName(renderedItem, prunedBoundArgNames)) {
-                                        val iterRef =
-                                            emitter
-                                                .resolveCrateSubpackageTargetPkg("Iterator")
-                                                ?.let { pkg -> emitter.bindOrQualifyResolvedCrossSymbol("$pkg.Iterator") }
-                                                ?: "Iterator"
-                                        clauses += "$boundedTy : $iterRef<$boundedTy, $renderedItem>"
+                                        if (emitter.hasCrateDeclaredTrait("Iterator")) {
+                                            val iterRef =
+                                                emitter
+                                                    .resolveCrateSubpackageTargetPkg("Iterator")
+                                                    ?.let { pkg -> emitter.bindOrQualifyResolvedCrossSymbol("$pkg.Iterator") }
+                                                    ?: "Iterator"
+                                            clauses += "$boundedTy : $iterRef<$boundedTy, $renderedItem>"
+                                        } else {
+                                            clauses += "$boundedTy : Iterator<$renderedItem>"
+                                        }
                                     }
                                 }
                             }
@@ -2675,10 +2680,19 @@ internal class TypeParameterClauseEmitter(
                     }
                 }
             val iterTypeHead =
-                if (forImplOrTraitType && boundedTp == null && last != "IntoIterator") "Iterator" else "Iterable"
+                if (last != "IntoIterator" &&
+                    (
+                        (forImplOrTraitType && boundedTp == null) ||
+                            (boundedTp != null && boundedTp != "IntoIter" && boundedTp !in emitter.currentTraitAssocParamNames)
+                    )
+                ) {
+                    "Iterator"
+                } else {
+                    "Iterable"
+                }
             return when {
                 itemTy != null -> "$iterTypeHead<$itemTy>"
-                last != "IntoIterator" && "Item" in emitter.activeTypeParamNames -> "$iterTypeHead<Item>"
+                last != "IntoIterator" && ("Item" in emitter.activeTypeParamNames || "Item" in emitter.currentTraitAssocParamNames) -> "$iterTypeHead<Item>"
                 else -> null
             }
         }
@@ -2725,16 +2739,52 @@ internal class TypeParameterClauseEmitter(
         val prevBounded = emitter.currentBoundedTypeName
         emitter.currentBoundedTypeName = boundedName
         return try {
-            param.bounds
-                .toList()
-                .mapNotNull(::renderTypeParamBound)
-                .filter {
-                    it != "Any" &&
-                        it != boundedName &&
-                        !boundMentionsPrunedName(it, prunedBoundArgNames) &&
-                        (allowFnTypeBounds || !it.contains("->")) &&
-                        (!excludeSimdElement || !it.startsWith("SimdElement"))
+            val out = mutableListOf<String>()
+            for (bound in param.bounds.toList()) {
+                val rendered = renderTypeParamBound(bound)
+                if (rendered != null &&
+                    rendered != "Any" &&
+                    rendered != boundedName &&
+                    !boundMentionsPrunedName(rendered, prunedBoundArgNames) &&
+                    (allowFnTypeBounds || !rendered.contains("->")) &&
+                    (!excludeSimdElement || !rendered.startsWith("SimdElement"))
+                ) {
+                    out += rendered
                 }
+                if (bound is TypeParamBound.Trait &&
+                    bound.maybe == null &&
+                    bound.path.lastKotlinTypeName() in setOf("TrustedLen", "FusedIterator")
+                ) {
+                    val itemAssocTy =
+                        (
+                            bound.path.segments
+                                .last()
+                                ?.arguments as? PathArguments.AngleBracketed
+                        )?.args
+                            ?.toList()
+                            ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                            ?.firstOrNull { rustTypeIdentToKotlin(it.assoc.ident.cleanIdent()) == "Item" }
+                            ?.assoc
+                            ?.ty
+                    if (itemAssocTy != null) {
+                        val renderedItem = emitter.renderType(itemAssocTy, selfTypeName).trim()
+                        if (renderedItem.isNotEmpty() && !boundMentionsPrunedName(renderedItem, prunedBoundArgNames)) {
+                            out +=
+                                if (emitter.hasCrateDeclaredTrait("Iterator")) {
+                                    val iterRef =
+                                        emitter
+                                            .resolveCrateSubpackageTargetPkg("Iterator")
+                                            ?.let { pkg -> emitter.bindOrQualifyResolvedCrossSymbol("$pkg.Iterator") }
+                                            ?: "Iterator"
+                                    "$iterRef<$boundedName, $renderedItem>"
+                                } else {
+                                    "Iterator<$renderedItem>"
+                                }
+                        }
+                    }
+                }
+            }
+            out.distinct()
         } finally {
             emitter.currentBoundedTypeName = prevBounded
         }

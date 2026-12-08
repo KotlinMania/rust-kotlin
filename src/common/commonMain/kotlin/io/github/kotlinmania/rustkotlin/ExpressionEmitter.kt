@@ -488,7 +488,18 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             }
                         "$baseAtom.get($idxNorm)"
                     } else {
-                        "$base[$idx]"
+                        val ownerBase = (asRefInnerBaseTy ?: rawBaseTy)?.headKotlinTypePath()?.simpleKotlinTypeName()
+                        val hasExplicitIndexMethod =
+                            ownerBase != null &&
+                                ownerBase !in setOf("List", "MutableList", "Array", "ArrayDeque", "Map", "MutableMap", "String", "Vec") &&
+                                "index" in inspector.instanceMethodsByType[ownerBase].orEmpty() &&
+                                "get" in inspector.instanceMethodsByType[ownerBase].orEmpty()
+                        if (hasExplicitIndexMethod) {
+                            val baseAtom = if (isAtomicPostfixReceiver(expr.expr, base)) base else "($base)"
+                            "$baseAtom.index($idx)"
+                        } else {
+                            "$base[$idx]"
+                        }
                     }
                 }
             } finally {

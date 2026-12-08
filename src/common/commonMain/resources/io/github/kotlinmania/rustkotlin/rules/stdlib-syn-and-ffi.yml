@@ -42,7 +42,7 @@ stdlibErasedOrBuiltinImportsExtra:
   - "Hasher Formatter DebugStruct DebugTuple DebugList DebugSet DebugMap"
   - "Cow Rc Arc VecDeque None Some"
 
-knownSelfParameterizedTraits: "Parse ParseQuote Read Write Try"
+knownSelfParameterizedTraits: "Parse ParseQuote Read Write Try TrivialClone"
 kotlinCollectionInterfaces: "List MutableList Map MutableMap Set MutableSet ArrayDeque"
 mutatingVecMethods: "push pop clear insert remove truncate retain extend extend_from_slice append drain swap_remove get_mut resize fill iter_mut first_mut last_mut as_mut_slice as_mut_ptr"
 

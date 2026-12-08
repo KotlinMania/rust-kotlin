@@ -1194,6 +1194,38 @@ private class ExprTypeInferenceEngine(
             val fnPath = (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)?.takeIf { it.qself == null }
             val rawSegs = fnPath?.path?.cleanIdentStrings().orEmpty()
             if (rawSegs.size >= 2 &&
+                rawSegs[rawSegs.lastIndex - 1] == "Vec" &&
+                rawSegs.last() == "from_iter" &&
+                "Vec" !in inspector.declaredTypeNames
+            ) {
+                val iterArgTy =
+                    expr.args
+                        .toList()
+                        .firstOrNull()
+                        ?.let { emitter.inferExprRenderedType(it, selfTypeName) }
+                        ?.removeSuffix("?")
+                        ?.trim()
+                val elemTy =
+                    iterArgTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
+                        ?: iterArgTy?.takeIf { it in emitter.activeTypeParamNames }?.let { tp ->
+                            emitter.currentTypeParamBoundTraitPaths[tp].orEmpty().firstNotNullOfOrNull { bp ->
+                                (
+                                    bp.segments
+                                        .toList()
+                                        .lastOrNull()
+                                        ?.arguments as? PathArguments.AngleBracketed
+                                )?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.AssocTypeArg>()
+                                    ?.firstOrNull { it.assoc.ident.cleanIdent() == "Item" }
+                                    ?.assoc
+                                    ?.ty
+                                    ?.let { emitter.renderType(it, selfTypeName).trim() }
+                            }
+                        }
+                if (!elemTy.isNullOrEmpty()) return "Vec<$elemTy, Global>"
+            }
+            if (rawSegs.size >= 2 &&
                 rawSegs[rawSegs.lastIndex - 1] == "Box" &&
                 rawSegs.last() in setOf("new_uninit_in", "try_new_uninit_in") &&
                 "Box" !in inspector.declaredTypeNames
@@ -2325,6 +2357,13 @@ private class ExprTypeInferenceEngine(
             val elemRendered = recvRendered?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
             if (elemRendered != null) {
                 return registerCorePtrType(isMut = rawMethod == "as_mut_ptr", pointee = elemRendered)
+            }
+        }
+        if (rawMethod == "spare_capacity_mut" && expr.args.isEmpty()) {
+            val parsedRecv = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+            if (parsedRecv != null && parsedRecv.simpleName == "Vec" && parsedRecv.typeArgs.isNotEmpty()) {
+                val elem = parsedRecv.typeArgs[0].trim()
+                if (elem.isNotEmpty()) return "MutableList<MaybeUninit<$elem>>"
             }
         }
         if (rawMethod in setOf("as_mut_slice", "as_slice") && expr.args.isEmpty()) {

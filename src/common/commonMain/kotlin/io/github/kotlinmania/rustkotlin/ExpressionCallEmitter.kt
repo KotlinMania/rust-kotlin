@@ -484,6 +484,32 @@ internal class CallLoweringContext(
                         ?.value
             if (witness != null) return "$witness($fullArgs)"
         }
+        if ((plainCalleeBase == "Vec.fromIter" || plainCalleeBase.endsWith(".Vec.fromIter")) &&
+            nonUnitArgs.size == 1 &&
+            renderedArgList.size == 1 &&
+            "Vec" !in emitter.inspector.declaredTypeNames
+        ) {
+            val fromIterPkg = emitter.resolveCrateSubpackageTargetPkg("fromIteratorFromIterVecT")
+            if (fromIterPkg != null) {
+                val fnRef = emitter.bindOrQualifyResolvedCrossSymbol("$fromIterPkg.fromIteratorFromIterVecT")
+                val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                val arg0Head = arg0Ty?.headKotlinTypePath()?.substringAfterLast('.')
+                val arg0IsKotlinIter =
+                    !emitter.hasCrateDeclaredTrait("Iterator") &&
+                        (
+                            arg0Head == "Iterator" ||
+                                (
+                                    arg0Head != null &&
+                                        arg0Head in emitter.activeTypeParamNames &&
+                                        emitter.currentTypeParamTraitBounds[arg0Head].orEmpty().any {
+                                            it in setOf("Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen")
+                                        }
+                                )
+                        )
+                val adaptedArg0 = if (arg0IsKotlinIter) "Iterable { ${renderedArgList[0]} }" else renderedArgList[0]
+                return "$fnRef($adaptedArg0)"
+            }
+        }
         if (plainCalleeBase == "FromIterator.fromIter" || plainCalleeBase.endsWith(".FromIterator.fromIter")) {
             val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
             val witness =
@@ -4320,14 +4346,28 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
         if (ownerRaw.isEmpty() || methodRaw.isEmpty() || !ownerRaw.first().isUpperCase()) return null
         val ownerKt = if (ownerRaw == "Self") ctx.selfTypeName?.headKotlinTypePath() else rustTypeIdentToKotlin(ownerRaw)
         if (ownerKt.isNullOrEmpty() || ownerKt == "Box" || ownerKt == "Option" || ownerKt == "Result") return null
-        if (ownerKt in NON_STRUCT_BUILTIN_OWNERS) return null
+        val methodKt = rustFunctionIdentToKotlin(methodRaw)
+        val hasSameFileImplReceiverMethod =
+            sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
+                !itemHasDocOnlyCfg(imp) &&
+                    emitter.renderType(imp.selfType, null).headKotlinTypePath().simpleKotlinTypeName() == ownerKt &&
+                    imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
+                        !implItemHasDocOnlyCfg(fn) &&
+                            fn.sig.hasSelfReceiver() &&
+                            (fn.sig.cleanFnName() == methodRaw || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodKt)
+                    }
+            }
+        if (ownerKt in NON_STRUCT_BUILTIN_OWNERS &&
+            !(hasSameFileImplReceiverMethod && ownerKt !in KOTLIN_JVM_VALUE_TYPES)
+        ) {
+            return null
+        }
         if (ownerKt in KNOWN_STD_TRAIT_NAMES ||
             ownerKt in emitter.inspector.declaredTraitsByName ||
             emitter.lookupDeclaredTraitAst(ownerKt, path) != null
         ) {
             return null
         }
-        val methodKt = rustFunctionIdentToKotlin(methodRaw)
         if (ownerKt == "SizeHint" && methodKt == "sizeHint" && ctx.nonUnitArgs.size == 1) {
             val externalSizeHintPkg =
                 emitter.headerContext.externalCrateSymbolPackages.values
@@ -4357,16 +4397,6 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                 ownerKeys.any { ctx.rawArgs.size in emitter.headerContext.crateCompanionFnArities[it].orEmpty() }
             }
         if (hasCompanionArity) return null
-        val hasSameFileImplReceiverMethod =
-            sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>().any { imp ->
-                !itemHasDocOnlyCfg(imp) &&
-                    emitter.renderType(imp.selfType, null).headKotlinTypePath().simpleKotlinTypeName() == ownerKt &&
-                    imp.items.filterIsInstance<ImplItem.Fn>().any { fn ->
-                        !implItemHasDocOnlyCfg(fn) &&
-                            fn.sig.hasSelfReceiver() &&
-                            (fn.sig.cleanFnName() == methodRaw || rustMethodIdentToKotlin(fn.sig.cleanFnName()) == methodKt)
-                    }
-            }
         val isKnownInstanceMethod =
             methodKt in emitter.inspector.instanceMethodsByType[ownerKt].orEmpty() ||
                 hasSameFileImplReceiverMethod ||
@@ -6036,6 +6066,25 @@ internal fun coerceUByteArrayArgToCollection(
     targetCollectionTy: String?,
 ): String {
     val trimmed = renderedArg.trim()
+    val cleanTarget = targetCollectionTy?.removeSuffix("?")?.trim()
+    val cleanArgTy = argInferredTy?.removeSuffix("?")?.trim()
+    if (cleanTarget != null &&
+        cleanTarget.startsWith("MutableList<") &&
+        cleanTarget.endsWith(">") &&
+        cleanArgTy != null &&
+        !trimmed.endsWith(".derefMut()") &&
+        !trimmed.endsWith("as $cleanTarget)")
+    ) {
+        val parsedBox = cleanArgTy.asKotlinRenderedType()?.takeIf { it.simpleName == "Box" && it.typeArgs.isNotEmpty() }
+        val boxInner = parsedBox?.typeArgs?.firstOrNull()?.trim()
+        if (boxInner == cleanTarget) {
+            return "($renderedArg).derefMut()"
+        }
+        val targetElem = cleanTarget.removePrefix("MutableList<").removeSuffix(">").trim()
+        if (boxInner == "List<$targetElem>") {
+            return "(($renderedArg).derefMut() as $cleanTarget)"
+        }
+    }
     if (argInferredTy == "UByteArray" &&
         !trimmed.endsWith(".asList()") &&
         !trimmed.endsWith(".toList()") &&
