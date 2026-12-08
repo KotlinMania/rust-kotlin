@@ -1809,7 +1809,25 @@ internal class CallLoweringContext(
             }
             return "$recvAtom.hash(${renderedArgList[1]})"
         }
-        if (ownerSimple in setOf("PartialOrd", "Ord") && renderedArgList.size == 2) {
+        if (ownerSimple == "IntoIterator" &&
+            methodBase == "intoIter" &&
+            renderedArgList.size == 1 &&
+            "IntoIterator" !in emitter.inspector.declaredTypeNames &&
+            !emitter.hasCrateDeclaredTrait("IntoIterator")
+        ) {
+            return "ArrayDeque(${renderedArgList[0]})"
+        }
+        if ((
+                ownerSimple in setOf("PartialOrd", "Ord") ||
+                    (
+                        ownerSimple in emitter.activeTypeParamNames &&
+                            methodBase in setOf("cmp", "partialCmp", "lt", "le", "gt", "ge") &&
+                            "Ord" !in emitter.inspector.declaredTypeNames &&
+                            !emitter.hasCrateDeclaredTrait("Ord")
+                    )
+            ) &&
+            renderedArgList.size == 2
+        ) {
             if (ownerSimple == "Ord" && (methodBase == "max" || methodBase == "min") && !emitter.headerContext.rawAbiMode) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
@@ -3311,6 +3329,15 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
             if (witnessArgs.isNotEmpty() || '.' in parsedTarget.headPath) {
                 val ownerPrefix = parsedTarget.headPath.ifEmpty { targetBase }
                 return "$ownerPrefix.default(${witnessArgs.joinToString(", ")})"
+            }
+        } else if (isQualifiedTarget) {
+            val allocDefaultWitness =
+                parsedTarget.typeArgs.lastOrNull()?.trim()?.let { lastArg ->
+                    currentTypeParamWitnessCalls[lastArg to "default"]
+                }
+            if (allocDefaultWitness != null) {
+                val ownerPrefix = parsedTarget.headPath.ifEmpty { targetBase }
+                return "$ownerPrefix.default($allocDefaultWitness)"
             }
         }
     }

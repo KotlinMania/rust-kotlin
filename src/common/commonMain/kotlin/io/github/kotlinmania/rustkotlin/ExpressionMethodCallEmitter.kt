@@ -757,8 +757,14 @@ private class MethodCallLoweringContext(
                 allMethodArgs.isEmpty() &&
                 recvOwnerSimple != null &&
                 recvOwnerSimple in emitter.headerContext.crateDerefTargetSpecs
+        val recvOwnerHead =
+            localOrInferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.takeIf { it.isNotEmpty() }
         if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
-            val matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$method")
+            val matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("${recvOwnerHead ?: recvOwnerSimple}.$method")
             if (!matchedCompanionExt) {
                 val resolvedOwner = emitter.resolveTypeAliasOwnerName(recvOwnerSimple)
                 val hasDirectMember =
@@ -2375,6 +2381,71 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
             if (rawMethod == "assume_init") {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
+            }
+        }
+        if (rawMethod == "borrow" &&
+            args.isEmpty() &&
+            ctx.typeArgs.isEmpty() &&
+            !emitter.hasCrateDeclaredTrait("Borrow") &&
+            "Borrow" !in emitter.inspector.declaredTypeNames
+        ) {
+            val recvTp =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.takeIf { it in emitter.activeTypeParamNames }
+            val borrowTargetTy =
+                recvTp?.let { tp ->
+                    emitter.currentTypeParamBoundTraitPaths[tp]
+                        .orEmpty()
+                        .firstNotNullOfOrNull { bp ->
+                            val lastSeg = bp.segments.toList().lastOrNull()
+                            if (lastSeg?.cleanIdent() == "Borrow") {
+                                (lastSeg.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    ?.filterIsInstance<GenericArgument.TypeArg>()
+                                    ?.singleOrNull()
+                                    ?.type
+                                    ?.let { emitter.renderType(it, ctx.selfTypeName) }
+                            } else {
+                                null
+                            }
+                        }
+                }
+            if (borrowTargetTy != null && borrowTargetTy.isNotEmpty()) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.borrow.Borrow")
+                return "run { val borrowSrc = ${ctx.recvAtom}; @Suppress(\"UNCHECKED_CAST\") ((if (borrowSrc is Borrow<*>) borrowSrc.borrow() else borrowSrc) as $borrowTargetTy) }"
+            }
+        }
+        if ((rawMethod == "sort" || rawMethod == "sort_unstable") &&
+            args.isEmpty() &&
+            ctx.typeArgs.isEmpty() &&
+            !ctx.isVecReceiver &&
+            (
+                ctx.receiver in emitter.currentMutableListLocals ||
+                    ctx.localOrInferredRecvTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.startsWith("MutableList<") == true ||
+                    ctx.localOrInferredRecvTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.startsWith("List<") == true
+            )
+        ) {
+            val elemTy =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                    ?.removeSuffix("?")
+                    ?.trim()
+            if (elemTy != null && elemTy in emitter.activeTypeParamNames && "Comparable" !in emitter.currentTypeParamTraitBounds[elemTy].orEmpty()) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+                return "${ctx.recvAtom}.sortWith(Comparator { a, b -> kmCompareValues(a, b) })"
             }
         }
         if (rawMethod == "sort_by" &&

@@ -2550,4 +2550,93 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, "kmCompareValues(a.first, b.first)")
         assertContains(mapKt, "var root = holder.reborrow()")
     }
+
+    @Test
+    fun wave21BorrowErasureRuntimeDispatchQualifiedExtImportTakeMutationTupleSomeLetElseGenericSortAndKCmpLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val btreeFiles =
+            listOf(
+                "map.rs" to
+                    """
+                    use core::borrow::Borrow;
+                    use core::cmp::Ordering;
+                    pub trait MyAlloc {}
+                    pub struct CursorMut<K, V, A>(K, V, A);
+                    impl<K: Ord, V, A: MyAlloc> CursorMut<K, V, A> {
+                        pub fn remove_next(&mut self) -> Option<(K, V)> { None }
+                    }
+                    pub fn search_key<K: Borrow<Q>, Q: Ord>(k: &K, q: &Q) -> Ordering {
+                        q.cmp(k.borrow())
+                    }
+                    pub fn compare_keys<K: Ord>(a: &K, b: &K) -> Ordering {
+                        K::cmp(a, b)
+                    }
+                    """.trimIndent(),
+                "set.rs" to
+                    """
+                    use crate::map;
+                    use crate::map::MyAlloc;
+                    pub struct CursorMut<T, A> { inner: map::CursorMut<T, (), A> }
+                    impl<T: Ord, A: MyAlloc> CursorMut<T, A> {
+                        pub fn remove_next(&mut self) -> Option<T> {
+                            self.inner.remove_next().map(|(k, _)| k)
+                        }
+                    }
+                    pub enum AnswerEnum<T> { Answer(Option<T>) }
+                    impl<T> AnswerEnum<T> {
+                        pub fn take_answer(&mut self) -> Option<T> {
+                            match self {
+                                AnswerEnum::Answer(answer) => answer.take(),
+                            }
+                        }
+                    }
+                    pub fn check_bounds<T: Ord>(a: Option<T>, b: Option<T>) -> bool {
+                        let (Some(lo), Some(hi)) = (a, b) else { return true };
+                        lo <= hi
+                    }
+                    pub fn sort_generic<T: Ord, const N: usize>(mut arr: [T; N]) -> usize {
+                        arr.sort();
+                        let _ = IntoIterator::into_iter(arr);
+                        N
+                    }
+                    """.trimIndent(),
+            )
+        val meta = buildCrateRawAbiMetadataFromSources(btreeFiles, splitModuleRoots = true)
+        val mapKt =
+            renderSingleKotlinFile(
+                btreeFiles[0].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+        assertFalse("where K : Borrow<Q>" in mapKt, mapKt)
+        assertContains(mapKt, "if (borrowSrc is Borrow<*>) borrowSrc.borrow() else borrowSrc")
+        assertFalse("cmpKFn" in mapKt, mapKt)
+        assertContains(mapKt, "kmCompareValues(a, b)")
+
+        val setKt =
+            renderSingleKotlinFile(
+                btreeFiles[1].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.set",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+        assertContains(setKt, "import io.github.kotlinmania.btree.map.removeNext")
+        assertContains(setKt, "var (answer) = this")
+        assertContains(setKt, "this.value = answer")
+        assertContains(setKt, "val lo = a ?: return true")
+        assertContains(setKt, "val hi = b ?: return true")
+        assertContains(setKt, "arr1.sortWith(Comparator { a, b -> kmCompareValues(a, b) })")
+        assertContains(setKt, "ArrayDeque(arr1)")
+    }
 }

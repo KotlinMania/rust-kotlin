@@ -29,7 +29,7 @@ fmtTraitNames: "Debug Display Octal LowerHex UpperHex Binary LowerExp UpperExp P
 
 # Additional stdlib traits (combined with `fmtTraitNames`) treated as implicit supertraits.
 rustStdImplicitSupertraitsExtra:
-  - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop"
+  - "Clone Copy Default PartialEq Eq PartialOrd Ord Hash Drop Borrow"
   - "Send Sync Unpin UnwindSafe RefUnwindSafe"
   - "Iterator ExactSizeIterator DoubleEndedIterator FusedIterator FromIterator IntoIterator"
   - "Index IndexMut Deref DerefMut From TryFrom Into TryInto FromStr"

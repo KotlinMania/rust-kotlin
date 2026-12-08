@@ -2803,7 +2803,45 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 }
             "$indent$emitKeyword $patText$typeSuffix = when (val $tryVar = $rhs) { is $checkTy -> $valueAccess; else -> $divergeBody }"
         }
-        divergeBody != null -> "$indent$emitKeyword $patText$typeSuffix = $rhs ?: $divergeBody"
+        divergeBody != null -> {
+            val tuplePatElems = (unwrappedPat as? Pat.Tuple)?.elems?.toList()
+            val tupleInitElems = (unwrappedInitExpr as? Expr.Tuple)?.elems?.toList()
+            val tupleBoundNames =
+                if (patText.startsWith("(") && patText.endsWith(")")) {
+                    patText.removeSurrounding("(", ")").split(",").map { it.trim() }
+                } else {
+                    emptyList()
+                }
+            if (!hasDeclaredOptionEnum() &&
+                tuplePatElems != null &&
+                tupleInitElems != null &&
+                tuplePatElems.size >= 2 &&
+                tuplePatElems.size == tupleInitElems.size &&
+                tupleBoundNames.size == tuplePatElems.size &&
+                tuplePatElems.all { elemPat ->
+                    val ts = unwrapTransparentPat(elemPat) as? Pat.TupleStruct
+                    ts != null &&
+                        MatchPatternTraversal.isStdlibOptionVariantPath(ts.path, "Some") &&
+                        ts.elems.size == 1 &&
+                        unwrapTransparentPat(ts.elems.first()!!) is Pat.Ident
+                }
+            ) {
+                tuplePatElems.indices.joinToString("\n") { idx ->
+                    val elemPat = tuplePatElems[idx]
+                    val boundName = tupleBoundNames[idx]
+                    val elemKw = if (isMutablePattern(elemPat)) "var" else "val"
+                    val elemRendered = renderExpr(tupleInitElems[idx], indent, selfTypeName)
+                    val elemInferred = inferExprRenderedType(tupleInitElems[idx], selfTypeName)?.trim()?.removeSuffix("?")?.trim()
+                    if (!elemInferred.isNullOrEmpty() && elemInferred !in setOf("Any", "Any?", "Nothing", "Nothing?")) {
+                        currentTypedLocals = currentTypedLocals + (boundName to elemInferred)
+                    }
+                    currentNullableLocals = currentNullableLocals - boundName
+                    "$indent$elemKw $boundName = $elemRendered ?: $divergeBody"
+                }
+            } else {
+                "$indent$emitKeyword $patText$typeSuffix = $rhs ?: $divergeBody"
+            }
+        }
         headerContext.isBatchCrateOutput && rhs.contains('\n') ->
             "$indent$emitKeyword $patText$typeSuffix =\n$indent    ${rhs.replace("\n", "\n    ")}"
         else -> "$indent$emitKeyword $patText$typeSuffix = $rhs"

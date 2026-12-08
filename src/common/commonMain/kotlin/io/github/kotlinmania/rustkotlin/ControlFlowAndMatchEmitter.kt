@@ -1426,6 +1426,14 @@ internal class MatchArmBindingExtractor(
         val castVariantType = emitter.parameterizedVariantCastType(variantType, subjectText, selfTypeName)
         val variantFieldRenderedTys = variantTupleFieldTypes(variantType)
         val mutableVariantWriteback = mutRefWritebackTarget != null && writebackLinesOut != null
+        val inPlaceFieldWriteback =
+            !mutableVariantWriteback &&
+                armBody != null &&
+                finallyWritebackLinesOut != null &&
+                elems.any { sub ->
+                    val rawSub = emitter.extractRawParamIdent(sub)
+                    rawSub != null && rawSub != "_" && emitter.armBodyMutatesBinding(armBody, rawSub)
+                }
         val names =
             elems.mapIndexed { idx, sub ->
                 val rawSubIdent = emitter.extractRawParamIdent(sub)
@@ -1437,7 +1445,7 @@ internal class MatchArmBindingExtractor(
                     ) || (rawSubIdent == "None" && !isScrutineeEnumNoneVariant(subjectText))
                 if (!isUnusedSub && (sub is Pat.Ident || sub is Pat.Reference || sub is Pat.TypeAscription)) {
                     val subNames =
-                        if (mutableVariantWriteback && bindToScope && rawSubIdent != null && rawSubIdent != "_" && !rawSubIdent.first().isUpperCase()) {
+                        if ((mutableVariantWriteback || inPlaceFieldWriteback) && bindToScope && rawSubIdent != null && rawSubIdent != "_" && !rawSubIdent.first().isUpperCase()) {
                             listOf(
                                 emitter.scopeBuilder
                                     .bindLocal(
@@ -1561,7 +1569,7 @@ internal class MatchArmBindingExtractor(
             } else {
                 projectedVariantReceiver(variantType, subjectText, bypassCast = effectiveSmartCast || useCheckSmartCast)
             }
-        val bindingKeyword = if (mutableVariantWriteback) "var" else "val"
+        val bindingKeyword = if (mutableVariantWriteback || inPlaceFieldWriteback) "var" else "val"
         val directDestructure =
             if (nonWild.isNotEmpty()) {
                 buildList {
@@ -1582,6 +1590,13 @@ internal class MatchArmBindingExtractor(
                     if (bound != "_") bound else "$nestedSubjectExpr.${tupleFieldPropertyName(idx, elems.size)}"
                 }
             writebackLinesOut += "${indent}$mutRefWritebackTarget = $variantType(${writebackArgs.joinToString(", ")})"
+        } else if (inPlaceFieldWriteback && nonWild.isNotEmpty()) {
+            names.forEachIndexed { idx, bound ->
+                val rawSub = elems.getOrNull(idx)?.let(emitter::extractRawParamIdent)
+                if (bound != "_" && rawSub != null && emitter.armBodyMutatesBinding(armBody, rawSub)) {
+                    finallyWritebackLinesOut += "${indent}$nestedSubjectExpr.${tupleFieldPropertyName(idx, elems.size)} = $bound"
+                }
+            }
         }
         val nestedLines =
             elems.flatMapIndexed { idx, sub ->

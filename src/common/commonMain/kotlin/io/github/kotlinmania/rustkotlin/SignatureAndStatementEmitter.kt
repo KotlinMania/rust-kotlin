@@ -1546,6 +1546,12 @@ private class TypeParamWitnessAnalyzer(
         val first = rawMember.firstOrNull() ?: return false
         if (first.isLowerCase() || first == '_') {
             if (rawMember == "branch") return true
+            if (rawMember in setOf("cmp", "partial_cmp", "lt", "le", "gt", "ge") &&
+                "Ord" !in emitter.inspector.declaredTypeNames &&
+                !emitter.hasCrateDeclaredTrait("Ord")
+            ) {
+                return false
+            }
             val tpBounds = boundsByTp[actualTp].orEmpty()
             if (tpBounds.isNotEmpty()) {
                 val visited = hashSetOf<String>()
@@ -6072,6 +6078,17 @@ private class BindingSetMutationScanner(
 ) : ScopedMutationAstScanner(emitter) {
     override fun matchesLhs(lhs: Expr): Boolean =
         emitter.extractAssignedRootIdents(lhs).any { it in rawBindings }
+
+    override fun visitExprMethodCall(e: Expr.MethodCall) {
+        if (matched) return
+        if (emitter.singlePlainPathCleanIdent(e.receiver) in rawBindings &&
+            e.method.cleanIdent() in setOf("take", "replace", "insert", "get_or_insert", "get_or_insert_with")
+        ) {
+            markMatched()
+            return
+        }
+        super.visitExprMethodCall(e)
+    }
 }
 
 internal fun KotlinJ2KEmitter.blockReassignsDirectSelf(block: Block): Boolean =
