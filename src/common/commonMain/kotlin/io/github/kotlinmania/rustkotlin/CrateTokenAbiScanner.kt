@@ -36,7 +36,7 @@ import io.github.kotlinmania.syn.token.PathSep
 import io.github.kotlinmania.io.files.Path as KmPath
 
 internal object CrateTraitAstRegistry {
-    private val registry = BoundedDiskCache<Map<String, Item.Trait>>(maxEntries = 64)
+    private val registry = BoundedDiskCache<Map<String, Item.Trait>>(maxEntries = 256)
 
     fun register(key: String, asts: Map<String, Item.Trait>) {
         if (asts.isNotEmpty()) registry.put(key, asts)
@@ -162,7 +162,7 @@ internal data class CrateFnAstSnapshot(
 )
 
 internal object CrateFnAstRegistry {
-    private val registry = BoundedDiskCache<CrateFnAstSnapshot>(maxEntries = 64)
+    private val registry = BoundedDiskCache<CrateFnAstSnapshot>(maxEntries = 256)
 
     fun register(
         key: String,

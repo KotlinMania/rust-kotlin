@@ -4633,14 +4633,38 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         .substringAfterLast("->")
                         .trim()
                         .takeIf { it.isNotEmpty() }
+                } else if (foldArgExpr is Expr.Closure) {
+                    val bodyUnwrapped = unwrapParenOrGroupExpr(foldArgExpr.body)
+                    val bodyCallPath = ((bodyUnwrapped as? Expr.Call)?.func?.let(::unwrapParenOrGroupExpr) as? Expr.Path)?.takeIf { it.qself == null }
+                    val lastSeg =
+                        bodyCallPath
+                            ?.path
+                            ?.segments
+                            ?.toList()
+                            ?.lastOrNull()
+                    val lastIdent = lastSeg?.cleanIdent()
+                    val bodyInferred = inferExprRenderedType(foldArgExpr.body, selfTypeName)?.trim()
+                    when {
+                        bodyInferred?.headKotlinTypePath() == "Result" -> bodyInferred
+                        bodyInferred?.headKotlinTypePath() == "ControlFlow" -> bodyInferred
+                        lastIdent in setOf("Ok", "Err") -> {
+                            val typeArgs =
+                                (lastSeg?.arguments as? PathArguments.AngleBracketed)
+                                    ?.args
+                                    ?.toList()
+                                    .orEmpty()
+                                    .filterIsInstance<GenericArgument.TypeArg>()
+                                    .map { renderType(it.type, selfTypeName).trim() }
+                            if (typeArgs.size == 2) "Result<${typeArgs[0]}, ${typeArgs[1]}>" else "Result"
+                        }
+                        exprMentionsControlFlowConstructor(foldArgExpr.body) -> "ControlFlow"
+                        else -> null
+                    }
                 } else if (
-                    (foldArgExpr is Expr.Closure && exprMentionsControlFlowConstructor(foldArgExpr.body)) ||
-                    (
-                        foldArgExpr is Expr.Path &&
-                            foldArgExpr.qself == null &&
-                            foldArgExpr.path.cleanIdentStrings().takeLast(2) in
-                            setOf(listOf("ControlFlow", "Break"), listOf("ControlFlow", "Continue"))
-                    )
+                    foldArgExpr is Expr.Path &&
+                    foldArgExpr.qself == null &&
+                    foldArgExpr.path.cleanIdentStrings().takeLast(2) in
+                    setOf(listOf("ControlFlow", "Break"), listOf("ControlFlow", "Continue"))
                 ) {
                     "ControlFlow"
                 } else {
@@ -4718,6 +4742,25 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
                                 }
                                 "{ wArg0 -> $mappedKt.tryFrom(wArg0) }"
+                            }
+                        } else if (mappedKt == "Result" && ws.rawMethodName in setOf("from_output", "from_residual")) {
+                            val resPair = fullTargetRendered?.asKotlinRenderedType()?.pairArgsOf("Result")
+                            val okTy = resPair?.first?.takeIf { it.isNotEmpty() && it != "*" && !hasOutOfScopeTypeNames(it) }
+                            val errTy = resPair?.second?.takeIf { it.isNotEmpty() && it != "*" && !hasOutOfScopeTypeNames(it) }
+                            val resName = sourceResultName()
+                            when (ws.rawMethodName) {
+                                "from_output" ->
+                                    if (okTy != null && errTy != null) {
+                                        "{ wArg0: $okTy -> $resName.fromOutput<$okTy, $errTy>(wArg0) }"
+                                    } else {
+                                        "{ wArg0 -> $resName.fromOutput(wArg0) }"
+                                    }
+                                else ->
+                                    if (okTy != null && errTy != null) {
+                                        "{ wArg0: $resName<Nothing, $errTy> -> $resName.fromResidual<$okTy, $errTy>(wArg0) }"
+                                    } else {
+                                        "{ wArg0 -> $resName.fromResidual(wArg0) }"
+                                    }
                             }
                         } else if (isNullableTarget && ws.rawMethodName in setOf("from_output", "from_residual", "branch")) {
                             when (ws.rawMethodName) {

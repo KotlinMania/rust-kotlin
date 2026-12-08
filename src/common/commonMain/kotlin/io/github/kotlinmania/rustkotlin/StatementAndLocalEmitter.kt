@@ -1575,7 +1575,7 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
             }
         } else {
             val elemTypes =
-                inferExprRenderedType(initExpr, selfTypeName)
+                (preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName))
                     .asKotlinRenderedType()
                     ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
                     ?.typeArgs

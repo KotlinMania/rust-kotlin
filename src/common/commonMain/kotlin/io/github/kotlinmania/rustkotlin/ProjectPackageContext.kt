@@ -839,7 +839,22 @@ internal class BoundedDiskCache<V : Any>(
     operator fun get(key: String): V? = entries[key]
 
     fun put(key: String, value: V) {
-        entries = if (entries.size >= maxEntries) mapOf(key to value) else entries + (key to value)
+        entries =
+            if (key !in entries && entries.size >= maxEntries) {
+                val trimmed = LinkedHashMap<String, V>(maxEntries)
+                var skipped = false
+                for ((k, v) in entries) {
+                    if (!skipped) {
+                        skipped = true
+                    } else {
+                        trimmed[k] = v
+                    }
+                }
+                trimmed[key] = value
+                trimmed
+            } else {
+                entries + (key to value)
+            }
     }
 
     fun getOrPut(key: String, compute: () -> V): V {

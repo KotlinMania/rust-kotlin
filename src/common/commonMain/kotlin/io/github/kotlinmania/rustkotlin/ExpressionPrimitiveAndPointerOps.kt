@@ -616,6 +616,46 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     }
 }
 
+internal fun KotlinJ2KEmitter.tryExtractMutableReferenceWritebackArg(
+    argExpr: Expr,
+    argIndex: Int,
+    expectedParamRenderedType: String?,
+    indent: String,
+    selfTypeName: String?,
+): Triple<String, String, String>? {
+    val pointeeTy = mutableReferencePointeeType(expectedParamRenderedType) ?: return null
+    val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
+    if (refExpr.mutability == null) return null
+    val place = unwrapParenOrGroupExpr(refExpr.expr)
+    val localName = extractSingleSegmentLocalKotlinName(place)
+    if (localName != null && localName in currentAddressableLocals) return null
+    if (mutableReferencePointeeType(inferExprRenderedType(place, selfTypeName)) != null) return null
+    val isSimpleAssignablePlace =
+        place is Expr.Path ||
+            (
+                place is Expr.Field &&
+                    unwrapParenOrGroupExpr(place.base).let { b ->
+                        b is Expr.Path || b is Expr.Field
+                    }
+            )
+    if (!isSimpleAssignablePlace) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val layout =
+        sourceInitializerType(place)?.let { sourcePointerLayout(it, selfTypeName) }
+            ?: resolveNumericKind(pointeeTy)?.let { layoutExprForNumericKind(it, coreNs, "$coreNs.mem", this) }
+            ?: return null
+    val renderedPlace = renderExpr(place, indent, selfTypeName)
+    if (renderedPlace.startsWith("RustMutableReference(")) return null
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+    val refVar = "mutRef$argIndex"
+    return Triple(
+        "val $refVar = RustMutableReference(allocateNativeCell($renderedPlace, $layout), $layout)",
+        refVar,
+        "$renderedPlace = $refVar.read()",
+    )
+}
+
 private fun KotlinJ2KEmitter.unwrapPtrCastChainToInnerRef(
     expr: Expr,
     selfTypeName: String?,

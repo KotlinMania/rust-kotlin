@@ -894,6 +894,9 @@ private class MethodCallLoweringContext(
                     if (resultCallbackReturn != null) {
                         emitter.renderSelfReturningTraitFunctionReference(argExpr, resultCallbackReturn)?.let { return@mapIndexed it }
                     }
+                    val expectedMutRefParamTy =
+                        methodTypedInputs?.getOrNull(argIdx)?.let { emitter.renderType(it.patType.ty, selfTypeName).trim() }
+                            ?: methodParamSimpleTypes?.getOrNull(argIdx)
                     val subsliceSpec =
                         emitter.tryExtractMutableArraySubsliceArg(
                             argExpr = argExpr,
@@ -902,6 +905,13 @@ private class MethodCallLoweringContext(
                             indent = indent,
                             selfTypeName = selfTypeName,
                         )
+                            ?: emitter.tryExtractMutableReferenceWritebackArg(
+                                argExpr = argExpr,
+                                argIndex = argIdx,
+                                expectedParamRenderedType = expectedMutRefParamTy,
+                                indent = indent,
+                                selfTypeName = selfTypeName,
+                            )
                     if (subsliceSpec != null) {
                         methodSubslicePre += subsliceSpec.first
                         methodSubslicePost += subsliceSpec.third
@@ -975,30 +985,32 @@ private class MethodCallLoweringContext(
                                 null
                             }
                         val rangeBoundsElemTy =
-                            if (emitter.unwrapParenOrGroupExpr(argExpr).let { u -> u is Expr.Range && u.start == null && u.end == null } &&
-                                methodSig != null &&
-                                sigSimpleTy != null
-                            ) {
-                                sigSimpleTy
-                                    .asKotlinRenderedType()
-                                    ?.takeIf { it.simpleName == "RangeBounds" }
-                                    ?.typeArgs
-                                    ?.singleOrNull()
-                                    ?.trim()
-                                    ?: emitter
-                                        .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
-                                        .filterIsInstance<TypeParamBound.Trait>()
-                                        .firstOrNull { it.path.lastKotlinTypeName() == "RangeBounds" }
-                                        ?.path
-                                        ?.segments
-                                        ?.last()
-                                        ?.arguments
-                                        ?.let { it as? PathArguments.AngleBracketed }
-                                        ?.args
-                                        ?.toList()
-                                        ?.filterIsInstance<GenericArgument.TypeArg>()
-                                        ?.firstOrNull()
-                                        ?.let { emitter.renderType(it.type, selfTypeName).trim() }
+                            if (emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Range) {
+                                when {
+                                    methodSig != null && sigSimpleTy != null ->
+                                        sigSimpleTy
+                                            .asKotlinRenderedType()
+                                            ?.takeIf { it.simpleName == "RangeBounds" }
+                                            ?.typeArgs
+                                            ?.singleOrNull()
+                                            ?.trim()
+                                            ?: emitter
+                                                .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                                .filterIsInstance<TypeParamBound.Trait>()
+                                                .firstOrNull { it.path.lastKotlinTypeName() == "RangeBounds" }
+                                                ?.path
+                                                ?.segments
+                                                ?.last()
+                                                ?.arguments
+                                                ?.let { it as? PathArguments.AngleBracketed }
+                                                ?.args
+                                                ?.toList()
+                                                ?.filterIsInstance<GenericArgument.TypeArg>()
+                                                ?.firstOrNull()
+                                                ?.let { emitter.renderType(it.type, selfTypeName).trim() }
+                                    argIdx == 0 && rawMethod in setOf("copy_within", "drain", "splice") -> "Int"
+                                    else -> null
+                                }
                             } else {
                                 null
                             }
@@ -2250,6 +2262,26 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
 
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         if (ctx.rawMethod == "collect" && ctx.renderedValueArgs.isEmpty()) return tryRenderCollect(ctx)
+        if (ctx.rawMethod == "sum" && ctx.renderedValueArgs.isEmpty() && ctx.typeArgs.isNotEmpty()) {
+            val recvHead =
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+            val innerArg =
+                ctx.typeArgs
+                    .removePrefix("<")
+                    .removeSuffix(">")
+                    .trim()
+            if (innerArg in setOf("Int", "Long", "UInt", "ULong", "Float", "Double") &&
+                (recvHead in setOf("List", "MutableList", "Iterable", "Collection", "ArrayDeque") || ctx.receiver.endsWith(")"))
+            ) {
+                val recvIsKotlinIterable =
+                    recvHead in setOf("List", "MutableList", "Iterable", "Collection", "ArrayDeque") ||
+                        (ctx.expr.receiver as? Expr.MethodCall)?.method?.cleanIdent() in setOf("map", "filter", "filter_map", "flat_map", "copied", "cloned")
+                if (recvIsKotlinIterable) return "${ctx.recvAtom}.sum()"
+            }
+        }
         if (ctx.typeArgs.isNotEmpty()) return null
         val emitter = ctx.emitter
         val expr = ctx.expr
@@ -2856,6 +2888,27 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_ref" && args.isEmpty()) {
             return "${ctx.recvAtom}.toList()"
+        }
+        if (noTypeArgs && !ctx.isVecReceiver && rawMethod in setOf("get", "get_mut") && args.size == 1 && ctx.allMethodArgs.size == 1) {
+            val cleanRecvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val isListOrMutList =
+                cleanRecvTy != null && (cleanRecvTy.startsWith("List<") || cleanRecvTy.startsWith("MutableList<"))
+            if (isListOrMutList) {
+                val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
+                if (arg0 is Expr.Range) {
+                    val exprStart = arg0.start
+                    val exprEnd = arg0.end
+                    return when {
+                        exprStart == null && exprEnd == null -> ctx.recvAtom
+                        exprEnd == null -> {
+                            val startText = emitter.renderTypedNumericInitializer(exprStart!!, NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                            "run { val rRecv = ${ctx.recvAtom}; val rStart = $startText; if (rStart in 0..rRecv.size) rRecv.subList(rStart, rRecv.size) else null }"
+                        }
+                        else ->
+                            "run { val rRecv = ${ctx.recvAtom}; val rRng = ${args[0]}; if (rRng.first >= 0 && rRng.last + 1 <= rRecv.size && rRng.first <= rRng.last + 1) rRecv.subList(rRng.first, rRng.last + 1) else null }"
+                    }
+                }
+            }
         }
         if (rawMethod == "size_hint" && args.isEmpty() && noTypeArgs) {
             val parsedRecv =
@@ -3826,6 +3879,24 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         } else {
                             listOf("{ wArg0 -> ControlFlow.fromOutput(wArg0) }", "{ wArg0 -> ControlFlow.fromResidual(wArg0) }")
                         }
+                    } else if (retTp?.headKotlinTypePath() == "Result") {
+                        val resPair = retTp.asKotlinRenderedType()?.pairArgsOf("Result")
+                        val okTy =
+                            resPair?.first?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) }
+                                ?: emitter
+                                    .inferExprRenderedType(allMethodArgs[0], selfTypeName)
+                                    ?.removeSuffix("?")
+                                    ?.trim()
+                                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*") }
+                        val errTy = resPair?.second?.takeIf { it.isNotEmpty() && it != "*" && !emitter.hasOutOfScopeTypeNames(it) }
+                        if (okTy != null && errTy != null) {
+                            listOf(
+                                "{ wArg0: $okTy -> Result.fromOutput<$okTy, $errTy>(wArg0) }",
+                                "{ wArg0: Result<Nothing, $errTy> -> Result.fromResidual<$okTy, $errTy>(wArg0) }",
+                            )
+                        } else {
+                            listOf("{ wArg0 -> Result.fromOutput(wArg0) }", "{ wArg0 -> Result.fromResidual(wArg0) }")
+                        }
                     } else {
                         val fromOut = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
                         val fromRes = retTp?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
@@ -4604,7 +4675,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
     return if (methodSubslicePre.isEmpty()) {
         finalMethodCall
     } else {
-        "run { ${methodSubslicePre.joinToString("; ")}; val subCall0 = $finalMethodCall; ${methodSubslicePost.joinToString("; ")}; subCall0 }"
+        "run { ${methodSubslicePre.joinToString("; ")}; try { $finalMethodCall } finally { ${methodSubslicePost.joinToString("; ")} } }"
     }
 }
 

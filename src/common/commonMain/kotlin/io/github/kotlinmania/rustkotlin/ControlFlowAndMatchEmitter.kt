@@ -642,11 +642,7 @@ internal class SubjectMatchConditionEmitter(
                         }
                     }
                     coreResultInfo != null ->
-                        if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
-                            "is ${coreResultInfo.first}"
-                        } else {
-                            "is ${coreResultInfo.first}<*, *>"
-                        }
+                        "is ${coreResultInfo.first}"
                     else -> {
                         val variantType = qualifiedVariantType(pat.path, subjectText)
                         if (emitter.plainTupleStructPatternArity(variantType) != null) {
@@ -738,11 +734,7 @@ internal class SubjectMatchConditionEmitter(
                     predicates.requiresBooleanCondition(pat) ->
                         PatternBooleanConditionEmitter(emitter, selfTypeName).render(pat, rhs, indent)
                     coreResultInfo != null ->
-                        if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
-                            "$rhs is ${coreResultInfo.first}"
-                        } else {
-                            "$rhs is ${coreResultInfo.first}<*, *>"
-                        }
+                        "$rhs is ${coreResultInfo.first}"
                     else -> {
                         val variantType = qualifiedVariantType(pat.path, rhs)
                         if (emitter.plainTupleStructPatternArity(variantType) != null) {
@@ -962,6 +954,7 @@ internal class PatternBooleanConditionEmitter(
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
         if (coreResultInfo != null) {
+            val isCheckType = coreResultInfo.first
             val castType =
                 if (coreResultInfo.first.startsWith("ControlFlow.") || ".ControlFlow." in coreResultInfo.first) {
                     coreResultInfo.first
@@ -974,7 +967,7 @@ internal class PatternBooleanConditionEmitter(
                 } else {
                     "($subjectExpr as $castType)"
                 }
-            val parts = mutableListOf("$subjectExpr is $castType")
+            val parts = mutableListOf("$subjectExpr is $isCheckType")
             elems.firstOrNull()?.let { sub ->
                 if (sub !is Pat.Rest) {
                     parts += render(sub, "$elemRecv.${coreResultInfo.second}", indent, allowSmartCast)
@@ -2127,7 +2120,7 @@ private fun KotlinJ2KEmitter.tryRenderLetCondIf(
                     }
                 }
                 taggedOptionInfo != null -> taggedOptionIsVariantCheckType(taggedOptionInfo.first, subjectVar, selfTypeName, cond.expr)
-                coreResultInfo != null -> "${coreResultInfo.first}<*, *>"
+                coreResultInfo != null -> coreResultInfo.first
                 unwrappedPat is Pat.TupleStruct -> {
                     val variantType = qualifyShadowedPatternVariantType(renderPathAsType(unwrappedPat.path, selfTypeName), subjectVar, selfTypeName)
                     if (plainTupleStructPatternArity(variantType) == null) starProjectedVariantIsType(variantType) else null
@@ -2920,6 +2913,18 @@ internal fun KotlinJ2KEmitter.renderExprMatch(expr: Expr.Match, indent: String, 
         for (renderedArm in renderedArms) {
             sb.append(renderedArm).append('\n')
         }
+        val singleArmCond = patConditions.singleOrNull()?.trim()
+        if (singleArmCond != null &&
+            (
+                singleArmCond.endsWith(".Ok") ||
+                    singleArmCond.endsWith(".Err") ||
+                    singleArmCond.endsWith(".Continue") ||
+                    singleArmCond.endsWith(".Break")
+            ) &&
+            singleArmCond.startsWith("is ")
+        ) {
+            sb.append(armIndent).append("else -> error(\"unreachable\")\n")
+        }
         sb.append(indent).append("}")
         sb.toString()
     }
@@ -2986,7 +2991,7 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
             }
 
         val result = sourceResultName()
-        val ifText = "when ($subjectVar) { is $result.Ok<*, *> -> $okBranch; is $result.Err<*, *> -> $errBranch }"
+        val ifText = "when ($subjectVar) { is $result.Ok -> $okBranch; is $result.Err -> $errBranch }"
         if (wrapInRun) {
             "run {\n${ifIndent}val $subjectVar = $subject\n$ifIndent$ifText\n$indent}"
         } else {
@@ -3730,8 +3735,15 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
         val conditionAlreadyCastsToConcrete =
             patCond.contains("($subjectText as $concreteCastType)") &&
                 (subjectText == "this" || scopeBuilder.isSmartCastableLocalKotlinName(subjectText))
+        val preserveLastArmSmartCast =
+            isLastArm &&
+                guardText == null &&
+                patCond.startsWith("$subjectText is ") &&
+                !patCond.contains(" || ") &&
+                armReferencesSubject(basePat)
+        val collapseLastArmToElse = isLastArm && guardText == null && !preserveLastArmSmartCast
         val isSingleSmartCast =
-            !(isLastArm && guardText == null) &&
+            !collapseLastArmToElse &&
                 guardText?.contains(" || ") != true &&
                 !patCond.contains(" || ") &&
                 patCond.startsWith("$subjectText is ") &&
@@ -3749,7 +3761,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
                 subjectAlreadySmartCast = isSingleSmartCast,
                 usedBodyIdents = usedIdents,
                 armBody = arm.body,
-                checkedBooleanCond = if (isLastArm && guardText == null) null else patCond,
+                checkedBooleanCond = if (collapseLastArmToElse) null else patCond,
                 finallyWritebackLinesOut = finallyWritebackLines,
             )
         val renderedBody =
@@ -3764,7 +3776,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
 
         val fullCond =
             when {
-                isLastArm && guardText == null -> "else"
+                collapseLastArmToElse -> "else"
                 patCond == "true" && guardText == null -> "true"
                 patCond == "true" && guardText != null -> guardText
                 seenCatchAllNotNull && patCond == "$subjectText == null" && guardText != null -> guardText

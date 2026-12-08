@@ -1768,6 +1768,7 @@ private class StructDeclarationEmitter(
                     }
                 extraCompanionMembers += "$indent        public fun default(): $typeName = $typeName($defaultArgs)"
             }
+            val localStaticMembers = mutableListOf<String>()
             val memberLines =
                 emitter.withOwnerSupertraitScope(superTraits, ownerIsPublic = (vis == "public ")) {
                     emitter.renderAttachedImplMembers(
@@ -1784,6 +1785,8 @@ private class StructDeclarationEmitter(
                         emitEmptyCompanion =
                             (!isLocalItem && !isDataClass && !useFinalAbiLayout && vis != "private " && isMultiFileCrate) ||
                                 emitter.hasStandaloneCompanionExtensionImpl(typeName),
+                        localStaticMembersOut = if (isLocalItem) localStaticMembers else null,
+                        localOuterIndent = indent,
                     )
                 }
             if (memberLines.isNotEmpty()) {
@@ -1792,6 +1795,9 @@ private class StructDeclarationEmitter(
                 sb.append(indent).append("}")
             }
             localLayoutFunction?.let { sb.append('\n').append(it) }
+            for (localStatic in localStaticMembers) {
+                sb.append('\n').append(localStatic)
+            }
             sb.toString()
         }
     }

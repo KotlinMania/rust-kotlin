@@ -570,7 +570,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val exprStart = expr.start
             val exprEnd = expr.end
             val rangeBoundsElem = expectedRangeParsed?.singleArgOf("RangeBounds")
-            if (exprStart == null && exprEnd == null && rangeBoundsElem != null) {
+            if (rangeBoundsElem != null) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                 if ("RangeBounds" !in inspector.declaredTypeNames) {
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeBounds")
@@ -578,7 +578,30 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 if ("Bound" !in inspector.declaredTypeNames) {
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Bound")
                 }
-                return "object : RangeBounds<$rangeBoundsElem> { override fun startBound(): Bound<$rangeBoundsElem> = Bound.Unbounded(); override fun endBound(): Bound<$rangeBoundsElem> = Bound.Unbounded() }"
+                val elemKind = resolveNumericKind(rangeBoundsElem)
+                val savedKind = currentExpectedNumericKind
+                val savedParseTarget = currentExpectedParseTargetType
+                val (startRendered, endRendered) =
+                    try {
+                        currentExpectedNumericKind = elemKind
+                        currentExpectedParseTargetType = rangeBoundsElem
+                        val s = exprStart?.let { renderNarrowCoercedNumericExpr(it, elemKind, indent, selfTypeName) }
+                        val e = exprEnd?.let { renderNarrowCoercedNumericExpr(it, elemKind, indent, selfTypeName) }
+                        s to e
+                    } finally {
+                        currentExpectedNumericKind = savedKind
+                        currentExpectedParseTargetType = savedParseTarget
+                    }
+                val startField = startRendered?.let { "private val rStart: $rangeBoundsElem = $it; " }.orEmpty()
+                val endField = endRendered?.let { "private val rEnd: $rangeBoundsElem = $it; " }.orEmpty()
+                val startBoundExpr = if (startRendered != null) "Bound.Included(rStart)" else "Bound.Unbounded()"
+                val endBoundExpr =
+                    when {
+                        endRendered == null -> "Bound.Unbounded()"
+                        expr.limits is RangeLimits.Closed -> "Bound.Included(rEnd)"
+                        else -> "Bound.Excluded(rEnd)"
+                    }
+                return "object : RangeBounds<$rangeBoundsElem> { $startField${endField}override fun startBound(): Bound<$rangeBoundsElem> = $startBoundExpr; override fun endBound(): Bound<$rangeBoundsElem> = $endBoundExpr }"
             }
             if (exprStart == null && exprEnd == null && currentExpectedParseTargetType?.trim() == "RangeFull") {
                 if ("RangeFull" !in inspector.declaredTypeNames) {

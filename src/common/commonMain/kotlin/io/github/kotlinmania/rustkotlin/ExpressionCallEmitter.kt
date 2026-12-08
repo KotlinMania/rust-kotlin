@@ -218,6 +218,7 @@ internal class CallLoweringContext(
                 }
             }
         resolveStandaloneStaticTraitCall()?.let { callee = emitter.bindOrQualifyResolvedCrossSymbol(it.kotlinFunction) }
+        resolveLocalStructStaticCall()?.let { callee = it }
         val plainCalleeBase = calleeShape.basePath
         registerPrimitiveConvertImportIfNeeded(plainCalleeBase)
         emitter.registerCompanionExtensionImportIfNeeded(plainCalleeBase)
@@ -1418,6 +1419,30 @@ internal class CallLoweringContext(
             }
         val calleeParamPointerKinds = resolveCalleeParamPointerKinds(plainCalleeBase)
         val calleeParamSimpleTypes = resolveCalleeParamSimpleTypes(plainCalleeBase)
+        val calleeTypedInputs: List<FnArg.Typed>? =
+            run {
+                val dotIdx = plainCalleeBase.lastIndexOf('.')
+                val calleeSig =
+                    if (dotIdx > 0) {
+                        val ownerKt = plainCalleeBase.substring(0, dotIdx).substringAfterLast('.')
+                        val methodRaw = rawCallSegs.lastOrNull() ?: plainCalleeBase.substring(dotIdx + 1)
+                        emitter.sameFileUniqueImplMethod(ownerKt, methodRaw)?.first?.sig
+                            ?: CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, ownerKt, methodRaw)?.first
+                    } else {
+                        val fnRaw = rawCallSegs.lastOrNull() ?: plainCalleeBase
+                        emitter
+                            .getFnLookupIndex()
+                            .entriesByKey[fnRaw]
+                            ?.singleOrNull()
+                            ?.sig
+                            ?: CrateFnAstRegistry.lookupTopFn(emitter.headerContext.crateFnAstRegistryKey, fnRaw)?.sig
+                    }
+                calleeSig
+                    ?.inputs
+                    ?.toList()
+                    ?.filterIsInstance<FnArg.Typed>()
+                    ?.takeIf { it.size == rawArgs.size }
+            }
         val callExpectedResultTy =
             savedParseTarget
                 ?: savedKind?.let(emitter::numericKindToPureTypeName)
@@ -1446,6 +1471,9 @@ internal class CallLoweringContext(
             }
         return try {
             rawArgs.mapIndexed { argIdx, argExpr ->
+                val expectedMutRefParamTy =
+                    calleeTypedInputs?.getOrNull(argIdx)?.let { emitter.renderType(it.patType.ty, selfTypeName).trim() }
+                        ?: calleeParamSimpleTypes?.getOrNull(argIdx)
                 val subsliceSpec =
                     emitter.tryExtractMutableArraySubsliceArg(
                         argExpr = argExpr,
@@ -1454,6 +1482,13 @@ internal class CallLoweringContext(
                         indent = indent,
                         selfTypeName = selfTypeName,
                     )
+                        ?: emitter.tryExtractMutableReferenceWritebackArg(
+                            argExpr = argExpr,
+                            argIndex = argIdx,
+                            expectedParamRenderedType = expectedMutRefParamTy,
+                            indent = indent,
+                            selfTypeName = selfTypeName,
+                        )
                 if (subsliceSpec != null) {
                     subslicePreStmts += subsliceSpec.first
                     subslicePostStmts += subsliceSpec.third
@@ -3277,9 +3312,39 @@ internal class CallLoweringContext(
         if (subslicePreStmts.isEmpty()) return pairWrappedCallExpr
         val preJoined = subslicePreStmts.joinToString("; ")
         val postJoined = subslicePostStmts.joinToString("; ")
-        return "run { $preJoined; val subCall0 = $pairWrappedCallExpr; $postJoined; subCall0 }"
+        return "run { $preJoined; try { $pairWrappedCallExpr } finally { $postJoined } }"
+    }
+
+    private fun resolveLocalStructStaticCall(): String? {
+        val base = calleeShape.basePath
+        val dotIdx = base.indexOf('.')
+        if (dotIdx <= 0 || base.indexOf('.', dotIdx + 1) >= 0) return null
+        val ownerKt = base.substring(0, dotIdx)
+        val methodKt = base.substring(dotIdx + 1)
+        val hasLocalStruct =
+            emitter.activeLocalBlockItems.any { item ->
+                item is Item.Struct && !itemHasDocOnlyCfg(item) && rustTypeIdentToKotlin(item.ident.toString()) == ownerKt
+            }
+        if (!hasLocalStruct) return null
+        val hasLocalStaticMethod =
+            emitter.activeLocalBlockItems.any { item ->
+                item is Item.Impl &&
+                    !itemHasDocOnlyCfg(item) &&
+                    emitter.renderType(item.selfType, null).headKotlinTypePath() == ownerKt &&
+                    item.items.any { implItem ->
+                        implItem is ImplItem.Fn &&
+                            implItem.sig.inputs.firstOrNull() !is FnArg.Receiver &&
+                            rustMethodIdentToKotlin(implItem.sig.cleanFnName()) == methodKt
+                    }
+            }
+        if (!hasLocalStaticMethod) return null
+        val fnName = localStructStaticFnName(ownerKt, methodKt)
+        return fnName + calleeShape.typeArgsSuffix
     }
 }
+
+internal fun localStructStaticFnName(ownerKt: String, methodKt: String): String =
+    ownerKt.replaceFirstChar { it.lowercase() } + methodKt.replaceFirstChar { it.uppercase() }
 
 internal fun KotlinJ2KEmitter.resolveCalleeExprPointerKind(
     calleeExpr: Expr,

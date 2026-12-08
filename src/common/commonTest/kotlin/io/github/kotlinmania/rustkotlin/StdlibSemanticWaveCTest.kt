@@ -322,11 +322,11 @@ class StdlibSemanticWaveCTest {
                             ),
                     ),
             )
-        assertContains(output, "if (res is Result.Ok<*, *>)")
-        assertContains(output, "is Result.Ok<*, *> ->")
+        assertContains(output, "if (res is Result.Ok)")
+        assertContains(output, "is Result.Ok ->")
         assertFalse(output.contains("is Ok ->"), "Unqualified Ok variant match:\n$output")
-        assertContains(output, "is Result.Err<*, *> &&")
-        assertFalse(output.contains("!is Result.Err<*, *> &&"), "Broken compound !is in while-let:\n$output")
+        assertContains(output, "is Result.Err &&")
+        assertFalse(output.contains("!is Result.Err &&"), "Broken compound !is in while-let:\n$output")
     }
 
     @Test

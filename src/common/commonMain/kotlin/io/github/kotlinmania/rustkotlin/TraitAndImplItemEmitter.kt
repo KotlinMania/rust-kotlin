@@ -522,6 +522,9 @@ private class ImplBlockMemberEmitter(
     private val companionMembers: MutableList<String> = instanceMembers,
     private val companionSignatures: MutableMap<String, Int> = instanceSignatures,
     private val writableSliceReceivers: Set<String> = emptySet(),
+    private val localStaticMembersOut: MutableList<String>? = null,
+    private val localOuterIndent: String = indent,
+    private val localStaticSignatures: MutableMap<String, Int> = linkedMapOf(),
 ) {
     fun emitItems(items: Iterable<ImplItem>) {
         val companionIndent = if (routeStaticsAndConstsToCompanion) "$indent    " else indent
@@ -682,25 +685,51 @@ private class ImplBlockMemberEmitter(
                 }
                 is ImplItem.Fn -> {
                     val hasReceiver = implItem.sig.inputs.firstOrNull() is FnArg.Receiver
+                    val toLocalStatic = !hasReceiver && localStaticMembersOut != null
                     val toCompanion = !hasReceiver && routeStaticsAndConstsToCompanion
+                    val localStaticOverride =
+                        if (toLocalStatic) {
+                            localStructStaticFnName(selfTypeName.headKotlinTypePath(), rustMethodIdentToKotlin(implItem.sig.cleanFnName()))
+                        } else {
+                            null
+                        }
                     val rendered =
                         emitter.renderImplItemFn(
                             item = implItem,
-                            indent = if (toCompanion) companionIndent else indent,
+                            indent =
+                                if (toLocalStatic) {
+                                    localOuterIndent
+                                } else if (toCompanion) {
+                                    companionIndent
+                                } else {
+                                    indent
+                                },
                             selfTypeName = selfTypeName,
                             ownerGenerics = ownerGenerics,
                             implGenerics = implGenerics,
-                            scopeSignatures = if (toCompanion) companionSignatures else instanceSignatures,
+                            scopeSignatures =
+                                if (toLocalStatic) {
+                                    localStaticSignatures
+                                } else if (toCompanion) {
+                                    companionSignatures
+                                } else {
+                                    instanceSignatures
+                                },
                             asTopLevelExtension = asTopLevelExtension,
-                            isCompanionMember = toCompanion,
-                            isLocalItem = isLocalItem,
+                            isCompanionMember = toCompanion || toLocalStatic,
+                            isLocalItem = isLocalItem || toLocalStatic,
                             companionBridgeMembersOut = if (toCompanion && !asTopLevelExtension) instanceMembers else null,
                             companionBridgeInstanceSignatures = if (toCompanion && !asTopLevelExtension) instanceSignatures else null,
                             companionBridgeIndent = indent,
                             hasWritableSliceReceiver = implItem.sig.cleanFnName() in writableSliceReceivers,
+                            localStaticFnNameOverride = localStaticOverride,
                         )
                     if (rendered.isNotBlank()) {
-                        if (toCompanion) companionMembers += rendered else instanceMembers += rendered
+                        when {
+                            toLocalStatic -> localStaticMembersOut.add(rendered)
+                            toCompanion -> companionMembers += rendered
+                            else -> instanceMembers += rendered
+                        }
                     }
                 }
                 is ImplItem.Macro -> {
@@ -753,6 +782,8 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
     emitEmptyCompanion: Boolean = false,
     isFinalClass: Boolean = false,
     isEnumClass: Boolean = false,
+    localStaticMembersOut: MutableList<String>? = null,
+    localOuterIndent: String = indent,
 ): String {
     val prevObjectOwner = currentAttachedImplIsObjectOwner
     currentAttachedImplIsObjectOwner = isObjectOwner
@@ -761,6 +792,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
         val companionMembers = mutableListOf<String>()
         val instanceSignatures = linkedMapOf<String, Int>()
         val companionSignatures = linkedMapOf<String, Int>()
+        val localStaticSignatures = linkedMapOf<String, Int>()
         val routeToCompanion = !isLocalClass && !isObjectOwner
 
         if (headerContext.rawAbiMode || headerContext.finalClasses) {
@@ -855,6 +887,9 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                     instanceSignatures = instanceSignatures,
                     companionMembers = companionMembers,
                     companionSignatures = companionSignatures,
+                    localStaticMembersOut = localStaticMembersOut,
+                    localOuterIndent = localOuterIndent,
+                    localStaticSignatures = localStaticSignatures,
                 ).emitItems(impl.items + synthDefaults)
             } finally {
                 currentImplAssocTypes = prevAssocTypes
@@ -4778,6 +4813,7 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
     companionBridgeInstanceSignatures: MutableMap<String, Int>? = null,
     companionBridgeIndent: String = indent,
     hasWritableSliceReceiver: Boolean = false,
+    localStaticFnNameOverride: String? = null,
 ): String {
     val vis = if (isLocalItem) "" else renderVisibility(item.vis)
     val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses
@@ -4878,7 +4914,20 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                         else -> null
                     },
             ) ?: return@withFunctionRenderScope ""
-        val sigHeader = sigParts.header
+        val rawSigHeader = sigParts.header
+        val sigHeader =
+            if (localStaticFnNameOverride != null) {
+                val parenIdx = rawSigHeader.indexOf('(')
+                if (parenIdx > 0 && rawSigHeader.substring(0, parenIdx).endsWith(sigParts.effectiveFnName)) {
+                    rawSigHeader.substring(0, parenIdx - sigParts.effectiveFnName.length) +
+                        localStaticFnNameOverride +
+                        rawSigHeader.substring(parenIdx)
+                } else {
+                    rawSigHeader
+                }
+            } else {
+                rawSigHeader
+            }
         val emittedFnName =
             sigHeader
                 .substringBefore('(')

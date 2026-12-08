@@ -323,6 +323,8 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                 ?.first()
                 ?.trim()
             ?: parsed.singleArgOf("List", "MutableList", "Array", "ArrayDeque", "Iterable", "Iterator", "Sequence", "Set", "MutableSet")
+            ?: parsed.singleArgOf("Chunks", "ChunksExact", "RChunks", "RChunksExact", "Windows")?.let { "List<$it>" }
+            ?: parsed.singleArgOf("ChunksMut", "ChunksExactMut", "RChunksMut", "RChunksExactMut")?.let { "MutableList<$it>" }
             ?: parsed.singleArgOf("AsRef", "Borrow")?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?: parsed
                 .takeIf { it.typeArgs.isEmpty() && it.simpleName in activeTypeParamNames }
@@ -767,7 +769,15 @@ private class ExprTypeInferenceEngine(
             }
             is Expr.Index ->
                 if (expr.index is Expr.Range) {
-                    emitter.inferExprRenderedType(expr.expr, selfTypeName)
+                    val baseTy = emitter.inferExprRenderedType(expr.expr, selfTypeName)
+                    val cleanBase = baseTy?.removeSuffix("?")?.trim()
+                    val baseParsed = cleanBase?.asKotlinRenderedType()
+                    when {
+                        baseParsed?.simpleName == "Vec" && baseParsed.typeArgs.isNotEmpty() ->
+                            "List<${baseParsed.typeArgs[0].trim()}>"
+                        cleanBase != null && emitter.isRenderedRustOwnedString(cleanBase) -> "String"
+                        else -> baseTy
+                    }
                 } else {
                     emitter.inferExprRenderedType(expr.expr, selfTypeName)?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }
                 }
@@ -1025,10 +1035,25 @@ private class ExprTypeInferenceEngine(
                         ?.takeIf { it.isNotEmpty() }
                         ?.let { return it }
                 }
-                inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt)?.let { fieldSyn ->
+                val localStructDecl =
+                    if (ownerKt !in inspector.structFieldSynTypesByType) {
+                        emitter.activeLocalBlockItems
+                            .filterIsInstance<Item.Struct>()
+                            .firstOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == ownerKt }
+                    } else {
+                        null
+                    }
+                val localFieldSyn =
+                    (localStructDecl?.fields as? Fields.Named)
+                        ?.fields
+                        ?.named
+                        ?.toList()
+                        ?.firstOrNull { f -> f.ident?.let { rustFieldIdentToKotlin(it.toString()) == fieldKt } == true }
+                        ?.ty
+                (inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) ?: localFieldSyn)?.let { fieldSyn ->
                     val rawRendered = emitter.renderType(fieldSyn, ownerKt)
                     val parsedBase = baseTy.asKotlinRenderedType()
-                    val structDecl = emitter.file.findStructByKotlinName(ownerKt)
+                    val structDecl = localStructDecl ?: emitter.file.findStructByKotlinName(ownerKt)
                     val formalStructTps =
                         structDecl
                             ?.generics
@@ -1948,7 +1973,31 @@ private class ExprTypeInferenceEngine(
                 emitter.extractIndexedElementRenderedType(ptrPointee, selfTypeName)?.let { return it }
             }
         }
+        if (expr.turbofish == null && expr.args.len() == 1 && rawMethod in setOf("split_at", "split_at_mut", "split_at_checked", "split_at_mut_checked", "split_at_unchecked", "split_at_mut_unchecked", "chunks", "chunks_mut", "chunks_exact", "chunks_exact_mut")) {
+            val recvTy = lazyRecvType?.removeSuffix("?")?.trim()
+            val elemTy = recvTy?.let { emitter.extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
+            if (elemTy != null && elemTy.isNotEmpty() && (recvTy.startsWith("List<") || recvTy.startsWith("MutableList<") || recvTy.startsWith("Vec<") || recvTy.headKotlinTypePath() in PRIMITIVE_ARRAY_TYPES)) {
+                return when (rawMethod) {
+                    "split_at", "split_at_unchecked" -> "Pair<List<$elemTy>, List<$elemTy>>"
+                    "split_at_mut", "split_at_mut_unchecked" -> "Pair<MutableList<$elemTy>, MutableList<$elemTy>>"
+                    "split_at_checked" -> "Pair<List<$elemTy>, List<$elemTy>>?"
+                    "split_at_mut_checked" -> "Pair<MutableList<$elemTy>, MutableList<$elemTy>>?"
+                    "chunks" -> "Chunks<$elemTy>"
+                    "chunks_mut" -> "ChunksMut<$elemTy>"
+                    "chunks_exact" -> "ChunksExact<$elemTy>"
+                    "chunks_exact_mut" -> "ChunksExactMut<$elemTy>"
+                    else -> null
+                }
+            }
+        }
         if (expr.args.isEmpty() && expr.turbofish == null) {
+            if (rawMethod == "remainder") {
+                val recvParsed = lazyRecvType?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+                when (recvParsed?.simpleName) {
+                    "ChunksExact", "RChunksExact" -> recvParsed.singleTypeArg?.trim()?.let { return "List<$it>" }
+                    "ChunksExactMut", "RChunksExactMut" -> recvParsed.singleTypeArg?.trim()?.let { return "MutableList<$it>" }
+                }
+            }
             if (rawMethod == "ok") {
                 val resArgs = lazyRecvType?.let { emitter.resolveEnclosingResultTypeArguments(it) }
                 if (resArgs != null && resArgs.first.isNotEmpty() && resArgs.first != "*") {

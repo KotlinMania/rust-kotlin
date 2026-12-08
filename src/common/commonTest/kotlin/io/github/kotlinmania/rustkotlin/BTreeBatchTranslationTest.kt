@@ -6834,4 +6834,156 @@ class BTreeBatchTranslationTest {
         assertFalse("A.SIZE" in cmpKt, cmpKt)
         assertContains(cmpKt, ".sizeBytes.toInt()")
     }
+
+    @Test
+    fun wave45SliceImportsRangeBoundsResultSmartCastsLocalStaticMutRefWritebackAndTryFold() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val src =
+            """
+            pub struct MyErr;
+            impl MyErr {
+                pub fn is_interrupted(&self) -> bool { false }
+            }
+            pub struct BufWriter {
+                pub buf: Vec<u8>,
+            }
+            impl BufWriter {
+                pub fn flush_buf(&mut self, write_fn: impl Fn(&[u8]) -> Result<usize, MyErr>) -> Result<(), MyErr> {
+                    struct BufGuard<'a> {
+                        buffer: &'a mut Vec<u8>,
+                        written: usize,
+                    }
+                    impl<'a> BufGuard<'a> {
+                        fn new(buffer: &'a mut Vec<u8>) -> Self {
+                            Self { buffer, written: 0 }
+                        }
+                        fn remaining(&self) -> &[u8] {
+                            &self.buffer[self.written..]
+                        }
+                        fn finish(&mut self) {
+                            self.buffer.as_mut_slice().copy_within(self.written.., 0);
+                        }
+                    }
+                    let mut guard = BufGuard::new(&mut self.buf);
+                    let r = write_fn(guard.remaining());
+                    match r {
+                        Ok(0) => return Err(MyErr),
+                        Ok(n) => { guard.written += n; }
+                        Err(ref e) if e.is_interrupted() => {}
+                        Err(e) => return Err(e),
+                    }
+                    guard.finish();
+                    Ok(())
+                }
+            }
+            pub fn consume_with(buf: &[u8], amt: usize) -> Option<&[u8]> {
+                buf.get(..amt)
+            }
+            pub fn total_len(bufs: &[&[u8]]) -> usize {
+                bufs.iter().map(|b| b.len()).sum::<usize>()
+            }
+            pub fn slice_contains_u16(needle: u16, arr: &[u16]) -> bool {
+                let chunks = arr.chunks_exact(4);
+                for chunk in chunks {
+                    if chunk.iter().fold(false, |acc, &x| acc | (x == needle)) {
+                        return true;
+                    }
+                }
+                chunks.remainder().iter().any(|&x| x == needle)
+            }
+            pub struct MiniDeque<T> {
+                pub items: Vec<T>,
+            }
+            impl<T> MiniDeque<T> {
+                pub fn split_len(src: &[T], mid: usize) -> usize {
+                    let (left, right) = src.split_at(mid);
+                    left.len() + right.len()
+                }
+                pub fn search(&self, back: &[T], f: impl FnMut(&T) -> Ordering) -> Result<usize, usize> {
+                    back.binary_search_by(f)
+                }
+                pub fn write_iter(&mut self, written: &mut usize) {
+                    *written += 1;
+                }
+                pub fn write_iter_wrapping(&mut self) -> usize {
+                    struct Guard<'a, T> {
+                        deque: &'a mut MiniDeque<T>,
+                        written: usize,
+                    }
+                    let mut guard = Guard { deque: self, written: 0 };
+                    guard.deque.write_iter(&mut guard.written);
+                    guard.written
+                }
+                pub fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+                where
+                    F: FnMut(B, T) -> R,
+                    R: Try<Output = B>,
+                {
+                    let mut acc = init;
+                    if let Some(x) = self.items.pop() {
+                        acc = f(acc, x)?;
+                    }
+                    R::from_output(acc)
+                }
+                pub fn fold<B, F>(mut self, init: B, mut f: F) -> B
+                where
+                    F: FnMut(B, T) -> B,
+                {
+                    match self.try_fold(init, |b, item| Ok::<B, !>(f(b, item))) {
+                        Ok(b) => b,
+                    }
+                }
+            }
+            """.trimIndent()
+        val meta = buildCrateRawAbiMetadataFromSources(listOf("lib_test.rs" to src), splitModuleRoots = true)
+        val kt =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "$allocNs.io.buffered",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+
+        // 1. core.slice auto-imports for copyWithin, chunksExact, binarySearchBy, splitAt
+        assertContains(kt, "import $coreNs.slice.copyWithin")
+        assertContains(kt, "import $coreNs.slice.chunksExact")
+        assertContains(kt, "import $coreNs.slice.binarySearchBy")
+        // 2. copyWithin(self.written.., 0) lowers RangeFrom to RangeBounds<Int>
+        assertContains(kt, "object : RangeBounds<Int>")
+        assertContains(kt, "Bound.Included(rStart)")
+        assertContains(kt, "Bound.Unbounded()")
+        // 3. &self.buffer[self.written..] has no bogus .deref()
+        assertFalse(".subList(this.written, (this.buffer).len())).deref()" in kt, kt)
+        // 4. Local struct static method BufGuard::new -> bufGuardNew
+        assertContains(kt, "fun bufGuardNew(")
+        assertContains(kt, "bufGuardNew(this.buf)")
+        assertFalse("BufGuard.new(" in kt, kt)
+        // 5. Result smart-casts without <*, *> and last arm preserves smart-cast + unreachable else
+        assertFalse("is Result.Ok<*, *>" in kt, kt)
+        assertFalse("is Result.Err<*, *>" in kt, kt)
+        assertContains(kt, "r is Result.Err ->")
+        assertContains(kt, "else -> error(\"unreachable\")")
+        // 6. List.get(..amt) -> bounds-checked subList
+        assertContains(kt, "rRecv.subList(rRng.first, rRng.last + 1)")
+        // 7. sum::<usize>() on Kotlin Iterable -> .sum() without turbofish
+        assertContains(kt, ".sum()")
+        assertFalse(".sum<Int>()" in kt, kt)
+        // 8. chunksExact loop + remainder strip .iter()
+        assertFalse("chunk.iter()" in kt, kt)
+        assertFalse("chunks.remainder().iter()" in kt, kt)
+        // 9. split_at destructuring types left & right as List<T> -> .size
+        assertContains(kt, "left.size + right.size")
+        // 10. RustMutableReference call-site wrapping with try/finally writeback
+        assertContains(kt, "RustMutableReference(allocateNativeCell(guard.written, PrimitiveLayouts.I32), PrimitiveLayouts.I32)")
+        assertContains(kt, "finally { guard.written = mutRef0.read() }")
+        // 11. try_fold with Ok::<B, !> forwards Result.fromOutput/fromResidual and adds exhaustive else
+        assertContains(kt, "Result.fromOutput<B, Nothing>")
+        assertContains(kt, "Result.fromResidual<B, Nothing>")
+    }
 }
