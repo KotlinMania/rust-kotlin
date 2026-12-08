@@ -926,20 +926,37 @@ private class MethodCallLoweringContext(
                             } else {
                                 null
                             }
-                        val expectsRangeBoundsParam =
-                            emitter.unwrapParenOrGroupExpr(argExpr).let { u -> u is Expr.Range && u.start == null && u.end == null } &&
+                        val rangeBoundsElemTy =
+                            if (emitter.unwrapParenOrGroupExpr(argExpr).let { u -> u is Expr.Range && u.start == null && u.end == null } &&
                                 methodSig != null &&
-                                sigSimpleTy != null &&
-                                (
-                                    sigSimpleTy.headKotlinTypePath() == "RangeBounds" ||
-                                        emitter
-                                            .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
-                                            .filterIsInstance<TypeParamBound.Trait>()
-                                            .any { it.path.lastKotlinTypeName() == "RangeBounds" }
-                                )
+                                sigSimpleTy != null
+                            ) {
+                                sigSimpleTy
+                                    .asKotlinRenderedType()
+                                    ?.takeIf { it.simpleName == "RangeBounds" }
+                                    ?.typeArgs
+                                    ?.singleOrNull()
+                                    ?.trim()
+                                    ?: emitter
+                                        .collectBoundsForNamedGenericParam(methodSig.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                        .filterIsInstance<TypeParamBound.Trait>()
+                                        .firstOrNull { it.path.lastKotlinTypeName() == "RangeBounds" }
+                                        ?.path
+                                        ?.segments
+                                        ?.last()
+                                        ?.arguments
+                                        ?.let { it as? PathArguments.AngleBracketed }
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.firstOrNull()
+                                        ?.let { emitter.renderType(it.type, selfTypeName).trim() }
+                            } else {
+                                null
+                            }
                         val concreteParseTarget =
-                            if (expectsRangeBoundsParam) {
-                                "RangeFull"
+                            if (!rangeBoundsElemTy.isNullOrEmpty()) {
+                                "RangeBounds<$rangeBoundsElemTy>"
                             } else {
                                 sigSimpleTy?.takeIf {
                                     it !in setOf("Any", "Any?") &&
@@ -961,15 +978,23 @@ private class MethodCallLoweringContext(
                                     emitter.currentClosureExpectedParamTypes = prevClosureExpectedParamTys
                                     emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
                                 }
-                            } else if (cleanMethod == "map" &&
+                            } else if (cleanMethod in setOf("map", "get_or_insert_with", "unwrap_or_else") &&
                                 argIdx == 0 &&
                                 emitter.unwrapParenOrGroupExpr(argExpr) is Expr.Closure &&
                                 emitter.isKnownNullableOptionExpr(effectiveReceiverExpr, receiver, selfTypeName) &&
-                                !methodEntryParseTarget.isNullOrEmpty()
+                                (
+                                    (cleanMethod == "map" && !methodEntryParseTarget.isNullOrEmpty()) ||
+                                        (cleanMethod != "map" && inferredRecvTy?.endsWith("?") == true)
+                                )
                             ) {
                                 val prevClosureExpectedRetTy = emitter.currentClosureExpectedReturnType
                                 try {
-                                    emitter.currentClosureExpectedReturnType = methodEntryParseTarget.removeSuffix("?").trim()
+                                    emitter.currentClosureExpectedReturnType =
+                                        if (cleanMethod == "map") {
+                                            methodEntryParseTarget!!.removeSuffix("?").trim()
+                                        } else {
+                                            inferredRecvTy!!.removeSuffix("?").trim()
+                                        }
                                     emitter.renderExpr(argExpr, indent, selfTypeName)
                                 } finally {
                                     emitter.currentClosureExpectedReturnType = prevClosureExpectedRetTy
@@ -2031,7 +2056,7 @@ private val RECEIVER_FIRST_METHOD_RULES: List<MethodLoweringRule> =
 
 private object PostArgArithmeticAndHashRule : MethodLoweringRule() {
     private val HASHER_WRITE_METHODS =
-        wordSet("write write_u8 write_u16 write_u32 write_u64 write_u128 write_usize write_i8 write_i16 write_i32 write_i64 write_i128 write_isize write_str")
+        wordSet("write write_u8 write_u16 write_u32 write_u64 write_u128 write_usize write_i8 write_i16 write_i32 write_i64 write_i128 write_isize write_str write_length_prefix")
 
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         val hasherState = ctx.emitter.currentHasherStateParam
@@ -2147,6 +2172,31 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 val arg0 = args[0]
                 val op = if (rawMethod == "max") ">=" else "<="
                 return "(if (kmCompareValues($receiver, $arg0) $op 0) $receiver else $arg0)"
+            }
+        }
+        if (rawMethod in setOf("lt", "le", "gt", "ge") && args.size == 1 && ctx.recvNumericKindForMethod == null) {
+            val recvSimple =
+                ctx.localOrInferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.simpleKotlinTypeName()
+            val hasDeclaredRelMethod =
+                emitter.inspector.instanceMethodsByType.values
+                    .any { rawMethod in it } ||
+                    emitter.headerContext.crateInstanceMethodKeys.any { it.endsWith(".$rawMethod") }
+            if ((recvSimple in emitter.activeTypeParamNames || (recvSimple == null && emitter.activeTypeParamNames.isNotEmpty() && !hasDeclaredRelMethod)) &&
+                !emitter.headerContext.rawAbiMode
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.kmCompareValues")
+                val op =
+                    when (rawMethod) {
+                        "lt" -> "<"
+                        "le" -> "<="
+                        "gt" -> ">"
+                        else -> ">="
+                    }
+                return "(kmCompareValues($receiver, ${args[0]}) $op 0)"
             }
         }
         if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && ctx.allMethodArgs.size == 1) {

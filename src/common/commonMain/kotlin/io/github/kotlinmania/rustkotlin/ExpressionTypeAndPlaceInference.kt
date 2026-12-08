@@ -443,7 +443,24 @@ private class ExprTypeInferenceEngine(
 
     private fun inferBlockTailType(stmts: List<Stmt>): String? {
         val tail = stmts.lastOrNull() as? Stmt.ExprStmt
-        return if (tail != null && tail.semiToken == null) emitter.inferExprRenderedType(tail.expr, selfTypeName) else null
+        if (tail == null || tail.semiToken != null) return null
+        if (stmts.size == 1) return emitter.inferExprRenderedType(tail.expr, selfTypeName)
+        return emitter.withComprehensionTypedScope {
+            for (stmt in stmts.dropLast(1)) {
+                if (stmt is Stmt.Local && stmt.init != null) {
+                    val pat = emitter.unwrapTransparentPat(stmt.pat)
+                    val rawIdent = (pat as? Pat.Ident)?.ident?.cleanIdent()
+                    if (rawIdent != null && rawIdent != "_") {
+                        val ktName = rustValueIdentToKotlin(rawIdent)
+                        val inferredInit = emitter.inferExprRenderedType(stmt.init!!.expr, selfTypeName)?.trim()
+                        if (!inferredInit.isNullOrEmpty()) {
+                            emitter.currentTypedLocals = emitter.currentTypedLocals + (ktName to inferredInit)
+                        }
+                    }
+                }
+            }
+            emitter.inferExprRenderedType(tail.expr, selfTypeName)
+        }
     }
 
     private fun inferClosureType(expr: Expr.Closure): String? {

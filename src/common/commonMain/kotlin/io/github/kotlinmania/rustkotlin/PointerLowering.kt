@@ -1016,10 +1016,11 @@ internal fun KotlinJ2KEmitter.sourceAssociatedArguments(path: Path, selfType: St
             } else {
                 null
             }
+        val ktRaw = rustTypeIdentToKotlin(rawIdent)
         val crossFileGenerics =
-            if (declaration == null && enumDecl == null) {
+            if (declaration == null && enumDecl == null && ktRaw != "NonZero" && ktRaw != "Atomic") {
                 CrateFnAstRegistry
-                    .lookupStructGenerics(headerContext.crateFnAstRegistryKey, rustTypeIdentToKotlin(rawIdent))
+                    .lookupStructGenerics(headerContext.crateFnAstRegistryKey, ktRaw)
                     ?.takeIf { g ->
                         val explicitCount = segment.arguments.angleTypeArgs().size
                         explicitCount > 0 && explicitCount == g.typeParamIdentNames().size

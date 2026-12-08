@@ -478,9 +478,25 @@ internal class CallLoweringContext(
                         val hasUninferableTp = formalTps.any { it !in paramIdents && it in retIdents }
                         val directBindings = linkedMapOf<String, String>()
                         val formalSet = formalTps.toSet()
-                        val kotlinExpectedRet =
+                        val rawKotlinExpectedRet =
                             savedParseTarget
-                                ?: emitter.currentEnclosingReturnRenderedType?.takeIf { emitter.currentDirectTailReturnExpr === expr }
+                                ?: emitter.currentEnclosingReturnRenderedType?.takeIf {
+                                    emitter.currentDirectTailReturnExpr === expr || emitter.currentEnclosingReturnSynType == null
+                                }
+                        val expectedAliasParsed = rawKotlinExpectedRet?.removeSuffix("?")?.trim()?.asKotlinRenderedType()
+                        val expectedAliasOwner = expectedAliasParsed?.simpleName?.let { emitter.resolveTypeAliasOwnerName(it) }
+                        val kotlinExpectedRet =
+                            if (expectedAliasParsed != null &&
+                                expectedAliasOwner != null &&
+                                expectedAliasOwner != expectedAliasParsed.simpleName &&
+                                expectedAliasOwner == canonicalOwner
+                            ) {
+                                emitter.inspector.typeAliasTargets[expectedAliasParsed.simpleName]
+                                    ?.let { emitter.renderType(it, selfTypeName) }
+                                    ?: rawKotlinExpectedRet
+                            } else {
+                                rawKotlinExpectedRet
+                            }
                         if (hasUninferableTp) {
                             for (i in 0 until minOf(nonUnitArgs.size, paramRenderedTypes.size)) {
                                 val argTy =
@@ -491,20 +507,34 @@ internal class CallLoweringContext(
                             if (kotlinExpectedRet != null && rawRetTpl != null) {
                                 emitter.extractExpectedTypeParamBindings(rawRetTpl, kotlinExpectedRet, formalSet, directBindings)
                             }
+                            if (expectedAliasParsed != null &&
+                                expectedAliasOwner == canonicalOwner &&
+                                expectedAliasParsed.typeArgs.size == ownerTps.size
+                            ) {
+                                ownerTps.zip(expectedAliasParsed.typeArgs).forEach { (tp, arg) ->
+                                    val cleanArg = arg.trim()
+                                    if (tp !in directBindings && cleanArg.isNotEmpty() && cleanArg != "*") {
+                                        directBindings[tp] = cleanArg
+                                    }
+                                }
+                            }
                         }
                         val retExpectedMatchesHead =
-                            kotlinExpectedRet != null &&
-                                rawRetTpl != null &&
-                                kotlinExpectedRet
-                                    .removeSuffix("?")
-                                    .trim()
-                                    .headKotlinTypePath()
-                                    .simpleKotlinTypeName() ==
-                                rawRetTpl
-                                    .removeSuffix("?")
-                                    .trim()
-                                    .headKotlinTypePath()
-                                    .simpleKotlinTypeName()
+                            (
+                                kotlinExpectedRet != null &&
+                                    rawRetTpl != null &&
+                                    kotlinExpectedRet
+                                        .removeSuffix("?")
+                                        .trim()
+                                        .headKotlinTypePath()
+                                        .simpleKotlinTypeName() ==
+                                    rawRetTpl
+                                        .removeSuffix("?")
+                                        .trim()
+                                        .headKotlinTypePath()
+                                        .simpleKotlinTypeName()
+                            ) ||
+                                (expectedAliasOwner != null && expectedAliasOwner == canonicalOwner)
                         val alreadyKotlinInferable =
                             kotlinExpectedRet != null &&
                                 formalTps.all { tp ->

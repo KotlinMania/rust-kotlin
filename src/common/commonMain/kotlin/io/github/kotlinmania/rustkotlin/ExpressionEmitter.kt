@@ -552,6 +552,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             val halfOpenRangeElemTy = expectedRangeParsed?.singleArgOf("Range")
             val exprStart = expr.start
             val exprEnd = expr.end
+            val rangeBoundsElem = expectedRangeParsed?.singleArgOf("RangeBounds")
+            if (exprStart == null && exprEnd == null && rangeBoundsElem != null) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                if ("RangeBounds" !in inspector.declaredTypeNames) {
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.RangeBounds")
+                }
+                if ("Bound" !in inspector.declaredTypeNames) {
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ops.range.Bound")
+                }
+                return "object : RangeBounds<$rangeBoundsElem> { override fun startBound(): Bound<$rangeBoundsElem> = Bound.Unbounded(); override fun endBound(): Bound<$rangeBoundsElem> = Bound.Unbounded() }"
+            }
             if (exprStart == null && exprEnd == null && currentExpectedParseTargetType?.trim() == "RangeFull") {
                 if ("RangeFull" !in inspector.declaredTypeNames) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

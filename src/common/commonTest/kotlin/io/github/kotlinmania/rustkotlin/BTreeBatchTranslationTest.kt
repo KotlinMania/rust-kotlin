@@ -1501,7 +1501,7 @@ class BTreeBatchTranslationTest {
             ).text
         assertContains(navKt, "e.nextOpt()!!")
         assertContains(navKt, "isSetValVFn: () -> Boolean = { isSetValV<V>() }")
-        assertContains(navKt, "this.extract(RangeFull())")
+        assertContains(navKt, "this.extract(object : RangeBounds<Int> { override fun startBound(): Bound<Int> = Bound.Unbounded(); override fun endBound(): Bound<Int> = Bound.Unbounded() })")
     }
 
     @Test
@@ -1790,5 +1790,77 @@ class BTreeBatchTranslationTest {
                 ).withCrateMetadata(btreeMeta),
             ).text
         assertContains(setKt, "MergeIterInner<Iter<T>, T>")
+    }
+
+    @Test
+    fun wave14NonZeroUsizeInnerPreservedExtendRenameNoOverrideHashWriteLengthPrefixAndPartialOrdLeLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "num/nonzero.rs" to
+                    """
+                    pub trait ZeroablePrimitive { type NonZeroInner; }
+                    pub struct NonZero<T: ZeroablePrimitive>(T::NonZeroInner);
+                    """.trimIndent(),
+                "iter/adapters/skip.rs" to
+                    """
+                    use crate::num::nonzero::NonZero;
+                    pub fn advance(n: usize) -> Result<(), NonZero<usize>> {
+                        let _ = n;
+                        Ok(())
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val skipKt =
+            renderSingleKotlinFile(
+                coreFiles[1].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.iter.adapters.skip",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertContains(skipKt, "NonZero<Int, NonZeroUsizeInner>")
+        assertFalse(skipKt.contains("NonZero<Int, NonZeroInner>"))
+
+        val mapSrc =
+            """
+            use core::hash::{Hash, Hasher};
+            pub struct MiniMap<K, V> { len: usize, _k: core::marker::PhantomData<(K, V)> }
+            impl<K, V> Extend<(K, V)> for MiniMap<K, V> {
+                fn extend<T: IntoIterator<Item = (K, V)>>(&mut self, _iter: T) {}
+            }
+            impl<'a, K: Copy, V: Copy> Extend<(&'a K, &'a V)> for MiniMap<K, V> {
+                fn extend<T: IntoIterator<Item = (&'a K, &'a V)>>(&mut self, _iter: T) {}
+            }
+            impl<K: Hash, V: Hash> Hash for MiniMap<K, V> {
+                fn hash<H: Hasher>(&self, state: &mut H) {
+                    state.write_length_prefix(self.len);
+                }
+            }
+            pub fn cmp_bounds<K: PartialOrd>(k: &K, end: &K) -> bool {
+                (*k).le(end) && (*k).lt(end)
+            }
+            """.trimIndent()
+        val mapKt =
+            renderSingleKotlinFile(
+                mapSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.map",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertFalse(mapKt.contains("override fun <T : Iterable<Pair<K, V>>> extendKV"))
+        assertFalse(mapKt.contains("writeLengthPrefix"))
+        assertContains(mapKt, "kmCompareValues(k, end) <= 0")
+        assertContains(mapKt, "kmCompareValues(k, end) < 0")
     }
 }

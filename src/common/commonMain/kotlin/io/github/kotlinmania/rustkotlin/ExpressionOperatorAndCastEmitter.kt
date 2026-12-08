@@ -183,6 +183,7 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
             val methodSig =
                 CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerSimple, rawMethod)?.first
                     ?: resolveMethodSignatureForOwner(ownerSimple, methodKt)?.second
+                    ?: sameFileUniqueImplMethod(ownerSimple, rawMethod)?.first?.sig
             val retSyn = methodSig?.output?.let(::extractReturnSynType)?.let(::unwrapSynType)
             if (retSyn is SynType.Reference && retSyn.mutability == null) {
                 return null

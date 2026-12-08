@@ -5456,7 +5456,8 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
                                 "AsMut" -> effectiveFnName == "asMut"
                                 "Borrow" -> effectiveFnName == "borrow"
                                 "BorrowMut" -> effectiveFnName == "borrowMut"
-                                else -> true
+                                "Extend" -> effectiveFnName == "extend" || effectiveFnName == "extendOne"
+                                else -> effectiveFnName == fnName
                             }
                     ) ||
                     (
