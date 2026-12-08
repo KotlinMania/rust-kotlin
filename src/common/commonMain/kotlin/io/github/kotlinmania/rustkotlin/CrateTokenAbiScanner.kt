@@ -2751,6 +2751,27 @@ private class CrateAbiSessionScanner(
                                     }
                                 }
                             }
+                            if (rawTrait == "Hash" && unwrapSynType(item.selfType) is SynType.Slice) {
+                                val hasEarlierListTupleHash =
+                                    items
+                                        .takeWhile { it !== item }
+                                        .any { prev ->
+                                            when (prev) {
+                                                is Item.Impl ->
+                                                    !itemHasDocOnlyCfg(prev) &&
+                                                        prev.traitPath?.path?.lastCleanIdent() == "Hash" &&
+                                                        (unwrapSynType(prev.selfType) as? SynType.Tuple)?.elems?.len()?.let { it >= 4 } == true
+                                                is Item.Macro ->
+                                                    !itemHasDocOnlyCfg(prev) &&
+                                                        prev.mac.path
+                                                            .lastCleanIdent()
+                                                            ?.contains("tuple", ignoreCase = true) == true
+                                                else -> false
+                                            }
+                                        }
+                                val sliceHashKt = if (hasEarlierListTupleHash) "hashFromTSlice" else "hash"
+                                recordCompanionExtensionSubpkg("List", sliceHashKt, curSubpkg, isInstanceMethod = true)
+                            }
                             if (cOwnerKt != null && !attachesLocally && cOwnerKt !in implGenNames) {
                                 val explicitMethodRawNames = hashSetOf<String>()
                                 for (memberItem in item.items) {

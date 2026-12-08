@@ -6495,6 +6495,15 @@ class BTreeBatchTranslationTest {
                     {
                         fn next_back(&mut self) -> Option<U::Item> { None }
                     }
+                    trait OneShot {}
+                    impl<I, U> Iterator for FlattenCompat<I, U>
+                    where
+                        I: Iterator,
+                        I::Item: IntoIterator<IntoIter = U, Item = U::Item>,
+                        U: Iterator + OneShot,
+                    {
+                        fn next(&mut self) -> Option<U::Item> { None }
+                    }
                     pub struct FlatMap<I, U: IntoIterator, F> {
                         pub inner: FlattenCompat<Map<I, F>, U::IntoIter>,
                     }
@@ -6519,7 +6528,7 @@ class BTreeBatchTranslationTest {
                         U: IntoIterator,
                     {
                         type Source = I::Source;
-                        unsafe fn as_inner(&mut self) -> &mut I::Source { self.inner.iter.as_inner() }
+                        unsafe fn as_inner(&mut self) -> &mut I::Source { SourceIter::as_inner(&mut self.inner.iter) }
                     }
                     """.trimIndent(),
                 "iter/adapters/copied.rs" to
@@ -6579,5 +6588,150 @@ class BTreeBatchTranslationTest {
         assertContains(copiedKt, "this.toList().asPtr()")
         assertContains(copiedKt, "repeat(minOf(len, this.size)) { this.removeFirst() }")
         assertContains(copiedKt, "IntoIter.newUnchecked(rawArray.toMutableList(),")
+    }
+
+    @Test
+    fun wave43StepByPrimitiveRangeSizeHintAdvanceLoopsAndArrayTryFromHash() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/range.rs" to
+                    """
+                    pub struct Range<Idx> { pub start: Idx, pub end: Idx }
+                    """.trimIndent(),
+                "range/iter.rs" to
+                    """
+                    use crate::ops::range::Range;
+                    pub struct RangeIter<Idx>(pub Range<Idx>);
+                    """.trimIndent(),
+                "hash/mod.rs" to
+                    """
+                    pub trait Hasher { fn write(&mut self, bytes: &[u8]); }
+                    pub trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }
+                    impl<T: Hash> Hash for *const T {
+                        fn hash<H: Hasher>(&self, state: &mut H) { let _ = state; }
+                    }
+                    impl<A: Hash, B: Hash, C: Hash, D: Hash> Hash for (A, B, C, D) {
+                        fn hash<H: Hasher>(&self, state: &mut H) { let _ = state; }
+                    }
+                    impl<T: Hash> Hash for [T] {
+                        fn hash<H: Hasher>(&self, state: &mut H) { let _ = state; }
+                    }
+                    """.trimIndent(),
+                "convert/mod.rs" to
+                    """
+                    pub trait TryFrom<T>: Sized {
+                        type Error;
+                        fn try_from(value: T) -> Result<Self, Self::Error>;
+                    }
+                    """.trimIndent(),
+                "iter/adapters/step_by.rs" to
+                    """
+                    use crate::ops::range::Range;
+                    use crate::range::iter::RangeIter;
+                    pub struct StepBy<I> { pub iter: I, pub step_minus_one: usize, pub first_take: bool }
+                    pub trait SpecRangeSetup<T> { fn setup(inner: T, step: usize) -> T; }
+                    trait StepByImpl<I> {
+                        type Item;
+                        fn spec_next(&mut self) -> Option<Self::Item>;
+                        fn spec_nth(&mut self, n: usize) -> Option<Self::Item>;
+                    }
+                    trait StepByBackImpl<I> {
+                        type Item;
+                        fn spec_next_back(&mut self) -> Option<Self::Item>;
+                        fn spec_nth_back(&mut self, n: usize) -> Option<Self::Item>;
+                    }
+                    impl SpecRangeSetup<Range<u8>> for () {
+                        fn setup(r: Range<u8>, _step: usize) -> Range<u8> {
+                            let _inner_len = r.size_hint().0;
+                            r
+                        }
+                    }
+                    impl SpecRangeSetup<RangeIter<i32>> for () {
+                        fn setup(r: RangeIter<i32>, _step: usize) -> RangeIter<i32> {
+                            let _inner_len = r.size_hint().0;
+                            r
+                        }
+                    }
+                    impl StepByImpl<Range<u8>> for StepBy<Range<u8>> {
+                        type Item = u8;
+                        fn spec_next(&mut self) -> Option<u8> { None }
+                        fn spec_nth(&mut self, n: usize) -> Option<u8> {
+                            self.advance_by(n).ok()?;
+                            self.next()
+                        }
+                    }
+                    impl StepByBackImpl<Range<u8>> for StepBy<Range<u8>> {
+                        type Item = u8;
+                        fn spec_next_back(&mut self) -> Option<u8> { None }
+                        fn spec_nth_back(&mut self, n: usize) -> Option<u8> {
+                            if self.advance_back_by(n).is_err() {
+                                return None;
+                            }
+                            self.next_back()
+                        }
+                    }
+                    """.trimIndent(),
+                "array/mod.rs" to
+                    """
+                    use crate::convert::TryFrom;
+                    use crate::hash::{Hash, Hasher};
+                    pub struct TryFromSliceError(());
+                    impl<T: Copy, const N: usize> TryFrom<&[T]> for [T; N] {
+                        type Error = TryFromSliceError;
+                        fn try_from(slice: &[T]) -> Result<[T; N], TryFromSliceError> {
+                            <&Self>::try_from(slice).copied()
+                        }
+                    }
+                    impl<T: Copy, const N: usize> TryFrom<&mut [T]> for [T; N] {
+                        type Error = TryFromSliceError;
+                        fn try_from(slice: &mut [T]) -> Result<[T; N], TryFromSliceError> {
+                            <Self>::try_from(&*slice)
+                        }
+                    }
+                    impl<'a, T, const N: usize> TryFrom<&'a [T]> for &'a [T; N] {
+                        type Error = TryFromSliceError;
+                        fn try_from(slice: &'a [T]) -> Result<&'a [T; N], TryFromSliceError> {
+                            Err(TryFromSliceError(()))
+                        }
+                    }
+                    impl<T: Hash, const N: usize> Hash for [T; N] {
+                        fn hash<H: Hasher>(&self, state: &mut H) {
+                            Hash::hash(&self[..], state)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val stepByKt = renderCore(4, "iter.adapters.stepby")
+        assertContains(stepByKt, "rangeHint0.start < rangeHint0.end")
+        assertContains(stepByKt, "r.value")
+        assertFalse("r.sizeHint()" in stepByKt, stepByKt)
+        assertContains(stepByKt, "NonZero.newUnchecked<NonZeroUsizeInner, Int>(")
+        assertContains(stepByKt, "if (this.specNext() == null)")
+        assertContains(stepByKt, "if (this.specNextBack() == null)")
+        assertFalse("this.advanceBy(" in stepByKt, stepByKt)
+        assertFalse("this.advanceBackBy(" in stepByKt, stepByKt)
+
+        val arrayKt = renderCore(5, "array")
+        assertContains(arrayKt, "tryFromTArraynTSlice(slice, n).copied()")
+        assertContains(arrayKt, "tryFromTArrayn((slice as List<T>), n)")
+        assertFalse("List.tryFrom(" in arrayKt, arrayKt)
+        assertContains(arrayKt, "import $coreNs.hash.hashFromTSlice")
+        assertContains(arrayKt, "this.hashFromTSlice(state)")
+        assertFalse("NonNull.from(" in arrayKt, arrayKt)
     }
 }

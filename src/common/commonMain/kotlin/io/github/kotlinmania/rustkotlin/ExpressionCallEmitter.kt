@@ -1027,6 +1027,16 @@ internal class CallLoweringContext(
     }
 
     private fun resolveCalleeParamPointerKinds(plainCalleeBase: String): List<String>? {
+        val ownerHead = plainCalleeBase.substringBeforeLast('.', "").substringAfterLast('.').trim()
+        if (ownerHead.isNotEmpty() &&
+            (
+                ownerHead in emitter.inspector.declaredTraitsByName ||
+                    ownerHead in emitter.headerContext.crateTraitSupertraits ||
+                    ownerHead == "Hash"
+            )
+        ) {
+            return null
+        }
         val pointerKinds = emitter.currentFunctionParamPointerKinds
         val namespace = emitter.currentNamespacePrefix()
         if (namespace != null && plainCalleeBase.startsWith("$namespace.")) {
@@ -2026,6 +2036,94 @@ internal class CallLoweringContext(
                     "is Bound.Unbounded<*> -> true })"
             }
         }
+        if (qselfPath != null && qselfPath.qself!!.position == 0 && calleeShape.memberName == "tryFrom" && renderedArgList.size == 1) {
+            val activeSelf = emitter.currentStandaloneImplSelfSynType
+            if (activeSelf != null && unwrapSynType(activeSelf) is SynType.Array) {
+                val qTy = qselfPath.qself!!.ty
+                val isSelfTarget = singleUnqualifiedPathIdent(unwrapSynType(qTy)) == "Self"
+                val isSharedRefSelfTarget =
+                    (qTy as? SynType.Reference)?.let { ref ->
+                        ref.mutability == null && singleUnqualifiedPathIdent(unwrapSynType(ref.elem)) == "Self"
+                    } == true
+                if (isSelfTarget || isSharedRefSelfTarget) {
+                    val isSharedArgRef =
+                        (emitter.unwrapParenOrGroupExpr(rawArgs[0]) as? Expr.Reference)?.mutability == null
+                    val matchImpl =
+                        sameFileNestedItems(emitter.file.items)
+                            .filterIsInstance<Item.Impl>()
+                            .firstOrNull { imp ->
+                                val tPath = imp.traitPath?.path ?: return@firstOrNull false
+                                if (itemHasDocOnlyCfg(imp) || tPath.lastKotlinTypeName() != "TryFrom") return@firstOrNull false
+                                val selfMatches =
+                                    if (isSharedRefSelfTarget) {
+                                        val sRef = imp.selfType as? SynType.Reference
+                                        sRef != null && sRef.mutability == null && unwrapSynType(sRef.elem) is SynType.Array
+                                    } else {
+                                        unwrapSynType(imp.selfType) is SynType.Array
+                                    }
+                                if (!selfMatches) return@firstOrNull false
+                                val fn =
+                                    imp.items
+                                        .filterIsInstance<ImplItem.Fn>()
+                                        .firstOrNull { !implItemHasDocOnlyCfg(it) && !it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "try_from" }
+                                        ?: return@firstOrNull false
+                                val param0Ref = fn.sig.typedParamSynTypeAt(0) as? SynType.Reference ?: return@firstOrNull false
+                                unwrapSynType(param0Ref.elem) is SynType.Slice &&
+                                    (if (isSharedRefSelfTarget || isSharedArgRef) param0Ref.mutability == null else param0Ref.mutability != null)
+                            }
+                    if (matchImpl != null) {
+                        val baseTargetFn =
+                            emitter.disambiguateReceiverlessTraitImplFnName(
+                                matchImpl.traitPath!!.path,
+                                "tryFrom",
+                                matchImpl.selfType,
+                            )
+                        val collidesWithEarlierImpl =
+                            isSharedRefSelfTarget &&
+                                sameFileNestedItems(emitter.file.items)
+                                    .filterIsInstance<Item.Impl>()
+                                    .takeWhile { it !== matchImpl }
+                                    .any { prev ->
+                                        val pPath = prev.traitPath?.path ?: return@any false
+                                        if (itemHasDocOnlyCfg(prev) || pPath.lastKotlinTypeName() != "TryFrom") return@any false
+                                        val prevFn =
+                                            prev.items
+                                                .filterIsInstance<ImplItem.Fn>()
+                                                .firstOrNull { !implItemHasDocOnlyCfg(it) && !it.sig.hasSelfReceiver() && it.sig.cleanFnName() == "try_from" }
+                                                ?: return@any false
+                                        val prevParamRef = prevFn.sig.typedParamSynTypeAt(0) as? SynType.Reference ?: return@any false
+                                        unwrapSynType(prevParamRef.elem) is SynType.Slice &&
+                                            prevParamRef.mutability == null &&
+                                            emitter.disambiguateReceiverlessTraitImplFnName(pPath, "tryFrom", prev.selfType) == baseTargetFn
+                                    }
+                        val targetFn =
+                            if (collidesWithEarlierImpl) {
+                                emitter.disambiguateTraitArgCollisionFnName(baseTargetFn, matchImpl.traitPath!!.path)
+                            } else {
+                                baseTargetFn
+                            }
+                        val constFwd =
+                            matchImpl.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.ConstParam>()
+                                .mapNotNull { cp ->
+                                    val ktConst = rustFieldIdentToKotlin(cp.ident.cleanIdent())
+                                    ktConst.takeIf { cp.ident.cleanIdent() in emitter.activeConstParamNames || ktConst in emitter.activeConstParamNames }
+                                }
+                        val arg0Rendered =
+                            if (isSelfTarget && isSharedArgRef) {
+                                val arg0Ty = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                                val mutElem = arg0Ty?.asKotlinRenderedType()?.singleArgOf("MutableList")
+                                if (mutElem != null) "(${renderedArgList[0]} as List<$mutElem>)" else renderedArgList[0]
+                            } else {
+                                renderedArgList[0]
+                            }
+                        val allArgs = (listOf(arg0Rendered) + constFwd).joinToString(", ")
+                        return "$targetFn($allArgs)"
+                    }
+                }
+            }
+        }
         if (qselfPath != null && renderedArgList.isNotEmpty()) {
             val segs = qselfPath.path.segments.toList()
             val pos = qselfPath.qself!!.position
@@ -2060,6 +2158,22 @@ internal class CallLoweringContext(
                         return "$recvAtom.hashHash(${renderedArgList[1]})"
                     }
                     val recvClean = emitter.inferExprRenderedType(rawArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+                    if (recvOwnerSimple == "List" &&
+                        recvClean != "List<Any?>" &&
+                        (
+                            "List.hashFromTSlice" in emitter.headerContext.crateCompanionExtensionSubpackages ||
+                                "hashFromTSlice" in emitter.headerContext.crateSymbolSubpackages
+                        )
+                    ) {
+                        if ("List.hashFromTSlice" in emitter.headerContext.crateCompanionExtensionSubpackages) {
+                            emitter.registerCompanionExtensionImportIfNeeded("List.hashFromTSlice")
+                        } else {
+                            emitter.resolveCrateSubpackageTargetPkg("hashFromTSlice")?.let { sub ->
+                                emitter.registerCrateSubpackageSymbolImport("hashFromTSlice", sub)
+                            }
+                        }
+                        return "$recvAtom.hashFromTSlice(${renderedArgList[1]})"
+                    }
                     if (emitter.inferExprNumericKind(rawArgs[0], selfTypeName) != null ||
                         recvClean?.let(emitter::resolveNumericKind) != null ||
                         recvClean in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
@@ -2158,6 +2272,22 @@ internal class CallLoweringContext(
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.hashHash")
                 return "$recvAtom.hashHash(${renderedArgList[1]})"
             }
+            if (recvOwnerSimple == "List" &&
+                recvClean != "List<Any?>" &&
+                (
+                    "List.hashFromTSlice" in emitter.headerContext.crateCompanionExtensionSubpackages ||
+                        "hashFromTSlice" in emitter.headerContext.crateSymbolSubpackages
+                )
+            ) {
+                if ("List.hashFromTSlice" in emitter.headerContext.crateCompanionExtensionSubpackages) {
+                    emitter.registerCompanionExtensionImportIfNeeded("List.hashFromTSlice")
+                } else {
+                    emitter.resolveCrateSubpackageTargetPkg("hashFromTSlice")?.let { sub ->
+                        emitter.registerCrateSubpackageSymbolImport("hashFromTSlice", sub)
+                    }
+                }
+                return "$recvAtom.hashFromTSlice(${renderedArgList[1]})"
+            }
             if (emitter.inferExprNumericKind(rawArgs[0], selfTypeName) != null ||
                 recvClean?.let(emitter::resolveNumericKind) != null ||
                 recvClean in setOf("Boolean", "Char", "String", "Unit", "ConstPtr", "MutPtr", "U128", "I128")
@@ -2255,7 +2385,20 @@ internal class CallLoweringContext(
                 } else {
                     "($effectiveRecvRendered)"
                 }
-            val recvOwnerSimple = (if (needsUfcsDeref) derefRecvTarget else rawRecvTy)?.simpleKotlinTypeName()
+            val effectiveRecvTyForUfcs = if (needsUfcsDeref) derefRecvTarget else rawRecvTy
+            val recvOwnerSimple = effectiveRecvTyForUfcs?.simpleKotlinTypeName()
+            if (renderedArgList.size == 1 && calleeShape.typeArgsSuffix.isEmpty() && methodBase.isNotEmpty()) {
+                val rawUfcsMethod =
+                    plainFuncPath?.path?.lastCleanIdent()
+                        ?: methodBase
+                emitter
+                    .tryRenderNullableWrapperTraitAdapterCall(
+                        effectiveRecvTy = effectiveRecvTyForUfcs,
+                        recvAtom = recvAtom,
+                        rawMethod = rawUfcsMethod,
+                        method = methodBase,
+                    )?.let { return it }
+            }
             if (recvOwnerSimple != null && methodBase.isNotEmpty()) {
                 emitter.registerCompanionExtensionImportIfNeeded("$recvOwnerSimple.$methodBase")
             }

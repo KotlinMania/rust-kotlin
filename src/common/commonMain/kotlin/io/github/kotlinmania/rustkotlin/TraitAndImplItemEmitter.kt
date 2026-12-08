@@ -3875,6 +3875,76 @@ internal fun KotlinJ2KEmitter.resolveSingleNullableWrapperField(wrapperSimple: S
     return if (isSingleTp) onlyField.key.removePrefix(prefix) else null
 }
 
+internal fun KotlinJ2KEmitter.tryRenderNullableWrapperTraitAdapterCall(
+    effectiveRecvTy: String?,
+    recvAtom: String,
+    rawMethod: String,
+    method: String,
+): String? {
+    val parsedRecv = effectiveRecvTy?.removeSuffix("?")?.trim()?.asKotlinRenderedType() ?: return null
+    val wrapperSimple = parsedRecv.simpleName
+    if (wrapperSimple.isEmpty() || parsedRecv.typeArgs.size != 1) return null
+    val wrapField = resolveSingleNullableWrapperField(wrapperSimple) ?: return null
+    val innerArg = parsedRecv.typeArgs[0].trim()
+    val innerSimple = innerArg.headKotlinTypePath().simpleKotlinTypeName()
+    if (innerSimple.isEmpty() || innerSimple in activeTypeParamNames) return null
+    val crateMethod =
+        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, wrapperSimple, rawMethod)
+            ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, wrapperSimple, method)
+            ?: return null
+    if ("$innerSimple.$method" !in headerContext.crateCompanionExtensionSubpackages) return null
+    val (_, _, implGen) = crateMethod
+    val implTp = implGen.kotlinTypeParamNames().singleOrNull() ?: return null
+    val bounds =
+        collectBoundsForNamedGenericParam(implGen, implTp)
+            .filterIsInstance<TypeParamBound.Trait>()
+            .filter { it.maybe == null }
+    if (bounds.isEmpty()) return null
+    val nonMarkerTraits = mutableListOf<Pair<String, Item.Trait>>()
+    val markerTraitNames = mutableListOf<String>()
+    for (b in bounds) {
+        val tKt = b.path.lastKotlinTypeName() ?: return null
+        val tDecl = lookupDeclaredTraitAst(tKt, b.path) ?: return null
+        val reqFns =
+            tDecl.items
+                .filterIsInstance<TraitItem.Fn>()
+                .filter { !traitItemHasDocOnlyCfg(it) && it.default == null }
+        val reqConsts =
+            tDecl.items
+                .filterIsInstance<TraitItem.Const>()
+                .filter { !traitItemHasDocOnlyCfg(it) && it.default == null }
+        if (reqFns.isEmpty() && reqConsts.isEmpty() && tDecl.generics.params.isEmpty()) {
+            markerTraitNames += tKt
+        } else if (reqFns.size == 1 &&
+            reqConsts.isEmpty() &&
+            reqFns[0].sig.hasSelfReceiver() &&
+            reqFns[0].sig.inputs.size == 1 &&
+            reqFns[0].sig.cleanFnName() == rawMethod
+        ) {
+            nonMarkerTraits += tKt to tDecl
+        } else {
+            return null
+        }
+    }
+    val retTy = currentEnclosingReturnRenderedType?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (nonMarkerTraits.size != 1) return null
+    val (mainTraitKt, mainTraitDecl) = nonMarkerTraits[0]
+    val assocCount =
+        mainTraitDecl.items
+            .filterIsInstance<TraitItem.AssocType>()
+            .count { !traitItemHasDocOnlyCfg(it) && it.default == null }
+    val mainTraitType =
+        when {
+            assocCount == 1 && mainTraitDecl.generics.params.isEmpty() -> "$mainTraitKt<$retTy>"
+            assocCount == 0 && mainTraitDecl.generics.params.isEmpty() -> mainTraitKt
+            else -> return null
+        }
+    registerCompanionExtensionImportIfNeeded("$innerSimple.$method", overloadable = true)
+    val superList = (listOf(mainTraitType) + markerTraitNames).joinToString(", ")
+    val itemVar = "adaptedItem${closureLabelCounter++}"
+    return "$wrapperSimple($recvAtom.$wrapField?.let { $itemVar -> object : $superList { public override fun $method(): $retTy = $itemVar.$method() } }).$method()"
+}
+
 private fun KotlinJ2KEmitter.computeConditionalAdapterVisibility(
     ownerBase: String,
     traitDecl: Item.Trait,
