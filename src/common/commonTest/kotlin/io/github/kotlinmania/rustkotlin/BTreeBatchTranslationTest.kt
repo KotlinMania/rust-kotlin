@@ -3263,4 +3263,104 @@ class BTreeBatchTranslationTest {
         assertContains(iterKt, "n: Int = 0")
         assertFalse("read(elemRef)" in iterKt, iterKt)
     }
+
+    @Test
+    fun wave27ResidualWhereSubstitutionTryWitnessDispatchNullStructFieldTypeMutSliceRecvAndListZipLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub trait FromResidual<R = <Self as Try>::Residual> {
+                        fn from_residual(residual: R) -> Self;
+                    }
+                    pub trait Try: FromResidual {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                    }
+                    pub trait Residual<O> {
+                        type TryType: Try<Output = O, Residual = Self>;
+                    }
+                    pub(crate) type ChangeOutputType<T: Try<Residual: Residual<V>>, V> =
+                        <T::Residual as Residual<V>>::TryType;
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn by_ref(&mut self) -> &mut Self { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/mod.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::{ChangeOutputType, FromResidual, Residual, Try};
+                    pub struct GenericShunt<'a, I, R> {
+                        iter: I,
+                        residual: &'a mut Option<R>,
+                    }
+                    pub fn try_process<I, T, R, F, U>(iter: I, mut f: F) -> ChangeOutputType<I::Item, U>
+                    where
+                        I: Iterator<Item: Try<Output = T, Residual = R>>,
+                        F: FnMut(GenericShunt<'_, I, R>) -> U,
+                        R: Residual<U>,
+                    {
+                        let mut residual = None;
+                        let shunt = GenericShunt { iter, residual: &mut residual };
+                        let value = f(shunt);
+                        match residual {
+                            Some(r) => FromResidual::from_residual(r),
+                            None => Try::from_output(value),
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter_inner.rs" to
+                    """
+                    pub trait PartialDrop {
+                        fn partial_drop(&mut self);
+                    }
+                    impl<T> PartialDrop for [T] {
+                        fn partial_drop(&mut self) {}
+                    }
+                    pub fn zip_slices<T>(a: &[T], b: &[T]) -> usize {
+                        let mut n = 0usize;
+                        for (_, _) in core::iter::zip(a, b) {
+                            n += 1;
+                        }
+                        n
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val adaptersKt = renderCore(2, "iter.adapters")
+        assertContains(adaptersKt, "TryType : Try<TryType, U, R>")
+        assertFalse("Try<TryType, O," in adaptersKt, adaptersKt)
+        assertContains(adaptersKt, "var residual: R? = null")
+        assertContains(adaptersKt, "fromOutputTryTypeFn(value)")
+        assertContains(adaptersKt, "fromResidualTryTypeFn(r)")
+
+        val iterInnerKt = renderCore(3, "array.iterinner")
+        assertContains(iterInnerKt, "MutableList<T>.partialDrop")
+        assertContains(iterInnerKt, "a.zip(b)")
+    }
 }

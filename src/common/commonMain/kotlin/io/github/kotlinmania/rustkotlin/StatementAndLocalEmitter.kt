@@ -37,6 +37,56 @@ internal fun KotlinJ2KEmitter.singlePlainPathCleanIdent(expr: Expr?): String? {
     return if (pathExpr.qself == null && pathExpr.path.segments.size == 1) pathExpr.path.firstCleanIdent() else null
 }
 
+private fun KotlinJ2KEmitter.inferUntypedNullLocalFromStructFieldInit(
+    pat: Pat,
+    remainingStmts: List<Stmt>,
+    selfTypeName: String?,
+): String? {
+    val identPat = unwrapTransparentPat(pat) as? Pat.Ident ?: return null
+    val raw = identPat.ident.toString().removePrefix("r#")
+    if (raw.isEmpty() || raw == "_") return null
+    var inferred: String? = null
+    val visitor =
+        object : Visit() {
+            override fun visitExprStruct(e: Expr.Struct) {
+                if (inferred != null) return
+                val structName = e.path.lastKotlinTypeName()
+                if (structName != null) {
+                    for (fv in e.fields.toList()) {
+                        var argExpr = unwrapParenOrGroupExpr(fv.expr)
+                        while (argExpr is Expr.Reference) {
+                            argExpr = unwrapParenOrGroupExpr(argExpr.expr)
+                        }
+                        if (singlePlainPathCleanIdent(argExpr) == raw) {
+                            val fieldProp = renderMemberName(fv.member)
+                            val rawFieldTy =
+                                inspector.structFieldSynTypesByType[structName]?.get(fieldProp)?.let { renderType(it, selfTypeName) }
+                                    ?: headerContext.crateStructFieldTypes["$structName.$fieldProp"]
+                            val unwrappedTy =
+                                rawFieldTy
+                                    ?.trim()
+                                    ?.let { ty -> mutableReferencePointeeType(ty) ?: ty }
+                                    ?.trim()
+                            if (!unwrappedTy.isNullOrEmpty() &&
+                                unwrappedTy !in setOf("Unit", "Nothing?", "Nothing", "Any?", "Any") &&
+                                !hasOutOfScopeTypeNames(unwrappedTy)
+                            ) {
+                                inferred = unwrappedTy
+                                return
+                            }
+                        }
+                    }
+                }
+                super.visitExprStruct(e)
+            }
+        }
+    for (stmt in remainingStmts) {
+        if (inferred != null) break
+        visitor.visitStmt(stmt)
+    }
+    return inferred
+}
+
 private fun KotlinJ2KEmitter.inferUntypedOptionLocalTargetFromMatchAssign(
     pat: Pat,
     remainingStmts: List<Stmt>,
@@ -2563,6 +2613,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() && it !in setOf("Unit", "Nothing?", "Nothing", "Any?", "Any") }
                 ?: inferExprRenderedType(initExpr, selfTypeName)?.trim()
+                ?: inferUntypedNullLocalFromStructFieldInit(pat, remainingStmts, selfTypeName)
         if (!inferredNullTy.isNullOrEmpty() && inferredNullTy !in setOf("Nothing?", "Nothing", "Any?", "Any")) {
             typeAnnotation = if (inferredNullTy.endsWith("?")) inferredNullTy else "$inferredNullTy?"
         } else if ((unwrappedInitExpr as? Expr.Macro)?.mac?.path?.lastCleanIdent() == "option_env") {

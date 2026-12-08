@@ -373,6 +373,61 @@ internal class CallLoweringContext(
         tryRenderStandaloneCompanionTraitStaticCall(plainCalleeBase, explicitGenericArgs, renderedArgList)?.let { return it }
         val fullArgs =
             (positionalExplicitArgs + forwardedWitnesses + namedTrailingLayoutArgs).joinToString(", ")
+        if (plainCalleeBase == "Try.fromOutput" || plainCalleeBase.endsWith(".Try.fromOutput")) {
+            val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
+            val witness =
+                retKey?.let { emitter.currentTypeParamWitnessCalls[it to "from_output"] }
+                    ?: emitter.currentTypeParamWitnessCalls.entries
+                        .singleOrNull { it.key.second == "from_output" }
+                        ?.value
+            if (witness != null) return "$witness($fullArgs)"
+        }
+        if (plainCalleeBase == "FromResidual.fromResidual" || plainCalleeBase.endsWith(".FromResidual.fromResidual")) {
+            val retKey = emitter.currentEnclosingReturnRenderedType?.trim()
+            val witness =
+                retKey?.let { emitter.currentTypeParamWitnessCalls[it to "from_residual"] }
+                    ?: emitter.currentTypeParamWitnessCalls.entries
+                        .singleOrNull { it.key.second == "from_residual" }
+                        ?.value
+            if (witness != null) return "$witness($fullArgs)"
+        }
+        if ((plainCalleeBase == "zip" || plainCalleeBase.endsWith(".zip")) &&
+            explicitGenericArgs.isEmpty() &&
+            nonUnitArgs.size == 2 &&
+            renderedArgList.size == 2
+        ) {
+            val arg0Head =
+                emitter
+                    .inferExprRenderedType(nonUnitArgs[0], selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            val arg1Head =
+                emitter
+                    .inferExprRenderedType(nonUnitArgs[1], selfTypeName)
+                    ?.removeSuffix("?")
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName()
+            val kotlinIterableHeads =
+                setOf(
+                    "List",
+                    "MutableList",
+                    "Iterable",
+                    "MutableIterable",
+                    "Array",
+                    "ArrayDeque",
+                    "ByteArray",
+                    "IntArray",
+                    "LongArray",
+                    "UByteArray",
+                    "UIntArray",
+                    "ULongArray",
+                )
+            if (arg0Head in kotlinIterableHeads && arg1Head in kotlinIterableHeads) {
+                val lhsAtom = emitter.atomicRecvExpr(nonUnitArgs[0], renderedArgList[0])
+                return "$lhsAtom.zip(${renderedArgList[1]})"
+            }
+        }
         if (explicitGenericArgs.isEmpty() &&
             nonUnitArgs.size == 1 &&
             '<' !in callee &&

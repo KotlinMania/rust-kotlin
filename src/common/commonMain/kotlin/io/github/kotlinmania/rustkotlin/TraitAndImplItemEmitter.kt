@@ -3935,7 +3935,7 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                             !isCompanionMember &&
                             selfTypeName != null &&
                             selfTypeName.startsWith("List<") &&
-                            currentStandaloneImplSelfSynType?.let(::unwrapSynType) is SynType.Array &&
+                            currentStandaloneImplSelfSynType?.let(::unwrapSynType).let { it is SynType.Array || it is SynType.Slice } &&
                             ((item.sig.inputs.firstOrNull() as? FnArg.Receiver)?.kind as? ReceiverKind.Reference)?.mutability != null ->
                             "Mutable$selfTypeName"
                         else -> null

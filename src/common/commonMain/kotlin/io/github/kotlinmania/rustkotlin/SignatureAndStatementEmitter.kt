@@ -1494,15 +1494,37 @@ private class TypeParamWitnessAnalyzer(
                                 ?.arguments as? PathArguments.AngleBracketed
                         )?.args?.toList().orEmpty()
                     for (ga in lastArgs) {
-                        if (ga is GenericArgument.AssocTypeArg) {
-                            val assocKt =
-                                rustTypeIdentToKotlin(
-                                    ga.assoc.ident
-                                        .toString()
-                                        .removePrefix("r#"),
+                        when (ga) {
+                            is GenericArgument.AssocTypeArg -> {
+                                val assocKt =
+                                    rustTypeIdentToKotlin(
+                                        ga.assoc.ident
+                                            .toString()
+                                            .removePrefix("r#"),
+                                    )
+                                val tpAssocMap = assocBindingsByTp.getOrPut(tpName) { linkedMapOf() }
+                                if (assocKt !in tpAssocMap) tpAssocMap[assocKt] = ga.assoc.ty
+                            }
+                            is GenericArgument.ConstraintArg -> {
+                                val assocKt = rustTypeIdentToKotlin(ga.constraint.ident.cleanIdent())
+                                recordBounds(assocKt, ga.constraint.bounds.toList(), allowAssocKey = true)
+                            }
+                            else -> {}
+                        }
+                    }
+                    if (b.path.lastKotlinTypeName() == "Residual") {
+                        val posOut = lastArgs.filterIsInstance<GenericArgument.TypeArg>().firstOrNull()?.type
+                        boundsByTp.getOrPut("TryType") { linkedSetOf() } += "Try"
+                        val tryAssocMap = assocBindingsByTp.getOrPut("TryType") { linkedMapOf() }
+                        if (posOut != null && "Output" !in tryAssocMap) {
+                            tryAssocMap["Output"] = posOut
+                        }
+                        if ("Residual" !in tryAssocMap && tpName in fnTypeParams) {
+                            tryAssocMap["Residual"] =
+                                SynType.Path(
+                                    null,
+                                    Path.from(Ident.new(tpName, Span.callSite())),
                                 )
-                            val tpAssocMap = assocBindingsByTp.getOrPut(tpName) { linkedMapOf() }
-                            if (assocKt !in tpAssocMap) tpAssocMap[assocKt] = ga.assoc.ty
                         }
                     }
                 }
@@ -1917,6 +1939,22 @@ private class TypeParamWitnessAnalyzer(
                         discovered.getOrPut(directKey) { directKey.first }
                     } else {
                         val segs = e.path.segments.toList()
+                        val tailMethod = segs.lastOrNull()?.cleanIdent()
+                        val prevOwner = segs.getOrNull(segs.lastIndex - 1)?.cleanIdent()
+                        if (e.qself == null &&
+                            segs.size >= 2 &&
+                            (
+                                (prevOwner == "Try" && tailMethod == "from_output") ||
+                                    (prevOwner == "FromResidual" && tailMethod == "from_residual")
+                            )
+                        ) {
+                            val retTp =
+                                tryReturnTypeParam
+                                    ?: orderedTypeParams.singleOrNull { tp -> "Try" in boundsByTp[tp].orEmpty() }
+                            if (retTp != null) {
+                                discovered.getOrPut(retTp to tailMethod) { retTp }
+                            }
+                        }
                         val constRaw = e.path.lastCleanIdent()
                         if (constRaw != null && constRaw !in SIZED_TYPE_PROPERTY_NAMES && emitter.isScreamingSnakeIdent(constRaw)) {
                             val qself = e.qself
@@ -2642,11 +2680,17 @@ private class TypeParamWitnessAnalyzer(
 
                 private val tryReturnTypeParam: String? =
                     (sig.output as? ReturnType.TypeReturn)?.let { out ->
-                        (unwrapSynType(out.ty) as? SynType.Path)
-                            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
-                            ?.path
-                            ?.lastKotlinTypeName()
-                            ?.takeIf { tp -> tp in orderedTypeParams && "Try" in boundsByTp[tp].orEmpty() }
+                        val unwrappedOut = unwrapSynType(out.ty)
+                        val directSingle =
+                            (unwrappedOut as? SynType.Path)
+                                ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                                ?.path
+                                ?.lastKotlinTypeName()
+                                ?.takeIf { tp -> tp in orderedTypeParams && "Try" in boundsByTp[tp].orEmpty() }
+                        directSingle
+                            ?: fnRetRendered
+                                ?.trim()
+                                ?.takeIf { tp -> tp in orderedTypeParams && "Try" in boundsByTp[tp].orEmpty() }
                     }
             }
         visitor.visitBlock(block)
@@ -3163,6 +3207,9 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
     val explicitAssocByOwnerTrait = linkedMapOf<Pair<String, String>, MutableMap<String, SynType>>()
     val explicitAssocByTrait = linkedMapOf<String, MutableMap<String, SynType>>()
     val ambiguousTraitAssocs = hashSetOf<Pair<String, String>>()
+    val positionalArgsByOwnerTrait = linkedMapOf<Pair<String, String>, List<SynType>>()
+    val positionalArgsByTrait = linkedMapOf<String, List<SynType>>()
+    val ambiguousTraitPosArgs = hashSetOf<String>()
 
     fun recordSeedPath(ownerTp: String?, path: Path) {
         seedTraitPaths += path
@@ -3172,6 +3219,18 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                 ?.args
                 ?.toList()
                 ?: return
+        val posTypeArgs = angleArgs.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
+        if (posTypeArgs.isNotEmpty()) {
+            if (ownerTp != null && (ownerTp to traitKt) !in positionalArgsByOwnerTrait) {
+                positionalArgsByOwnerTrait[ownerTp to traitKt] = posTypeArgs
+            }
+            val existingPos = positionalArgsByTrait[traitKt]
+            if (existingPos == null) {
+                positionalArgsByTrait[traitKt] = posTypeArgs
+            } else if (existingPos.map { it.toTokenStream().toString() } != posTypeArgs.map { it.toTokenStream().toString() }) {
+                ambiguousTraitPosArgs += traitKt
+            }
+        }
         for (ga in angleArgs) {
             if (ga is GenericArgument.AssocTypeArg) {
                 val rawAssoc = ga.assoc.ident.cleanIdent()
@@ -3189,6 +3248,13 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                         .toString()
                 ) {
                     ambiguousTraitAssocs += traitKt to rawAssoc
+                }
+            } else if (ga is GenericArgument.ConstraintArg) {
+                val assocOwner = rustTypeIdentToKotlin(ga.constraint.ident.cleanIdent())
+                for (cb in ga.constraint.bounds.toList()) {
+                    if (cb is TypeParamBound.Trait && cb.maybe == null) {
+                        recordSeedPath(assocOwner, cb.path)
+                    }
                 }
             }
         }
@@ -3285,13 +3351,32 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                                 }
                             }
                         }
+                        val declPosParamNames =
+                            decl.generics.params
+                                .toList()
+                                .filterIsInstance<GenericParam.TypeParam>()
+                                .map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }
+                        val seedPosArgs =
+                            liftedOwner?.let { positionalArgsByOwnerTrait[it to declTraitKt] }
+                                ?: positionalArgsByTrait[declTraitKt]?.takeIf { declTraitKt !in ambiguousTraitPosArgs }
                         val prevAssoc = currentImplAssocTypes
+                        val prevSubst = substitutedTypeParamTypes
                         if (scopedSelfAssocs.isNotEmpty()) {
                             currentImplAssocTypes = prevAssoc + scopedSelfAssocs
                         }
+                        if (seedPosArgs != null && declPosParamNames.isNotEmpty()) {
+                            val renderedPosSubs =
+                                declPosParamNames.zip(seedPosArgs).associate { (formalTp, actualSyn) ->
+                                    formalTp to renderType(actualSyn, selfTypeName)
+                                }
+                            if (renderedPosSubs.isNotEmpty()) {
+                                substitutedTypeParamTypes = prevSubst + renderedPosSubs
+                            }
+                        }
+                        val boundSelfType = liftedOwner ?: selfTypeName
                         try {
                             for (b in item.bounds.toList()) {
-                                val rendered = renderTypeParamBound(b, selfTypeName) ?: continue
+                                val rendered = renderTypeParamBound(b, boundSelfType) ?: continue
                                 val boundHeadSimple = rendered.headKotlinTypePath().simpleKotlinTypeName()
                                 if (rendered != "Any" &&
                                     rendered != assocName &&
@@ -3306,6 +3391,7 @@ internal fun KotlinJ2KEmitter.collectLiftedAssocExtraWhereClauses(
                             }
                         } finally {
                             currentImplAssocTypes = prevAssoc
+                            substitutedTypeParamTypes = prevSubst
                         }
                     }
                 }
