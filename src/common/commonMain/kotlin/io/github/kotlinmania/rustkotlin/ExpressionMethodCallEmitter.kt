@@ -2383,6 +2383,35 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.assumeInit")
             }
         }
+        if (rawMethod == "sum" && args.isEmpty() && ctx.typeArgs.isEmpty()) {
+            val unwrappedRecv = emitter.unwrapParenOrGroupExpr(ctx.effectiveReceiverExpr)
+            if (unwrappedRecv is Expr.MethodCall &&
+                unwrappedRecv.method.cleanIdent() == "map" &&
+                unwrappedRecv.args.size == 1 &&
+                (emitter.hasCrateDeclaredTrait("Iterator") || "Iterator" in emitter.inspector.declaredTraitsByName)
+            ) {
+                val mapFnArg = unwrappedRecv.args.first()
+                val mapFnTy = mapFnArg?.let { emitter.inferExprRenderedType(it, ctx.selfTypeName) }?.trim()
+                val mapRetTy = mapFnTy?.substringAfterLast("->", missingDelimiterValue = "")?.trim()
+                val sumZero =
+                    when (mapRetTy) {
+                        "Int" -> "0"
+                        "Long" -> "0L"
+                        "UInt" -> "0u"
+                        "ULong" -> "0uL"
+                        "Float" -> "0.0f"
+                        "Double" -> "0.0"
+                        else -> null
+                    }
+                if (sumZero != null) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    if (emitter.headerContext.packageName != "$coreNs.iter.adapters.map") {
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.iter.adapters.map.fold")
+                    }
+                    return "${ctx.recvAtom}.fold($sumZero, { acc, x -> acc + x })"
+                }
+            }
+        }
         if (rawMethod in setOf("assume_init_drop", "assume_init_ref", "assume_init_mut") &&
             args.isEmpty() &&
             ctx.typeArgs.isEmpty()
@@ -3348,10 +3377,14 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         )?.removeSuffix("?")?.simpleKotlinTypeName()
     val methodConstEntry =
         inferredRecvOwnerSimple?.let { owner ->
-            emitter.inspector.methodConstParamNames["$owner.$method"]
-                ?: emitter.headerContext.crateFnConstParamNames["$owner.$method"]
-                ?: emitter.scopedAbiKeysForRenderedType("$owner.$method").firstNotNullOfOrNull { emitter.headerContext.crateFnConstParamNames[it] }
-                ?: emitter.headerContext.externalCrateFnConstParams["$owner.$method"]
+            if (owner in emitter.inspector.declaredTypeNames) {
+                emitter.inspector.methodConstParamNames["$owner.$method"]
+            } else {
+                emitter.inspector.methodConstParamNames["$owner.$method"]
+                    ?: emitter.headerContext.crateFnConstParamNames["$owner.$method"]
+                    ?: emitter.scopedAbiKeysForRenderedType("$owner.$method").firstNotNullOfOrNull { emitter.headerContext.crateFnConstParamNames[it] }
+                    ?: emitter.headerContext.externalCrateFnConstParams["$owner.$method"]
+            }
         }
     val methodArrayBindings =
         (

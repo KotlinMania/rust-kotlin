@@ -1841,7 +1841,11 @@ private fun KotlinJ2KEmitter.resolveQSelfAssocType(
                 if (crossMatch != null) break
             }
         }
-        if (crossMatch == null && traitKt != null && (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits) {
+        if (crossMatch == null &&
+            traitKt != null &&
+            (traitKt to assocKt) in headerContext.crateBlanketSelfAssocTraits &&
+            !(qselfHead in activeTypeParamNames && (assocKt in activeTypeParamNames || assocKt in currentTraitAssocParamNames))
+        ) {
             return qselfRenderedFull
         }
         if (crossMatch == null) {

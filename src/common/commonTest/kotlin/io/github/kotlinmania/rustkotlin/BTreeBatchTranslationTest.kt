@@ -2760,4 +2760,106 @@ class BTreeBatchTranslationTest {
         assertContains(setKt, "kmCompareValues(a, b)")
         assertContains(setKt, "if (a != null) b else null")
     }
+
+    @Test
+    fun wave23FlatMapQSelfIntoIterDirectConstGenericMethodTupleDefaultAndFilterMapSumLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn map<B, F: FnMut(Self::Item) -> B>(self, f: F) -> crate::iter::adapters::map::Map<Self, F> where Self: Sized { loop {} }
+                    }
+                    """.trimIndent(),
+                "iter/traits/collect.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub trait Default {
+                        fn default() -> Self;
+                    }
+                    pub trait IntoIterator {
+                        type Item;
+                        type IntoIter: Iterator<Item = Self::Item>;
+                        fn into_iter(self) -> Self::IntoIter;
+                    }
+                    impl<I: Iterator> IntoIterator for I {
+                        type Item = I::Item;
+                        type IntoIter = I;
+                        fn into_iter(self) -> I { self }
+                    }
+                    pub trait FromIterator<A> {
+                        fn from_iter<T: IntoIterator<Item = A>>(iter: T) -> Self;
+                    }
+                    impl<A, B, ExA: Default, ExB: Default> FromIterator<(A, B)> for (ExA, ExB) {
+                        fn from_iter<T: IntoIterator<Item = (A, B)>>(_iter: T) -> Self {
+                            Self::default()
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map.rs" to
+                    """
+                    pub struct Map<I, F> { iter: I, f: F }
+                    """.trimIndent(),
+                "iter/adapters/flatten.rs" to
+                    """
+                    use crate::iter::adapters::map::Map;
+                    use crate::iter::traits::collect::IntoIterator;
+                    pub struct FlattenCompat<I, U> { iter: I, inner: Option<U> }
+                    pub struct FlatMap<I, U: IntoIterator, F> {
+                        inner: FlattenCompat<Map<I, F>, <U as IntoIterator>::IntoIter>,
+                    }
+                    """.trimIndent(),
+                "iter/adapters/filter.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    pub struct Filter<I, P> { iter: I, predicate: P }
+                    impl<I: Iterator, P: FnMut(&I::Item) -> bool> Filter<I, P> {
+                        pub fn count(self) -> usize {
+                            fn to_usize<T>(mut predicate: impl FnMut(&T) -> bool) -> impl FnMut(T) -> usize {
+                                move |x| predicate(&x) as usize
+                            }
+                            self.iter.map(to_usize(self.predicate)).sum()
+                        }
+                    }
+                    """.trimIndent(),
+                "array/iter.rs" to
+                    """
+                    pub struct IntoIter<T, const N: usize> { data: [T; N] }
+                    impl<T, const N: usize> IntoIter<T, N> {
+                        fn unsize(&self) -> usize { 0 }
+                        pub fn as_len(&self) -> usize { self.unsize() }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val collectKt = renderCore(1, "iter.traits.collect")
+        assertContains(collectKt, "Pair(defaultExAFn(), defaultExBFn())")
+
+        val flattenKt = renderCore(3, "iter.adapters.flatten")
+        assertContains(flattenKt, "FlattenCompat<Map<I, F>, IntoIter>")
+
+        val filterKt = renderCore(4, "iter.adapters.filter")
+        assertContains(filterKt, ".fold(0, { acc, x -> acc + x })")
+        assertContains(filterKt, "import $coreNs.iter.adapters.map.fold")
+
+        val iterKt = renderCore(5, "array.iter")
+        assertContains(iterKt, "this.unsize()")
+        assertFalse("this.unsize(n)" in iterKt, iterKt)
+    }
 }

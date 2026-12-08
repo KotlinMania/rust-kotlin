@@ -2296,9 +2296,14 @@ internal class RustItemHeaderTokenScanner(
                     if (pLists != null || retTy != null) {
                         sink.registerFnSig(subpkg, "$ownerKt.$ktMethod", pLists, retTy, false)
                     }
+                    val isReceiverMethod = bodyScanner.extractNonMethodFnParamTokenLists(kwIdx, skipLeadingSelfReceiver = false) == null
+                    val fnOwnConstSpecs = bodyScanner.extractFnConstParamSpecsFromHeader(kwIdx)
                     val combinedSpecs =
-                        (implConstSpecs + bodyScanner.extractFnConstParamSpecsFromHeader(kwIdx))
-                            .distinctBy { it.second }
+                        if (isReceiverMethod && ownerKt !in setOf("List", "MutableList", "Array")) {
+                            fnOwnConstSpecs
+                        } else {
+                            (implConstSpecs + fnOwnConstSpecs).distinctBy { it.second }
+                        }
                     if (pLists != null && combinedSpecs.isNotEmpty()) {
                         val combinedConsts = combinedSpecs.map { it.second }
                         val arrBindings = computeScannerConstArrayBindings(combinedSpecs, pLists)

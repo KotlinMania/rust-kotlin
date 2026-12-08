@@ -1955,6 +1955,12 @@ private class TypeParamWitnessAnalyzer(
                                     discovered.getOrPut(hintedTp to "default") { hintedTp }
                                 }
                             }
+                        } else if (e.qself == null && segs.size == 2 &&
+                            segs[0].ident.toString() == "Self" &&
+                            segs[1].ident.toString().removePrefix("r#") == "default" &&
+                            selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName() in setOf("Pair", "Triple", "List")
+                        ) {
+                            usesDefaultForwarder = true
                         }
                     }
                     super.visitExprPath(e)

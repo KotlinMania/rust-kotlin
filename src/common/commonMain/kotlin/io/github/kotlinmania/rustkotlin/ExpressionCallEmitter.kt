@@ -3228,6 +3228,29 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
     val parsedTarget = targetTy.asKotlinRenderedType()
     val targetBase = targetTy.simpleKotlinTypeName()
     if (targetBase == "Unit") return "Unit"
+    if (parsedTarget != null && parsedTarget.simpleName == "Pair" && parsedTarget.typeArgs.size == 2) {
+        val d0 = resolveDefaultTraitExpr(parsedTarget.typeArgs[0])
+        val d1 = resolveDefaultTraitExpr(parsedTarget.typeArgs[1])
+        if (d0 != null && d1 != null) return "Pair($d0, $d1)"
+    }
+    if (parsedTarget != null && parsedTarget.simpleName == "Triple" && parsedTarget.typeArgs.size == 3) {
+        val d0 = resolveDefaultTraitExpr(parsedTarget.typeArgs[0])
+        val d1 = resolveDefaultTraitExpr(parsedTarget.typeArgs[1])
+        val d2 = resolveDefaultTraitExpr(parsedTarget.typeArgs[2])
+        if (d0 != null && d1 != null && d2 != null) return "Triple($d0, $d1, $d2)"
+    }
+    if (parsedTarget != null && parsedTarget.simpleName == "List" && parsedTarget.typeArgs.singleOrNull()?.trim() == "Any?") {
+        val selfTuple = currentStandaloneImplSelfSynType?.let(::unwrapSynType) as? SynType.Tuple
+        if (selfTuple != null && selfTuple.elems.size >= 4) {
+            val elemDefaults =
+                selfTuple.elems.toList().mapNotNull { elemSyn ->
+                    resolveDefaultTraitExpr(renderType(elemSyn, null))
+                }
+            if (elemDefaults.size == selfTuple.elems.size) {
+                return "listOf(${elemDefaults.joinToString(", ")})"
+            }
+        }
+    }
     if (parsedTarget != null && parsedTarget.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames) {
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
@@ -3366,7 +3389,11 @@ internal fun KotlinJ2KEmitter.resolveDefaultTraitExpr(
 
 private object DefaultTraitCallRule : CalleeDispatchRule() {
     override fun tryRender(ctx: CallLoweringContext): String? {
-        if (ctx.nonUnitArgs.isNotEmpty() || !ctx.matchesCalleeOrSuffix("Default.default")) return null
+        if (ctx.nonUnitArgs.isNotEmpty() ||
+            (!ctx.matchesCalleeOrSuffix("Default.default") && ctx.callee !in setOf("Pair.default", "Triple.default", "List.default"))
+        ) {
+            return null
+        }
         val emitter = ctx.emitter
         val expectedTarget = emitter.currentExpectedParseTargetType?.trim()?.takeIf { it.isNotEmpty() }
         if (expectedTarget != null) {
