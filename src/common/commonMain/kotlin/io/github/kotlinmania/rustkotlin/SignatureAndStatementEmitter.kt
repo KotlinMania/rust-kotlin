@@ -4556,7 +4556,10 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                                     if (isTryForEach) {
                                         "Unit"
                                     } else {
-                                        expectedReturnRenderedType?.removeSuffix("?")?.trim()?.takeIf { it in activeTypeParamNames }
+                                        expectedReturnRenderedType
+                                            ?.removeSuffix("?")
+                                            ?.trim()
+                                            ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "*", "Unit") && !hasOutOfScopeTypeNames(it) }
                                     }
                                 val cfCont =
                                     if (isTryForEach) {
@@ -4590,8 +4593,20 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
                         null
                     }
                 }
-        if (resolvedExpr != null && resolvedExpr !in renderedExistingArgs && resolvedExpr !in result) {
-            result += resolvedExpr
+        val calleeHasConstParams =
+            calleeSig.generics.params
+                .toList()
+                .any { it is GenericParam.ConstParam } ||
+                ownerGenerics
+                    ?.params
+                    ?.toList()
+                    .orEmpty()
+                    .any { it is GenericParam.ConstParam }
+        if (resolvedExpr != null && resolvedExpr !in renderedExistingArgs) {
+            val emittedArg = if (calleeHasConstParams) "${ws.paramName} = $resolvedExpr" else resolvedExpr
+            if (emittedArg !in result) {
+                result += emittedArg
+            }
         }
     }
     return result
@@ -5225,6 +5240,21 @@ internal fun KotlinJ2KEmitter.renderFunctionSignatureParts(
     }
 
     val rawReturnSynType = extractReturnSynType(sig.output)
+    if (!includeOwner && ownerGenerics != null) {
+        for (gp in ownerGenerics.params.toList()) {
+            if (gp is GenericParam.ConstParam) {
+                val rawConst = gp.ident.toString().removePrefix("r#")
+                val cName = rustValueIdentToKotlin(rawConst)
+                val cType = renderType(gp.ty, selfTypeName)
+                if (scopeBuilder.resolveLocalKotlinName(rawConst) == null) {
+                    scopeBuilder.bindLocal(rawConst, cName, gp.ident.span())
+                }
+                if (cName !in currentTypedLocals) {
+                    currentTypedLocals = currentTypedLocals + (cName to cType)
+                }
+            }
+        }
+    }
     for (gp in combinedParams) {
         if (gp is GenericParam.ConstParam) {
             val rawConst = gp.ident.toString().removePrefix("r#")

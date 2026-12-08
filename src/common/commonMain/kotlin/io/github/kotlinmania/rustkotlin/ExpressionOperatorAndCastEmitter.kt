@@ -901,8 +901,29 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             val inner = expr.expr
             when (classifyDerefPlaceKind(inner, selfTypeName, includeRefCellGuard = true)) {
                 DerefPlaceKind.RAW_POINTER -> {
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(inner) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedCastPointee =
+                        if (!headerContext.rawAbiMode && isUntypedPtrCastCall) {
+                            (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf {
+                                    it.isNotEmpty() &&
+                                        it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                        !hasOutOfScopeTypeNames(it)
+                                }
+                        } else {
+                            null
+                        }
                     val pointeeLayout = resolveRawPointerPointeeLayout(inner, selfTypeName)
                     val ptrRendered = renderExpr(inner, indent, selfTypeName)
+                    if (expectedCastPointee != null) {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
+                        return "rustDerefPtr<$expectedCastPointee>($ptrRendered)"
+                    }
                     if (!headerContext.rawAbiMode &&
                         pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
                         pointeeLayout.endsWith(">()")
@@ -1010,7 +1031,20 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                             (innerSimplePtr == "ConstPtr" || innerSimplePtr == "MutPtr") &&
                             rawPointerPointeeType(inferExprRenderedType(inner, selfTypeName)) == null
                     }
-                val derefTarget = castTarget ?: sourcePtrElem ?: expectedOpaqueTarget ?: expectedTypeParamTarget
+                val isUntypedPtrCastCall =
+                    (unwrapParenOrGroupExpr(inner) as? Expr.MethodCall)
+                        ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                val expectedCastTarget =
+                    if (isUntypedPtrCastCall) {
+                        targetFromExpected?.takeIf {
+                            it.isNotEmpty() &&
+                                it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                !hasOutOfScopeTypeNames(it)
+                        }
+                    } else {
+                        null
+                    }
+                val derefTarget = expectedCastTarget ?: castTarget ?: sourcePtrElem ?: expectedOpaqueTarget ?: expectedTypeParamTarget
                 if (derefTarget != null) {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
@@ -1189,15 +1223,29 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         } else {
                             null
                         }
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(deref.expr) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
+                    val expectedCastPointee =
+                        if (isUntypedPtrCastCall) {
+                            expectedRet?.takeIf {
+                                it.isNotEmpty() &&
+                                    it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                    !hasOutOfScopeTypeNames(it)
+                            }
+                        } else {
+                            null
+                        }
                     val pointeeTy =
-                        layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
+                        expectedCastPointee
+                            ?: layoutPointeeTy?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: rawPointerPointeeType(sourceType)!!.trim().takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() && it !in setOf("*", "Any", "Any?") }
                             ?: rawPointerPointeeType(sourceType)!!.trim()
-                    val expectedRet = (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
                     if (!expectsMutRef &&
-                        pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
+                        (expectedCastPointee != null || pointeeLayout.startsWith("UnresolvedTypeLayout<")) &&
                         pointeeTy.isNotEmpty() &&
                         pointeeTy != "*" &&
                         pointeeTy != "Any?" &&
@@ -1230,12 +1278,25 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         } else {
                             null
                         }
-                    val expectedTarget =
+                    val isUntypedPtrCastCall =
+                        (unwrapParenOrGroupExpr(deref.expr) as? Expr.MethodCall)
+                            ?.let { mc -> mc.method.cleanIdent() in setOf("cast", "cast_mut", "cast_const") && mc.turbofish == null } == true
+                    val expectedRaw =
                         (currentExpectedParseTargetType ?: currentEnclosingReturnRenderedType)
                             ?.removeSuffix("?")
                             ?.trim()
-                            ?.takeIf { it in activeTypeParamNames }
-                    val derefTarget = sourcePtrElem ?: expectedTarget
+                    val expectedCastTarget =
+                        if (isUntypedPtrCastCall) {
+                            expectedRaw?.takeIf {
+                                it.isNotEmpty() &&
+                                    it.simpleKotlinTypeName() !in setOf("MutPtr", "ConstPtr", "NonNull", "Unit", "Nothing", "Any") &&
+                                    !hasOutOfScopeTypeNames(it)
+                            }
+                        } else {
+                            null
+                        }
+                    val expectedTarget = expectedRaw?.takeIf { it in activeTypeParamNames }
+                    val derefTarget = expectedCastTarget ?: sourcePtrElem ?: expectedTarget
                     if (derefTarget != null) {
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
                         "rustDerefPtr<$derefTarget>($source)"

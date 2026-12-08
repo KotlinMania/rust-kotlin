@@ -1472,12 +1472,38 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                         promotedSelfBoundDefaultFns += tItem
                         continue
                     }
+                    val supertraitOverridesMethod =
+                        declaredSuperTraitNames.isNotEmpty() &&
+                            tItem.sig.hasSelfReceiver() &&
+                            run {
+                                val rawName = tItem.sig.cleanFnName()
+                                val typedArity =
+                                    tItem.sig.inputs
+                                        .toList()
+                                        .count { it is FnArg.Typed }
+                                item.supertraits
+                                    .toList()
+                                    .filterIsInstance<TypeParamBound.Trait>()
+                                    .any { sup ->
+                                        val supKt = sup.path.lastKotlinTypeName() ?: return@any false
+                                        val supDecl = lookupDeclaredTraitAst(supKt, sup.path) ?: return@any false
+                                        supDecl.items.any { sItem ->
+                                            sItem is TraitItem.Fn &&
+                                                !traitItemHasDocOnlyCfg(sItem) &&
+                                                sItem.sig.hasSelfReceiver() &&
+                                                sItem.sig.cleanFnName() == rawName &&
+                                                sItem.sig.inputs
+                                                    .toList()
+                                                    .count { it is FnArg.Typed } == typedArity
+                                        }
+                                    }
+                            }
                     withFunctionRenderScope(sig = tItem.sig, selfTypeName = memberSelfType, updateEnclosingFunctionName = false) {
                         val sigHeader =
                             renderFunctionSignature(
                                 sig = tItem.sig,
                                 visPrefix = "public ",
-                                openPrefix = "",
+                                openPrefix = if (supertraitOverridesMethod) "override " else "",
                                 selfTypeName = memberSelfType,
                                 ownerGenerics = traitMethodOwnerGenerics,
                                 scopeSignatures = traitSignatures,

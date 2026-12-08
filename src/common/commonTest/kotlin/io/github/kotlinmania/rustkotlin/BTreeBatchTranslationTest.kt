@@ -3363,4 +3363,106 @@ class BTreeBatchTranslationTest {
         assertContains(iterInnerKt, "MutableList<T>.partialDrop")
         assertContains(iterInnerKt, "a.zip(b)")
     }
+
+    @Test
+    fun wave28AttachedConstParamBindingUntypedCastDerefSubtraitOverrideAndNamedConstWitnessArgsLowerCleanly() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val coreFiles =
+            listOf(
+                "ops/try_trait.rs" to
+                    """
+                    pub trait Try {
+                        type Output;
+                        type Residual;
+                        fn from_output(output: Self::Output) -> Self;
+                        fn from_residual(residual: Self::Residual) -> Self;
+                    }
+                    pub struct NeverShortCircuit<T>(pub T);
+                    impl<T> NeverShortCircuit<T> {
+                        pub fn wrap_mut_2<A, B, F: FnMut(A, B) -> A>(f: F) -> impl FnMut(A, B) -> Self { loop {} }
+                    }
+                    """.trimIndent(),
+                "iter/traits/iterator.rs" to
+                    """
+                    pub trait Iterator {
+                        type Item;
+                        fn next(&mut self) -> Option<Self::Item>;
+                        fn fold<B, F>(self, init: B, f: F) -> B where Self: Sized, F: FnMut(B, Self::Item) -> B { init }
+                        fn by_ref(&mut self) -> &mut Self { self }
+                    }
+                    pub struct DummyIter;
+                    impl Iterator for DummyIter {
+                        type Item = usize;
+                        fn next(&mut self) -> Option<usize> { None }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/map_windows.rs" to
+                    """
+                    pub struct Buffer<T, const N: usize> {
+                        buf: [core::mem::MaybeUninit<T>; N],
+                        start: usize,
+                    }
+                    impl<T, const N: usize> Buffer<T, N> {
+                        fn buffer_ptr(&self) -> *const core::mem::MaybeUninit<T> {
+                            self.buf.as_ptr()
+                        }
+                        pub fn check_bounds(&self) -> bool {
+                            self.start + N <= 2 * N
+                        }
+                        pub fn as_array_ref(&self) -> &[T; N] {
+                            unsafe { &*self.buffer_ptr().add(self.start).cast() }
+                        }
+                    }
+                    """.trimIndent(),
+                "iter/adapters/array_chunks.rs" to
+                    """
+                    use crate::iter::traits::iterator::Iterator;
+                    use crate::ops::try_trait::{NeverShortCircuit, Try};
+                    pub struct ArrayChunks<I, const N: usize> { iter: I }
+                    impl<I: Iterator, const N: usize> ArrayChunks<I, N> {
+                        pub fn try_rfold<B, F, R>(&mut self, init: B, _f: F) -> R
+                        where
+                            F: FnMut(B, [I::Item; N]) -> R,
+                            R: Try<Output = B>,
+                        {
+                            try { init }
+                        }
+                        pub fn rfold<B, F>(mut self, init: B, f: F) -> B
+                        where
+                            F: FnMut(B, [I::Item; N]) -> B,
+                        {
+                            self.try_rfold(init, NeverShortCircuit::wrap_mut_2(f)).0
+                        }
+                    }
+                    pub trait SpecFold: Iterator {
+                        fn fold<B, F>(self, init: B, f: F) -> B
+                        where
+                            Self: Sized,
+                            F: FnMut(B, Self::Item) -> B;
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        fun renderCore(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                coreFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+
+        val mapWindowsKt = renderCore(2, "iter.adapters.mapwindows")
+        assertContains(mapWindowsKt, "this.start + n <= 2 * n")
+        assertFalse("this.start + N" in mapWindowsKt, mapWindowsKt)
+        assertContains(mapWindowsKt, "rustDerefPtr<List<T>>(")
+
+        val arrayChunksKt = renderCore(3, "iter.adapters.arraychunks")
+        assertContains(arrayChunksKt, "public override fun <B> fold(")
+        assertContains(arrayChunksKt, "fromOutputRFn = ")
+    }
 }
