@@ -1836,7 +1836,14 @@ private class TypeParamWitnessAnalyzer(
                     return assocKt to lastRaw
                 }
             }
-            val baseTy = emitter.renderType(qself.ty, selfTypeName)
+            val baseTy =
+                if (unwrapSynType(qself.ty) is SynType.Infer && qself.position > 0) {
+                    val traitKt = allSegs.getOrNull(qself.position - 1)?.cleanIdent()?.let(::rustTypeIdentToKotlin)
+                    traitKt?.let { tk -> orderedTypeParams.singleOrNull { tp -> tk in boundsByTp[tp].orEmpty() } }
+                        ?: emitter.renderType(qself.ty, selfTypeName)
+                } else {
+                    emitter.renderType(qself.ty, selfTypeName)
+                }
             val lastRaw = pathExpr.path.lastCleanIdent()
             if ((baseTy in fnTypeParams || baseTy in boundsByTp) && lastRaw != null && isWitnessMemberIdent(baseTy, lastRaw)) {
                 if (qself.position > 0) {
@@ -3328,6 +3335,15 @@ private class TypeParamWitnessAnalyzer(
                             ?: "Residual".takeIf { it in orderedTypeParams }
                             ?: "Any?"
                     "($actualTp) -> ControlFlow<$resTy, $outTy>"
+                }
+                rawMethod == "fmt" &&
+                    boundsByTp[actualTp].orEmpty().any {
+                        it in setOf("Display", "Debug", "LowerHex", "UpperHex", "Binary", "Octal", "Pointer", "LowerExp", "UpperExp")
+                    } -> {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    val resName = emitter.sourceResultName()
+                    val errName = emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.fmt.Error")
+                    "($actualTp, StringBuilder) -> $resName<Unit, $errName>"
                 }
                 else ->
                     traitSigPair?.first

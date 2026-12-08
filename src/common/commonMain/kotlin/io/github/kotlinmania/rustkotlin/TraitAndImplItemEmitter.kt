@@ -250,7 +250,8 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
     val visitedTraits = hashSetOf<String>()
     fun visitTraitByBaseName(baseName: String, traitPath: Path? = null) {
         if (!visitedTraits.add(baseName)) return
-        if (baseName == "Error" && "Error" !in inspector.declaredTraitsByName) {
+        val simpleBase = baseName.substringAfterLast('.')
+        if (simpleBase == "Error" && (baseName.endsWith(".core.error.Error") || "Error" !in inspector.declaredTraitsByName)) {
             names += listOf("source", "description", "cause", "provide")
             methodArities += listOf("source" to 0, "description" to 0, "cause" to 0, "provide" to 1)
             return
@@ -1106,8 +1107,46 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
                     else -> null
                 } ?: continue
             if (reserveUniqueSignature(instanceSignatures, "$ktOp($rhsBase)")) {
+                val opMod = if (traitName in currentAttachedStructSuperTraitBaseNames) "override " else openMod
                 instanceMembers +=
-                    "${indent}public ${openMod}operator fun $ktOp(rhs: $rhsType): $outType = this.$targetMethod(rhs)"
+                    "${indent}public ${opMod}operator fun $ktOp(rhs: $rhsType): $outType = this.$targetMethod(rhs)"
+            }
+        } else if (traitName == "Index") {
+            val idxFn =
+                impl.items.filterIsInstance<ImplItem.Fn>().firstOrNull { fn ->
+                    !implItemHasDocOnlyCfg(fn) &&
+                        fn.sig.cleanFnName() == "index" &&
+                        fn.sig.inputs.len() == 2 &&
+                        fn.sig.generics.params
+                            .isEmpty()
+                } ?: continue
+            val idxParamSyn =
+                (
+                    idxFn.sig.inputs
+                        .toList()
+                        .getOrNull(1) as? FnArg.Typed
+                )?.patType?.ty ?: continue
+            val idxType = renderType(idxParamSyn, selfTypeName = typeName).trim()
+            val idxBase = idxType.headKotlinTypePath().simpleKotlinTypeName()
+            val outSyn =
+                (idxFn.sig.output as? ReturnType.TypeReturn)?.ty
+                    ?: impl.items
+                        .filterIsInstance<ImplItem.AssocType>()
+                        .firstOrNull { it.ident.cleanIdent() == "Output" }
+                        ?.ty
+                    ?: continue
+            val outType = renderType(outSyn, selfTypeName = typeName).trim()
+            if (idxBase.isEmpty() || outType.isEmpty()) continue
+            val disambiguatedTarget = "index$idxBase"
+            val targetMethod =
+                when {
+                    instanceSignatures.keys.any { it == "$disambiguatedTarget($idxType)" || it == "$disambiguatedTarget($idxBase)" } -> disambiguatedTarget
+                    instanceSignatures.keys.any { it == "index($idxType)" || it == "index($idxBase)" } -> "index"
+                    else -> null
+                } ?: continue
+            if (reserveUniqueSignature(instanceSignatures, "get($idxBase)")) {
+                instanceMembers +=
+                    "${indent}public ${openMod}operator fun get(index: $idxType): $outType = this.$targetMethod(index)"
             }
         }
     }

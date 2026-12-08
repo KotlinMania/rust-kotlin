@@ -1987,6 +1987,11 @@ private class StructDeclarationEmitter(
         superTraits: List<String>,
         extraMembers: MutableList<String>,
     ) {
+        val hasReadSuper = superTraits.any { it.headKotlinTypePath().simpleKotlinTypeName() == "Read" }
+        val hasWriteSuper = superTraits.any { it.headKotlinTypePath().simpleKotlinTypeName() == "Write" }
+        if (hasReadSuper && hasWriteSuper && !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "byRef")) {
+            extraMembers += "$indent    public override fun byRef(): $selfTypeWithGenerics = this"
+        }
         if (superTraits.none { it.headKotlinTypePath() == "Appendable" }) return
         if (!attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "writeStr")) return
         val mIndent = "$indent    "

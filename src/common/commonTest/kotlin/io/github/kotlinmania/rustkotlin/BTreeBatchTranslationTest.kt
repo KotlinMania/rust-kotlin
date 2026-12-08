@@ -9711,7 +9711,7 @@ class BTreeBatchTranslationTest {
                 ),
             ).text
         assertContains(logKt, "import $coreNs.sync.atomic.store")
-        assertContains(logKt, "Arguments(\"\")")
+        assertContains(logKt, "Arguments.fromStr(\"\")")
         assertContains(logKt, ".iterator()")
 
         // 6. std io::prelude::*, NonZero::new(*ptr), digest Box<dyn Trait> no .deref(), base64ct E::Unpadded::decode,
@@ -9807,5 +9807,336 @@ class BTreeBatchTranslationTest {
                 ),
             )
         assertContains(pathdiffPlan.allPartitionedFeatures, "camino")
+    }
+
+    @Test
+    fun wave58CrashesStdFacadesAndWave4510MultiplierFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. libm: OtherSign<Self::Unsigned> projected type alias no longer crashes + crate traits Float/Int not prefixed with kotlin.
+        val libmFiles =
+            listOf(
+                "math/support/int_traits.rs" to
+                    """
+                    pub trait MinInt {
+                        type OtherSign: MinInt;
+                        type Unsigned: MinInt;
+                    }
+                    pub type OtherSign<I> = <I as MinInt>::OtherSign;
+                    pub trait Int: MinInt {
+                        fn signed(self) -> OtherSign<Self::Unsigned>;
+                        fn unsigned(self) -> Self::Unsigned;
+                    }
+                    """.trimIndent(),
+                "math/support/float_traits.rs" to
+                    """
+                    use super::int_traits::Int;
+                    pub trait Float {
+                        type Int: Int;
+                        fn to_bits(self) -> Self::Int;
+                    }
+                    """.trimIndent(),
+                "math/generic/ceil.rs" to
+                    """
+                    use crate::math::support::float_traits::Float;
+                    use crate::math::support::int_traits::Int;
+                    pub fn ceil<F: Float>(x: F) -> F where F::Int: Int { x }
+                    """.trimIndent(),
+            )
+        val libmMeta = buildCrateRawAbiMetadataFromSources(libmFiles, splitModuleRoots = true)
+        val intTraitsKt =
+            renderSingleKotlinFile(
+                libmFiles[0].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.libm.math.support.inttraits",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libm",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(libmMeta),
+            ).text
+        assertContains(intTraitsKt, "fun signed(): OtherSign")
+        val ceilKt =
+            renderSingleKotlinFile(
+                libmFiles[2].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.libm.math.generic.ceil",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libm",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(libmMeta),
+            ).text
+        assertFalse("kotlin.Float<" in ceilKt, ceilKt)
+        assertFalse("kotlin.Int<" in ceilKt, ceilKt)
+
+        // 2. anstream: match (state, *value) with uninferred loop var n as u8 does not crash
+        val anstreamSrc =
+            """
+            pub enum State { Normal, Ansi256 }
+            pub struct Ansi256Color(pub u8);
+            pub fn dispatch(params: &Params) {
+                let state = State::Ansi256;
+                for param in params {
+                    for value in param {
+                        match (state, *value) {
+                            (State::Ansi256, n) => {
+                                let _c = Ansi256Color(n as u8);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            """.trimIndent()
+        val anstreamKt =
+            renderSingleKotlinFile(
+                anstreamSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.anstream.adapter.wincon",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.anstream",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(anstreamKt, "Ansi256Color(")
+
+        // 3. iana-time-zone: qualified core.error.Error override fun source() + cfg(any(test, target_os="android")) fn is NOT @Test
+        val ianaSrc =
+            """
+            use std::io::Error;
+            pub enum GetTimezoneError {
+                IoError(Error),
+                OsError,
+            }
+            impl std::error::Error for GetTimezoneError {
+                fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                    match self {
+                        GetTimezoneError::IoError(err) => Some(err),
+                        GetTimezoneError::OsError => None,
+                    }
+                }
+            }
+            #[cfg(any(test, target_os = "android"))]
+            pub(crate) fn android_helper() -> usize { 1 }
+            """.trimIndent()
+        val ianaKt =
+            renderSingleKotlinFile(
+                ianaSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.ianatimezone",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.ianatimezone",
+                    crateNamespaces = mapOf("core" to coreNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(ianaKt, "public override fun source():")
+        assertFalse("@kotlin.test.Test" in ianaKt, ianaKt)
+
+        // 4. anstyle + pulldown-cmark: *Assign overrides, Sub override operator minus, Index -> operator fun get
+        val opsSrc =
+            """
+            use core::ops::{BitOrAssign, Index, Sub, SubAssign};
+            pub struct Effects(pub u16);
+            impl BitOrAssign for Effects {
+                fn bitor_assign(&mut self, rhs: Effects) { self.0 |= rhs.0; }
+            }
+            impl Sub for Effects {
+                type Output = Effects;
+                fn sub(self, rhs: Effects) -> Effects { Effects(self.0 & !rhs.0) }
+            }
+            impl SubAssign for Effects {
+                fn sub_assign(&mut self, rhs: Effects) { self.0 &= !rhs.0; }
+            }
+            impl Index<usize> for Effects {
+                type Output = u16;
+                fn index(&self, idx: usize) -> &u16 { let _ = idx; &self.0 }
+            }
+            """.trimIndent()
+        val opsKt =
+            renderSingleKotlinFile(
+                opsSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.anstyle",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.anstyle",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(opsKt, "public override fun bitorAssign(")
+        assertContains(opsKt, "public override fun subAssign(")
+        assertContains(opsKt, "public override operator fun minus(")
+        assertContains(opsKt, "public open operator fun get(index: Int): UShort = this.index(index)")
+
+        // 5. owo-colors: <_ as Display>::fmt(&self.0, f)? -> strongly typed fmtTFn + witness dispatch
+        val owoSrc =
+            """
+            use core::fmt;
+            pub struct BoldDisplay<'a, T: ?Sized>(pub &'a T);
+            impl<'a, T: ?Sized + fmt::Display> fmt::Display for BoldDisplay<'a, T> {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("bold")?;
+                    <_ as fmt::Display>::fmt(&self.0, f)?;
+                    f.write_str("reset")
+                }
+            }
+            """.trimIndent()
+        val owoKt =
+            renderSingleKotlinFile(
+                owoSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.owocolors.styles",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.owocolors",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(owoKt, "fmtTFn: (T, StringBuilder) -> Result<Unit, Error>")
+        assertContains(owoKt, "fmtTFn(this.value, f)")
+        assertFalse("Any.fmt(" in owoKt, owoKt)
+
+        // 6. log panic! -> kotlin.error when error() is shadowed + unicode-width Pair<UByte, _> + unicode-segmentation map_or IntRange + sha2 State256 alias + bytes [_; SIZE] + url alloc::string::String + once_cell/serde_json module alias chaining + base64ct ok_or
+        val multiSrc =
+            """
+            use alloc::string::String;
+            use core::sync::atomic;
+            use atomic::{AtomicUsize, Ordering};
+            use core::result;
+            pub fn error(_msg: &str) {}
+            pub fn fail_now() -> result::Result<(), u8> {
+                panic!("boom");
+            }
+            pub fn take_str(input: &str) -> bool {
+                input.starts_with('[')
+            }
+            pub type State256 = [u32; 8];
+            pub const H256: State256 = [1, 2, 3, 4, 5, 6, 7, 8];
+            pub fn width_pair(w: u8, flag: bool) -> (u8, bool) {
+                if w < 3 {
+                    (w, flag)
+                } else {
+                    match w {
+                        3 => (1, true),
+                        _ => (2, false),
+                    }
+                }
+            }
+            pub fn slice_lookup(tbl: &[u8], lookup: &[u8], idx: usize) -> &[u8] {
+                let range = lookup.get(idx..idx + 2).map_or(0..1, |r| (r[0] as usize)..(r[1] as usize));
+                &tbl[range]
+            }
+            pub fn read_be_u16(chunk: &[u8]) -> Option<u16> {
+                const SIZE: usize = 2;
+                chunk.get(..SIZE).map(|src| unsafe { u16::from_be_bytes(*(src as *const _ as *const [_; SIZE])) })
+            }
+            pub enum ErrKind { InvalidLength }
+            pub fn add_checked(mut out_pos: usize, n: usize) -> Result<usize, ErrKind> {
+                out_pos = out_pos.checked_add(n).ok_or(ErrKind::InvalidLength)?;
+                Ok(out_pos)
+            }
+            pub fn use_atomic(a: &AtomicUsize) -> usize {
+                a.load(Ordering::Acquire)
+            }
+            """.trimIndent()
+        val multiKt =
+            renderSingleKotlinFile(
+                multiSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.multi",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.multi",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(multiKt, "kotlin.error(\"boom\")")
+        assertContains(multiKt, "import $coreNs.sync.atomic.AtomicUsize")
+        assertContains(multiKt, "import $coreNs.sync.atomic.Ordering")
+        assertContains(multiKt, "input.startsWith('[')")
+        assertFalse("input.asStr()" in multiKt, multiKt)
+        assertContains(multiKt, "public val H256: State256 = uintArrayOf(")
+        assertContains(multiKt, "Pair(1u.toUByte(), true)")
+        assertContains(multiKt, "tbl.slice(range)")
+        assertContains(multiKt, "rustDerefPtr<List<UByte>>")
+        assertContains(multiKt, "Result.Ok<Int, ErrKind>(it)")
+
+        // 7. serde_json sibling trait Read does NOT get bogus <*> + btree R: Iterator<Item=usize> + rust-lang TcpStream byRef() + Wstr *as_ptr()
+        val serdeFiles =
+            listOf(
+                "read.rs" to "pub trait Read<'de> { fn peek(&mut self) -> Option<u8>; }",
+                "de.rs" to
+                    """
+                    use crate::read::Read;
+                    pub struct Deserializer<R> { read: R }
+                    impl<'de, R: Read<'de>> Deserializer<R> {
+                        pub fn new(read: R) -> Self { Deserializer { read } }
+                    }
+                    """.trimIndent(),
+            )
+        val serdeMeta = buildCrateRawAbiMetadataFromSources(serdeFiles, splitModuleRoots = true)
+        val deKt =
+            renderSingleKotlinFile(
+                serdeFiles[1].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.serdejson.de",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.serdejson",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(serdeMeta),
+            ).text
+        assertFalse("Read<*>" in deKt, deKt)
+
+        val btreeStdSrc =
+            """
+            use core::io::{Read, Write, Result as IoResult};
+            use core::num::NonZero;
+            use core::ptr::NonNull;
+            pub fn fix_children<R: Iterator<Item = usize>>(_range: R) {}
+            pub fn call_fix(len: usize) { fix_children(0..len); }
+            pub struct Stream;
+            impl Read for Stream {
+                fn read(&mut self, _buf: &mut [u8]) -> IoResult<usize> { Ok(0) }
+            }
+            impl Write for Stream {
+                fn write(&mut self, _buf: &[u8]) -> IoResult<usize> { Ok(0) }
+                fn flush(&mut self) -> IoResult<()> { Ok(()) }
+            }
+            pub struct WStrUnits { lpwstr: NonNull<u16> }
+            impl WStrUnits {
+                pub fn peek(&self) -> Option<NonZero<u16>> {
+                    unsafe { NonZero::new(*self.lpwstr.as_ptr()) }
+                }
+            }
+            """.trimIndent()
+        val btreeStdKt =
+            renderSingleKotlinFile(
+                btreeStdSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.net.tcp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(btreeStdKt, "(0 until len).iterator()")
+        assertContains(btreeStdKt, "public override fun byRef(): Stream = this")
+        assertContains(btreeStdKt, "(PrimitiveLayouts.U16).readNative((this.lpwstr.asPtr()).rawAddress)")
     }
 }

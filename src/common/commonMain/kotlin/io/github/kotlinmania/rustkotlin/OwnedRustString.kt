@@ -187,7 +187,8 @@ internal fun KotlinJ2KEmitter.isRenderedRustOwnedString(type: String?): Boolean 
     if (rendered == ownedPath.substringAfterLast('.')) {
         return importedSimpleNameToPkg[rendered] == ownerPackage || headerContext.packageName == ownerPackage
     }
-    return scopeBuilder.resolveModuleBinding(rendered)?.importedPath == ownedPath
+    val binding = scopeBuilder.resolveModuleBinding(rendered)
+    return binding?.importedPath == ownedPath && binding.kotlinName == rendered
 }
 
 internal fun KotlinJ2KEmitter.isRustOwnedStringType(ty: SynType?): Boolean =

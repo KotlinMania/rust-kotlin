@@ -12,6 +12,7 @@ import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
@@ -141,6 +142,10 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
             ?.trim()
     val resolvedArrayTy =
         effectiveContainerTy?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
+            ?: effectiveContainerTy
+                ?.let { inspector.typeAliasTargets[it.simpleKotlinTypeName()] }
+                ?.let { renderType(it, selfTypeName).removeSuffix("?").trim() }
+                ?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
             ?: if (effectiveContainerTy == null ||
                 (!effectiveContainerTy.startsWith("List<") && !effectiveContainerTy.startsWith("MutableList<") && !effectiveContainerTy.startsWith("Slice<"))
             ) {
@@ -533,10 +538,21 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 }
             val hasRangeElem = elems.any { unwrapParenOrGroupExpr(it) is Expr.Range }
             val hasMutRefElem = elems.any { (unwrapParenOrGroupExpr(it) as? Expr.Reference)?.mutability != null }
+            val hasUnsuffixedNumLitElem =
+                callArgumentNestingDepth == 0 &&
+                    !inLocalInitializerPosition &&
+                    elems.any { e ->
+                        val u = unwrapParenOrGroupExpr(e)
+                        u is Expr.Lit && (u.lit is Lit.Int || u.lit is Lit.Float)
+                    }
             val expectedTupleParsed =
                 (
                     currentExpectedParseTargetType
-                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem || hasMutRefElem) currentEnclosingReturnRenderedType else null
+                        ?: if (hasTransmuteElem || hasIntoElem || hasRangeElem || hasMutRefElem || hasUnsuffixedNumLitElem) {
+                            currentEnclosingReturnRenderedType
+                        } else {
+                            null
+                        }
                 )?.removeSuffix("?")
                     ?.trim()
                     .asKotlinRenderedType()

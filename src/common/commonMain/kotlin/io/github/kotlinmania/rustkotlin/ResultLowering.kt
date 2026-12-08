@@ -54,6 +54,13 @@ internal fun KotlinJ2KEmitter.isSelfParameterizedTraitName(ktTrait: String): Boo
         return ktTrait in inspector.selfParameterizedTraits
     }
     if (ktTrait in inspector.declaredTypeNames) return false
+    if (hasCrateDeclaredTrait(ktTrait)) {
+        val ns = currentNamespacePrefix()
+        val importedPkg = importedSimpleNameToPkg[ktTrait]
+        if (importedPkg == null || (ns != null && (importedPkg == ns || importedPkg.startsWith("$ns.")))) {
+            return ktTrait in headerContext.crateSelfParameterizedTraits
+        }
+    }
     return ktTrait in inspector.selfParameterizedTraits ||
         ktTrait in headerContext.crateSelfParameterizedTraits ||
         ktTrait in KNOWN_SELF_PARAMETERIZED_TRAITS

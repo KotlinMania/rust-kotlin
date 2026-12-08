@@ -102,7 +102,7 @@ internal fun KotlinJ2KEmitter.resolveSourceFormatterDispatch(
     if (segments.lastOrNull() != "fmt") return null
     val trait = sourceFormatterTraitName(segments.take(func.qself?.position ?: segments.lastIndex)) ?: return null
     val receiver = call.args[0]
-    val sourceType = func.qself?.ty ?: sourceInitializerType(receiver)
+    val sourceType = func.qself?.ty?.takeUnless { unwrapSynType(it) is SynType.Infer } ?: sourceInitializerType(receiver)
     val pointee = sourceType?.let(::unwrapSynType)?.let { if (it is SynType.Reference) unwrapSynType(it.elem) else it }
     val renderedType = pointee?.let { renderType(it, selfTypeName) } ?: inferExprRenderedType(receiver, selfTypeName) ?: return null
     if (isRuntimeRustCharType(renderedType)) {
@@ -2653,10 +2653,17 @@ internal class CallLoweringContext(
             val methodBase = calleeShape.memberName
             val methodPart = methodBase + calleeShape.typeArgsSuffix
             if (pos > 0 && pos < segs.size) {
-                val qselfTp =
-                    singleUnqualifiedPathIdent(unwrapSynType(qselfPath.qself!!.ty))
-                        ?.let(::rustTypeIdentToKotlin)
                 val rawQselfMethod = segs.last().cleanIdent()
+                val unwrappedQselfTy = unwrapSynType(qselfPath.qself!!.ty)
+                val qselfTp =
+                    if (unwrappedQselfTy is SynType.Infer) {
+                        rawArgs.firstOrNull()?.let { inferPointeeNormalizedType(it)?.headKotlinTypePath()?.simpleKotlinTypeName() }
+                            ?: emitter.currentTypeParamWitnessCalls.keys
+                                .singleOrNull { it.second == rawQselfMethod }
+                                ?.first
+                    } else {
+                        singleUnqualifiedPathIdent(unwrappedQselfTy)?.let(::rustTypeIdentToKotlin)
+                    }
                 val witnessFn = qselfTp?.let { emitter.currentTypeParamWitnessCalls[it to rawQselfMethod] }
                 if (witnessFn != null) {
                     return "$witnessFn(${renderedArgList.joinToString(", ")})"
@@ -4255,7 +4262,7 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     val nsPrefix = currentNamespacePrefix() ?: return
     val curSub = currentSubpackageString()
     val suffix = ".$methodPart"
-    val concreteRecv = recvOwnerSimple?.takeIf { it.isNotEmpty() && it !in activeTypeParamNames }
+    val concreteRecv = recvOwnerSimple?.takeIf { it.isNotEmpty() && it !in activeTypeParamNames && it != "Any" }
     val resolvedConcreteRecv = concreteRecv?.let(::resolveTypeAliasOwnerName)
     val matchingSubpkgs = linkedSetOf<String>()
     for ((extKey, subpkgs) in headerContext.crateCompanionExtensionSubpackages) {
@@ -4279,6 +4286,7 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
                 if (extOwner != concreteRecv && extOwner != resolvedConcreteRecv) continue
             } else if (extOwner !in inspector.declaredTypeNames &&
                 extOwner !in importedSimpleNameToPkg &&
+                extOwner !in headerContext.crateSymbolSubpackages &&
                 extOwner !in KOTLIN_COLLECTION_INTERFACES &&
                 extOwner !in COMPANION_CAPABLE_VALUE_TYPES
             ) {

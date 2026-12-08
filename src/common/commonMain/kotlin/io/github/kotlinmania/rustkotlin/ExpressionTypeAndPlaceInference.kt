@@ -2834,6 +2834,9 @@ private class ExprTypeInferenceEngine(
                     }
                 }
             }
+            if ((rawMethod == "map_or" && expr.args.size == 2) || (rawMethod == "unwrap_or" && expr.args.size == 1)) {
+                emitter.inferExprRenderedType(expr.args[0], selfTypeName)?.takeIf { it.isNotBlank() && it != "Any?" }?.let { return it }
+            }
             if (emitter.isFmtStringBuilderReceiver(expr.receiver, "", selfTypeName)) {
                 FMT_DEBUG_BUILDER_RETURNS[rawMethod]?.let { return it }
             }
@@ -4623,7 +4626,8 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
     var unwrapped = unwrapSynType(rawParam)
     while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
     fun isKnownTraitName(trKt: String): Boolean =
-        trKt in inspector.declaredTraitsByName ||
+        trKt == "Iterator" ||
+            trKt in inspector.declaredTraitsByName ||
             trKt in headerContext.crateTraitSupertraits ||
             trKt in headerContext.crateTraitDefaultlessAssocTypes ||
             trKt in headerContext.crateSelfParameterizedTraits ||
@@ -4650,7 +4654,10 @@ internal fun KotlinJ2KEmitter.resolveSignatureRequiredTraitForArg(
             if (identKt !in tpNames) return null
             val nonImplicit = linkedMapOf<String, Path>()
             fun recordTraitBound(bound: TypeParamBound) {
-                if (bound is TypeParamBound.Trait && bound.maybe == null && !isImplicitStdlibSupertraitPath(bound.path)) {
+                if (bound is TypeParamBound.Trait &&
+                    bound.maybe == null &&
+                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() == "Iterator")
+                ) {
                     bound.path.lastKotlinTypeName()?.let { nonImplicit[it] = bound.path }
                 }
             }
@@ -4767,7 +4774,8 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
     var unwrapped = unwrapSynType(rawParam)
     while (unwrapped is SynType.Reference) unwrapped = unwrapSynType(unwrapped.elem)
     fun isKnownTraitName(trKt: String): Boolean =
-        trKt in inspector.declaredTraitsByName ||
+        trKt == "Iterator" ||
+            trKt in inspector.declaredTraitsByName ||
             trKt in headerContext.crateTraitSupertraits ||
             trKt in headerContext.crateTraitDefaultlessAssocTypes ||
             trKt in headerContext.crateSelfParameterizedTraits ||
@@ -4796,7 +4804,10 @@ internal fun KotlinJ2KEmitter.resolveCalleeRequiredTraitForArg(
             if (identKt !in tpNames) return null
             val nonImplicit = linkedMapOf<String, Path>()
             fun recordTraitBound(bound: TypeParamBound) {
-                if (bound is TypeParamBound.Trait && bound.maybe == null && !isImplicitStdlibSupertraitPath(bound.path)) {
+                if (bound is TypeParamBound.Trait &&
+                    bound.maybe == null &&
+                    (!isImplicitStdlibSupertraitPath(bound.path) || bound.path.lastKotlinTypeName() == "Iterator")
+                ) {
                     bound.path.lastKotlinTypeName()?.let { nonImplicit[it] = bound.path }
                 }
             }
@@ -5248,7 +5259,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 ?: inferExprRenderedType(sourceExpr, selfTypeName)
                 ?: if (trimmedExpr == "this") selfTypeName else null
         )?.removeSuffix("?")?.trim()
-    if (cleanExpected.asKotlinRenderedType()?.simpleName == "Iterator" &&
+    if ((cleanExpected.asKotlinRenderedType()?.simpleName == "Iterator" || requiredTrait == "Iterator") &&
         !hasCrateDeclaredTrait("Iterator") &&
         !trimmedExpr.endsWith(".iterator()")
     ) {

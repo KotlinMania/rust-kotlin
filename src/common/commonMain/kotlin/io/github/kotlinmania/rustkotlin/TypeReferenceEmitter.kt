@@ -331,7 +331,9 @@ internal class CastExpressionLowering(
                 if (nonNullLocalKind != null) {
                     return emitter.convertNumericReceiver("($atomicRecv!!)", canonicalNumericTarget, nonNullLocalKind)
                 }
-                error("Cannot expose an address for $inner ($localTy): the Rust pointer requires address-bearing storage")
+                if (cleanLocalBase != "Any") {
+                    error("Cannot expose an address for $inner ($localTy): the Rust pointer requires address-bearing storage")
+                }
             }
             if (cleanLocalBase != null &&
                 (cleanLocalBase.endsWith("Callback") || cleanLocalBase.endsWith("Fn") || cleanLocalBase in emitter.synthesizedSamDeclarations)
@@ -952,16 +954,31 @@ internal class TypePathLoweringContext(
         qualifyEnumVariantShadowedOuterTypeIfNeeded(ktBaseIdent)
         bindSameCrateSubpackageSymbolIfNeeded(ktBaseIdent)
 
+        val traitDecl = emitter.lookupDeclaredTraitAst(ktBaseIdent, path)
+        val crateTraitPkg =
+            if (traitDecl != null && prefixQualifier.isEmpty() && externalQualifiedOverride == null) {
+                emitter.importedSimpleNameToPkg[ktBaseIdent]?.takeUnless { it.startsWith("kotlin") }
+                    ?: emitter.resolveCrateSubpackageTargetPkg(ktBaseIdent)
+            } else {
+                null
+            }
         val mappedBase =
             when {
                 rawName == "Self" -> selfTypeName ?: "Any"
                 externalQualifiedOverride != null -> externalQualifiedOverride!!
+                traitDecl != null &&
+                    prefixQualifier.isEmpty() &&
+                    ktBaseIdent in KOTLIN_BUILTIN_VALUE_TYPE_NAMES &&
+                    ktBaseIdent !in emitter.inspector.declaredTypeNames ->
+                    if (ktBaseIdent in emitter.activeTypeParamNames && crateTraitPkg != null) {
+                        "$crateTraitPkg.$ktBaseIdent"
+                    } else {
+                        ktBaseIdent
+                    }
                 prefixQualifier.isEmpty() && ktBaseIdent in KOTLIN_BUILTIN_VALUE_TYPE_NAMES && ktBaseIdent !in emitter.inspector.declaredTypeNames ->
                     emitter.kotlinBuiltinTypeName(ktBaseIdent)
                 else -> prefixQualifier + ktBaseIdent
             }
-
-        val traitDecl = emitter.lookupDeclaredTraitAst(ktBaseIdent, path)
         val isCoreOpsName =
             ktBaseIdent in CORE_OPS_BINARY_TRAITS ||
                 ktBaseIdent in CORE_OPS_UNARY_OUTPUT_TRAITS ||
@@ -2223,7 +2240,10 @@ internal fun KotlinJ2KEmitter.renderProjectedTypeAlias(path: Path, selfTypeName:
             for (segment in segments.take(qself.position)) traitSegments.push(segment) { PathSep.default() }
             val traitPath = Path(applied.path.leadingColon, traitSegments)
             val ownerPath = unwrapSynType(qself.ty).unqualifiedPath()
-            if (ownerPath?.firstKotlinTypeName() in activeTypeParamNames) {
+            if (ownerPath?.firstKotlinTypeName() in activeTypeParamNames ||
+                ownerHead in activeTypeParamNames ||
+                ownerHead in currentTraitAssocParamNames
+            ) {
                 val declaration = lookupDeclaredTraitAst(traitKt, traitPath)
                 val subjectNames = listOfNotNull(ownerHead, extractAssocProjectionNameFromType(qself.ty)).distinct()
                 val bound =
@@ -2239,6 +2259,9 @@ internal fun KotlinJ2KEmitter.renderProjectedTypeAlias(path: Path, selfTypeName:
                     if (assocKt in currentTraitAssocParamNames && assocKt in lookupTraitDefaultlessAssocTypes(traitKt, traitPath)) {
                         return assocKt
                     }
+                }
+                if (assocKt in currentTraitAssocParamNames && assocKt in lookupTraitDefaultlessAssocTypes(traitKt, traitPath)) {
+                    return assocKt
                 }
             }
         }
@@ -2913,10 +2936,6 @@ internal fun KotlinJ2KEmitter.hasTestAttribute(attrs: List<Attribute>): Boolean 
         if (path.isIdent("test")) return true
         val segs = path.segments.toList()
         if (segs.lastOrNull()?.ident?.toString() == "test") return true
-        val meta = attr.meta
-        if (meta is Meta.List && meta.path.isIdent("cfg") && containsPositiveCfgTestIdent(meta.tokens.clone())) {
-            return true
-        }
     }
     return false
 }

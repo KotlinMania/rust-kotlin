@@ -317,71 +317,85 @@ private class MacroInvocationContext(
             } ?: return null
 
         val renderedArgs = HashMap<Int, String>()
-        return matched.action.render(
-            rawAbi = headerCtx.rawAbiMode,
-            finalClasses = headerCtx.finalClasses,
-            onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
-        ) { key ->
-            when (key) {
-                "macroName" -> macroName
-                "macroKtName" -> rustFunctionIdentToKotlin(macroName)
-                "coreNs" -> coreNs
-                "expr" -> renderStreamAsExpr(tokens)
-                "tryExpr" -> emitter.renderSourceResultTry(renderStreamAsExpr(tokens), "return")
-                "format" -> {
-                    val fmtText = renderFormat()
-                    if (macroName == "format_args" &&
-                        emitter.currentExpectedParseTargetType
-                            ?.removeSuffix("?")
-                            ?.trim()
-                            ?.simpleKotlinTypeName() == "Arguments"
-                    ) {
-                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.fmt.Arguments")
-                        "Arguments($fmtText)"
-                    } else {
-                        fmtText
+        val rendered =
+            matched.action.render(
+                rawAbi = headerCtx.rawAbiMode,
+                finalClasses = headerCtx.finalClasses,
+                onImport = { CoreIntrinsicLowering.registerCoreImport(emitter, it) },
+            ) { key ->
+                when (key) {
+                    "macroName" -> macroName
+                    "macroKtName" -> rustFunctionIdentToKotlin(macroName)
+                    "coreNs" -> coreNs
+                    "expr" -> renderStreamAsExpr(tokens)
+                    "tryExpr" -> emitter.renderSourceResultTry(renderStreamAsExpr(tokens), "return")
+                    "format" -> {
+                        val fmtText = renderFormat()
+                        if (macroName == "format_args" &&
+                            emitter.currentExpectedParseTargetType
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.simpleKotlinTypeName() == "Arguments"
+                        ) {
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.fmt.Arguments")
+                            "Arguments.fromStr($fmtText)"
+                        } else {
+                            fmtText
+                        }
                     }
+                    "ownedFormat" -> {
+                        val owner = emitter.bindOrQualifyResolvedCrossSymbol(headerCtx.ownedRustStringPath())
+                        "$owner.from(${renderFormat()})"
+                    }
+                    "tailFormat" -> renderFormat(joinCommaSeparatedTail(argsList()))
+                    "arg0" -> renderedArgs.getOrPut(0) { renderTreesAsExpr(argsList()[0]) }
+                    "arg1" -> renderedArgs.getOrPut(1) { renderTreesAsExpr(argsList()[1]) }
+                    "spanLine" -> {
+                        val startPos = mac.path.span().start()
+                        startPos.line.toString()
+                    }
+                    "spanCol1" -> {
+                        val startPos = mac.path.span().start()
+                        (startPos.column + 1).toString()
+                    }
+                    "quotedSourcePath" -> renderKotlinDoubleQuotedString(headerCtx.portLintSourcePath.orEmpty())
+                    "quotedRawTokens" ->
+                        renderKotlinDoubleQuotedString(
+                            tokens
+                                .clone()
+                                .toList()
+                                .joinToString("") { it.toString().removePrefix("r#") },
+                        )
+                    "plainFallbackNamed" -> renderPlainFnCallFallback(macroName)
+                    "quoteUnspanned" ->
+                        QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
+                            .renderCall("quote", indent, spanned = false)
+                    "quoteUnspannedNamed" ->
+                        QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
+                            .renderCall(rustFunctionIdentToKotlin(macroName), indent, spanned = false)
+                    "quoteSpannedNamed" ->
+                        QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
+                            .renderCall(rustFunctionIdentToKotlin(macroName), indent, spanned = true)
+                    "ioErrorRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.Error")
+                    "ioSimpleMsgRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.SimpleMessage")
+                    "ioErrorKindRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.ErrorKind")
+                    "zeroIntLit" -> emitter.renderIntLiteral("0", "")
+                    else -> null
                 }
-                "ownedFormat" -> {
-                    val owner = emitter.bindOrQualifyResolvedCrossSymbol(headerCtx.ownedRustStringPath())
-                    "$owner.from(${renderFormat()})"
-                }
-                "tailFormat" -> renderFormat(joinCommaSeparatedTail(argsList()))
-                "arg0" -> renderedArgs.getOrPut(0) { renderTreesAsExpr(argsList()[0]) }
-                "arg1" -> renderedArgs.getOrPut(1) { renderTreesAsExpr(argsList()[1]) }
-                "spanLine" -> {
-                    val startPos = mac.path.span().start()
-                    startPos.line.toString()
-                }
-                "spanCol1" -> {
-                    val startPos = mac.path.span().start()
-                    (startPos.column + 1).toString()
-                }
-                "quotedSourcePath" -> renderKotlinDoubleQuotedString(headerCtx.portLintSourcePath.orEmpty())
-                "quotedRawTokens" ->
-                    renderKotlinDoubleQuotedString(
-                        tokens
-                            .clone()
-                            .toList()
-                            .joinToString("") { it.toString().removePrefix("r#") },
-                    )
-                "plainFallbackNamed" -> renderPlainFnCallFallback(macroName)
-                "quoteUnspanned" ->
-                    QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
-                        .renderCall("quote", indent, spanned = false)
-                "quoteUnspannedNamed" ->
-                    QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
-                        .renderCall(rustFunctionIdentToKotlin(macroName), indent, spanned = false)
-                "quoteSpannedNamed" ->
-                    QuoteMacroTokenEmitter(tokens.clone().toList(), emitter, selfTypeName)
-                        .renderCall(rustFunctionIdentToKotlin(macroName), indent, spanned = true)
-                "ioErrorRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.Error")
-                "ioSimpleMsgRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.SimpleMessage")
-                "ioErrorKindRef" -> emitter.bindOrQualifyResolvedCrossSymbol("$coreNs.io.error.ErrorKind")
-                "zeroIntLit" -> emitter.renderIntLiteral("0", "")
-                else -> null
+            }
+        if (rendered.startsWith("error(")) {
+            val curSub = emitter.currentSubpackageString()
+            val errorShadowedInPkg =
+                "error" in emitter.inspector.declaredTopLevelFnRawNames ||
+                    curSub in headerCtx.crateSymbolSubpackages["error"].orEmpty() ||
+                    headerCtx.crateFnReturnTypes.keys.any { k ->
+                        k == "error" || (curSub.isNotEmpty() && k == "$curSub.error")
+                    }
+            if (errorShadowedInPkg) {
+                return "kotlin.$rendered"
             }
         }
+        return rendered
     }
 }
 

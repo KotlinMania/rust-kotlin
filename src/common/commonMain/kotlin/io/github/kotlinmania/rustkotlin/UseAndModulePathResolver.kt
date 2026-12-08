@@ -1741,12 +1741,33 @@ private class KotlinImportPathResolver(
         if (root in inspector.localExternalModuleNames) {
             return resolve(listOf("self") + segs, boundRawAlias, isSelfImport, forceTypeLeaf)
         }
-        if (segs.size >= 2 && !isSelfImport && emitter.targetPlatformAffinitySubpackage().isNotEmpty()) {
+        if (segs.size >= 2 && !isSelfImport) {
+            val binding = scopeBuilder.resolveModuleBinding(root)?.takeIf { it.isModuleImport }
+            val importedPath = binding?.importedPath
             val namespace = emitter.currentNamespacePrefix()
-            val binding = scopeBuilder.resolveModuleBinding(root)
-            if (namespace != null && binding?.isModuleImport == true && binding.importedPath?.startsWith("$namespace.") == true) {
+            if (importedPath != null && namespace != null && emitter.targetPlatformAffinitySubpackage().isNotEmpty() &&
+                importedPath.startsWith("$namespace.")
+            ) {
                 val target = emitter.resolveCrossModulePathTarget(segs, inTypePosition = forceTypeLeaf)
                 if (target != null && target.second.isEmpty()) return target.first
+            }
+            if (importedPath != null && root !in STDLIB_CRATE_ROOTS && root !in headerContext.crateNamespaces) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+                val stdNs = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+                val syntheticStdSegs =
+                    when {
+                        importedPath.startsWith("$coreNs.") ->
+                            listOf("core") + importedPath.removePrefix("$coreNs.").split(".") + segs.drop(1)
+                        importedPath.startsWith("$allocNs.") ->
+                            listOf("alloc") + importedPath.removePrefix("$allocNs.").split(".") + segs.drop(1)
+                        importedPath.startsWith("$stdNs.") ->
+                            listOf("std") + importedPath.removePrefix("$stdNs.").split(".") + segs.drop(1)
+                        else -> null
+                    }
+                if (syntheticStdSegs != null) {
+                    return resolve(syntheticStdSegs, boundRawAlias, isSelfImport, forceTypeLeaf)
+                }
             }
         }
         tryRedirectImplicitLocalOrCrateRoot(segs, root, boundRawAlias, isSelfImport, forceTypeLeaf)?.let { return it }
@@ -2570,14 +2591,10 @@ private class UseItemImportEmitter(
     private val scopeBuilder get() = emitter.scopeBuilder
 
     private fun resolveStdlibModuleUse(segments: List<String>): String? {
-        if (segments.size != 2) return null
-        val root = segments[0].removePrefix("r#")
-        val module = segments[1].removePrefix("r#")
-        if (module !in setOf("env", "error", "fmt", "io")) return null
-        // These module names can also occur as function leaves elsewhere in the crate index.
         val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val alloc = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
         val std = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+        val root = segments.firstOrNull()?.removePrefix("r#") ?: return null
         val namespace =
             when (root) {
                 "core" -> core
@@ -2586,10 +2603,20 @@ private class UseItemImportEmitter(
                 "crate" -> emitter.currentNamespacePrefix()
                 else -> return null
             }
+        if (segments.size == 3 && segments[1].removePrefix("r#") == "sync" && segments[2].removePrefix("r#") == "atomic") {
+            return namespace?.takeIf { it == core || it == std }?.let { "$core.sync.atomic" }
+        }
+        if (segments.size != 2) return null
+        val module = segments[1].removePrefix("r#")
+        if (module !in setOf("env", "error", "fmt", "io", "result", "option", "sync")) return null
+        // These module names can also occur as function leaves elsewhere in the crate index.
         return when (module) {
             "env" -> namespace?.takeIf { it == std }?.let { "$it.env" }
             "io" -> namespace?.takeIf { it == std || it == alloc }?.let { "$it.io" }
             "error" -> namespace?.takeIf { it == std || it == core }?.let { "$it.error" }
+            "result" -> namespace?.takeIf { it == std || it == core }?.let { "$core.result" }
+            "option" -> namespace?.takeIf { it == std || it == core }?.let { "$core.option" }
+            "sync" -> namespace?.takeIf { it == std || it == core }?.let { "$it.sync" }
             else -> namespace?.takeIf { it == std || it == core || it == alloc }?.let { "$it.fmt" }
         }
     }

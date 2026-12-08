@@ -1023,6 +1023,7 @@ zeroArgSelfProducerMethods:
 externalOverridableStdlibTraits:
   - "Read Write BufRead Seek Clone Iterator DoubleEndedIterator ExactSizeIterator Extend"
   - "BitOr BitAnd BitXor Not Add Sub Mul Div Rem Neg Shl Shr PanicPayload"
+  - "AddAssign SubAssign MulAssign DivAssign RemAssign BitAndAssign BitOrAssign BitXorAssign ShlAssign ShrAssign"
   - "AsRef AsMut Borrow BorrowMut"
 
 coreOpsForwardRefTraits:

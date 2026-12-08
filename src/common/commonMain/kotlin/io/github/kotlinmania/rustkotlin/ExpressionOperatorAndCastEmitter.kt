@@ -205,6 +205,16 @@ private fun KotlinJ2KEmitter.classifyDerefPlaceKind(
     val renderedTy = inferExprRenderedType(expr, selfTypeName)
     return when {
         rawPointerPointeeType(renderedTy) != null -> DerefPlaceKind.RAW_POINTER
+        unwrapped is Expr.MethodCall &&
+            unwrapped.args.isEmpty() &&
+            unwrapped.method.cleanIdent() in setOf("as_ptr", "as_mut_ptr") &&
+            inferExprRenderedType(unwrapped.receiver, selfTypeName)
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.simpleKotlinTypeName() == "NonNull" &&
+            currentExpectedParseTargetType?.removeSuffix("?")?.trim()?.let(::resolveNumericKind) != null ->
+            DerefPlaceKind.RAW_POINTER
         mutableReferencePointeeType(renderedTy) != null -> DerefPlaceKind.MUTABLE_REFERENCE
         mutablePlaceValueType(renderedTy) != null -> DerefPlaceKind.MUTABLE_PLACE
         includeRefCellGuard && refCellGuardPointeeType(renderedTy) != null -> DerefPlaceKind.REF_CELL_GUARD
@@ -978,11 +988,26 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                         pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
                         pointeeLayout.endsWith(">()")
                     ) {
-                        val pointeeTy =
+                        var pointeeTy =
                             pointeeLayout
                                 .removePrefix("UnresolvedTypeLayout<")
                                 .removeSuffix(">()")
                                 .trim()
+                        if (pointeeTy in setOf("List<Any>", "List<Any?>")) {
+                            var castCursor: Expr = unwrapParenOrGroupExpr(inner)
+                            val outerCastPtr = (castCursor as? Expr.Cast)?.ty?.let(::unwrapSynType) as? SynType.Ptr
+                            val outerArr = outerCastPtr?.elem?.let(::unwrapSynType) as? SynType.Array
+                            if (outerArr != null && unwrapSynType(outerArr.elem) is SynType.Infer) {
+                                while (castCursor is Expr.Cast) {
+                                    castCursor = unwrapParenOrGroupExpr(castCursor.expr)
+                                }
+                                val srcTy = inferExprRenderedType(castCursor, selfTypeName)?.removeSuffix("?")?.trim()
+                                val srcElem = srcTy?.let { extractIndexedElementRenderedType(it, selfTypeName) }?.trim()
+                                if (!srcElem.isNullOrEmpty() && srcElem !in setOf("Any", "Any?", "*")) {
+                                    pointeeTy = "List<$srcElem>"
+                                }
+                            }
+                        }
                         if (pointeeTy.isNotEmpty() &&
                             pointeeTy !in setOf("*", "Any", "Any?", "Unit", "Nothing") &&
                             resolveNumericKind(pointeeTy) == null

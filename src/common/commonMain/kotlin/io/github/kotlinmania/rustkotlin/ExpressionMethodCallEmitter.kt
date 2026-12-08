@@ -1209,9 +1209,10 @@ private class MethodCallLoweringContext(
                                     emitter.currentExpectedParseTargetType = prevParseTarget
                                 }
                             }
+                        val methodRequiredTrait =
+                            methodSig?.let { emitter.resolveSignatureRequiredTraitForArg(it, argIdx, selfTypeName) }
                         val adapterCoercedArg =
-                            methodSig
-                                ?.let { emitter.resolveSignatureRequiredTraitForArg(it, argIdx, selfTypeName) }
+                            methodRequiredTrait
                                 ?.let { req -> emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, req, selfTypeName) }
                                 ?: renderedArg
                         val coercedArg =
@@ -1221,7 +1222,13 @@ private class MethodCallLoweringContext(
                                 recvOwnerSimple in RAW_PTR_OWNER_NAMES && isStdlibConstPtrMethodParam(rawMethod, null, argIdx) ->
                                     coerceMutPtrArgToConstPtr(adapterCoercedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
                                 sigSimpleTy != null ->
-                                    emitter.coerceExprViaDerefIfNeeded(argExpr, adapterCoercedArg, sigSimpleTy, selfTypeName)
+                                    emitter.coerceExprViaDerefIfNeeded(
+                                        argExpr,
+                                        adapterCoercedArg,
+                                        sigSimpleTy,
+                                        selfTypeName,
+                                        requiredTrait = methodRequiredTrait?.traitPath?.lastKotlinTypeName(),
+                                    )
                                 else -> adapterCoercedArg
                             }
                         val targetCollectionTy = sigSimpleTy ?: concreteParseTarget
@@ -3987,8 +3994,21 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
         val errExprText = if (ctx.rawMethod == "ok_or_else") emitter.unwrapZeroArgClosureText(arg0Rendered) else arg0Rendered
         val isEager = ctx.rawMethod == "ok_or" && !emitter.isSideEffectFreeExpr(arg0Expr)
         val res = emitter.sourceResultName()
-        val expectedRes = rustResultTypeArguments(emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType)
-        val rawOkTy = ctx.inferredRecvTy?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" }
+        val parseTargetRes = rustResultTypeArguments(emitter.currentExpectedParseTargetType)
+        val enclosingRes = rustResultTypeArguments(emitter.currentEnclosingReturnRenderedType)
+        val expectedRes = parseTargetRes ?: enclosingRes
+        val rawOkTy =
+            ctx.inferredRecvTy
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && it != "*" && it != "Nothing" && it != "Any?" }
+                ?: emitter.inferExprNumericKind(ctx.expr.receiver, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                ?: (emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.MethodCall)
+                    ?.takeIf { mc ->
+                        mc.method.cleanIdent() in setOf("checked_add", "checked_sub", "checked_mul", "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_neg", "checked_abs", "checked_pow")
+                    }?.let { mc ->
+                        emitter.inferExprNumericKind(mc.receiver, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                    }
         val okTy =
             when {
                 rawOkTy != null &&
@@ -3998,7 +4018,7 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     expectedRes.first.headKotlinTypePath().simpleKotlinTypeName() == rawOkTy.headKotlinTypePath().simpleKotlinTypeName() ->
                     expectedRes.first
                 rawOkTy != null -> rawOkTy
-                else -> expectedRes?.first
+                else -> parseTargetRes?.first ?: expectedRes?.first
             }
         val rawErrArg =
             if (ctx.rawMethod == "ok_or_else") {

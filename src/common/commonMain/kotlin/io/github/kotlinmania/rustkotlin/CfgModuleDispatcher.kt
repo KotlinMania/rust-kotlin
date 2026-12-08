@@ -37,12 +37,14 @@ internal data class CfgDispatcherFunction(
 internal data class CfgDispatcherTypeApi(
     val methods: List<CfgDispatcherMember> = emptyList(),
     val constants: List<ImplItem.Const> = emptyList(),
+    val superTraits: Set<String> = emptySet(),
 )
 
 internal data class CfgDispatcherMember(
     val method: ImplItem.Fn,
     val implGenerics: Generics,
     val isPublic: Boolean = method.vis is Visibility.Public,
+    val declaredOwner: String? = null,
 )
 
 internal data class CfgModuleTarget(
@@ -493,6 +495,13 @@ private class DispatcherTypeSources(
                     activeItems.filterIsInstance<Item.Impl>().filter { impl ->
                         (unwrapSynType(impl.selfType) as? SynType.Path)?.path?.lastCleanIdent() == type
                     }
+                val superTraits = linkedSetOf<String>()
+                for (impl in owners) {
+                    val traitLast = impl.traitPath?.path?.lastCleanIdent() ?: continue
+                    if (traitLast == "Read" || traitLast == "Write") {
+                        superTraits += traitLast
+                    }
+                }
                 val methods =
                     owners.flatMap { impl ->
                         val iteratorImpl = impl.usesStdlibIterator(activeItems)
@@ -505,7 +514,7 @@ private class DispatcherTypeSources(
                                     else -> return@mapNotNull null
                                 }
                             val method = member.copy(sig = signatureImports.qualify(member.sig, shadowed, qualifyImportedTypes = true))
-                            CfgDispatcherMember(method, impl.generics, isPublic)
+                            CfgDispatcherMember(method, impl.generics, isPublic, declaredOwner = type)
                         }
                     }
                 val constants =
@@ -519,7 +528,7 @@ private class DispatcherTypeSources(
                                 constant.copy(ty = signatureImports.qualifyType(constant.ty, shadowed))
                             }
                     }
-                return@withDispatcherProfile CfgDispatcherTypeApi(methods, constants)
+                return@withDispatcherProfile CfgDispatcherTypeApi(methods, constants, superTraits)
             }
             val typeAlias = activeItems.filterIsInstance<Item.ItemType>().firstOrNull { it.ident.cleanIdent() == type }
             val aliasedType = typeAlias?.let { signatureImports(path, activeItems).qualifyType(it.ty) } as? SynType.Path
@@ -606,6 +615,14 @@ private data class DispatcherMemberKey(
     val isPublic: Boolean,
 )
 
+private fun normalizeDispatcherTypeKeyText(raw: String, declaredOwner: String?): String {
+    var normalized = raw.replace(Regex("""\b(?:crate|self|super)\s*::\s*"""), "")
+    if (!declaredOwner.isNullOrEmpty()) {
+        normalized = normalized.replace(Regex("""\b${Regex.escape(declaredOwner)}\b"""), "Self")
+    }
+    return normalized
+}
+
 private fun CfgDispatcherMember.key(): DispatcherMemberKey =
     DispatcherMemberKey(
         name = method.sig.cleanFnName(),
@@ -614,11 +631,18 @@ private fun CfgDispatcherMember.key(): DispatcherMemberKey =
             method.sig.inputs
                 .filterIsInstance<FnArg.Typed>()
                 .map {
-                    it.patType.ty
-                        .toTokenStream()
-                        .toString()
+                    normalizeDispatcherTypeKeyText(
+                        it.patType.ty
+                            .toTokenStream()
+                            .toString(),
+                        declaredOwner,
+                    )
                 },
-        returnType = extractReturnSynType(method.sig.output)?.toTokenStream()?.toString(),
+        returnType =
+            extractReturnSynType(method.sig.output)
+                ?.toTokenStream()
+                ?.toString()
+                ?.let { normalizeDispatcherTypeKeyText(it, declaredOwner) },
         generics =
             method.sig.generics
                 .toTokenStream()
@@ -640,12 +664,17 @@ private fun matchingDispatcherTypeApis(platforms: List<CfgDispatcherTypeApi>): C
     val first = platforms.firstOrNull() ?: return CfgDispatcherTypeApi()
     fun ImplItem.Const.key() = Triple(ident.cleanIdent(), ty.toTokenStream().toString(), vis is Visibility.Public)
     val remainingConstants = platforms.drop(1).map { api -> api.constants.map { it.key() }.toSet() }
+    val commonSuperTraits =
+        first.superTraits.filterTo(linkedSetOf()) { trait ->
+            platforms.drop(1).all { trait in it.superTraits }
+        }
     return CfgDispatcherTypeApi(
         methods = matchingDispatcherMembers(platforms.map { it.methods }),
         constants =
             first.constants.distinctBy { it.key() }.filter { constant ->
                 remainingConstants.all { constant.key() in it }
             },
+        superTraits = commonSuperTraits,
     )
 }
 
@@ -789,9 +818,25 @@ internal fun KotlinJ2KEmitter.renderCfgModuleConstants(emission: CfgModuleEmissi
     }
 
 private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgDispatcherTypeApi): String {
-    if (api.methods.isEmpty() && api.constants.isEmpty()) return "public expect class $name"
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val superList =
+        api.superTraits.mapNotNull { trait ->
+            when (trait) {
+                "Read" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.read.Read")}<$name>"
+                "Write" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.write.Write")}<$name>"
+                else -> null
+            }
+        }
+    val superClause = if (superList.isEmpty()) "" else " : ${superList.joinToString(", ")}"
     val (instanceMembers, associatedMembers) = api.methods.partition { it.method.sig.hasSelfReceiver() }
-    val instance = renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
+    val diamondOverrides =
+        if ("Read" in api.superTraits && "Write" in api.superTraits && instanceMembers.none { it.method.sig.cleanFnName() == "by_ref" }) {
+            listOf("public override fun byRef(): $name")
+        } else {
+            emptyList()
+        }
+    if (api.methods.isEmpty() && api.constants.isEmpty() && diamondOverrides.isEmpty()) return "public expect class $name$superClause"
+    val instance = diamondOverrides + renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
     val associatedConstants =
         api.constants.map { constant ->
             val visibility = if (constant.vis is Visibility.Public) "public" else "internal"
@@ -799,7 +844,7 @@ private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgD
         }
     val associated = associatedConstants + renderDispatcherMemberSignatures(name, associatedMembers, isCompanionMember = true)
     return buildString {
-        appendLine("public expect class $name {")
+        appendLine("public expect class $name$superClause {")
         instance.forEach { appendLine("    $it") }
         if (associated.isNotEmpty()) {
             appendLine("    public companion object {")
@@ -818,19 +863,26 @@ private fun KotlinJ2KEmitter.renderDispatcherMemberSignatures(
     val signatures = linkedMapOf<String, Int>()
     return members.mapNotNull { member ->
         val method = member.method
-        withFunctionRenderScope(method.sig, owner, implGenerics = member.implGenerics) {
-            renderFunctionSignature(
-                sig = method.sig,
-                visPrefix = if (member.isPublic) "public " else "internal ",
-                openPrefix = "",
-                selfTypeName = owner,
-                ownerGenerics = null,
-                implGenerics = member.implGenerics,
-                scopeSignatures = signatures,
-                isInterfaceMethod = false,
-                isCompanionMember = isCompanionMember,
-                fnBlock = method.block,
-            )
+        val rendered =
+            withFunctionRenderScope(method.sig, owner, implGenerics = member.implGenerics) {
+                renderFunctionSignature(
+                    sig = method.sig,
+                    visPrefix = if (member.isPublic) "public " else "internal ",
+                    openPrefix = "",
+                    selfTypeName = owner,
+                    ownerGenerics = null,
+                    implGenerics = member.implGenerics,
+                    scopeSignatures = signatures,
+                    isInterfaceMethod = false,
+                    isCompanionMember = isCompanionMember,
+                    fnBlock = method.block,
+                )
+            }
+        val declaredOwnerKt = member.declaredOwner?.let(::rustTypeIdentToKotlin)
+        if (rendered != null && !declaredOwnerKt.isNullOrEmpty() && declaredOwnerKt != owner) {
+            rendered.replace(Regex("""\b${Regex.escape(declaredOwnerKt)}\b"""), owner)
+        } else {
+            rendered
         }
     }
 }
