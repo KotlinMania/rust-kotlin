@@ -4808,9 +4808,15 @@ internal fun KotlinJ2KEmitter.renderInlineStandaloneTraitSelfAdapter(
     val prevSubst = substitutedTypeParamTypes
     val prevStandaloneTrait = currentStandaloneImplTraitPath
     val prevStandaloneItem = currentStandaloneImplItem
+    val prevActiveTps = activeTypeParamNames
+    val prevAssocByOwner = currentAssocParamNameByOwner
+    val prevTraitAssocs = currentTraitAssocParamNames
     substitutedTypeParamTypes = prevSubst + traitParamSubst
     currentStandaloneImplTraitPath = null
     currentStandaloneImplItem = null
+    activeTypeParamNames = implTpNames.toSet()
+    currentAssocParamNameByOwner = emptyMap()
+    currentTraitAssocParamNames = emptySet()
     return try {
         val overrides = mutableListOf<String>()
         val dummySigs = linkedMapOf<String, Int>()
@@ -4870,6 +4876,9 @@ internal fun KotlinJ2KEmitter.renderInlineStandaloneTraitSelfAdapter(
         substitutedTypeParamTypes = prevSubst
         currentStandaloneImplTraitPath = prevStandaloneTrait
         currentStandaloneImplItem = prevStandaloneItem
+        activeTypeParamNames = prevActiveTps
+        currentAssocParamNameByOwner = prevAssocByOwner
+        currentTraitAssocParamNames = prevTraitAssocs
     }
 }
 

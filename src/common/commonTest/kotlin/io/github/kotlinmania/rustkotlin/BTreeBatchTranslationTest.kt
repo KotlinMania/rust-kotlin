@@ -6296,6 +6296,7 @@ class BTreeBatchTranslationTest {
 
         val collectKt = renderCore(4, "iter.traits.collect")
         assertContains(collectKt, "object : Extend<Pair<A, B>>")
+        assertContains(collectKt, "public override fun <IntoIter, T : IntoIterator<Pair<A, B>, IntoIter>> extend(iter1: T) where IntoIter : Iterator<Pair<A, B>> = this@extend.extend(iter1)")
         assertContains(collectKt, "this@extend.extendOne(item)")
 
         val takeKt = renderCore(8, "iter.adapters.take")

@@ -4328,16 +4328,30 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 } else {
                                     emptyList()
                                 }
+                            val innerParsed = innerArg?.asKotlinRenderedType()
+                            val innerHasPrimitiveTypeArg =
+                                innerParsed?.typeArgs.orEmpty().any { ta ->
+                                    val cleanTa = ta.trim().removeSuffix("?")
+                                    emitter.resolveNumericKind(cleanTa) != null || cleanTa in setOf("Boolean", "Char")
+                                }
                             val hasGenericIterImplForMethod =
                                 wrapperSimple != null &&
+                                    wrapperStruct != null &&
                                     emitter.file.items.any { itItem ->
                                         itItem is Item.Impl &&
                                             !itemHasDocOnlyCfg(itItem) &&
+                                            itItem.traitPath != null &&
                                             emitter.extractDirectOwnerTypeName(itItem.selfType, itItem.generics) == wrapperSimple &&
+                                            declaresExtraNonImplicitImplTraitBounds(
+                                                itItem,
+                                                wrapperStruct.generics,
+                                                emitter::isImplicitStdlibSupertraitPath,
+                                            ) &&
                                             itItem.items.any { m -> m is ImplItem.Fn && !implItemHasDocOnlyCfg(m) && m.sig.hasSelfReceiver() && m.sig.cleanFnName() == rawMethod }
                                     }
                             if (wrapperSimple != null &&
                                 innerSimple != null &&
+                                !innerHasPrimitiveTypeArg &&
                                 iterFieldNames.size == 1 &&
                                 hasGenericIterImplForMethod &&
                                 emitter.resolveConditionalTraitAdapterMethod(innerSimple, "Iterator") == "asIterator"

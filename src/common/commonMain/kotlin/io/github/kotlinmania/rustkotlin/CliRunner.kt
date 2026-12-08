@@ -2056,6 +2056,7 @@ private fun executeTranslate(
                 crateTraitResultMethods = crateMetadata.traitResultMethods,
                 crateSelfParameterizedTraits = crateMetadata.selfParameterizedTraits,
                 crateTraitSupertraits = crateMetadata.traitSupertraits,
+                crateOverriddenTraitMethods = crateMetadata.overriddenTraitMethods,
                 crateTraitAstRegistryKey = crateMetadata.traitAstRegistryKey,
                 crateFnConstParamNames = crateMetadata.fnConstParamNames,
                 crateFnConstArrayParamBindings = crateMetadata.fnConstArrayParamBindings,
