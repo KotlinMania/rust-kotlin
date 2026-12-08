@@ -1265,13 +1265,24 @@ private class MethodCallLoweringContext(
                             if (!emitter.hasCrateDeclaredTrait("Iterator")) {
                                 val resolvedSigForIter =
                                     methodSig
-                                        ?: recvOwnerSimple?.let {
-                                            CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, it, rawMethod)?.first
+                                        ?: recvOwnerSimple?.let { ownerName ->
+                                            val scopedOwners = emitter.scopedAbiKeysForRenderedType(ownerName) + ownerName
+                                            scopedOwners.firstNotNullOfOrNull { scopedKey ->
+                                                CrateFnAstRegistry.lookupMethod(emitter.headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)?.first
+                                            }
                                         }
+                                val effectiveSigParamTy =
+                                    sigSimpleTy
+                                        ?: resolvedSigForIter
+                                            ?.inputs
+                                            ?.toList()
+                                            ?.filterIsInstance<FnArg.Typed>()
+                                            ?.getOrNull(argIdx)
+                                            ?.let { emitter.renderType(it.patType.ty, selfTypeName).trim() }
                                 val paramTraits =
-                                    if (sigSimpleTy != null && resolvedSigForIter != null) {
+                                    if (effectiveSigParamTy != null && resolvedSigForIter != null) {
                                         emitter
-                                            .collectBoundsForNamedGenericParam(resolvedSigForIter.generics, sigSimpleTy, recvOwnerSimple ?: selfTypeName)
+                                            .collectBoundsForNamedGenericParam(resolvedSigForIter.generics, effectiveSigParamTy, recvOwnerSimple ?: selfTypeName)
                                             .filterIsInstance<TypeParamBound.Trait>()
                                             .map { it.path.lastKotlinTypeName() }
                                             .toSet()
@@ -2574,6 +2585,27 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                     return "(rustDerefPtr<$ptrListPointee>(${ctx.recvAtom}))[$idxExpr]"
                 }
             }
+            val isVecUncheckedRecv =
+                recvListTy != null &&
+                    recvListTy.asKotlinRenderedType()?.simpleName == "Vec" &&
+                    "Vec" !in emitter.inspector.declaredTypeNames
+            if (isVecUncheckedRecv && arg0Unwrapped is Expr.Range) {
+                val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                val endStr = arg0Unwrapped.end?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
+                val isClosed = arg0Unwrapped.limits is io.github.kotlinmania.syn.RangeLimits.Closed
+                return when {
+                    startStr == null && endStr == null -> "${ctx.recvAtom}.asSlice()"
+                    startStr != null && endStr == null -> "${ctx.recvAtom}.asSlice().subList($startStr, ${ctx.recvAtom}.len())"
+                    startStr == null && endStr != null -> {
+                        val endExpr = if (isClosed) "($endStr) + 1" else endStr
+                        "${ctx.recvAtom}.asSlice().subList(0, $endExpr)"
+                    }
+                    else -> {
+                        val endExpr = if (isClosed) "($endStr) + 1" else endStr
+                        "${ctx.recvAtom}.asSlice().subList($startStr, $endExpr)"
+                    }
+                }
+            }
             if (recvListTy != null && (recvListTy.startsWith("List<") || recvListTy.startsWith("MutableList<"))) {
                 if (arg0Unwrapped is Expr.Range) {
                     val startStr = arg0Unwrapped.start?.let { emitter.renderExpr(it, ctx.indent, ctx.selfTypeName) }
@@ -3248,6 +3280,46 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             val ktMethod = if (rawMethod == "ends_with") "endsWith" else "startsWith"
             return "${ctx.recvAtom}.asStr().$ktMethod(${args[0]})"
         }
+        if (rawMethod == "is" && args.isEmpty() && ctx.expr.turbofish != null &&
+            "Any" !in emitter.inspector.declaredTraitsByName &&
+            "Error" !in emitter.inspector.declaredTraitsByName
+        ) {
+            val targetSyn =
+                ctx.expr.turbofish!!
+                    .args
+                    .toList()
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .singleOrNull()
+                    ?.type
+            val recvClean = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val recvIsTypeCheckable =
+                recvClean == null ||
+                    recvClean.endsWith(".core.error.Error") ||
+                    recvClean.simpleKotlinTypeName() in setOf("Any", "RustAny", "Error")
+            if (targetSyn != null && recvIsTypeCheckable) {
+                val targetKt = emitter.renderType(targetSyn, ctx.selfTypeName).trim()
+                return "(${ctx.recvAtom} is $targetKt)"
+            }
+        }
+        if (rawMethod == "downcast" && args.isEmpty() && ctx.expr.turbofish != null) {
+            val targetSyn =
+                ctx.expr.turbofish!!
+                    .args
+                    .toList()
+                    .filterIsInstance<GenericArgument.TypeArg>()
+                    .singleOrNull()
+                    ?.type
+            val recvClean = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+            val recvIsCoreError =
+                recvClean != null &&
+                    (recvClean.endsWith(".core.error.Error") || (recvClean == "Error" && "Error" !in emitter.inspector.declaredTypeNames))
+            if (targetSyn != null && recvIsCoreError) {
+                val targetKt = emitter.renderType(targetSyn, ctx.selfTypeName).trim()
+                val resName = emitter.sourceResultName()
+                val dcTmp = "downcastVal${emitter.closureLabelCounter++}"
+                return "run { val $dcTmp = $receiver; if ($dcTmp is $targetKt) $resName.Ok<$targetKt, $recvClean>($dcTmp) else $resName.Err<$targetKt, $recvClean>($dcTmp) }"
+            }
+        }
         if (noTypeArgs &&
             rawMethod in setOf("read", "read_exact", "read_buf", "read_buf_exact", "read_to_end", "read_to_string", "consume") &&
             ctx.inferredRecvTy?.removeSuffix("?")?.trim() == "List<UByte>" &&
@@ -3289,6 +3361,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                         emitter.overloadableExtensionImports += "import $fq"
                     }
                 }
+                val initTmp = "mutSliceInit${emitter.closureLabelCounter++}"
                 val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
                 val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
                 val callArgs = args.joinToString(", ")
@@ -3296,7 +3369,7 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                 return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
                     "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$ktMethod($callArgs); $cleanRecv = $boxTmp.value; $resTmp }"
                 } else {
-                    "run { val $boxTmp = object { var value: List<UByte> = $receiver }; $boxTmp::value.$ktMethod($callArgs) }"
+                    "run { val $initTmp = $receiver; val $boxTmp = object { var value: List<UByte> = $initTmp }; $boxTmp::value.$ktMethod($callArgs) }"
                 }
             }
         }
@@ -4876,6 +4949,9 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 emitter.hasCrossFileDirectReceiverMethod(targetOwner, method, rawMethod) ||
                                 emitter.hasCrossFileDirectReceiverMethod(targetSimple, method, rawMethod) ||
                                 (resolvedTargetSimple != targetSimple && emitter.hasCrossFileDirectReceiverMethod(resolvedTargetSimple, method, rawMethod)) ||
+                                "$targetSimple.$method" in emitter.headerContext.externalCrateFnParamSimpleTypes ||
+                                (resolvedTargetSimple != targetSimple && "$resolvedTargetSimple.$method" in emitter.headerContext.externalCrateFnParamSimpleTypes) ||
+                                (inferredRecvOwnerSimple == "Box" && "Box" !in emitter.inspector.declaredTypeNames && rawMethod !in setOf("deref", "deref_mut", "clone", "drop")) ||
                                 (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
                         for (implItem in sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>()) {

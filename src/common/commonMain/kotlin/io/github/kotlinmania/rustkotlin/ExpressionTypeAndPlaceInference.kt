@@ -1035,6 +1035,7 @@ private class ExprTypeInferenceEngine(
             mutableReferencePointeeType(baseReferenceTy)
                 ?: mutablePlaceValueType(baseReferenceTy)
                 ?: refCellGuardPointeeType(baseReferenceTy)
+                ?: emitter.stdlibDerefGuardTargetType(baseReferenceTy)
                 ?: baseReferenceTy
         val baseTy =
             (emitter.rustManuallyDropPayload(baseCarrier) ?: baseCarrier)
@@ -1256,6 +1257,49 @@ private class ExprTypeInferenceEngine(
                 val method = rawSegs.last()
                 val resolvedOwner = if (owner == "Self") selfTypeName?.simpleKotlinTypeName() else owner
                 when {
+                    resolvedOwner == "DropGuard" && method == "new" && expr.args.size == 2 && "DropGuard" !in inspector.declaredTypeNames -> {
+                        val innerTy =
+                            emitter
+                                .inferExprRenderedType(expr.args.toList()[0], selfTypeName)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?: "*"
+                        return "DropGuard<$innerTy, *>"
+                    }
+                    resolvedOwner == "Box" && method in setOf("from_raw", "from_non_null") && "Box" !in inspector.declaredTypeNames -> {
+                        val penultExplicit =
+                            fnPath
+                                ?.path
+                                ?.segments
+                                ?.toList()
+                                ?.let { segs -> segs.getOrNull(segs.lastIndex - 1) }
+                                ?.let { seg ->
+                                    (seg.arguments as? PathArguments.AngleBracketed)
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.firstOrNull()
+                                        ?.type
+                                        ?.let { emitter.renderType(it, selfTypeName).trim() }
+                                }
+                        val lastExplicit =
+                            fnPath
+                                ?.path
+                                ?.segments
+                                ?.last()
+                                ?.let { seg ->
+                                    (seg.arguments as? PathArguments.AngleBracketed)
+                                        ?.args
+                                        ?.toList()
+                                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                                        ?.firstOrNull()
+                                        ?.type
+                                        ?.let { emitter.renderType(it, selfTypeName).trim() }
+                                }
+                        val elemTy = penultExplicit ?: lastExplicit
+                        if (!elemTy.isNullOrEmpty() && elemTy != "*") return "Box<$elemTy, Global>"
+                    }
                     resolvedOwner == "MaybeUninit" && method in setOf("uninit", "zeroed", "new") -> {
                         val elemTy =
                             if (method == "new" && expr.args.size == 1) {
@@ -3769,7 +3813,29 @@ internal val STR_PRIMITIVE_PARSE_METHODS: Map<String, String>
     get() = activeRules().map("strPrimitiveParseMethods")
 
 internal val STDLIB_SINGLE_ARG_DEREF_GUARDS =
-    setOf("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Ref", "RefMut", "AssertUnwindSafe")
+    setOf("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Ref", "RefMut", "AssertUnwindSafe", "DropGuard", "Box")
+
+internal fun KotlinJ2KEmitter.isStdlibDerefGuardRenderedType(rendered: String?): Boolean {
+    val parsed = rendered?.removeSuffix("?")?.trim()?.asKotlinRenderedType() ?: return false
+    val name = parsed.simpleName
+    if (name !in STDLIB_SINGLE_ARG_DEREF_GUARDS) return false
+    if (name in inspector.declaredTypeNames) return false
+    if (activeLocalBlockItems.any { it is Item.Struct && rustTypeIdentToKotlin(it.ident.cleanIdent()) == name }) return false
+    return when (name) {
+        "DropGuard" -> parsed.typeArgs.size == 2
+        "Box" -> parsed.typeArgs.isNotEmpty()
+        else -> parsed.typeArgs.size == 1
+    }
+}
+
+internal fun KotlinJ2KEmitter.stdlibDerefGuardTargetType(rendered: String?): String? {
+    if (!isStdlibDerefGuardRenderedType(rendered)) return null
+    val parsed = rendered?.removeSuffix("?")?.trim()?.asKotlinRenderedType() ?: return null
+    return parsed.typeArgs
+        .firstOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() && it != "*" }
+}
 
 internal fun refCellGuardPointeeType(type: String?): String? =
     type.asKotlinRenderedType()?.singleArgOf("Ref", "RefMut")
@@ -4911,12 +4977,7 @@ internal fun KotlinJ2KEmitter.resolveDirectDerefTarget(curTy: String): String? {
         if (ownerSimple == "IoSliceMut" && ownerSimple !in inspector.declaredTypeNames) {
             return "MutableList<UByte>"
         }
-        if (ownerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
-            ownerSimple !in inspector.declaredTypeNames &&
-            parsed.typeArgs.size == 1
-        ) {
-            return parsed.typeArgs[0].trim().takeIf { it.isNotEmpty() && it != "*" }
-        }
+        stdlibDerefGuardTargetType(parsed.nonNullText)?.let { return it }
         return null
     }
     if (crateSpec.targetRenderedType.isEmpty()) return null

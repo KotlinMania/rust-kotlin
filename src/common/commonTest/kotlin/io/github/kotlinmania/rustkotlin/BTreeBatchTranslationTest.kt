@@ -8927,4 +8927,241 @@ class BTreeBatchTranslationTest {
         assertContains(genericKt, "mutableListOf(IoSlice.new(front), IoSlice.new(back))")
         assertContains(genericKt, "MaybeUninit.uninit(PrimitiveLayouts.U8)")
     }
+
+    @Test
+    fun `wave55 clears Splice Drain ambiguity, DropGuard, Cursor mutSliceInit, Read DropGuard deref, and Error Box lowering`() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val extCoreKt =
+            """
+            package $coreNs.io.cursor
+            public open class Cursor<T>(public var inner: T, public var pos: ULong) {
+                public open fun position(): ULong = this.pos
+                public open fun setPosition(pos: ULong) { this.pos = pos }
+            }
+            public fun Cursor<List<UByte>>.split(): Pair<List<UByte>, List<UByte>> = Pair(emptyList(), emptyList())
+            """.trimIndent()
+        val extCoreErrorKt =
+            """
+            package $coreNs.io.error
+            public open class Custom {
+                public open fun intoRaw(): io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull = error("stub")
+            }
+            public open class CustomOwner {
+                public open fun intoRaw(): io.github.kotlinmania.rustlang.core.ptr.nonnull.NonNull = error("stub")
+            }
+            public open class Error {
+                public open fun getRef(): io.github.kotlinmania.rustlang.core.error.Error? = null
+                public open fun intoCustomOwner(): io.github.kotlinmania.rustlang.core.result.Result<CustomOwner, Error> = error("stub")
+            }
+            """.trimIndent()
+        val extPkgMap = linkedMapOf<String, LinkedHashSet<String>>()
+        val extRetTypes = linkedMapOf<String, String>()
+        val extParamTypes = linkedMapOf<String, List<String>>()
+        val extClassTps = linkedMapOf<String, List<String>>()
+        for (ktSrc in listOf(extCoreKt, extCoreErrorKt)) {
+            ExternalKotlinSymbolWalker(
+                sourceText = ktSrc,
+                expectedCrateNs = coreNs,
+                pkgMapBySym = extPkgMap,
+                twoFieldResultFns = linkedSetOf(),
+                nullableReturnFns = linkedSetOf(),
+                fnConstParams = linkedMapOf(),
+                tupleStructArity = linkedMapOf(),
+                enumVariantTypeArity = linkedMapOf(),
+                unitEnumVariants = linkedSetOf(),
+                companionExtensionPackages = linkedMapOf(),
+                fnReturnTypes = extRetTypes,
+                fnParamSimpleTypes = extParamTypes,
+                traitConstTypes = linkedMapOf(),
+                classTypeParams = extClassTps,
+            ).scan()
+        }
+
+        // 1. core/mem/drop_guard.rs
+        val dropGuardSrc =
+            """
+            use core::mem::ManuallyDrop;
+            pub struct DropGuard<T, F>
+            where
+                F: FnOnce(T),
+            {
+                pub inner: ManuallyDrop<T>,
+                f: ManuallyDrop<F>,
+            }
+            impl<T, F> DropGuard<T, F>
+            where
+                F: FnOnce(T),
+            {
+                pub fn new(inner: T, f: F) -> Self {
+                    Self { inner: ManuallyDrop::new(inner), f: ManuallyDrop::new(f) }
+                }
+                pub fn dismiss(guard: Self) -> T {
+                    let mut guard = ManuallyDrop::new(guard);
+                    unsafe { ManuallyDrop::take(&mut guard.inner) }
+                }
+            }
+            """.trimIndent()
+        val dropGuardKt =
+            renderSingleKotlinFile(
+                dropGuardSrc,
+                FileHeaderContext(
+                    packageName = "$coreNs.mem.dropguard",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(dropGuardKt, "): DropGuard<T, F> where F : (T) -> Unit = DropGuard<T, F>(")
+        assertContains(dropGuardKt, "public fun <T> dismiss(guard: DropGuard<T, (T) -> Unit>): T")
+
+        // 2. alloc: cross-file ambiguous Drain + Splice, Cursor mutSliceInit, Read DropGuard, Error Box/downcast
+        val vecDrainSrc = "pub struct Drain<'a, T>(&'a mut T);\n"
+        val vdDrainSrc =
+            """
+            pub struct Drain<'a, T, A>(&'a mut T, core::marker::PhantomData<A>);
+            impl<'a, T, A> Drain<'a, T, A> {
+                pub fn fill<I: Iterator<Item = T>>(&mut self, iter: &mut I) -> bool {
+                    let _ = iter.next();
+                    true
+                }
+            }
+            """.trimIndent()
+        val vdSpliceSrc =
+            """
+            use super::drain::Drain;
+            use crate::vec::Vec;
+            pub struct Splice<'a, I: Iterator, A = crate::alloc::Global> {
+                pub drain: Drain<'a, I::Item, A>,
+                pub replace_with: I,
+            }
+            impl<I: Iterator, A> Splice<'_, I, A> {
+                pub fn finish(&mut self) {
+                    let mut collected = self.replace_with.by_ref().collect::<Vec<I::Item>>().into_iter();
+                    let _ = self.drain.fill(&mut collected);
+                }
+            }
+            """.trimIndent()
+        val readSrc =
+            """
+            use core::io::Result;
+            use core::mem::DropGuard;
+            use crate::vec::Vec;
+            pub trait Read {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize>;
+            }
+            impl Read for &[u8] {
+                fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+                    *self = &self[0..];
+                    Ok(0)
+                }
+            }
+            pub fn append_vec(mut buf: Vec<u8>, f: impl FnOnce(&mut Vec<u8>) -> Result<usize>) -> Result<usize> {
+                let len_original = buf.len();
+                let mut g = DropGuard::new((len_original, &mut buf), |(len, buf)| unsafe {
+                    buf.set_len(len);
+                });
+                let ret = f(g.1);
+                let _appended = unsafe { g.1.get_unchecked(g.0..) };
+                g.0 = g.1.len();
+                ret
+            }
+            """.trimIndent()
+        val cursorSrc =
+            """
+            use core::io::{Cursor, Result};
+            use crate::io::read::Read;
+            impl<T> Read for Cursor<T> where T: AsRef<[u8]> {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                    let n = Read::read(&mut Cursor::split(self).1, buf)?;
+                    self.set_position(self.position() + n as u64);
+                    Ok(n)
+                }
+            }
+            """.trimIndent()
+        val errorSrc =
+            """
+            use core::error;
+            use core::io::{Custom, CustomOwner, Error, ErrorKind};
+            use core::result;
+            use crate::boxed::Box;
+            impl Error {
+                pub fn into_inner(self) -> Option<Box<dyn error::Error + Send + Sync>> {
+                    let custom_owner = self.into_custom_owner().ok()?;
+                    let ptr = custom_owner.into_raw().as_ptr();
+                    let custom = unsafe { Box::<Custom>::from_raw(ptr) };
+                    let ptr = custom.into_raw().as_ptr();
+                    Some(unsafe { Box::from_raw(ptr) })
+                }
+                pub fn downcast<E>(self) -> result::Result<E, Self>
+                where
+                    E: error::Error + Send + Sync + 'static,
+                {
+                    if let Some(e) = self.get_ref() && e.is::<E>() {
+                        if let Some(b) = self.into_inner() && let Ok(err) = b.downcast::<E>() {
+                            Ok(*err)
+                        } else {
+                            unsafe { core::hint::unreachable_unchecked() }
+                        }
+                    } else {
+                        Err(self)
+                    }
+                }
+            }
+            fn make_owner(error: Box<dyn error::Error + Send + Sync>, custom: Custom) {
+                let _e = Box::into_non_null(error);
+                let _c = Box::into_non_null(Box::new(custom));
+            }
+            """.trimIndent()
+        val allocMeta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "alloc.rs" to "pub struct Global;",
+                    "vec/drain.rs" to vecDrainSrc,
+                    "collections/vec_deque/drain.rs" to vdDrainSrc,
+                    "collections/vec_deque/splice.rs" to vdSpliceSrc,
+                    "io/read.rs" to readSrc,
+                    "io/cursor.rs" to cursorSrc,
+                    "io/error.rs" to errorSrc,
+                ),
+                splitModuleRoots = true,
+            )
+        fun mkCtx(subpkg: String): FileHeaderContext =
+            FileHeaderContext(
+                packageName = "$allocNs.$subpkg",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = allocNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+                externalCrateSymbolPackages = mapOf("core" to extPkgMap.mapValues { it.value.toList() }),
+                externalCrateFnReturnTypes = extRetTypes,
+                externalCrateFnParamSimpleTypes = extParamTypes,
+                externalCrateClassTypeParams = extClassTps,
+            ).withCrateMetadata(allocMeta)
+
+        val spliceKt = renderSingleKotlinFile(vdSpliceSrc, mkCtx("collections.vecdeque.splice")).text
+        assertContains(spliceKt, "object : Iterator<Item>")
+
+        val cursorKt = renderSingleKotlinFile(cursorSrc, mkCtx("io.cursor")).text
+        assertContains(cursorKt, "val mutSliceInit0 = (")
+        assertContains(cursorKt, "var value: List<UByte> = mutSliceInit0")
+        assertFalse("var value: List<UByte> = (this.split().second)" in cursorKt, cursorKt)
+
+        val readKt = renderSingleKotlinFile(readSrc, mkCtx("io.read")).text
+        assertContains(readKt, "(g).deref().second")
+        assertContains(readKt, ".asSlice().subList((g).deref().first,")
+        assertContains(readKt, "g.inner = ManuallyDrop.new(g.deref().copy(first =")
+
+        val errorKt = renderSingleKotlinFile(errorSrc, mkCtx("io.error")).text
+        assertContains(errorKt, "custom.deref().intoRaw().asPtr()")
+        assertContains(errorKt, "Box.fromRaw<io.github.kotlinmania.rustlang.core.error.Error>(ptr1).deref()")
+        assertContains(errorKt, "public inline fun <reified E> Error.downcast()")
+        assertContains(errorKt, "(e is E)")
+        assertContains(errorKt, "if (downcastVal")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(error))")
+        assertContains(errorKt, "Box.intoNonNull(Box.new(custom))")
+    }
 }

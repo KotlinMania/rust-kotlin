@@ -350,15 +350,8 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                         ?.asKotlinRenderedType()
                         ?.simpleName == "Box" &&
                         "Box" !in inspector.declaredTypeNames -> "($base).derefMut()"
-                    baseRenderedTy
-                        ?.removeSuffix("?")
-                        ?.trim()
-                        ?.headKotlinTypePath()
-                        ?.let {
-                            it in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
-                                it !in inspector.declaredTypeNames &&
-                                !(it == "AssertUnwindSafe" && expr.member is Member.Unnamed)
-                        } == true ->
+                    isStdlibDerefGuardRenderedType(baseRenderedTy) &&
+                        !(baseRenderedTy?.removeSuffix("?")?.trim()?.headKotlinTypePath() == "AssertUnwindSafe" && expr.member is Member.Unnamed) ->
                         "($base).deref()"
                     baseRenderedTy?.endsWith("?") == true && !base.endsWith("!!") ->
                         markNonNullChecked(expr.base, base, wrapNonAtomic = true)
@@ -997,7 +990,12 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
         return tupleFieldPropertyName(index, arity)
     }
     val baseRenderedType = inferExprRenderedType(baseExpr, selfTypeName)
-    val baseTy = (rustManuallyDropPayload(baseRenderedType) ?: baseRenderedType).asKotlinRenderedType()?.simpleName
+    val derefGuardInner =
+        stdlibDerefGuardTargetType(baseRenderedType)?.takeIf { inner ->
+            baseRenderedType?.asKotlinRenderedType()?.simpleName in setOf("DropGuard", "Box") &&
+                inner.asKotlinRenderedType()?.simpleName in setOf("Pair", "Triple")
+        }
+    val baseTy = (rustManuallyDropPayload(baseRenderedType) ?: derefGuardInner ?: baseRenderedType).asKotlinRenderedType()?.simpleName
     val effectiveBaseTy =
         baseTy?.let { bt ->
             inspector.typeAliasTargets[bt]

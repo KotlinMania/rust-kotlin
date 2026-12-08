@@ -1681,6 +1681,65 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             return "$baseAtom.set($normIdx, $rightVal)"
         }
     }
+    val targetLeftField =
+        if (!isDerefAssign) {
+            (unwrapParenOrGroupExpr(targetLeftExpr) as? Expr.Field)?.takeIf { it.member is Member.Unnamed }
+        } else {
+            null
+        }
+    if (targetLeftField != null) {
+        val fieldIdx = (targetLeftField.member as Member.Unnamed).index.index.toInt()
+        val baseTy = inferExprRenderedType(targetLeftField.base, selfTypeName)?.removeSuffix("?")?.trim()
+        val baseParsed = baseTy?.asKotlinRenderedType()
+        val isDropGuardTuple =
+            baseParsed?.simpleName == "DropGuard" &&
+                isStdlibDerefGuardRenderedType(baseTy)
+        val tupleTy =
+            if (isDropGuardTuple) {
+                baseParsed.typeArgs[0]
+                    .removeSuffix("?")
+                    .trim()
+                    .asKotlinRenderedType()
+            } else {
+                baseParsed
+            }
+        val tupleProp =
+            when {
+                tupleTy?.simpleName == "Pair" && fieldIdx in 0..1 -> if (fieldIdx == 0) "first" else "second"
+                tupleTy?.simpleName == "Triple" && fieldIdx in 0..2 ->
+                    when (fieldIdx) {
+                        0 -> "first"
+                        1 -> "second"
+                        else -> "third"
+                    }
+                else -> null
+            }
+        if (tupleProp != null) {
+            val elemExpected = tupleTy?.typeArgs?.getOrNull(fieldIdx)?.trim()
+            val elemKind = elemExpected?.removeSuffix("?")?.let(this::resolveNumericKind)
+            val prevTarget = currentExpectedParseTargetType
+            currentExpectedParseTargetType = elemExpected
+            val renderedRhs =
+                try {
+                    if (elemKind != null) {
+                        renderTypedNumericInitializer(expr.right, elemKind, indent, selfTypeName)
+                    } else {
+                        renderExpr(expr.right, indent, selfTypeName)
+                    }
+                } finally {
+                    currentExpectedParseTargetType = prevTarget
+                }
+            val renderedBase = renderExpr(targetLeftField.base, indent, selfTypeName)
+            val baseAtom = atomicRecvExpr(targetLeftField.base, renderedBase)
+            return if (isDropGuardTuple) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.manuallydrop.ManuallyDrop")
+                "$baseAtom.inner = ManuallyDrop.new($baseAtom.deref().copy($tupleProp = $renderedRhs))"
+            } else {
+                "$renderedBase = $baseAtom.copy($tupleProp = $renderedRhs)"
+            }
+        }
+    }
     val left = renderExpr(targetLeftExpr, indent, selfTypeName)
     val leftTargetTy = currentTypedLocals[left] ?: inferExprRenderedType(targetLeftExpr, selfTypeName)
     val isMutRefDeref =

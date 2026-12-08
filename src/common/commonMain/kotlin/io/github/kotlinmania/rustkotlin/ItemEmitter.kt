@@ -1405,6 +1405,7 @@ private fun KotlinJ2KEmitter.populateSwiftSafeCtorAndDataMethods(
     selfTypeWithGenerics: String,
     wouldHaveBeenDataClass: Boolean,
     indent: String,
+    whereClause: String = "",
 ) {
     ctorParams.clear()
     for (spec in specs) {
@@ -1422,7 +1423,7 @@ private fun KotlinJ2KEmitter.populateSwiftSafeCtorAndDataMethods(
         val defaultCtorArgs = specs.joinToString(",\n") { "$indent        ${it.ctorParamKey} = ${it.defaultExpr}" }
         extraMembersOut += "$indent    public constructor() : this(\n$defaultCtorArgs,\n$indent    )"
     }
-    extraCompanionMembersOut += renderSwiftSafeCompanionInvoke(typeParams, selfTypeWithGenerics, specs, "$indent    ")
+    extraCompanionMembersOut += renderSwiftSafeCompanionInvoke(typeParams, selfTypeWithGenerics, specs, "$indent    ", whereClause = whereClause)
     if (wouldHaveBeenDataClass) {
         extraMembersOut.addAll(
             buildSwiftSafeSyntheticDataMethods(
@@ -1464,6 +1465,7 @@ internal fun renderSwiftSafeCompanionInvoke(
     selfTypeWithGenerics: String,
     specs: List<SwiftSafeFieldSpec>,
     memberIndent: String,
+    whereClause: String = "",
 ): String {
     val fnTypeParams = if (typeParams.isNotEmpty()) "$typeParams " else ""
     val invokeParams =
@@ -1472,7 +1474,7 @@ internal fun renderSwiftSafeCompanionInvoke(
             "$memberIndent        ${spec.name}: ${spec.renderedType}$defPart"
         }
     val ctorArgs = specs.joinToString(",\n") { "$memberIndent        ${it.ctorParamKey} = ${it.name}" }
-    return "$memberIndent    public operator fun ${fnTypeParams}invoke(\n$invokeParams,\n$memberIndent    ): $selfTypeWithGenerics = $selfTypeWithGenerics(\n$ctorArgs,\n$memberIndent    )"
+    return "$memberIndent    public operator fun ${fnTypeParams}invoke(\n$invokeParams,\n$memberIndent    ): $selfTypeWithGenerics$whereClause = $selfTypeWithGenerics(\n$ctorArgs,\n$memberIndent    )"
 }
 
 /**
@@ -1688,6 +1690,7 @@ private class StructDeclarationEmitter(
                     selfTypeWithGenerics = selfTypeWithGenerics,
                     wouldHaveBeenDataClass = wouldHaveBeenDataClass,
                     indent = indent,
+                    whereClause = whereClause,
                 )
             }
 

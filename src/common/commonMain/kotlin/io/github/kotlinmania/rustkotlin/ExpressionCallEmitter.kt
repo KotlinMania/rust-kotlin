@@ -547,6 +547,44 @@ internal class CallLoweringContext(
                 return "List(${renderedArgList[1]}) { $valAtom.clone() }"
             }
         }
+        if ((
+                plainCalleeBase in setOf("Box.intoNonNull", "Box.intoRaw", "Box.leak") ||
+                    plainCalleeBase.endsWith(".Box.intoNonNull") ||
+                    plainCalleeBase.endsWith(".Box.intoRaw") ||
+                    plainCalleeBase.endsWith(".Box.leak")
+            ) &&
+            nonUnitArgs.size == 1 &&
+            renderedArgList.size == 1 &&
+            "Box" !in emitter.inspector.declaredTypeNames
+        ) {
+            val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            val arg0IsBox = arg0Ty?.asKotlinRenderedType()?.simpleName == "Box"
+            if (!arg0IsBox) {
+                val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.Box")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.boxed.new")
+                val boxNewArg = "Box.new(${renderedArgList[0]})"
+                return "$plainCalleeBase$turbofishSuffix($boxNewArg)"
+            }
+        }
+        if ((plainCalleeBase == "Box.fromRaw" || plainCalleeBase.endsWith(".Box.fromRaw")) &&
+            nonUnitArgs.size == 1 &&
+            renderedArgList.size == 1 &&
+            turbofishSuffix.isEmpty() &&
+            "Box" !in emitter.inspector.declaredTypeNames
+        ) {
+            val expectedTarget =
+                (savedParseTarget ?: emitter.currentEnclosingReturnRenderedType.takeIf { !emitter.inLocalInitializerPosition && emitter.callArgumentNestingDepth == 0 })
+                    ?.removeSuffix("?")
+                    ?.trim()
+            val targetIsNonBox =
+                !expectedTarget.isNullOrEmpty() &&
+                    expectedTarget !in setOf("Unit", "Any", "Any?", "*", "Nothing") &&
+                    expectedTarget.asKotlinRenderedType()?.simpleName !in setOf("Box", "Result", "RustResult", "Option")
+            if (targetIsNonBox) {
+                return "$plainCalleeBase<$expectedTarget>($fullArgs).deref()"
+            }
+        }
         if ((plainCalleeBase == "Vec.fromIter" || plainCalleeBase.endsWith(".Vec.fromIter")) &&
             nonUnitArgs.size == 1 &&
             renderedArgList.size == 1 &&
@@ -3019,13 +3057,14 @@ internal class CallLoweringContext(
                             emitter.overloadableExtensionImports += "import $fq"
                         }
                     }
+                    val initTmp = "mutSliceInit${emitter.closureLabelCounter++}"
                     val boxTmp = "mutSliceRef${emitter.closureLabelCounter++}"
                     val resTmp = "mutSliceRes${emitter.closureLabelCounter++}"
                     val cleanRecv = recvAtom.trim()
                     return if (KotlinTokenWalker(cleanRecv).isSingleSimpleIdentifierOrThis() && cleanRecv != "this") {
                         "run { val $boxTmp = object { var value: List<UByte> = $cleanRecv }; val $resTmp = $boxTmp::value.$effectiveMethodPart($restArgs); $cleanRecv = $boxTmp.value; $resTmp }"
                     } else {
-                        "run { val $boxTmp = object { var value: List<UByte> = $recvAtom }; $boxTmp::value.$effectiveMethodPart($restArgs) }"
+                        "run { val $initTmp = $recvAtom; val $boxTmp = object { var value: List<UByte> = $initTmp }; $boxTmp::value.$effectiveMethodPart($restArgs) }"
                     }
                 }
             }

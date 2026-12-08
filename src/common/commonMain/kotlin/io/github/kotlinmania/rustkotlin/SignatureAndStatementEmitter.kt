@@ -5652,6 +5652,19 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         } else {
             null
         }
+    val effectiveSelfTypeNameForSig =
+        if (selfTypeName != null && substitutedTypeParamTypes.isNotEmpty()) {
+            KotlinTokenWalker(selfTypeName).tokens.joinToString("") { tok ->
+                if (tok is KotlinLexToken.Ident) {
+                    substitutedTypeParamTypes[tok.rawText] ?: tok.rawText
+                } else {
+                    tok.rawText
+                }
+            }
+        } else {
+            selfTypeName
+        }
+    val pTypeHelperSelf = effectiveSelfTypeNameForSig
     var hasReceiver = false
     var paramIdx = 0
     for (arg in inputs) {
@@ -5691,7 +5704,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 }
                 val pType =
                     try {
-                        renderType(arg.patType.ty, selfTypeName)
+                        renderType(arg.patType.ty, pTypeHelperSelf)
                     } finally {
                         currentSamNameHint = prevHint
                         inExternAbiSignature = prevExternAbi
@@ -6593,7 +6606,10 @@ internal fun KotlinJ2KEmitter.collectBodyReifiedTypeParams(
 
         override fun visitExprMethodCall(e: Expr.MethodCall) {
             val rawMethod = e.method.toString().removePrefix("r#")
-            if (rawMethod == "trait_info_of" || (rawMethod == "is" && isAnyOrTypeIdDecl)) {
+            if (rawMethod == "trait_info_of" ||
+                (rawMethod == "is" && e.args.isEmpty() && e.turbofish != null) ||
+                (rawMethod in setOf("downcast", "downcast_ref", "downcast_mut") && e.args.isEmpty() && e.turbofish != null)
+            ) {
                 collectTypeArgParam(e.turbofish)
             }
             super.visitExprMethodCall(e)
