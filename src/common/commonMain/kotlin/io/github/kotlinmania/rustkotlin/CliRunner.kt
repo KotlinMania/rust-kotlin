@@ -2057,7 +2057,11 @@ private fun executeTranslate(
             } else {
                 metadata.symbolSubpackages.toMutableMap().apply {
                     for ((subpkg, _, name) in dispatcherExports) {
-                        put(name, (get(name).orEmpty() + subpkg).distinct())
+                        val filtered =
+                            get(name)
+                                .orEmpty()
+                                .filterNot { it == subpkg || (subpkg.isNotEmpty() && it.startsWith("$subpkg.")) }
+                        put(name, listOf(subpkg) + filtered)
                     }
                 }
             }

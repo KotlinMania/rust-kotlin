@@ -828,6 +828,7 @@ private class MethodCallLoweringContext(
                     ?.filterIsInstance<TraitItem.Fn>()
                     ?.firstOrNull { !traitItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == rawMethod }
                     ?.sig
+                ?: emitter.sameFileUniqueMethodSignature(rawMethod, allMethodArgs.size)
         val methodTypedInputs: List<FnArg.Typed>? =
             methodSig
                 ?.inputs
@@ -875,7 +876,9 @@ private class MethodCallLoweringContext(
                     emitter.renderType(input.patType.ty, selfTypeName).trim()
                 }
             } else {
-                null
+                methodTypedInputs?.map { input ->
+                    emitter.renderType(input.patType.ty, selfTypeName).trim()
+                }
             }
         val methodParamSimpleTypes: List<String>? =
             if (rawMethodParamSimpleTypes != null && methodTypedInputs != null && rawMethodParamSimpleTypes.size == methodTypedInputs.size) {

@@ -424,10 +424,37 @@ private class DispatcherTypeSources(
             .singleOrNull()
     }
 
+    private fun resolveModulePath(
+        path: List<String>,
+        visited: Set<List<String>> = emptySet(),
+    ): List<String> {
+        if (path.isEmpty() || path in visited) return path
+        if (path in inlineModules) return path
+        if (modules.getOrPut(path) { loadModule(path) } != null) return path
+        if (path.size < 2) return path
+        val nextVisited = visited + setOf(path)
+        val parentPath = resolveModulePath(path.dropLast(1), nextVisited)
+        val parentItems = rawActiveItems(parentPath)
+        val leafName = path.last()
+        for ((reexportMod, targetName) in reexportTargets(parentItems, parentPath, leafName)) {
+            val candidate = reexportMod + targetName
+            if (candidate in visited) continue
+            val resolved = resolveModulePath(candidate, nextVisited)
+            if (resolved in inlineModules || modules.getOrPut(resolved) { loadModule(resolved) } != null) {
+                return resolved
+            }
+        }
+        return path
+    }
+
+    private fun rawActiveItems(path: List<String>): List<Item> {
+        val items = inlineModules[path] ?: modules.getOrPut(path) { loadModule(path) }?.items.orEmpty()
+        return items.filterNot(::itemHasDocOnlyCfg)
+    }
+
     private fun activeItems(path: List<String>): List<Item> =
         withDispatcherProfile(profile, path) {
-            val items = inlineModules[path] ?: modules.getOrPut(path) { loadModule(path) }?.items.orEmpty()
-            items.filterNot(::itemHasDocOnlyCfg)
+            rawActiveItems(resolveModulePath(path))
         }
 
     private fun signatureImports(path: List<String>, items: List<Item>): SignatureUseAliases =
@@ -818,12 +845,12 @@ internal fun KotlinJ2KEmitter.renderCfgModuleConstants(emission: CfgModuleEmissi
     }
 
 private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgDispatcherTypeApi): String {
-    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
     val superList =
         api.superTraits.mapNotNull { trait ->
             when (trait) {
-                "Read" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.read.Read")}<$name>"
-                "Write" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.write.Write")}<$name>"
+                "Read" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.read.Read")}<$name>"
+                "Write" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.write.Write")}<$name>"
                 else -> null
             }
         }

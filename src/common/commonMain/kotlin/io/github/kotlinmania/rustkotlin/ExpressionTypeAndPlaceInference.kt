@@ -3911,7 +3911,20 @@ internal val STR_PRIMITIVE_PARSE_METHODS: Map<String, String>
     get() = activeRules().map("strPrimitiveParseMethods")
 
 internal val STDLIB_SINGLE_ARG_DEREF_GUARDS =
-    setOf("MutexGuard", "RwLockReadGuard", "RwLockWriteGuard", "Ref", "RefMut", "AssertUnwindSafe", "DropGuard", "Box")
+    setOf(
+        "MutexGuard",
+        "ReentrantLockGuard",
+        "MappedMutexGuard",
+        "RwLockReadGuard",
+        "RwLockWriteGuard",
+        "MappedRwLockReadGuard",
+        "MappedRwLockWriteGuard",
+        "Ref",
+        "RefMut",
+        "AssertUnwindSafe",
+        "DropGuard",
+        "Box",
+    )
 
 internal fun KotlinJ2KEmitter.isStdlibDerefGuardRenderedType(rendered: String?): Boolean {
     val parsed = rendered?.removeSuffix("?")?.trim()?.asKotlinRenderedType() ?: return false
@@ -4306,6 +4319,26 @@ internal fun KotlinJ2KEmitter.getMethodLookupIndex(): EmitterMethodLookupIndex {
     } finally {
         buildingMethodLookupIndex = false
     }
+}
+
+internal fun KotlinJ2KEmitter.sameFileUniqueMethodSignature(
+    rawMethod: String,
+    arity: Int,
+): Signature? {
+    var matched: Signature? = null
+    for (item in file.items) {
+        if (item !is Item.Impl || itemHasDocOnlyCfg(item)) continue
+        for (implItem in item.items) {
+            if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem)) continue
+            val sig = implItem.sig
+            if (!sig.hasSelfReceiver() || sig.cleanFnName() != rawMethod) continue
+            val typedCount = sig.inputs.toList().count { it is FnArg.Typed }
+            if (typedCount != arity) continue
+            if (matched != null) return null
+            matched = sig
+        }
+    }
+    return matched
 }
 
 internal fun KotlinJ2KEmitter.resolveMethodSignatureForOwner(

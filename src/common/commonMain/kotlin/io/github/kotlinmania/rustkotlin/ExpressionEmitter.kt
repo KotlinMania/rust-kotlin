@@ -166,6 +166,26 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
         (targetTy ?: currentEnclosingReturnRenderedType.takeIf { callArgumentNestingDepth == 0 }?.removeSuffix("?")?.trim())
             ?.startsWith("MutableList<") == true
     return if (elems != null) {
+        val listTarget =
+            when {
+                isMutableList && elemKind == NumericKind.U8 -> "MutableList<UByte>"
+                !isMutableList && elemKind == NumericKind.U8 -> "List<UByte>"
+                isMutableList && elemKind == NumericKind.I8 -> "MutableList<Byte>"
+                !isMutableList && elemKind == NumericKind.I8 -> "List<Byte>"
+                else -> null
+            }
+        if (listTarget != null) {
+            tryRenderCompactByteTableInit(elems, listTarget, indent)?.let {
+                currentExpectedParseTargetType = prevParseTarget
+                return it
+            }
+        }
+        if (elemParseTarget != null) {
+            tryRenderCompact2DByteTableInit(elems, isMutableList, elemParseTarget, indent)?.let {
+                currentExpectedParseTargetType = prevParseTarget
+                return it
+            }
+        }
         val elemWantsMutableList = elemParseTarget?.startsWith("MutableList<") == true
         val renderedElems =
             try {
@@ -1400,6 +1420,121 @@ private fun synTypeReferencesIdentOutsideErased(
     return found
 }
 
+private fun KotlinJ2KEmitter.extractCompactByteHex(
+    elems: List<Expr>,
+    isSigned: Boolean,
+    isUnsigned: Boolean,
+): String? {
+    val hexChars = "0123456789abcdef"
+    val hexBuf = StringBuilder(elems.size * 2)
+    for (elem in elems) {
+        val u = unwrapParenOrGroupExpr(elem)
+        val byteVal: Int =
+            when {
+                u is Expr.Lit && u.lit is Lit.Byte -> (u.lit as Lit.Byte).value.value().toInt() and 0xFF
+                u is Expr.Lit && u.lit is Lit.Int -> {
+                    val v = (u.lit as Lit.Int).value.base10Digits().toIntOrNull() ?: return null
+                    if (isUnsigned && v in 0..255) {
+                        v
+                    } else if (isSigned && v in -128..127) {
+                        v and 0xFF
+                    } else {
+                        return null
+                    }
+                }
+                isSigned && u is Expr.Unary && u.op is UnOp.Neg -> {
+                    val innerLit = unwrapParenOrGroupExpr(u.expr) as? Expr.Lit ?: return null
+                    val intLit = innerLit.lit as? Lit.Int ?: return null
+                    val v = -(intLit.value.base10Digits().toIntOrNull() ?: return null)
+                    if (v in -128..127) v and 0xFF else return null
+                }
+                else -> return null
+            }
+        hexBuf.append(hexChars[(byteVal ushr 4) and 0xF])
+        hexBuf.append(hexChars[byteVal and 0xF])
+    }
+    return hexBuf.toString()
+}
+
+private fun compactByteCtorAndConv(targetContainer: String): Pair<String, String>? =
+    when (targetContainer) {
+        "UByteArray" -> "UByteArray" to "toUByte"
+        "ByteArray" -> "ByteArray" to "toByte"
+        "List<UByte>" -> "List" to "toUByte"
+        "MutableList<UByte>" -> "MutableList" to "toUByte"
+        "List<Byte>" -> "List" to "toByte"
+        "MutableList<Byte>" -> "MutableList" to "toByte"
+        else -> null
+    }
+
+private fun KotlinJ2KEmitter.tryRenderCompactByteTableInit(
+    elems: List<Expr>,
+    targetContainer: String,
+    indent: String,
+): String? {
+    if (elems.size < 128) return null
+    val ctorAndConv = compactByteCtorAndConv(targetContainer) ?: return null
+    val isSigned = ctorAndConv.second == "toByte"
+    val hexAll = extractCompactByteHex(elems, isSigned = isSigned, isUnsigned = !isSigned) ?: return null
+    val chunks = hexAll.chunked(128)
+    val hexVar = "hex${closureLabelCounter++}"
+    val innerIndent = "$indent    "
+    val chunkIndent = "$indent        "
+    return buildString {
+        appendLine("run {")
+        appendLine("${innerIndent}val $hexVar =")
+        appendLine("${chunkIndent}arrayOf(")
+        for (chunk in chunks) {
+            appendLine("$chunkIndent    \"$chunk\",")
+        }
+        appendLine("$chunkIndent).joinToString(\"\")")
+        appendLine(
+            "${innerIndent}${ctorAndConv.first}($hexVar.length / 2) { i -> (($hexVar[i * 2].digitToInt(16) shl 4) or $hexVar[i * 2 + 1].digitToInt(16)).${ctorAndConv.second}() }",
+        )
+        append("$indent}")
+    }
+}
+
+private fun KotlinJ2KEmitter.tryRenderCompact2DByteTableInit(
+    rows: List<Expr>,
+    isMutableOuter: Boolean,
+    innerContainer: String,
+    indent: String,
+): String? {
+    if (rows.isEmpty()) return null
+    val ctorAndConv = compactByteCtorAndConv(innerContainer) ?: return null
+    val isSigned = ctorAndConv.second == "toByte"
+    var totalBytes = 0
+    val rowHexes = ArrayList<String>(rows.size)
+    for (rowExpr in rows) {
+        val rowArr = unwrapParenOrGroupExpr(rowExpr) as? Expr.Array ?: return null
+        val rowElems = rowArr.elems.toList()
+        if (rowElems.size > 16384) return null
+        totalBytes += rowElems.size
+        rowHexes += extractCompactByteHex(rowElems, isSigned = isSigned, isUnsigned = !isSigned) ?: return null
+    }
+    if (totalBytes < 128) return null
+    val rowIndent = "$indent    "
+    val mutSuffix = if (isMutableOuter) ".toMutableList()" else ""
+    return buildString {
+        appendLine("arrayOf(")
+        for (hex in rowHexes) {
+            if (hex.length <= 128) {
+                appendLine("$rowIndent\"$hex\",")
+            } else {
+                appendLine("${rowIndent}arrayOf(")
+                for (chunk in hex.chunked(128)) {
+                    appendLine("$rowIndent    \"$chunk\",")
+                }
+                appendLine("$rowIndent).joinToString(\"\"),")
+            }
+        }
+        append(
+            "$indent).map { h -> ${ctorAndConv.first}(h.length / 2) { i -> ((h[i * 2].digitToInt(16) shl 4) or h[i * 2 + 1].digitToInt(16)).${ctorAndConv.second}() } }$mutSuffix",
+        )
+    }
+}
+
 internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
     initExpr: Expr,
     arrayType: String,
@@ -1409,6 +1544,7 @@ internal fun KotlinJ2KEmitter.renderStructPrimitiveArrayFieldInit(
     val elemKind = primitiveArrayElementNumericKind(arrayType)
     return when (initExpr) {
         is Expr.Array -> {
+            tryRenderCompactByteTableInit(initExpr.elems.toList(), arrayType, indent)?.let { return it }
             val fnName =
                 if (arrayType in PRIMITIVE_ARRAY_TYPES) {
                     "${arrayType.removeSuffix("Array").lowercase()}ArrayOf"

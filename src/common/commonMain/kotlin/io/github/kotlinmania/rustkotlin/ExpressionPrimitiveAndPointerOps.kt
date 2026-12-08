@@ -719,12 +719,8 @@ internal fun KotlinJ2KEmitter.renderUnOpDerefPointerPunning(
                 if (headerContext.packageName == pkg && currentEnclosingFunctionName == "toNeBytes") {
                     return null
                 }
-                if (headerContext.packageName != pkg) {
-                    CoreIntrinsicLowering.registerCoreImport(this, "$pkg.toNeBytes")
-                }
                 val rval = renderExpr(srcInner, indent, selfTypeName)
-                val atom = if (isAtomicPostfixReceiver(srcInner, rval)) rval else "($rval)"
-                return "$atom.toNeBytes()"
+                return renderIntToBytesMethodCall(rval, srcInner, srcKind, "to_ne_bytes", selfTypeName)
             }
         }
         return null

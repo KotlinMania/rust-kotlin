@@ -5740,6 +5740,8 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                     if (rawArgPath.path.firstKotlinTypeName() in currentIntoSubstitutedTypeParams) {
                         currentIntoSubstitutedParams = currentIntoSubstitutedParams + pName
                     }
+                } else if (rawArgType is SynType.ImplTrait && extractImplIntoTargetSynType(rawArgType) != null) {
+                    currentIntoSubstitutedParams = currentIntoSubstitutedParams + pName
                 }
                 if (pType in intoIterBoundedTypeParams || pType.startsWith("Iterable<")) currentIterableLocals = currentIterableLocals + pName
                 if (pType.endsWith("?")) currentNullableLocals = currentNullableLocals + pName

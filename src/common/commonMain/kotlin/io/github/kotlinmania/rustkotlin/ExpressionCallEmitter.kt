@@ -4265,6 +4265,7 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     val concreteRecv = recvOwnerSimple?.takeIf { it.isNotEmpty() && it !in activeTypeParamNames && it != "Any" }
     val resolvedConcreteRecv = concreteRecv?.let(::resolveTypeAliasOwnerName)
     val matchingSubpkgs = linkedSetOf<String>()
+    val unfilteredSubpkgs = linkedSetOf<String>()
     for ((extKey, subpkgs) in headerContext.crateCompanionExtensionSubpackages) {
         if (!extKey.endsWith(suffix)) continue
         if (extKey !in headerContext.crateInstanceMethodKeys) continue
@@ -4281,22 +4282,28 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
         ) {
             return
         }
+        val isKnownOwner =
+            extOwner.isEmpty() ||
+                hasCrateDeclaredTrait(extOwner) ||
+                extOwner in inspector.declaredTypeNames ||
+                extOwner in importedSimpleNameToPkg ||
+                extOwner in headerContext.crateSymbolSubpackages ||
+                extOwner in KOTLIN_COLLECTION_INTERFACES ||
+                extOwner in COMPANION_CAPABLE_VALUE_TYPES
+        if (isKnownOwner) {
+            unfilteredSubpkgs.addAll(subpkgs)
+        }
         if (extOwner.isNotEmpty() && !hasCrateDeclaredTrait(extOwner)) {
             if (concreteRecv != null) {
                 if (extOwner != concreteRecv && extOwner != resolvedConcreteRecv) continue
-            } else if (extOwner !in inspector.declaredTypeNames &&
-                extOwner !in importedSimpleNameToPkg &&
-                extOwner !in headerContext.crateSymbolSubpackages &&
-                extOwner !in KOTLIN_COLLECTION_INTERFACES &&
-                extOwner !in COMPANION_CAPABLE_VALUE_TYPES
-            ) {
+            } else if (!isKnownOwner) {
                 continue
             }
         }
         matchingSubpkgs.addAll(subpkgs)
         if (matchingSubpkgs.size > 1) return
     }
-    val targetSubpkg = matchingSubpkgs.singleOrNull() ?: return
+    val targetSubpkg = matchingSubpkgs.singleOrNull() ?: unfilteredSubpkgs.takeIf { matchingSubpkgs.isEmpty() }?.singleOrNull() ?: return
     if (targetSubpkg == curSub) return
     if (methodPart in setOf("asArray", "asMutArray") && targetSubpkg in setOf("ptr.constptr", "ptr.mutptr")) return
     val fq = if (targetSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$targetSubpkg.$methodPart"

@@ -1181,17 +1181,21 @@ private class AssocTypeMentionVisitor(
 private fun synTypeMentionsAssoc(ty: SynType, rawAssocName: String): Boolean =
     AssocTypeMentionVisitor(rawAssocName).also { it.visitType(ty) }.mentioned
 
-private val COVARIANT_STD_ASSOC_WRAPPERS = setOf("Option", "Result", "Vec", "Box", "Rc", "Arc", "Cow")
+private val COVARIANT_STD_ASSOC_WRAPPERS = setOf("Option", "Vec", "Box", "Rc", "Arc", "Cow")
 
-private fun synTypeAllowsOutPosition(ty: SynType, rawAssocName: String): Boolean {
+private fun synTypeAllowsOutPosition(
+    ty: SynType,
+    rawAssocName: String,
+    allowCovariantResult: Boolean,
+): Boolean {
     if (!synTypeMentionsAssoc(ty, rawAssocName)) return true
     return when (ty) {
-        is SynType.Group -> synTypeAllowsOutPosition(ty.elem, rawAssocName)
-        is SynType.Paren -> synTypeAllowsOutPosition(ty.elem, rawAssocName)
-        is SynType.Reference -> ty.mutability == null && synTypeAllowsOutPosition(ty.elem, rawAssocName)
+        is SynType.Group -> synTypeAllowsOutPosition(ty.elem, rawAssocName, allowCovariantResult)
+        is SynType.Paren -> synTypeAllowsOutPosition(ty.elem, rawAssocName, allowCovariantResult)
+        is SynType.Reference -> ty.mutability == null && synTypeAllowsOutPosition(ty.elem, rawAssocName, allowCovariantResult)
         is SynType.Tuple -> {
             val elems = ty.elems.toList()
-            elems.size <= 3 && elems.all { synTypeAllowsOutPosition(it, rawAssocName) }
+            elems.size <= 3 && elems.all { synTypeAllowsOutPosition(it, rawAssocName, allowCovariantResult) }
         }
         is SynType.FnPtr -> false
         is SynType.Path -> {
@@ -1201,11 +1205,17 @@ private fun synTypeAllowsOutPosition(ty: SynType, rawAssocName: String): Boolean
             }
             if (ty.qself != null) return false
             val lastSeg = segs.lastOrNull() ?: return false
-            if (lastSeg.ident.toString().removePrefix("r#") !in COVARIANT_STD_ASSOC_WRAPPERS) return false
+            val lastIdent = lastSeg.ident.toString().removePrefix("r#")
             val args = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+            val isCovariantKotlinResult =
+                allowCovariantResult &&
+                    lastIdent == "Result" &&
+                    segs.size == 1 &&
+                    args.count { it is GenericArgument.TypeArg } == 1
+            if (lastIdent !in COVARIANT_STD_ASSOC_WRAPPERS && !isCovariantKotlinResult) return false
             args.all { ga ->
                 when (ga) {
-                    is GenericArgument.TypeArg -> synTypeAllowsOutPosition(ga.type, rawAssocName)
+                    is GenericArgument.TypeArg -> synTypeAllowsOutPosition(ga.type, rawAssocName, allowCovariantResult)
                     is GenericArgument.LifetimeArg -> true
                     else -> false
                 }
@@ -1215,7 +1225,11 @@ private fun synTypeAllowsOutPosition(ty: SynType, rawAssocName: String): Boolean
     }
 }
 
-private fun isAssocTypeCovariantInTrait(item: Item.Trait, rawAssocName: String): Boolean {
+private fun isAssocTypeCovariantInTrait(
+    item: Item.Trait,
+    rawAssocName: String,
+    allowCovariantResult: Boolean,
+): Boolean {
     val checkVisitor = AssocTypeMentionVisitor(rawAssocName)
     for (bound in item.supertraits.toList()) checkVisitor.visitTypeParamBound(bound)
     item.generics.whereClause?.let(checkVisitor::visitWhereClause)
@@ -1231,7 +1245,7 @@ private fun isAssocTypeCovariantInTrait(item: Item.Trait, rawAssocName: String):
                     if (checkVisitor.mentioned) return false
                 }
             }
-            is TraitItem.Const -> if (!synTypeAllowsOutPosition(tItem.ty, rawAssocName)) return false
+            is TraitItem.Const -> if (!synTypeAllowsOutPosition(tItem.ty, rawAssocName, allowCovariantResult)) return false
             is TraitItem.Fn -> {
                 val fnInputs = tItem.sig.inputs.toList()
                 if (fnInputs.any { it is FnArg.Typed && synTypeMentionsAssoc(it.patType.ty, rawAssocName) }) {
@@ -1241,7 +1255,7 @@ private fun isAssocTypeCovariantInTrait(item: Item.Trait, rawAssocName: String):
                 fnWhere?.let(checkVisitor::visitWhereClause)
                 if (checkVisitor.mentioned) return false
                 val retTy = extractReturnSynType(tItem.sig.output)
-                if (retTy != null && !synTypeAllowsOutPosition(retTy, rawAssocName)) return false
+                if (retTy != null && !synTypeAllowsOutPosition(retTy, rawAssocName, allowCovariantResult)) return false
             }
             else -> {}
         }
@@ -2676,8 +2690,12 @@ private fun KotlinJ2KEmitter.isTraitAssocCovariantWithSupertraits(
     assocKt: String,
     rawAssoc: String?,
 ): Boolean {
-    if (rawAssoc != null) return isAssocTypeCovariantInTrait(item, rawAssoc)
-    if (!isAssocTypeCovariantInTrait(item, assocKt)) return false
+    val allowCovariantResult =
+        "Result" !in importedSimpleNameToPkg &&
+            "Result" !in inspector.declaredTypeNames &&
+            "Result" !in headerContext.crateSymbolSubpackages
+    if (rawAssoc != null) return isAssocTypeCovariantInTrait(item, rawAssoc, allowCovariantResult)
+    if (!isAssocTypeCovariantInTrait(item, assocKt, allowCovariantResult)) return false
     val supertraitList = item.supertraits.toList()
     val inheritedFromAny =
         supertraitList.any { bound ->
@@ -2691,7 +2709,7 @@ private fun KotlinJ2KEmitter.isTraitAssocCovariantWithSupertraits(
         val superKt = path.lastKotlinTypeName().orEmpty()
         if (assocKt !in lookupTraitDefaultlessAssocTypes(superKt, path)) return@all true
         val superDecl = lookupDeclaredTraitAst(superKt, path) ?: return@all false
-        isAssocTypeCovariantInTrait(superDecl, assocKt)
+        isAssocTypeCovariantInTrait(superDecl, assocKt, allowCovariantResult)
     }
 }
 

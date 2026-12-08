@@ -1011,6 +1011,7 @@ internal open class RustModulePathResolver(
             "BufReader" -> "$allocNs.io.buffered.bufreader.BufReader"
             "BufWriter" -> "$allocNs.io.buffered.bufwriter.BufWriter"
             "LineWriter" -> "$allocNs.io.buffered.linewriter.LineWriter"
+            "copy" -> "$allocNs.io.copy.copy"
             else -> null
         }
     }

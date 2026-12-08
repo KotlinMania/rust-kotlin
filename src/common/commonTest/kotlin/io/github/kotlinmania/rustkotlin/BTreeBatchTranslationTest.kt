@@ -10139,4 +10139,218 @@ class BTreeBatchTranslationTest {
         assertContains(btreeStdKt, "public override fun byRef(): Stream = this")
         assertContains(btreeStdKt, "(PrimitiveLayouts.U16).readNative((this.lpwstr.asPtr()).rawAddress)")
     }
+
+    @Test
+    fun wave59CompactByteTablesAndStdRemainingFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. Large byte array (>= 128 bytes) lowers to chunked hex decoding (prevents Chrome WasmGC init crash & ktlint O(N^2) hang)
+        val bigHexElems = (0 until 140).joinToString(", ") { "0x${(it and 0xFF).toString(16).padStart(2, '0')}" }
+        val bigTableSrc =
+            """
+            pub static LEAF: [u8; 140] = [$bigHexElems];
+            pub const LOOKUP: &[u8] = &[$bigHexElems];
+            """.trimIndent()
+        val bigTableKt =
+            renderSingleKotlinFile(
+                bigTableSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodeident.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodeident",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(bigTableKt, ".joinToString(\"\")")
+        assertContains(bigTableKt, "UByteArray(")
+        assertContains(bigTableKt, "List(")
+        assertFalse("ubyteArrayOf(" in bigTableKt, bigTableKt)
+        assertTrue(bigTableKt.lines().all { it.length <= 220 }, "Expected wrapped compact lines:\n$bigTableKt")
+
+        // 2. ToSocketAddrs<Iter> returning Result<Self::Iter, Error> must NOT mark Iter as `out` (Result is invariant)
+        //    + ReentrantLockGuard<RefCell<...>> derefs cleanly
+        //    + io::copy resolves to alloc.io.copy.copy
+        val stdSrc =
+            """
+            use crate::io::{self, Error, Result as IoResult};
+            use crate::cell::RefCell;
+            use crate::sync::ReentrantLockGuard;
+            pub trait ToSocketAddrs {
+                type Iter;
+                fn to_socket_addrs(&self) -> IoResult<Self::Iter>;
+            }
+            pub fn read_guard(g: &ReentrantLockGuard<'_, RefCell<usize>>) -> usize {
+                *g.borrow()
+            }
+            pub fn copy_streams<R, W>(r: &mut R, w: &mut W) -> io::Result<u64> {
+                io::copy(r, w)
+            }
+            """.trimIndent()
+        val stdKt =
+            renderSingleKotlinFile(
+                stdSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.net.socketaddr",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(stdKt, "public interface ToSocketAddrs<Iter>")
+        assertFalse("ToSocketAddrs<out Iter>" in stdKt, stdKt)
+        assertContains(stdKt, "import io.github.kotlinmania.rustlang.alloc.io.copy.copy")
+        assertContains(stdKt, "copy(r, w)")
+
+        // 3. 2D byte tables (e.g. unicode-width Align64<[[u8; 32]; 6]>) emit compact hex arrayOf(...).map { ... }
+        val row32 = (0 until 32).joinToString(", ") { "0x${(it and 0xFF).toString(16).padStart(2, '0')}" }
+        val rows6 = (0 until 6).joinToString(", ") { "[$row32]" }
+        val table2dSrc =
+            """
+            pub struct Align32<T>(pub T);
+            pub static LEAVES: Align32<[[u8; 32]; 6]> = Align32([$rows6]);
+            """.trimIndent()
+        val table2dKt =
+            renderSingleKotlinFile(
+                table2dSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodewidth.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodewidth",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(table2dKt, "arrayOf(")
+        assertContains(table2dKt, ").map { h -> UByteArray(")
+        assertFalse("ubyteArrayOf(" in table2dKt, table2dKt)
+
+        // 4. log-kotlin: Some(MaybeStaticStr::Static(s)) smart-casts matchVal without redundant `as` cast
+        val logSrc =
+            """
+            pub enum MaybeStaticStr {
+                Static(&'static str),
+                Str(&'static str),
+            }
+            pub struct Record {
+                module_path: Option<MaybeStaticStr>,
+            }
+            impl Record {
+                pub fn module_path_static(&self) -> Option<&'static str> {
+                    match self.module_path {
+                        Some(MaybeStaticStr::Static(s)) => Some(s),
+                        _ => None,
+                    }
+                }
+            }
+            """.trimIndent()
+        val logKt =
+            renderSingleKotlinFile(
+                logSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.log",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.log",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(logKt, "is MaybeStaticStr.Static ->")
+        assertContains(logKt, "val (s) = matchVal")
+        assertFalse("matchVal as MaybeStaticStr.Static" in logKt, logKt)
+
+        // 5. anstyle-kotlin: `impl Into<Color>` lowers to `Color` with `.into()` elided + `f.alternate()` -> `false`
+        val anstyleSrc =
+            """
+            use core::fmt;
+            pub struct Color(pub u8);
+            pub struct Style { pub bg: Option<Color> }
+            impl Style {
+                pub fn bg_color(mut self, c: Option<Color>) -> Self { self.bg = c; self }
+                pub fn fmt_it(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    if f.alternate() { Ok(()) } else { Ok(()) }
+                }
+            }
+            impl Color {
+                pub fn on(self, background: impl Into<Color>) -> Style {
+                    Style { bg: None }.bg_color(Some(background.into()))
+                }
+            }
+            """.trimIndent()
+        val anstyleKt =
+            renderSingleKotlinFile(
+                anstyleSrc,
+                FileHeaderContext(
+                    packageName = "ai.solace.tui.anstyle",
+                    projectGroup = "ai.solace.tui",
+                    projectNamespace = "ai.solace.tui.anstyle",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(anstyleKt, "public open fun on(background: Color): Style")
+        assertFalse("background.into()" in anstyleKt, anstyleKt)
+        assertContains(anstyleKt, "if (false)")
+        assertFalse("f.alternate()" in anstyleKt, anstyleKt)
+
+        // 6. btree-kotlin: same-file unique method signature infers Iterator<Int> for Range even when receiver type is uninferred
+        val btreeNodeSrc =
+            """
+            pub struct NodeRef;
+            pub struct PairNode(pub NodeRef, pub NodeRef);
+            impl NodeRef {
+                pub fn correct_childrens_parent_links<R: core::iter::Iterator<Item = usize>>(&mut self, _range: R) {}
+            }
+            pub fn fix_pair(p: PairNode, start: usize, end: usize) {
+                let (mut left, mut right) = (p.0, p.1);
+                left.correct_childrens_parent_links(start..end);
+                right.correct_childrens_parent_links(0..end);
+            }
+            """.trimIndent()
+        val btreeNodeKt =
+            renderSingleKotlinFile(
+                btreeNodeSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.btree.node",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.btree",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(btreeNodeKt, "(start until end).iterator()")
+        assertContains(btreeNodeKt, "(0 until end).iterator()")
+
+        // 7. byteorder-kotlin: `*((&n.to_be()) as *const u16 as *const [u8; 2])` lowers to inline bytes, NOT unresolved core.num.toNeBytes
+        val byteorderSrc =
+            """
+            pub fn u16_ne_bytes(n: u16) -> [u8; 2] {
+                unsafe { *(&n.to_be() as *const u16 as *const [u8; 2]) }
+            }
+            """.trimIndent()
+        val byteorderKt =
+            renderSingleKotlinFile(
+                byteorderSrc,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.byteorder",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.byteorder",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(byteorderKt, "ubyteArrayOf(")
+        assertFalse("core.num.toNeBytes" in byteorderKt, byteorderKt)
+        assertFalse(".toNeBytes()" in byteorderKt, byteorderKt)
+    }
 }

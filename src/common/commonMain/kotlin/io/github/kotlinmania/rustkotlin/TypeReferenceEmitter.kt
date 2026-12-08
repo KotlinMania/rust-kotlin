@@ -718,7 +718,10 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
                 inExternParamType = prevParam
             }
         }
-        is SynType.ImplTrait -> ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
+        is SynType.ImplTrait ->
+            extractImplIntoTargetSynType(ty)?.let { renderType(it, selfTypeName) }
+                ?: ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) }
+                ?: "Any"
         is SynType.TraitObject ->
             if (isStdlibDynAnyTraitObject(ty)) {
                 "RustAny"
@@ -741,6 +744,30 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
         }
         is SynType.Verbatim -> renderVerbatimTypeTokens(ty.tokens)
     }
+
+internal fun KotlinJ2KEmitter.extractImplIntoTargetSynType(ty: SynType.ImplTrait): SynType? {
+    if (inspector.declaredTraitsByName["Into"]?.items?.isNotEmpty() == true) return null
+    val bounds = ty.bounds.toList()
+    var intoTarget: SynType? = null
+    for (bound in bounds) {
+        if (bound is TypeParamBound.LifetimeBound) continue
+        val traitBound = bound as? TypeParamBound.Trait ?: return null
+        val lastSeg =
+            traitBound.path.segments
+                .toList()
+                .lastOrNull() ?: return null
+        val last = lastSeg.ident.cleanIdent()
+        if (last == "Into") {
+            val args = (lastSeg.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+            val target = args.filterIsInstance<GenericArgument.TypeArg>().singleOrNull()?.type ?: return null
+            if (intoTarget != null) return null
+            intoTarget = target
+        } else if (last !in IGNORED_TRAIT_BOUNDS) {
+            return null
+        }
+    }
+    return intoTarget
+}
 
 private fun renderVerbatimTypeTokens(stream: TokenStream): String {
     if (stream.isEmpty()) return "Any"

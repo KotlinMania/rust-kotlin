@@ -1397,7 +1397,13 @@ internal class MatchArmBindingExtractor(
                     "($subjectText)!!"
                 }
             val someSyn = unwrapSynTypePathArg(effectiveSubjectSyn, setOf("Option"), 0)
-            return extract(elems[0], erasedAccess, indent, subjectAlreadySmartCast = false, knownSubjectSynType = someSyn)
+            return extract(
+                elems[0],
+                erasedAccess,
+                indent,
+                subjectAlreadySmartCast = subjectAlreadySmartCast && erasedAccess == subjectText,
+                knownSubjectSynType = someSyn,
+            )
         }
         val coreResultInfo = resultOrControlFlowInfo(pat)
         if (coreResultInfo != null && elems.size == 1) {
