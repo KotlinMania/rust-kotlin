@@ -2139,6 +2139,7 @@ private class ExprPathResolutionEmitter(
                 val headKt = rustTypeIdentToKotlin(rawSegNames[0])
                 val isSizedOwner =
                     headKt in emitter.activeTypeParamNames ||
+                        (rawSegNames[0] == "Self" && selfTypeName?.trim() in emitter.activeTypeParamNames) ||
                         (
                             rawSegments.size == 2 &&
                                 constIdent in SIZED_DIRECT_OWNER_CONSTS &&

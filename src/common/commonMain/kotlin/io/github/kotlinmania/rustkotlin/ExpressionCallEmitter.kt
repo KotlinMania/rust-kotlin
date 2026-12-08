@@ -556,6 +556,78 @@ internal class CallLoweringContext(
                 callee = "$callee<$inferredPointee>"
             }
         }
+        if (explicitGenericArgs.isEmpty() && '<' !in callee) {
+            val ptrGenericLeaf = plainCalleeBase.substringAfterLast('.')
+            val isPtrGenericIntrinsic =
+                ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "write", "writeUnaligned", "writeVolatile", "dropInPlace", "swapNonoverlapping") &&
+                    (
+                        (plainCalleeBase == ptrGenericLeaf && emitter.importedSimpleNameToPkg[ptrGenericLeaf]?.endsWith(".ptr") == true) ||
+                            plainCalleeBase == "ptr.$ptrGenericLeaf" ||
+                            plainCalleeBase.endsWith(".ptr.$ptrGenericLeaf")
+                    )
+            if (isPtrGenericIntrinsic) {
+                fun inferPtrCallElemType(arg: Expr, rendered: String): String? {
+                    val uArg = emitter.unwrapParenOrGroupExpr(arg)
+                    val direct =
+                        when (uArg) {
+                            is Expr.Reference -> emitter.inferExprRenderedType(uArg.expr, selfTypeName)
+                            is Expr.Cast -> (unwrapSynType(uArg.ty) as? SynType.Ptr)?.let { emitter.renderType(it.elem, selfTypeName) }
+                            is Expr.MethodCall -> {
+                                val rm = uArg.method.cleanIdent()
+                                if (rm in setOf("as_ptr", "as_mut_ptr", "as_const_ptr")) {
+                                    val rTy = emitter.inferExprRenderedType(uArg.receiver, selfTypeName)?.removeSuffix("?")?.trim()
+                                    val rParsed = rTy?.asKotlinRenderedType()
+                                    rParsed?.singleArgOf("List", "MutableList", "Vec", "NonNull", "MutPtr", "ConstPtr")
+                                        ?: rTy?.let { emitter.primitiveArrayElementNumericKind(it)?.let(emitter::numericKindToPureTypeName) }
+                                        ?: if (rTy == "String") "UByte" else null
+                                } else {
+                                    emitter.inferExprRenderedType(uArg, selfTypeName)
+                                }
+                            }
+                            else -> emitter.inferExprRenderedType(uArg, selfTypeName)
+                        }?.removeSuffix("?")?.trim()
+                    val unwrappedDirect =
+                        direct?.let { rawPointerPointeeType(it) ?: it.asKotlinRenderedType()?.singleArgOf("NonNull") ?: it }
+                    val layoutRegex = Regex("""UnresolvedTypeLayout<([^<>]+(?:<[^<>]+>)?)>\(\)""")
+                    val fromLayout =
+                        layoutRegex
+                            .find(rendered)
+                            ?.groupValues
+                            ?.getOrNull(1)
+                            ?.trim()
+                    return listOfNotNull(unwrappedDirect, fromLayout).firstOrNull { cand ->
+                        val head = cand.headKotlinTypePath().simpleKotlinTypeName()
+                        cand.isNotEmpty() &&
+                            head !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit", "Int", "Long", "Boolean") &&
+                            !emitter.hasOutOfScopeTypeNames(cand)
+                    } ?: listOfNotNull(unwrappedDirect, fromLayout).firstOrNull { cand ->
+                        val head = cand.headKotlinTypePath().simpleKotlinTypeName()
+                        cand.isNotEmpty() &&
+                            head !in setOf("ConstPtr", "MutPtr", "NonNull", "Any", "Nothing", "Unit") &&
+                            !emitter.hasOutOfScopeTypeNames(cand)
+                    }
+                }
+                val inferredElemTy =
+                    when {
+                        ptrGenericLeaf in setOf("write", "writeUnaligned", "writeVolatile") && nonUnitArgs.size == 2 && renderedArgList.size == 2 ->
+                            emitter
+                                .inferExprRenderedType(nonUnitArgs[1], selfTypeName)
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Nothing", "Unit") && !emitter.hasOutOfScopeTypeNames(it) }
+                                ?: inferPtrCallElemType(nonUnitArgs[0], renderedArgList[0])
+                        ptrGenericLeaf in setOf("copy", "copyNonoverlapping", "swapNonoverlapping") && nonUnitArgs.size == 3 && renderedArgList.size == 3 ->
+                            inferPtrCallElemType(nonUnitArgs[0], renderedArgList[0])
+                                ?: inferPtrCallElemType(nonUnitArgs[1], renderedArgList[1])
+                        ptrGenericLeaf == "dropInPlace" && nonUnitArgs.size == 1 && renderedArgList.size == 1 ->
+                            inferPtrCallElemType(nonUnitArgs[0], renderedArgList[0])
+                        else -> null
+                    }
+                if (inferredElemTy != null) {
+                    callee = "$callee<$inferredElemTy>"
+                }
+            }
+        }
         if (explicitGenericArgs.isEmpty() &&
             nonUnitArgs.size == 1 &&
             renderedArgList.size == 1 &&
@@ -3520,6 +3592,7 @@ private val COMMON_UNINFERRED_EXTENSION_SKIP_NAMES =
 internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     methodPart: String,
     argCount: Int = -1,
+    recvOwnerSimple: String? = null,
 ) {
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
     if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES && !(methodPart == "push" && argCount >= 2)) return
@@ -3542,6 +3615,8 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
     val nsPrefix = currentNamespacePrefix() ?: return
     val curSub = currentSubpackageString()
     val suffix = ".$methodPart"
+    val concreteRecv = recvOwnerSimple?.takeIf { it.isNotEmpty() && it !in activeTypeParamNames }
+    val resolvedConcreteRecv = concreteRecv?.let(::resolveTypeAliasOwnerName)
     val matchingSubpkgs = linkedSetOf<String>()
     for ((extKey, subpkgs) in headerContext.crateCompanionExtensionSubpackages) {
         if (!extKey.endsWith(suffix)) continue
@@ -3558,6 +3633,17 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
             } == true
         ) {
             return
+        }
+        if (extOwner.isNotEmpty() && !hasCrateDeclaredTrait(extOwner)) {
+            if (concreteRecv != null) {
+                if (extOwner != concreteRecv && extOwner != resolvedConcreteRecv) continue
+            } else if (extOwner !in inspector.declaredTypeNames &&
+                extOwner !in importedSimpleNameToPkg &&
+                extOwner !in KOTLIN_COLLECTION_INTERFACES &&
+                extOwner !in COMPANION_CAPABLE_VALUE_TYPES
+            ) {
+                continue
+            }
         }
         matchingSubpkgs.addAll(subpkgs)
         if (matchingSubpkgs.size > 1) return

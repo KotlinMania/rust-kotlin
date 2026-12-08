@@ -3939,6 +3939,7 @@ internal fun KotlinJ2KEmitter.tryRenderNullableWrapperTraitAdapterCall(
             assocCount == 0 && mainTraitDecl.generics.params.isEmpty() -> mainTraitKt
             else -> return null
         }
+    registerCompanionExtensionImportIfNeeded("$wrapperSimple.$method", overloadable = true)
     registerCompanionExtensionImportIfNeeded("$innerSimple.$method", overloadable = true)
     val superList = (listOf(mainTraitType) + markerTraitNames).joinToString(", ")
     val itemVar = "adaptedItem${closureLabelCounter++}"

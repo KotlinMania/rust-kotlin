@@ -1221,7 +1221,10 @@ internal class TypePathLoweringContext(
                 null
             }
         val rawArgList = args.args.toList()
-        if (traitDecl != null || isExternalCoreOps) {
+        if (traitDecl != null ||
+            isExternalCoreOps ||
+            (bounded != null && emitter.isSelfParameterizedTraitName(ktBaseIdent) && effectiveLookupAssocs.isNotEmpty())
+        ) {
             val explicitPositionalArgs =
                 rawArgList
                     .filter { it !is GenericArgument.AssocTypeArg && it !is GenericArgument.LifetimeArg }

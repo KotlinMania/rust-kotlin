@@ -786,11 +786,11 @@ private class MethodCallLoweringContext(
                         emitter.scopedAbiKeysForRenderedType(recvOwnerSimple).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys } ||
                         emitter.scopedAbiKeysForRenderedType(resolvedOwner).any { "$it.$method" in emitter.headerContext.crateInstanceMethodKeys }
                 if (!hasDirectMember) {
-                    emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size)
+                    emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size, recvOwnerSimple)
                 }
             }
         } else if (recvOwnerSimple == null && method.isNotEmpty()) {
-            emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size)
+            emitter.registerUniqueCrateExtensionImportIfNeeded(method, allMethodArgs.size, null)
         }
         val methodLookupKeys: List<String> =
             if (recvOwnerSimple != null && method.isNotEmpty()) {
@@ -4016,6 +4016,20 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
         } else {
             "if ($recvAtom) (${adjustedRenderedValueArgs[0]}) else null"
         }
+    }
+    if (rawMethod in setOf("copied", "cloned") &&
+        allMethodArgs.isEmpty() &&
+        typeArgs.isEmpty() &&
+        emitter.usesTaggedCoreResult() &&
+        (
+            rustResultTypeArguments(inferredRecvTy) != null ||
+                (inferredRecvTy == null && emitter.currentEnclosingReturnRenderedType?.let(::rustResultTypeArguments) != null)
+        )
+    ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        val fq = "$coreNs.result.$method"
+        CoreIntrinsicLowering.registerCoreImport(emitter, fq)
+        emitter.overloadableExtensionImports += "import $fq"
     }
     if (method == "toStringLossy" &&
         valueArgs.isEmpty() &&

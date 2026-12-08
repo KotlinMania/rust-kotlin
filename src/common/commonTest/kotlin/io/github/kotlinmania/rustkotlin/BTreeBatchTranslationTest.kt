@@ -6576,6 +6576,7 @@ class BTreeBatchTranslationTest {
         assertContains(mapKt, ").asDoubleEndedIterator(): MapDoubleEndedIteratorAdapter<Item, B, I>")
 
         val flattenKt = renderCore(11, "iter.adapters.flatten")
+        assertContains(flattenKt, "import $coreNs.iter.adapters.fuse.asInner")
         assertContains(flattenKt, "import $coreNs.iter.adapters.map.asIterator")
         assertContains(flattenKt, "import $coreNs.iter.adapters.map.asDoubleEndedIterator")
         assertContains(flattenKt, "import $coreNs.iter.adapters.map.asInner")
@@ -6727,11 +6728,110 @@ class BTreeBatchTranslationTest {
         assertFalse("this.advanceBackBy(" in stepByKt, stepByKt)
 
         val arrayKt = renderCore(5, "array")
+        assertContains(arrayKt, "import $coreNs.result.copied")
         assertContains(arrayKt, "tryFromTArraynTSlice(slice, n).copied()")
         assertContains(arrayKt, "tryFromTArrayn((slice as List<T>), n)")
         assertFalse("List.tryFrom(" in arrayKt, arrayKt)
         assertContains(arrayKt, "import $coreNs.hash.hashFromTSlice")
         assertContains(arrayKt, "this.hashFromTSlice(state)")
         assertFalse("NonNull.from(" in arrayKt, arrayKt)
+    }
+
+    @Test
+    fun wave44FuseAsInnerImportResultCopiedTryNoStarPtrCopyTAndNoSpuriousCrossOwnerExtImport() {
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocFiles =
+            listOf(
+                "collections/btree/node.rs" to
+                    """
+                    pub struct NodeRef<T> { pub v: T }
+                    impl<T> NodeRef<T> {
+                        pub fn reborrow(&self) -> &Self { self }
+                    }
+                    """.trimIndent(),
+                "io/bufreader.rs" to
+                    """
+                    use core::io::borrowed_buf::BorrowedCursor;
+                    pub struct MyErr;
+                    pub fn do_read(cursor: &mut BorrowedCursor) -> Result<usize, MyErr> {
+                        let _ = cursor.reborrow();
+                        let x = helper()?;
+                        Ok(x)
+                    }
+                    fn helper() -> Result<usize, MyErr> { Ok(1) }
+                    """.trimIndent(),
+                "collections/vec_deque/mod.rs" to
+                    """
+                    use core::ops::try_trait::Try;
+                    use core::ptr;
+                    pub struct IntoIter<T> { pub x: T }
+                    impl<T> IntoIter<T> {
+                        pub fn try_fold<B, F, R>(&mut self, init: B, _f: F) -> R
+                        where
+                            F: FnMut(B, T) -> R,
+                            R: Try<Output = B>,
+                        {
+                            R::from_output(init)
+                        }
+                        pub unsafe fn copy_slice(head: &[T], dst: *mut T, n: usize) {
+                            ptr::copy_nonoverlapping(head.as_ptr(), dst, n);
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val allocMeta = buildCrateRawAbiMetadataFromSources(allocFiles, splitModuleRoots = true)
+        fun renderAlloc(idx: Int, subpkg: String): String =
+            renderSingleKotlinFile(
+                allocFiles[idx].second,
+                FileHeaderContext(
+                    packageName = "$allocNs.$subpkg",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = allocNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(allocMeta),
+            ).text
+
+        val bufReaderKt = renderAlloc(1, "io.bufreader")
+        assertFalse("btree.node.reborrow" in bufReaderKt, bufReaderKt)
+        assertContains(bufReaderKt, "is Result.Ok -> tryResult.okValue()")
+        assertContains(bufReaderKt, "is Result.Err -> return Result.Err<Int, MyErr>(tryResult.errValue())")
+
+        val vecDequeKt = renderAlloc(2, "collections.vecdeque")
+        assertContains(vecDequeKt, "where R : Try<R, B, Residual>")
+        assertContains(vecDequeKt, "copyNonoverlapping<T>(head.asPtr(), dst, n")
+
+        val coreFiles =
+            listOf(
+                "slice/cmp.rs" to
+                    """
+                    pub trait SlicePartialEq<B> {
+                        unsafe fn equal_same_length(lhs: *const Self, rhs: *const B, len: usize) -> bool;
+                    }
+                    impl<A, B> SlicePartialEq<B> for A {
+                        unsafe fn equal_same_length(_lhs: *const Self, _rhs: *const B, len: usize) -> bool {
+                            let size = len * Self::SIZE;
+                            size == 0
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val coreMeta = buildCrateRawAbiMetadataFromSources(coreFiles, splitModuleRoots = true)
+        val cmpKt =
+            renderSingleKotlinFile(
+                coreFiles[0].second,
+                FileHeaderContext(
+                    packageName = "$coreNs.slice.cmp",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = coreNs,
+                    crateNamespaces = mapOf("core" to coreNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(coreMeta),
+            ).text
+        assertFalse("A.SIZE" in cmpKt, cmpKt)
+        assertContains(cmpKt, ".sizeBytes.toInt()")
     }
 }

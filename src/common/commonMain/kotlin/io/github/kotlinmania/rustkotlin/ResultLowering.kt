@@ -338,7 +338,7 @@ internal fun renderTaggedTwoArmTry(
         } else {
             ""
         }
-    val starArgs = if (!isUntypedScrutinee && sumTypeName == "ControlFlow") "" else "<*, *>"
+    val starArgs = if (!isUntypedScrutinee) "" else "<*, *>"
     val arms =
         "is $sumTypeName.$continueArmSimple$starArgs -> tryResult.$continueAccessor; " +
             "is $sumTypeName.$earlyReturnArmSimple$starArgs -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
