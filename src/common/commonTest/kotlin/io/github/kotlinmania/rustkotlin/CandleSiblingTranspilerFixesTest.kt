@@ -493,7 +493,8 @@ class CandleSiblingTranspilerFixesTest {
         assertContains(productKt, "toRawBits().toUInt()")
         assertFalse(productKt.contains("var scratch by "), "Unused delegated scratch local must be omitted:\n$productKt")
         assertFalse(productKt.contains("var bits by "), "Unused delegated bits local must be omitted:\n$productKt")
-        assertContains(productKt, "val out by ")
+        assertContains(productKt, "withStackFrame { stackFrame ->")
+        assertContains(productKt, "stackFrame.alloc(")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(productKt, "batchAProductFixes")
 
         val inlineRust =

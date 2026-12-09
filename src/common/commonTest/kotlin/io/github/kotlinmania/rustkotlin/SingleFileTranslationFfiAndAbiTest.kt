@@ -119,7 +119,7 @@ class SingleFileTranslationFfiAndAbiTest {
             """.trimIndent()
         val text = renderSingleKotlinFile(source).text
         assertContains(text, "Spec.typeLayout()")
-        val locals = Regex("""val (localStorage\w+) = AddressableLocal\(""").findAll(text).map { it.groupValues[1] }.toList()
+        val locals = Regex("""val (localStorage\w+) = stackFrame\.alloc\(""").findAll(text).map { it.groupValues[1] }.toList()
         assertEquals(2, locals.size)
         assertContains(text, "(${locals[0]}.asConstPtr(), ${locals[1]}.asMutPtr())")
         assertFalse(text.contains("(spec,"))
@@ -1912,7 +1912,7 @@ class SingleFileTranslationFfiAndAbiTest {
             )
         assertContains(commonKt, "// port-lint: source sys/cmath.rs")
         assertContains(commonKt, "package io.github.kotlinmania.rustlang.std.sys.cmath")
-        assertContains(commonKt, "public expect fun lgammaR(n: Double, s: RustMutableReference<Int>): Double")
+        assertContains(commonKt, "public expect fun lgammaR(n: Double, s: MutRef<Int>): Double")
         assertContains(commonKt, "internal expect fun callNestedExternAndInlineCExternAbs(v: Int): Int")
         assertContains(commonKt, "internal expect fun callNestedExternAndInlineCC(pos: Int): Int")
         assertContains(commonKt, "fun abs(v: Int): Int = callNestedExternAndInlineCExternAbs(v)")
@@ -1951,8 +1951,8 @@ class SingleFileTranslationFfiAndAbiTest {
             written.getValue(
                 "$projRoot/src/native/nativeMain/kotlin/io/github/kotlinmania/rustlang/std/sys/cmath/CmathNativeActuals.kt",
             )
-        assertContains(nativeActuals, "import io.github.kotlinmania.rustlang.core.mem.RustMutableReference")
-        assertContains(nativeActuals, "s.pointer.rawAddress.toCPointer<ByteVar>()")
+        assertContains(nativeActuals, "import io.github.kotlinmania.rustlang.core.ptr.MutRef")
+        assertContains(nativeActuals, "s.rawAddress.toCPointer<ByteVar>()")
 
         val jvmActuals =
             written.getValue(

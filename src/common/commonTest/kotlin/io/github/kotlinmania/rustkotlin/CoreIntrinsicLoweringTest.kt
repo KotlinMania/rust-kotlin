@@ -166,7 +166,7 @@ class CoreIntrinsicLoweringTest {
             """.trimIndent()
         val kt = renderSingleKotlinFile(rustSource).text
         assertContains(kt, "fun cloneFixed(): Int")
-        assertContains(kt, "AddressableArrayLocal")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertContains(kt, "s.encodeToByteArray().asPtr()")
         assertContains(kt, "ConstPtr(ptrSrc.rawAddress, ptrSrc.rawMeta)")
         assertFalse(kt.contains("__"))
@@ -551,8 +551,8 @@ class CoreIntrinsicLoweringTest {
         assertFalse(stdKt.contains("backtracers"))
         assertFalse(stdKt.contains("wasip2"))
         assertContains(stdKt, "PidfdInfo()")
-        assertContains(stdKt, "AddressableLocal(")
-        assertContains(stdKt, ".asMutPtr().rawAddress")
+        assertContains(stdKt, "stackFrame.alloc(NativeHandleTypeLayout<PidfdInfo>(), PidfdInfo())")
+        assertContains(stdKt, ".rawAddress")
     }
 
     @Test

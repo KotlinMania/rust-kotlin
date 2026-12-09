@@ -5083,7 +5083,7 @@ internal class ExternalKotlinSymbolWalker(
             if (recvOwner.firstOrNull()?.isUpperCase() == true &&
                 recvOwner !in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
                 recvOwner !in KOTLIN_COLLECTION_INTERFACES &&
-                recvOwner !in setOf("Any", "String", "CharSequence", "Array", "ByteArray", "UByteArray", "IntArray", "LongArray", "ArrayDeque", "ArrayList", "HashMap", "HashSet", "KMutableProperty0")
+                recvOwner !in setOf("Any", "String", "CharSequence", "Array", "ByteArray", "UByteArray", "IntArray", "LongArray", "ArrayDeque", "ArrayList", "HashMap", "HashSet", "KMutableProperty0", "Ref", "MutRef", "SliceRef", "SliceMut")
             ) {
                 companionExtensionPackages.getOrPut(extKey) { linkedSetOf() } += packageName
             }

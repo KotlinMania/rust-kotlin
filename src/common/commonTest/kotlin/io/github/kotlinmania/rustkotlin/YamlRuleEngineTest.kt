@@ -165,7 +165,7 @@ class YamlRuleEngineTest {
             """.trimIndent()
 
         val kt = renderSingleKotlinFile(rustSource, FileHeaderContext(packageName = "sample.wave2")).text
-        assertContains(kt, "Vec.withCapacity(4)")
+        assertContains(kt, "Vec.withCapacity<Int>(4, PrimitiveLayouts.I32)")
         assertContains(kt, "val boxed = 7")
         assertContains(kt, "items.push(boxed)")
         assertContains(kt, "val cow: String = text")
@@ -212,7 +212,7 @@ class YamlRuleEngineTest {
         val kt = renderSingleKotlinFile(rustSource, headerCtx).text
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.MutPtr")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts")
-        assertContains(kt, "AddressableLocal(12, PrimitiveLayouts.I32)")
+        assertContains(kt, "stackFrame.alloc(PrimitiveLayouts.I32, 12)")
         assertContains(kt, "return rawLen.toLong()")
     }
 
@@ -293,7 +293,7 @@ class YamlRuleEngineTest {
 
             val restoredDefault = renderSingleKotlinFile(rustSnippet, FileHeaderContext(packageName = "sample.restored")).text
             assertContains(restoredDefault, "error(\"unsupported\")")
-            assertContains(restoredDefault, "Vec.withCapacity(16)")
+            assertContains(restoredDefault, "Vec.withCapacity<Int>(16, PrimitiveLayouts.I32)")
             assertContains(restoredDefault, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
             assertContains(restoredDefault, "return TAU")
         } finally {

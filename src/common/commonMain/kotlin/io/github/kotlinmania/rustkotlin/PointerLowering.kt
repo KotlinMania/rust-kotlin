@@ -105,6 +105,8 @@ internal fun mutableReferencePointeeType(type: String?): String? {
     val base = type?.trim()?.removeSuffix("?") ?: return null
     if (!base.endsWith('>')) return null
     return when {
+        base.startsWith("MutRef<") -> base.removePrefix("MutRef<").dropLast(1)
+        ".ptr.MutRef<" in base -> base.substringAfter(".ptr.MutRef<").dropLast(1)
         base.startsWith("RustMutableReference<") -> base.removePrefix("RustMutableReference<").dropLast(1)
         ".mem.RustMutableReference<" in base -> base.substringAfter(".mem.RustMutableReference<").dropLast(1)
         else -> null
@@ -169,7 +171,11 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
         val local = extractSingleSegmentLocalKotlinName(refPlace)
         val storage = local?.let { currentAddressableLocals[it] }
         if (storage != null) {
-            return if (ptrKind == "CONST_PTR") "$storage.asConstPtr()" else "$storage.asMutPtr()"
+            return when {
+                ptrKind != "CONST_PTR" -> "$storage.asMutPtr()"
+                local in currentAddressableArrayElementTypes -> "$storage.asPtr()"
+                else -> "$storage.asConstPtr()"
+            }
         }
     }
     val rawInferredArgTy =
@@ -210,6 +216,10 @@ internal fun KotlinJ2KEmitter.coerceRenderedExprToPointerKind(
                 "ConstPtr",
                 "MutPtr",
                 "NonNull",
+                "Ref",
+                "MutRef",
+                "SliceRef",
+                "SliceMut",
                 "RustMutableReference",
                 "AddressableLocal",
                 "Unit",
@@ -498,7 +508,7 @@ internal fun KotlinJ2KEmitter.resolveEscapingUnsafeCellSpecForInnerSyn(
 ): EscapingUnsafeCellSpec? {
     val resolvedInner = resolveLayoutType(innerSyn, emptyMap())
     val layout = sourcePointerLayout(resolvedInner, selfTypeName) ?: return null
-    if (layout.startsWith("UnresolvedTypeLayout")) return null
+    if (layout.startsWith("NativeHandleTypeLayout")) return null
     val innerRendered = renderType(resolvedInner, selfTypeName)
     return EscapingUnsafeCellSpec(
         innerSynType = resolvedInner,
@@ -1344,9 +1354,9 @@ internal fun KotlinJ2KEmitter.renderTransparentFieldLayoutArg(
     layoutExpr: String,
     declaration: Item.Struct,
 ): List<String> {
-    if (layoutExpr.startsWith("UnresolvedTypeLayout<")) {
+    if (layoutExpr.startsWith("NativeHandleTypeLayout<")) {
         val formalTps = collectGenericTypeParamNames(declaration.generics)
-        val innerTps = KotlinTokenWalker(layoutExpr.removePrefix("UnresolvedTypeLayout")).collectFilteredIdentifiers()
+        val innerTps = KotlinTokenWalker(layoutExpr.removePrefix("NativeHandleTypeLayout")).collectFilteredIdentifiers()
         if (innerTps.any { it in formalTps && it !in activeTypeParamNames }) {
             return emptyList()
         }
@@ -1474,6 +1484,9 @@ private class SourcePointerLayoutResolver(
         val matchingDict = emitter.currentTypedLocals.entries.singleOrNull { it.value in expectedLayoutTypes }
         if (matchingDict != null) return matchingDict.key
         emitter.sameFileFixedWidthEnumLayout(rendered)?.let { return it }
+        if (rendered.endsWith("?") && emitter.isRuntimeRustCharType(rendered.removeSuffix("?").trim())) {
+            return emitter.primitiveTypeLayoutExpression(rendered)
+        }
         if (emitter.isRuntimeRustCharType(rendered)) return emitter.primitiveTypeLayoutExpression(rendered)
         fixedScalarPointerCodec(resolved)?.let { return importMem("PrimitiveLayouts", it) }
         when (val primitive = singleUnqualifiedPathIdent(resolved)) {
@@ -1493,8 +1506,8 @@ private class SourcePointerLayoutResolver(
                 val prefix = if (primitive == "isize") "ISIZE" else "USIZE"
                 return primitiveLayouts("$prefix$width")
             }
-            "i128" -> return primitiveLayouts("i128Layout(::I128, { it.high }, { it.low })")
-            "u128" -> return primitiveLayouts("u128Layout(::U128, { it.high }, { it.low })")
+            "i128" -> return primitiveLayouts("I128")
+            "u128" -> return primitiveLayouts("U128")
         }
         scalarNumericCodecName(emitter.resolveNumericKind(rendered))?.let { codecName ->
             return primitiveLayouts(codecName)
@@ -1601,7 +1614,7 @@ private class SourcePointerLayoutResolver(
     fun transparentFactoryLayout(declaration: Item.Struct, selfType: String?): String {
         val (leaf, substitutions) = transparentFactoryLeaf(declaration, selfType)
         resolve(leaf, selfType, substitutions = substitutions)?.let { return it }
-        return importMem("UnresolvedTypeLayout", "UnresolvedTypeLayout<${emitter.layoutRenderedType(leaf, selfType, substitutions)}>()")
+        return importMem("NativeHandleTypeLayout", "NativeHandleTypeLayout<${emitter.layoutRenderedType(leaf, selfType, substitutions)}>()")
     }
 
     fun transparentConstructionLayout(declaration: Item.Struct, selfType: String?): String {
@@ -1617,7 +1630,7 @@ private class SourcePointerLayoutResolver(
         ) {
             return "this.fieldLayout"
         }
-        return importMem("UnresolvedTypeLayout", "UnresolvedTypeLayout<${field.second}>()")
+        return importMem("NativeHandleTypeLayout", "NativeHandleTypeLayout<${field.second}>()")
     }
 }
 

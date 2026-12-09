@@ -243,11 +243,7 @@ internal class CastExpressionLowering(
         val referenceLocal = rawRefIdent?.let { emitter.scopeBuilder.resolveLocalKotlinName(it) ?: rustValueIdentToKotlin(it) }
         val referenceStorage = referenceLocal?.let { emitter.currentAddressableLocals[it] }
         if (referenceStorage != null) {
-            return if (referenceLocal in emitter.currentAddressableArrayElementTypes) {
-                "$ptrCtor$ptrArgs($referenceStorage.elementMutPtr(0).rawAddress)"
-            } else {
-                "$ptrCtor$ptrArgs($referenceStorage.asMutPtr().rawAddress)"
-            }
+            return "$ptrCtor$ptrArgs($referenceStorage.rawAddress)"
         }
 
         val sourceType = emitter.inferExprRenderedType(sourceExpr, selfTypeName)
@@ -786,8 +782,8 @@ private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfType
         ty.mutability == null && unwrappedElem is SynType.Slice -> "List<${renderType(unwrappedElem.elem, selfTypeName)}>"
         ty.mutability != null && shouldUseAddressBackedMutableReference(ty.elem, selfTypeName) -> {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-            "RustMutableReference<${renderType(ty.elem, selfTypeName)}>"
+            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+            "MutRef<${renderType(ty.elem, selfTypeName)}>"
         }
         inExternAbiSignature && ty.mutability == null && !isSliceOrStrSynType(ty.elem) -> {
             if (headerContext.rawAbiMode) {

@@ -871,7 +871,7 @@ private class ExprTypeInferenceEngine(
                 val pointee = rawPointerPointeeType(pointerType)
                 if (pointee != null && !emitter.readsRawPointerBorrowAsValue()) {
                     val pointeeLayout = emitter.resolveRawPointerPointeeLayout(place.expr, selfTypeName)
-                    if (pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
+                    if (pointeeLayout.startsWith("NativeHandleTypeLayout<") &&
                         pointee.isNotEmpty() &&
                         pointee != "*" &&
                         pointee != "Any?" &&
@@ -879,7 +879,8 @@ private class ExprTypeInferenceEngine(
                     ) {
                         return pointee
                     }
-                    return "RustMutableReference<$pointee>"
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutRef")
+                    return "MutRef<$pointee>"
                 }
             }
         }
@@ -896,8 +897,8 @@ private class ExprTypeInferenceEngine(
                             (local == null && innerSynType != null && emitter.shouldUseAddressBackedMutableReference(innerSynType, selfTypeName))
                     )
             if (isAddrMut) {
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.RustMutableReference")
-                "RustMutableReference<$rendered>"
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutRef")
+                "MutRef<$rendered>"
             } else {
                 rendered
             }
@@ -3929,8 +3930,8 @@ internal fun KotlinJ2KEmitter.mutablePlaceReturnType(
         mutableReferenceProjection(owner, method, linkedSetOf()) == listOf(liveField.first)
     ) {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-        return "RustMutableReference<${liveField.second}>"
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+        return "MutRef<${liveField.second}>"
     }
     mutablePlaceAccessorType(owner, method)?.let { return it }
     if (owner !in inspector.declaredTypeNames) {

@@ -512,7 +512,7 @@ class Batch2bgAbGlyphKanbanTest {
                 """.trimIndent(),
                 qselfHeader,
             ).text
-        assertContains(qselfOut, "err: RustMutableReference<MutPtr>?")
+        assertContains(qselfOut, "err: MutRef<MutPtr>?")
 
         // 4) No redundant .toDouble() on decimal f64 literals
         val floatLitOut =
@@ -736,7 +736,7 @@ class Batch2bgAbGlyphKanbanTest {
         assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
         assertContains(out, "import io.github.kotlinmania.rustlang.alloc.vec.new")
         assertContains(out, "import io.github.kotlinmania.abglyph.dev.layout.Glyph")
-        assertContains(out, "val glyphs = Vec.new<Glyph>()")
+        assertContains(out, "val glyphs = Vec.new<Glyph>(NativeHandleTypeLayout<Glyph>())")
         assertContains(out, "GlyphId(91u.toUShort())")
         assertContains(out, "var hAdvance = 0.0f")
         assertContains(out, "var kern = 0.0f")

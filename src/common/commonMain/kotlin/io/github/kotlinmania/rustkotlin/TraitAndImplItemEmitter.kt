@@ -5374,8 +5374,8 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
                     }
                     accessorFields != null && mutableReferencePointeeType(currentEnclosingReturnRenderedType) != null -> {
                         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-                        "{\n$bodyIndent    return RustMutableReference(this.fieldStorage, this.fieldLayout)\n$bodyIndent}"
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+                        "{\n$bodyIndent    return MutRef(this.fieldStorage.rawAddress, this.fieldLayout)\n$bodyIndent}"
                     }
                     accessorFields != null -> {
                         val owner = "this" + accessorFields.dropLast(1).joinToString("") { ".$it" }

@@ -2975,8 +2975,8 @@ private class TypeParamWitnessAnalyzer(
                                 ?: emitter.inferExprNumericKind(unwrappedArg.expr, selfTypeName)?.let(emitter::numericKindToPureTypeName)
                         if (innerTy != null && innerTy in WITNESS_MUT_REF_SCALARS) {
                             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.RustMutableReference")
-                            return@firstNotNullOfOrNull "RustMutableReference<$innerTy>"
+                            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.MutRef")
+                            return@firstNotNullOfOrNull "MutRef<$innerTy>"
                         }
                     }
                     emitter.inferExprRenderedType(argExpr, selfTypeName)
@@ -5768,7 +5768,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         paramName: String,
         layoutType: String,
         importTypeLayout: Boolean = false,
-        defaultValue: String = "UnresolvedTypeLayout()",
+        defaultValue: String = "NativeHandleTypeLayout()",
     ) {
         if (params.any { it.startsWith("$paramName:") }) return
         if (importTypeLayout) {
@@ -5787,7 +5787,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 "fieldLayout",
                 "TypeLayout<$fieldType>",
                 importTypeLayout = true,
-                defaultValue = primitiveTypeLayoutExpression(fieldType) ?: "UnresolvedTypeLayout()",
+                defaultValue = primitiveTypeLayoutExpression(fieldType) ?: "NativeHandleTypeLayout()",
             )
         }
         if (isCompanionMember &&
@@ -6533,9 +6533,9 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
     val typeParamsPart = if (effectiveTypeParamsStr.isNotEmpty()) "$effectiveTypeParamsStr " else ""
     val finalParams =
         if (!effectiveOpenPrefix.contains("override") && layoutParamDefaults.isNotEmpty()) {
-            if ("UnresolvedTypeLayout()" in layoutParamDefaults.values) {
+            if ("NativeHandleTypeLayout()" in layoutParamDefaults.values) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.UnresolvedTypeLayout")
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.NativeHandleTypeLayout")
             }
             params.map { param ->
                 val pName = param.substringBefore(':').trim()
@@ -7524,8 +7524,8 @@ private fun renderSizedParamLengthExpr(
     val intSizeExpr =
         when {
             isSizedCollectionOrArrayKotlinType(cleanParamTy) -> "$paramName.size"
-            cleanParamTy.startsWith("RustMutableReference<") && cleanParamTy.endsWith(">") -> {
-                val inner = cleanParamTy.removePrefix("RustMutableReference<").removeSuffix(">").trim()
+            (cleanParamTy.startsWith("MutRef<") || cleanParamTy.startsWith("RustMutableReference<")) && cleanParamTy.endsWith(">") -> {
+                val inner = cleanParamTy.substringAfter('<').removeSuffix(">").trim()
                 if (isSizedCollectionOrArrayKotlinType(inner)) "$paramName.get().size" else null
             }
             else -> null

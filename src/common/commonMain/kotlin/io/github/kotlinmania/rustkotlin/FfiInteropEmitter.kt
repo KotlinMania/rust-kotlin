@@ -80,6 +80,22 @@ private fun kotlinOutputSourceRoot(outputPath: String): String? {
     return normalized.substring(projectRoot.length, kotlinMarker)
 }
 
+internal data class ReprCStructFieldCSpec(
+    val cType: String,
+    val cName: String,
+    val arrayLen: Long? = null,
+    val offsetBytes: Long,
+)
+
+internal data class ReprCStructCCompanionSpec(
+    val cName: String,
+    val fields: List<ReprCStructFieldCSpec>,
+    val sizeBytes: Long,
+    val alignBytes: Long,
+    val packedAlign: Long? = null,
+    val explicitAlign: Long? = null,
+)
+
 internal data class ForeignLinkSpec(
     val name: String,
     val kind: String? = null,
@@ -465,6 +481,63 @@ internal class FfiInteropCollector(
     internal val foreignFunctions = mutableListOf<ForeignFnInteropSpec>()
     internal val foreignStatics = mutableListOf<ForeignStaticInteropSpec>()
     internal val inlineFunctions = mutableListOf<InlineCFunctionSpec>()
+    internal val reprCStructs = mutableListOf<ReprCStructCCompanionSpec>()
+    private val recordedReprCStructNames = linkedSetOf<String>()
+
+    internal fun recordReprCStruct(
+        layout: ComputedStructLayout,
+        emitter: KotlinJ2KEmitter,
+    ) {
+        if (!layout.repr.isReprC || layout.requiredTypeLayoutParams.isNotEmpty()) return
+        val totalSize = layout.staticSizeBytes ?: return
+        val totalAlign = layout.staticAlignBytes ?: return
+        if (layout.fields.isEmpty()) return
+        val cName = layout.structKotlinName
+        if (cName in recordedReprCStructNames) return
+        val cFields = mutableListOf<ReprCStructFieldCSpec>()
+        for (field in layout.fields) {
+            val offset = field.staticOffsetBytes ?: return
+            val fieldTypeClean = field.kotlinFieldType.trim()
+            val numKind = emitter.resolveNumericKind(fieldTypeClean)
+            val cType =
+                when {
+                    fieldTypeClean == "Boolean" -> "bool"
+                    fieldTypeClean == "RustChar" || fieldTypeClean == "Char" -> "uint32_t"
+                    rawPointerPointeeType(fieldTypeClean) != null || fieldTypeClean in setOf("ConstPtr", "MutPtr", "NonNull") -> "void*"
+                    numKind != null ->
+                        when (numKind) {
+                            NumericKind.I8 -> "int8_t"
+                            NumericKind.U8 -> "uint8_t"
+                            NumericKind.I16 -> "int16_t"
+                            NumericKind.U16 -> "uint16_t"
+                            NumericKind.I32 -> "int32_t"
+                            NumericKind.U32 -> "uint32_t"
+                            NumericKind.I64 -> "int64_t"
+                            NumericKind.U64 -> "uint64_t"
+                            NumericKind.F32 -> "float"
+                            NumericKind.F64 -> "double"
+                            else -> null
+                        }
+                    else -> null
+                } ?: return
+            cFields +=
+                ReprCStructFieldCSpec(
+                    cType = cType,
+                    cName = field.kotlinFieldName,
+                    offsetBytes = offset,
+                )
+        }
+        recordedReprCStructNames += cName
+        reprCStructs +=
+            ReprCStructCCompanionSpec(
+                cName = cName,
+                fields = cFields,
+                sizeBytes = totalSize,
+                alignBytes = totalAlign,
+                packedAlign = layout.repr.packedAlign,
+                explicitAlign = layout.repr.explicitAlign,
+            )
+    }
     private val linkLibraries = linkedSetOf<String>()
     internal val explicitHeaders = linkedSetOf<String>()
     private val recordedImportLines = linkedSetOf<String>()
@@ -1236,6 +1309,10 @@ internal class FfiInteropCollector(
             buildList {
                 add("ConstPtr" to "$coreNs.ptr")
                 add("MutPtr" to "$coreNs.ptr")
+                add("Ref" to "$coreNs.ptr")
+                add("MutRef" to "$coreNs.ptr")
+                add("SliceRef" to "$coreNs.ptr")
+                add("SliceMut" to "$coreNs.ptr")
                 add("RustMutableReference" to "$coreNs.mem")
                 add("F16" to coreNs)
                 add("F128" to coreNs)
@@ -1410,6 +1487,9 @@ internal class FfiInteropCollector(
             }
         }
         val simpleKt = ktType.substringAfterLast('.')
+        if (simpleKt.startsWith("MutRef") || simpleKt.startsWith("Ref<") || simpleKt.startsWith("SliceRef") || simpleKt.startsWith("SliceMut")) {
+            return "${param.kotlinName}.rawAddress"
+        }
         if (simpleKt.startsWith("RustMutableReference")) {
             return "${param.kotlinName}.pointer.rawAddress"
         }
@@ -1522,6 +1602,8 @@ internal class FfiInteropCollector(
                     when {
                         simpleType == "ConstPtr" || simpleType.startsWith("ConstPtr<") ||
                             simpleType == "MutPtr" || simpleType.startsWith("MutPtr<") ||
+                            simpleType.startsWith("MutRef") || simpleType.startsWith("Ref<") ||
+                            simpleType.startsWith("SliceRef") || simpleType.startsWith("SliceMut") ||
                             simpleType.startsWith("RustMutableReference") ||
                             renderedKotlinType.endsWith("?") -> CAbiBridgeKind.OPAQUE_PTR
                         simpleType.startsWith("Cfn") ||

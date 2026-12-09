@@ -1255,7 +1255,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public open fun sveIntoSvbool4T(): Svbool4T")
         assertContains(out, "fun externSvabdF32M(pg1: Svbool4T): Svfloat32T")
         assertContains(out, "externSvabdF32M(pg.sveIntoSvbool4T())")
-        assertContains(out, "public fun <T> uninit(typeLayoutT: TypeLayout<T> = UnresolvedTypeLayout()): MaybeUninit<T>")
+        assertContains(out, "public fun <T> uninit(typeLayoutT: TypeLayout<T> = NativeHandleTypeLayout()): MaybeUninit<T>")
         assertContains(out, "public fun UByte.Companion.tryFrom(u: UShort): Result<UByte, TryFromIntError>")
         assertContains(out, "UByte.tryFrom(value).ok()")
         assertContains(out, "Result.Ok<UShort, kotlin.Nothing>(UShort.from(value)).unwrap()")
@@ -1364,7 +1364,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "check(b != 0.toByte()) { \"non-zero\" }")
         assertContains(out, "error(\"zero\")")
         assertContains(out, "mm512MaskCmpEpu16Mask(k, a, b, MM_CMPINT_LT)")
-        assertContains(out, "simdAdd(transmuteWithLayouts<I32x4, U32x4>(a, I32x4.typeLayout(), U32x4.typeLayout()), b)")
+        assertContains(out, "simdAdd(transmuteWithLayouts<I32x4, U32x4>(a, I32x4.typeLayout(), U32x4.TYPE_LAYOUT), b)")
         assertFalse(out.contains("Iterator<Any?, Any?>"), "Sibling Iterator + DoubleEndedIterator must not duplicate Item:\n$out")
     }
 
@@ -1713,7 +1713,9 @@ class StdlibSemanticWaveCTest {
             """.trimIndent()
         val plainManagedOut = translateRustSourceToKotlin(recognizeRust(plainManagedSrc))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(plainManagedOut, "WaveC11Managed.kt")
-        assertFalse(plainManagedOut.contains("fun typeLayout("), plainManagedOut)
+        assertContains(plainManagedOut, "public val TYPE_LAYOUT: StructTypeLayout<ManagedPair> =")
+        assertContains(plainManagedOut, "repr = ReprKind.RUST")
+        assertContains(plainManagedOut, "repr = ReprKind.TRANSPARENT")
         assertFalse(plainManagedOut.contains("fieldStorage"), plainManagedOut)
         assertFalse(plainManagedOut.contains(".asPtr()"), plainManagedOut)
 
@@ -1866,6 +1868,6 @@ class StdlibSemanticWaveCTest {
             )
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(batchMethodsOut, "WaveC11BatchMethods.kt")
         assertContains(batchMethodsOut, "public companion object")
-        assertFalse(batchMethodsOut.contains("fun typeLayout("), batchMethodsOut)
+        assertContains(batchMethodsOut, "public val TYPE_LAYOUT: StructTypeLayout<Methods> =")
     }
 }

@@ -376,7 +376,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
             }
             if ((cleanMethod == "as_ptr" || cleanMethod == "as_mut_ptr") && expr.args.isEmpty()) {
                 sourceArrayLocal(expr.receiver)?.let { (storage, _) ->
-                    return if (cleanMethod == "as_mut_ptr") "$storage.elementMutPtr(0)" else "$storage.elementConstPtr(0)"
+                    return if (cleanMethod == "as_mut_ptr") "$storage.asMutPtr()" else "$storage.asPtr()"
                 }
             }
             val value = renderExpr(effectiveReceiverExpr, indent, selfTypeName)
@@ -3506,10 +3506,23 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                                     }
                             )
                     )
+            val collectVecElemTy =
+                effectiveCollectTarget
+                    .asKotlinRenderedType()
+                    ?.typeArgs
+                    ?.firstOrNull()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+                    ?: ctx.inferredRecvTy
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+                        ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+            val layoutSuffix = collectVecElemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
             return if (recvIsKotlinIter) {
-                "Vec.from($recvAtom.asSequence().toList())"
+                "Vec.from($recvAtom.asSequence().toList()$layoutSuffix)"
             } else {
-                "Vec.from($recvAtom.toList())"
+                "Vec.from($recvAtom.toList()$layoutSuffix)"
             }
         }
         if (explicitCollectTarget == "List<*>" ||
@@ -3581,7 +3594,8 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.alloc.Global")
-                return "run<$resName<Vec<$okTy, Global>, $errTy>> { val collectAcc = Vec.new<$okTy>(); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.push(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<Vec<$okTy, Global>, $errTy>(collectItem.errValue()) } }; $resName.Ok<Vec<$okTy, Global>, $errTy>(collectAcc) }"
+                val okLayout = emitter.resolveRenderedTypeLayoutExpr(okTy)
+                return "run<$resName<Vec<$okTy, Global>, $errTy>> { val collectAcc = Vec.new<$okTy>($okLayout); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.push(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<Vec<$okTy, Global>, $errTy>(collectItem.errValue()) } }; $resName.Ok<Vec<$okTy, Global>, $errTy>(collectAcc) }"
             }
         }
         val parsedCollectTarget = effectiveCollectTarget.removeSuffix("?").trim().asKotlinRenderedType()
@@ -4538,7 +4552,7 @@ private object PointerAsRefMethodRule : MethodLoweringRule() {
                 }
             } ?: return null
         val layoutExpr = emitter.resolveRenderedTypeLayoutExpr(targetTy)
-        return if (!layoutExpr.startsWith("UnresolvedTypeLayout")) {
+        return if (!layoutExpr.startsWith("NativeHandleTypeLayout")) {
             "${ctx.recvAtom}.${ctx.method}<$targetTy>(typeLayoutT = $layoutExpr)"
         } else {
             "${ctx.recvAtom}.${ctx.method}<$targetTy>()"

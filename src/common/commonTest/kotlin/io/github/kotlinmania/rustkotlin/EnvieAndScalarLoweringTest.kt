@@ -128,7 +128,7 @@ class EnvieAndScalarLoweringTest {
         assertContains(kotlin, "fieldLayout: TypeLayout<Int> = PrimitiveLayouts.I32")
         assertContains(
             kotlin,
-            "fieldLayout: TypeLayout<RustChar> = TransparentTypeLayout<RustChar, UInt>(PrimitiveLayouts.U32, { RustChar(it) }, { it.value })",
+            "fieldLayout: TypeLayout<RustChar> = PrimitiveLayouts.RUST_CHAR",
         )
         assertContains(kotlin, "fun asInner(): RustChar")
         assertContains(kotlin, "value in RustChar(0x1u)..RustChar(0x10ffffu)")

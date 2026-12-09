@@ -189,7 +189,7 @@ class NestedOptionAndConditionalImplTranslationTest {
         assertContains(combinatorKt, "slot.also { slot = Option.Some<Int?>(11) }")
         assertContains(combinatorKt, "when (val tryResult = x) { is Option.Some -> tryResult.value; is Option.None -> return Option.None<Int?>() }")
         assertContains(combinatorKt, "listOf(Option.Some<Int?>(null), Option.None<Int?>(), Option.Some<Int?>(5))")
-        assertContains(combinatorKt, "Vec.from(listOf(Option.Some<Int?>(null), Option.None<Int?>(), Option.Some<Int?>(8)))")
+        assertContains(combinatorKt, "Vec.from(listOf(Option.Some<Int?>(null), Option.None<Int?>(), Option.Some<Int?>(8)), NativeHandleTypeLayout<Option<Int?>>())")
         assertContains(combinatorKt, "arr.filter({ e -> e.isSome() })")
         assertContains(combinatorKt, "Option.Some<Int?>(")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(combinatorKt, "NestedOptionCombinators.kt")

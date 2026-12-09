@@ -623,14 +623,19 @@ internal fun KotlinJ2KEmitter.renderItemType(
     val typeParams = renderTypeParameters(item.generics, selfTypeName = name)
     sourceStorageAlias(item)?.let { declaration ->
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        for (sym in listOf("$coreNs.ptr.MutPtr", "$coreNs.mem.TypeLayout", "$coreNs.mem.allocateNativeCell", "$coreNs.mem.UnresolvedTypeLayout")) {
+        for (sym in listOf("$coreNs.ptr.MutPtr", "$coreNs.mem.TypeLayout", "$coreNs.mem.allocateNativeCell")) {
             CoreIntrinsicLowering.registerCoreImport(this, sym)
         }
         val field = requireNotNull(sourceTransparentField(declaration, declaration.ident.toString()))
         val fieldType = renderType(sourceStorageAliasField(item, declaration), name)
         val target = renderType(item.ty, name)
-        sb.append("${indent}${vis}class $name$typeParams(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()) : $target(fieldStorage, fieldLayout) {\n")
-        sb.append("$indent    public constructor(${field.first}: $fieldType, fieldLayout: TypeLayout<$fieldType> = UnresolvedTypeLayout()) : this(allocateNativeCell(${field.first}, fieldLayout), fieldLayout)\n")
+        val aliasDefaultLayout =
+            primitiveTypeLayoutExpression(fieldType) ?: run {
+                CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.NativeHandleTypeLayout")
+                "NativeHandleTypeLayout()"
+            }
+        sb.append("${indent}${vis}class $name$typeParams(fieldStorage: MutPtr<$fieldType>, fieldLayout: TypeLayout<$fieldType> = $aliasDefaultLayout) : $target(fieldStorage, fieldLayout) {\n")
+        sb.append("$indent    public constructor(${field.first}: $fieldType, fieldLayout: TypeLayout<$fieldType> = $aliasDefaultLayout) : this(allocateNativeCell(${field.first}, fieldLayout), fieldLayout)\n")
         sb.append("$indent    public companion object\n$indent}")
         return sb.toString()
     }
@@ -1689,6 +1694,9 @@ private class StructDeclarationEmitter(
                 (!isLocalItem || StructLayoutComputer.parseStructRepr(item.attrs).isReprC)
             ) {
                 StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
+                    if (!isLocalItem) {
+                        emitter.ffiCollector.recordReprCStruct(computedStructLayout, emitter)
+                    }
                     val layoutFunction =
                         StructLayoutComputer.renderStructTypeLayoutMethod(
                             layout = computedStructLayout,
@@ -2060,8 +2068,8 @@ private class StructDeclarationEmitter(
                     null
                 }
                 ?: run {
-                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.UnresolvedTypeLayout")
-                    "UnresolvedTypeLayout()"
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.NativeHandleTypeLayout")
+                    "NativeHandleTypeLayout()"
                 }
         val transparentConcreteForSwift = !isLocalItem && vis == "public " && fieldType.trim() !in unboundedOwnerTypeParams
         val fieldIsConcreteGeneric = isFieldConcreteGeneric(fieldType)

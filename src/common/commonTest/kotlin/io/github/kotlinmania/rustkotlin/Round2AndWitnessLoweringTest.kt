@@ -700,7 +700,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, ".encodeToByteArray().asPtr()")
         assertContains(kt, "val found = run loopBlock")
         assertContains(kt, "return@loopBlock0 true")
-        assertContains(kt, "val items = Vec.new<Int>()")
+        assertContains(kt, "val items = Vec.new<Int>(PrimitiveLayouts.I32)")
         assertContains(kt, "UByte.tryFrom(valU64)")
         assertContains(kt, "acceptBytes(part.asList())")
 
@@ -1058,7 +1058,7 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), stdHeader)
-        assertContains(kt, "AddressableLocal")
+        assertContains(kt, "stackFrame.alloc(")
         assertContains(kt, ".asMutPtr()")
         assertContains(kt, "NonNull.from(obj).asPtr().asConstPtr()")
     }
@@ -3989,7 +3989,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "this.hasher.writeStr(s, { wArg0 -> Sip13Rounds.cRounds(wArg0) })")
         assertContains(kt, "public open fun writeU8(i: UByte, cRoundsSFn: (State) -> Unit)")
         assertContains(kt, "assertFailed(AssertKind.Eq, 1, 1, null)")
-        assertContains(kt, "Pair(RustMutableReference(allocateNativeCell(this.pos, PrimitiveLayouts.U64), PrimitiveLayouts.U64), this.inner)")
+        assertContains(kt, "Pair(MutRef(allocateNativeCell(this.pos, PrimitiveLayouts.U64).rawAddress, PrimitiveLayouts.U64), this.inner)")
         assertContains(kt, "constPtrFromRustCast(OsFunctions.DEFAULT)")
         assertContains(kt, "rustDerefPtr<OsFunctions>(")
         assertContains(kt, "rustDerefPtr<Custom>(c)")
@@ -4187,7 +4187,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "io.github.kotlinmania.rustlang.core.io.error.Error.from(ErrorKind.InvalidInput)")
         assertContains(kt, "ErrorKind.fromPrim(kindBits) ?: unreachableUnchecked()")
         assertContains(kt, "sliceAsMaybeUninitMut(slice)")
-        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, UnresolvedTypeLayout<MaybeUninit<T>>())")
+        assertContains(kt, "linearMutSliceView(this.buf.asPtr(), len, NativeHandleTypeLayout<MaybeUninit<T>>())")
         assertContains(kt, "addrOf(rustDerefPtr<BorrowedBuf<T>>(borrowedBuf).buf)")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).filled")
         assertContains(kt, "rustDerefPtr<BorrowedBuf<T>>(this.borrowedBuf.asPtr()).init = init")

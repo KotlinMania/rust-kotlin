@@ -158,12 +158,15 @@ primitiveLayoutsByKtType:
   UInt: U32
   Long: I64
   ULong: U64
+  I128: I128
+  U128: U128
   Float: F32
   kotlin.Float: F32
   Double: F64
   F16: F16_LAYOUT
   F128: F128_LAYOUT
   Char: CHAR
+  RustChar: RUST_CHAR
   Unit: UNIT
 
 integerBitCountMethods:
@@ -840,7 +843,7 @@ tryIntoFromOnlyTargetsBySrc:
   ULong: "I128 U128"
 
 coreSliceOrPtrMethods: "asPtr asMutPtr chunksMut chunks chunksExact chunksExactMut binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked splitAtUnchecked splitAtMutUnchecked copyWithin rotateLeft rotateRight swapWithSlice"
-nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal AddressableArrayLocal"
+nonSliceCoreOwnerTypes: "MaybeUninit ConstPtr MutPtr AddressableLocal Ref MutRef SliceRef SliceMut"
 peekMacroMethods: "peek peek2 peek3"
 callbackWrapMethods: "map map_err and_then or_else any all filter find position take_while skip_while for_each flat_map filter_map"
 

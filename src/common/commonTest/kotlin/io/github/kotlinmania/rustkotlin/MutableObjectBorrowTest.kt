@@ -22,7 +22,7 @@ class MutableObjectBorrowTest {
     fun mutablePointerReborrowReadsAndPersistsFieldAndIndexUpdates() {
         val kotlin = renderSingleKotlinFile(MUTABLE_DESCRIPTOR_SET_SOURCE).text
 
-        assertContains(kotlin, "RustMutableReference(MutPtr((raw).rawAddress), DescriptorSet.typeLayout())")
+        assertContains(kotlin, "MutRef((raw).rawAddress, DescriptorSet.typeLayout())")
         assertContains(kotlin, "(set).read().count")
         assertContains(kotlin, "currentValue.count = __rustFieldValue; targetPlace.write(currentValue)")
         assertContains(kotlin, "currentValue.descriptors[index] = __rustFieldValue; targetPlace.write(currentValue)")

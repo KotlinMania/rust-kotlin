@@ -95,8 +95,8 @@ private fun KotlinJ2KEmitter.renderAddressBackedFieldUpdate(
     selfTypeName: String?,
 ): String {
     place.localStorage?.let { storage ->
-        return "$storage.let { targetPlace -> val currentValue = targetPlace.layout.readNative(targetPlace.rawAddress); " +
-            "$update; targetPlace.layout.writeNative(targetPlace.rawAddress, currentValue) }"
+        return "$storage.let { targetPlace -> val currentValue = targetPlace.read(); " +
+            "$update; targetPlace.write(currentValue) }"
     }
     val receiver = renderExpr(place.receiver, indent, selfTypeName)
     if (place.kind == DerefPlaceKind.MUTABLE_REFERENCE) {
@@ -378,6 +378,29 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     }
     if (expr.op is BinOp.Sub) {
         tryRenderManagedSlicePointerDistance(expr.left, expr.right, "sub", indent, selfTypeName)?.let { return it }
+    }
+    if (isCompoundAssignOp(expr.op)) {
+        val leftMutRefLocal = extractSingleSegmentLocalKotlinName(expr.left)
+        val leftMutRefStorage = leftMutRefLocal?.let { currentStackMutRefLocals[it] }
+        if (leftMutRefStorage != null) {
+            val rhsRendered = renderExpr(expr.right, indent, selfTypeName)
+            val bitOp = compoundBitwiseKotlinOp(expr.op)
+            if (bitOp != null) {
+                return "$leftMutRefStorage.write($leftMutRefStorage.read() $bitOp ($rhsRendered))"
+            }
+            val arithOp =
+                when (expr.op) {
+                    is BinOp.AddAssign -> "+"
+                    is BinOp.SubAssign -> "-"
+                    is BinOp.MulAssign -> "*"
+                    is BinOp.DivAssign -> "/"
+                    is BinOp.RemAssign -> "%"
+                    else -> null
+                }
+            if (arithOp != null) {
+                return "$leftMutRefStorage.write($leftMutRefStorage.read() $arithOp ($rhsRendered))"
+            }
+        }
     }
     val leftPointer = rawPointerPointeeType(inferExprRenderedType(expr.left, selfTypeName))
     val rightPointer = rawPointerPointeeType(inferExprRenderedType(expr.right, selfTypeName))
@@ -989,12 +1012,12 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                         return "rustDerefPtr<$expectedCastPointee>($ptrRendered)"
                     }
                     if (!headerContext.rawAbiMode &&
-                        pointeeLayout.startsWith("UnresolvedTypeLayout<") &&
+                        pointeeLayout.startsWith("NativeHandleTypeLayout<") &&
                         pointeeLayout.endsWith(">()")
                     ) {
                         var pointeeTy =
                             pointeeLayout
-                                .removePrefix("UnresolvedTypeLayout<")
+                                .removePrefix("NativeHandleTypeLayout<")
                                 .removeSuffix(">()")
                                 .trim()
                         if (pointeeTy in setOf("List<Any>", "List<Any?>")) {
@@ -1304,9 +1327,13 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             }
         }
         val local = extractSingleSegmentLocalKotlinName(place)
-        local?.let { currentAddressableLocals[it] }?.let {
-            CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-            return "RustMutableReference($it.asMutPtr(), $it.layout)"
+        local?.let { currentAddressableLocals[it] }?.let { storage ->
+            return when {
+                local in currentAddressableArrayElementTypes ->
+                    if (expr.mutability != null) storage else "$storage.asSliceRef()"
+                expr.mutability != null -> storage
+                else -> "$storage.asRef()"
+            }
         }
         val deref = place as? Expr.Unary
         if (deref?.op is UnOp.Deref) {
@@ -1328,12 +1355,12 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
             val sourceType = inferExprRenderedType(deref.expr, selfTypeName)
             val source = renderExpr(deref.expr, indent, selfTypeName)
             when {
-                mutableReferencePointeeType(sourceType) != null -> "($source).reborrow()"
+                mutableReferencePointeeType(sourceType) != null -> source
                 rawPointerPointeeType(sourceType) != null -> {
                     val pointeeLayout = resolveRawPointerPointeeLayout(deref.expr, selfTypeName)
                     val layoutPointeeTy =
-                        if (pointeeLayout.startsWith("UnresolvedTypeLayout<") && pointeeLayout.endsWith(">()")) {
-                            pointeeLayout.removePrefix("UnresolvedTypeLayout<").removeSuffix(">()").trim()
+                        if (pointeeLayout.startsWith("NativeHandleTypeLayout<") && pointeeLayout.endsWith(">()")) {
+                            pointeeLayout.removePrefix("NativeHandleTypeLayout<").removeSuffix(">()").trim()
                         } else {
                             null
                         }
@@ -1365,7 +1392,7 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         }
                     val expectsMutRef = mutableReferencePointeeType(expectedRet) != null
                     if (!expectsMutRef &&
-                        (expectedCastPointee != null || pointeeLayout.startsWith("UnresolvedTypeLayout<")) &&
+                        (expectedCastPointee != null || pointeeLayout.startsWith("NativeHandleTypeLayout<")) &&
                         pointeeTy.isNotEmpty() &&
                         pointeeTy != "*" &&
                         pointeeTy != "Any?" &&
@@ -1376,9 +1403,8 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     } else if (readsRawPointerBorrowAsValue()) {
                         "($pointeeLayout).readNative(($source).rawAddress)"
                     } else {
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutPtr")
-                        "RustMutableReference(MutPtr(($source).rawAddress), $pointeeLayout)"
+                        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
+                        "MutRef(($source).rawAddress, $pointeeLayout)"
                     }
                 }
                 sourceType?.removeSuffix("?")?.trim() in setOf("MutPtr", "ConstPtr") -> {
@@ -1475,9 +1501,9 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     }
                 if (layout != null) {
                     val value = renderExpr(place, indent, selfTypeName)
-                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
+                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.ptr.MutRef")
                     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
-                    return "RustMutableReference(allocateNativeCell($value, $layout), $layout)"
+                    return "MutRef(allocateNativeCell($value, $layout).rawAddress, $layout)"
                 }
             }
             renderExpr(expr.expr, indent, selfTypeName)
@@ -1487,8 +1513,12 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
 
 internal fun KotlinJ2KEmitter.renderExprRawAddr(expr: Expr.RawAddr, indent: String, selfTypeName: String?): String {
     val local = extractSingleSegmentLocalKotlinName(expr.expr)
-    local?.let { currentAddressableLocals[it] }?.let {
-        return if (expr.mutability is PointerMutability.Mut) "$it.asMutPtr()" else "$it.asConstPtr()"
+    local?.let { currentAddressableLocals[it] }?.let { storage ->
+        return when {
+            expr.mutability is PointerMutability.Mut -> "$storage.asMutPtr()"
+            local in currentAddressableArrayElementTypes -> "$storage.asPtr()"
+            else -> "$storage.asConstPtr()"
+        }
     }
     // `&raw const/mut *p` computes the original pointer without reading
     // the pointee or forming a reference, even for uninitialized memory.
@@ -1603,6 +1633,10 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
             }
         }
     }
+    extractSingleSegmentLocalKotlinName(leftExpr)?.let { currentStackMutRefLocals[it] }?.let { storage ->
+        val rhs = renderExpr(expr.right, indent, selfTypeName)
+        return "$storage.write($rhs)"
+    }
     extractAddressBackedFieldPlace(leftExpr, indent, selfTypeName)?.let { chain ->
         val prevParseTarget = currentExpectedParseTargetType
         currentExpectedParseTargetType = chain.leafFieldTy
@@ -1637,7 +1671,7 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = true)) {
             DerefPlaceKind.RAW_POINTER -> {
                 var pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
-                if (pointeeLayout.startsWith("UnresolvedTypeLayout<*>")) {
+                if (pointeeLayout.startsWith("NativeHandleTypeLayout<*>")) {
                     val rhsTy =
                         inferExprRenderedType(expr.right, selfTypeName)
                             ?.removeSuffix("?")
@@ -1676,8 +1710,15 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
                     }
                 return "($pointeeLayout).writeNative((${renderExpr(leftExpr.expr, indent, selfTypeName)}).rawAddress, $renderedRight)"
             }
-            DerefPlaceKind.MUTABLE_REFERENCE ->
+            DerefPlaceKind.MUTABLE_REFERENCE -> {
+                val rhsUnwrapped = unwrapParenOrGroupExpr(expr.right)
+                val rhsDeref = (rhsUnwrapped as? Expr.Unary)?.takeIf { it.op is UnOp.Deref }?.expr
+                val rhsDerefTy = rhsDeref?.let { inferExprRenderedType(it, selfTypeName) }
+                if (rhsDeref != null && (mutableReferencePointeeType(rhsDerefTy) != null || rhsDerefTy?.asKotlinRenderedType()?.simpleName == "Ref")) {
+                    return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).writeCopyFrom(${renderExpr(rhsDeref, indent, selfTypeName)})"
+                }
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write(${renderExpr(expr.right, indent, selfTypeName)})"
+            }
             DerefPlaceKind.MUTABLE_PLACE ->
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).set(${renderExpr(expr.right, indent, selfTypeName)})"
             DerefPlaceKind.REF_CELL_GUARD -> {
@@ -1801,7 +1842,8 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
     val isMutRefDeref =
         isDerefAssign &&
             leftTargetTy?.removeSuffix("?")?.trim()?.let {
-                it.startsWith("RustMutableReference<") || ".mem.RustMutableReference<" in it
+                it.startsWith("MutRef<") || ".ptr.MutRef<" in it ||
+                    it.startsWith("RustMutableReference<") || ".mem.RustMutableReference<" in it
             } == true
     val effectiveTargetTy =
         if (isMutRefDeref) {

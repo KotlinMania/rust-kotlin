@@ -34,6 +34,15 @@ public data class StructReprSpec(
     public val explicitAlign: Long? = null,
 )
 
+public data class ComputedBitfieldLayout(
+    public val name: String,
+    public val byteOffset: Long,
+    public val storageSizeBytes: Long,
+    public val bitOffset: Int,
+    public val bitWidth: Int,
+    public val signed: Boolean,
+)
+
 /**
  * Static and symbolic field layout metadata computed by [StructLayoutComputer].
  */
@@ -44,6 +53,8 @@ public data class ComputedStructFieldLayout(
     public val staticSizeBytes: Long?,
     public val staticAlignBytes: Long?,
     public val offsetExpr: String,
+    public val sizeExpr: String,
+    public val alignExpr: String,
     public val layoutExpr: String,
 )
 
@@ -77,6 +88,7 @@ public data class ComputedStructLayout(
     public val requiredTypeLayoutParams: List<TypeLayoutParamSpec>,
     public val helperOffsetDecls: List<HelperOffsetDecl> = emptyList(),
     public val useBodyPropertiesCtor: Boolean = false,
+    public val bitfields: List<ComputedBitfieldLayout> = emptyList(),
 )
 
 public object StructLayoutComputer {
@@ -172,17 +184,54 @@ public object StructLayoutComputer {
         return computed
     }
 
+    private fun parseFieldBitWidth(attrs: List<Attribute>): Int? {
+        for (attr in attrs) {
+            val metaList = attr.meta as? Meta.List ?: continue
+            val leaf = metaList.path.lastCleanIdent() ?: continue
+            val cursor = RustTokenCursor(metaList.tokens.clone().toList())
+            if (leaf == "bits" && cursor.size == 1) {
+                val width = cursor.longLiteralAt(0)?.toInt()
+                if (width != null && width in 1..64) return width
+            } else if (leaf == "bitfield") {
+                for (idx in 0 until cursor.size - 2) {
+                    if (cursor.identAt(idx) == "bits" && cursor.punctCharAt(idx + 1) == '=') {
+                        val width = cursor.longLiteralAt(idx + 2)?.toInt()
+                        if (width != null && width in 1..64) return width
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun hasBitfieldAttrs(item: Item.Struct): Boolean =
+        when (val f = item.fields) {
+            is Fields.Named ->
+                f.fields.named
+                    .toList()
+                    .any { parseFieldBitWidth(it.attrs) != null }
+            is Fields.Unnamed ->
+                f.fields.unnamed
+                    .toList()
+                    .any { parseFieldBitWidth(it.attrs) != null }
+            is Fields.Unit -> false
+        }
+
     internal fun shouldEmitStructTypeLayout(
         item: Item.Struct,
         emitter: KotlinJ2KEmitter,
     ): Boolean {
         val repr = parseStructRepr(item.attrs)
         return repr.isReprC ||
-            (emitter.headerContext.isBatchCrateOutput && hasConcreteScalarTransparentLayout(item)) ||
+            repr.isTransparent ||
             repr.packedAlign != null ||
+            repr.explicitAlign != null ||
+            hasBitfieldAttrs(item) ||
+            (emitter.headerContext.isBatchCrateOutput && hasConcreteScalarTransparentLayout(item)) ||
             emitter.hasReprSimdAttr(item.attrs) ||
             emitter.headerContext.finalClasses ||
-            emitter.sameFileLayoutIndex().hasRawMemoryOrFfiUsage
+            emitter.sameFileLayoutIndex().hasRawMemoryOrFfiUsage ||
+            item.generics.params.isEmpty()
     }
 
     private fun computeStructLayoutUncached(
@@ -223,7 +272,7 @@ public object StructLayoutComputer {
                 return null
             }
 
-            val rawFields: List<Pair<String, SynType>> =
+            val rawFields: List<Triple<String, SynType, Int?>> =
                 when (val f = item.fields) {
                     is Fields.Unit -> emptyList()
                     is Fields.Named -> {
@@ -235,15 +284,16 @@ public object StructLayoutComputer {
                                 if (isDocOnlyCfgAttribute(field.attrs)) continue
                                 val fName = rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
                                 if (!seenFieldNames.add(fName)) continue
+                                val bitWidth = parseFieldBitWidth(field.attrs)
                                 val unwrappedFieldTy = emitter.unwrapPaddingSynType(field.ty)
                                 if (useFinalAbiLayout && unwrappedFieldTy is SynType.Tuple && unwrappedFieldTy.elems.len() >= 2) {
                                     for ((tIdx, elemTy) in unwrappedFieldTy.elems.toList().withIndex()) {
                                         val subName = "$fName$tIdx"
                                         if (!seenFieldNames.add(subName)) continue
-                                        add(subName to elemTy)
+                                        add(Triple(subName, elemTy, null))
                                     }
                                 } else {
-                                    add(fName to field.ty)
+                                    add(Triple(fName, field.ty, bitWidth))
                                 }
                             }
                         }
@@ -255,7 +305,7 @@ public object StructLayoutComputer {
                                 .filterNot { isDocOnlyCfgAttribute(it.attrs) }
                         val arity = activeUnnamed.size
                         activeUnnamed.mapIndexed { idx, field ->
-                            tupleFieldPropertyName(idx, arity) to field.ty
+                            Triple(tupleFieldPropertyName(idx, arity), field.ty, parseFieldBitWidth(field.attrs))
                         }
                     }
                 }
@@ -276,6 +326,7 @@ public object StructLayoutComputer {
 
             val usedTypeParams = linkedSetOf<String>()
             val computedFields = mutableListOf<ComputedStructFieldLayout>()
+            val computedBitfields = mutableListOf<ComputedBitfieldLayout>()
             val helperOffsetDecls = mutableListOf<HelperOffsetDecl>()
             var allStatic = true
             var allAlignsStatic = true
@@ -283,9 +334,12 @@ public object StructLayoutComputer {
             var maxEffAlign = repr.explicitAlign ?: 1L
             var runningSymbolicEndExpr = "0L"
             val dynamicEffAlignExprs = mutableListOf<String>()
+            var activeBitUnitOffset = -1L
+            var activeBitUnitSize = 0L
+            var activeBitCursor = 0
 
             for ((fieldIndex, entry) in rawFields.withIndex()) {
-                val (ktFieldName, fieldSynType) = entry
+                val (ktFieldName, fieldSynType, bitWidth) = entry
                 val ktFieldType = emitter.renderType(fieldSynType, selfWithGenerics)
                 val resolvedField =
                     resolveFieldLayoutSpec(
@@ -318,9 +372,21 @@ public object StructLayoutComputer {
                         dynAlign
                     }
 
+                val packsIntoActiveBitUnit =
+                    bitWidth != null &&
+                        allStatic &&
+                        resolvedField.staticSize != null &&
+                        resolvedField.staticSize in 1L..8L &&
+                        activeBitUnitOffset >= 0L &&
+                        activeBitUnitSize == resolvedField.staticSize &&
+                        activeBitCursor + bitWidth <= (resolvedField.staticSize * 8L).toInt()
+
                 val fieldStaticOffset: Long?
                 val fieldOffsetExpr: String
-                if (allStatic && effStaticAlign != null) {
+                if (packsIntoActiveBitUnit) {
+                    fieldStaticOffset = activeBitUnitOffset
+                    fieldOffsetExpr = "${activeBitUnitOffset}L"
+                } else if (allStatic && effStaticAlign != null) {
                     val aligned = alignUp(runningOffset, effStaticAlign)
                     fieldStaticOffset = aligned
                     fieldOffsetExpr = "${aligned}L"
@@ -355,6 +421,32 @@ public object StructLayoutComputer {
                     }
                 }
 
+                if (bitWidth != null && fieldStaticOffset != null && resolvedField.staticSize != null && resolvedField.staticSize in 1L..8L) {
+                    val storageBytes = resolvedField.staticSize
+                    val storageBits = (storageBytes * 8L).toInt()
+                    if (activeBitUnitOffset < 0L || activeBitUnitSize != storageBytes || activeBitCursor + bitWidth > storageBits) {
+                        activeBitUnitOffset = fieldStaticOffset
+                        activeBitUnitSize = storageBytes
+                        activeBitCursor = 0
+                    }
+                    val numKind = emitter.resolveNumericKind(ktFieldType)
+                    val isSignedBitfield = numKind in setOf(NumericKind.I8, NumericKind.I16, NumericKind.I32, NumericKind.I64)
+                    computedBitfields +=
+                        ComputedBitfieldLayout(
+                            name = ktFieldName,
+                            byteOffset = activeBitUnitOffset,
+                            storageSizeBytes = activeBitUnitSize,
+                            bitOffset = activeBitCursor,
+                            bitWidth = bitWidth,
+                            signed = isSignedBitfield,
+                        )
+                    activeBitCursor += bitWidth
+                } else {
+                    activeBitUnitOffset = -1L
+                    activeBitUnitSize = 0L
+                    activeBitCursor = 0
+                }
+
                 computedFields +=
                     ComputedStructFieldLayout(
                         kotlinFieldName = ktFieldName,
@@ -363,6 +455,8 @@ public object StructLayoutComputer {
                         staticSizeBytes = resolvedField.staticSize,
                         staticAlignBytes = effStaticAlign,
                         offsetExpr = fieldOffsetExpr,
+                        sizeExpr = resolvedField.sizeExpr,
+                        alignExpr = resolvedField.alignExpr,
                         layoutExpr = resolvedField.layoutExpr,
                     )
             }
@@ -425,6 +519,8 @@ public object StructLayoutComputer {
                         adjustedHelperOffsetDecls.forEach { add(KotlinTokenWalker(it.helperInitExpr)) }
                         adjustedComputedFields.forEach {
                             add(KotlinTokenWalker(it.offsetExpr))
+                            add(KotlinTokenWalker(it.sizeExpr))
+                            add(KotlinTokenWalker(it.alignExpr))
                             add(KotlinTokenWalker(it.layoutExpr))
                         }
                     }
@@ -455,6 +551,8 @@ public object StructLayoutComputer {
                         adjustedComputedFields.map { field ->
                             field.copy(
                                 offsetExpr = rewriteExpr(field.offsetExpr),
+                                sizeExpr = rewriteExpr(field.sizeExpr),
+                                alignExpr = rewriteExpr(field.alignExpr),
                                 layoutExpr = rewriteExpr(field.layoutExpr),
                             )
                         }
@@ -472,6 +570,7 @@ public object StructLayoutComputer {
                 requiredTypeLayoutParams = requiredParams + constLayoutParams,
                 helperOffsetDecls = adjustedHelperOffsetDecls,
                 useBodyPropertiesCtor = useFinalAbiLayout && computedFields.size > 64,
+                bitfields = computedBitfields.toList(),
             )
         } finally {
             emitter.activeTypeParamNames = prevStructTypeParams
@@ -537,7 +636,14 @@ public object StructLayoutComputer {
         visiting: Set<String>,
     ): FieldLayoutSpec? {
         val cleanRenderedKt = renderedFieldKt.trim()
-        if (cleanRenderedKt.endsWith("?")) return null
+        if (cleanRenderedKt.endsWith("?")) {
+            val nonNullInner = cleanRenderedKt.removeSuffix("?").trim()
+            if (emitter.isRuntimeRustCharType(nonNullInner)) {
+                val layout = requireNotNull(emitter.primitiveTypeLayoutExpression(cleanRenderedKt))
+                return FieldLayoutSpec(4L, 4L, "4L", "4L", layout)
+            }
+            return null
+        }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
         val memPkg = "$coreNs.mem"
         val unwrappedRaw = emitter.unwrapPaddingSynType(rawType)
@@ -707,8 +813,8 @@ public object StructLayoutComputer {
             NumericKind.U64 -> fixed(8L, "U64")
             NumericKind.F64 -> fixed(8L, "F64")
             NumericKind.F128 -> fixed(16L, "F128_LAYOUT")
-            NumericKind.I128 -> fixed(16L, "i128Layout(::I128, { it.high }, { it.low })")
-            NumericKind.U128 -> fixed(16L, "u128Layout(::U128, { it.high }, { it.low })")
+            NumericKind.I128 -> fixed(16L, "I128")
+            NumericKind.U128 -> fixed(16L, "U128")
         }
     }
 
@@ -765,16 +871,6 @@ public object StructLayoutComputer {
         }
     }
 
-    private fun toByteOffsetExpr(offsetExpr: String): String =
-        when {
-            offsetExpr == "0L" -> "offset"
-            offsetExpr.endsWith("L") && offsetExpr.dropLast(1).all { it.isDigit() } ->
-                "offset + ${offsetExpr.dropLast(1)}"
-            offsetExpr.all { it.isLetterOrDigit() || it == '_' } ->
-                "offset + $offsetExpr.toInt()"
-            else -> "offset + ($offsetExpr).toInt()"
-        }
-
     internal fun renderStructTypeLayoutMethod(
         layout: ComputedStructLayout,
         genericTypeParamsRendered: String,
@@ -788,79 +884,144 @@ public object StructLayoutComputer {
         whereClause: String = "",
     ): String {
         val memPkg = "$coreNamespace.mem"
-        val typeLayoutRef =
+        fun memSym(symbol: String): String =
             if (emitter != null) {
-                qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
+                qualOrImportMemSymbol(symbol, memPkg, emitter)
             } else {
-                "$memPkg.TypeLayout"
+                "$memPkg.$symbol"
             }
+
+        val structLayoutRef = memSym("StructLayout")
+        val structTypeLayoutRef = memSym("StructTypeLayout")
+        val reprKindRef = memSym("ReprKind")
+        val fieldSpecRef = if (layout.fields.isNotEmpty()) memSym("FieldSpec") else null
+        val bitfieldLayoutRef = if (layout.bitfields.isNotEmpty()) memSym("BitfieldLayout") else null
+
         val paramsSig = layout.requiredTypeLayoutParams.joinToString(", ") { "${it.paramName}: ${it.paramType}" }
         val fnTypeParams = if (genericTypeParamsRendered.isNotEmpty()) "$genericTypeParamsRendered " else ""
         val functionIndent = if (localFunctionName == null) "$indent    " else indent
-        val objectIndent = "$functionIndent    "
-        val memberIndent = "$objectIndent    "
         val visibility = if (localFunctionName == null) "public " else ""
         val functionName = localFunctionName ?: "typeLayout"
-        val sb = StringBuilder()
-        sb.append("$functionIndent${visibility}fun $fnTypeParams$functionName($paramsSig): $typeLayoutRef<$selfTypeWithGenerics>$whereClause =\n")
-        sb.append("${objectIndent}object : $typeLayoutRef<$selfTypeWithGenerics> {\n")
-        sb.append("${memberIndent}override val alignBytes: Long = ${layout.alignExpr}\n")
-        for ((helperName, helperInit) in layout.helperOffsetDecls) {
-            sb.append("${memberIndent}private val $helperName: Long = $helperInit\n")
-        }
-        sb.append("${memberIndent}override val sizeBytes: Long = ${layout.sizeExpr}\n")
-        fun appendStructReadBody(
-            methodSig: String,
-            buildReadCall: (ComputedStructFieldLayout) -> String,
-        ) {
-            sb.append("${memberIndent}override fun $methodSig: $selfTypeWithGenerics =\n")
-            if (layout.fields.isEmpty()) {
-                sb.append("$memberIndent    ${layout.structKotlinName}()\n")
-            } else if (useBodyPropertiesCtor) {
-                sb.append("$memberIndent    ${layout.structKotlinName}().apply {\n")
-                for (field in layout.fields) {
-                    val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
-                    val readExpr = adaptReadExprForFieldType(buildReadCall(field), effectiveType, field.layoutExpr)
-                    sb.append("$memberIndent        this.${field.kotlinFieldName} = $readExpr\n")
-                }
-                sb.append("$memberIndent    }\n")
-            } else {
-                sb.append("$memberIndent    ${layout.structKotlinName}(\n")
-                for (field in layout.fields) {
-                    val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
-                    val readExpr = adaptReadExprForFieldType(buildReadCall(field), effectiveType, field.layoutExpr)
-                    sb.append("$memberIndent        $readExpr,\n")
-                }
-                sb.append("$memberIndent    )\n")
+        val isStaticCompanionSingleton =
+            localFunctionName == null &&
+                genericTypeParamsRendered.isEmpty() &&
+                layout.requiredTypeLayoutParams.isEmpty()
+
+        val reprEnumValue =
+            when {
+                layout.repr.isTransparent -> "$reprKindRef.TRANSPARENT"
+                layout.repr.isReprC -> "$reprKindRef.C"
+                else -> "$reprKindRef.RUST"
             }
+
+        fun appendComputeCall(sb: StringBuilder, callIndent: String) {
+            val argIndent = "$callIndent    "
+            sb.append("${callIndent}$structLayoutRef.compute(\n")
+            sb.append("${argIndent}name = \"${layout.structKotlinName}\",\n")
+            if (layout.fields.isEmpty()) {
+                sb.append("${argIndent}fields = emptyList(),\n")
+            } else {
+                sb.append("${argIndent}fields = listOf(\n")
+                for (field in layout.fields) {
+                    sb.append("$argIndent    $fieldSpecRef(\"${field.kotlinFieldName}\", ${field.sizeExpr}, ${field.alignExpr}),\n")
+                }
+                sb.append("$argIndent),\n")
+            }
+            sb.append("${argIndent}repr = $reprEnumValue,\n")
+            if (layout.repr.packedAlign != null && layout.repr.explicitAlign == null && !layout.repr.isTransparent) {
+                sb.append("${argIndent}packedAlign = ${layout.repr.packedAlign}L,\n")
+            }
+            if (layout.repr.explicitAlign != null) {
+                sb.append("${argIndent}explicitAlign = ${layout.repr.explicitAlign}L,\n")
+            }
+            if (layout.bitfields.isNotEmpty()) {
+                sb.append("${argIndent}bitfields = listOf(\n")
+                for (bf in layout.bitfields) {
+                    sb.append(
+                        "$argIndent    $bitfieldLayoutRef(\"${bf.name}\", ${bf.byteOffset}L, ${bf.storageSizeBytes}L, ${bf.bitOffset}, ${bf.bitWidth}, ${bf.signed}),\n",
+                    )
+                }
+                sb.append("$argIndent),\n")
+            }
+            sb.append("$callIndent)")
         }
-        fun appendStructWriteBody(
-            methodSig: String,
-            buildWriteStmt: (ComputedStructFieldLayout, String) -> String,
-        ) {
-            sb.append("${memberIndent}override fun $methodSig {\n")
+
+        fun fieldAddrExpr(field: ComputedStructFieldLayout, dynamicOffsetBase: String): String =
+            when {
+                field.staticOffsetBytes == 0L -> "addr"
+                field.staticOffsetBytes != null -> "addr + ${field.staticOffsetBytes}L"
+                else -> "addr + $dynamicOffsetBase.offsetOf(\"${field.kotlinFieldName}\")"
+            }
+
+        fun appendReaderLambda(sb: StringBuilder, lambdaIndent: String, dynamicOffsetBase: String) {
+            val bodyIndent = "$lambdaIndent    "
+            sb.append("$lambdaIndent{ addr ->\n")
+            if (layout.fields.isEmpty()) {
+                sb.append("${bodyIndent}${layout.structKotlinName}()\n")
+            } else if (useBodyPropertiesCtor) {
+                sb.append("${bodyIndent}${layout.structKotlinName}().apply {\n")
+                for (field in layout.fields) {
+                    val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
+                    val addrExpr = fieldAddrExpr(field, dynamicOffsetBase)
+                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr)
+                    sb.append("$bodyIndent    this.${field.kotlinFieldName} = $readExpr\n")
+                }
+                sb.append("$bodyIndent}\n")
+            } else {
+                sb.append("${bodyIndent}${layout.structKotlinName}(\n")
+                for (field in layout.fields) {
+                    val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
+                    val addrExpr = fieldAddrExpr(field, dynamicOffsetBase)
+                    val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr)
+                    sb.append("$bodyIndent    $readExpr,\n")
+                }
+                sb.append("$bodyIndent)\n")
+            }
+            sb.append("$lambdaIndent}")
+        }
+
+        fun appendWriterLambda(sb: StringBuilder, lambdaIndent: String, dynamicOffsetBase: String) {
+            val bodyIndent = "$lambdaIndent    "
+            sb.append("$lambdaIndent{ addr, value ->\n")
             for (field in layout.fields) {
                 val effectiveType = emittedFieldTypesByName[field.kotlinFieldName] ?: field.kotlinFieldType
                 val writeValExpr = adaptWriteValueExprForFieldType("value.${field.kotlinFieldName}", effectiveType, field.layoutExpr)
-                sb.append("$memberIndent    ${buildWriteStmt(field, writeValExpr)}\n")
+                val addrExpr = fieldAddrExpr(field, dynamicOffsetBase)
+                sb.append("$bodyIndent(${field.layoutExpr}).writeNative($addrExpr, $writeValExpr)\n")
             }
-            sb.append("$memberIndent}\n")
+            sb.append("$lambdaIndent}")
         }
-        appendStructReadBody("readNative(addr: Long)") { field ->
-            val addrExpr = if (field.offsetExpr == "0L") "addr" else "addr + ${field.offsetExpr}"
-            "(${field.layoutExpr}).readNative($addrExpr)"
+
+        val sb = StringBuilder()
+        if (isStaticCompanionSingleton) {
+            val exprIndent = "$functionIndent    "
+            val argIndent = "$exprIndent    "
+            sb.append("${functionIndent}public val TYPE_LAYOUT: $structTypeLayoutRef<$selfTypeWithGenerics> =\n")
+            sb.append("${exprIndent}$structTypeLayoutRef(\n")
+            appendComputeCall(sb, argIndent)
+            sb.append(",\n")
+            appendReaderLambda(sb, argIndent, "TYPE_LAYOUT.structLayout")
+            sb.append(",\n")
+            appendWriterLambda(sb, argIndent, "TYPE_LAYOUT.structLayout")
+            sb.append(",\n")
+            sb.append("$exprIndent)\n\n")
+            sb.append("${functionIndent}public fun typeLayout(): $structTypeLayoutRef<$selfTypeWithGenerics> = TYPE_LAYOUT")
+        } else {
+            val bodyIndent = "$functionIndent    "
+            val argIndent = "$bodyIndent    "
+            sb.append("$functionIndent${visibility}fun $fnTypeParams$functionName($paramsSig): $structTypeLayoutRef<$selfTypeWithGenerics>$whereClause {\n")
+            sb.append("${bodyIndent}val structLayout =\n")
+            appendComputeCall(sb, argIndent)
+            sb.append("\n")
+            sb.append("${bodyIndent}return $structTypeLayoutRef(\n")
+            sb.append("${argIndent}structLayout,\n")
+            appendReaderLambda(sb, argIndent, "structLayout")
+            sb.append(",\n")
+            appendWriterLambda(sb, argIndent, "structLayout")
+            sb.append(",\n")
+            sb.append("$bodyIndent)\n")
+            sb.append("$functionIndent}")
         }
-        appendStructWriteBody("writeNative(addr: Long, value: $selfTypeWithGenerics)") { field, writeValExpr ->
-            val addrExpr = if (field.offsetExpr == "0L") "addr" else "addr + ${field.offsetExpr}"
-            "(${field.layoutExpr}).writeNative($addrExpr, $writeValExpr)"
-        }
-        appendStructReadBody("readBytes(buf: ByteArray, offset: Int)") { field ->
-            "(${field.layoutExpr}).readBytes(buf, ${toByteOffsetExpr(field.offsetExpr)})"
-        }
-        appendStructWriteBody("writeBytes(buf: ByteArray, offset: Int, value: $selfTypeWithGenerics)") { field, writeValExpr ->
-            "(${field.layoutExpr}).writeBytes(buf, ${toByteOffsetExpr(field.offsetExpr)}, $writeValExpr)"
-        }
-        sb.append("$objectIndent}")
         return sb.toString()
     }
 

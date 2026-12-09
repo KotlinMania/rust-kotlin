@@ -1074,7 +1074,7 @@ public object CoreIntrinsicLowering {
         val memPkg = "${resolveCoreNamespace(emitter.headerContext)}.mem"
         val clean = renderedType.trim()
         emitter.lookupInScopeTypeLayoutLocal(clean, memPkg)?.let { return it }
-        return emitter.resolveStructOrUnresolvedTypeLayoutExpr(clean, memPkg)
+        return emitter.resolveConcreteTypeLayoutExpr(clean, memPkg)
     }
 
     internal fun renderConstEvalSelectMacro(
@@ -1327,8 +1327,8 @@ public object CoreIntrinsicLowering {
             if (srcRendered == null && dstRendered != null) {
                 val dstLayout = dstSyn?.let { resolveTypeLayoutExpression(it, selfTypeName, emitter) } ?: resolveRenderedTypeLayoutExpression(dstRendered, emitter)
                 registerCoreImport(emitter, "$memPkg.transmuteWithLayouts")
-                registerCoreImport(emitter, "$memPkg.UnresolvedTypeLayout")
-                return "transmuteWithLayouts<Any?, $dstRendered>($renderedArg, UnresolvedTypeLayout<Any?>(), $dstLayout)"
+                registerCoreImport(emitter, "$memPkg.NativeHandleTypeLayout")
+                return "transmuteWithLayouts<Any?, $dstRendered>($renderedArg, NativeHandleTypeLayout<Any?>(), $dstLayout)"
             }
             val fnName = if (rawTransmuteIdent == "transmute_unchecked") "transmuteUnchecked" else "transmute"
             if (emitter.headerContext.packageName != memPkg) registerCoreImport(emitter, "$memPkg.$fnName")

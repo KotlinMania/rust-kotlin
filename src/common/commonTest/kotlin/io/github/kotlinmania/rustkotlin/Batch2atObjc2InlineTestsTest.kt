@@ -154,10 +154,10 @@ class Batch2atObjc2InlineTestsTest {
         assertFalse(inlineKt.contains("assertNotImplAny"), inlineKt)
         assertContains(inlineKt, "Result.Ok<Unit, RustAllocString>(Unit)")
         assertContains(inlineKt, "Result.Err<Unit, RustAllocString>(RustAllocString.from(\"nope\"))")
-        assertContains(inlineKt, "MaybeUninit.uninit(UnresolvedTypeLayout<MyClass>())")
-        assertContains(inlineKt, "CELL.get().write(MaybeUninit.new(MyClass(7), UnresolvedTypeLayout<MyClass>()), UnresolvedTypeLayout<MaybeUninit<MyClass>>())")
-        assertContains(inlineKt, "CELL.get().read(UnresolvedTypeLayout<MaybeUninit<MyClass>>()).assumeInit()")
-        assertContains(inlineKt, "val m: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new())")
+        assertContains(inlineKt, "MaybeUninit.uninit(NativeHandleTypeLayout<MyClass>())")
+        assertContains(inlineKt, "CELL.get().write(MaybeUninit.new(MyClass(7), NativeHandleTypeLayout<MyClass>()), NativeHandleTypeLayout<MaybeUninit<MyClass>>())")
+        assertContains(inlineKt, "CELL.get().read(NativeHandleTypeLayout<MaybeUninit<MyClass>>()).assumeInit()")
+        assertContains(inlineKt, "val m: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new<Int>(PrimitiveLayouts.I32))")
         assertContains(inlineKt, "m.lock().deref().push(1)")
         assertFalse(inlineKt.contains("m.lock().unwrap()"), inlineKt)
     }
@@ -258,15 +258,15 @@ class Batch2atObjc2InlineTestsTest {
 
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODINGS")
         assertContains(inlineKt, "import io.github.kotlinmania.sample.encode.ENCODING_RETURN")
-        assertContains(inlineKt, "val OPERATIONS: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new())")
+        assertContains(inlineKt, "val OPERATIONS: Mutex<Vec<Int, Global>> = Mutex.new(Vec.new<Int>(PrimitiveLayouts.I32))")
         assertContains(inlineKt, "public override val ENCODING_REF: Encoding")
         assertContains(inlineKt, "get() = Companion.ENCODING_REF")
-        assertContains(inlineKt, "OBJC2_CLASS.get().write(MaybeUninit.new(c, UnresolvedTypeLayout<AnyClass>()), UnresolvedTypeLayout<MaybeUninit<AnyClass>>())")
+        assertContains(inlineKt, "OBJC2_CLASS.get().write(MaybeUninit.new(c, NativeHandleTypeLayout<AnyClass>()), NativeHandleTypeLayout<MaybeUninit<AnyClass>>())")
         assertContains(inlineKt, "OPERATIONS.lock().deref().push(1)")
         assertContains(inlineKt, "val name = \"io::github::kotlinmania::sample::verify\"")
         assertContains(inlineKt, "cls.verifySel(1u, Unit.ENCODINGS, UInt.ENCODING)")
         assertContains(inlineKt, "cls.verifySel(2u, listOf(UInt.ENCODING), Unit.ENCODING_RETURN)")
         assertContains(inlineKt, "cls.verifySel(3u, listOf(Int.ENCODING, Int.ENCODING), Int.ENCODING)")
-        assertContains(inlineKt, "OBJC2_CLASS.get().read(UnresolvedTypeLayout<MaybeUninit<AnyClass>>()).assumeInit()")
+        assertContains(inlineKt, "OBJC2_CLASS.get().read(NativeHandleTypeLayout<MaybeUninit<AnyClass>>()).assumeInit()")
     }
 }

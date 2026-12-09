@@ -261,6 +261,8 @@ internal class KotlinJ2KEmitter(
     internal var currentSourceParameterTypes: Map<String, SynType> = emptyMap()
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
+    internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
+    internal var currentBlockUsesStackFrame: Boolean = false
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
     internal var currentWitnessedTraitBounds: Map<String, Set<String>> = emptyMap()
     internal var currentTypeParamTraitBounds: Map<String, Set<String>> = emptyMap()

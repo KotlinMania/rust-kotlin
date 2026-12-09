@@ -50,6 +50,29 @@ internal fun FfiInteropCollector.buildCHeaderContent(stemSnake: String): String 
     sb.append("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n")
     sb.append("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n")
 
+    for (st in reprCStructs) {
+        val usePragmaPack = st.packedAlign != null && st.packedAlign > 1L
+        if (usePragmaPack) sb.append("#pragma pack(push, ${st.packedAlign})\n")
+        val attrsPrefix =
+            buildString {
+                if (st.packedAlign == 1L) append("__attribute__((packed)) ")
+                if (st.explicitAlign != null) append("__attribute__((aligned(${st.explicitAlign}))) ")
+            }
+        sb.append("typedef struct ${attrsPrefix}km_c_${st.cName} {\n")
+        for (f in st.fields) {
+            val arrSuffix = f.arrayLen?.let { "[$it]" }.orEmpty()
+            sb.append("    ${f.cType} ${f.cName}$arrSuffix;\n")
+        }
+        sb.append("} km_c_${st.cName}_t;\n")
+        if (usePragmaPack) sb.append("#pragma pack(pop)\n")
+        sb.append("#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L\n")
+        sb.append("_Static_assert(sizeof(km_c_${st.cName}_t) == ${st.sizeBytes}, \"km_c_${st.cName}_t size mismatch\");\n")
+        for (f in st.fields) {
+            sb.append("_Static_assert(offsetof(km_c_${st.cName}_t, ${f.cName}) == ${f.offsetBytes}, \"km_c_${st.cName}_t.${f.cName} offset mismatch\");\n")
+        }
+        sb.append("#endif\n\n")
+    }
+
     val emittedPrototypes = linkedSetOf<String>()
     for (st in foreignStatics) {
         if (!isBridgeableStaticInCWrapper(st)) continue

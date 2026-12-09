@@ -591,6 +591,8 @@ private class BlockEmissionScope(
     ) {
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
+        val prevStackMutRefLocals = emitter.currentStackMutRefLocals
+        val prevBlockUsesStackFrame = emitter.currentBlockUsesStackFrame
         val prevTypedLocals = emitter.currentTypedLocals
         val prevRefTypedLocals = emitter.currentRefTypedLocals
         val prevDefaultPrimitiveLitLocals = emitter.currentDefaultPrimitiveLitLocals
@@ -610,11 +612,14 @@ private class BlockEmissionScope(
         emitter.currentExpectedNumericKind = null
         emitter.currentTailExpectsUnitResultOk = false
         emitter.currentExpectedParseTargetType = null
+        emitter.currentBlockUsesStackFrame = false
         emitter.activeLocalBlockItems = localScopeItems + prevLocalBlockItems
         emitter.scopeBuilder.enterCompr()
         try {
             registerLocalItemsAndScopes(prevLocalForeignRenames)
+            val preBodyCount = lines.size
             emitHoistedLocalItems(innerIndent, lines)
+            val bodyStartIndex = lines.size
             renderStmtsRange(
                 startIdx = 0,
                 endIdx = stmts.size,
@@ -629,6 +634,25 @@ private class BlockEmissionScope(
             if (closeBraceTrivia.isNotBlank()) lines += closeBraceTrivia.trimEnd('\n')
             lines.addAll(trailingInjectedLines)
             if (emitter.headerContext.isBatchCrateOutput) emitter.sanitizeBatchBlockLocals(lines)
+            if (emitter.currentBlockUsesStackFrame && lines.size > bodyStartIndex) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.withStackFrame")
+                val bodyLines = lines.subList(bodyStartIndex, lines.size).toList()
+                while (lines.size > bodyStartIndex) {
+                    lines.removeAt(lines.lastIndex)
+                }
+                val returnPrefix = if (returnsValue) "return " else ""
+                lines += "${innerIndent}${returnPrefix}withStackFrame { stackFrame ->"
+                for (bLine in bodyLines) {
+                    val indented =
+                        bLine
+                            .split('\n')
+                            .joinToString("\n") { sub -> if (sub.isEmpty()) sub else "    $sub" }
+                    lines += indented
+                }
+                lines += "$innerIndent}"
+            }
+            if (preBodyCount < 0) error("unreachable")
         } finally {
             emitter.inspector.declaredTopLevelFnRawNames.removeAll(savedBlockLocalFnRawNames)
             emitter.inspector.externFnKotlinNames.removeAll(savedBlockLocalExternFnNames)
@@ -646,6 +670,8 @@ private class BlockEmissionScope(
             emitter.currentExpectedParseTargetType = blockEntryExpectedParseTarget
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
+            emitter.currentStackMutRefLocals = prevStackMutRefLocals
+            emitter.currentBlockUsesStackFrame = prevBlockUsesStackFrame
             emitter.currentTypedLocals = prevTypedLocals
             emitter.currentRefTypedLocals = prevRefTypedLocals
             emitter.currentDefaultPrimitiveLitLocals = prevDefaultPrimitiveLitLocals
@@ -755,37 +781,8 @@ private class BlockEmissionScope(
                 }
                 lines += rendered
             }
-            val storage = if (stmt is Stmt.Local) scopedAggregateStorage(stmt) else null
-            if (storage != null) {
-                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.intrinsics.kmDealloc")
-                lines += "${innerIndent}try {"
-                renderStmtsRange(
-                    startIdx = idx + 1,
-                    endIdx = endIdx,
-                    lines = lines,
-                    innerIndent = "$innerIndent    ",
-                    returnsValue = returnsValue,
-                    effectiveLastExecIdx = effectiveLastExecIdx,
-                    blockEntryExpectedKind = blockEntryExpectedKind,
-                    blockEntryTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk,
-                    blockEntryExpectedParseTarget = blockEntryExpectedParseTarget,
-                )
-                lines += "$innerIndent} finally {"
-                lines += "$innerIndent    kmDealloc($storage.rawAddress, maxOf(1L, $storage.layout.sizeBytes), maxOf(1L, $storage.layout.alignBytes))"
-                lines += "$innerIndent}"
-                return
-            }
             idx++
         }
-    }
-
-    private fun scopedAggregateStorage(local: Stmt.Local): String? {
-        val binding = emitter.unwrapTransparentPat(local.pat) as? Pat.Ident ?: return null
-        val name = emitter.scopeBuilder.resolveLocalKotlinName(binding.ident.cleanIdent()) ?: return null
-        val storage = emitter.currentAddressableLocals[name] ?: return null
-        val type = emitter.addressableLocalSourceType(local) ?: return null
-        return storage.takeIf { emitter.localReprCStruct(type) != null }
     }
 
     private fun inferLocalTargetFromNextTraitReturnStmt(
@@ -2857,11 +2854,16 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 ?: inferEmptyListElementTypeFromReturn(currentEnclosingReturnRenderedType)
         if (inferredElem != null) {
             val resolvedElem = registerInferredListElemImportIfNeeded(inferredElem)
+            val elemLayout = resolveRenderedTypeLayoutExpr(resolvedElem)
             rhs =
                 when {
-                    rhs == "Vec.new()" -> "Vec.new<$resolvedElem>()"
-                    rhs.startsWith("Vec.withCapacity(") -> "Vec.withCapacity<$resolvedElem>(${rhs.removePrefix("Vec.withCapacity(")}"
-                    rhs.contains("Vec.tryWithCapacity(") -> rhs.replaceFirst("Vec.tryWithCapacity(", "Vec.tryWithCapacity<$resolvedElem>(")
+                    rhs == "Vec.new()" -> "Vec.new<$resolvedElem>($elemLayout)"
+                    rhs.startsWith("Vec.withCapacity(") && rhs.endsWith(")") -> {
+                        val capArg = rhs.removePrefix("Vec.withCapacity(").dropLast(1)
+                        "Vec.withCapacity<$resolvedElem>($capArg, $elemLayout)"
+                    }
+                    rhs.contains("Vec.tryWithCapacity(") ->
+                        rhs.replaceFirst("Vec.tryWithCapacity(", "Vec.tryWithCapacity<$resolvedElem>(")
                     rhs == "mutableListOf()" -> "mutableListOf<$resolvedElem>()"
                     else -> "ArrayList<$resolvedElem>(${rhs.removePrefix("ArrayList(")}"
                 }
@@ -2892,12 +2894,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                             val elemTy = EmptyListLocalElemTypeInferrer(this, patElems[idx], selfTypeName).infer(remainingStmts)
                             if (elemTy != null) {
                                 val resolvedElem = registerInferredListElemImportIfNeeded(elemTy)
+                                val elemLayout = resolveRenderedTypeLayoutExpr(resolvedElem)
                                 changed = true
                                 extractRawParamIdent(patElems[idx])?.let { rawElem ->
                                     val ktElem = scopeBuilder.resolveLocalKotlinName(rawElem) ?: rustValueIdentToKotlin(rawElem)
                                     currentTypedLocals = currentTypedLocals + (ktElem to "Vec<$resolvedElem, Global>")
                                 }
-                                "Vec.new<$resolvedElem>()"
+                                "Vec.new<$resolvedElem>($elemLayout)"
                             } else {
                                 part
                             }
@@ -3072,6 +3075,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         if (typeAnnotation == "String") typeAnnotation = "StringBuilder"
     }
     currentAddressableLocals = currentAddressableLocals - patText
+    currentStackMutRefLocals = currentStackMutRefLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
     recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else inferredMapInitType ?: preBindInitType, preBindTupleElemSynTypes = preBindTupleElemSynTypes)
     recordLocalClosureParamSynTypes(patText, initExpr)
@@ -4123,7 +4127,7 @@ private object EscapingUnsafeCellLocalLowering : LocalBindingLowering() {
                             "PrimitiveLayouts.mutPtrLayout(${emitter.activeCfgProfile.pointerWidth}L)"
                         isConstRawPointerRenderedType(initTy) || initTy == "ConstPtr" ->
                             "PrimitiveLayouts.constPtrLayout(${emitter.activeCfgProfile.pointerWidth}L)"
-                        else -> emitter.resolveRenderedTypeLayoutExpr(initTy).takeIf { !it.startsWith("UnresolvedTypeLayout") }
+                        else -> emitter.resolveRenderedTypeLayoutExpr(initTy).takeIf { !it.startsWith("NativeHandleTypeLayout") }
                     }
                 if (ptrLayout != null && initTy != null) {
                     EscapingUnsafeCellSpec(
@@ -4462,8 +4466,8 @@ private object AddressableLocalLowering : LocalBindingLowering() {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
 
         fun unresolvedLayout(renderedTy: String): String {
-            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.UnresolvedTypeLayout")
-            return "UnresolvedTypeLayout<$renderedTy>()"
+            CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.NativeHandleTypeLayout")
+            return "NativeHandleTypeLayout<$renderedTy>()"
         }
 
         val arrayElemRendered = if (sourceType is SynType.Array) emitter.renderType(sourceType.elem, selfTypeName) else null
@@ -4537,25 +4541,34 @@ private object AddressableLocalLowering : LocalBindingLowering() {
         val startPos = local.nonDrainingSpan().start()
         val storage = "localStorageL${startPos.line}C${startPos.column}"
         emitter.currentAddressableLocals = emitter.currentAddressableLocals + (boundName to storage)
+        emitter.currentBlockUsesStackFrame = true
         emitter.recordLocalInferredType(boundName, type, init, rhs, selfTypeName, null, pat = local.pat)
         val storageDecl =
             if (sourceType is SynType.Array) {
                 emitter.currentAddressableArrayElementTypes = emitter.currentAddressableArrayElementTypes + (boundName to sourceType.elem)
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableArrayLocal")
+                val elemRendered = arrayElemRendered ?: emitter.renderType(sourceType.elem, selfTypeName)
+                val elemLayout =
+                    arrayElementLayoutExpr
+                        ?: emitter.sourcePointerLayout(sourceType.elem, selfTypeName)
+                        ?: emitter.resolveRenderedTypeLayoutExpr(elemRendered)
                 val storageInit =
-                    if (arrayPrimFactory != null) {
-                        "AddressableArrayLocal.from${arrayPrimFactory.replaceFirstChar { it.uppercaseChar() }}($rhs)"
-                    } else {
-                        val elemRendered = arrayElemRendered ?: emitter.renderType(sourceType.elem, selfTypeName)
-                        val elemLayout = arrayElementLayoutExpr ?: emitter.sourcePointerLayout(sourceType.elem, selfTypeName) ?: unresolvedLayout(elemRendered)
-                        "AddressableArrayLocal.fromList($rhs, $elemLayout)"
-                    }
+                    "($rhs).let { initSlice -> stackFrame.allocSlice($elemLayout, initSlice.size) { initSlice[it] } }"
                 "${indent}val $storage = $storageInit"
             } else {
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.AddressableLocal")
-                "${indent}val $storage = AddressableLocal($rhs, $codec)"
+                emitter.currentStackMutRefLocals = emitter.currentStackMutRefLocals + (boundName to storage)
+                "${indent}val $storage = stackFrame.alloc($codec, $rhs)"
             }
-        return if (boundVarUsed) "$storageDecl\n${indent}$boundKeyword $boundName by $storage" else storageDecl
+        return if (boundVarUsed && sourceType is SynType.Array) {
+            val viewExpr =
+                if (type.startsWith("MutableList<") || type.startsWith("List<")) {
+                    "$storage.toMutableList()"
+                } else {
+                    storage
+                }
+            "$storageDecl\n${indent}$boundKeyword $boundName = $viewExpr"
+        } else {
+            storageDecl
+        }
     }
 }
 

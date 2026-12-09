@@ -323,7 +323,7 @@ class Batch2axObjc2BatchFTest {
         val defineClassSig = macroHelpersKt.substringAfter("fun <").substringBefore(")")
         assertContains(macroHelpersKt, "clsSuperFn: () -> Int")
         assertContains(macroHelpersKt, "ivarsOffsetTFn: () -> Int")
-        assertContains(macroHelpersKt, "typeLayoutIvars: TypeLayout<Ivars> = UnresolvedTypeLayout()")
+        assertContains(macroHelpersKt, "typeLayoutIvars: TypeLayout<Ivars> = NativeHandleTypeLayout()")
         val superFnIdx = defineClassSig.indexOf("clsSuperFn:")
         val layoutIvarsIdx = defineClassSig.indexOf("typeLayoutIvars:")
         assertFalse(layoutIvarsIdx < superFnIdx, "typeLayoutIvars should come after witness parameters:\n$defineClassSig")

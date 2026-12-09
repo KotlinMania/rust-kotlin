@@ -978,7 +978,7 @@ class SingleFileTranslationTest {
         assertEquals(3, tailReturnCount, "Expected typed local, return, and tail return to resolve Handle:\n${result.text}")
         assertContains(
             result.text,
-            "transmuteWithLayouts<Any?, Handle>(r, UnresolvedTypeLayout<Any?>(), Handle.typeLayout())",
+            "transmuteWithLayouts<Any?, Handle>(r, NativeHandleTypeLayout<Any?>(), Handle.typeLayout())",
         )
     }
 
@@ -1011,11 +1011,11 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "VecRepeat.kt")
-        assertContains(result.text, "Vec.fromElem(7, 3)")
-        assertContains(result.text, "Vec.fromElem(7, 0)")
-        assertContains(result.text, "Vec.fromElem(nextValue(), 3)")
-        assertContains(result.text, "Vec.fromElem(nextValue(), 0)")
-        assertContains(result.text, "Vec.from(listOf(nextValue(), 3))")
+        assertContains(result.text, "Vec.fromElem(7, 3, PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(7, 0, PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 3, PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.fromElem(nextValue(), 0, PrimitiveLayouts.I32)")
+        assertContains(result.text, "Vec.from(listOf(nextValue(), 3), PrimitiveLayouts.I32)")
     }
 
     @Test fun trailingEofCommentsPreservedOnMainFileAndOmittedFromSplitModCompanions() {
@@ -1109,11 +1109,11 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(result.text, "RepeatEval.kt")
-        assertContains(result.text, "run { val repeatElem0 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem0 = tick(localStorage")
         assertContains(result.text, "; IntArray(3) { repeatElem0 } }")
-        assertContains(result.text, "run { val repeatElem1 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem1 = tick(localStorage")
         assertContains(result.text, "; IntArray(1) { repeatElem1 } }")
-        assertContains(result.text, "run { val repeatElem2 = tick(RustMutableReference(")
+        assertContains(result.text, "run { val repeatElem2 = tick(localStorage")
         assertContains(result.text, "; IntArray(0) { repeatElem2 } }")
         assertContains(result.text, "run { val repeatElem3 = makeItem(); MutableList(3) { repeatElem3 } }")
         assertContains(result.text, "error(\"boom\")")

@@ -448,19 +448,28 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                         }
                     emitter.normalizeArrayLengthToIntExpr(rawCount, parsedCount, ctx.selfTypeName)
                 }
+            val repeatElemTy =
+                elemTarget?.takeIf { it !in setOf("Any", "Any?", "Nothing", "*") }
+                    ?: parse2(ExprParse::parse, elemStream.clone()).getOrNull()?.let { parsed ->
+                        (
+                            emitter.inferExprRenderedType(parsed, ctx.selfTypeName)
+                                ?: emitter.inferExprNumericKind(parsed, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                        )?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") }
+                    }
+            val repeatLayoutArg = repeatElemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
             return if (elemRendered == "null" && elemTarget != null) {
-                "Vec.fromElem<$elemTarget>(null, $countInt)"
+                "Vec.fromElem<$elemTarget>(null, $countInt$repeatLayoutArg)"
             } else {
-                "Vec.fromElem($elemRendered, $countInt)"
+                "Vec.fromElem($elemRendered, $countInt$repeatLayoutArg)"
             }
         }
+        val parsedElemsForInference =
+            ctx.splitArgs().mapNotNull { seg ->
+                if (seg.isEmpty()) null else parse2(ExprParse::parse, TokenStream.fromTokenTrees(seg)).getOrNull()
+            }
         val inferredSiblingTarget =
             if (elemTarget == null && ctx.emitter.currentExpectedParseTargetType == null) {
-                val parsedElems =
-                    ctx.splitArgs().mapNotNull { seg ->
-                        if (seg.isEmpty()) null else parse2(ExprParse::parse, TokenStream.fromTokenTrees(seg)).getOrNull()
-                    }
-                ctx.emitter.inferTaggedOptionSiblingElementType(parsedElems, ctx.selfTypeName)
+                ctx.emitter.inferTaggedOptionSiblingElementType(parsedElemsForInference, ctx.selfTypeName)
             } else {
                 null
             }
@@ -470,12 +479,23 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
         if (args.isEmpty()) {
             CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
             return if (elemTarget != null && elemTarget !in setOf("Any", "Any?", "Nothing", "Unit", "*")) {
-                "Vec.new<$elemTarget>()"
+                val layoutArg = emitter.resolveRenderedTypeLayoutExpr(elemTarget)
+                "Vec.new<$elemTarget>($layoutArg)"
             } else {
                 "Vec.new()"
             }
         }
-        return "Vec.from(listOf(${args.joinToString(", ")}))"
+        val listElemTy =
+            elemTarget?.takeIf { it !in setOf("Any", "Any?", "Nothing", "*") }
+                ?: inferredSiblingTarget?.takeIf { it !in setOf("Any", "Any?", "Nothing", "*") }
+                ?: parsedElemsForInference.firstOrNull()?.let { firstElem ->
+                    (
+                        emitter.inferExprRenderedType(firstElem, ctx.selfTypeName)
+                            ?: emitter.inferExprNumericKind(firstElem, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
+                    )?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") }
+                }
+        val listLayoutArg = listElemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
+        return "Vec.from(listOf(${args.joinToString(", ")})$listLayoutArg)"
     }
 
     private fun splitTopLevelVecRepeatSemicolon(tokens: TokenStream): Pair<TokenStream, TokenStream>? {
@@ -1796,6 +1816,15 @@ private fun KotlinJ2KEmitter.qualifyShadowedEnclosingEnumExprPath(
 }
 
 internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String {
+    if (exprPath.qself == null && exprPath.path.segments.size == 1) {
+        val rawSingle = exprPath.path.firstCleanIdent()
+        if (rawSingle != null) {
+            val localKt = scopeBuilder.resolveLocalKotlinName(rawSingle) ?: rustValueIdentToKotlin(rawSingle)
+            currentStackMutRefLocals[localKt]?.let { storage ->
+                return "$storage.read()"
+            }
+        }
+    }
     val rendered =
         qualifyShadowedEnclosingEnumExprPath(
             path = exprPath.path,

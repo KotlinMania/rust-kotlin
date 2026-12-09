@@ -485,26 +485,60 @@ internal fun KotlinJ2KEmitter.lookupInScopeTypeLayoutLocal(
     return candidateParam.takeIf { it in currentTypedLocals }
 }
 
-internal fun KotlinJ2KEmitter.resolveStructOrUnresolvedTypeLayoutExpr(
+internal fun KotlinJ2KEmitter.resolveConcreteTypeLayoutExpr(
     pointeeKt: String,
     memPkg: String,
 ): String {
-    sameFileFixedWidthEnumLayout(pointeeKt)?.let { return it }
-    val structSimple = pointeeKt.simpleKotlinTypeName()
+    val clean = pointeeKt.trim()
+    sameFileFixedWidthEnumLayout(clean)?.let { return it }
+    val parsed = clean.asKotlinRenderedType()
+    val parsedSimple = parsed?.simpleName
+    if (parsedSimple == "RustAllocString") {
+        return "RustAllocString.TYPE_LAYOUT"
+    }
+    if (parsedSimple == "Vec" && parsed.typeArgs.isNotEmpty() && "Vec" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            return "Vec.typeLayout(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        }
+    }
+    if (parsedSimple == "Box" && parsed.typeArgs.isNotEmpty() && "Box" !in inspector.declaredTypeNames) {
+        val elemTy = parsed.typeArgs[0].trim()
+        if (elemTy.isNotEmpty() && elemTy != "*") {
+            return "Box.typeLayout(${resolveRenderedTypeLayoutExpr(elemTy)})"
+        }
+    }
+    if (parsedSimple == "NonNull" && "NonNull" !in inspector.declaredTypeNames) {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.NON_NULL"
+    }
+    if (parsedSimple == "ConstPtr") {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.CONST_PTR"
+    }
+    if (parsedSimple == "MutPtr") {
+        CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.PrimitiveLayouts")
+        return "PrimitiveLayouts.MUT_PTR"
+    }
+    val structSimple = clean.simpleKotlinTypeName()
     val structDecl = sameFileUniqueSimpleStruct(structSimple)
     if (structDecl != null) {
+        if (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl)) {
+            return "$structSimple.typeLayout()"
+        }
         val computed = StructLayoutComputer.computeStructLayout(structDecl, this)
-        if ((computed != null && computed.requiredTypeLayoutParams.isEmpty()) ||
-            (!headerContext.rawAbiMode && isOpaqueFfiHandleStruct(structDecl))
-        ) {
+        if (computed != null && computed.requiredTypeLayoutParams.isEmpty() && structDecl.generics.params.isEmpty()) {
+            return "$structSimple.TYPE_LAYOUT"
+        }
+        if (computed != null && computed.requiredTypeLayoutParams.isEmpty()) {
             return "$structSimple.typeLayout()"
         }
     }
     if (!headerContext.rawAbiMode && isOpaqueFfiHandleType(structSimple)) {
         return "$structSimple.typeLayout()"
     }
-    CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.UnresolvedTypeLayout")
-    return if (pointeeKt == "*" || pointeeKt.isBlank()) "UnresolvedTypeLayout()" else "UnresolvedTypeLayout<$pointeeKt>()"
+    CoreIntrinsicLowering.registerCoreImport(this, "$memPkg.NativeHandleTypeLayout")
+    return if (clean == "*" || clean.isBlank()) "NativeHandleTypeLayout()" else "NativeHandleTypeLayout<$clean>()"
 }
 
 internal fun KotlinJ2KEmitter.sameFileFixedWidthEnumLayout(renderedType: String): String? {
@@ -527,7 +561,7 @@ internal fun KotlinJ2KEmitter.resolveRenderedTypeLayoutExpr(targetKtRaw: String)
         val factory = if (isMutRawPointerRenderedType(pointeeKt)) "mutPtrLayout" else "constPtrLayout"
         return "PrimitiveLayouts.$factory<$innerPointee>(${activeCfgProfile.pointerWidth}L)"
     }
-    return resolveStructOrUnresolvedTypeLayoutExpr(pointeeKt, memPkg)
+    return resolveConcreteTypeLayoutExpr(pointeeKt, memPkg)
 }
 
 internal fun KotlinJ2KEmitter.isRuntimeRustCharType(renderedType: String): Boolean {
@@ -539,13 +573,16 @@ internal fun KotlinJ2KEmitter.isRuntimeRustCharType(renderedType: String): Boole
 
 internal fun KotlinJ2KEmitter.primitiveTypeLayoutExpression(renderedType: String): String? {
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    if (isRuntimeRustCharType(renderedType)) {
-        val charType = bindOrQualifyResolvedCrossSymbol("$coreNs.char.RustChar")
-        val transparentLayout = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.TransparentTypeLayout")
+    val clean = renderedType.trim()
+    if (clean.endsWith("?") && isRuntimeRustCharType(clean.removeSuffix("?").trim())) {
         val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
-        return "$transparentLayout<$charType, UInt>($primitiveLayouts.U32, { $charType(it) }, { it.value })"
+        return "$primitiveLayouts.OPTION_RUST_CHAR"
     }
-    val layout = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[renderedType.trim().removePrefix("kotlin.")] ?: return null
+    if (isRuntimeRustCharType(clean)) {
+        val primitiveLayouts = bindOrQualifyResolvedCrossSymbol("$coreNs.mem.PrimitiveLayouts")
+        return "$primitiveLayouts.RUST_CHAR"
+    }
+    val layout = PRIMITIVE_LAYOUT_NAME_BY_KT_TYPE[clean.removePrefix("kotlin.")] ?: return null
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
     return "PrimitiveLayouts.$layout"
 }
@@ -645,12 +682,11 @@ internal fun KotlinJ2KEmitter.tryExtractMutableReferenceWritebackArg(
             ?: resolveNumericKind(pointeeTy)?.let { layoutExprForNumericKind(it, coreNs, "$coreNs.mem", this) }
             ?: return null
     val renderedPlace = renderExpr(place, indent, selfTypeName)
-    if (renderedPlace.startsWith("RustMutableReference(")) return null
-    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.RustMutableReference")
-    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.allocateNativeCell")
+    if (renderedPlace.startsWith("MutRef(") || renderedPlace.startsWith("RustMutableReference(")) return null
+    currentBlockUsesStackFrame = true
     val refVar = "mutRef$argIndex"
     return Triple(
-        "val $refVar = RustMutableReference(allocateNativeCell($renderedPlace, $layout), $layout)",
+        "val $refVar = stackFrame.alloc($layout, $renderedPlace)",
         refVar,
         "$renderedPlace = $refVar.read()",
     )

@@ -401,12 +401,8 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "PrimitiveLayouts.U64).readNative(addr)")
         assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readNative(addr + 8L)")
         assertContains(kt, ".writeNative(addr + 8L, value.name)")
-        assertContains(kt, "override fun readBytes(buf: ByteArray, offset: Int): SmallBuf")
-        assertContains(kt, "PrimitiveArrayLayouts.uByteArray(8)).readBytes(buf, offset + 8)")
-        assertContains(kt, "override fun writeBytes(buf: ByteArray, offset: Int, value: SmallBuf)")
-        assertFalse(kt.contains(".toUByteArray()"), "Expected PrimitiveArrayLayouts directly without .toUByteArray():\n$kt")
-        assertFalse(kt.contains(".toList()"), "Expected PrimitiveArrayLayouts directly without .toList():\n$kt")
-        assertContains(kt, "private val off1: Long =")
+        assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<SmallBuf> =")
+        assertContains(kt, "StructLayout.compute(")
         assertContains(kt, "HugeProc().apply {")
         assertFalse(kt.contains("USIZE64"), "Expected FFI size_t = ULong to use U64, not USIZE64, in:\n$kt")
         val maxDepth =
@@ -630,11 +626,11 @@ class SingleFileTranslationTypesAndLoweringTest {
                 ),
             ).text
         assertContains(typesKt, "import io.github.kotlinmania.rustlang.core.mem.maybeuninit.MaybeUninit")
-        assertContains(typesKt, "MaybeUninit.zeroed(UnresolvedTypeLayout<T>())")
-        assertContains(typesKt, "MaybeUninit.uninit(UnresolvedTypeLayout<T>())")
+        assertContains(typesKt, "MaybeUninit.zeroed(NativeHandleTypeLayout<T>())")
+        assertContains(typesKt, "MaybeUninit.uninit(NativeHandleTypeLayout<T>())")
         assertContains(typesKt, "public fun clone(): Padding<T>")
         assertContains(typesKt, "public fun <T> default(): Padding<T>")
-        assertContains(typesKt, "MaybeUninit.zeroed(UnresolvedTypeLayout<T>()).assumeInit()")
+        assertContains(typesKt, "MaybeUninit.zeroed(NativeHandleTypeLayout<T>()).assumeInit()")
 
         val kernelsRs =
             """
@@ -760,8 +756,8 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "PrimitiveLayouts.F16_LAYOUT")
         assertContains(kt, "PrimitiveArrayLayouts.uByteArray(4)")
         assertContains(kt, "fixedListTypeLayout(")
-        assertContains(kt, "override fun readBytes(buf: ByteArray, offset: Int): BlockQ40")
-        assertContains(kt, "override fun writeBytes(buf: ByteArray, offset: Int, value: BlockQ40)")
+        assertContains(kt, "public val TYPE_LAYOUT: StructTypeLayout<BlockQ40> =")
+        assertContains(kt, "StructLayout.compute(")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
     }
 
@@ -818,7 +814,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "f64FromBeBytes(")
         assertContains(kt, "var vendorId = UByteArray(12) { 0u.toUByte() }")
         assertContains(kt, ".copyInto(vendorId, destinationOffset = 0)")
-        assertContains(kt, "AddressableArrayLocal.fromUByteArray(ubyteArrayOf(1u.toUByte(), 2u.toUByte(), 3u.toUByte(), 4u.toUByte()))")
+        assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")
     }
 
@@ -957,7 +953,7 @@ class SingleFileTranslationTypesAndLoweringTest {
             }
             """.trimIndent()
         val kt = renderSingleKotlinFile(source).text
-        assertContains(kt, "val result = Vec.new<Pair<RustAllocString, RustAllocString>>()")
+        assertContains(kt, "val result = Vec.new<Pair<RustAllocString, RustAllocString>>(NativeHandleTypeLayout<Pair<RustAllocString, RustAllocString>>())")
         assertContains(kt, ".subList(1, (input).size)))?.let({")
         assertContains(kt, "return pos?.let({")
         assertContains(kt, "return Env.new(result)")

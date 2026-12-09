@@ -710,14 +710,12 @@ internal class CallLoweringContext(
             if (rawArg0 !is Expr.Reference &&
                 rawArg0 !is Expr.Cast &&
                 !inferredPointee.isNullOrEmpty() &&
-                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "RustMutableReference", "Any", "Nothing", "Unit") &&
+                pointeeHead !in setOf("ConstPtr", "MutPtr", "NonNull", "RustMutableReference", "Ref", "MutRef", "SliceRef", "SliceMut", "Any", "Nothing", "Unit") &&
                 renderedArgList.size == 1 &&
                 !renderedArgList[0].endsWith("Ptr()") &&
                 !renderedArgList[0].contains(".asPtr()") &&
                 !renderedArgList[0].contains(".asConstPtr()") &&
                 !renderedArgList[0].contains(".asMutPtr()") &&
-                !renderedArgList[0].contains(".elementConstPtr(") &&
-                !renderedArgList[0].contains(".elementMutPtr(") &&
                 !renderedArgList[0].startsWith("ConstPtr(") &&
                 !renderedArgList[0].startsWith("MutPtr(")
             ) {
@@ -795,10 +793,7 @@ internal class CallLoweringContext(
                 val layoutArg =
                     emitter.resolveNumericKind(inferredBoxElem)?.let {
                         layoutExprForNumericKind(it, coreNs, "$coreNs.mem", emitter)
-                    } ?: run {
-                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.UnresolvedTypeLayout")
-                        "UnresolvedTypeLayout<$inferredBoxElem>()"
-                    }
+                    } ?: emitter.resolveRenderedTypeLayoutExpr(inferredBoxElem)
                 return if (plainCalleeBase == "Box.newUninitSlice") {
                     "Box.newUninitSlice<$inferredBoxElem>(${renderedArgList[0]}, $layoutArg).deref().toMutableList()"
                 } else {
@@ -1976,8 +1971,7 @@ internal class CallLoweringContext(
         val refArgLocal = unwrappedRefArg?.expr?.let(emitter::extractSingleSegmentLocalKotlinName)
         val refArgStorage = refArgLocal?.let { emitter.currentAddressableLocals[it] }
         return when {
-            allowAddressablePtr && unwrappedRefArg != null && refArgStorage != null ->
-                if (unwrappedRefArg.mutability != null) "$refArgStorage.asMutPtr().rawAddress" else "$refArgStorage.asConstPtr().rawAddress"
+            allowAddressablePtr && unwrappedRefArg != null && refArgStorage != null -> "$refArgStorage.rawAddress"
             preferI64Init || isIntLitArg || emitter.inferExprNumericKind(argExpr, selfTypeName) != null ->
                 emitter.renderTypedNumericInitializer(argExpr, NumericKind.I64, indent, selfTypeName)
             else -> {
@@ -2590,7 +2584,11 @@ internal class CallLoweringContext(
         if (wantsMut && reference.mutability == null) return null
         val local = emitter.extractSingleSegmentLocalKotlinName(reference.expr) ?: return null
         val storage = emitter.currentAddressableLocals[local] ?: return null
-        return if (wantsMut) "$storage.asMutPtr()" else "$storage.asConstPtr()"
+        return when {
+            wantsMut -> "$storage.asMutPtr()"
+            local in emitter.currentAddressableArrayElementTypes -> "$storage.asPtr()"
+            else -> "$storage.asConstPtr()"
+        }
     }
 
     private fun resolveExplicitParamParseTarget(
@@ -3382,7 +3380,7 @@ internal class CallLoweringContext(
             }?.removeSuffix("?")?.trim()
         val unwrappedDirect =
             direct?.let { rawPointerPointeeType(it) ?: it.asKotlinRenderedType()?.singleArgOf("NonNull") ?: it }
-        val layoutRegex = Regex("""UnresolvedTypeLayout<([^<>]+(?:<[^<>]+>)?)>\(\)""")
+        val layoutRegex = Regex("""NativeHandleTypeLayout<([^<>]+(?:<[^<>]+>)?)>\(\)""")
         val fromLayout =
             layoutRegex
                 .find(rendered)
@@ -5270,7 +5268,7 @@ private object MemTakeCallRule : CalleeDispatchRule() {
         if (isSimpleAssignablePlace) {
             val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
             val resetValue = witnessDefaultFn?.let { "$it()" } ?: directDefaultExpr
-            if (resetValue != null && !renderedPlace.startsWith("RustMutableReference(")) {
+            if (resetValue != null && !renderedPlace.startsWith("MutRef(") && !renderedPlace.startsWith("RustMutableReference(")) {
                 return "($renderedPlace).also { $renderedPlace = $resetValue }"
             }
         }
@@ -5322,7 +5320,7 @@ private object MemReplaceCallRule : CalleeDispatchRule() {
                 )
         if (!isSimpleAssignablePlace) return null
         val renderedPlace = emitter.renderExpr(mutRefTarget, ctx.indent, ctx.selfTypeName)
-        if (renderedPlace.startsWith("RustMutableReference(")) return null
+        if (renderedPlace.startsWith("MutRef(") || renderedPlace.startsWith("RustMutableReference(")) return null
         val placeTy = emitter.inferExprRenderedType(mutRefTarget, ctx.selfTypeName)?.trim()
         val placeKind = placeTy?.removeSuffix("?")?.trim()?.let(emitter::resolveNumericKind)
         val renderedNewVal =
@@ -5330,6 +5328,101 @@ private object MemReplaceCallRule : CalleeDispatchRule() {
                 emitter.renderExpr(ctx.nonUnitArgs[1], ctx.indent, ctx.selfTypeName)
             }
         return "($renderedPlace).also { $renderedPlace = $renderedNewVal }"
+    }
+}
+
+private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        val base = ctx.calleeBase
+        val owner = base.substringBefore('.')
+        val method = base.substringAfter('.', "")
+        if (owner !in setOf("Vec", "RawVec", "VecDeque") || owner in emitter.inspector.declaredTypeNames) return null
+        if (method !in setOf("new", "withCapacity", "tryWithCapacity", "from", "default")) return null
+        val customYamlOverride =
+            activeRules().calleeRules.any { rule ->
+                if (base !in rule.exactCallees) return@any false
+                val renderedPreview = rule.action.render(lookup = { "" })
+                !renderedPreview.startsWith("$owner.") && !renderedPreview.startsWith("fromVec")
+            }
+        if (customYamlOverride) return null
+
+        val expectedContainerElem: String? =
+            listOfNotNull(emitter.currentExpectedParseTargetType, emitter.currentEnclosingReturnRenderedType)
+                .firstNotNullOfOrNull { raw ->
+                    val unwrapped = rustResultOkPayloadType(raw.removeSuffix("?").trim()) ?: raw.removeSuffix("?").trim()
+                    val parsed = unwrapped.asKotlinRenderedType() ?: return@firstNotNullOfOrNull null
+                    if (parsed.simpleName == owner) parsed.typeArgs.firstOrNull()?.trim() else null
+                }
+        val explicitElem =
+            ctx.callee
+                .substringAfter('<', "")
+                .takeIf { it.isNotEmpty() && ctx.callee.endsWith(">") }
+                ?.let { rawArgs ->
+                    KotlinTokenWalker.splitTopLevelCommaList(rawArgs.dropLast(1)).firstOrNull()?.trim()
+                }
+        val arg0Elem: String? =
+            if (method == "from" && ctx.nonUnitArgs.size == 1) {
+                val unwrappedArg0 = emitter.unwrapTransparentCastExpr(ctx.nonUnitArgs[0])
+                val isStrArg =
+                    (unwrappedArg0 as? Expr.Lit)?.lit is Lit.Str ||
+                        emitter.inferExprRenderedType(unwrappedArg0, ctx.selfTypeName)?.removeSuffix("?")?.trim() == "String" ||
+                        (
+                            (unwrappedArg0 as? Expr.MethodCall)?.method?.toString()?.removePrefix("r#") == "to_string_lossy" &&
+                                unwrappedArg0.args.isEmpty()
+                        )
+                if (isStrArg && owner == "Vec") return null
+                val arg0Ty = emitter.inferExprRenderedType(unwrappedArg0, ctx.selfTypeName)?.removeSuffix("?")?.trim()
+                arg0Ty?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
+            } else {
+                null
+            }
+        val elemTy =
+            (explicitElem ?: expectedContainerElem ?: arg0Elem)
+                ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
+                ?: return null
+        val elemLayout = emitter.resolveRenderedTypeLayoutExpr(elemTy)
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+        return when {
+            owner == "Vec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
+                "Vec.new<$elemTy>($elemLayout)"
+            }
+            owner == "Vec" && method == "default" && ctx.nonUnitArgs.isEmpty() -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                "Vec.default<$elemTy>($elemLayout)"
+            }
+            owner == "Vec" && method in setOf("withCapacity", "tryWithCapacity") && ctx.nonUnitArgs.size == 1 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.$method")
+                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                "Vec.$method<$elemTy>($capArg, $elemLayout)"
+            }
+            owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
+                "Vec.from(${ctx.renderArg(0)}, $elemLayout)"
+            }
+            owner == "RawVec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
+                "RawVec.new<$elemTy>($elemLayout)"
+            }
+            owner == "RawVec" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
+                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                "RawVec.withCapacity<$elemTy>($capArg, $elemLayout)"
+            }
+            owner == "VecDeque" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.collections.vecdeque.VecDeque")
+                "VecDeque.new<$elemTy>($elemLayout)"
+            }
+            owner == "VecDeque" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.collections.vecdeque.VecDeque")
+                val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
+                "VecDeque.withCapacity<$elemTy>($capArg, $elemLayout)"
+            }
+            else -> null
+        }
     }
 }
 
@@ -5855,6 +5948,7 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
         MemReplaceCallRule,
         TransparentBoxNewCallRule,
         RustManuallyDropCallRule,
+        KernelContainerFactoryCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
         OptionAndResultCtorCallRule,
