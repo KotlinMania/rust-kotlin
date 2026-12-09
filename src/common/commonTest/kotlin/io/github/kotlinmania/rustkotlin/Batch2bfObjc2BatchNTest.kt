@@ -289,8 +289,8 @@ class Batch2bfObjc2BatchNTest {
 
         val iterKt = out.getValue("/crate/out/src/common/commonMain/kotlin/io/github/kotlinmania/sample/itermod/IterMod.kt")
         assertContains(iterKt, "run<Result<Vec<UByte, Global>, ParseError>>")
-        assertContains(iterKt, "is Result.Ok -> collectAcc.push(collectItem.okValue())")
-        assertContains(iterKt, "is Result.Err -> return@run Result.Err<Vec<UByte, Global>, ParseError>(collectItem.errValue())")
+        assertContains(iterKt, "is Result.Ok<*, *> -> collectAcc.push(collectItem.okValue())")
+        assertContains(iterKt, "is Result.Err<*, *> -> return@run Result.Err<Vec<UByte, Global>, ParseError>(collectItem.errValue())")
     }
 
     @Test

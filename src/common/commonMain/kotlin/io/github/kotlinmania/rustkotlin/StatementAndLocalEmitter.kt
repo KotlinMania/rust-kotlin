@@ -1176,7 +1176,7 @@ internal fun KotlinJ2KEmitter.tryRenderDeferredLocalResultMatchInit(
         }
     if (taggedCore) {
         val resultType = sourceResultName()
-        out += "${trivia1}${trivia2}${innerIndent}val $okVar = when (val matchResult = $subjectRendered) { is $resultType.Ok -> matchResult.okValue(); is $resultType.Err -> $errRender }"
+        out += "${trivia1}${trivia2}${innerIndent}val $okVar = when (val matchResult = $subjectRendered) { is $resultType.Ok<*, *> -> matchResult.okValue(); is $resultType.Err<*, *> -> $errRender }"
     } else {
         out += "${trivia1}${trivia2}${innerIndent}val $okVar = $subjectRendered.getOrElse $errRender"
     }

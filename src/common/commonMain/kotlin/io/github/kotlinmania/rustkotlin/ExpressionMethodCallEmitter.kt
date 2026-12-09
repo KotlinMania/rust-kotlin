@@ -3622,7 +3622,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.alloc.Global")
                 val okLayout = emitter.resolveRenderedTypeLayoutExpr(okTy)
-                return "run<$resName<Vec<$okTy, Global>, $errTy>> { val collectAcc = Vec.new<$okTy>($okLayout); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok -> collectAcc.push(collectItem.okValue()); is $resName.Err -> return@run $resName.Err<Vec<$okTy, Global>, $errTy>(collectItem.errValue()) } }; $resName.Ok<Vec<$okTy, Global>, $errTy>(collectAcc) }"
+                return "run<$resName<Vec<$okTy, Global>, $errTy>> { val collectAcc = Vec.new<$okTy>($okLayout); for (collectItem in $recvAtom) { when (collectItem) { is $resName.Ok<*, *> -> collectAcc.push(collectItem.okValue()); is $resName.Err<*, *> -> return@run $resName.Err<Vec<$okTy, Global>, $errTy>(collectItem.errValue()) } }; $resName.Ok<Vec<$okTy, Global>, $errTy>(collectAcc) }"
             }
         }
         val parsedCollectTarget = effectiveCollectTarget.removeSuffix("?").trim().asKotlinRenderedType()
@@ -3983,6 +3983,9 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                     "run { val $lhsIt = ${ctx.recvAtom}.iterator(); val $rhsIt = (${args[0]}).iterator(); var $cmpRes: $ordName = $ordName.Equal; while ($lhsIt.hasNext() && $rhsIt.hasNext()) { val c = kmCompareValues($lhsIt.next(), $rhsIt.next()); if (c < 0) { $cmpRes = $ordName.Less; break } else if (c > 0) { $cmpRes = $ordName.Greater; break } }; if ($cmpRes == $ordName.Equal) when { $lhsIt.hasNext() -> $ordName.Greater; $rhsIt.hasNext() -> $ordName.Less; else -> $ordName.Equal } else $cmpRes }"
                 }
             }
+        }
+        if (noTypeArgs && rawMethod == "deref" && args.isEmpty() && ctx.inferredRecvTy?.removeSuffix("?")?.trim() == "String") {
+            return ctx.receiver
         }
         if (noTypeArgs && rawMethod == "len" && args.isEmpty()) {
             val cleanRecv = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
@@ -5342,7 +5345,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
             )?.takeIf { it.isNotEmpty() && !emitter.hasOutOfScopeTypeNames(it) }
                 ?.let { "<$it>" }
                 .orEmpty()
-        return "run$runTypeArg { var $accVar = $initExprStr; for ($itemVar in $seqExpr) { $accVar = when (val $brVar = $fAtom($accVar, $itemVar).branch()) { is ControlFlow.Continue -> $brVar.value; is ControlFlow.Break -> return@run ($resFn)($brVar.value) } }; ($outFn)($accVar) }"
+        return "run$runTypeArg { var $accVar = $initExprStr; for ($itemVar in $seqExpr) { $accVar = when (val $brVar = $fAtom($accVar, $itemVar).branch()) { is ControlFlow.Continue<*, *> -> $brVar.value; is ControlFlow.Break<*, *> -> return@run ($resFn)($brVar.value) } }; ($outFn)($accVar) }"
     }
     val args = valueArgs.joinToString(", ")
     if (typeArgs.isEmpty() && method in CORE_SLICE_OR_PTR_METHODS) {

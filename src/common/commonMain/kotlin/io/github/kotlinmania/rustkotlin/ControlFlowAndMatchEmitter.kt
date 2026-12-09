@@ -3067,7 +3067,7 @@ internal fun KotlinJ2KEmitter.tryRenderStdlibResultMatch(
             }
 
         val result = sourceResultName()
-        val ifText = "when ($subjectVar) { is $result.Ok -> $okBranch; is $result.Err -> $errBranch }"
+        val ifText = "when ($subjectVar) { is $result.Ok<*, *> -> $okBranch; is $result.Err<*, *> -> $errBranch }"
         if (wrapInRun) {
             "run {\n${ifIndent}val $subjectVar = $subject\n$ifIndent$ifText\n$indent}"
         } else {

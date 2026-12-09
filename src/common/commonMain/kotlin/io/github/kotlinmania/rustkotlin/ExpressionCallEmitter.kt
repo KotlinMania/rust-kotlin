@@ -5416,43 +5416,72 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
                 ?: return null
         val elemLayout = emitter.resolveRenderedTypeLayoutExpr(elemTy)
         val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(emitter.headerContext)
+        val inRawAlloc =
+            emitter.headerContext.packageName?.let { it == allocNs || it.startsWith("$allocNs.") } == true &&
+                owner in emitter.headerContext.crateSymbolSubpackages
+        val externalRawAlloc = emitter.headerContext.externalCrateSymbolPackages["alloc"]?.containsKey(owner) == true
+        val usesLayoutParam =
+            if (!inRawAlloc && !externalRawAlloc) {
+                true
+            } else {
+                val paramMap =
+                    if (inRawAlloc) {
+                        emitter.headerContext.crateFnParamSimpleTypes
+                    } else {
+                        emitter.headerContext.externalCrateFnParamSimpleTypes
+                    }
+                val expectedBaseArity =
+                    when (method) {
+                        "new", "default" -> 0
+                        else -> 1
+                    }
+                val matchingKey =
+                    paramMap.keys.firstOrNull { k ->
+                        val baseKey = k.substringBefore('#')
+                        baseKey == "$owner.$method" || baseKey.endsWith(".$owner.$method")
+                    }
+                val scannedParams = matchingKey?.let { paramMap[it] }
+                scannedParams == null || scannedParams.size > expectedBaseArity
+            }
+        val optLayoutArg = if (usesLayoutParam) elemLayout else ""
+        val optTrailingLayout = if (usesLayoutParam) ", $elemLayout" else ""
         return when {
             owner == "Vec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.new")
-                "Vec.new<$elemTy>($elemLayout)"
+                "Vec.new<$elemTy>($optLayoutArg)"
             }
             owner == "Vec" && method == "default" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
-                "Vec.default<$elemTy>($elemLayout)"
+                "Vec.default<$elemTy>($optLayoutArg)"
             }
             owner == "Vec" && method in setOf("withCapacity", "tryWithCapacity") && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.$method")
                 val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
-                "Vec.$method<$elemTy>($capArg, $elemLayout)"
+                "Vec.$method<$elemTy>($capArg$optTrailingLayout)"
             }
             owner == "Vec" && method == "from" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.vec.Vec")
-                "Vec.from(${ctx.renderArg(0)}, $elemLayout)"
+                "Vec.from(${ctx.renderArg(0)}$optTrailingLayout)"
             }
             owner == "RawVec" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
-                "RawVec.new<$elemTy>($elemLayout)"
+                "RawVec.new<$elemTy>($optLayoutArg)"
             }
             owner == "RawVec" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.rawvec.RawVec")
                 val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
-                "RawVec.withCapacity<$elemTy>($capArg, $elemLayout)"
+                "RawVec.withCapacity<$elemTy>($capArg$optTrailingLayout)"
             }
             owner == "VecDeque" && method == "new" && ctx.nonUnitArgs.isEmpty() -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.collections.vecdeque.VecDeque")
-                "VecDeque.new<$elemTy>($elemLayout)"
+                "VecDeque.new<$elemTy>($optLayoutArg)"
             }
             owner == "VecDeque" && method == "withCapacity" && ctx.nonUnitArgs.size == 1 -> {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$allocNs.collections.vecdeque.VecDeque")
                 val capArg = emitter.renderTypedNumericInitializer(ctx.nonUnitArgs[0], NumericKind.I32, ctx.indent, ctx.selfTypeName)
-                "VecDeque.withCapacity<$elemTy>($capArg, $elemLayout)"
+                "VecDeque.withCapacity<$elemTy>($capArg$optTrailingLayout)"
             }
             else -> null
         }

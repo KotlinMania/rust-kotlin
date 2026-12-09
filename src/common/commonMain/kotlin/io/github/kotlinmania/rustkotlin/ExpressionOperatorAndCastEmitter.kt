@@ -376,6 +376,22 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     ) {
         return renderSourceEquality(expr.left, expr.right, expr.op is BinOp.Ne, indent, selfTypeName)
     }
+    if (expr.op is BinOp.Eq || expr.op is BinOp.Ne) {
+        val leftTy = inferExprRenderedType(expr.left, selfTypeName)?.removeSuffix("?")?.trim()
+        val rightTy = inferExprRenderedType(expr.right, selfTypeName)?.removeSuffix("?")?.trim()
+        val leftOwnedStr = isRenderedRustOwnedString(leftTy)
+        val rightOwnedStr = isRenderedRustOwnedString(rightTy)
+        val leftPlainStr = leftTy == "String" || (unwrapParenOrGroupExpr(expr.left) as? Expr.Lit)?.lit is Lit.Str
+        val rightPlainStr = rightTy == "String" || (unwrapParenOrGroupExpr(expr.right) as? Expr.Lit)?.lit is Lit.Str
+        if ((leftOwnedStr && rightPlainStr) || (rightOwnedStr && leftPlainStr)) {
+            val lRendered = renderExpr(expr.left, indent, selfTypeName)
+            val rRendered = renderExpr(expr.right, indent, selfTypeName)
+            val lhs = if (leftOwnedStr) "${atomicRecvExpr(expr.left, lRendered)}.asStr()" else lRendered
+            val rhs = if (rightOwnedStr) "${atomicRecvExpr(expr.right, rRendered)}.asStr()" else rRendered
+            val opStr = if (expr.op is BinOp.Eq) "==" else "!="
+            return "$lhs $opStr $rhs"
+        }
+    }
     if (expr.op is BinOp.Sub) {
         tryRenderManagedSlicePointerDistance(expr.left, expr.right, "sub", indent, selfTypeName)?.let { return it }
     }

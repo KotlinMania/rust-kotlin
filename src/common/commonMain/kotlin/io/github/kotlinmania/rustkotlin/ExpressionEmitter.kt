@@ -314,12 +314,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 val innerAtom = if (isAtomicPostfixReceiver(expr.expr, inner)) inner else "($inner)"
                 if (innerAtom.contains("var ")) {
                     "run { val tryBranch = $innerAtom.branch(); when (tryBranch) { " +
-                        "is ControlFlow.Continue -> tryBranch.value; " +
-                        "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) } }"
+                        "is ControlFlow.Continue<*, *> -> tryBranch.value; " +
+                        "is ControlFlow.Break<*, *> -> $retKw $tryFromResidualWitness(tryBranch.value) } }"
                 } else {
                     "when (val tryBranch = $innerAtom.branch()) { " +
-                        "is ControlFlow.Continue -> tryBranch.value; " +
-                        "is ControlFlow.Break -> $retKw $tryFromResidualWitness(tryBranch.value) }"
+                        "is ControlFlow.Continue<*, *> -> tryBranch.value; " +
+                        "is ControlFlow.Break<*, *> -> $retKw $tryFromResidualWitness(tryBranch.value) }"
                 }
             } else if (exprBase == "ControlFlow" || (exprBase == null && enclosingBase == "ControlFlow")) {
                 val cfPair = enclosingParsed?.takeIf { !it.isNullable }?.pairArgsOf("ControlFlow")
