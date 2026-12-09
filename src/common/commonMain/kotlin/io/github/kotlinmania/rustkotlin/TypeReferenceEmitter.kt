@@ -1205,8 +1205,24 @@ internal class TypePathLoweringContext(
                     return "$mappedBase<$opsDefaultRhs>"
             }
         }
+        val isSameCrateForDefaults =
+            prefixQualifier.isEmpty() &&
+                (
+                    externalQualifiedOverride == null ||
+                        run {
+                            val ext = externalQualifiedOverride!!
+                            val ns = emitter.currentNamespacePrefix()
+                            if ('.' in ext) {
+                                ns != null && ext.startsWith("$ns.")
+                            } else {
+                                val pkg = emitter.importedSimpleNameToPkg[ext]
+                                pkg == null || ns == null || pkg == ns || pkg.startsWith("$ns.")
+                            }
+                        }
+                )
         val sameFileOwnerDefaults =
             if (traitDecl == null &&
+                isSameCrateForDefaults &&
                 declaredTypeParams.isEmpty() &&
                 ktBaseIdent != selfTypeName?.headKotlinTypePath() &&
                 ktBaseIdent in emitter.inspector.attachableGenericsByName
@@ -1235,6 +1251,7 @@ internal class TypePathLoweringContext(
                     sameFileOwnerDefaults
                 }.ifEmpty {
                     if (traitDecl == null &&
+                        isSameCrateForDefaults &&
                         ktBaseIdent !in emitter.activeTypeParamNames &&
                         !emitter.hasCrateDeclaredTrait(ktBaseIdent)
                     ) {

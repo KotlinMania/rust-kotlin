@@ -5048,7 +5048,15 @@ internal class ExternalKotlinSymbolWalker(
             return
         }
         if (ownerCls == null && recvSegments.size == 2) {
-            val extKey = "${recvSegments[0]}.${recvSegments[1]}"
+            val recvOwner = recvSegments[0]
+            val extKey = "$recvOwner.${recvSegments[1]}"
+            if (recvOwner.firstOrNull()?.isUpperCase() == true &&
+                recvOwner !in KOTLIN_STDLIB_SHADOWED_IMPORTS &&
+                recvOwner !in KOTLIN_COLLECTION_INTERFACES &&
+                recvOwner !in setOf("Any", "String", "CharSequence", "Array", "ByteArray", "UByteArray", "IntArray", "LongArray", "ArrayDeque", "ArrayList", "HashMap", "HashSet", "KMutableProperty0")
+            ) {
+                companionExtensionPackages.getOrPut(extKey) { linkedSetOf() } += packageName
+            }
             inspectFnParamSimpleTypes(extKey, packageName, afterChain, closeParen)
             inspectFnReturnType(
                 returnKey = extKey,

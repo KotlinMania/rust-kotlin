@@ -1808,7 +1808,8 @@ private class MacroFragmentTokenCursor(
                 while (curIdx < size) {
                     if (immediateNext is MacroPat.LiteralToken &&
                         MacroPat.tokenMatchesLiteral(trees[curIdx], immediateNext) &&
-                        !(count > 0 && pat.sep == immediateNext)
+                        !(count > 0 && pat.sep == immediateNext) &&
+                        pat.inner.firstOrNull() != immediateNext
                     ) {
                         break
                     }

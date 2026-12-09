@@ -1932,6 +1932,14 @@ private class ExprTypeInferenceEngine(
                 return "CStr"
             penultRaw == "Vec" && isFactoryCtor && "Vec" !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size == 1) "Vec<${penultTypeArgs[0]}, Global>" else "Vec<*, Global>"
+            penultRaw == "Vec" && lastRaw == "try_with_capacity" && "Vec" !in inspector.declaredTypeNames -> {
+                val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+                val alloc = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+                val result = emitter.bindOrQualifyResolvedCrossSymbol("$core.result.Result")
+                val error = emitter.bindOrQualifyResolvedCrossSymbol("$alloc.collections.TryReserveError")
+                val vecTy = if (penultTypeArgs.size == 1) "Vec<${penultTypeArgs[0]}, Global>" else "Vec<*, Global>"
+                return "$result<$vecTy, $error>"
+            }
             penultRaw == "BTreeMap" && isFactoryCtor && "BTreeMap" !in inspector.declaredTypeNames ->
                 return if (penultTypeArgs.size >= 2) "BTreeMap<${penultTypeArgs[0]}, ${penultTypeArgs[1]}>" else "BTreeMap<*, *>"
             penultRaw == "BTreeSet" && isFactoryCtor && "BTreeSet" !in inspector.declaredTypeNames ->
@@ -2463,6 +2471,20 @@ private class ExprTypeInferenceEngine(
             )
         ) {
             return emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
+        }
+        if (rawMethod in setOf("try_reserve", "try_reserve_exact") &&
+            lazyRecvType
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.simpleKotlinTypeName() == "Vec" &&
+            "Vec" !in inspector.declaredTypeNames
+        ) {
+            val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+            val alloc = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+            val result = emitter.bindOrQualifyResolvedCrossSymbol("$core.result.Result")
+            val error = emitter.bindOrQualifyResolvedCrossSymbol("$alloc.collections.TryReserveError")
+            return "$result<Unit, $error>"
         }
         if (rawMethod in setOf("as_str", "as_mut_vec", "try_reserve", "try_reserve_exact") && emitter.isRenderedRustOwnedString(lazyRecvType)) {
             when (rawMethod) {
@@ -3064,7 +3086,8 @@ private class ExprTypeInferenceEngine(
                     lazyRecvType?.simpleKotlinTypeName() == "CStr" ||
                         inspector.instanceMethodsByType.values.none { rustFunctionIdentToKotlin(rawMethod) in it }
                 ) -> "List<UByte>"
-            rawMethod == "len" && expr.args.isEmpty() -> "Int"
+            rawMethod == "len" && expr.args.isEmpty() ->
+                lazyRecvType?.let { inferDeclaredOrCrateMethodReturn(expr, rawMethod, it) } ?: "Int"
             rawMethod == "to_bits" && expr.args.isEmpty() && recvNumericKind != null ->
                 when (recvNumericKind) {
                     NumericKind.F16 -> "UShort"

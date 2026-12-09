@@ -2043,9 +2043,12 @@ private class KotlinImportPathResolver(
             }
         }
         if (segs.size >= 2) {
+            val curSubpkg = emitter.currentSubpackageString()
+            val nestedChildSubpkg = if (curSubpkg.isEmpty()) rootCrateKey else "$curSubpkg.$rootCrateKey"
             val isDeclaredChildMod =
                 cleanRoot in inspector.localInlineModuleNames ||
-                    emitter.file.items.any { it is Item.Mod && it.ident.cleanIdent() == cleanRoot }
+                    emitter.file.items.any { it is Item.Mod && it.ident.cleanIdent() == cleanRoot } ||
+                    nestedChildSubpkg in headerContext.crateSubpackageRawLeafNames
             if (isDeclaredChildMod) {
                 return resolve(listOf("self") + segs.drop(1), boundRawAlias, isSelfImport, forceTypeLeaf)
             }

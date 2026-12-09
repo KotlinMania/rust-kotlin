@@ -228,6 +228,11 @@ internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
     existingArgs: List<String>,
 ): List<String>? {
     if (headerContext.crateOwnerDefaultTypeArgs.isEmpty()) return null
+    val nsPrefix = currentNamespacePrefix()
+    val importedPkg = importedSimpleNameToPkg[simpleBase]
+    if (importedPkg != null && nsPrefix != null && importedPkg != nsPrefix && !importedPkg.startsWith("$nsPrefix.")) {
+        return null
+    }
     val defaults =
         scopedAbiKeysForRenderedType(simpleBase).firstNotNullOfOrNull { headerContext.crateOwnerDefaultTypeArgs[it] }
             ?: headerContext.crateOwnerDefaultTypeArgs[simpleBase]
@@ -235,7 +240,6 @@ internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
     if (existingArgs.size >= defaults.size) return null
     val trailing = defaults.subList(existingArgs.size, defaults.size)
     if (trailing.any { it.isNullOrBlank() }) return null
-    val nsPrefix = currentNamespacePrefix()
     val allocNs = headerContext.crateNamespaces["alloc"]
     val resolvedTrailing =
         trailing.map { rawDef ->
@@ -294,7 +298,13 @@ internal fun KotlinJ2KEmitter.appendStdlibDefaultTypeArgsIfNeeded(
         }
         return appended
     }
-    resolveCrateOwnerDefaultTypeArgs(simpleBase, existingArgs)?.let { return it }
+    val nsForBase = currentNamespacePrefix()
+    val isExplicitExternalBase =
+        ('.' in baseName && nsForBase != null && !baseName.startsWith("$nsForBase.")) ||
+            (rawSegNames.size >= 2 && rawSegNames.first().removePrefix("r#").let { r -> r != "crate" && r != "self" && r != "super" && (r in headerContext.crateNamespaces || r in STDLIB_CRATE_ROOTS) })
+    if (!isExplicitExternalBase) {
+        resolveCrateOwnerDefaultTypeArgs(simpleBase, existingArgs)?.let { return it }
+    }
     if (headerContext.rawAbiMode) return existingArgs
     if (simpleBase == "ControlFlow" && existingArgs.size == 1 && ("ControlFlow" !in inspector.declaredTypeNames || rawSegNames.size >= 2)) {
         return existingArgs + "Unit"

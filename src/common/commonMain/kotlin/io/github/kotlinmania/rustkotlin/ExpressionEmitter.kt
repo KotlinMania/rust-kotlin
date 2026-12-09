@@ -909,7 +909,71 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                             opTy?.endsWith("?") == true ||
                                 isKnownNullableOptionExpr(op, "", selfTypeName)
                         }
-                if (hasNullableTryOperand && !enclosingIsResult) {
+                val expectedResultTy =
+                    currentExpectedParseTargetType
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.takeIf { rustResultTypeArguments(it) != null }
+                val expectedResultArgs = expectedResultTy?.let(::rustResultTypeArguments)
+                if (expectedResultTy != null && expectedResultArgs != null && usesTaggedCoreResult()) {
+                    val tryLabel = "tryBlock${closureLabelCounter++}"
+                    val prevLabel = currentClosureLabel
+                    val prevRet = currentEnclosingReturnRenderedType
+                    val prevParse = currentExpectedParseTargetType
+                    currentClosureLabel = tryLabel
+                    currentEnclosingReturnRenderedType = expectedResultTy
+                    currentExpectedParseTargetType = null
+                    val (okTy, errTy) = expectedResultArgs
+                    val okSuffix = buildExplicitResultTypeArgsSuffix(okTy, errTy)
+                    val resName = sourceResultName()
+                    val renderedTryBody =
+                        try {
+                            val stmts = expr.block.stmts
+                            val lastExpr =
+                                (stmts.lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.expr
+                            val bodyIndent = "$indent    "
+                            if (stmts.isEmpty()) {
+                                "$resName.Ok$okSuffix(Unit)"
+                            } else if (lastExpr != null) {
+                                val prefixLines =
+                                    stmts.dropLast(1).flatMap { stmt ->
+                                        renderStmt(stmt, bodyIndent, selfTypeName, isTailReturn = false)
+                                            .lines()
+                                            .filter(String::isNotBlank)
+                                    }
+                                val tailRendered = renderExpr(lastExpr, bodyIndent, selfTypeName)
+                                val wrappedTail = "$resName.Ok$okSuffix($tailRendered)"
+                                if (prefixLines.isEmpty()) {
+                                    wrappedTail
+                                } else {
+                                    buildString {
+                                        append("\n")
+                                        prefixLines.forEach { appendLine(it) }
+                                        append(bodyIndent).appendLine(wrappedTail)
+                                        append(indent)
+                                    }
+                                }
+                            } else {
+                                val allLines =
+                                    stmts.flatMap { stmt ->
+                                        renderStmt(stmt, bodyIndent, selfTypeName, isTailReturn = false)
+                                            .lines()
+                                            .filter(String::isNotBlank)
+                                    }
+                                buildString {
+                                    append("\n")
+                                    allLines.forEach { appendLine(it) }
+                                    append(bodyIndent).appendLine("$resName.Ok$okSuffix(Unit)")
+                                    append(indent)
+                                }
+                            }
+                        } finally {
+                            currentClosureLabel = prevLabel
+                            currentEnclosingReturnRenderedType = prevRet
+                            currentExpectedParseTargetType = prevParse
+                        }
+                    "run $tryLabel@{ $renderedTryBody }"
+                } else if (hasNullableTryOperand && !enclosingIsResult) {
                     val tryLabel = "tryBlock${closureLabelCounter++}"
                     val prevLabel = currentClosureLabel
                     val prevRet = currentEnclosingReturnRenderedType
@@ -1284,6 +1348,35 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
             }
             valText = coerceRenderedExprToExpectedPointerType(fv.expr, valText, renderedFieldTy, selfTypeName)
             valText = coerceExprViaDerefIfNeeded(fv.expr, valText, renderedFieldTy, selfTypeName)
+            val unwrappedFv = unwrapParenOrGroupExpr(fv.expr)
+            if (unwrappedFv is Expr.Path && unwrappedFv.qself == null && unwrappedFv.path.segments.len() == 1) {
+                val rawIdent =
+                    unwrappedFv.path.segments
+                        .first()
+                        ?.cleanIdent()
+                val trimmedVal = valText.trim()
+                val isBareLowerIdent =
+                    trimmedVal.isNotEmpty() &&
+                        trimmedVal[0].isLowerCase() &&
+                        trimmedVal.all { it.isLetterOrDigit() || it == '_' } &&
+                        trimmedVal !in setOf("true", "false", "null", "this")
+                val isKnownLocalOrConst =
+                    trimmedVal in currentTypedLocals ||
+                        trimmedVal in currentMutableListLocals ||
+                        trimmedVal in currentNullableLocals ||
+                        (rawIdent != null && rawIdent in inspector.declaredConstNames) ||
+                        trimmedVal in inspector.declaredConstNames.values
+                val expectsCallableField =
+                    renderedFieldTy?.headKotlinTypePath()?.simpleKotlinTypeName()?.endsWith("Callback") == true ||
+                        renderedFieldTy?.contains("->") == true
+                val isKnownFnRef =
+                    (rawIdent != null && rawIdent in inspector.declaredTopLevelFnRawNames) ||
+                        trimmedVal in headerContext.crateFnReturnTypes ||
+                        (trimmedVal in importedSimpleNameToPkg && rawIdent != null && !scopeBuilder.isImportedModuleInScope(rawIdent))
+                if (isBareLowerIdent && !isKnownLocalOrConst && (expectsCallableField || isKnownFnRef)) {
+                    valText = "::$trimmedVal"
+                }
+            }
             "$fieldName = $valText"
         }
     val declaration = transparentDeclaration(ctorBase)

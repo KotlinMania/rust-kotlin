@@ -2590,7 +2590,7 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
             val iTmp = "scIdx${emitter.closureLabelCounter++}"
             val hiTmp = "scHi${emitter.closureLabelCounter++}"
             val loTmp = "scLo${emitter.closureLabelCounter++}"
-            return "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<RustChar>($sTmp.length); var $iTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length) { val $loTmp = $sTmp[$iTmp + 1].code; if ($loTmp in 0xDC00..0xDFFF) { $outTmp.addLast(RustChar((0x10000 + (($hiTmp - 0xD800) shl 10) + ($loTmp - 0xDC00)).toUInt())); $iTmp += 2; continue } }; $outTmp.addLast(RustChar($hiTmp.toUInt())); $iTmp += 1 }; $outTmp }"
+            return "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<RustChar>($sTmp.length); var $iTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) { val $loTmp = $sTmp[$iTmp + 1].code; $outTmp.addLast(RustChar((0x10000 + (($hiTmp - 0xD800) shl 10) + ($loTmp - 0xDC00)).toUInt())); $iTmp += 2 } else { $outTmp.addLast(RustChar($hiTmp.toUInt())); $iTmp += 1 } }; $outTmp }"
         }
         if (noTypeArgs && args.isEmpty() && ctx.rawMethod == "char_indices" &&
             ctx.inferredRecvTy?.removeSuffix("?")?.trim() in setOf("String", "CharSequence")
@@ -5355,7 +5355,7 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                 derefTraitHasMethod || derefConcreteHasMethod || derefSliceExtMethod -> {
                     val postDerefTarget = derefMatchedTargetSimple ?: derefTarget?.headKotlinTypePath()?.simpleKotlinTypeName()
                     if (!postDerefTarget.isNullOrEmpty() && postDerefTarget != inferredRecvOwnerSimple) {
-                        emitter.registerCompanionExtensionImportIfNeeded("$postDerefTarget.$method")
+                        emitter.registerCompanionExtensionImportIfNeeded("$postDerefTarget.$method", overloadable = true)
                     }
                     "$receiver$derefSuffix.$method$effectiveTypeArgs($args)"
                 }

@@ -432,6 +432,11 @@ private fun KotlinJ2KEmitter.renderResultResidualConversion(source: String, targ
     val sourceName = sourceType.simpleKotlinTypeName()
     val targetName = targetType.simpleKotlinTypeName()
     if (sourceName.isEmpty() || targetName.isEmpty()) return payload
+    if (sourceName == "TryReserveError" && targetType.endsWith(".io.error.Error")) {
+        val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+        val fromErr = bindOrQualifyResolvedCrossSymbol("$allocNs.io.error.fromError")
+        return "$fromErr($payload)"
+    }
     if (!hasMatchingFromImplInFile(targetName, sourceName) && (targetName to sourceName) !in headerContext.crateFromImplPairs) return payload
 
     val owner = target.headKotlinTypePath()

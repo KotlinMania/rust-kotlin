@@ -10737,4 +10737,158 @@ class BTreeBatchTranslationTest {
         assertContains(scalarCharKt, "ch.isAscii()")
         assertFalse("import $coreNs.char.methods.isAscii" in scalarCharKt, scalarCharKt)
     }
+
+    @Test
+    fun wave62ScalarCharEmptyElseCfgUnorderedTryBlockSamFieldExternalHomonymAndBufReaderExtTests() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. `--scalar-char` `s.chars()` uses `if (...) { ... } else { ... }` with no `};` EmptyElseBlock finding
+        val charsKt =
+            renderSingleKotlinFile(
+                """
+                pub fn count_chars(s: &str) -> usize {
+                    s.chars().count()
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.unicodewidth.tables",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.unicodewidth",
+                    crateNamespaces = mapOf("core" to coreNs),
+                    scalarChar = true,
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(charsKt, "} else {")
+        assertFalse("continue } };" in charsKt, charsKt)
+
+        // 2. Macro repetition whose inner pattern starts with the same token as `immediateNext` (`cfg_unordered!`)
+        val cfgUnorderedSrc =
+            """
+            macro_rules! cfg_unordered {
+                ($(#[cfg(${'$'}cfg:meta)] ${'$'}os:item)* #[else] ${'$'}fallback:item) => {
+                    $(#[cfg(${'$'}cfg)] ${'$'}os)*
+                    #[cfg(not(any($(${'$'}cfg),*)))] ${'$'}fallback
+                };
+            }
+            cfg_unordered! {
+                #[cfg(target_os = "windows")]
+                pub mod os {
+                    pub const OS: &str = "windows";
+                }
+                #[else]
+                pub mod os {
+                    pub const OS: &str = "unix";
+                }
+            }
+            """.trimIndent()
+        val cfgUnorderedExpanded = expandFileMacroRules(recognizeRust(cfgUnorderedSrc).file)
+        assertTrue(
+            cfgUnorderedExpanded.file.items.any { it is io.github.kotlinmania.syn.Item.Mod && it.ident.cleanIdent() == "os" },
+            "Expected expanded Item.Mod(os), got: ${cfgUnorderedExpanded.file.items.map { it::class.simpleName }} (defs=${cfgUnorderedExpanded.definitions.keys})",
+        )
+        val cfgUnorderedResult =
+            renderSingleKotlinFile(
+                cfgUnorderedSrc,
+                FileHeaderContext(
+                    packageName = "$stdNs.sys.envconsts",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        val cfgUnorderedCombined =
+            (listOf(cfgUnorderedResult.text) + cfgUnorderedResult.companionFiles.map { it.content }).joinToString("\n")
+        assertContains(cfgUnorderedCombined, "public val OS: String = \"unix\"")
+
+        // 3. `Metadata::len() -> u64` preserves `ULong` instead of blindly defaulting `.len()` to `Int`,
+        //    `try { ... }` with expected `Result<Unit, Error>` uses labeled `run tryBlockN@{ ...; Result.Ok(...) }`,
+        //    `Vec::try_reserve` / `Vec::try_with_capacity` `?` converts `TryReserveError -> io::Error` via `fromError(...)`,
+        //    and struct literal SAM fields wrap bare function references as `::fn`.
+        val fsAndErrorKt =
+            renderSingleKotlinFile(
+                """
+                use core::io::error::Error;
+                use alloc::vec::Vec;
+                pub struct Metadata;
+                impl Metadata {
+                    pub fn len(&self) -> u64 { 0 }
+                }
+                pub fn size_as_usize(m: &Metadata) -> usize {
+                    usize::try_from(m.len()).unwrap_or(usize::MAX)
+                }
+                pub fn reserve_and_try(buf: &mut Vec<u8>) -> Result<(), Error> {
+                    buf.try_reserve(16)?;
+                    let _v: Vec<u8> = Vec::try_with_capacity(8)?;
+                    let r: Result<(), Error> = try {
+                        buf.try_reserve(4)?;
+                    };
+                    r
+                }
+                pub fn decode_err(_code: i32) -> i32 { 0 }
+                pub struct OsFunctions {
+                    pub decode: fn(i32) -> i32,
+                }
+                pub fn make_fns() -> OsFunctions {
+                    OsFunctions { decode: decode_err }
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "$stdNs.fs",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertFalse("Result.Ok<Int, Nothing>(m.len())" in fsAndErrorKt, fsAndErrorKt)
+        assertContains(fsAndErrorKt, "import $allocNs.io.error.fromError")
+        assertContains(fsAndErrorKt, "fromError(tryResult.errValue())")
+        assertContains(fsAndErrorKt, "run tryBlock")
+        assertContains(fsAndErrorKt, "decode = ::decodeErr")
+
+        // 4. Cross-crate homonym guard: external `btree::IntoIter<K, V>` and `vte::Parser` must NOT inherit
+        //    same-crate `crateOwnerDefaultTypeArgs` (`IntoIter<T, A = Global>` / `Parser<CB = ()>`).
+        val homonymFiles =
+            listOf(
+                "local_parser.rs" to
+                    """
+                    pub struct Parser<CB = ()>(CB);
+                    pub struct IntoIter<T, A = Global>(T, A);
+                    """.trimIndent(),
+                "consumer.rs" to
+                    """
+                    use vte::Parser as VteParser;
+                    use btree::IntoIter;
+                    pub struct Holder {
+                        pub local: crate::local_parser::Parser,
+                        pub ext_parser: vte::Parser,
+                        pub ext_iter: IntoIter<i32, i32>,
+                    }
+                    """.trimIndent(),
+            )
+        val homonymMeta = buildCrateRawAbiMetadataFromSources(homonymFiles, splitModuleRoots = true)
+        val homonymKt =
+            renderSingleKotlinFile(
+                homonymFiles[1].second,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.vt100.consumer",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.vt100",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "vte" to "io.github.kotlinmania.vte", "btree" to "io.github.kotlinmania.btree"),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(homonymMeta),
+            ).text
+        assertContains(homonymKt, "public var local: Parser<Unit>")
+        assertFalse("vte.Parser<Unit>" in homonymKt, homonymKt)
+        assertContains(homonymKt, "public var extIter: IntoIter<Int, Int>")
+        assertFalse("IntoIter<Int, Int, Global>" in homonymKt, homonymKt)
+    }
 }
