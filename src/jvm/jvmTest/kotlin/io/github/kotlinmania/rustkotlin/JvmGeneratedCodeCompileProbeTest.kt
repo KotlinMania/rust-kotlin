@@ -145,7 +145,7 @@ class JvmGeneratedCodeCompileProbeTest {
                         kotlinOutputPath = kotlinOutputPath,
                     ),
                 )
-            assertContains(translated.text, "AddressableLocal(")
+            assertContains(translated.text, "stackFrame.alloc(")
             val nativeCallStorage =
                 Regex("""\bfillBytes\((localStorage\w+)\.asMutPtr\(\),""")
                     .findAll(translated.text)
@@ -153,8 +153,7 @@ class JvmGeneratedCodeCompileProbeTest {
                     .toList()
             assertEquals(2, nativeCallStorage.size, translated.text)
             assertEquals(1, nativeCallStorage.distinct().size, translated.text)
-            assertContains(translated.text, "finally {")
-            assertContains(translated.text, "kmDealloc(")
+            assertContains(translated.text, "withStackFrame { stackFrame ->")
             val main = File(root, "Aggregate.kt").apply { writeText(translated.text) }
             val bridge = translated.companionFiles.single { it.kind == CompanionInteropKind.JvmKotlinActuals }
             val bridgeSource = File(root, bridge.relativePath.substringAfterLast('/')).apply { writeText(bridge.content) }
@@ -1436,7 +1435,7 @@ class JvmGeneratedCodeCompileProbeTest {
         assertContains(callerKt, "import io.github.kotlinmania.rustlang.alloc.vec.Vec")
         assertContains(callerKt, "import io.github.kotlinmania.rustlang.alloc.vec.new")
         assertContains(callerKt, "import io.github.kotlinmania.probe.dev.layout.Glyph")
-        assertContains(callerKt, "val glyphs = Vec.new<Glyph>()")
+        assertContains(callerKt, "val glyphs = Vec.new<Glyph>(NativeHandleTypeLayout<Glyph>())")
         assertContains(callerKt, "glyphs.asSlice().also { glyphs.clear() }")
         assertEquals(false, callerKt.contains("0 until 0"), "Vec::drain(..) must never lower to 0 until 0:\n$callerKt")
 
