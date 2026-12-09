@@ -686,6 +686,10 @@ private class DispatcherTypeSources(
                         if (derivesDefault) {
                             synthesizedDefaultDispatcherMember(type)?.let(::add)
                         }
+                        val hasSizeHint = any { it.method.sig.cleanFnName() == "size_hint" && it.method.sig.hasSelfReceiver() }
+                        if (!hasSizeHint && "Iterable" in superTraits) {
+                            synthesizedSizeHintDispatcherMember(type)?.let(::add)
+                        }
                     }
                 val constants =
                     owners.filter { it.traitPath == null }.flatMap { impl ->
@@ -903,6 +907,13 @@ private fun Item.Impl.usesStdlibDispatcherCommonTrait(activeItems: List<Item>): 
 
 private fun synthesizedDefaultDispatcherMember(ownerType: String): CfgDispatcherMember? {
     val parsed = recognizeRust("impl $ownerType { pub fn default() -> Self {} }").file
+    val impl = parsed.items.filterIsInstance<Item.Impl>().singleOrNull() ?: return null
+    val fn = impl.items.filterIsInstance<ImplItem.Fn>().singleOrNull() ?: return null
+    return CfgDispatcherMember(fn, impl.generics, isPublic = true, declaredOwner = ownerType)
+}
+
+private fun synthesizedSizeHintDispatcherMember(ownerType: String): CfgDispatcherMember? {
+    val parsed = recognizeRust("impl $ownerType { pub fn size_hint(&self) -> (usize, Option<usize>) { (0, None) } }").file
     val impl = parsed.items.filterIsInstance<Item.Impl>().singleOrNull() ?: return null
     val fn = impl.items.filterIsInstance<ImplItem.Fn>().singleOrNull() ?: return null
     return CfgDispatcherMember(fn, impl.generics, isPublic = true, declaredOwner = ownerType)
@@ -1361,11 +1372,10 @@ private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgD
         } else {
             emptyList()
         }
-    val variantDecls = api.unitEnumVariants.map { variant -> "public data object $variant : $name" }
-    if (api.methods.isEmpty() && api.constants.isEmpty() && diamondOverrides.isEmpty() && iterableOverrides.isEmpty() && variantDecls.isEmpty()) {
+    if (api.methods.isEmpty() && api.constants.isEmpty() && diamondOverrides.isEmpty() && iterableOverrides.isEmpty()) {
         return "public expect class $name$superClause"
     }
-    val instance = variantDecls + iterableOverrides + diamondOverrides + renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
+    val instance = iterableOverrides + diamondOverrides + renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
     val associatedConstants =
         api.constants.map { constant ->
             val visibility = if (constant.vis is Visibility.Public) "public" else "internal"
@@ -1385,74 +1395,94 @@ private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgD
 }
 
 internal fun KotlinJ2KEmitter.renderCfgModuleExtensionMethods(emission: CfgModuleEmission): List<String> {
-    val signatures = linkedMapOf<String, Int>()
-    return emission.dispatcher.forwardedExtensionMethods.mapNotNull { ext ->
-        val ownerKt = rustTypeIdentToKotlin(ext.ownerType)
-        val sig = ext.member.method.sig
-        val ktFn = rustFunctionIdentToKotlin(sig.cleanFnName())
-        val modifier = if (emission is CfgModuleEmission.Common) "expect " else "actual "
-        val visPrefix = if (ext.member.isPublic) "public " else "internal "
-        withFunctionRenderScope(sig, selfTypeName = ownerKt) {
-            val rendered =
-                renderFunctionSignatureParts(
-                    sig = sig,
-                    visPrefix = visPrefix + modifier,
-                    openPrefix = "",
-                    selfTypeName = ownerKt,
-                    ownerGenerics = ext.member.implGenerics.takeIf { !it.params.isEmpty() },
-                    scopeSignatures = signatures,
-                    isInterfaceMethod = false,
-                    fnBlock = ext.member.method.block,
-                ) ?: return@withFunctionRenderScope null
-            val receiverPrefix = if (ext.isCompanion) "$ownerKt.Companion" else ownerKt
-            val funMarker = "fun "
-            val funIdx = rendered.header.indexOf(funMarker)
-            val headerWithReceiver =
-                if (funIdx >= 0) {
-                    val afterFun = rendered.header.substring(funIdx + funMarker.length)
-                    val insertAt =
-                        if (afterFun.startsWith("<")) {
-                            var depth = 0
-                            var end = -1
-                            for (i in afterFun.indices) {
-                                when (afterFun[i]) {
-                                    '<' -> depth++
-                                    '>' -> {
-                                        depth--
-                                        if (depth == 0) {
-                                            end = i
-                                            break
-                                        }
-                                    }
-                                }
-                            }
-                            if (end >= 0) funIdx + funMarker.length + end + 2 else funIdx + funMarker.length
-                        } else {
-                            funIdx + funMarker.length
-                        }
-                    rendered.header.substring(0, insertAt) + "$receiverPrefix." + rendered.header.substring(insertAt)
-                } else {
-                    rendered.header
-                }
-            if (emission is CfgModuleEmission.Common) {
-                headerWithReceiver
-            } else {
-                val forwardArgs = rendered.paramForwardArgs.joinToString(", ")
-                val backendPath = ext.actualBackendModulePaths[activeCfgProfile]
-                if (ext.isCompanion) {
-                    "$headerWithReceiver = $ownerKt.$ktFn($forwardArgs)"
-                } else if (backendPath != null) {
-                    val backendPkg = (listOfNotNull(currentNamespacePrefix()) + backendPath.map(::rustModuleIdentToKotlin)).joinToString(".")
-                    val aliasName = "kmBackend$ownerKt${ktFn.replaceFirstChar { it.uppercaseChar() }}"
-                    val impLine = "import $backendPkg.$ktFn as $aliasName"
-                    if (impLine !in hoistedLocalUseImports) hoistedLocalUseImports += impLine
-                    "$headerWithReceiver = this.$aliasName($forwardArgs)"
-                } else {
-                    "$headerWithReceiver = this.$ktFn($forwardArgs)"
+    val variantProps =
+        buildList {
+            for (leaf in emission.dispatcher.types) {
+                val rawType = leaf.segments.last()
+                val ownerKt = rustTypeIdentToKotlin(leaf.alias ?: rawType)
+                val variants =
+                    emission.dispatcher.typeApis[rawType]
+                        ?.unitEnumVariants
+                        .orEmpty()
+                for (variant in variants) {
+                    if (emission is CfgModuleEmission.Common) {
+                        add("public expect val $ownerKt.Companion.$variant: $ownerKt")
+                    } else {
+                        add("public actual val $ownerKt.Companion.$variant: $ownerKt get() = $ownerKt.$variant")
+                    }
                 }
             }
         }
-    }
+    val signatures = linkedMapOf<String, Int>()
+    val extFns =
+        emission.dispatcher.forwardedExtensionMethods.mapNotNull { ext ->
+            val ownerKt = rustTypeIdentToKotlin(ext.ownerType)
+            val sig = ext.member.method.sig
+            val ktFn = rustFunctionIdentToKotlin(sig.cleanFnName())
+            val modifier = if (emission is CfgModuleEmission.Common) "expect " else "actual "
+            val visPrefix = if (ext.member.isPublic) "public " else "internal "
+            withFunctionRenderScope(sig, selfTypeName = ownerKt) {
+                val rendered =
+                    renderFunctionSignatureParts(
+                        sig = sig,
+                        visPrefix = visPrefix + modifier,
+                        openPrefix = "",
+                        selfTypeName = ownerKt,
+                        ownerGenerics = ext.member.implGenerics.takeIf { !it.params.isEmpty() },
+                        scopeSignatures = signatures,
+                        isInterfaceMethod = false,
+                        fnBlock = ext.member.method.block,
+                    ) ?: return@withFunctionRenderScope null
+                val receiverPrefix = if (ext.isCompanion) "$ownerKt.Companion" else ownerKt
+                val funMarker = "fun "
+                val funIdx = rendered.header.indexOf(funMarker)
+                val headerWithReceiver =
+                    if (funIdx >= 0) {
+                        val afterFun = rendered.header.substring(funIdx + funMarker.length)
+                        val insertAt =
+                            if (afterFun.startsWith("<")) {
+                                var depth = 0
+                                var end = -1
+                                for (i in afterFun.indices) {
+                                    when (afterFun[i]) {
+                                        '<' -> depth++
+                                        '>' -> {
+                                            depth--
+                                            if (depth == 0) {
+                                                end = i
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                                if (end >= 0) funIdx + funMarker.length + end + 2 else funIdx + funMarker.length
+                            } else {
+                                funIdx + funMarker.length
+                            }
+                        rendered.header.substring(0, insertAt) + "$receiverPrefix." + rendered.header.substring(insertAt)
+                    } else {
+                        rendered.header
+                    }
+                if (emission is CfgModuleEmission.Common) {
+                    headerWithReceiver
+                } else {
+                    val forwardArgs = rendered.paramForwardArgs.joinToString(", ")
+                    val backendPath = ext.actualBackendModulePaths[activeCfgProfile]
+                    if (ext.isCompanion) {
+                        "$headerWithReceiver = $ownerKt.$ktFn($forwardArgs)"
+                    } else if (backendPath != null) {
+                        val backendPkg = (listOfNotNull(currentNamespacePrefix()) + backendPath.map(::rustModuleIdentToKotlin)).joinToString(".")
+                        val aliasName = "kmBackend$ownerKt${ktFn.replaceFirstChar { it.uppercaseChar() }}"
+                        val impLine = "import $backendPkg.$ktFn as $aliasName"
+                        if (impLine !in hoistedLocalUseImports) hoistedLocalUseImports += impLine
+                        "$headerWithReceiver = this.$aliasName($forwardArgs)"
+                    } else {
+                        "$headerWithReceiver = this.$ktFn($forwardArgs)"
+                    }
+                }
+            }
+        }
+    return variantProps + extFns
 }
 
 private fun KotlinJ2KEmitter.renderDispatcherMemberSignatures(

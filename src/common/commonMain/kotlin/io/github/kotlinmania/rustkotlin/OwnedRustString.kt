@@ -115,11 +115,13 @@ private fun KotlinJ2KEmitter.hasStdStringPrelude(): Boolean {
 internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: List<String>): String? {
     if (segments.size < 2) return null
     val rawName = segments.last()
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val symbolPath =
         when (rawName) {
             "String" -> headerContext.ownedRustStringPath()
             "ToString" -> headerContext.rustToStringTraitPath()
             "FromUtf8Error", "FromUtf16Error" -> "${CoreIntrinsicLowering.resolveAllocNamespace(headerContext)}.string.$rawName"
+            "Utf8Error", "ParseBoolError" -> "$coreNs.str.error.$rawName"
             else -> return null
         }
     val root = segments.first()
@@ -129,12 +131,19 @@ internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: 
     if (boundModule != null) {
         val modules = boundModule.importedPath?.split('.').orEmpty()
         val path = (modules + segments.drop(1)).joinToString(".")
-        if (path == "$allocNs.string.$rawName" || path == "$stdNs.string.$rawName") return symbolPath
+        if (path == "$allocNs.string.$rawName" ||
+            path == "$stdNs.string.$rawName" ||
+            path == "$coreNs.str.$rawName" ||
+            path == "$stdNs.str.$rawName"
+        ) {
+            return symbolPath
+        }
         if (modules.joinToString(".") != stdNs) return null
     }
     if (root in inspector.localInlineModuleNames || root in inspector.localExternalModuleNames) return null
     val modules = segments.subList(1, segments.lastIndex)
     val sameCrate = root == "crate" || root in headerContext.selfCrateAliases
+    val fromCore = root == "core" || (sameCrate && currentNamespacePrefix() == coreNs)
     val fromStd = root == "std" || boundModule != null || (sameCrate && ownsRustStdNamespace())
     val fromAlloc =
         root == "alloc" ||
@@ -146,6 +155,8 @@ internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: 
                     headerContext.crateNamespaces["alloc"] != null
             )
     return when {
+        rawName in setOf("Utf8Error", "ParseBoolError") ->
+            if ((modules == listOf("str") || modules == listOf("str", "error")) && (fromStd || fromCore)) symbolPath else null
         modules == listOf("string") && (fromStd || fromAlloc) -> symbolPath
         modules.size == 2 && modules[0] == "prelude" && modules[1] in stdPreludeModules && fromStd -> symbolPath
         else -> null

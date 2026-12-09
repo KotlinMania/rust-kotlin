@@ -316,16 +316,26 @@ internal fun partitionCfgSelectBranchBodies(innerTrees: List<TokenTree>): List<P
 
 private fun chooseSingleActiveCfgSelectBody(innerTrees: List<TokenTree>): List<TokenTree>? {
     val arms = parseCfgSelectArms(innerTrees) ?: return null
-    var firstNonFalse: CfgBranchArm? = null
+    val nullArms = mutableListOf<CfgBranchArm>()
     for (arm in arms) {
-        val pred = arm.predicateTokens ?: return firstNonFalse?.bodyTokens ?: arm.bodyTokens
+        val pred = arm.predicateTokens
+        if (pred == null) {
+            if (nullArms.isNotEmpty() &&
+                TranslationSession.cfgTargetProfile.targetOs == null &&
+                TranslationSession.cfgTargetProfile.targetFamilies == null &&
+                nullArms.all { isOsOrFamilyCfgPredicateTokens(it.predicateTokens.orEmpty()) }
+            ) {
+                return arm.bodyTokens
+            }
+            return nullArms.firstOrNull()?.bodyTokens ?: arm.bodyTokens
+        }
         when (evalCfgTriState(pred, forRuntimeCfgMacro = false)) {
             true -> return arm.bodyTokens
             false -> Unit
-            null -> if (firstNonFalse == null) firstNonFalse = arm
+            null -> nullArms += arm
         }
     }
-    return firstNonFalse?.bodyTokens
+    return nullArms.firstOrNull()?.bodyTokens
 }
 
 private fun itemDeclarationKey(item: Item): String? =

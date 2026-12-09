@@ -1947,6 +1947,14 @@ private class StructDeclarationEmitter(
             } else {
                 "${mIndent}override fun iterator(): $kotlinIteratorTy<$intoIterElemTy> = this.intoIter().iterator()"
             }
+        if (iterElemTy != null &&
+            !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "sizeHint") &&
+            "sizeHint" !in emitter.inspector.instanceMethodsByType[typeName].orEmpty() &&
+            superTraits.none { it.headKotlinTypePath() == "Iterator" }
+        ) {
+            val openMod = if (useFinalAbiLayout) "" else "open "
+            extraMembers += "${mIndent}public ${openMod}fun sizeHint(): Pair<Int, Int?> = Pair(0, null)"
+        }
     }
 
     private fun collectStructFields(effectiveAttachedImpls: List<Item.Impl>) {

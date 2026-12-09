@@ -1624,6 +1624,16 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         return "($rhs).let { __rustFieldValue -> $update }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        val derefTarget = unwrapParenOrGroupExpr(leftExpr.expr)
+        if (derefTarget is Expr.Path && derefTarget.qself == null && derefTarget.path.isIdent("self") && selfTypeName != null) {
+            val copyFields = resolveMutSelfCopyableFields(selfTypeName)
+            if (copyFields != null) {
+                val rhs = renderExpr(expr.right, "$indent    ", selfTypeName)
+                val selfTarget = scopeBuilder.resolveLocalKotlinName("self") ?: "this"
+                val assigns = copyFields.joinToString("\n") { f -> "$indent    $selfTarget.$f = nextSelf.$f" }
+                return "run {\n$indent    val nextSelf = $rhs\n$assigns\n$indent}"
+            }
+        }
         when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = true)) {
             DerefPlaceKind.RAW_POINTER -> {
                 var pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)

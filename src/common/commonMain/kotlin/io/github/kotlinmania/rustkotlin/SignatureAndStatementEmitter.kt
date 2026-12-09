@@ -6960,11 +6960,16 @@ internal abstract class ScopedMutationAstScanner(
 
 private class DirectSelfReassignmentScanner(
     emitter: KotlinJ2KEmitter,
+    private val ignoreDerefSelf: Boolean = false,
 ) : ScopedMutationAstScanner(emitter, includeCompoundBinaryAssign = false) {
     override fun matchesLhs(lhs: Expr): Boolean {
         val unwrapped = emitter.unwrapParenOrGroupExpr(lhs)
-        val candidate = if (unwrapped is Expr.Unary && unwrapped.op is UnOp.Deref) emitter.unwrapParenOrGroupExpr(unwrapped.expr) else unwrapped
-        return candidate is Expr.Path && candidate.qself == null && candidate.path.isIdent("self")
+        if (unwrapped is Expr.Unary && unwrapped.op is UnOp.Deref) {
+            if (ignoreDerefSelf) return false
+            val candidate = emitter.unwrapParenOrGroupExpr(unwrapped.expr)
+            return candidate is Expr.Path && candidate.qself == null && candidate.path.isIdent("self")
+        }
+        return unwrapped is Expr.Path && unwrapped.qself == null && unwrapped.path.isIdent("self")
     }
 }
 
@@ -7060,8 +7065,22 @@ private class ByValueSelfMutationScanner(
     }
 }
 
-internal fun KotlinJ2KEmitter.blockReassignsDirectSelf(block: Block): Boolean =
-    DirectSelfReassignmentScanner(this).also { it.visitBlock(block) }.mutated
+internal fun KotlinJ2KEmitter.resolveMutSelfCopyableFields(selfTypeName: String?): List<String>? {
+    val ownerBase =
+        selfTypeName
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.headKotlinTypePath()
+            ?.simpleKotlinTypeName() ?: return null
+    if (ownerBase.isEmpty() || ownerBase in inspector.enumTypeNames || ownerBase in inspector.unitStructNames) return null
+    return inspector.structFieldNamesByType[ownerBase]?.takeIf { it.isNotEmpty() }
+}
+
+internal fun KotlinJ2KEmitter.blockReassignsDirectSelf(
+    block: Block,
+    ignoreDerefSelf: Boolean = false,
+): Boolean =
+    DirectSelfReassignmentScanner(this, ignoreDerefSelf = ignoreDerefSelf).also { it.visitBlock(block) }.mutated
 
 private fun KotlinJ2KEmitter.blockMutatesSelf(block: Block): Boolean =
     ByValueSelfMutationScanner(this).also { it.visitBlock(block) }.mutated
@@ -7091,7 +7110,11 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
     var paramIdx = 0
     for (arg in sig.inputs) {
         if (arg is FnArg.Receiver) {
-            val isDirectSelfReassigned = blockReassignsDirectSelf(block)
+            val ignoreDerefSelf =
+                !hasWritableSliceReceiver &&
+                    arg.kind is ReceiverKind.Reference &&
+                    resolveMutSelfCopyableFields(selfTypeName) != null
+            val isDirectSelfReassigned = blockReassignsDirectSelf(block, ignoreDerefSelf = ignoreDerefSelf)
             val isByValueMutSelf =
                 !hasWritableSliceReceiver &&
                     arg.kind is ReceiverKind.Value &&

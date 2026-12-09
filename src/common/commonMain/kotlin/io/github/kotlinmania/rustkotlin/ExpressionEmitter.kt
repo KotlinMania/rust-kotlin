@@ -1740,6 +1740,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
     val explicitClosureRet = extractReturnSynType(expr.output)?.let { renderType(it, selfTypeName) }
     val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType
     val closureRetKind = effectiveClosureRet?.let(this::resolveNumericKind)
+    val prevOuterEnclosingRet = outerEnclosingReturnRenderedType
+    outerEnclosingReturnRenderedType = prevEnclosingRet ?: prevOuterEnclosingRet
     currentEnclosingReturnRenderedType = effectiveClosureRet
     currentEnclosingReturnSynType = extractReturnSynType(expr.output)
     currentExpectedNumericKind = null
@@ -1986,6 +1988,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         currentClosureLabel = prevLabel
         currentLoopBreakLabel = prevLoopBreakLabel
         currentEnclosingReturnRenderedType = prevEnclosingRet
+        outerEnclosingReturnRenderedType = prevOuterEnclosingRet
         currentEnclosingReturnSynType = prevEnclosingSynRet
         currentExpectedNumericKind = prevExpectedKind
         currentExpectedParseTargetType = prevExpectedParseTarget

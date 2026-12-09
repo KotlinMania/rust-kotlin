@@ -2994,6 +2994,13 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 return "(kmCompareValues($receiver, ${args[0]}) $op 0)"
             }
         }
+        if (rawMethod == "get_unchecked_mut" &&
+            args.isEmpty() &&
+            receiver == "this" &&
+            ctx.selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName() != "Pin"
+        ) {
+            return "this"
+        }
         if (rawMethod in setOf("get_unchecked", "get_unchecked_mut") && ctx.allMethodArgs.size == 1) {
             val recvListTy = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
             val arg0Unwrapped = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
@@ -4646,8 +4653,20 @@ private object ThreadLocalKeyMethodRule : MethodLoweringRule() {
                 ctx.emitter.resolveEnclosingResultTypeArguments(ctx.methodEntryParseTarget)
                     ?: ctx.emitter.resolveEnclosingResultTypeArguments(ctx.emitter.currentEnclosingReturnRenderedType)
             val suffix =
-                if (ctx.emitter.usesTaggedCoreResult() && expectedPair != null) {
-                    buildExplicitResultTypeArgsSuffix(expectedPair.first, expectedPair.second)
+                if (ctx.emitter.usesTaggedCoreResult()) {
+                    if (expectedPair != null) {
+                        buildExplicitResultTypeArgsSuffix(expectedPair.first, expectedPair.second)
+                    } else {
+                        val closureArgExpr = ctx.allMethodArgs.firstOrNull()?.let(ctx.emitter::unwrapParenOrGroupExpr) as? Expr.Closure
+                        val inferredOk =
+                            closureArgExpr
+                                ?.body
+                                ?.let { ctx.emitter.inferExprRenderedType(it, ctx.selfTypeName) }
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() && '*' !in it }
+                                ?: "Unit?"
+                        buildExplicitResultTypeArgsSuffix(inferredOk, "Any?")
+                    }
                 } else {
                     ""
                 }
@@ -5486,7 +5505,30 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                 (
                                     inferredRecvOwnerSimple in STDLIB_SINGLE_ARG_DEREF_GUARDS &&
                                         inferredRecvOwnerSimple !in emitter.inspector.declaredTypeNames &&
-                                        rawMethod !in setOf("deref", "deref_mut", "clone", "drop", "map", "filter_map", "split", "map_split", "leak", "clone_into", "value")
+                                        rawMethod !in
+                                        setOf(
+                                            "deref",
+                                            "deref_mut",
+                                            "clone",
+                                            "drop",
+                                            "map",
+                                            "filter_map",
+                                            "split",
+                                            "map_split",
+                                            "leak",
+                                            "clone_into",
+                                            "value",
+                                            "unwrap",
+                                            "unwrap_or",
+                                            "unwrap_or_else",
+                                            "unwrap_or_default",
+                                            "expect",
+                                            "is_ok",
+                                            "is_err",
+                                            "map_err",
+                                            "ok",
+                                            "err",
+                                        )
                                 ) ||
                                 (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
@@ -6197,7 +6239,9 @@ private fun KotlinJ2KEmitter.tryResolveRustPathDependencyFromIntoCall(
     if (!source.startsWith("$namespace.")) return null
     val pair = target.removePrefix("$namespace.") to source.removePrefix("$namespace.")
     if (pair !in provider.nominalCompanionFromPairs) return null
-    return "${bindOrQualifyResolvedCrossSymbol(target)}.from($receiver)"
+    val targetOwner = bindOrQualifyResolvedCrossSymbol(target)
+    registerCompanionExtensionImportIfNeeded("$targetOwner.from")
+    return "$targetOwner.from($receiver)"
 }
 
 private fun matchStandaloneFromTypePattern(

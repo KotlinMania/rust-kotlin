@@ -2837,6 +2837,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 inferredMapInitType = "${mapType.headPath}<${mapArgs.joinToString(", ")}>"
             }
         }
+    } else if (rhs == "BTreeMap.new()") {
+        val parsedAnn = typeAnnotation.asKotlinRenderedType()
+        if (parsedAnn != null && parsedAnn.simpleName == "BTreeMap" && parsedAnn.typeArgs.size >= 2) {
+            rhs = "BTreeMap.new<${parsedAnn.typeArgs[0].trim()}, ${parsedAnn.typeArgs[1].trim()}>()"
+        }
     }
     if ((
             rhs == "Vec.new()" ||

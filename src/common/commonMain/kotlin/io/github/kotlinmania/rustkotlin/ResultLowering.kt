@@ -245,6 +245,14 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
             .map { renderType(it.type, selfType) }
     val expectedFromTarget = resolveEnclosingResultTypeArguments(currentExpectedParseTargetType)
     val expectedFromReturn = resolveEnclosingResultTypeArguments(currentEnclosingReturnRenderedType)
+    val expectedFromOuter =
+        if (expectedFromTarget == null && expectedFromReturn == null) {
+            resolveEnclosingResultTypeArguments(outerEnclosingReturnRenderedType)
+        } else {
+            null
+        }
+    val payload = rawArgs.singleOrNull()
+    val inferredUnitPayload = payload == null || (payload is Expr.Tuple && payload.elems.isEmpty())
     val expected =
         if (expectedFromTarget != null && expectedFromReturn != null) {
             fun preferMoreSpecific(targetTy: String, returnTy: String): String =
@@ -255,8 +263,26 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
                 }
             preferMoreSpecific(expectedFromTarget.first, expectedFromReturn.first) to
                 preferMoreSpecific(expectedFromTarget.second, expectedFromReturn.second)
-        } else {
+        } else if (expectedFromTarget != null || expectedFromReturn != null) {
             expectedFromTarget ?: expectedFromReturn
+        } else if (expectedFromOuter != null && variant == "Ok") {
+            val inferredOk =
+                if (inferredUnitPayload) {
+                    "Unit"
+                } else {
+                    inferExprRenderedType(payload, selfType)?.trim()?.takeIf { it.isNotEmpty() && '*' !in it }
+                        ?: expectedFromOuter.first
+                }
+            inferredOk to expectedFromOuter.second
+        } else if (variant == "Ok" &&
+            inferredUnitPayload &&
+            usesTaggedCoreResult() &&
+            currentEnclosingReturnRenderedType?.headKotlinTypePath()?.simpleKotlinTypeName() !in setOf("Result", "RustResult", "LockResult") &&
+            currentExpectedParseTargetType?.headKotlinTypePath()?.simpleKotlinTypeName() !in setOf("Result", "RustResult", "LockResult")
+        ) {
+            "Unit" to "Any?"
+        } else {
+            null
         }
     val typeArguments =
         when {
@@ -273,7 +299,6 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
                 }
             else -> buildExplicitResultTypeArgsSuffix(expected?.first, expected?.second)
         }
-    val payload = rawArgs.singleOrNull()
     val expectedPayload = expected?.let { if (variant == "Ok") it.first else it.second }
     val previousExpected = currentExpectedParseTargetType
     currentExpectedParseTargetType = expectedPayload

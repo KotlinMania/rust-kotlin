@@ -12567,10 +12567,136 @@ class BTreeBatchTranslationTest {
                     ),
                 cfgModuleEmission = CfgModuleEmission.Common(nonNullProcDispatcher),
             ).single().text
-        assertContains(commonProcKt, "public data object Inherit : Stdio")
-        assertContains(commonProcKt, "public data object Null : Stdio")
-        assertContains(commonProcKt, "public data object MakePipe : Stdio")
+        assertContains(commonProcKt, "public expect val Stdio.Companion.Inherit: Stdio")
+        assertContains(commonProcKt, "public expect val Stdio.Companion.Null: Stdio")
+        assertContains(commonProcKt, "public expect val Stdio.Companion.MakePipe: Stdio")
         assertContains(commonProcKt, "public expect fun Command.spawn(default: Stdio, needsStdin: Boolean): Int")
         assertContains(commonProcKt, "public expect fun Stdio.Companion.from(value: ChildPipe): Stdio")
+    }
+
+    @Test
+    fun wave70MutSelfFieldCopyAndStdZeroErrorCluster() {
+        val coreNs = CoreIntrinsicLowering.DEFAULT_CORE_NAMESPACE
+        val allocNs = CoreIntrinsicLowering.DEFAULT_ALLOC_NAMESPACE
+        val stdNs = CoreIntrinsicLowering.DEFAULT_STD_NAMESPACE
+
+        // 1. anstyle-kotlin: `*self = self.insert(rhs)` inside `&mut self` copies fields back into `this`
+        //    instead of a dead `var selfMut = this; selfMut = ...`.
+        val mutSelfSource =
+            """
+            #[derive(Copy, Clone, Default, PartialEq, Eq)]
+            pub struct Effects(u16);
+
+            impl Effects {
+                pub const fn insert(mut self, other: Effects) -> Self {
+                    self.0 |= other.0;
+                    self
+                }
+                pub fn bitor_assign(&mut self, rhs: Effects) {
+                    *self = self.insert(rhs);
+                }
+            }
+            """.trimIndent()
+        val mutSelfKt =
+            renderSingleKotlinFile(
+                source = mutSelfSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "ai.solace.tui.anstyle",
+                        projectGroup = "ai.solace.tui",
+                        projectNamespace = "ai.solace.tui.anstyle",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(mutSelfKt, "val nextSelf = this.insert(rhs)")
+        assertContains(mutSelfKt, "this.value = nextSelf.value")
+        assertFalse(mutSelfKt.contains("var selfMut = this"), mutSelfKt)
+
+        // 2. Exit.kt expression-position cfg_select! selects portable `_` arm in commonMain,
+        //    AND UnsafePinned `self.get_unchecked_mut()` + `ptr::from_mut(self)` lower cleanly,
+        //    AND Iterator structs synthesize default `sizeHint()`, AND `crate::str::Utf8Error` imports cleanly,
+        //    AND `BTreeMap<K, V> = BTreeMap::new()` gets explicit `<K, V>`,
+        //    AND closures / `try_with` / `Ok(())` get explicit `Result` type arguments.
+        val stdMiscSource =
+            """
+            use core::cell::{Cell, UnsafeCell};
+            use core::pin::Pin;
+            use core::ptr;
+            use alloc::collections::BTreeMap;
+
+            pub fn exit_portably(code: i32) -> i32 {
+                cfg_select! {
+                    target_os = "linux" => { code + 1 },
+                    target_os = "windows" => { code + 2 },
+                    _ => { code }
+                }
+            }
+
+            #[repr(transparent)]
+            pub struct UnsafePinned<T> {
+                value: UnsafeCell<T>,
+            }
+
+            impl<T> UnsafePinned<T> {
+                pub fn get_mut_pinned(self: Pin<&mut Self>) -> *mut T {
+                    unsafe { self.get_unchecked_mut() }.get_mut_unchecked()
+                }
+                pub fn get_mut_unchecked(&mut self) -> *mut T {
+                    ptr::from_mut(self) as *mut T
+                }
+            }
+
+            pub struct SimpleIter;
+            impl Iterator for SimpleIter {
+                type Item = i32;
+                fn next(&mut self) -> Option<i32> { None }
+            }
+
+            pub fn parse_err() -> Result<&'static str, crate::str::Utf8Error> {
+                Ok("")
+            }
+
+            pub fn make_map() -> BTreeMap<i32, i32> {
+                let result: BTreeMap<i32, i32> = BTreeMap::new();
+                result
+            }
+
+            thread_local! {
+                static CAP: Cell<Option<i32>> = const { Cell::new(None) };
+            }
+
+            pub fn check_cap() -> bool {
+                CAP.try_with(|s| { s.set(None); }) == Ok(())
+            }
+
+            pub fn vectored_ok(xs: &[i32]) -> Result<usize, i32> {
+                let total = || Ok(xs.len());
+                total()
+            }
+            """.trimIndent()
+        val stdMiscKt =
+            renderSingleKotlinFile(
+                source = stdMiscSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.exit",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(stdMiscKt, "public fun exitPortably(code: Int): Int = code")
+        assertContains(stdMiscKt, "public open fun getMutPinned(): MutPtr = this.getMutUnchecked()")
+        assertContains(stdMiscKt, "public open fun getMutUnchecked(): MutPtr = mutPtrFromRustCast(this.fieldStorage)")
+        assertContains(stdMiscKt, "public open fun sizeHint(): Pair<Int, Int?> = Pair(0, null)")
+        assertContains(stdMiscKt, "import $coreNs.str.error.Utf8Error")
+        assertContains(stdMiscKt, "val result: BTreeMap<Int, Int> = BTreeMap.new<Int, Int>()")
+        assertContains(stdMiscKt, "Result.Ok<Unit?, Any?>(CAP.let(")
+        assertContains(stdMiscKt, "Result.Ok<Unit, Any?>(Unit)")
+        assertContains(stdMiscKt, "Result.Ok<Int, Int>(xs.size)")
     }
 }

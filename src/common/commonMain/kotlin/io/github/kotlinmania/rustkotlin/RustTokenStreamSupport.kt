@@ -978,7 +978,7 @@ internal abstract class CfgArmSelector<T> {
     }
 }
 
-private fun isOsOrFamilyCfgPredicateTokens(tokens: List<TokenTree>): Boolean {
+internal fun isOsOrFamilyCfgPredicateTokens(tokens: List<TokenTree>): Boolean {
     val cursor = RustTokenCursor(tokens)
     return when {
         cursor.size == 1 -> cursor.identAt(0) in setOf("unix", "windows")

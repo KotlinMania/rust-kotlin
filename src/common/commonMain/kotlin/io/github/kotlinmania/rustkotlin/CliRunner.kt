@@ -1533,6 +1533,16 @@ private fun executeTranslate(
                                 .getOrPut("$ownerKt.$ktFn") { mutableListOf() }
                                 .let { list -> if (subpkg !in list) list += subpkg }
                         }
+                        for (type in dispatcher.types) {
+                            val rawType = type.segments.last()
+                            val ownerKt = rustTypeIdentToKotlin(type.alias ?: rawType)
+                            for (variant in dispatcher.typeApis[rawType]?.unitEnumVariants.orEmpty()) {
+                                preScannedDispatcherCompanionExtsByRoot
+                                    .getOrPut(discRoot) { linkedMapOf() }
+                                    .getOrPut("$ownerKt.$variant") { mutableListOf() }
+                                    .let { list -> if (subpkg !in list) list += subpkg }
+                            }
+                        }
                     }
                     dispatcher.refinedPosixBackendPath?.let { path ->
                         plan = plan.refinePosixBackend(path, dispatcher.targets)
@@ -1922,6 +1932,16 @@ private fun executeTranslate(
                     .getOrPut(discRoot) { linkedMapOf() }
                     .getOrPut("$ownerKt.$ktFn") { mutableListOf() }
                     .let { list -> if (subpkg !in list) list += subpkg }
+            }
+            for (type in dispatcher.types) {
+                val rawType = type.segments.last()
+                val ownerKt = rustTypeIdentToKotlin(type.alias ?: rawType)
+                for (variant in dispatcher.typeApis[rawType]?.unitEnumVariants.orEmpty()) {
+                    dispatcherCompanionExtsByRoot
+                        .getOrPut(discRoot) { linkedMapOf() }
+                        .getOrPut("$ownerKt.$variant") { mutableListOf() }
+                        .let { list -> if (subpkg !in list) list += subpkg }
+                }
             }
         }
         if (isRustModuleRootFileName(fileName)) continue

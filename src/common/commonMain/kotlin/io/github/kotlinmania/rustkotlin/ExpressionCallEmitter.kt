@@ -4212,6 +4212,12 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
             } else {
                 extSubpkgs.singleOrNull()
             }
+        if (targetSubpkg == "ascii" &&
+            methodPart in setOf("isAscii", "eqIgnoreAsciiCase", "makeAsciiLowercase", "makeAsciiUppercase", "toAsciiLowercase", "toAsciiUppercase") &&
+            effectiveOwnerSimple in setOf("UByte", "Char", "String", "List", "MutableList")
+        ) {
+            return false
+        }
         val effectiveSubpkg =
             if (targetSubpkg == "num" &&
                 nsPrefix == CoreIntrinsicLowering.resolveCoreNamespace(headerContext) &&
@@ -4556,6 +4562,51 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                 val fnName = if (leafFn == "from_mut") "fromMut" else "fromRef"
                 CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.raw.$fnName")
                 return "$fnName(${ctx.renderArg(0)})"
+            }
+            val isPtrSingleElemFn =
+                (rawSegs.size >= 2 && rawSegs[rawSegs.size - 2] == "ptr" && leafFn in setOf("from_ref", "from_mut")) ||
+                    (
+                        rawSegs.size == 1 &&
+                            leafFn in setOf("from_ref", "from_mut") &&
+                            (
+                                emitter.scopeBuilder.resolveModuleBinding(leafFn)?.importedPath?.let {
+                                    it.endsWith(".ptr.$leafFn") || it == "ptr.$leafFn"
+                                } == true ||
+                                    emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(leafFn)]?.endsWith(".ptr") == true
+                            )
+                    )
+            if (isPtrSingleElemFn) {
+                val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
+                val isSelfArg = unwrappedArg0 is Expr.Path && unwrappedArg0.qself == null && unwrappedArg0.path.isIdent("self")
+                val ownerName =
+                    if (isSelfArg) {
+                        ctx.selfTypeName?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    } else {
+                        emitter.inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)?.headKotlinTypePath()?.simpleKotlinTypeName()
+                    }
+                val ownerStruct =
+                    ownerName?.let { name ->
+                        sameFileNestedItems(emitter.file.items)
+                            .filterIsInstance<Item.Struct>()
+                            .firstOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == name }
+                    }
+                val transparentBacking =
+                    if (ownerStruct != null) {
+                        emitter.sourceTransparentField(ownerStruct, ctx.selfTypeName ?: ownerName)
+                    } else {
+                        null
+                    }
+                if (transparentBacking != null) {
+                    val renderedArg0 = ctx.renderArg(0)
+                    val argAtom = emitter.atomicRecvExpr(ctx.nonUnitArgs[0], renderedArg0)
+                    return if (leafFn == "from_mut") {
+                        "$argAtom.fieldStorage"
+                    } else {
+                        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                        CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.ConstPtr")
+                        "ConstPtr($argAtom.fieldStorage.rawAddress)"
+                    }
+                }
             }
         }
         emitter.tryRenderSimdLaneVectorStaticCall(ctx.expr, ctx.rawArgs, ctx.indent, ctx.selfTypeName)?.let { return it }
