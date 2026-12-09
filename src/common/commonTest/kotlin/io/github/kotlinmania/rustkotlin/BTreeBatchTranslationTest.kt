@@ -11434,7 +11434,7 @@ class BTreeBatchTranslationTest {
             ).joinToString("\n") { it.text }
         assertContains(pathsCommon, "public expect class JoinPathsError : Error")
         assertContains(pathsCommon, "public fun fmt(")
-        assertContains(pathsCommon, "public expect class SplitPaths {")
+        assertContains(pathsCommon, "public expect class SplitPaths : Iterable<String> {")
         assertContains(pathsCommon, "public fun next(): String?")
         assertContains(pathsCommon, "public fun sizeHint(): Pair<Int, Int?>")
     }
@@ -11546,7 +11546,7 @@ class BTreeBatchTranslationTest {
                         portLintDirective = "none",
                     ),
             ).text
-        assertContains(logKt, ") : TraitA,\n        TraitB {")
+        assertContains(logKt, ") : TraitA,\n    TraitB {")
         assertContains(logKt, "override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
         assertContains(logKt, "final override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
         assertContains(logKt, "final override fun equals(other: Any?): Boolean =")
@@ -12153,5 +12153,141 @@ class BTreeBatchTranslationTest {
         ).scan()
         assertContains(scannedRetTypes.keys, "SpecReadByte.specReadByte")
         assertTrue(scannedParamTypes["IpAddr.V4"] == listOf("Ipv4Addr"))
+    }
+
+    @Test
+    fun wave68ThreeCratesZeroLintAndStdNetStdioFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. unicode-width Tables.kt:624-627: aligned RHS `when` after `&&` inside multiline `if (\n...\n)`
+        val ifAndSource =
+            """
+            pub fn check(a: u8, b: u8) -> usize {
+                if (match a { 1 | 2 => true, _ => false } && match b { 3 | 4 => true, _ => false }) {
+                    return 2;
+                }
+                0
+            }
+            """.trimIndent()
+        val ifAndKt =
+            renderSingleKotlinFile(
+                source = ifAndSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.unicodewidth.tables",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.unicodewidth",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(ifAndKt, "        } &&\n        when (b) {")
+        assertFalse(ifAndKt.contains("        } &&\n            when (b) {"))
+
+        // 2. log-kotlin: kmDiscriminant arms at indent 12 + blank line before commented local fun;
+        //    anstyle-kotlin: 4-space continuation supertypes, multiline AbstractIterator, multiline statement tryResult.
+        val lintSource =
+            """
+            pub trait T1 {}
+            pub trait T2 {}
+            pub struct S { pub a: i32, pub b: i32, pub c: i32 }
+            impl T1 for S {}
+            impl T2 for S {}
+
+            pub struct MyIter { pub x: i32 }
+            impl core::iter::Iterator for MyIter {
+                type Item = i32;
+                fn next(&mut self) -> Option<i32> { None }
+            }
+
+            pub enum LevelFilter { Off, Error, Info }
+
+            pub fn do_try(x: Result<i32, i32>) -> Result<(), i32> {
+                x?;
+                Ok(())
+            }
+
+            pub fn local_items() {
+                fn first_fn() {}
+                // Comment before second local fn
+                fn second_fn() {}
+                first_fn();
+                second_fn();
+            }
+            """.trimIndent()
+        val lintKt =
+            renderSingleKotlinFile(
+                source = lintSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.sample",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.sample",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(lintKt, ") : T1,\n    T2 {")
+        assertContains(lintKt, "override fun iterator(): Iterator<Int> =\n        object : AbstractIterator<Int>() {")
+        assertContains(lintKt, "        when (this) {\n            Off -> 0")
+        assertContains(lintKt, "fun firstFn() {}\n\n    // Comment before second local fn")
+        assertContains(lintKt, "    when (val tryResult = x) {\n        is Result.Ok -> tryResult.okValue()\n        is Result.Err -> return Result.Err<Unit, Int>(tryResult.errValue())\n    }")
+
+        // 3. Stdio.kt thread_local! { static OUTPUT_CAPTURE = const { Cell::new(None) } } +
+        //    SocketAddr.kt fromIteratorFromIterVecT(...).intoIter() -> ArrayDeque(...asSlice()) +
+        //    Unix.kt path.strip_prefix(".").unwrap_or(path) keeps Result.unwrapOr(path).
+        val stdioAndNetSource =
+            """
+            use core::cell::Cell;
+            use core::net::SocketAddr;
+
+            thread_local! {
+                static OUTPUT_CAPTURE: Cell<Option<i32>> = const {
+                    Cell::new(None)
+                }
+            }
+
+            pub fn set_capture(v: Option<i32>) -> Result<Option<i32>, i32> {
+                OUTPUT_CAPTURE.try_with(|slot| slot.replace(v))
+            }
+
+            pub fn lookup_addrs(addrs: Vec<SocketAddr>) -> Result<alloc::vec::IntoIter<SocketAddr>, i32> {
+                Ok(Vec::from_iter(addrs).into_iter())
+            }
+
+            pub struct MyPath;
+            impl MyPath {
+                pub fn strip_prefix(&self, _p: &str) -> Result<MyPath, i32> { Ok(MyPath) }
+            }
+            pub fn trim_path(p: MyPath) -> MyPath {
+                p.strip_prefix(".").unwrap_or(p)
+            }
+            """.trimIndent()
+        val stdioAndNetKt =
+            renderSingleKotlinFile(
+                source = stdioAndNetSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.io.stdio",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        externalCrateSymbolPackages =
+                            mapOf(
+                                "alloc" to mapOf("fromIteratorFromIterVecT" to listOf("$allocNs.vec")),
+                            ),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(stdioAndNetKt, "public val OUTPUT_CAPTURE: Cell<Int?>")
+        assertContains(stdioAndNetKt, "Result.Ok<Int?, Int>(OUTPUT_CAPTURE.let(")
+        assertContains(stdioAndNetKt, "ArrayDeque(fromIteratorFromIterVecT(addrs).asSlice())")
+        assertContains(stdioAndNetKt, "p.stripPrefix(\".\").unwrapOr(p)")
+        assertFalse(stdioAndNetKt.contains("p.stripPrefix(\".\") ?: p"))
     }
 }

@@ -345,6 +345,7 @@ internal fun renderTaggedTwoArmTry(
     castEarlyPayloadTo: String?,
     isUntypedScrutinee: Boolean,
     convertEarlyPayload: (String) -> String = { it },
+    multilineIndent: String? = null,
 ): String {
     val rawPayload =
         if (isUntypedScrutinee && castEarlyPayloadTo != null) {
@@ -353,18 +354,32 @@ internal fun renderTaggedTwoArmTry(
             "tryResult.$earlyReturnAccessor"
         }
     val payloadExpr = convertEarlyPayload(rawPayload)
+    val starArgs = if (!isUntypedScrutinee) "" else "<*, *>"
+    val hasVarDecl = "var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }
+    if (multilineIndent != null && !hasVarDecl) {
+        val armIndent = "$multilineIndent    "
+        val elseLine =
+            if (isUntypedScrutinee) {
+                "\n${armIndent}else -> error(\"Unexpected $sumTypeName variant: \$tryResult\")"
+            } else {
+                ""
+            }
+        return "when (val tryResult = $scrutineeExpr) {\n" +
+            "${armIndent}is $sumTypeName.$continueArmSimple$starArgs -> tryResult.$continueAccessor\n" +
+            "${armIndent}is $sumTypeName.$earlyReturnArmSimple$starArgs -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseLine\n" +
+            "$multilineIndent}"
+    }
     val elseArm =
         if (isUntypedScrutinee) {
             "; else -> error(\"Unexpected $sumTypeName variant: \$tryResult\")"
         } else {
             ""
         }
-    val starArgs = if (!isUntypedScrutinee) "" else "<*, *>"
     val arms =
         "is $sumTypeName.$continueArmSimple$starArgs -> tryResult.$continueAccessor; " +
             "is $sumTypeName.$earlyReturnArmSimple$starArgs -> $returnKeyword $sumTypeName.$earlyReturnArmSimple$earlyReturnTypeArgs($payloadExpr)$elseArm"
     // A when subject declaration cannot contain the writable property used for some Rust borrows.
-    return if ("var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }) {
+    return if (hasVarDecl) {
         "kotlin.run { val tryResult = $scrutineeExpr; when (tryResult) { $arms } }"
     } else {
         "when (val tryResult = $scrutineeExpr) { $arms }"
@@ -378,6 +393,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(
     sourceType: String? = null,
     operand: Expr? = null,
     selfType: String? = null,
+    multilineIndent: String? = null,
 ): String {
     val cleanSrc = sourceType?.removeSuffix("?")?.trim()
     if (cleanSrc == "Unit" || cleanSrc == "StringBuilder" || cleanSrc == "Appendable") {
@@ -407,6 +423,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(
         convertEarlyPayload = { payload ->
             if (sourceErr == null || targetErr == null) payload else renderResultResidualConversion(sourceErr, targetErr, payload)
         },
+        multilineIndent = multilineIndent,
     )
 }
 

@@ -647,7 +647,11 @@ private class ExprTypeInferenceEngine(
             ) {
                 return true
             }
-            if (m in KNOWN_OPTION_RETURNING_METHODS) return true
+            if (m in KNOWN_OPTION_RETURNING_METHODS) {
+                val inferredCallTy = emitter.inferExprRenderedType(core, selfTypeName)
+                if (rustResultTypeArguments(inferredCallTy) != null) return false
+                return true
+            }
             if (m == "fold" || m == "rfold") {
                 val firstArg = core.args.first()
                 if (firstArg != null) {
@@ -3344,7 +3348,11 @@ private class ExprTypeInferenceEngine(
             }
         }
         val crateMethodSig =
-            CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, rawMethod)
+            emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { scopedKey ->
+                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, methodKt)
+            }
+                ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, rawMethod)
                 ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, methodKt)
                 ?: if (ownerKt != rawOwnerKt) {
                     CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)

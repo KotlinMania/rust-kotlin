@@ -890,7 +890,11 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                         "$eqLeft $op $eqRight"
                     }
             } else if (headerContext.isBatchCrateOutput && right.contains('\n')) {
-                "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+                if (left.contains('\n') && (expr.op is BinOp.And || expr.op is BinOp.Or)) {
+                    "$left $op\n$indent$right"
+                } else {
+                    "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
+                }
             } else {
                 "$left $op $right"
             }

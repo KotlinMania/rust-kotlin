@@ -314,7 +314,7 @@ class CfgModuleDispatcherTest {
         val written = renderCfgModuleDispatcherFixture()
         val common = written.getValue("/proj/src/common/commonMain/kotlin/$packagePath/FsFunctions.kt")
         assertContains(common, "public expect class FileAttr")
-        assertContains(common, "public expect class File {")
+        assertContains(common, "public expect class File : Iterable<Int> {")
         assertContains(common, "public fun fsync(): Boolean")
         assertContains(common, "import io.github.kotlinmania.osdemo.io.Cursor")
         assertContains(common, "public fun readCursor(cursor: Cursor): Cursor")

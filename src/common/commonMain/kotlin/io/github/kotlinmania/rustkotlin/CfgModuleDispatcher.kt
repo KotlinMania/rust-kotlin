@@ -581,6 +581,8 @@ private class DispatcherTypeSources(
                     val traitLast = impl.traitPath?.path?.lastCleanIdent() ?: continue
                     if (traitLast == "Read" || traitLast == "Write" || traitLast == "Error") {
                         superTraits += traitLast
+                    } else if (traitLast == "Iterator" && impl.usesStdlibIterator(activeItems)) {
+                        superTraits += "Iterable"
                     }
                 }
                 val methods =
@@ -1147,25 +1149,53 @@ internal fun KotlinJ2KEmitter.renderCfgModuleConstants(emission: CfgModuleEmissi
 private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgDispatcherTypeApi): String {
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val allocNs = CoreIntrinsicLowering.resolveAllocNamespace(headerContext)
+    val (instanceMembers, associatedMembers) = api.methods.partition { it.method.sig.hasSelfReceiver() }
+    val iterableElemTy =
+        if ("Iterable" in api.superTraits) {
+            instanceMembers
+                .firstOrNull {
+                    it.method.sig.cleanFnName() == "next" &&
+                        it.method.sig.inputs
+                            .toList()
+                            .none { arg -> arg is FnArg.Typed }
+                }?.let { nextMember ->
+                    extractReturnSynType(nextMember.method.sig.output)
+                        ?.let { renderType(it, selfTypeName = name).trim() }
+                        ?.takeIf { it.endsWith("?") }
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
+        } else {
+            null
+        }
     val superList =
         api.superTraits.mapNotNull { trait ->
             when (trait) {
                 "Read" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.read.Read")}<$name>"
                 "Write" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.write.Write")}<$name>"
                 "Error" -> bindOrQualifyResolvedCrossSymbol("$coreNs.error.Error")
+                "Iterable" -> iterableElemTy?.let { "Iterable<$it>" }
                 else -> null
             }
         }
     val superClause = if (superList.isEmpty()) "" else " : ${superList.joinToString(", ")}"
-    val (instanceMembers, associatedMembers) = api.methods.partition { it.method.sig.hasSelfReceiver() }
+    val iterableOverrides =
+        if (iterableElemTy != null) {
+            listOf("public override fun iterator(): ${stdlibIteratorTypeName()}<$iterableElemTy>")
+        } else {
+            emptyList()
+        }
     val diamondOverrides =
         if ("Read" in api.superTraits && "Write" in api.superTraits && instanceMembers.none { it.method.sig.cleanFnName() == "by_ref" }) {
             listOf("public override fun byRef(): $name")
         } else {
             emptyList()
         }
-    if (api.methods.isEmpty() && api.constants.isEmpty() && diamondOverrides.isEmpty()) return "public expect class $name$superClause"
-    val instance = diamondOverrides + renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
+    if (api.methods.isEmpty() && api.constants.isEmpty() && diamondOverrides.isEmpty() && iterableOverrides.isEmpty()) {
+        return "public expect class $name$superClause"
+    }
+    val instance = iterableOverrides + diamondOverrides + renderDispatcherMemberSignatures(name, instanceMembers, isCompanionMember = false)
     val associatedConstants =
         api.constants.map { constant ->
             val visibility = if (constant.vis is Visibility.Public) "public" else "internal"

@@ -4398,6 +4398,11 @@ internal fun KotlinJ2KEmitter.registerUniqueCrateExtensionImportIfNeeded(
 ) {
     if (methodPart.isEmpty() || !methodPart.all { it.isLetterOrDigit() || it == '_' }) return
     if (methodPart in COMMON_UNINFERRED_EXTENSION_SKIP_NAMES && !(methodPart == "push" && argCount >= 2)) return
+    if (methodPart in setOf("isAscii", "eqIgnoreAsciiCase", "makeAsciiLowercase", "makeAsciiUppercase", "toAsciiLowercase", "toAsciiUppercase") &&
+        recvOwnerSimple in setOf("UByte", "Char", "String", "List", "MutableList")
+    ) {
+        return
+    }
     if (methodPart in importedSimpleNameToPkg) return
     if (inspector.declaredTopLevelFnRawNames.any { rustFunctionIdentToKotlin(it) == methodPart }) return
     val inScopeNominalTraits =

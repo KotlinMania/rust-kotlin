@@ -336,6 +336,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(cfFirstArg, cfSecondArg),
                     castEarlyPayloadTo = cfFirstArg?.takeIf(::isUsableExplicitResultTypeArg),
                     isUntypedScrutinee = exprInferredTy != null && exprBase != "ControlFlow",
+                    multilineIndent = if (headerContext.isBatchCrateOutput && currentDirectStmtExpr === expr) indent else null,
                 )
             } else if (!hasDeclaredOptionEnum() &&
                 (
@@ -353,7 +354,14 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
             ) {
                 "($inner ?: $retKw null)"
             } else {
-                renderSourceResultTry(inner, retKw, exprInferredTy, expr.expr, selfTypeName)
+                renderSourceResultTry(
+                    expression = inner,
+                    returnKeyword = retKw,
+                    sourceType = exprInferredTy,
+                    operand = expr.expr,
+                    selfType = selfTypeName,
+                    multilineIndent = if (headerContext.isBatchCrateOutput && currentDirectStmtExpr === expr) indent else null,
+                )
             }
         }
         is Expr.Await -> renderExpr(expr.base, indent, selfTypeName)

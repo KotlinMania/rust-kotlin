@@ -3017,13 +3017,34 @@ private fun tryExpandThreadLocalMacro(mac: Macro): List<Item>? {
     }
     val rawToks = mac.clonedTokenList()
     if (rawToks.isEmpty()) return emptyList()
-    val lastTok = rawToks.last()
+    // Rust's `thread_local! { static X: T = const { init }; }` syntax allows `= const { ... }`.
+    // Strip the `const` modifier before a brace group so Syn parses it cleanly as an `Item.Static`.
+    val normalizedToks = ArrayList<TokenTree>(rawToks.size)
+    var idx = 0
+    while (idx < rawToks.size) {
+        val cur = rawToks[idx]
+        val next = rawToks.getOrNull(idx + 1)
+        val prev = normalizedToks.lastOrNull()
+        if (cur is TokenTree.Ident &&
+            cur.value.toString() == "const" &&
+            next is TokenTree.Group &&
+            next.value.delimiter() == Delimiter.Brace &&
+            prev is TokenTree.Punct &&
+            prev.value.asChar() == '='
+        ) {
+            idx++
+            continue
+        }
+        normalizedToks += cur
+        idx++
+    }
+    val lastTok = normalizedToks.last()
     val needsTrailingSemi = !(lastTok is TokenTree.Punct && lastTok.value.asChar() == ';')
     val stream =
         if (needsTrailingSemi) {
-            TokenStream.fromTokenTrees(rawToks + RustTokenCursor.punctTree(';', Spacing.Alone))
+            TokenStream.fromTokenTrees(normalizedToks + RustTokenCursor.punctTree(';', Spacing.Alone))
         } else {
-            TokenStream.fromTokenTrees(rawToks)
+            TokenStream.fromTokenTrees(normalizedToks)
         }
     val parsed = SynAstFragmentParser.parseNormalizedFile(stream) ?: return null
     if (parsed.items.isEmpty() || parsed.items.any { it !is Item.Static }) return null

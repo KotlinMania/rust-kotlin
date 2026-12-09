@@ -569,7 +569,16 @@ private class BlockEmissionScope(
                 (0 until n).firstOrNull { idx -> !emitted[idx] && deps[idx].all { d -> emitted[d] } }
                     ?: (0 until n).first { idx -> !emitted[idx] }
             emitted[picked] = true
-            lines += hoistedItems[picked].second
+            val itemText = hoistedItems[picked].second
+            val trimmedItem = itemText.trimStart()
+            if (emitter.headerContext.isBatchCrateOutput &&
+                lines.isNotEmpty() &&
+                lines.last().isNotBlank() &&
+                (trimmedItem.startsWith("//") || trimmedItem.startsWith("/**"))
+            ) {
+                lines += ""
+            }
+            lines += itemText
         }
     }
 
@@ -730,11 +739,19 @@ private class BlockEmissionScope(
                     emitter.currentExpectedParseTargetType = null
                 }
             if (rendered.isNotBlank()) {
-                if (lines.isNotEmpty() && rendered.trimStart().startsWith("{")) {
+                val trimmedRendered = rendered.trimStart()
+                if (lines.isNotEmpty() && trimmedRendered.startsWith("{")) {
                     val prev = lines[lines.lastIndex]
                     if (!prev.trimEnd().endsWith(";")) {
                         lines[lines.lastIndex] = "$prev;"
                     }
+                } else if (emitter.headerContext.isBatchCrateOutput &&
+                    stmt is Stmt.ItemStmt &&
+                    lines.isNotEmpty() &&
+                    lines.last().isNotBlank() &&
+                    (trimmedRendered.startsWith("//") || trimmedRendered.startsWith("/**"))
+                ) {
+                    lines += ""
                 }
                 lines += rendered
             }

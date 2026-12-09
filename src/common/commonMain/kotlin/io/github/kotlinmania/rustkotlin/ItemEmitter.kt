@@ -1807,7 +1807,7 @@ private class StructDeclarationEmitter(
                 if (hasMultilineCtor && superTraits.size >= 2) {
                     sb.append(" : ").append(superTraits.first())
                     for (st in superTraits.drop(1)) {
-                        sb.append(",\n").append("$indent        $st")
+                        sb.append(",\n").append("$indent    $st")
                     }
                 } else {
                     sb.append(" : ").append(superTraits.joinToString(", "))
@@ -1912,14 +1912,15 @@ private class StructDeclarationEmitter(
         val kotlinIteratorTy = emitter.stdlibIteratorTypeName()
         extraMembers +=
             if (iterElemTy != null) {
-                "${mIndent}override fun iterator(): $kotlinIteratorTy<$iterElemTy> = object : AbstractIterator<$iterElemTy>() {\n" +
-                    "$mIndent    override fun computeNext() {\n" +
-                    "$mIndent        when (val v = this@$typeName.next()) {\n" +
-                    "$mIndent            null -> done()\n" +
-                    "$mIndent            else -> setNext(v)\n" +
+                "${mIndent}override fun iterator(): $kotlinIteratorTy<$iterElemTy> =\n" +
+                    "$mIndent    object : AbstractIterator<$iterElemTy>() {\n" +
+                    "$mIndent        override fun computeNext() {\n" +
+                    "$mIndent            when (val v = this@$typeName.next()) {\n" +
+                    "$mIndent                null -> done()\n" +
+                    "$mIndent                else -> setNext(v)\n" +
+                    "$mIndent            }\n" +
                     "$mIndent        }\n" +
-                    "$mIndent    }\n" +
-                    "$mIndent}"
+                    "$mIndent    }"
             } else {
                 "${mIndent}override fun iterator(): $kotlinIteratorTy<$intoIterElemTy> = this.intoIter().iterator()"
             }
@@ -2608,7 +2609,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
             if (reprKotlinType != null && multilineHeader && superTraits.size >= 2) {
                 sb.append(" : ").append(superTraits.first())
                 for (st in superTraits.drop(1)) {
-                    sb.append(",\n").append("$indent        $st")
+                    sb.append(",\n").append("$indent    $st")
                 }
             } else {
                 sb.append(" : ").append(superTraits.joinToString(", "))
@@ -2670,7 +2671,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                 appendDiscriminantConversionMethods(sb, indent, attachedMembers, "value", reprKotlinType)
             } else {
                 val intRetType = kotlinBuiltinTypeName("Int")
-                val variantBranches = variants.mapIndexed { idx, v -> "$indent        ${rustTypeIdentToKotlin(v.ident.toString())} -> $idx" }
+                val variantBranches = variants.mapIndexed { idx, v -> "$indent            ${rustTypeIdentToKotlin(v.ident.toString())} -> $idx" }
                 sb.append("\n$indent    private fun kmDiscriminant(): $intRetType =\n$indent        when (this) {\n${variantBranches.joinToString("\n")}\n$indent        }\n")
                 appendDiscriminantConversionMethods(sb, indent, attachedMembers, "kmDiscriminant()", intRetType)
             }

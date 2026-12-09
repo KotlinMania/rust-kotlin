@@ -1670,7 +1670,7 @@ private class MethodCallLoweringContext(
             }
             "intoSubstOrStrOrList" -> {
                 val recvTy = localOrInferredRecvTy
-                receiver in emitter.currentIntoSubstitutedParams ||
+                (emitter.unwrapParenOrGroupExpr(expr.receiver) is Expr.Path && receiver in emitter.currentIntoSubstitutedParams) ||
                     recvTy == "String" ||
                     recvTy?.startsWith("List<") == true ||
                     recvTy?.startsWith("MutableList<") == true
@@ -2235,6 +2235,7 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                     (
                         recvTy?.headKotlinTypePath()?.simpleKotlinTypeName() == "Vec" ||
                             receiver.startsWith("Vec.") ||
+                            receiver.startsWith("fromIteratorFromIterVecT(") ||
                             ctx.isVecReceiver
                     ) &&
                     "Vec" !in emitter.inspector.declaredTypeNames
@@ -4640,7 +4641,17 @@ private object ThreadLocalKeyMethodRule : MethodLoweringRule() {
             } ?: ctx.renderedValueArgs[0]
         val bodyExpr = "${ctx.receiver}.let($renderedClosureArg)"
         return if (ctx.rawMethod == "try_with") {
-            "${ctx.emitter.sourceResultName()}.Ok($bodyExpr)"
+            val resName = ctx.emitter.sourceResultName()
+            val expectedPair =
+                ctx.emitter.resolveEnclosingResultTypeArguments(ctx.methodEntryParseTarget)
+                    ?: ctx.emitter.resolveEnclosingResultTypeArguments(ctx.emitter.currentEnclosingReturnRenderedType)
+            val suffix =
+                if (ctx.emitter.usesTaggedCoreResult() && expectedPair != null) {
+                    buildExplicitResultTypeArgsSuffix(expectedPair.first, expectedPair.second)
+                } else {
+                    ""
+                }
+            "$resName.Ok$suffix($bodyExpr)"
         } else {
             bodyExpr
         }
@@ -5353,6 +5364,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                             }
                     if (hasDisambig) {
                         method = disambig
+                    } else if (inferredRecvOwnerSimple == "Path" &&
+                        expectedAsRefTargetSimple == "OsStr" &&
+                        emitter.hasCrossFileDirectReceiverMethod("Path", "asOsStr", "as_os_str", 0)
+                    ) {
+                        method = "asOsStr"
                     }
                 }
             }

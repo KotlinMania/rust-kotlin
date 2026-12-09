@@ -1248,9 +1248,9 @@ private class KotlinFileImportSynthesizer(
                     symSimple.firstOrNull()?.isLowerCase() == true -> bodyTokens.hasUnqualifiedCall(symSimple)
                     else -> bodyTokens.hasUnqualifiedIdent(symSimple)
                 }
-            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet) && usedInBody) {
+            if (canSynthesizeSymbolImport(symSimple, symPkg, allowDeclaredTopFn = isMemGet || isCharExtensionMethod) && usedInBody) {
                 val imp = "import $symPkg.$symSimple"
-                if (isMemGet) stdlibOverloadExtImports += imp
+                if (isMemGet || isCharExtensionMethod) stdlibOverloadExtImports += imp
                 combinedExtraTypeImports += imp
             }
         }
