@@ -256,7 +256,70 @@ internal fun KotlinJ2KEmitter.collectLocalSupertraitMemberSpecs(
             methodArities += listOf("source" to 0, "description" to 0, "cause" to 0, "provide" to 1)
             return
         }
-        val traitDecl = lookupDeclaredTraitAst(baseName, traitPath) ?: return
+        val traitDecl = lookupDeclaredTraitAst(baseName, traitPath)
+        if (traitDecl == null) {
+            // External `core` supertraits whose AST lives in another crate still require `override` on implementing classes.
+            when (simpleBase) {
+                "Iterator", "DoubleEndedIterator", "ExactSizeIterator", "FusedIterator", "TrustedLen" -> {
+                    val iterPairs =
+                        listOf(
+                            "next" to 0,
+                            "sizeHint" to 0,
+                            "count" to 0,
+                            "last" to 0,
+                            "advanceBy" to 1,
+                            "nth" to 1,
+                            "min" to 0,
+                            "max" to 0,
+                            "fold" to 2,
+                            "tryFold" to 2,
+                            "nextChunk" to 0,
+                            "iteratorGetUnchecked" to 1,
+                        )
+                    for ((m, a) in iterPairs) {
+                        names += m
+                        methodArities += m to a
+                    }
+                    if (simpleBase == "DoubleEndedIterator") {
+                        for ((m, a) in listOf("nextBack" to 0, "advanceBackBy" to 1, "nthBack" to 1, "rfold" to 2, "tryRfold" to 2)) {
+                            names += m
+                            methodArities += m to a
+                        }
+                    }
+                    if (simpleBase == "ExactSizeIterator") {
+                        for ((m, a) in listOf("len" to 0, "isEmpty" to 0)) {
+                            names += m
+                            methodArities += m to a
+                        }
+                    }
+                }
+                "Borrow" -> {
+                    names += "borrow"
+                    methodArities += "borrow" to 0
+                }
+                "BorrowMut" -> {
+                    names += listOf("borrow", "borrowMut")
+                    methodArities += listOf("borrow" to 0, "borrowMut" to 0)
+                }
+                "Allocator" -> {
+                    val allocPairs =
+                        listOf(
+                            "allocate" to 1,
+                            "allocateZeroed" to 1,
+                            "deallocate" to 2,
+                            "grow" to 3,
+                            "growZeroed" to 3,
+                            "shrink" to 3,
+                            "byRef" to 0,
+                        )
+                    for ((m, a) in allocPairs) {
+                        names += m
+                        methodArities += m to a
+                    }
+                }
+            }
+            return
+        }
         if (ownerIsPublic && renderVisibility(traitDecl.vis) != "public ") return
         for (tItem in traitDecl.items) {
             if (traitItemHasDocOnlyCfg(tItem)) continue
@@ -2050,7 +2113,11 @@ internal fun KotlinJ2KEmitter.renderItemTrait(
                                     hasInvalidDefaultBodyOnErasedInterface(defaultBlock, tItem.sig, body, selfParamName, traitName, traitInstanceMethodRawNames)
                                 members +=
                                     if (isInvalidBody) {
-                                        "${fnDoc}$indent    $sigHeader"
+                                        if (retType == null) {
+                                            "${fnDoc}$indent    $sigHeader {}"
+                                        } else {
+                                            "${fnDoc}$indent    $sigHeader"
+                                        }
                                     } else {
                                         "${fnDoc}$indent    $suppressPrefix$sigHeader $body"
                                     }

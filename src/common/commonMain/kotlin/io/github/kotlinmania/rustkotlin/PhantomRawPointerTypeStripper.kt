@@ -18,7 +18,7 @@ internal object PhantomRawPointerTypeStripper {
         )
 
     private val UNCONDITIONAL_ERASED_PTR_CALL_STRIP_NAMES: Set<String> =
-        wordSet("copyNonoverlapping dropInPlace writeBytes")
+        wordSet("copyNonoverlapping dropInPlace writeBytes sliceFromRawParts sliceFromRawPartsMut")
 
     fun strip(code: String): String =
         stripWithStats(
@@ -205,6 +205,32 @@ internal object PhantomRawPointerTypeStripper {
             return spans
         }
 
+        private fun collectBodyNativeHandleLayoutSpans(startIdx: Int, endExclusive: Int): List<ParamTypeLayoutSpan> {
+            val spans = mutableListOf<ParamTypeLayoutSpan>()
+            var i = startIdx
+            while (i < endExclusive) {
+                val tok = tokens[i]
+                if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText == "NativeHandleTypeLayout") {
+                    val ltIdx = skipHorizontalWhitespace(i + 1)
+                    if (ltIdx < endExclusive && punctAt(ltIdx) == '<') {
+                        val gtIdx = findMatchingTypeAngleToken(ltIdx)
+                        if (gtIdx in (ltIdx + 1)..endExclusive) {
+                            val argIdx = nextNonTriviaIndex(ltIdx + 1, gtIdx)
+                            val afterArg = nextNonTriviaIndex(argIdx + 1, gtIdx)
+                            val argTok = tokens.getOrNull(argIdx)
+                            if (argTok is KotlinLexToken.Ident && afterArg >= gtIdx) {
+                                spans += ParamTypeLayoutSpan(ltIdx, gtIdx, argTok.rawText)
+                                i = gtIdx + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return spans
+        }
+
         override fun emitAt(index: Int, out: StringBuilder): Int {
             val tok = tokens[index]
             if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText == "fun") {
@@ -226,9 +252,16 @@ internal object PhantomRawPointerTypeStripper {
                         } else {
                             emptyList()
                         }
+                    val bodyNativeLayoutSpans =
+                        if (paramParens != null && (erasedPointerReceiver || hasErasedPointerParam)) {
+                            collectBodyNativeHandleLayoutSpans(paramParens.second + 1, declEndIdx)
+                        } else {
+                            emptyList()
+                        }
+                    val allExcludedLayoutSpans = (paramLayoutSpans + bodyNativeLayoutSpans).sortedBy { it.ltIdx }
                     val bodyIdents = linkedSetOf<String>()
                     var segStart = closeAngleIdx + 1
-                    for (span in paramLayoutSpans) {
+                    for (span in allExcludedLayoutSpans) {
                         if (span.ltIdx > segStart) collectCodeIdentifiers(segStart, span.ltIdx, bodyIdents)
                         segStart = span.gtIdx + 1
                     }
@@ -236,11 +269,13 @@ internal object PhantomRawPointerTypeStripper {
                     // `TypeLayout<*>.writeNative(...)` expects `Nothing`, so retain `<T>` when `writeNative` is called.
                     val effectiveParamLayoutSpans =
                         if ("writeNative" in bodyIdents) {
-                            for (span in paramLayoutSpans) bodyIdents += span.argIdent
+                            for (span in allExcludedLayoutSpans) bodyIdents += span.argIdent
                             emptyList()
                         } else {
                             paramLayoutSpans
                         }
+                    val effectiveBodyNativeLayoutSpans =
+                        if ("writeNative" in bodyIdents) emptyList() else bodyNativeLayoutSpans
                     val rawTypeParams = splitTopLevelCommaList(source.substring(openAngleTok.end, closeAngleTok.start))
                     val boundIdentsByParam =
                         rawTypeParams.map { rawParam ->
@@ -295,19 +330,27 @@ internal object PhantomRawPointerTypeStripper {
                                 skipHorizontalWhitespace(closeAngleIdx + 1)
                             }
                         val spansToRewrite = effectiveParamLayoutSpans.filter { it.argIdent in prunedNames }
-                        if (spansToRewrite.isEmpty() || paramParens == null) {
+                        val bodyNativeSpansToRewrite = effectiveBodyNativeLayoutSpans.filter { it.argIdent in prunedNames }
+                        if ((spansToRewrite.isEmpty() && bodyNativeSpansToRewrite.isEmpty()) || paramParens == null) {
                             return resumeIdx
                         }
                         val spanByLt = spansToRewrite.associateBy { it.ltIdx }
+                        val bodyNativeByLt = bodyNativeSpansToRewrite.associateBy { it.ltIdx }
                         var i = resumeIdx
-                        val paramEndExclusive = paramParens.second + 1
+                        val rewriteEndExclusive = if (bodyNativeByLt.isNotEmpty()) declEndIdx else paramParens.second + 1
                         var afterPrunedLayout = false
-                        while (i < paramEndExclusive) {
+                        while (i < rewriteEndExclusive) {
                             val span = spanByLt[i]
                             if (span != null) {
                                 out.append("<*>")
                                 afterPrunedLayout = true
                                 i = span.gtIdx + 1
+                                continue
+                            }
+                            val bodyNative = bodyNativeByLt[i]
+                            if (bodyNative != null) {
+                                out.append("<Any?>")
+                                i = bodyNative.gtIdx + 1
                                 continue
                             }
                             val curTok = tokens[i]
@@ -317,7 +360,7 @@ internal object PhantomRawPointerTypeStripper {
                                 curTok.rawText == "NativeHandleTypeLayout"
                             ) {
                                 val nextAfterLayout = skipHorizontalWhitespace(i + 1)
-                                if (nextAfterLayout < paramEndExclusive && punctAt(nextAfterLayout) == '(') {
+                                if (nextAfterLayout < rewriteEndExclusive && punctAt(nextAfterLayout) == '(') {
                                     out.append("NativeHandleTypeLayout<Any?>")
                                     afterPrunedLayout = false
                                     i++
@@ -330,7 +373,7 @@ internal object PhantomRawPointerTypeStripper {
                             out.append(curTok.rawText)
                             i++
                         }
-                        return paramEndExclusive
+                        return rewriteEndExclusive
                     }
                 }
             }

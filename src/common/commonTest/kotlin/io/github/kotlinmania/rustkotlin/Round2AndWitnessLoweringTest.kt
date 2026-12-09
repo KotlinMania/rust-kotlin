@@ -1208,7 +1208,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse("write(" in kt && ".unwrap()" in kt, "Write macro unwrap should be stripped:\n$kt")
         assertContains(kt, "x: UInt")
         assertContains(kt, "dropInPlace(")
-        assertContains(kt, "sliceFromRawPartsMut<Item>")
+        assertContains(kt, "sliceFromRawPartsMut(")
         assertContains(kt, "Helper<UInt>(")
     }
 

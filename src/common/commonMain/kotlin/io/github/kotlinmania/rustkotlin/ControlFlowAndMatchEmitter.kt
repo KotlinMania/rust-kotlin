@@ -3650,10 +3650,30 @@ internal fun KotlinJ2KEmitter.isGenericUnitEnumVariant(variantType: String): Boo
 internal fun KotlinJ2KEmitter.starProjectedVariantIsType(variantType: String): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
-    if (parsed.headPath in setOf("Cow.Borrowed", "Cow.Owned")) {
-        return "${parsed.headPath}<*, *>"
+    val head = parsed.headPath
+    if (head in setOf("Cow.Borrowed", "Cow.Owned", "Result.Ok", "Result.Err", "RustResult.Ok", "RustResult.Err", "ControlFlow.Continue", "ControlFlow.Break")) {
+        return "$head<*, *>"
     }
-    return parsed.headPath
+    if ('.' in head) {
+        val lastTwo = head.split('.').takeLast(2).joinToString(".")
+        val arity =
+            headerContext.crateEnumVariantTypeArity[lastTwo]
+                ?: headerContext.externalEnumVariantTypeArity[lastTwo]
+                ?: run {
+                    val ownerName = head.substringBeforeLast('.').substringAfterLast('.')
+                    file.items
+                        .filterIsInstance<Item.Enum>()
+                        .firstOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerName }
+                        ?.generics
+                        ?.kotlinTypeParamNames()
+                        ?.size
+                }
+                ?: 0
+        if (arity >= 2) {
+            return "$head<${List(arity) { "*" }.joinToString(", ")}>"
+        }
+    }
+    return head
 }
 
 internal fun KotlinJ2KEmitter.parameterizedVariantCastType(
