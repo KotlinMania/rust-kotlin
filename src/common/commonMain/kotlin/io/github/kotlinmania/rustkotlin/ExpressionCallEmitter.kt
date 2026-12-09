@@ -5984,6 +5984,66 @@ private object PhantomPointerDanglingCallRule : CalleeDispatchRule() {
     }
 }
 
+private object WrappingSaturatingLiteralCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        if (emitter.headerContext.rawAbiMode || ctx.rawArgs.size != 1) return null
+        val base = ctx.calleeBase
+        if (base !in setOf("Wrapping", "Saturating")) return null
+        val arg0 = ctx.rawArgs[0]
+        val isLit =
+            emitter.unwrapParenOrGroupExpr(arg0).let { u ->
+                u is Expr.Lit || (u is Expr.Unary && u.op is UnOp.Neg && emitter.unwrapParenOrGroupExpr(u.expr) is Expr.Lit)
+            }
+        if (!isLit) return null
+        val targetHint = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType ?: return null
+        val parsed = targetHint.removeSuffix("?").trim().asKotlinRenderedType() ?: return null
+        if (parsed.simpleName != base) return null
+        val innerKind =
+            parsed.typeArgs
+                .firstOrNull()
+                ?.trim()
+                ?.let(emitter::resolveNumericKind) ?: return null
+        val savedKind = emitter.currentExpectedNumericKind
+        val renderedArg =
+            try {
+                emitter.currentExpectedNumericKind = innerKind
+                emitter.renderExpr(arg0, ctx.indent, ctx.selfTypeName)
+            } finally {
+                emitter.currentExpectedNumericKind = savedKind
+            }
+        return "${ctx.callee}($renderedArg)"
+    }
+}
+
+private object StdFromNumericCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        if (emitter.headerContext.rawAbiMode || ctx.rawArgs.size != 1) return null
+        if (ctx.calleeBase != "From.from") return null
+        val targetKind =
+            emitter.currentExpectedNumericKind
+                ?: emitter.currentExpectedParseTargetType
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let(emitter::resolveNumericKind)
+                ?: emitter.currentEnclosingReturnRenderedType?.removeSuffix("?")?.trim()?.let { ret ->
+                    val parsed = ret.asKotlinRenderedType()
+                    if (parsed?.simpleName == "NonZero") {
+                        parsed.typeArgs
+                            .firstOrNull()
+                            ?.trim()
+                            ?.let(emitter::resolveNumericKind)
+                    } else {
+                        emitter.resolveNumericKind(ret)
+                    }
+                }
+                ?: return null
+        val renderedArg = emitter.renderExpr(ctx.rawArgs[0], ctx.indent, ctx.selfTypeName)
+        return emitter.coerceNumericArgIfNeeded(ctx.rawArgs[0], renderedArg, targetKind, ctx.selfTypeName)
+    }
+}
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
@@ -5993,6 +6053,8 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
         RustManuallyDropCallRule,
         PrimitiveCmpMinMaxCallRule,
         PhantomPointerDanglingCallRule,
+        WrappingSaturatingLiteralCallRule,
+        StdFromNumericCallRule,
         KernelContainerFactoryCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
