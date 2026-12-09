@@ -149,7 +149,7 @@ internal object PhantomRawPointerTypeStripper {
                             if (!retainedFlags[pIdx]) continue
                             val paramName = extractTypeParamName(rawTypeParams[pIdx]) ?: continue
                             if (':' !in rawTypeParams[pIdx] &&
-                                paramName in strippedIdents &&
+                                (paramName in strippedIdents || declFnName == "cast") &&
                                 paramName !in bodyIdents &&
                                 paramName !in referencedByRetainedParams
                             ) {

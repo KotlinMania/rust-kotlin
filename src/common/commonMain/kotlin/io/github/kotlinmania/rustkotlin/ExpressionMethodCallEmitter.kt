@@ -1162,6 +1162,14 @@ private class MethodCallLoweringContext(
                                     emitter.resolveNumericKind(sigSimpleTy.removeSuffix("?").trim())
                                 } else {
                                     sigSimpleTy?.let(emitter::resolveNumericKind)
+                                        ?: if (rawMethod in setOf("fold", "rfold") && argIdx == 0 && isLiteralArg) {
+                                            emitter.currentEnclosingReturnRenderedType
+                                                ?.removeSuffix("?")
+                                                ?.trim()
+                                                ?.let(emitter::resolveNumericKind)
+                                        } else {
+                                            null
+                                        }
                                 }
                             } else {
                                 null

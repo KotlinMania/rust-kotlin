@@ -6006,7 +6006,8 @@ internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, se
     for (rule in PRE_CALLEE_CALL_RULES) {
         rule.tryRender(ctx)?.let { return it }
     }
-    ctx.callee = renderCalleeExpr(expr.func, indent, selfTypeName)
+    val rawCallee = renderCalleeExpr(expr.func, indent, selfTypeName)
+    ctx.callee = if (rawCallee.trim().startsWith("{") && rawCallee.trim().endsWith("}")) "($rawCallee)" else rawCallee
     for (rule in CALLEE_DISPATCH_RULES) {
         rule.tryRender(ctx)?.let { return it }
     }

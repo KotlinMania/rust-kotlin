@@ -2271,7 +2271,17 @@ private class MacroTemplateTokenCursor(
                     }
                     val replacement = env.singles[varName]
                     if (replacement != null) {
-                        out.addAll(replacement)
+                        val isClosureExpr =
+                            replacement.size > 1 &&
+                                (
+                                    (replacement[0] as? TokenTree.Punct)?.value?.asChar() == '|' ||
+                                        ((replacement[0] as? TokenTree.Ident)?.value?.toString() == "move" && (replacement.getOrNull(1) as? TokenTree.Punct)?.value?.asChar() == '|')
+                                )
+                        if (isClosureExpr && groupAt(i + 2, Delimiter.Parenthesis) != null) {
+                            out += TokenTree.Group(Group(Delimiter.Parenthesis, TokenStream.fromTokenTrees(replacement)))
+                        } else {
+                            out.addAll(replacement)
+                        }
                         i += 2
                         continue
                     }
