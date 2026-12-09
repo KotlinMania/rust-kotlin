@@ -282,7 +282,7 @@ internal fun KotlinJ2KEmitter.unwrapZeroArgClosureText(renderedClosure: String):
 internal fun KotlinJ2KEmitter.primitiveArrayElementNumericKind(arrayType: String): NumericKind? =
     PrimitiveArrayTypeCatalog.elemKind(arrayType, CoreIntrinsicLowering.resolveCoreNamespace(headerContext))
 
-private inline fun <R : Any> KotlinJ2KEmitter.walkLocalAliasChain(
+internal inline fun <R : Any> KotlinJ2KEmitter.walkLocalAliasChain(
     initialRendered: String,
     selfTypeName: String?,
     maxSteps: Int = 6,

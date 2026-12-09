@@ -461,9 +461,14 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
             if (traitDecl != null && renderVisibility(traitDecl.vis) != "public ") continue
         }
         if (!seenInterfaces.add(baseIface)) continue
+        val isFnTrait = baseIface in setOf("Fn", "FnMut", "FnOnce")
         val assocNames =
             lookupTraitDefaultlessAssocTypes(baseIface, path).ifEmpty {
-                if (baseIface !in inspector.declaredTypeNames && baseIface in CORE_OPS_OUTPUT_TRAIT_NAMES) listOf("Output") else emptyList()
+                if (baseIface !in inspector.declaredTypeNames && (baseIface in CORE_OPS_OUTPUT_TRAIT_NAMES || isFnTrait)) {
+                    listOf("Output")
+                } else {
+                    emptyList()
+                }
             }
         val existingArgCount =
             if (rendered.endsWith(">") && '<' in rendered) {
@@ -474,7 +479,7 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
                 0
             }
         val binaryOpsRhsCount =
-            if (baseIface !in inspector.declaredTypeNames && baseIface in CORE_OPS_BINARY_TRAITS) 1 else 0
+            if (baseIface !in inspector.declaredTypeNames && (baseIface in CORE_OPS_BINARY_TRAITS || isFnTrait)) 1 else 0
         val expectedArgCountWithAssocs = (if (isSelfParameterizedTraitName(baseIface)) 1 else 0) + binaryOpsRhsCount + assocNames.size
         result +=
             if (assocNames.isNotEmpty() && existingArgCount < expectedArgCountWithAssocs) {

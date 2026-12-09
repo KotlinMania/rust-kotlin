@@ -1003,7 +1003,7 @@ internal class TypePathLoweringContext(
                     prefixQualifier.isEmpty() &&
                     ktBaseIdent in KOTLIN_BUILTIN_VALUE_TYPE_NAMES &&
                     ktBaseIdent !in emitter.inspector.declaredTypeNames ->
-                    if (ktBaseIdent in emitter.activeTypeParamNames && crateTraitPkg != null) {
+                    if (emitter.currentBoundedTypeName != null && ktBaseIdent in emitter.activeTypeParamNames && crateTraitPkg != null) {
                         "$crateTraitPkg.$ktBaseIdent"
                     } else {
                         ktBaseIdent

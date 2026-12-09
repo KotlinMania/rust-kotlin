@@ -1671,7 +1671,15 @@ private class MethodCallLoweringContext(
                 (refCellInnerType() ?: localOrInferredRecvTy)?.let { ty ->
                     ty in PRIMITIVE_ARRAY_TYPES || SIZED_COLLECTION_PREFIXES.any(ty::startsWith)
                 } == true
-            "arrayElemKind" -> !isVecReceiver && emitter.inferArrayElementNumericKind(expr.receiver, selfTypeName) != null
+            "arrayElemKind" ->
+                !isVecReceiver &&
+                    localOrInferredRecvTy?.let { ty ->
+                        emitter.walkLocalAliasChain(ty, selfTypeName) { parsed ->
+                            (parsed.nonNullText in PRIMITIVE_ARRAY_TYPES || SIZED_COLLECTION_PREFIXES.any(parsed.nonNullText::startsWith))
+                                .takeIf { it }
+                        } == true
+                    } == true &&
+                    emitter.inferArrayElementNumericKind(expr.receiver, selfTypeName) != null
             "refCellGuard" -> refCellInnerType() != null
             "refCellString" -> refCellInnerType() == "String"
             "stringBytesOrUninferred" -> {

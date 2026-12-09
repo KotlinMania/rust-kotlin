@@ -229,13 +229,28 @@ internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
 ): List<String>? {
     if (headerContext.crateOwnerDefaultTypeArgs.isEmpty()) return null
     val nsPrefix = currentNamespacePrefix()
-    val importedPkg = importedSimpleNameToPkg[simpleBase]
-    if (importedPkg != null && nsPrefix != null && importedPkg != nsPrefix && !importedPkg.startsWith("$nsPrefix.")) {
+    val boundPkg =
+        importedSimpleNameToPkg[simpleBase]
+            ?: scopeBuilder
+                .resolveModuleBinding(simpleBase)
+                ?.takeIf { !it.isModuleImport }
+                ?.importedPath
+                ?.substringBeforeLast('.', missingDelimiterValue = "")
+                ?.takeIf { it.isNotEmpty() }
+    if (boundPkg != null && nsPrefix != null && boundPkg != nsPrefix && !boundPkg.startsWith("$nsPrefix.")) {
         return null
     }
     val defaults =
         scopedAbiKeysForRenderedType(simpleBase).firstNotNullOfOrNull { headerContext.crateOwnerDefaultTypeArgs[it] }
-            ?: headerContext.crateOwnerDefaultTypeArgs[simpleBase]
+            ?: boundPkg?.let { headerContext.crateOwnerDefaultTypeArgs["$it.$simpleBase"] }
+            ?: headerContext.crateOwnerDefaultTypeArgs[simpleBase]?.takeIf {
+                boundPkg == null ||
+                    nsPrefix == null ||
+                    headerContext.crateSymbolSubpackages[simpleBase].orEmpty().any { sub ->
+                        val fq = if (sub.isEmpty()) nsPrefix else "$nsPrefix.$sub"
+                        fq == boundPkg
+                    }
+            }
             ?: return null
     if (existingArgs.size >= defaults.size) return null
     val trailing = defaults.subList(existingArgs.size, defaults.size)
