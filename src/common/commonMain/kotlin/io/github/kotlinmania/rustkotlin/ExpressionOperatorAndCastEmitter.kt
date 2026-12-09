@@ -1176,6 +1176,9 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
             if (innerUnwrapped is Expr.Unary && innerUnwrapped.op is UnOp.Deref) {
                 val operandExpr = innerUnwrapped.expr
                 val derefOperandTy = inferExprRenderedType(operandExpr, selfTypeName)?.removeSuffix("?")?.trim()
+                if (derefOperandTy != null && isRenderedRustOwnedString(derefOperandTy) && !renderedInner.endsWith(".asStr()")) {
+                    return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.asStr()" else "($renderedInner).asStr()"
+                }
                 val firstHop = derefOperandTy?.let { resolveDirectDerefTarget(it) }
                 if (firstHop != null && rustManuallyDropPayload(derefOperandTy) == null) {
                     registerCompanionExtensionImportIfNeeded("${derefOperandTy.headKotlinTypePath()}.deref")
@@ -1198,6 +1201,13 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                     registerCompanionExtensionImportIfNeeded("${derefInnerTy.headKotlinTypePath()}.deref")
                     return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.deref()" else "($renderedInner).deref()"
                 }
+            }
+            if (guardInnerTy != null &&
+                isRenderedRustOwnedString(guardInnerTy) &&
+                !isRustReferenceValueExpr(inner, selfTypeName) &&
+                !renderedInner.endsWith(".asStr()")
+            ) {
+                return if (isAtomicPostfixReceiver(inner, renderedInner)) "$renderedInner.asStr()" else "($renderedInner).asStr()"
             }
             if (guardInnerTy != null && resolveDirectDerefTarget(guardInnerTy) != null && !renderedInner.endsWith(".deref()")) {
                 registerCompanionExtensionImportIfNeeded("${guardInnerTy.headKotlinTypePath()}.deref")

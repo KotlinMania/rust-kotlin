@@ -1268,7 +1268,12 @@ private class KotlinFileImportSynthesizer(
                             combinedExtraTypeImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") }
                     )
             for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens, hasAtomicOrderingImport)) {
-                if (canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
+                val isOnlyThisFmtCall =
+                    extName == "fmt" &&
+                        extPkg == "$activeCoreNs.fmt" &&
+                        !bodyTokens.hasNonThisMemberCall("fmt")
+                if (!isOnlyThisFmtCall &&
+                    canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {
                     val imp = "import $extPkg.$extName"

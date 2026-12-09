@@ -9573,7 +9573,7 @@ class BTreeBatchTranslationTest {
         assertContains(uwKt, "val width: Byte =")
         assertContains(uwKt, "(lookupWidth(c).first).toInt()")
         assertContains(uwKt, "ArrayDeque<RustChar>")
-        assertContains(uwKt, ".asReversed().fold(")
+        assertContains(uwKt, ".asReversed()\n        .fold(")
         assertFalse("wrappingAddSigned" in uwKt, uwKt)
 
         // 3. unicode-segmentation: immutable lookup_interval -> 0x80u, UShort + 1 -> 1u.toUShort(),
@@ -11687,5 +11687,231 @@ class BTreeBatchTranslationTest {
         assertContains(pathsCommon, "public fun next(): PathBuf?")
         assertContains(pathsCommon, "public expect class SplitPathsRef {")
         assertContains(pathsCommon, "public fun next(): Path?")
+    }
+
+    @Test
+    fun `wave66 formats tables ktlint patterns and skips unused fmt import and fixes CommandEnv default and SocketAddr`() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. unicode-width Tables.kt 3 ktlint patterns: multiline when-arm block, multiline if-when cond, multiline chained calls
+        val tablesSource =
+            """
+            pub fn classify(c: char, flag: bool, leaf: &[(u8, u8)]) -> bool {
+                if flag {
+                    if matches!(c, 'a' | 'b') {
+                        return true;
+                    }
+                }
+                let idx = match c {
+                    'x' => 1,
+                    'y'..='z' => 2,
+                    _ => return false,
+                };
+                let _ = idx;
+                leaf.binary_search_by(|&(lo, hi)| {
+                    if lo < hi {
+                        core::cmp::Ordering::Less
+                    } else {
+                        core::cmp::Ordering::Equal
+                    }
+                }).is_ok()
+            }
+
+            pub fn str_sum(s: &str) -> usize {
+                s.chars().rfold((0usize, 0usize), |(acc, n), _| {
+                    (acc + 1, n + 1)
+                }).0
+            }
+            """.trimIndent()
+        val tablesKt =
+            renderSingleKotlinFile(
+                source = tablesSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.unicodewidth.tables",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.unicodewidth",
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        scalarChar = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertFalse(tablesKt.contains("-> { "), "Expected no single-line when-arm brace blocks:\n$tablesKt")
+        assertContains(tablesKt, "if (\n")
+        assertContains(tablesKt, "leaf\n        .binarySearchBy(")
+        assertContains(tablesKt, "\n        .isOk()")
+        assertContains(tablesKt, "\n        .asReversed()\n        .fold(")
+        assertContains(tablesKt, "\n        .first")
+
+        // 2. anstyle Reset.kt: Display -> toString() calls this.fmt(it) without unused core.fmt.fmt import
+        val resetSource =
+            """
+            use core::fmt;
+            pub struct Reset;
+            impl fmt::Display for Reset {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("reset")
+                }
+            }
+            """.trimIndent()
+        val resetKt =
+            renderSingleKotlinFile(
+                source = resetSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "ai.solace.tui.anstyle",
+                        projectGroup = "ai.solace.tui",
+                        projectNamespace = "ai.solace.tui.anstyle",
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(resetKt, "override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
+        assertFalse(resetKt.contains("import $coreNs.fmt.fmt"), "Expected no unused core.fmt.fmt import:\n$resetKt")
+
+        // 3. CommandEnv.default(): Boolean -> false (even when crateTypeAliasDefaults poisons Boolean), BTreeMap -> BTreeMap.new()
+        val envSource =
+            """
+            use alloc::collections::BTreeMap;
+
+            #[derive(Default)]
+            pub struct CommandEnv {
+                clear: bool,
+                pub saw_path: bool,
+                vars: BTreeMap<String, Option<String>>,
+            }
+            """.trimIndent()
+        val envKt =
+            renderSingleKotlinFile(
+                source = envSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.process.env",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        crateTypeAliasDefaults = mapOf("Boolean" to "0u"),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(envKt, "public fun default(): CommandEnv = CommandEnv(false, false, BTreeMap.new())")
+
+        // 4. SocketAddr: Pair disambiguated toSocketAddrs calls, (&*self.0, self.1) & (**self) -> .asStr(), Vec.into_iter() -> ArrayDeque
+        val socketSource =
+            """
+            use alloc::vec;
+            use core::option;
+
+            pub struct Ipv4Addr;
+            pub struct Ipv6Addr;
+            pub enum IpAddr { V4(Ipv4Addr), V6(Ipv6Addr) }
+            pub struct SocketAddr;
+
+            pub trait ToSocketAddrs {
+                type Iter;
+                fn to_socket_addrs(&self) -> Result<Self::Iter, i32>;
+            }
+
+            impl ToSocketAddrs for (IpAddr, u16) {
+                type Iter = option::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<option::IntoIter<SocketAddr>, i32> {
+                    let (ip, port) = *self;
+                    match ip {
+                        IpAddr::V4(ref a) => (*a, port).to_socket_addrs(),
+                        IpAddr::V6(ref a) => (*a, port).to_socket_addrs(),
+                    }
+                }
+            }
+
+            impl ToSocketAddrs for (Ipv4Addr, u16) {
+                type Iter = option::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<option::IntoIter<SocketAddr>, i32> {
+                    Ok(Some(SocketAddr).into_iter())
+                }
+            }
+
+            impl ToSocketAddrs for (Ipv6Addr, u16) {
+                type Iter = option::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<option::IntoIter<SocketAddr>, i32> {
+                    Ok(Some(SocketAddr).into_iter())
+                }
+            }
+
+            impl ToSocketAddrs for (&str, u16) {
+                type Iter = vec::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<vec::IntoIter<SocketAddr>, i32> {
+                    Ok(vec![SocketAddr].into_iter())
+                }
+            }
+
+            impl ToSocketAddrs for (String, u16) {
+                type Iter = vec::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<vec::IntoIter<SocketAddr>, i32> {
+                    (&*self.0, self.1).to_socket_addrs()
+                }
+            }
+
+            impl ToSocketAddrs for str {
+                type Iter = vec::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<vec::IntoIter<SocketAddr>, i32> {
+                    Ok(vec![SocketAddr].into_iter())
+                }
+            }
+
+            impl ToSocketAddrs for String {
+                type Iter = vec::IntoIter<SocketAddr>;
+                fn to_socket_addrs(&self) -> Result<vec::IntoIter<SocketAddr>, i32> {
+                    (**self).to_socket_addrs()
+                }
+            }
+            """.trimIndent()
+        val socketKt =
+            renderSingleKotlinFile(
+                source = socketSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.net.socketaddr",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(socketKt, "Pair(a, port).toSocketAddrsFromIpv4AddrUShort()")
+        assertContains(socketKt, "Pair(a1, port).toSocketAddrsFromIpv6AddrUShort()")
+        assertContains(socketKt, "Pair(this.first.asStr(), this.second).toSocketAddrsFromStringUShort()")
+        assertContains(socketKt, "this.asStr().toSocketAddrs()")
+        assertContains(socketKt, "ArrayDeque((Vec.from(listOf(SocketAddr()))).asSlice())")
+
+        // 5. Scoped externalCrateFnReturnTypes key triggers override on attached supertrait method
+        val overrideSource =
+            """
+            use alloc::io::util::SpecReadByte;
+            pub struct Lock;
+            impl SpecReadByte for Lock {
+                fn spec_read_byte(&mut self) -> Option<Result<u8, i32>> { None }
+            }
+            """.trimIndent()
+        val overrideKt =
+            renderSingleKotlinFile(
+                source = overrideSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.io.stdio",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        externalCrateFnReturnTypes = mapOf("alloc.io.util.SpecReadByte.specReadByte" to "Result<UByte, Error>?"),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(overrideKt, "public override fun specReadByte()")
     }
 }

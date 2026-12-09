@@ -1001,17 +1001,11 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
     }
     val scopedKeys = scopedAbiKeysForRenderedType(clean)
     if (isAlreadyNullableRenderedType(clean)) return "null"
-    synthesizedSamDefaultsByName[clean]?.let { return it }
-    for (key in scopedKeys) {
-        headerContext.crateTypeAliasDefaults[key]?.let { def ->
-            val resolved =
-                when {
-                    '.' in clean && def == "$simpleClean()" -> "$clean()"
-                    '.' in clean && def == "$simpleClean.default()" -> "$clean.default()"
-                    else -> def
-                }
-            return registerPtrDefaultImportIfNeeded(resolved)
-        }
+    when (clean.removePrefix("kotlin.")) {
+        "Boolean" -> return "false"
+        "Char" -> return "'\\u0000'"
+        "String" -> return "\"\""
+        "Unit" -> return "Unit"
     }
     when (resolveNumericKind(clean)) {
         NumericKind.I8, NumericKind.I16, NumericKind.I32 -> return "0"
@@ -1025,6 +1019,18 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
         NumericKind.F64 -> return "0.0"
         NumericKind.F128 -> return "F128()"
         null -> {}
+    }
+    synthesizedSamDefaultsByName[clean]?.let { return it }
+    for (key in scopedKeys) {
+        headerContext.crateTypeAliasDefaults[key]?.let { def ->
+            val resolved =
+                when {
+                    '.' in clean && def == "$simpleClean()" -> "$clean()"
+                    '.' in clean && def == "$simpleClean.default()" -> "$clean.default()"
+                    else -> def
+                }
+            return registerPtrDefaultImportIfNeeded(resolved)
+        }
     }
     val parsed = clean.asKotlinRenderedType()
     if (parsed != null && !parsed.isNullable) {
@@ -1047,6 +1053,12 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
             CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.Vec")
             CoreIntrinsicLowering.registerCoreImport(this, "$allocNs.vec.new")
             return "Vec.new()"
+        }
+        if (parsed.simpleName in setOf("BTreeMap", "BTreeSet", "HashMap", "HashSet", "VecDeque") &&
+            parsed.typeArgs.isNotEmpty() &&
+            parsed.simpleName !in inspector.declaredTypeNames
+        ) {
+            return "${parsed.headPath}.new()"
         }
         for (wrapperName in listOf("Cell", "RefCell", "UnsafeCell", "ManuallyDrop")) {
             val inner = parsed.singleArgOf(wrapperName) ?: continue

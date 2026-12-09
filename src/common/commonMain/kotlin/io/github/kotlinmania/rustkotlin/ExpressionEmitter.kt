@@ -411,7 +411,12 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                                 ?.takeIf { it.isNotEmpty() && it != "Any?" && it != "Any" && '*' !in it }
                         if (elemTy != null) "($recv[$idx] as $elemTy)" else "$recv[$idx]"
                     } else {
-                        "$safeBase.${tupleAccessMemberName(expr.base, idx, selfTypeName)}"
+                        val memberName = tupleAccessMemberName(expr.base, idx, selfTypeName)
+                        if ('\n' in safeBase && safeBase.contains("\n$indent    .")) {
+                            "$safeBase\n$indent    .$memberName"
+                        } else {
+                            "$safeBase.$memberName"
+                        }
                     }
                 }
             }

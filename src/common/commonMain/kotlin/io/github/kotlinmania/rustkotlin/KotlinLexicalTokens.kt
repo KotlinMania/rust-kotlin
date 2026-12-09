@@ -1486,6 +1486,7 @@ internal class KotlinCodeTokenIndex(
     val unqualifiedIdentifiers: Set<String>
     val unqualifiedCallNames: Set<String>
     val dotCallMemberNames: Set<String>
+    val nonThisDotCallMemberNames: Set<String>
     val maxTupleDestructuringArity: Int
     val hasZeroArgDotInvCall: Boolean
     val hasAtomicTypeIdent: Boolean
@@ -1495,6 +1496,7 @@ internal class KotlinCodeTokenIndex(
         val unqualifiedIdents = HashSet<String>(maxOf(16, tokens.size / 8))
         val unqualifiedCalls = HashSet<String>()
         val dotCalls = HashSet<String>()
+        val nonThisDotCalls = HashSet<String>()
         var maxTuple = 0
         var sawDotInv = false
         var lastNonTriviaIdx = -1
@@ -1529,6 +1531,9 @@ internal class KotlinCodeTokenIndex(
                     val openCh = anyPunctAt(afterMember)
                     if (openCh == '(' || openCh == '{' || openCh == '<') {
                         dotCalls += member
+                        if (anyIdentAt(lastNonTriviaIdx) != "this") {
+                            nonThisDotCalls += member
+                        }
                         if (member == "inv" && openCh == '(' && anyPunctAt(nextNonTriviaIndex(afterMember + 1)) == ')') {
                             sawDotInv = true
                         }
@@ -1557,12 +1562,15 @@ internal class KotlinCodeTokenIndex(
         unqualifiedIdentifiers = unqualifiedIdents
         unqualifiedCallNames = unqualifiedCalls
         dotCallMemberNames = dotCalls
+        nonThisDotCallMemberNames = nonThisDotCalls
         maxTupleDestructuringArity = maxTuple
         hasZeroArgDotInvCall = sawDotInv
         hasAtomicTypeIdent = idents.any { it in ATOMIC_TYPE_IDENT_NAMES }
     }
 
     fun hasIdent(ident: String): Boolean = ident in identifiers
+
+    fun hasNonThisMemberCall(member: String): Boolean = member in nonThisDotCallMemberNames
 
     fun hasUnqualifiedIdent(ident: String): Boolean = ident in unqualifiedIdentifiers
 

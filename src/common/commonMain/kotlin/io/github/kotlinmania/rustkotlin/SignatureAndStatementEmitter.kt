@@ -6415,12 +6415,18 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                                 ) ||
                                     (
                                         effectiveFnName == fnName &&
-                                            (
-                                                "$attachedTraitBase.$effectiveFnName" in headerContext.crateFnReturnTypes ||
-                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.crateInstanceMethodKeys ||
-                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.externalCrateFnReturnTypes ||
-                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.externalCrateFnParamSimpleTypes
-                                            )
+                                            run {
+                                                val directKey = "$attachedTraitBase.$effectiveFnName"
+                                                val suffixKey = ".$directKey"
+                                                directKey in headerContext.crateFnReturnTypes ||
+                                                    directKey in headerContext.crateInstanceMethodKeys ||
+                                                    directKey in headerContext.externalCrateFnReturnTypes ||
+                                                    directKey in headerContext.externalCrateFnParamSimpleTypes ||
+                                                    headerContext.crateFnReturnTypes.keys.any { it.endsWith(suffixKey) } ||
+                                                    headerContext.crateInstanceMethodKeys.any { it.endsWith(suffixKey) } ||
+                                                    headerContext.externalCrateFnReturnTypes.keys.any { it.endsWith(suffixKey) } ||
+                                                    headerContext.externalCrateFnParamSimpleTypes.keys.any { it.endsWith(suffixKey) }
+                                            }
                                     )
                             )
                     ) ||

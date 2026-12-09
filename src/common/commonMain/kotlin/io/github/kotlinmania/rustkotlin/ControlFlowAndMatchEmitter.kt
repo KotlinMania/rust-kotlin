@@ -1787,9 +1787,15 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
         currentExpectedParseTargetType = jointIfResultTarget
     }
     return try {
-        val condText = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
+        val condTextRaw = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
+        val condText =
+            if ('\n' in condTextRaw) {
+                "\n$indent    ${condTextRaw.replace("\n", "\n    ")}\n$indent"
+            } else {
+                condTextRaw
+            }
         val postCondSmartCast = currentSmartCastNonNullLocals
-        val nullChecked = extractNullCheckedIdent(condText)
+        val nullChecked = extractNullCheckedIdent(condTextRaw)
         if (nullChecked != null && !nullChecked.second) {
             currentSmartCastNonNullLocals = postCondSmartCast + nullChecked.first
         }
@@ -3943,11 +3949,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
     if (!wrapBodyBeforeInArm && !isJumpExpr) {
         return rendered
     }
-    return if (rendered.contains('\n')) {
-        "{\n$indent    $rendered\n$indent}"
-    } else {
-        "{ $rendered }"
-    }
+    return "{\n$indent    $rendered\n$indent}"
 }
 
 internal fun KotlinJ2KEmitter.isPlainStructPattern(pat: Pat.Struct, variantType: String): Boolean {

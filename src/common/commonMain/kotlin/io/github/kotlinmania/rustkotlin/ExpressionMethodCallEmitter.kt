@@ -677,8 +677,15 @@ private class MethodCallLoweringContext(
             } else {
                 null
             }
+        val collidingGenericExtMethod =
+            if (collidingNullableMethod == null && !isNullableRecvForDisambig && rawRecvTyForNull != null) {
+                emitter.resolveCollidingSameFileGenericExtMethod(rawRecvTyForNull, rawMethod)
+            } else {
+                null
+            }
         val isEscapedDoubleUnderscoreSelfCall =
             collidingNullableMethod == null &&
+                collidingGenericExtMethod == null &&
                 rawMethod.startsWith("__") &&
                 rustMethodIdentToKotlin(rawMethod) == emitter.currentEnclosingFunctionName &&
                 !isDequeIterReceiver &&
@@ -687,6 +694,7 @@ private class MethodCallLoweringContext(
             when {
                 inherentMethod != null -> inherentMethod.kotlinName
                 collidingNullableMethod != null -> collidingNullableMethod
+                collidingGenericExtMethod != null -> collidingGenericExtMethod
                 isEscapedDoubleUnderscoreSelfCall -> resolveEscapedDoubleUnderscoreSelfCall()
                 cleanMethod == "assume_init" -> "assumeInit"
                 cleanMethod == "assume_init_read" -> "assumeInitRead"
@@ -2161,6 +2169,25 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
                     )
                 ) {
                     return "ArrayDeque(($receiver).toList())"
+                }
+                if (
+                    (
+                        recvTy?.headKotlinTypePath()?.simpleKotlinTypeName() == "Vec" ||
+                            receiver.startsWith("Vec.") ||
+                            ctx.isVecReceiver
+                    ) &&
+                    "Vec" !in emitter.inspector.declaredTypeNames
+                ) {
+                    val expectedCandidates = listOfNotNull(ctx.methodEntryParseTarget, emitter.currentEnclosingReturnRenderedType)
+                    val wantsArrayDeque =
+                        expectedCandidates.any { cand ->
+                            val cleanCand = cand.removeSuffix("?").trim()
+                            cleanCand.startsWith("ArrayDeque<") ||
+                                rustResultTypeArguments(cleanCand)?.first?.trim()?.startsWith("ArrayDeque<") == true
+                        }
+                    if (wantsArrayDeque) {
+                        return "ArrayDeque(($receiver).asSlice())"
+                    }
                 }
             }
         }
@@ -3715,6 +3742,11 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             return "${ctx.recvAtom}[${args[0]}]"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod == "rfold" && args.size == 2) {
+            if ('\n' in ctx.recvAtom) {
+                val chainIndent = "${ctx.indent}    "
+                val indentedArg1 = args[1].replace("\n", "\n    ")
+                return "${ctx.recvAtom}\n$chainIndent.asReversed()\n$chainIndent.fold(${args[0]}, $indentedArg1)"
+            }
             return "${ctx.recvAtom}.asReversed().fold(${args[0]}, ${args[1]})"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_mut_slice", "into_slice") && args.isEmpty()) {
@@ -5782,7 +5814,11 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
                             "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                         } else {
-                            "$receiver.$method$effectiveTypeArgs($args)"
+                            if ('\n' in receiver && args.isEmpty() && effectiveTypeArgs.isEmpty()) {
+                                formatMultilineReceiverChainedCall(receiver, indent, method)
+                            } else {
+                                "$receiver.$method$effectiveTypeArgs($args)"
+                            }
                         }
                     if (nullableOptionTryFoldInner != null && emitter.currentDirectStmtExpr !== expr) {
                         "$renderedCall.let { if (it is Option.Some) it.value else null }"
@@ -5834,6 +5870,66 @@ private fun KotlinJ2KEmitter.resolveCollidingNullableStandaloneTraitMethod(
         } else if (seenNonNull) {
             return disambiguateReceiverTraitImplFnName(traitPath, ktMethod, impl.selfType, renderedSelf)
         }
+    }
+    return null
+}
+
+private fun formatMultilineReceiverChainedCall(
+    receiver: String,
+    indent: String,
+    method: String,
+): String {
+    val chainIndent = "$indent    "
+    val nlIdx = receiver.indexOf('\n')
+    val firstLine = if (nlIdx >= 0) receiver.substring(0, nlIdx) else receiver
+    val dotIdx = firstLine.indexOf('.')
+    val parenIdx = firstLine.indexOf('(')
+    if (dotIdx > 0 && parenIdx > dotIdx) {
+        val headIdent = firstLine.substring(0, dotIdx)
+        if (headIdent.all { it.isLetterOrDigit() || it == '_' }) {
+            val afterHead = receiver.substring(dotIdx)
+            val reindentedRest = afterHead.replace("\n", "\n    ")
+            return "$headIdent\n$chainIndent$reindentedRest\n$chainIndent.$method()"
+        }
+    }
+    return "$receiver\n$chainIndent.$method()"
+}
+
+private fun KotlinJ2KEmitter.resolveCollidingSameFileGenericExtMethod(
+    recvRenderedType: String,
+    rawMethod: String,
+): String? {
+    val cleanRecv = recvRenderedType.trim().removeSuffix("?").trim()
+    val parsedRecv = cleanRecv.asKotlinRenderedType() ?: return null
+    if (parsedRecv.typeArgs.isEmpty()) return null
+    val recvHead = parsedRecv.headPath
+    if (recvHead.isEmpty() || recvHead in inspector.attachableTypeNames) return null
+    val ktMethod = rustMethodIdentToKotlin(rawMethod)
+    var seenForHead = 0
+    for (item in file.items) {
+        val impl = item as? Item.Impl ?: continue
+        if (itemHasDocOnlyCfg(impl)) continue
+        val traitPath = impl.traitPath?.path ?: continue
+        val hasMatchingFn =
+            impl.items.any { implItem ->
+                implItem is ImplItem.Fn &&
+                    !implItemHasDocOnlyCfg(implItem) &&
+                    implItem.sig.hasSelfReceiver() &&
+                    rustMethodIdentToKotlin(implItem.sig.cleanFnName()) == ktMethod
+            }
+        if (!hasMatchingFn) continue
+        val renderedSelf = renderImplSelfTypeForInspection(impl).trim()
+        if (renderedSelf.endsWith("?")) continue
+        val selfHead = renderedSelf.headKotlinTypePath()
+        if (selfHead != recvHead) continue
+        if (renderedSelf == cleanRecv) {
+            return if (seenForHead > 0) {
+                disambiguateReceiverTraitImplFnName(traitPath, ktMethod, impl.selfType, renderedSelf)
+            } else {
+                null
+            }
+        }
+        seenForHead++
     }
     return null
 }
