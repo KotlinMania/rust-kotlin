@@ -6070,7 +6070,9 @@ internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, se
     for (rule in PRE_CALLEE_CALL_RULES) {
         rule.tryRender(ctx)?.let { return it }
     }
-    val rawCallee = renderCalleeExpr(expr.func, indent, selfTypeName)
+    val unwrappedFunc = unwrapParenOrGroupExpr(expr.func)
+    val effectiveFunc = if (unwrappedFunc is Expr.Path) unwrappedFunc else expr.func
+    val rawCallee = renderCalleeExpr(effectiveFunc, indent, selfTypeName)
     ctx.callee = if (rawCallee.trim().startsWith("{") && rawCallee.trim().endsWith("}")) "($rawCallee)" else rawCallee
     for (rule in CALLEE_DISPATCH_RULES) {
         rule.tryRender(ctx)?.let { return it }
