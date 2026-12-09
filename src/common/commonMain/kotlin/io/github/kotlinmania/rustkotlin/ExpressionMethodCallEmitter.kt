@@ -267,17 +267,19 @@ internal fun KotlinJ2KEmitter.isFmtStringBuilderReceiver(
     renderedRecv: String,
     selfTypeName: String?,
 ): Boolean {
+    // A transliterated `core::fmt::Formatter` is a real class with its own `write_str`/`pad`/`write_fmt`.
+    val realCoreFormatter = declaredCoreFmtFormatterPath() != null
     fun isStdFmtReceiverType(ty: String?): Boolean {
         val clean = ty?.headKotlinTypePath() ?: return false
         val simple = clean.substringAfterLast('.')
         return clean == "StringBuilder" ||
             simple == "StringBuilder" ||
-            ((clean == "Formatter" || clean.endsWith(".fmt.Formatter")) && "Formatter" !in inspector.declaredTypeNames)
+            ((clean == "Formatter" || clean.endsWith(".fmt.Formatter")) && "Formatter" !in inspector.declaredTypeNames && !realCoreFormatter)
     }
     val explicitLocalTy = if (renderedRecv.isNotEmpty()) currentTypedLocals[renderedRecv]?.removeSuffix("?")?.trim() else null
     val inferred = inferExprRenderedType(recvExpr, selfTypeName)?.removeSuffix("?")?.trim()
     if (isStdFmtReceiverType(explicitLocalTy) || isStdFmtReceiverType(inferred)) return true
-    if (explicitLocalTy != null || inferred != null) return false
+    if (explicitLocalTy != null || inferred != null || realCoreFormatter) return false
     return renderedRecv == "f" || renderedRecv == "fmt" || renderedRecv == "formatter"
 }
 
@@ -4642,8 +4644,28 @@ private object MutexGuardUnwrapMethodRule : MethodLoweringRule() {
                 ?.trim()
                 ?.headKotlinTypePath()
                 ?.substringAfterLast('.')
-        if (recvHead in GUARD_OWNERS) return ctx.receiver
+        if (recvHead in GUARD_OWNERS && !isStdPoisonLockCall(ctx)) return ctx.receiver
         return null
+    }
+
+    /** `std::sync` poisoning locks return `LockResult`, so `lock()/read()/write()` keep the Rust `.unwrap()`. */
+    private fun isStdPoisonLockCall(ctx: MethodCallLoweringContext): Boolean {
+        val recvCall = ctx.emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.MethodCall ?: return false
+        if (!recvCall.args.isEmpty() || recvCall.turbofish != null) return false
+        val lockType =
+            when (recvCall.method.toString().removePrefix("r#")) {
+                "lock" -> "Mutex"
+                "read", "write" -> "RwLock"
+                else -> return false
+            }
+        val ownerHead =
+            ctx.emitter
+                .inferExprRenderedType(recvCall.receiver, ctx.selfTypeName)
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.headKotlinTypePath()
+                ?.substringAfterLast('.')
+        return ownerHead == lockType && ctx.emitter.isStdPoisonLockContext(lockType)
     }
 }
 

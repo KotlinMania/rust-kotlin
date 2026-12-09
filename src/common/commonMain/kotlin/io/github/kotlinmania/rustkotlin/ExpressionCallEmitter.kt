@@ -5491,12 +5491,15 @@ private fun tryRenderDeclarativeCalleeRules(
                         )
                 }
             }
+            "fmtArg1StringBuilder" ->
+                argCount > 1 && emitter.isFmtStringBuilderReceiver(ctx.nonUnitArgs[1], neutralArg(1), ctx.selfTypeName)
             "fmtDisplayOwnedString" ->
-                ctx.rawFuncPathSegs.lastOrNull() == "fmt" &&
+                checkGuard("fmtArg1StringBuilder") &&
+                    ctx.rawFuncPathSegs.lastOrNull() == "fmt" &&
                     emitter.sourceFormatterTraitName(ctx.rawFuncPathSegs.dropLast(1)) == "Display" &&
                     ctx.nonUnitArgs.firstOrNull()?.let { emitter.isRenderedRustOwnedString(emitter.inferExprRenderedType(it, ctx.selfTypeName)) } == true
-            "fmtTraitMethodStrArg0" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("strArg0")
-            "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase)
+            "fmtTraitMethodStrArg0" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("strArg0") && checkGuard("fmtArg1StringBuilder")
+            "fmtTraitMethod" -> isFmtTraitMethodCallee(calleeBase) && checkGuard("fmtArg1StringBuilder")
             "notPtrFromRawParts" -> ctx.rawFuncPathSegs.takeLast(2) !in setOf(listOf("ptr", "from_raw_parts"), listOf("ptr", "from_raw_parts_mut"))
             else -> throw IllegalArgumentException("Unknown calleeGuard '$guard'")
         }

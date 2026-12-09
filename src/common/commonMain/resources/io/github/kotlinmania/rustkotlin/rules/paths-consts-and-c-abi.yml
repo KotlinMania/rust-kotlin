@@ -379,6 +379,11 @@ macroCallPatternRules:
   - { match: "format_args", replace: "{format}" }
 
   - { match: "write writeln", arity: 0, replace: "{macroKtName}()" }
+  # A transliterated `core::fmt::Formatter` destination writes through its own `write_str`.
+  - { match: "write", arity: 1, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr(\"\")" }
+  - { match: "writeln", arity: 1, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr(\"\\n\")" }
+  - { match: "write", minArity: 2, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr({tailFormat})" }
+  - { match: "writeln", minArity: 2, macroGuard: coreFormatterArg0, replace: "{arg0}.writeStr({tailFormat} + \"\\n\")" }
   - { match: "write", arity: 1, replace: "{arg0}.append(\"\")" }
   - { match: "writeln", arity: 1, replace: "{arg0}.appendLine()" }
   - { match: "write", minArity: 2, replace: "{arg0}.append({tailFormat})" }

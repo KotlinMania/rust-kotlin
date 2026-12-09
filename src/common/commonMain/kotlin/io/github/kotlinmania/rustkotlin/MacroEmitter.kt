@@ -295,6 +295,13 @@ private class MacroInvocationContext(
         return "$callee(${args.joinToString(", ")})"
     }
 
+    /** True when a `write!` destination is the transliterated `core::fmt::Formatter` class rather than a `StringBuilder`. */
+    fun isCoreFormatterDestination(destinationTrees: List<TokenTree>?): Boolean {
+        if (destinationTrees.isNullOrEmpty()) return false
+        val destination = parse2(ExprParse::parse, TokenStream.fromTokenTrees(destinationTrees)).getOrNull() ?: return false
+        return emitter.isCoreFormatterExpr(destination, selfTypeName)
+    }
+
     fun tryRenderDeclarativeMacroRules(): String? {
         val candidates = activeRules().macroRulesByName[macroName] ?: return null
         val isTokensEmpty = tokens.isEmpty()
@@ -311,6 +318,7 @@ private class MacroInvocationContext(
                 ) { guard ->
                     when (guard) {
                         "rawAbiUnkinded" -> headerCtx.rawAbiMode && emitter.currentExpectedNumericKind == null
+                        "coreFormatterArg0" -> isCoreFormatterDestination(argsList().firstOrNull())
                         else -> false
                     }
                 }

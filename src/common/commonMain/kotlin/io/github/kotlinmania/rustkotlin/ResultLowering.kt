@@ -1,7 +1,9 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
@@ -9,6 +11,7 @@ import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
+import io.github.kotlinmania.syn.parse2
 
 private fun <V> KotlinJ2KEmitter.lookupScopedTraitMetadata(
     ktTrait: String,
@@ -816,6 +819,19 @@ private fun KotlinJ2KEmitter.singleUnqualifiedCleanIdent(expr: Expr): String {
 }
 
 /** True when a Rust expression renders as Unit, Appendable, or StringBuilder in fmt::Write/fmt::Result positions. */
+
+/** True when [expr] is typed as the transliterated `core::fmt::Formatter` class (whose writes return `fmt::Result`). */
+internal fun KotlinJ2KEmitter.isCoreFormatterExpr(expr: Expr, selfTypeName: String?): Boolean {
+    if (declaredCoreFmtFormatterPath() == null) return false
+    val inferred =
+        inferExprRenderedType(expr, selfTypeName)
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.headKotlinTypePath()
+            ?.substringAfterLast('.')
+    return inferred == "Formatter"
+}
+
 internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: String?): Boolean {
     val core = unwrapParenOrGroupExpr(expr)
     if (core is Expr.Try) {
@@ -857,7 +873,12 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
     }
     if (core is Expr.Macro) {
         if (core.mac.path.lastCleanIdent() in setOf("write", "writeln")) {
-            return true
+            val destination =
+                RustTokenCursor
+                    .splitMacroArguments(core.mac.tokens.clone())
+                    .firstOrNull()
+                    ?.let { parse2(ExprParse::parse, TokenStream.fromTokenTrees(it)).getOrNull() }
+            return destination == null || !isCoreFormatterExpr(destination, selfTypeName)
         }
     }
     val callPath = (core as? Expr.Call)?.func?.unqualifiedPath()
@@ -866,7 +887,8 @@ internal fun KotlinJ2KEmitter.isFmtWriteOrUnitExpr(expr: Expr, selfTypeName: Str
         val segs = callPath.cleanIdentStrings()
         val tailPair = if (segs.size >= 2) "${segs[segs.lastIndex - 1]}.${segs.last()}" else segs.lastOrNull()
         if (tailPair != null && tailPair.endsWith(".fmt") && tailPair.removeSuffix(".fmt") in FMT_TRAIT_NAMES &&
-            core.args.size == 2
+            core.args.size == 2 &&
+            !isCoreFormatterExpr(core.args.toList()[1], selfTypeName)
         ) {
             return true
         }

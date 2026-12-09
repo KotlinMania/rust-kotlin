@@ -45,6 +45,42 @@ class RawStdlibConvergenceWave16Test {
     }
 
     @Test
+    fun externalCoreFormatterWritesThroughRealFormatterMethods() {
+        val rustSource =
+            """
+            use core::fmt;
+
+            pub struct Pad;
+
+            impl fmt::Display for Pad {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    write!(f, "x{}", 1)?;
+                    f.write_str("y")?;
+                    fmt::Display::fmt("z", f)
+                }
+            }
+            """.trimIndent()
+
+        val kt =
+            renderSingleKotlinFile(
+                rustSource,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.rustlang.alloc.pad",
+                    crateNamespaces =
+                        mapOf(
+                            "core" to "io.github.kotlinmania.rustlang.core",
+                            "alloc" to "io.github.kotlinmania.rustlang.alloc",
+                        ),
+                    externalCrateSymbolPackages =
+                        mapOf("core" to mapOf("Formatter" to listOf("io.github.kotlinmania.rustlang.core.fmt"))),
+                ),
+            ).text
+        assertContains(kt, "f: Formatter", message = kt)
+        assertContains(kt, "f.writeStr(", message = kt)
+        assertFalse(kt.contains(".append("), kt)
+    }
+
+    @Test
     fun crateDeclaredRefGuardFieldAccessReadsOwnField() {
         val rustSource =
             """
