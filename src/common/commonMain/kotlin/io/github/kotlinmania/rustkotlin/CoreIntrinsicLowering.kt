@@ -1168,8 +1168,8 @@ public object CoreIntrinsicLowering {
                 canonicalName = parsedAtomic.baseName,
                 paramIdents = paramIdents,
                 typeParams = typeParams,
-                ord0 = constParams.getOrNull(0)?.let { "($it).ordinal" } ?: parsedAtomic.ord0 ?: "4",
-                ord1 = constParams.getOrNull(1)?.let { "($it).ordinal" } ?: parsedAtomic.ord1 ?: "4",
+                ord0 = constParams.getOrNull(0)?.let { "($it).value" } ?: parsedAtomic.ord0 ?: "4",
+                ord1 = constParams.getOrNull(1)?.let { "($it).value" } ?: parsedAtomic.ord1 ?: "4",
                 coreNs = resolveCoreNamespace(emitter.headerContext),
                 emitter = emitter,
             )

@@ -1591,7 +1591,16 @@ private class MethodCallLoweringContext(
                                     receiver.matches(Regex("""\(?[A-Za-z_][A-Za-z0-9_]*\)?\.deref\(\)\.[A-Za-z_][A-Za-z0-9_]*"""))
                             )
                     )
-            "dequeIter" -> isDequeIterReceiver || inferredRecvTy?.removeSuffix("?")?.trim()?.startsWith("ArrayDeque<") == true
+            "dequeIter" ->
+                (
+                    isDequeIterReceiver &&
+                        inferredRecvTy
+                            ?.removeSuffix("?")
+                            ?.trim()
+                            ?.asKotlinRenderedType()
+                            ?.simpleName
+                            .let { it == null || it == "ArrayDeque" }
+                ) || inferredRecvTy?.removeSuffix("?")?.trim()?.startsWith("ArrayDeque<") == true
             "dequeOrIter" ->
                 receiver in emitter.currentDequeLocals ||
                     isDequeIterReceiver ||
