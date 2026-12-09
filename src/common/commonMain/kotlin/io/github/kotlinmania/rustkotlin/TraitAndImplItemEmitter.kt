@@ -4784,35 +4784,65 @@ private fun KotlinJ2KEmitter.synthesizeConditionalTraitImplCapability(
         }
 
         val attachedOwnerMethods = inspector.instanceMethodsByType[ownerBase].orEmpty()
-        for (tItem in if (selfParameterized) emptyList() else traitDecl.items) {
-            if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || !tItem.sig.hasSelfReceiver() || tItem.default == null) continue
-            val defaultFnKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
-            if (defaultFnKt in implFnKtNames || defaultFnKt in attachedOwnerMethods) continue
-            currentStandaloneImplTraitPath = traitPath
-            val extHeader =
-                try {
-                    withGenericParamScope(tItem.sig.generics) {
-                        withSignatureInspectionDefScope {
-                            renderFunctionSignature(
-                                sig = tItem.sig,
-                                visPrefix = adapterVis,
-                                openPrefix = "",
-                                selfTypeName = selfTypeRendered,
-                                ownerGenerics = item.generics,
-                                implGenerics = item.generics,
-                                scopeSignatures = scopeSignatures,
-                                isInterfaceMethod = false,
-                                asTopLevelExtension = true,
-                                isCompanionMember = false,
-                                fnBlock = null,
-                            )
-                        }
+        val traitExplicitTypeArgs =
+            (traitPath.segments.last()?.arguments as? PathArguments.AngleBracketed)
+                ?.args
+                ?.toList()
+                .orEmpty()
+                .filterIsInstance<GenericArgument.TypeArg>()
+                .map { renderType(it.type, selfTypeRendered) }
+        val traitParamSubst =
+            buildMap {
+                var tpIdx = 0
+                for (gp in traitDecl.generics.params.toList()) {
+                    if (gp !is GenericParam.TypeParam) continue
+                    val ktTp = rustTypeIdentToKotlin(gp.ident.toString())
+                    val resolved =
+                        traitExplicitTypeArgs.getOrNull(tpIdx)
+                            ?: gp.default?.let { renderType(it.type, selfTypeRendered) }
+                    if (resolved != null && resolved != ktTp) {
+                        put(ktTp, resolved)
                     }
-                } finally {
-                    currentStandaloneImplTraitPath = null
-                } ?: continue
-            val forwardArgs = extractSigHeaderForwardArgs(extHeader)
-            defaultForwarders += "$indent$extHeader = this.as$traitKt().$defaultFnKt(${forwardArgs.joinToString(", ")})"
+                    tpIdx++
+                }
+            }
+        val prevAdapterSubst = substitutedTypeParamTypes
+        if (traitParamSubst.isNotEmpty()) {
+            substitutedTypeParamTypes = prevAdapterSubst + traitParamSubst
+        }
+        try {
+            for (tItem in if (selfParameterized) emptyList() else traitDecl.items) {
+                if (tItem !is TraitItem.Fn || traitItemHasDocOnlyCfg(tItem) || !tItem.sig.hasSelfReceiver() || tItem.default == null) continue
+                val defaultFnKt = rustFunctionIdentToKotlin(tItem.sig.ident.toString())
+                if (defaultFnKt in implFnKtNames || defaultFnKt in attachedOwnerMethods) continue
+                currentStandaloneImplTraitPath = traitPath
+                val extHeader =
+                    try {
+                        withGenericParamScope(tItem.sig.generics) {
+                            withSignatureInspectionDefScope {
+                                renderFunctionSignature(
+                                    sig = tItem.sig,
+                                    visPrefix = adapterVis,
+                                    openPrefix = "",
+                                    selfTypeName = selfTypeRendered,
+                                    ownerGenerics = item.generics,
+                                    implGenerics = item.generics,
+                                    scopeSignatures = scopeSignatures,
+                                    isInterfaceMethod = false,
+                                    asTopLevelExtension = true,
+                                    isCompanionMember = false,
+                                    fnBlock = null,
+                                )
+                            }
+                        }
+                    } finally {
+                        currentStandaloneImplTraitPath = null
+                    } ?: continue
+                val forwardArgs = extractSigHeaderForwardArgs(extHeader)
+                defaultForwarders += "$indent$extHeader = this.as$traitKt().$defaultFnKt(${forwardArgs.joinToString(", ")})"
+            }
+        } finally {
+            substitutedTypeParamTypes = prevAdapterSubst
         }
     } finally {
         currentStandaloneImplTraitPath = prevStandaloneTrait
@@ -5390,7 +5420,15 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
         val retType = extractReturnSynType(item.sig.output)
         val panicExpectation = if (isTest) extractRustPanicExpectation(item.attrs) else null
         val bodyIndent = if (panicExpectation == null) indent else "$indent    "
-        val shadows = computeReassignedParamShadows(item.sig, item.block, "$bodyIndent    ", selfTypeName, hasWritableSliceReceiver)
+        val shadows =
+            computeReassignedParamShadows(
+                item.sig,
+                item.block,
+                "$bodyIndent    ",
+                selfTypeName,
+                hasWritableSliceReceiver,
+                emittedParamNames = sigParts.paramForwardArgs,
+            )
         val accessorFields =
             if (retType is SynType.Reference && retType.mutability != null) {
                 selfTypeName?.headKotlinTypePath()?.let { owner ->

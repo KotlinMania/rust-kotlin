@@ -7108,6 +7108,7 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
     innerIndent: String,
     selfTypeName: String? = null,
     hasWritableSliceReceiver: Boolean = false,
+    emittedParamNames: List<String> = emptyList(),
 ): List<String> {
     val shadows = mutableListOf<String>()
     var paramIdx = 0
@@ -7175,7 +7176,7 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
             } else if (rawParam == null) {
                 appendDestructuredParamLines(
                     arg.patType.pat,
-                    extractParamName(arg.patType.pat, paramIdx),
+                    emittedParamNames.getOrNull(paramIdx) ?: extractParamName(arg.patType.pat, paramIdx),
                     innerIndent,
                     selfTypeName,
                     block,

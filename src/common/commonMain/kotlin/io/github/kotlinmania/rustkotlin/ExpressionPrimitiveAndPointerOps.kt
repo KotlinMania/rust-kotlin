@@ -162,6 +162,13 @@ internal object PrimitiveNumericOpCatalog {
             val lastQIdent = qSegs.last().ident.toString()
             return lastQIdent.removePrefix("r#")
         }
+        if (segs.size >= 3 &&
+            segs[segs.size - 2].ident.toString().removePrefix("r#") == "math" &&
+            segs[segs.size - 3].ident.toString().removePrefix("r#") in setOf("f16", "f32", "f64", "f128") &&
+            segs.dropLast(3).all { it.ident.toString().removePrefix("r#") in allowedPrefixes }
+        ) {
+            return segs[segs.size - 3].ident.toString().removePrefix("r#")
+        }
         if (segs.size < 2) return null
         if (!segs.dropLast(2).all { it.ident.toString().removePrefix("r#") in allowedPrefixes }) return null
         return segs[segs.size - 2].ident.toString().removePrefix("r#")
