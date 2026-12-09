@@ -1202,7 +1202,13 @@ private class CliArtifactWriter(
         if (targetFnNames.isEmpty() || parsed.dryRun || parsed.toStdout) return
         for (ktPath in writtenKotlinPaths) {
             val content = readExistingOrNull(ktPath) ?: continue
-            val updated = PhantomRawPointerTypeStripper.stripErasedCallSiteTypeArgs(content, targetFnNames)
+            val strippedCalls = PhantomRawPointerTypeStripper.stripErasedCallSiteTypeArgs(content, targetFnNames)
+            val updated =
+                if (strippedCalls != content) {
+                    PhantomRawPointerTypeStripper.strip(strippedCalls)
+                } else {
+                    strippedCalls
+                }
             if (updated != content) {
                 writeForce(ktPath, updated)
             }

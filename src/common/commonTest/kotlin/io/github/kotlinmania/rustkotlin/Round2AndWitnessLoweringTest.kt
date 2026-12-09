@@ -1207,7 +1207,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "s.pushStr(\"!\")")
         assertFalse("write(" in kt && ".unwrap()" in kt, "Write macro unwrap should be stripped:\n$kt")
         assertContains(kt, "x: UInt")
-        assertContains(kt, "dropInPlace<Item>")
+        assertContains(kt, "dropInPlace(")
         assertContains(kt, "sliceFromRawPartsMut<Item>")
         assertContains(kt, "Helper<UInt>(")
     }
@@ -1343,7 +1343,7 @@ class Round2AndWitnessLoweringTest {
             }
             """.trimIndent()
         val kt = translateRustSourceToKotlin(recognizeRust(rust), customHeader)
-        assertContains(kt, "dropInPlace<List<T>>")
+        assertContains(kt, "dropInPlace(")
         assertContains(kt, "CString.new(types.asStr())")
         assertContains(kt, "Pair(p, q)")
         assertFalse("Option.Some<" in kt, "Tuple Option elements should lower to nullable Pair(p, q):\n$kt")

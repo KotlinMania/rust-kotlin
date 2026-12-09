@@ -17,6 +17,9 @@ internal object PhantomRawPointerTypeStripper {
             "constPtrFromRustCast mutPtrFromRustCast nullPtr nullMut",
         )
 
+    private val UNCONDITIONAL_ERASED_PTR_CALL_STRIP_NAMES: Set<String> =
+        wordSet("copyNonoverlapping dropInPlace writeBytes")
+
     fun strip(code: String): String =
         stripWithStats(
             code = code,
@@ -31,26 +34,26 @@ internal object PhantomRawPointerTypeStripper {
     ): String {
         if ('<' !in code) return code
         val strippedIdents = linkedSetOf<String>()
-        val pass1 = TypeArgumentSiteRewriter(code, strippedIdents).rewrite()
-        val hasFunAngle = "fun <" in pass1
-        if (!hasFunAngle) {
-            return pass1
+        var current = TypeArgumentSiteRewriter(code, strippedIdents).rewrite()
+        val allEmptied = linkedSetOf<String>()
+        val allStillGeneric = linkedSetOf<String>()
+        var round = 0
+        while (round++ < 3) {
+            val prev = current
+            if ("fun <" in current) {
+                val roundEmptied = linkedSetOf<String>()
+                val roundStillGeneric = linkedSetOf<String>()
+                current = OrphanedFunTypeParamRewriter(current, strippedIdents, roundEmptied, roundStillGeneric).rewrite()
+                allEmptied.addAll(roundEmptied)
+                allStillGeneric.addAll(roundStillGeneric)
+            }
+            val callStripTargets = (allEmptied - allStillGeneric) + UNCONDITIONAL_ERASED_PTR_CALL_STRIP_NAMES
+            current = stripErasedCallSiteTypeArgs(current, callStripTargets)
+            if (current == prev) break
         }
-        if (strippedIdents.isEmpty()) {
-            val emptiedFnNames = linkedSetOf<String>()
-            val stillGenericFnNames = linkedSetOf<String>()
-            val pass2 = OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNames, stillGenericFnNames).rewrite()
-            emptiedFnNamesOut?.addAll(emptiedFnNames)
-            stillGenericFnNamesOut?.addAll(stillGenericFnNames)
-            return pass2
-        }
-        val emptiedFnNames = linkedSetOf<String>()
-        val stillGenericFnNames = linkedSetOf<String>()
-        val pass2 = OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNames, stillGenericFnNames).rewrite()
-        emptiedFnNamesOut?.addAll(emptiedFnNames)
-        stillGenericFnNamesOut?.addAll(stillGenericFnNames)
-        val callStripTargets = emptiedFnNames - stillGenericFnNames
-        return stripErasedCallSiteTypeArgs(pass2, callStripTargets)
+        emptiedFnNamesOut?.addAll(allEmptied)
+        stillGenericFnNamesOut?.addAll(allStillGeneric)
+        return current
     }
 
     fun stripErasedCallSiteTypeArgs(code: String, callStripTargets: Set<String>): String =
@@ -168,6 +171,14 @@ internal object PhantomRawPointerTypeStripper {
             return null
         }
 
+        private fun hasAnyIdentInRange(startIdx: Int, endExclusive: Int, names: Set<String>): Boolean {
+            for (k in startIdx until minOf(endExclusive, tokens.size)) {
+                val tok = tokens[k]
+                if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText in names) return true
+            }
+            return false
+        }
+
         private fun collectParamTypeLayoutSpans(openParenIdx: Int, closeParenIdx: Int): List<ParamTypeLayoutSpan> {
             val spans = mutableListOf<ParamTypeLayoutSpan>()
             var i = openParenIdx + 1
@@ -207,8 +218,10 @@ internal object PhantomRawPointerTypeStripper {
                     // An erased raw-pointer receiver carries no pointee, so a type parameter unused elsewhere is dead.
                     val erasedPointerReceiver = extractExtensionReceiverAfterAngle(closeAngleIdx, declEndIdx) in PHANTOM_RAW_POINTER_IDENTIFIERS
                     val paramParens = findParamListParens(closeAngleIdx, declEndIdx)
+                    val hasErasedPointerParam =
+                        paramParens != null && hasAnyIdentInRange(paramParens.first, paramParens.second, PHANTOM_RAW_POINTER_IDENTIFIERS)
                     val paramLayoutSpans =
-                        if (paramParens != null) {
+                        if (paramParens != null && (erasedPointerReceiver || hasErasedPointerParam)) {
                             collectParamTypeLayoutSpans(paramParens.first, paramParens.second)
                         } else {
                             emptyList()
@@ -330,9 +343,38 @@ internal object PhantomRawPointerTypeStripper {
         code: String,
         private val targetFnNames: Set<String>,
     ) : KotlinTokenRewriter(code) {
+        private fun countTopLevelCallArgs(openParenIdx: Int): Int {
+            var depth = 0
+            var commas = 0
+            var hasNonTrivia = false
+            var k = openParenIdx + 1
+            while (k < tokens.size) {
+                val tok = tokens[k]
+                if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Punct) {
+                    when (tok.ch) {
+                        '(', '[', '{' -> {
+                            hasNonTrivia = true
+                            depth++
+                        }
+                        ')' -> {
+                            if (depth == 0) return if (hasNonTrivia) commas + 1 else 0
+                            depth--
+                        }
+                        ']', '}' -> if (depth > 0) depth--
+                        ',' -> if (depth == 0) commas++
+                        else -> hasNonTrivia = true
+                    }
+                } else if (!isTriviaToken(tok)) {
+                    hasNonTrivia = true
+                }
+                k++
+            }
+            return 0
+        }
+
         override fun emitAt(index: Int, out: StringBuilder): Int {
             val tok = tokens[index]
-            if (tok is KotlinLexToken.Ident && tok.rawText in targetFnNames) {
+            if (tok is KotlinLexToken.Ident && (tok.rawText in targetFnNames || tok.rawText == "copy")) {
                 val prev = previousNonTriviaToken(index)
                 val isFunDecl = prev is KotlinLexToken.Ident && prev.rawText == "fun"
                 if (!isFunDecl) {
@@ -340,7 +382,9 @@ internal object PhantomRawPointerTypeStripper {
                     val closeAngleIdx = findMatchingTypeAngleToken(wsIdx)
                     if (closeAngleIdx > wsIdx) {
                         val afterAngle = nextNonTriviaIndex(closeAngleIdx + 1, tokens.size)
-                        if (punctAt(afterAngle) == '(') {
+                        if (punctAt(afterAngle) == '(' &&
+                            (tok.rawText in targetFnNames || countTopLevelCallArgs(afterAngle) >= 3)
+                        ) {
                             out.append(tok.rawText)
                             return closeAngleIdx + 1
                         }

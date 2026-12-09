@@ -3738,7 +3738,7 @@ class BTreeBatchTranslationTest {
         assertFalse("Residual : $coreNs.ops.trytrait.Residual<" in arrayModKt, arrayModKt)
 
         val drainKt = renderCore(7, "array.drain")
-        assertContains(drainKt, "dropInPlace<MutableList<T>>(")
+        assertContains(drainKt, "dropInPlace(")
         assertContains(drainKt, "conjureZst<T>()")
         assertFalse("conjureZst<T>(typeLayoutT" in drainKt, drainKt)
 
@@ -3904,7 +3904,7 @@ class BTreeBatchTranslationTest {
 
         val mapWindowsKt = renderCore(5, "iter.adapters.mapwindows")
         assertContains(mapWindowsKt, ".transpose().toMutableList()")
-        assertContains(mapWindowsKt, "dropInPlace<T>(toDrop.castInit())")
+        assertContains(mapWindowsKt, "dropInPlace(toDrop.castInit())")
     }
 
     @Test
@@ -4375,7 +4375,7 @@ class BTreeBatchTranslationTest {
         assertContains(arrayIterKt, "PolymorphicIter.empty<T>(n)")
 
         val drainKt = renderCore(11, "array.drain")
-        assertContains(drainKt, "dropInPlace<MutableList<T>>(NonNull.from(slice).asPtr())")
+        assertContains(drainKt, "dropInPlace(NonNull.from(slice).asPtr())")
     }
 
     @Test
@@ -4579,7 +4579,7 @@ class BTreeBatchTranslationTest {
             ).text
 
         val drainKt = renderCore(5, "array.drain")
-        assertContains(drainKt, "dropInPlace<MutableList<T>>(NonNull.from(slice).asPtr())")
+        assertContains(drainKt, "dropInPlace(NonNull.from(slice).asPtr())")
 
         val arrayIterKt = renderCore(6, "array.iter")
         assertContains(arrayIterKt, "read<T>(NonNull.from(elemRef).asPtr().asConstPtr())")
@@ -6801,7 +6801,7 @@ class BTreeBatchTranslationTest {
 
         val vecDequeKt = renderAlloc(2, "collections.vecdeque")
         assertContains(vecDequeKt, "where R : Try<R, B, Residual>")
-        assertContains(vecDequeKt, "copyNonoverlapping<T>(head.asPtr(), dst, n")
+        assertContains(vecDequeKt, "copyNonoverlapping(head.asPtr(), dst, n")
 
         val coreFiles =
             listOf(
@@ -7780,8 +7780,8 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "guard.value.remaining")
         assertFalse("guard.first.remaining" in allocKt, allocKt)
         assertContains(allocKt, "import $coreNs.slice.partitionPoint")
-        assertContains(allocKt, "dropInPlace<MutableList<T>>(dropBack)")
-        assertContains(allocKt, "dropInPlace<MutableList<T>>(dropFront)")
+        assertContains(allocKt, "dropInPlace(dropBack)")
+        assertContains(allocKt, "dropInPlace(dropFront)")
         assertContains(allocKt, "rawArr.map { it.assumeInit() }")
         assertFalse("import $allocNs.collections.btree.map.Range" in allocKt, allocKt)
         assertContains(allocKt, "this.i1.toMutableList()")
@@ -8266,7 +8266,7 @@ class BTreeBatchTranslationTest {
         assertContains(kt, "BorrowedBuf.from(raw)")
         assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropA))")
         assertContains(kt, "Dropper(rustDerefPtr<MutableList<T>>(dropB))")
-        assertContains(kt, "dropInPlace<MutableList<T>>(dropB)")
+        assertContains(kt, "dropInPlace(dropB)")
     }
 
     @Test
@@ -8630,7 +8630,7 @@ class BTreeBatchTranslationTest {
         assertContains(waveKt, "tupleVal[3] as A")
         assertContains(waveKt, "List(n) { value.clone() }")
         assertContains(waveKt, "List(n) { gen() }")
-        assertContains(waveKt, "copyNonoverlapping<T>(src, dst, count)")
+        assertContains(waveKt, "copyNonoverlapping(src, dst, count)")
         assertContains(waveKt, "): Iterator<T>")
     }
 
