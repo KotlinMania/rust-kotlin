@@ -4014,6 +4014,7 @@ internal val STDLIB_SINGLE_ARG_DEREF_GUARDS =
         "AssertUnwindSafe",
         "DropGuard",
         "Box",
+        "CachePadded",
     )
 
 internal fun KotlinJ2KEmitter.isStdlibDerefGuardRenderedType(rendered: String?): Boolean {

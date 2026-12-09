@@ -551,8 +551,8 @@ class StdlibSemanticWaveCTest {
                     ),
             )
         assertContains(out, "is Result.Ok<*, *> -> tryResult.okValue()")
-        assertContains(out, "is Cow.Borrowed ->")
-        assertContains(out, "is Cow.Owned ->")
+        assertContains(out, "is Cow.Borrowed<*, *> ->")
+        assertContains(out, "is Cow.Owned<*, *> ->")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ops.range.RangeInclusive")
         assertContains(out, "takeRange(RangeInclusive(0x00C0u.toUShort(), 0x00D6u.toUShort(), false))")
         assertContains(out, "RangeInclusive(0x0100u.toUShort(), 0x017Eu.toUShort(), false)")

@@ -140,7 +140,7 @@ internal class IntrinsicCallContext(
             "Acquire" -> "2"
             "AcqRel" -> "3"
             "SeqCst" -> "4"
-            else -> "(${emitter.renderExpr(expr, indent, selfTypeName)}).ordinal"
+            else -> "(${emitter.renderExpr(expr, indent, selfTypeName)}).value"
         }
     }
 }

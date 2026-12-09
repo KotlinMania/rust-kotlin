@@ -3650,6 +3650,9 @@ internal fun KotlinJ2KEmitter.isGenericUnitEnumVariant(variantType: String): Boo
 internal fun KotlinJ2KEmitter.starProjectedVariantIsType(variantType: String): String {
     val parsed = variantType.asKotlinRenderedType() ?: return variantType
     if (parsed.hasTypeArgs) return variantType
+    if (parsed.headPath in setOf("Cow.Borrowed", "Cow.Owned")) {
+        return "${parsed.headPath}<*, *>"
+    }
     return parsed.headPath
 }
 

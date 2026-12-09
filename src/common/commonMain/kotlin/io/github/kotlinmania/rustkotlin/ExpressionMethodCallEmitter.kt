@@ -5552,7 +5552,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                             "err",
                                         )
                                 ) ||
-                                (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method))
+                                (manuallyDropped && emitter.hasSourceProviderInstanceMethod(hopTy, method)) ||
+                                emitter.headerContext.externalCrateFnReturnTypes.containsKey("$targetSimple.$method") ||
+                                (
+                                    targetSimple.startsWith("Atomic") &&
+                                        method in setOf("load", "store", "swap", "compareExchange", "compareExchangeWeak", "fetchAdd", "fetchSub", "fetchAnd", "fetchOr", "fetchXor", "fetchUpdate", "intoInner", "getMut")
+                                )
                         val implTraitsToCheck = linkedSetOf<Pair<String, Path?>>()
                         for (implItem in sameFileNestedItems(emitter.file.items).filterIsInstance<Item.Impl>()) {
                             if (!itemHasDocOnlyCfg(implItem) &&
