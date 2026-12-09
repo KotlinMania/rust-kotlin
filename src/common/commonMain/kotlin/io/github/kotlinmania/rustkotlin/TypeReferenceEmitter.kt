@@ -3395,7 +3395,14 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
             }
         }
     val referencesGeneric = activeTypeParamNames.any { it in referencedIds }
-    if (referencesGeneric || inSignatureInspectionDefScope) {
+    val hasUnboundSingleUpperParam =
+        referencedIds.any { id ->
+            id.length == 1 &&
+                id[0].isUpperCase() &&
+                id !in inspector.declaredTypeNames &&
+                id !in importedSimpleNameToPkg
+        }
+    if (referencesGeneric || hasUnboundSingleUpperParam || inSignatureInspectionDefScope) {
         return "(${inputTypes.joinToString(", ")}) -> $outType"
     }
     val shapeKey = "(${inputTypes.joinToString(", ")})->$outType"

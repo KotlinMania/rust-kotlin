@@ -1097,8 +1097,10 @@ private class MethodCallLoweringContext(
                             }
                         val sigPtrKind = methodParamPtrKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                         val sigSimpleTy = methodParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                        val unwrappedSomeArg = emitter.unwrapUnqualifiedOptionSomeArg(argExpr)
+                        val litCandidate = unwrappedSomeArg ?: argExpr
                         val isLiteralArg =
-                            emitter.unwrapParenOrGroupExpr(argExpr).let { u ->
+                            emitter.unwrapParenOrGroupExpr(litCandidate).let { u ->
                                 u is Expr.Lit || (u is Expr.Unary && u.op is UnOp.Neg && emitter.unwrapParenOrGroupExpr(u.expr) is Expr.Lit)
                             }
                         val canCoerceNumericArg = methodTypedInputs != null || isLiteralArg
@@ -1107,7 +1109,11 @@ private class MethodCallLoweringContext(
                                 emitter.currentExpectedNumericKind == null &&
                                 rawMethod !in setOf("from", "try_from", "into", "try_into", "eq", "ne", "cmp", "partial_cmp")
                             ) {
-                                sigSimpleTy?.let(emitter::resolveNumericKind)
+                                if (unwrappedSomeArg != null && sigSimpleTy?.endsWith("?") == true) {
+                                    emitter.resolveNumericKind(sigSimpleTy.removeSuffix("?").trim())
+                                } else {
+                                    sigSimpleTy?.let(emitter::resolveNumericKind)
+                                }
                             } else {
                                 null
                             }
@@ -2694,6 +2700,20 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
                 ctx.rawMethod == "rfold" && args.size == 2 -> return "${ctx.recvAtom}.toList().asReversed().fold(${args[0]}, ${args[1]})"
             }
         }
+        val isKotlinIterableRecv =
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+                (
+                    recvSeqHead == "Iterable" ||
+                        (
+                            recvSeqHead != null &&
+                                recvSeqHead in emitter.activeTypeParamNames &&
+                                emitter.currentTypeParamTraitBounds[recvSeqHead].orEmpty().any { it.startsWith("Iterable<") } &&
+                                emitter.currentTypeParamTraitBounds[recvSeqHead].orEmpty().none { it.startsWith("Iterator<") }
+                        )
+                )
+        if (isKotlinIterableRecv && noTypeArgs && ctx.rawMethod == "next" && args.isEmpty()) {
+            return "${ctx.recvAtom}.firstOrNull()"
+        }
         return ctx.tryRenderDeclarativeMethodRules(activeRules().postArgMethodRulesByName, preArg = false)
     }
 }
@@ -2906,7 +2926,9 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 fun resolveFromOwner(): String {
                     val targetHead = targetTy.headKotlinTypePath()
                     val targetPkg = targetHead.substringBeforeLast('.', "")
-                    return if ('.' in targetHead && emitter.importedSimpleNameToPkg[targetSimple] != targetPkg) {
+                    return if ('.' in targetHead &&
+                        (targetSimple in emitter.inspector.declaredTypeNames || emitter.importedSimpleNameToPkg[targetSimple] != targetPkg)
+                    ) {
                         targetHead
                     } else {
                         targetSimple

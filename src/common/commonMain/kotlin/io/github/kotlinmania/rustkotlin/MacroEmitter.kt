@@ -2355,7 +2355,9 @@ private class ExprPathResolutionEmitter(
             val ownerRaw = filtered[ownerIdx].ident.toString().removePrefix("r#")
             if (ownerRaw != "Self" && ownerRaw !in PRIMITIVE_TYPE_NAMES) {
                 val ownerKt = rustTypeIdentToKotlin(ownerRaw)
-                if (ownerKt in inspector.typeAliasTargets || ownerKt in headerContext.crateTypeAliasTargetOwners) {
+                if (ownerKt in inspector.typeAliasTargets ||
+                    (ownerKt !in inspector.declaredTypeNames && ownerKt in headerContext.crateTypeAliasTargetOwners)
+                ) {
                     val resolvedOwner = emitter.resolveTypeAliasOwnerName(ownerKt)
                     if (resolvedOwner != ownerKt &&
                         (

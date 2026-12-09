@@ -2844,6 +2844,50 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     else -> "ArrayList<$resolvedElem>(${rhs.removePrefix("ArrayList(")}"
                 }
         }
+    } else if (typeAnnotation == null &&
+        unwrappedPat is Pat.Tuple &&
+        unwrappedInitExpr is Expr.Tuple &&
+        unwrappedPat.elems.size == unwrappedInitExpr.elems.size &&
+        unwrappedPat.elems.size in 2..3 &&
+        rhs.contains("Vec.new()")
+    ) {
+        val ctorPrefix =
+            when {
+                rhs.startsWith("Pair(") && rhs.endsWith(")") -> "Pair"
+                rhs.startsWith("kotlin.Pair(") && rhs.endsWith(")") -> "kotlin.Pair"
+                rhs.startsWith("Triple(") && rhs.endsWith(")") -> "Triple"
+                rhs.startsWith("kotlin.Triple(") && rhs.endsWith(")") -> "kotlin.Triple"
+                else -> null
+            }
+        if (ctorPrefix != null) {
+            val innerParts = KotlinTokenWalker.splitTopLevelCommaList(rhs.removePrefix("$ctorPrefix(").dropLast(1))
+            val patElems = unwrappedPat.elems.toList()
+            if (innerParts.size == patElems.size) {
+                var changed = false
+                val updatedParts =
+                    innerParts.mapIndexed { idx, part ->
+                        if (part.trim() == "Vec.new()") {
+                            val elemTy = EmptyListLocalElemTypeInferrer(this, patElems[idx], selfTypeName).infer(remainingStmts)
+                            if (elemTy != null) {
+                                val resolvedElem = registerInferredListElemImportIfNeeded(elemTy)
+                                changed = true
+                                extractRawParamIdent(patElems[idx])?.let { rawElem ->
+                                    val ktElem = scopeBuilder.resolveLocalKotlinName(rawElem) ?: rustValueIdentToKotlin(rawElem)
+                                    currentTypedLocals = currentTypedLocals + (ktElem to "Vec<$resolvedElem, Global>")
+                                }
+                                "Vec.new<$resolvedElem>()"
+                            } else {
+                                part
+                            }
+                        } else {
+                            part
+                        }
+                    }
+                if (changed) {
+                    rhs = "$ctorPrefix(${updatedParts.joinToString(", ")})"
+                }
+            }
+        }
     } else if (typeAnnotation == null && !patText.startsWith("(")) {
         val unwrappedRet =
             currentEnclosingReturnRenderedType?.let { ret ->

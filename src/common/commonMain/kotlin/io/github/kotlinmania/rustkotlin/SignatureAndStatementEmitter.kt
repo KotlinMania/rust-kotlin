@@ -6323,6 +6323,17 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             existingWhereClause = baseWhereClause,
             ownerByLiftedName = liftedAssocSpec.ownerByLiftedName,
         )
+    if (extraAssocWhereClauses.isNotEmpty()) {
+        val mergedBounds = currentTypeParamTraitBounds.mapValues { it.value.toMutableSet() }.toMutableMap()
+        for (clause in extraAssocWhereClauses) {
+            val lhsTp = clause.substringBefore(':').trim()
+            val rhsBound = clause.substringAfter(':', "").trim()
+            if (lhsTp.isNotEmpty() && rhsBound.isNotEmpty()) {
+                mergedBounds.getOrPut(lhsTp) { linkedSetOf() }.add(rhsBound)
+            }
+        }
+        currentTypeParamTraitBounds = mergedBounds
+    }
     val extraWhereSynthesizedParams =
         extraAssocWhereClauses
             .flatMap { clause ->
@@ -6861,7 +6872,25 @@ private fun KotlinJ2KEmitter.appendDestructuredParamLines(
                     appendDestructuredParamLines(elems[0], paramKt, innerIndent, selfTypeName, block, out, elemSynTys?.firstOrNull())
                 elems.size > 3 ->
                     appendLargeTupleIndexedBindings(elems, paramKt, elemSynTys, innerIndent, selfTypeName, block, out)
-                else -> appendRenderedPatternFallback(unwrapped)
+                else -> {
+                    appendRenderedPatternFallback(unwrapped)
+                    if (elemSynTys != null && elemSynTys.size == elems.size) {
+                        for ((idx, elemPat) in elems.withIndex()) {
+                            val rawElem = extractRawParamIdent(elemPat) ?: continue
+                            if (rawElem == "_") continue
+                            val ktElem = scopeBuilder.resolveLocalKotlinName(rawElem) ?: rustValueIdentToKotlin(rawElem)
+                            val synTy = elemSynTys[idx]
+                            val renderedTy = renderType(synTy, selfTypeName).trim()
+                            if (renderedTy.isNotEmpty()) {
+                                currentTypedLocals = currentTypedLocals + (ktElem to renderedTy)
+                                if (renderedTy.endsWith("?")) {
+                                    currentNullableLocals = currentNullableLocals + ktElem
+                                }
+                            }
+                            currentSourceParameterTypes = currentSourceParameterTypes + (ktElem to synTy)
+                        }
+                    }
+                }
             }
         }
         is Pat.Struct -> {

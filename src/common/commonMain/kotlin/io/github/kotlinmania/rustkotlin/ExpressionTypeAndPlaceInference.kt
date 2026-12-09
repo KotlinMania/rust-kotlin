@@ -788,10 +788,12 @@ private class ExprTypeInferenceEngine(
             is Expr.Call -> inferCallType(expr)
             is Expr.MethodCall -> inferMethodCallType(expr)
             is Expr.Macro ->
-                if (expr.mac.path.lastCleanIdent() == "format" && "format" !in emitter.macroDefs) {
-                    emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
-                } else {
-                    null
+                when {
+                    expr.mac.path.lastCleanIdent() == "format" && "format" !in emitter.macroDefs ->
+                        emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
+                    expr.mac.path.lastCleanIdent() == "format_args" && "format_args" !in emitter.macroDefs ->
+                        "String"
+                    else -> null
                 }
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
@@ -3207,7 +3209,13 @@ private class ExprTypeInferenceEngine(
                                             ?.trim()
                                             ?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }
                                     rawMethod == "lock" && effHead == "Mutex" && effSingleArg != null ->
-                                        "MutexGuard<$effSingleArg>"
+                                        if (emitter.importedSimpleNameToPkg["Mutex"]?.contains(".std.sync.") == true ||
+                                            emitter.headerContext.packageName?.contains(".std.") == true
+                                        ) {
+                                            "${emitter.sourceResultName()}<MutexGuard<$effSingleArg>, PoisonError<MutexGuard<$effSingleArg>>>"
+                                        } else {
+                                            "MutexGuard<$effSingleArg>"
+                                        }
                                     rawMethod == "lock" && effHead == "ReentrantLock" && effSingleArg != null ->
                                         "ReentrantLockGuard<$effSingleArg>"
                                     rawMethod in setOf("read", "try_read") && effHead == "RwLock" && effSingleArg != null ->
@@ -4292,6 +4300,7 @@ internal fun KotlinJ2KEmitter.resolveTypeAliasOwnerName(ownerKt: String): String
             if (next == cur) break
             cur = next
         } else {
+            if (cur in inspector.declaredTypeNames) break
             val crateTarget = headerContext.crateTypeAliasTargetOwners[cur] ?: break
             if (crateTarget == cur) break
             cur = crateTarget
@@ -5384,6 +5393,15 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         !trimmedExpr.endsWith(".asCStr()")
     ) {
         return "${atomicRecvExpr(sourceExpr, renderedExpr)}.deref()"
+    }
+    if (cleanExpected.simpleKotlinTypeName() == "Arguments" &&
+        curTy == "String" &&
+        "Arguments" !in inspector.declaredTypeNames &&
+        !trimmedExpr.startsWith("Arguments.fromStr(")
+    ) {
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.fmt.Arguments")
+        return "Arguments.fromStr($renderedExpr)"
     }
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
     val cleanCurTy = curTy.removePrefix("kotlin.").trim()

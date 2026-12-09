@@ -577,7 +577,7 @@ private class DispatcherTypeSources(
                 val superTraits = linkedSetOf<String>()
                 for (impl in owners) {
                     val traitLast = impl.traitPath?.path?.lastCleanIdent() ?: continue
-                    if (traitLast == "Read" || traitLast == "Write") {
+                    if (traitLast == "Read" || traitLast == "Write" || traitLast == "Error") {
                         superTraits += traitLast
                     }
                 }
@@ -597,6 +597,7 @@ private class DispatcherTypeSources(
                                             setOf("next", "size_hint", "advance_by", "try_fold", "next_chunk", "next_back", "advance_back_by", "len") -> true
                                         commonTraitImpl == "Default" && fnName == "default" -> true
                                         commonTraitImpl == "From" && fnName == "from" -> true
+                                        commonTraitImpl == "Display" && fnName == "fmt" -> true
                                         else -> continue
                                     }
                                 val method = member.copy(sig = signatureImports.qualify(member.sig, shadowed, qualifyImportedTypes = true))
@@ -712,8 +713,10 @@ private fun Item.Impl.usesStdlibDispatcherCommonTrait(activeItems: List<Item>): 
         when (last) {
             "Default" -> "default"
             "From" -> "convert"
+            "Display" -> "fmt"
             else -> return null
         }
+    if (trait.size >= 2 && trait[trait.size - 2] == expectedMod) return last
     if (trait.size == 3 && (trait[0] == "core" || trait[0] == "std") && trait[1] == expectedMod) return last
     if (trait.size != 1 || activeItems.filterIsInstance<Item.Trait>().any { it.ident.cleanIdent() == last }) return null
     val imported =
@@ -846,10 +849,21 @@ private data class DispatcherMemberKey(
 
 private fun normalizeDispatcherTypeKeyText(raw: String, declaredOwner: String?): String {
     var normalized = raw.replace(Regex("""\b(?:crate|self|super)\s*::\s*"""), "")
+    normalized = normalized.replace(Regex("""'\s*[A-Za-z_][A-Za-z0-9_]*\s*"""), "")
+    normalized = normalized.replace(Regex("""\s+"""), " ").trim()
     if (!declaredOwner.isNullOrEmpty()) {
         normalized = normalized.replace(Regex("""\b${Regex.escape(declaredOwner)}\b"""), "Self")
     }
     return normalized
+}
+
+private fun normalizeDispatcherGenericsKeyText(generics: Generics): String {
+    val nonLifetime =
+        generics.params
+            .toList()
+            .filter { it is GenericParam.TypeParam || it is GenericParam.ConstParam }
+    if (nonLifetime.isEmpty()) return ""
+    return nonLifetime.joinToString(", ", "<", ">") { it.toTokenStream().toString().trim() }
 }
 
 private fun CfgDispatcherMember.key(): DispatcherMemberKey =
@@ -872,11 +886,8 @@ private fun CfgDispatcherMember.key(): DispatcherMemberKey =
                 ?.toTokenStream()
                 ?.toString()
                 ?.let { normalizeDispatcherTypeKeyText(it, declaredOwner) },
-        generics =
-            method.sig.generics
-                .toTokenStream()
-                .toString(),
-        implGenerics = implGenerics.toTokenStream().toString(),
+        generics = normalizeDispatcherGenericsKeyText(method.sig.generics),
+        implGenerics = normalizeDispatcherGenericsKeyText(implGenerics),
         isPublic = isPublic,
     )
 
@@ -1083,6 +1094,7 @@ private fun KotlinJ2KEmitter.renderDispatcherExpectClass(name: String, api: CfgD
             when (trait) {
                 "Read" -> "${bindOrQualifyResolvedCrossSymbol("$allocNs.io.read.Read")}<$name>"
                 "Write" -> "${bindOrQualifyResolvedCrossSymbol("$coreNs.io.write.Write")}<$name>"
+                "Error" -> bindOrQualifyResolvedCrossSymbol("$coreNs.error.Error")
                 else -> null
             }
         }

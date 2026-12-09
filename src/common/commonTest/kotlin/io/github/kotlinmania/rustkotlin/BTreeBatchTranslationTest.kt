@@ -11214,4 +11214,228 @@ class BTreeBatchTranslationTest {
         assertContains(stdioCommon, "public fun default(): FileTimes")
         assertContains(stdioCommon, "public fun from(arg0: Int): Stdio")
     }
+
+    @Test
+    fun wave64StateShadowLogArgsTupleParamsUfcsIterableAndDispatcherLifetimes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. Same-file `enum State` must NOT be replaced by cross-module `type State = u32` (`UInt.StartDir`),
+        //    generic `fn() -> T` must NOT synthesize non-generic `FnCallback`,
+        //    `std::sync::Mutex::lock().unwrap_or_else(...)` must NOT inject `.deref()`,
+        //    `format_args!` + `.line(Some(30))` must coerce `Arguments.fromStr(...)` and `30u`,
+        //    destructured tuple param `(handle, io)` must type `io.stdin?.let(...)`,
+        //    and destructured tuple `(Vec::new(), Vec::new())` must infer `Vec.new<UByte>()`.
+        val multiFiles =
+            listOf(
+                "sys/other.rs" to "pub type State = u32;",
+                "sys/process.rs" to
+                    """
+                    pub struct ExitStatus;
+                    pub struct ExitStatusError;
+                    impl From<ExitStatusError> for ExitStatus {
+                        fn from(_: ExitStatusError) -> Self { ExitStatus }
+                    }
+                    """.trimIndent(),
+                "sample.rs" to
+                    """
+                    use crate::sys::process as imp;
+                    use core::fmt::Arguments;
+                    use std::sync::poison::mutex::Mutex;
+
+                    #[derive(Copy, Clone, PartialEq, PartialOrd)]
+                    enum State {
+                        Prefix = 0,
+                        StartDir = 1,
+                        Body = 2,
+                        Done = 3,
+                    }
+
+                    pub fn check_state(front: State) -> bool {
+                        front <= State::StartDir || front == State::Body
+                    }
+
+                    pub fn print_to<T>(global_s: fn() -> T) -> T {
+                        global_s()
+                    }
+
+                    pub struct StdinHolder {
+                        inner: Mutex<i32>,
+                    }
+
+                    impl StdinHolder {
+                        pub fn lock_val(&self) -> i32 {
+                            *self.inner.lock().unwrap_or_else(|e| e.into_inner())
+                        }
+                    }
+
+                    pub struct RecordBuilder;
+                    impl RecordBuilder {
+                        pub fn new() -> Self { RecordBuilder }
+                        pub fn args(&mut self, _args: Arguments<'_>) -> &mut Self { self }
+                        pub fn line(&mut self, _line: Option<u32>) -> &mut Self { self }
+                    }
+
+                    pub fn test_log_builder() {
+                        let fmt_args = format_args!("hello");
+                        let mut b = RecordBuilder::new();
+                        b.args(fmt_args).line(Some(30));
+                    }
+
+                    pub struct Pipe;
+                    pub struct StdioPipes {
+                        pub stdin: Option<Pipe>,
+                    }
+                    pub struct Child {
+                        pub handle: i32,
+                        pub stdin: Option<i32>,
+                    }
+                    impl Child {
+                        pub fn from_inner((handle, io): (i32, StdioPipes)) -> Child {
+                            Child {
+                                handle,
+                                stdin: io.stdin.map(|_| 1),
+                            }
+                        }
+                    }
+
+                    pub fn read_to_end_buf(buf: &mut Vec<u8>) {}
+                    pub fn capture_pair() -> (Vec<u8>, Vec<u8>) {
+                        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                        read_to_end_buf(&mut stdout);
+                        read_to_end_buf(&mut stderr);
+                        (stdout, stderr)
+                    }
+
+                    pub struct ExitStatus(imp::ExitStatus);
+                    pub struct ExitStatusError(imp::ExitStatusError);
+                    impl From<ExitStatusError> for ExitStatus {
+                        fn from(error: ExitStatusError) -> Self {
+                            Self(error.0.into())
+                        }
+                    }
+
+                    pub trait ToSocketAddrs {
+                        type Iter: Iterator<Item = i32>;
+                        fn to_socket_addrs(&self) -> Result<Self::Iter, i32>;
+                    }
+
+                    pub fn send_first<A: ToSocketAddrs>(addr: A) -> Result<Option<i32>, i32> {
+                        Ok(addr.to_socket_addrs()?.next())
+                    }
+                    """.trimIndent(),
+            )
+        val multiMeta = buildCrateRawAbiMetadataFromSources(multiFiles, splitModuleRoots = true)
+        val sampleKt =
+            renderSingleKotlinFile(
+                multiFiles[2].second,
+                FileHeaderContext(
+                    packageName = "$stdNs.sample",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(multiMeta),
+            ).text
+        assertContains(sampleKt, "State.StartDir")
+        assertContains(sampleKt, "State.Body")
+        assertFalse("UInt.StartDir" in sampleKt, sampleKt)
+        assertFalse("fun interface FnCallback" in sampleKt, sampleKt)
+        assertFalse(".lock().deref()" in sampleKt, sampleKt)
+        assertContains(sampleKt, ".args(Arguments.fromStr(fmtArgs))")
+        assertContains(sampleKt, ".line(30u)")
+        assertContains(sampleKt, "io.stdin?.let(")
+        assertFalse("io.stdin.map(" in sampleKt, sampleKt)
+        assertContains(sampleKt, "Pair(Vec.new<UByte>(), Vec.new<UByte>())")
+        assertContains(sampleKt, "$stdNs.sys.process.ExitStatus.from(error.value)")
+        assertContains(sampleKt, ".firstOrNull()")
+
+        // 2. CfgModuleDispatcher: lifetime-normalized `impl<'a> Iterator for SplitPaths<'a>` vs `impl Iterator for SplitPaths<'_>`
+        //    plus `impl Error for JoinPathsError` and `impl fmt::Display for JoinPathsError`.
+        val pathsModSource =
+            """
+            cfg_select! {
+                target_family = "unix" => {
+                    mod unix;
+                    use unix as imp;
+                }
+                target_os = "windows" => {
+                    mod windows;
+                    use windows as imp;
+                }
+                _ => {
+                    mod unsupported;
+                    use unsupported as imp;
+                }
+            }
+            pub use imp::{JoinPathsError, SplitPaths};
+            """.trimIndent()
+        val pathsUnix =
+            """
+            use core::fmt;
+            pub struct SplitPaths<'a> { _p: &'a str }
+            impl<'a> Iterator for SplitPaths<'a> {
+                type Item = &'a str;
+                fn next(&mut self) -> Option<&'a str> { None }
+                fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(0)) }
+            }
+            pub struct JoinPathsError;
+            impl fmt::Display for JoinPathsError {
+                fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }
+            }
+            impl crate::error::Error for JoinPathsError {}
+            """.trimIndent()
+        val pathsUnsupported =
+            """
+            use core::fmt;
+            pub struct SplitPaths<'a> { _p: &'a str }
+            impl Iterator for SplitPaths<'_> {
+                type Item = &str;
+                fn next(&mut self) -> Option<&str> { None }
+                fn size_hint(&self) -> (usize, Option<usize>) { (0, Some(0)) }
+            }
+            pub struct JoinPathsError;
+            impl fmt::Display for JoinPathsError {
+                fn fmt(&self, _f: &mut fmt::Formatter<'_>) -> fmt::Result { Ok(()) }
+            }
+            impl crate::error::Error for JoinPathsError {}
+            """.trimIndent()
+        val pathsSources =
+            mapOf(
+                "sys/paths/mod.rs" to pathsModSource,
+                "sys/paths/unix.rs" to pathsUnix,
+                "sys/paths/windows.rs" to pathsUnix,
+                "sys/paths/unsupported.rs" to pathsUnsupported,
+            )
+        val pathsDispatcher =
+            requireNotNull(
+                findCfgModuleDispatcher(
+                    file = recognizeRust(pathsModSource).file,
+                    moduleRelativePath = "sys/paths/mod.rs",
+                    readModuleSource = pathsSources::get,
+                ),
+            )
+        val pathsCommon =
+            translateModuleRootIntoFocusedChunks(
+                source = pathsModSource,
+                modulePascalName = "Paths",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.paths",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Common(pathsDispatcher),
+            ).joinToString("\n") { it.text }
+        assertContains(pathsCommon, "public expect class JoinPathsError : Error")
+        assertContains(pathsCommon, "public fun fmt(")
+        assertContains(pathsCommon, "public expect class SplitPaths {")
+        assertContains(pathsCommon, "public fun next(): String?")
+        assertContains(pathsCommon, "public fun sizeHint(): Pair<Int, Int?>")
+    }
 }

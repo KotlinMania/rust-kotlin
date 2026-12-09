@@ -2183,6 +2183,22 @@ internal class CallLoweringContext(
                         .single()
                         .trim()
                         .takeIf { it.isNotEmpty() && it != "*" }
+                } else if (rawArgs.size == 1 && lastCallSeg != null) {
+                    val ownerName =
+                        if (lastCallSeg == "Self") {
+                            selfTypeName?.headKotlinTypePath()
+                        } else {
+                            rustTypeIdentToKotlin(lastCallSeg)
+                        }
+                    if (ownerName != null && emitter.inspector.tupleStructArityByType[ownerName] == 1) {
+                        emitter.inspector.structFieldSynTypesByType[ownerName]
+                            ?.values
+                            ?.singleOrNull()
+                            ?.let { fSyn -> emitter.renderType(fSyn, selfTypeName).trim() }
+                            ?.takeIf { it.isNotEmpty() && it != "*" }
+                    } else {
+                        null
+                    }
                 } else {
                     null
                 }
@@ -2456,6 +2472,22 @@ internal class CallLoweringContext(
                 rawCallSegs.takeLast(2) == listOf("CString", "from_vec_unchecked")
         if (argInferredTy == "StringBuilder" && expectsStringFromBuilder && !finalCoerced.endsWith(".toString()")) {
             return "$finalCoerced.toString()"
+        }
+        if (finalCoerced.endsWith(".iterator()") &&
+            !emitter.hasCrateDeclaredTrait("Iterator") &&
+            (
+                derefTargetTy?.startsWith("Iterable<") == true ||
+                    requiredTrait?.traitPath?.lastKotlinTypeName() == "Iterator"
+            )
+        ) {
+            val baseIterExpr = finalCoerced.removeSuffix(".iterator()")
+            val srcIntoIter =
+                (emitter.unwrapParenOrGroupExpr(argExpr) as? Expr.MethodCall)?.takeIf {
+                    it.args.isEmpty() && it.method.cleanIdent() == "into_iter"
+                }
+            if (srcIntoIter != null && baseIterExpr in emitter.currentIterableLocals) {
+                return baseIterExpr
+            }
         }
         if (derefTargetTy?.startsWith("MutableList<") == true &&
             !finalCoerced.endsWith(".toMutableList()") &&
@@ -4756,6 +4788,13 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                 ownerKeys.any { ctx.rawArgs.size in emitter.headerContext.crateCompanionFnArities[it].orEmpty() }
             }
         if (hasCompanionArity) return null
+        val isExternalExtensionReceiverMethod =
+            "$ownerKt.$methodKt" in emitter.headerContext.externalCompanionExtensionPackages &&
+                ctx.nonUnitArgs.isNotEmpty() &&
+                emitter
+                    .inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)
+                    ?.headKotlinTypePath()
+                    ?.simpleKotlinTypeName() == ownerKt
         val isKnownInstanceMethod =
             methodKt in emitter.inspector.instanceMethodsByType[ownerKt].orEmpty() ||
                 hasSameFileImplReceiverMethod ||
@@ -4764,7 +4803,8 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                     ?.first
                     ?.sig
                     ?.hasSelfReceiver() == true ||
-                emitter.hasCrossFileDirectReceiverMethod(ownerKt, methodKt, methodRaw)
+                emitter.hasCrossFileDirectReceiverMethod(ownerKt, methodKt, methodRaw) ||
+                isExternalExtensionReceiverMethod
         if (!isKnownInstanceMethod) return null
         val restExprs = ctx.nonUnitArgs.drop(1)
         val argList =
@@ -4780,9 +4820,19 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
             }
         }
         val externalTraitPkg =
-            emitter.headerContext.externalCrateSymbolPackages.values
-                .firstNotNullOfOrNull { symMap -> symMap[ownerKt]?.singleOrNull() }
-        if (externalTraitPkg != null && externalTraitPkg != emitter.headerContext.packageName) {
+            emitter.headerContext.externalCompanionExtensionPackages["$ownerKt.$methodKt"]?.firstOrNull()
+                ?: emitter.headerContext.externalCrateSymbolPackages.values
+                    .firstNotNullOfOrNull { symMap -> symMap[ownerKt]?.singleOrNull() }
+        val isExternalMemberNotTopLevelExt =
+            "$ownerKt.$methodKt" !in emitter.headerContext.externalCompanionExtensionPackages &&
+                (
+                    "$ownerKt.$methodKt" in emitter.headerContext.externalCrateFnReturnTypes ||
+                        emitter.headerContext.externalCrateFnReturnTypes.keys
+                            .any { it.endsWith(".$ownerKt.$methodKt") }
+                ) &&
+                emitter.headerContext.externalCrateSymbolPackages.values
+                    .none { externalTraitPkg in it[methodKt].orEmpty() }
+        if (externalTraitPkg != null && !isExternalMemberNotTopLevelExt && externalTraitPkg != emitter.headerContext.packageName) {
             val fqExtMethod = "$externalTraitPkg.$methodKt"
             CoreIntrinsicLowering.registerCoreImport(emitter, fqExtMethod)
             emitter.overloadableExtensionImports += "import $fqExtMethod"
