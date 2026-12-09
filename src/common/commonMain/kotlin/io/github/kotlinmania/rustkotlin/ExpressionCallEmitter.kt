@@ -2343,10 +2343,57 @@ internal class CallLoweringContext(
                         it.simpleKotlinTypeName().firstOrNull()?.isUpperCase() == true &&
                         it.simpleKotlinTypeName() != "Self"
                 } ?: selfTypeName
+        val localFnParamFallback =
+            if ('.' !in calleeBase) {
+                emitter.currentTypedLocals[calleeBase]
+                    ?.trim()
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.let { fnTy ->
+                        val unwrapped =
+                            if (fnTy.startsWith("((") && fnTy.endsWith(")")) {
+                                fnTy.substring(1, fnTy.length - 1).trim()
+                            } else {
+                                fnTy
+                            }
+                        if (unwrapped.startsWith("(")) {
+                            var depth = 0
+                            var closeIdx = -1
+                            for (i in unwrapped.indices) {
+                                when (unwrapped[i]) {
+                                    '(', '<' -> depth++
+                                    ')', '>' -> {
+                                        depth--
+                                        if (depth == 0 && unwrapped[i] == ')') {
+                                            closeIdx = i
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if (closeIdx > 0 && unwrapped.substring(closeIdx + 1).trimStart().startsWith("->")) {
+                                val paramList = unwrapped.substring(1, closeIdx).trim()
+                                if (paramList.isEmpty()) {
+                                    emptyList()
+                                } else {
+                                    KotlinTokenWalker.splitTopLevelCommaList(paramList).map { it.trim() }
+                                }
+                            } else {
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                    }?.getOrNull(argIdx)
+                    ?.takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
         val rawDerefTargetTy =
             paramSynTy?.let { emitter.renderType(it, calleeOwnerSelf).trim() }
                 ?: expectedParamSimpleType
                 ?: stdlibCollectionParamFallback
+                ?: localFnParamFallback
         val explicitCallTypeArgs =
             (
                 (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)

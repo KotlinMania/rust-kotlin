@@ -723,9 +723,13 @@ private inline fun KotlinJ2KEmitter.withExpectedTargetIfUnconstrained(
     render: () -> String,
 ): String {
     if (otherRenderedType == null) return render()
-    val core = unwrapParenOrGroupExpr(expr)
+    val core =
+        unwrapParenOrGroupExpr(expr).let {
+            if (it is Expr.Reference) unwrapParenOrGroupExpr(it.expr) else it
+        }
     if (core !is Expr.Array &&
         core !is Expr.Repeat &&
+        !(core is Expr.MethodCall && core.method.cleanIdent() == "parse" && core.args.isEmpty()) &&
         !isSourceResultConstructor(core) &&
         unwrapUnqualifiedOptionSomeArg(core) == null &&
         !isStdlibOptionNoneExpr(core, inspector.hasLocalNoneVariant)
@@ -1071,6 +1075,84 @@ internal fun KotlinJ2KEmitter.inferTaggedOptionSiblingElementType(
         }
     }
     return fallbackTagged
+}
+
+internal fun KotlinJ2KEmitter.inferUnifiedResultSiblingElementType(
+    elems: List<Expr>,
+    selfTypeName: String?,
+): String? {
+    if (elems.size < 2) return null
+    val invalidTypes = setOf("Any?", "Any", "Nothing", "Nothing?", "*")
+    fun unifyResultAcross(candidates: List<Expr>): String? {
+        var okTy: String? = null
+        var errTy: String? = null
+        var sawUnconstrainedResultCtor = false
+        for (raw in candidates) {
+            val u = unwrapParenOrGroupExpr(raw)
+            val ctorVariant =
+                (u as? Expr.Call)
+                    ?.takeIf { isSourceResultConstructor(it) && it.args.size == 1 }
+                    ?.let { call ->
+                        val leaf = (unwrapParenOrGroupExpr(call.func) as? Expr.Path)?.path?.lastCleanIdent()
+                        leaf to call.args.first()
+                    }
+            if (ctorVariant != null) {
+                sawUnconstrainedResultCtor = true
+                val (variant, argExpr) = ctorVariant
+                val argTy =
+                    argExpr
+                        ?.let { inferExprRenderedType(it, selfTypeName) }
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() && it !in invalidTypes }
+                if (variant == "Ok" && okTy == null && argTy != null) {
+                    okTy = argTy
+                } else if (variant == "Err" && errTy == null && argTy != null) {
+                    errTy = argTy
+                }
+            } else {
+                val inferred = inferExprRenderedType(u, selfTypeName)?.trim()
+                val resArgs = inferred?.let(::rustResultTypeArguments)
+                if (resArgs != null) {
+                    val (rOk, rErr) = resArgs
+                    if (okTy == null && rOk.trim() !in invalidTypes) okTy = rOk.trim()
+                    if (errTy == null && rErr.trim() !in invalidTypes) errTy = rErr.trim()
+                }
+            }
+        }
+        if (!sawUnconstrainedResultCtor || okTy == null || errTy == null) return null
+        return "${sourceResultName()}<$okTy, $errTy>"
+    }
+
+    unifyResultAcross(elems)?.let { return it }
+
+    val tuples = elems.map { unwrapParenOrGroupExpr(it) as? Expr.Tuple ?: return null }
+    val arity = tuples.first().elems.size
+    if (arity !in 2..3 || tuples.any { it.elems.size != arity }) return null
+    var unifiedAnySlot = false
+    val slotTypes =
+        (0 until arity).map { slotIdx ->
+            val slotExprs = tuples.map { it.elems.toList()[slotIdx] }
+            val unifiedRes = unifyResultAcross(slotExprs)
+            if (unifiedRes != null) {
+                unifiedAnySlot = true
+                unifiedRes
+            } else {
+                slotExprs.firstNotNullOfOrNull { e ->
+                    inferExprRenderedType(e, selfTypeName)?.trim()?.takeIf { it.isNotEmpty() && it !in invalidTypes }
+                } ?: return null
+            }
+        }
+    if (!unifiedAnySlot) return null
+    return when (arity) {
+        2 -> {
+            val pairCtor = if ("Pair" in inspector.declaredTypeNames) "kotlin.Pair" else "Pair"
+            "$pairCtor<${slotTypes[0]}, ${slotTypes[1]}>"
+        }
+        else -> {
+            val tripleCtor = if ("Triple" in inspector.declaredTypeNames) "kotlin.Triple" else "Triple"
+            "$tripleCtor<${slotTypes[0]}, ${slotTypes[1]}, ${slotTypes[2]}>"
+        }
+    }
 }
 
 internal fun KotlinJ2KEmitter.renderTaggedOptionTry(

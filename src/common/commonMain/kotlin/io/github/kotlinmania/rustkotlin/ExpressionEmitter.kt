@@ -159,6 +159,7 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     val elemParseTarget =
         (targetTy ?: effectiveContainerTy)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?: elems?.let { inferTaggedOptionSiblingElementType(it, selfTypeName) }
+            ?: elems?.let { inferUnifiedResultSiblingElementType(it, selfTypeName) }
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
@@ -1099,7 +1100,16 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
         val arity = ownerBase?.let { inspector.tupleStructArityByType[it] } ?: 1
         return tupleFieldPropertyName(index, arity)
     }
-    val baseRenderedType = inferExprRenderedType(baseExpr, selfTypeName)
+    val unwrappedBaseForTuple = unwrapParenOrGroupExpr(baseExpr)
+    val baseRenderedType =
+        inferExprRenderedType(baseExpr, selfTypeName)
+            ?: (unwrappedBaseForTuple as? Expr.MethodCall)
+                ?.takeIf { it.args.isEmpty() && it.turbofish == null && it.method.cleanIdent() == "into" }
+                ?.let { inferExprRenderedType(it.receiver, selfTypeName) }
+                ?.takeIf { ty ->
+                    val simple = ty.asKotlinRenderedType()?.simpleName
+                    simple != null && simple != "Pair" && simple != "Triple"
+                }
     val derefGuardInner =
         stdlibDerefGuardTargetType(baseRenderedType)?.takeIf { inner ->
             baseRenderedType?.asKotlinRenderedType()?.simpleName in setOf("DropGuard", "Box") &&

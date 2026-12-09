@@ -10891,4 +10891,327 @@ class BTreeBatchTranslationTest {
         assertContains(homonymKt, "public var extIter: IntoIter<Int, Int>")
         assertFalse("IntoIter<Int, Int, Global>" in homonymKt, homonymKt)
     }
+
+    @Test
+    fun wave63SliceDerefDispatcherFromStrAndImplKDocLowering() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. Byte-slice starts_with/ends_with, UnsafePinned<MaybeUninit<T>>, CString->CStr, Vec->List, *RefMut = rhs,
+        //    elided cfg.into().0, SocketAddr::V4, and merged impl+method KDoc.
+        val coreAndDerefKt =
+            renderSingleKotlinFile(
+                """
+                use core::cell::RefCell;
+                use core::mem::MaybeUninit;
+                use core::net::{SocketAddr, SocketAddrV4};
+                use core::pin::UnsafePinned;
+                use core::ffi::CStr;
+                use alloc::ffi::CString;
+
+                pub fn check_bytes(path: &[u8]) -> bool {
+                    path.starts_with(b"//") && path.ends_with(b"/")
+                }
+
+                pub struct COpaque<T> {
+                    inner: UnsafePinned<MaybeUninit<T>>,
+                }
+
+                impl<T> COpaque<T> {
+                    pub fn uninit() -> Self {
+                        Self { inner: UnsafePinned::new(MaybeUninit::uninit()) }
+                    }
+                    pub fn zeroed() -> Self {
+                        Self { inner: UnsafePinned::new(MaybeUninit::zeroed()) }
+                    }
+                }
+
+                pub fn with_cstr<F: FnOnce(&CStr) -> i32>(s: CString, f: F) -> i32 {
+                    f(&s)
+                }
+
+                pub struct Buf {
+                    inner: Vec<u8>,
+                }
+
+                impl Buf {
+                    pub fn as_bytes(&self) -> &[u8] {
+                        &self.inner
+                    }
+                }
+
+                pub fn overwrite_cell(cell: &RefCell<i32>, next: i32) {
+                    *cell.borrow_mut() = next;
+                }
+
+                pub struct Stdio(pub i32);
+
+                pub struct Command;
+
+                /// # Convenience
+                impl Command {
+                    /// Configure stdin.
+                    pub fn stdin<T: Into<Stdio>>(&mut self, cfg: T) -> i32 {
+                        cfg.into().0
+                    }
+                }
+
+                pub fn wrap_v4(v: SocketAddrV4) -> SocketAddr {
+                    SocketAddr::V4(v)
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "$stdNs.test",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(coreAndDerefKt, "startsWith(\"//\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(coreAndDerefKt, "endsWith(\"/\".encodeToByteArray().map { it.toUByte() })")
+        assertContains(coreAndDerefKt, "MaybeUninit.uninit(UnresolvedTypeLayout<T>())")
+        assertContains(coreAndDerefKt, "MaybeUninit.zeroed(UnresolvedTypeLayout<T>())")
+        assertContains(coreAndDerefKt, "f(s.deref())")
+        assertContains(coreAndDerefKt, "this.inner.asSlice()")
+        assertContains(coreAndDerefKt, "cell.borrowMut().value = next")
+        assertContains(coreAndDerefKt, "cfg.value")
+        assertFalse("cfg.first" in coreAndDerefKt, coreAndDerefKt)
+        assertContains(coreAndDerefKt, "SocketAddr.V4(v)")
+        assertFalse("SocketAddr.v4(" in coreAndDerefKt, coreAndDerefKt)
+        assertFalse("*/\n    /**" in coreAndDerefKt, coreAndDerefKt)
+        assertContains(coreAndDerefKt, "* # Convenience\n     *\n     * Configure stdin.")
+
+        // 2. Explicit `use crate::fs::create_dir` inside `Dir::create_dir` must qualify with `std.fs`, NOT `std.sys.fs.common`.
+        val shadowedFsFiles =
+            listOf(
+                "fs.rs" to "pub fn create_dir(p: i32) -> i32 { p }",
+                "sys/fs/common.rs" to
+                    """
+                    use crate::fs::create_dir;
+                    pub struct Dir;
+                    impl Dir {
+                        pub fn create_dir(&self, p: i32) -> i32 {
+                            create_dir(p)
+                        }
+                    }
+                    """.trimIndent(),
+            )
+        val shadowedFsMeta = buildCrateRawAbiMetadataFromSources(shadowedFsFiles, splitModuleRoots = true)
+        val shadowedFsKt =
+            renderSingleKotlinFile(
+                shadowedFsFiles[1].second,
+                FileHeaderContext(
+                    packageName = "$stdNs.sys.fs.common",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = stdNs,
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ).withCrateMetadata(shadowedFsMeta),
+            ).text
+        assertContains(shadowedFsKt, "$stdNs.fs.createDir(p)")
+        assertFalse("$stdNs.sys.fs.common.createDir(" in shadowedFsKt, shadowedFsKt)
+
+        // 3. Array of tuple (String, Result<LevelFilter, ParseLevelError>) sibling unification + `&s.parse()` -> `LevelFilter.fromStr(s)`.
+        val parseLogKt =
+            renderSingleKotlinFile(
+                """
+                #[derive(PartialEq)]
+                pub enum LevelFilter { Off, Error }
+                #[derive(PartialEq)]
+                pub struct ParseLevelError(());
+                impl core::str::FromStr for LevelFilter {
+                    type Err = ParseLevelError;
+                    fn from_str(s: &str) -> Result<LevelFilter, ParseLevelError> {
+                        if s == "off" { Ok(LevelFilter::Off) } else { Err(ParseLevelError(())) }
+                    }
+                }
+                pub fn verify_parse() {
+                    let tests = [
+                        ("off", Ok(LevelFilter::Off)),
+                        ("bad", Err(ParseLevelError(()))),
+                    ];
+                    for &(s, ref expected) in &tests {
+                        assert_eq!(expected, &s.parse());
+                    }
+                }
+                """.trimIndent(),
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.log",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.log",
+                    crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            ).text
+        assertContains(parseLogKt, "Result.Ok<LevelFilter, ParseLevelError>(LevelFilter.Off)")
+        assertContains(parseLogKt, "Result.Err<LevelFilter, ParseLevelError>(ParseLevelError(Unit))")
+        assertContains(parseLogKt, "LevelFilter.fromStr(s)")
+
+        // 4. CfgModuleDispatcher: inline `mod is_terminal { cfg_select! { ... } }` + platform-polymorphic `is_terminal`,
+        //    plus `#[derive(Default)]` and `impl From<T>` on dispatched `expect class`.
+        val ioModSource =
+            """
+            mod is_terminal {
+                cfg_select! {
+                    any(target_family = "unix", target_os = "wasi") => {
+                        mod isatty;
+                        pub use isatty::*;
+                    }
+                    target_os = "windows" => {
+                        mod windows;
+                        pub use windows::*;
+                    }
+                    _ => {
+                        mod unsupported;
+                        pub use unsupported::*;
+                    }
+                }
+            }
+            pub use is_terminal::is_terminal;
+            """.trimIndent()
+        val ioSources =
+            mapOf(
+                "sys/io/mod.rs" to ioModSource,
+                "sys/io/is_terminal/isatty.rs" to
+                    """
+                    use crate::os::fd::AsFd;
+                    pub fn is_terminal(fd: &impl AsFd) -> bool { true }
+                    """.trimIndent(),
+                "sys/io/is_terminal/windows.rs" to
+                    """
+                    use crate::os::windows::io::AsHandle;
+                    pub fn is_terminal(h: &impl AsHandle) -> bool { true }
+                    """.trimIndent(),
+                "sys/io/is_terminal/unsupported.rs" to
+                    """
+                    pub fn is_terminal<T>(_: &T) -> bool { false }
+                    """.trimIndent(),
+            )
+        val ioDispatcher =
+            requireNotNull(
+                findCfgModuleDispatcher(
+                    file = recognizeRust(ioModSource).file,
+                    moduleRelativePath = "sys/io/mod.rs",
+                    readModuleSource = ioSources::get,
+                ),
+            ) { "Expected inline mod is_terminal { cfg_select! } to produce a CfgModuleDispatcher" }
+        val ioCommon =
+            translateModuleRootIntoFocusedChunks(
+                source = ioModSource,
+                modulePascalName = "Io",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.io",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Common(ioDispatcher),
+            ).joinToString("\n") { it.text }
+        assertContains(ioCommon, "public expect fun isTerminal(arg0: Any): Boolean")
+        val posixTarget = ioDispatcher.targets.first { it.name == "Posix" }
+        val ioPosix =
+            translateModuleRootIntoFocusedChunks(
+                source = ioModSource,
+                modulePascalName = "Io",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.io",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        cfgTargetProfile = posixTarget.profile,
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Actual(ioDispatcher),
+            ).single().text
+        assertContains(ioPosix, "public actual fun isTerminal(arg0: Any): Boolean = if (arg0 is")
+        assertContains(ioPosix, "isterminal.isatty.isTerminal(arg0) else false")
+        val webTarget = ioDispatcher.targets.first { it.name == "Web" }
+        val ioWeb =
+            translateModuleRootIntoFocusedChunks(
+                source = ioModSource,
+                modulePascalName = "Io",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.io",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        cfgTargetProfile = webTarget.profile,
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Actual(ioDispatcher),
+            ).single().text
+        assertContains(ioWeb, "public actual fun isTerminal(arg0: Any): Boolean = $stdNs.sys.io.isterminal.unsupported.isTerminal(arg0)")
+
+        val stdioModSource =
+            """
+            cfg_select! {
+                target_family = "unix" => {
+                    mod unix;
+                    use unix as imp;
+                }
+                target_os = "windows" => {
+                    mod windows;
+                    use windows as imp;
+                }
+                _ => {
+                    mod unsupported;
+                    use unsupported as imp;
+                }
+            }
+            pub use imp::{FileTimes, Stdio};
+            """.trimIndent()
+        val backendBody =
+            """
+            #[derive(Default)]
+            pub struct FileTimes;
+            pub enum Stdio { Inherit }
+            impl From<i32> for Stdio {
+                fn from(_: i32) -> Stdio { Stdio::Inherit }
+            }
+            """.trimIndent()
+        val stdioSources =
+            mapOf(
+                "sys/process/mod.rs" to stdioModSource,
+                "sys/process/unix.rs" to backendBody,
+                "sys/process/windows.rs" to backendBody,
+                "sys/process/unsupported.rs" to backendBody,
+            )
+        val stdioDispatcher =
+            requireNotNull(
+                findCfgModuleDispatcher(
+                    file = recognizeRust(stdioModSource).file,
+                    moduleRelativePath = "sys/process/mod.rs",
+                    readModuleSource = stdioSources::get,
+                ),
+            )
+        val stdioCommon =
+            translateModuleRootIntoFocusedChunks(
+                source = stdioModSource,
+                modulePascalName = "Process",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.process",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Common(stdioDispatcher),
+            ).joinToString("\n") { it.text }
+        assertContains(stdioCommon, "public fun default(): FileTimes")
+        assertContains(stdioCommon, "public fun from(arg0: Int): Stdio")
+    }
 }

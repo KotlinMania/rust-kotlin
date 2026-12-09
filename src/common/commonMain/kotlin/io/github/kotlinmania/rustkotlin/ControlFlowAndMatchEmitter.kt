@@ -2788,6 +2788,27 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 } else {
                     currentNullableLocals - loopVar
                 }
+        } else if (iterElemTy != null && loopPat is Pat.Tuple && bindings.size in 2..3) {
+            val parsedElem = iterElemTy.removeSuffix("?").trim().asKotlinRenderedType()
+            val tupleSlotTypes =
+                parsedElem
+                    ?.takeIf {
+                        (bindings.size == 2 && it.simpleName == "Pair" && it.typeArgs.size == 2) ||
+                            (bindings.size == 3 && it.simpleName == "Triple" && it.typeArgs.size == 3)
+                    }?.typeArgs
+            if (tupleSlotTypes != null) {
+                val extraTyped = linkedMapOf<String, String>()
+                var nextNullable = currentNullableLocals
+                for ((idx, bVar) in bindings.withIndex()) {
+                    val slotTy = tupleSlotTypes[idx].trim()
+                    if (slotTy.isNotEmpty()) {
+                        extraTyped[bVar] = slotTy
+                        nextNullable = if (slotTy.endsWith("?")) nextNullable + bVar else nextNullable - bVar
+                    }
+                }
+                currentTypedLocals = currentTypedLocals + extraTyped
+                currentNullableLocals = nextNullable
+            }
         }
         val loopHeader =
             when {

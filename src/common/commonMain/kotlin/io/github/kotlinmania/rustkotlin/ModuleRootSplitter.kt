@@ -538,10 +538,10 @@ internal fun translateModuleRootIntoFocusedChunks(
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = sessionAllowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
         val module =
-            if (cfgModuleEmission is CfgModuleEmission.Common) {
-                recognized.file.copy(items = cfgModuleEmission.dispatcher.commonItems(recognized.file))
-            } else {
-                recognized.file
+            when (cfgModuleEmission) {
+                is CfgModuleEmission.Common -> recognized.file.copy(items = cfgModuleEmission.dispatcher.commonItems(recognized.file))
+                is CfgModuleEmission.Actual -> recognized.file.copy(items = cfgModuleEmission.dispatcher.actualItems(recognized.file))
+                null -> recognized.file
             }
         val macroExpansion = expandFileMacroRules(module, headerContext)
         val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)

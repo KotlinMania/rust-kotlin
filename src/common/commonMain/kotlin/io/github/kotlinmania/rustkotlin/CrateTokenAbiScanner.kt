@@ -348,15 +348,14 @@ internal class SignatureUseAliases(
 
     private fun pathFolder(shadowed: Set<String>, qualifyImportedTypes: Boolean): Fold =
         object : Fold() {
-            override fun foldTypePath(typePath: SynType.Path): SynType.Path {
-                val folded = super.foldTypePath(typePath)
-                if (folded.qself != null || folded.path.leadingColon != null) return folded
-                val segments = folded.path.segments.toList()
-                val first = segments.firstOrNull() ?: return folded
-                if (!qualifyImportedTypes && (segments.size < 2 || first.arguments !is PathArguments.None)) return folded
+            private fun qualifyPath(path: Path): Path {
+                if (path.leadingColon != null) return path
+                val segments = path.segments.toList()
+                val first = segments.firstOrNull() ?: return path
+                if (!qualifyImportedTypes && (segments.size < 2 || first.arguments !is PathArguments.None)) return path
                 val alias = first.cleanIdent()
-                if (alias in shadowed) return folded
-                val target = targets[alias] ?: return folded
+                if (alias in shadowed) return path
+                val target = targets[alias] ?: return path
                 val rootedSegments = PathSegmentList()
                 for ((index, segment) in target.withIndex()) {
                     val ident = segment.removePrefix("r#")
@@ -368,7 +367,22 @@ internal class SignatureUseAliases(
                 for (segment in segments.drop(1)) {
                     rootedSegments.push(segment) { PathSep.default() }
                 }
-                return folded.copy(path = Path(null, rootedSegments))
+                return Path(null, rootedSegments)
+            }
+
+            override fun foldTypePath(typePath: SynType.Path): SynType.Path {
+                val folded = super.foldTypePath(typePath)
+                if (folded.qself != null) return folded
+                return folded.copy(path = qualifyPath(folded.path))
+            }
+
+            override fun foldTypeParamBound(bound: TypeParamBound): TypeParamBound {
+                val folded = super.foldTypeParamBound(bound)
+                return if (folded is TypeParamBound.Trait) {
+                    folded.copy(path = qualifyPath(folded.path))
+                } else {
+                    folded
+                }
             }
         }
 }

@@ -179,6 +179,74 @@ private fun KotlinJ2KEmitter.tryRenderStringPrimitiveParse(
     }
 }
 
+private fun KotlinJ2KEmitter.tryRenderStringFromStrParse(
+    expr: Expr.MethodCall,
+    receiver: String,
+    targetTypeName: String?,
+    selfTypeName: String?,
+): String? {
+    val cleanTarget = targetTypeName?.removeSuffix("?")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val targetBase = cleanTarget.headKotlinTypePath().simpleKotlinTypeName()
+    if (targetBase.isEmpty() ||
+        targetBase in STR_PRIMITIVE_PARSE_METHODS ||
+        targetBase in activeTypeParamNames ||
+        targetBase in KOTLIN_STDLIB_SHADOWED_IMPORTS
+    ) {
+        return null
+    }
+    val parseRecvTy = (currentTypedLocals[receiver] ?: inferExprRenderedType(expr.receiver, selfTypeName))?.removeSuffix("?")?.trim()
+    val parseRecvBase = parseRecvTy?.substringAfterLast('.')?.trim()
+    if (parseRecvBase == "ParseStream" || parseRecvBase == "ParseBuffer") return null
+    val isStringLike =
+        parseRecvTy == "String" ||
+            parseRecvTy == "CharSequence" ||
+            isRenderedRustOwnedString(parseRecvTy) ||
+            refCellGuardPointeeType(parseRecvTy) == "String" ||
+            (parseRecvTy == null && inspector.instanceMethodsByType.values.none { "parse" in it } && "parse" !in inspector.declaredTopLevelFnRawNames)
+    if (!isStringLike) return null
+    val strTarget =
+        when {
+            isRenderedRustOwnedString(parseRecvTy) -> "${atomicRecvExpr(expr.receiver, receiver)}.asStr()"
+            refCellGuardPointeeType(parseRecvTy) == "String" -> "${atomicRecvExpr(expr.receiver, receiver)}.value"
+            else -> receiver
+        }
+    val hasCompanionFromStr =
+        "fromStr" in inspector.companionMethodsByType[targetBase].orEmpty() ||
+            headerContext.crateFnReturnTypes.keys.any { it == "$targetBase.fromStr" || it.endsWith(".$targetBase.fromStr") } ||
+            headerContext.crateCompanionFnArities.keys.any { it == "$targetBase.fromStr" || it.endsWith(".$targetBase.fromStr") } ||
+            headerContext.externalCrateFnReturnTypes.keys.any { it == "$targetBase.fromStr" || it.endsWith(".$targetBase.fromStr") }
+    if (hasCompanionFromStr) {
+        return "$cleanTarget.fromStr($strTarget)"
+    }
+    val companionExtKey = "$targetBase.fromStr"
+    val extPkg =
+        headerContext.externalCompanionExtensionPackages[companionExtKey]?.firstOrNull()
+            ?: headerContext.crateCompanionExtensionSubpackages[companionExtKey]?.firstOrNull()?.let { sub ->
+                currentNamespacePrefix()?.let { ns -> if (sub.isEmpty()) ns else "$ns.$sub" }
+            }
+    if (!extPkg.isNullOrEmpty()) {
+        registerCompanionExtensionImportIfNeeded(companionExtKey, overloadable = true)
+        return "$cleanTarget.fromStr($strTarget)"
+    }
+    val standaloneFnName = "fromStr$targetBase"
+    val standaloneCrateSub = headerContext.crateSymbolSubpackages[standaloneFnName]?.firstOrNull()
+    if (standaloneCrateSub != null) {
+        val ns = currentNamespacePrefix()
+        val fullPkg = if (ns != null) (if (standaloneCrateSub.isEmpty()) ns else "$ns.$standaloneCrateSub") else standaloneCrateSub
+        val callee = bindOrQualifyResolvedCrossSymbol(if (fullPkg.isEmpty()) standaloneFnName else "$fullPkg.$standaloneFnName")
+        return "$callee($strTarget)"
+    }
+    val standaloneExtPkg =
+        headerContext.externalCrateSymbolPackages.values.firstNotNullOfOrNull { symMap ->
+            symMap[standaloneFnName]?.firstOrNull()
+        }
+    if (standaloneExtPkg != null) {
+        val callee = bindOrQualifyResolvedCrossSymbol("$standaloneExtPkg.$standaloneFnName")
+        return "$callee($strTarget)"
+    }
+    return null
+}
+
 private fun KotlinJ2KEmitter.tryRenderStringAppendMethod(
     expr: Expr.MethodCall,
     receiver: String,
@@ -1177,15 +1245,14 @@ private class MethodCallLoweringContext(
                                 }
                             } else {
                                 val effectiveParseTarget =
-                                    concreteParseTarget
-                                        ?: if (cleanMethod in setOf("starts_with", "ends_with") &&
-                                            argIdx == 0 &&
-                                            localOrInferredRecvTy?.removeSuffix("?")?.trim() in setOf("List<UByte>", "MutableList<UByte>")
-                                        ) {
-                                            "List<UByte>"
-                                        } else {
-                                            null
-                                        }
+                                    if (cleanMethod in setOf("starts_with", "ends_with") &&
+                                        argIdx == 0 &&
+                                        localOrInferredRecvTy?.removeSuffix("?")?.trim() in setOf("List<UByte>", "MutableList<UByte>")
+                                    ) {
+                                        "List<UByte>"
+                                    } else {
+                                        concreteParseTarget
+                                    }
                                 val prevParseTarget = emitter.currentExpectedParseTargetType
                                 try {
                                     if (effectiveParseTarget != null) {
@@ -2148,6 +2215,7 @@ private object SynAndStringParseMethodRule : MethodLoweringRule() {
             val tfType = expr.firstTurbofishTypeArg() ?: return null
             val renderedTfTy = emitter.renderType(tfType, ctx.selfTypeName).trim()
             emitter.tryRenderStringPrimitiveParse(expr, receiver, renderedTfTy, ctx.selfTypeName)?.let { return it }
+            emitter.tryRenderStringFromStrParse(expr, receiver, renderedTfTy, ctx.selfTypeName)?.let { return it }
             if (renderedTfTy.endsWith("?")) {
                 return tryRenderOptionalSynParse(ctx, renderedTfTy)
             }
@@ -2165,6 +2233,7 @@ private object SynAndStringParseMethodRule : MethodLoweringRule() {
                     ?.removeSuffix("?")
                     ?.trim()
             emitter.tryRenderStringPrimitiveParse(expr, receiver, inferredPrimitiveTarget, ctx.selfTypeName)?.let { return it }
+            emitter.tryRenderStringFromStrParse(expr, receiver, inferredPrimitiveTarget, ctx.selfTypeName)?.let { return it }
             if (ctx.methodEntryParseTarget?.endsWith("?") == true) {
                 tryRenderOptionalSynParse(ctx, ctx.methodEntryParseTarget)?.let { return it }
             }
@@ -3456,7 +3525,13 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             val ktMethod = if (rawMethod == "ends_with") "endsWith" else "startsWith"
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
             CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.slice.$ktMethod")
-            return "${ctx.recvAtom}.$ktMethod(${args[0]})"
+            val arg0 =
+                if (recvSliceClean in setOf("List<UByte>", "MutableList<UByte>") && args[0].endsWith(".encodeToByteArray()")) {
+                    "${args[0]}.map { it.toUByte() }"
+                } else {
+                    args[0]
+                }
+            return "${ctx.recvAtom}.$ktMethod($arg0)"
         }
         if (rawMethod == "is" && args.isEmpty() && ctx.expr.turbofish != null &&
             "Any" !in emitter.inspector.declaredTraitsByName &&

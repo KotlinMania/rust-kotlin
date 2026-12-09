@@ -1610,7 +1610,7 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
         return "($rhs).let { __rustFieldValue -> $update }"
     }
     if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
-        when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = false)) {
+        when (classifyDerefPlaceKind(leftExpr.expr, selfTypeName, includeRefCellGuard = true)) {
             DerefPlaceKind.RAW_POINTER -> {
                 var pointeeLayout = resolveRawPointerPointeeLayout(leftExpr.expr, selfTypeName)
                 if (pointeeLayout.startsWith("UnresolvedTypeLayout<*>")) {
@@ -1656,7 +1656,12 @@ internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).write(${renderExpr(expr.right, indent, selfTypeName)})"
             DerefPlaceKind.MUTABLE_PLACE ->
                 return "(${renderExpr(leftExpr.expr, indent, selfTypeName)}).set(${renderExpr(expr.right, indent, selfTypeName)})"
-            DerefPlaceKind.REF_CELL_GUARD, null -> Unit
+            DerefPlaceKind.REF_CELL_GUARD -> {
+                val lhsExpr = renderExpr(leftExpr.expr, indent, selfTypeName)
+                val lhsAtom = if (isAtomicPostfixReceiver(leftExpr.expr, lhsExpr)) lhsExpr else "($lhsExpr)"
+                return "$lhsAtom.value = ${renderExpr(expr.right, indent, selfTypeName)}"
+            }
+            null -> Unit
         }
     }
     val borrowedPlace =

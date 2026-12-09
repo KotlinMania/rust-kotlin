@@ -934,10 +934,10 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             }
             if (implComments.isNotBlank()) {
                 when {
-                    instanceMembers.size > instStart -> instanceMembers[instStart] = "$implComments\n${instanceMembers[instStart]}"
+                    instanceMembers.size > instStart -> instanceMembers[instStart] = prependImplComments(implComments, instanceMembers[instStart])
                     companionMembers.size > compStart -> {
                         val reindented = implComments.lines().joinToString("\n") { if (it.isBlank()) it else "    $it" }
-                        companionMembers[compStart] = "$reindented\n${companionMembers[compStart]}"
+                        companionMembers[compStart] = prependImplComments(reindented, companionMembers[compStart])
                     }
                     else -> instanceMembers += implComments
                 }
@@ -3661,7 +3661,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
             }
         }
         if (implComments.isNotBlank()) {
-            if (renderedMembers.isNotEmpty()) renderedMembers[0] = "$implComments\n${renderedMembers[0]}" else renderedMembers += implComments
+            if (renderedMembers.isNotEmpty()) renderedMembers[0] = prependImplComments(implComments, renderedMembers[0]) else renderedMembers += implComments
         }
         renderedMembers.joinToString("\n\n")
     } finally {
@@ -5560,4 +5560,29 @@ private fun KotlinJ2KEmitter.resolveSpecializedOwnerAssocSynType(
         }
     checker.visitType(substituted)
     return if (usesOutOfScope) null else substituted
+}
+
+private fun prependImplComments(implComments: String, memberText: String): String {
+    val trimmedImpl = implComments.trimEnd()
+    val trimmedMemberStart = memberText.trimStart()
+    if (!trimmedImpl.endsWith("*/") || !trimmedMemberStart.startsWith("/**")) {
+        return "$implComments\n$memberText"
+    }
+    val implLines = trimmedImpl.lines()
+    val memberLines = memberText.lines()
+    val lastImplLine = implLines.lastOrNull()?.trim() ?: return "$implComments\n$memberText"
+    val firstMemberIdx = memberLines.indexOfFirst { it.isNotBlank() }
+    if (firstMemberIdx < 0) return "$implComments\n$memberText"
+    val firstMemberLine = memberLines[firstMemberIdx]
+    if (lastImplLine != "*/" || firstMemberLine.trim() != "/**") {
+        return "$implComments\n$memberText"
+    }
+    val indentPrefix = firstMemberLine.takeWhile { it == ' ' || it == '\t' }
+    val merged =
+        buildList {
+            addAll(implLines.dropLast(1))
+            add("$indentPrefix *")
+            addAll(memberLines.drop(firstMemberIdx + 1))
+        }
+    return merged.joinToString("\n")
 }

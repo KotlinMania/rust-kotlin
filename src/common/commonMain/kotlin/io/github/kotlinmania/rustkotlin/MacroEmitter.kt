@@ -2763,7 +2763,18 @@ private class ExprPathResolutionEmitter(
             } else {
                 prevRaw
             }
-        if (fullParts.size >= 2 && isKnownEnumVariantPair(effectivePrevRaw, lastRaw)) {
+        val isTypeScopedAllCapsVariantCall =
+            asCallee &&
+                fullParts.size >= 2 &&
+                effectivePrevRaw.firstOrNull()?.isUpperCase() == true &&
+                !emitter.isScreamingSnakeIdent(effectivePrevRaw) &&
+                lastRaw.removePrefix("r#").let { clean ->
+                    clean.isNotEmpty() &&
+                        clean.first().isUpperCase() &&
+                        '_' !in clean &&
+                        emitter.isScreamingSnakeIdent(clean)
+                }
+        if (fullParts.size >= 2 && (isKnownEnumVariantPair(effectivePrevRaw, lastRaw) || isTypeScopedAllCapsVariantCall)) {
             val varKt = rustTypeIdentToKotlin(lastRaw)
             val prevRendered = fullParts[fullParts.lastIndex]
             val typeArgSuffix = prevRendered.indexOf('<').let { if (it >= 0) prevRendered.substring(it) else "" }
@@ -2965,20 +2976,46 @@ private class ExprPathResolutionEmitter(
                 } else if (importedConstant != null) {
                     importedConstant.kotlinName
                 } else {
-                    val constCandidate =
-                        if (arguments is PathArguments.None && cleanIdent.contains('_') && cleanIdent.any { it.isUpperCase() }) {
-                            rustConstIdentToKotlin(rawIdent)
+                    val explicitImportedPkg =
+                        if (asCallee && base.firstOrNull()?.isLowerCase() == true) {
+                            emitter.importedSimpleNameToPkg[base]?.takeIf { it.isNotEmpty() }
+                                ?: resolvedBinding
+                                    ?.takeIf { it.importedPath?.contains('.') == true }
+                                    ?.importedPath
+                                    ?.substringBeforeLast('.')
+                                    ?.takeIf { it.isNotEmpty() }
                         } else {
                             null
                         }
-                    val primaryPkg = emitter.resolveCrateSubpackageTargetPkg(base)
-                    val altPkg = if (primaryPkg == null && constCandidate != null) emitter.resolveCrateSubpackageTargetPkg(constCandidate) else null
-                    val effectiveSym = if (primaryPkg != null) base else (constCandidate ?: base)
-                    val targetPkg = primaryPkg ?: altPkg
-                    if (targetPkg != null) {
-                        emitter.registerCrateSubpackageSymbolImport(effectiveSym, targetPkg, qualifyOnCollision = true)
+                    if (explicitImportedPkg != null) {
+                        val isShadowedByEnclosingMember =
+                            asCallee &&
+                                (!selfTypeName.isNullOrEmpty() || emitter.inTopLevelExtensionImpl) &&
+                                (
+                                    base == emitter.currentEnclosingFunctionName ||
+                                        base in inspector.instanceMethodsByType[selfTypeName?.headKotlinTypePath()].orEmpty()
+                                )
+                        if (isShadowedByEnclosingMember && explicitImportedPkg != headerContext.packageName) {
+                            "$explicitImportedPkg.$base"
+                        } else {
+                            emitter.registerCrateSubpackageSymbolImport(base, explicitImportedPkg, qualifyOnCollision = true)
+                        }
                     } else {
-                        base
+                        val constCandidate =
+                            if (arguments is PathArguments.None && cleanIdent.contains('_') && cleanIdent.any { it.isUpperCase() }) {
+                                rustConstIdentToKotlin(rawIdent)
+                            } else {
+                                null
+                            }
+                        val primaryPkg = emitter.resolveCrateSubpackageTargetPkg(base)
+                        val altPkg = if (primaryPkg == null && constCandidate != null) emitter.resolveCrateSubpackageTargetPkg(constCandidate) else null
+                        val effectiveSym = if (primaryPkg != null) base else (constCandidate ?: base)
+                        val targetPkg = primaryPkg ?: altPkg
+                        if (targetPkg != null) {
+                            emitter.registerCrateSubpackageSymbolImport(effectiveSym, targetPkg, qualifyOnCollision = true)
+                        } else {
+                            base
+                        }
                     }
                 }
             } else {

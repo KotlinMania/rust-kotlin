@@ -813,7 +813,10 @@ private class ExprTypeInferenceEngine(
             is Expr.Tuple -> inferTupleType(expr)
             is Expr.Closure -> inferClosureType(expr)
             is Expr.Array -> {
-                val elemTy = expr.elems.toList().firstNotNullOfOrNull { emitter.inferExplicitArrayElementRenderedType(it, selfTypeName) }
+                val elemList = expr.elems.toList()
+                val elemTy =
+                    emitter.inferUnifiedResultSiblingElementType(elemList, selfTypeName)
+                        ?: elemList.firstNotNullOfOrNull { emitter.inferExplicitArrayElementRenderedType(it, selfTypeName) }
                 emitter.primitiveArrayTypeForElementRenderedType(elemTy) ?: elemTy?.let { "List<$it>" }
             }
             is Expr.Range ->
@@ -4102,10 +4105,18 @@ internal fun unwrapMaybeUninitRenderedInner(rendered: String?): String? {
             ?: parsed.singleArgOf("MutableList")
             ?: parsed.singleArgOf("SyncUnsafeCell")
             ?: parsed.singleArgOf("UnsafeCell")
+            ?: parsed.singleArgOf("UnsafePinned")
             ?: parsed.singleArgOf("Cell")
             ?: parsed.singleArgOf("RefCell")
             ?: parsed.singleArgOf("Mutex")
             ?: parsed.singleArgOf("RwLock")
+            ?: parsed.singleArgOf("ManuallyDrop")
+            ?: parsed.singleArgOf("Pin")
+            ?: parsed
+                .takeIf { it.simpleName == "Box" && it.typeArgs.isNotEmpty() }
+                ?.typeArgs
+                ?.first()
+                ?.trim()
             ?: return null
     return elem.asKotlinRenderedType()?.takeIf { !it.isNullable }?.singleArgOf("MaybeUninit")
 }
@@ -5366,8 +5377,28 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     if (isRenderedRustStr(cleanExpected) && isRenderedRustOwnedString(curTy)) {
         return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asStr()"
     }
+    if (cleanExpected.simpleKotlinTypeName() == "CStr" &&
+        curTy.simpleKotlinTypeName() == "CString" &&
+        "CString" !in inspector.declaredTypeNames &&
+        !trimmedExpr.endsWith(".deref()") &&
+        !trimmedExpr.endsWith(".asCStr()")
+    ) {
+        return "${atomicRecvExpr(sourceExpr, renderedExpr)}.deref()"
+    }
     if (matchesExpectedDerefTarget(curTy)) return renderedExpr
     val cleanCurTy = curTy.removePrefix("kotlin.").trim()
+    val parsedCurForVec = cleanCurTy.asKotlinRenderedType()
+    if (parsedCurForVec?.simpleName == "Vec" &&
+        "Vec" !in inspector.declaredTypeNames &&
+        !trimmedExpr.endsWith(".asSlice()") &&
+        !trimmedExpr.endsWith(".asMutSlice()")
+    ) {
+        val parsedExpForVec = cleanExpected.asKotlinRenderedType()
+        when (parsedExpForVec?.simpleName) {
+            "List" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSlice()"
+            "MutableList" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asMutSlice()"
+        }
+    }
     val alreadyRenderedAsList =
         trimmedExpr.startsWith("List(") ||
             trimmedExpr.startsWith("listOf(") ||
