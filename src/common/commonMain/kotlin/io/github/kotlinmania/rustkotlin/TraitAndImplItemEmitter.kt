@@ -1047,7 +1047,25 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
     if ((hasSelfCmp || hasSelfPartialCmp) && reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) {
         val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
         instanceMembers +=
-            if (hasSelfCmp) {
+            if (headerContext.isBatchCrateOutput) {
+                val b1 = "$indent    "
+                val b2 = "$indent        "
+                if (hasSelfCmp) {
+                    "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int =\n" +
+                        "${b1}when (this.cmp(other)) {\n" +
+                        "$b2$ordName.Less -> -1\n" +
+                        "$b2$ordName.Greater -> 1\n" +
+                        "$b2$ordName.Equal -> 0\n" +
+                        "$b1}"
+                } else {
+                    "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int =\n" +
+                        "${b1}when (this.partialCmp(other)) {\n" +
+                        "$b2$ordName.Less -> -1\n" +
+                        "$b2$ordName.Greater -> 1\n" +
+                        "${b2}else -> 0\n" +
+                        "$b1}"
+                }
+            } else if (hasSelfCmp) {
                 "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.cmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; $ordName.Equal -> 0 }"
             } else {
                 "${indent}public ${openMod}operator fun compareTo(other: $typeName): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
@@ -1087,7 +1105,18 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
             ) {
                 val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
                 instanceMembers +=
-                    "${indent}public ${openMod}operator fun compareTo(other: $rhsType): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+                    if (headerContext.isBatchCrateOutput) {
+                        val b1 = "$indent    "
+                        val b2 = "$indent        "
+                        "${indent}public ${openMod}operator fun compareTo(other: $rhsType): Int =\n" +
+                            "${b1}when (this.partialCmp(other)) {\n" +
+                            "$b2$ordName.Less -> -1\n" +
+                            "$b2$ordName.Greater -> 1\n" +
+                            "${b2}else -> 0\n" +
+                            "$b1}"
+                    } else {
+                        "${indent}public ${openMod}operator fun compareTo(other: $rhsType): Int = when (this.partialCmp(other)) { $ordName.Less -> -1; $ordName.Greater -> 1; else -> 0 }"
+                    }
             }
         } else if (traitName == "Add" || traitName == "Sub") {
             val rawOpFn = if (traitName == "Add") "add" else "sub"

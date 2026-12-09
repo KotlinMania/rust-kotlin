@@ -555,7 +555,7 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.types.sizedHelperMethod" !in consumerKt,
             "Did not expect ?Sized bound to trigger companion extension import:\n$consumerKt",
         )
-        assertContains(consumerKt, "prim.equivalents().map(")
+        assertContains(consumerKt, "prim\n                .equivalents()\n                .map(")
         assertContains(consumerKt, "acceptCstr(name.deref())")
         assertContains(consumerKt, "k.lookup(name.deref())")
         assertContains(consumerKt, "g.ptrAsRef((p).asConstPtr())")
@@ -779,7 +779,7 @@ class Round2AndWitnessLoweringTest {
             "import io.github.kotlinmania.sample.crate.src.helper.helper" !in consumerKt,
             "Did not expect TraitItem.Fn name to trigger spurious helper import:\n$consumerKt",
         )
-        assertContains(consumerKt, "public data class ParseError(public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError)")
+        assertContains(consumerKt, "public data class ParseError(\n        public var value: io.github.kotlinmania.sample.crate.src.helper.ParseError,\n    )")
         assertContains(consumerKt, "public fun from(e: io.github.kotlinmania.sample.crate.src.helper.ParseError): WrapError")
         assertContains(consumerKt, "is EncHelper.Pair")
 

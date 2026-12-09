@@ -1058,7 +1058,24 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
             parsed.typeArgs.isNotEmpty() &&
             parsed.simpleName !in inspector.declaredTypeNames
         ) {
-            return "${parsed.headPath}.new()"
+            val newArity = if (parsed.simpleName in setOf("BTreeMap", "HashMap")) 2 else 1
+            val ctorArgs =
+                if (parsed.typeArgs.size == newArity + 1 && parsed.typeArgs
+                        .last()
+                        .trim()
+                        .substringAfterLast('.') == "Global"
+                ) {
+                    parsed.typeArgs.dropLast(1)
+                } else {
+                    parsed.typeArgs
+                }
+            val typeArgsSuffix =
+                if (ctorArgs.size == newArity && ctorArgs.none { it.trim() == "*" }) {
+                    ctorArgs.joinToString(", ", "<", ">") { it.trim() }
+                } else {
+                    ""
+                }
+            return "${parsed.headPath}.new$typeArgsSuffix()"
         }
         for (wrapperName in listOf("Cell", "RefCell", "UnsafeCell", "ManuallyDrop")) {
             val inner = parsed.singleArgOf(wrapperName) ?: continue
@@ -1788,7 +1805,10 @@ private class StructDeclarationEmitter(
             }
             if (superTraits.isNotEmpty()) {
                 if (hasMultilineCtor && superTraits.size >= 2) {
-                    sb.append(" :\n").append(superTraits.joinToString(",\n") { "$indent    $it" })
+                    sb.append(" : ").append(superTraits.first())
+                    for (st in superTraits.drop(1)) {
+                        sb.append(",\n").append("$indent        $st")
+                    }
                 } else {
                     sb.append(" : ").append(superTraits.joinToString(", "))
                 }
@@ -2586,7 +2606,10 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
         }
         if (superTraits.isNotEmpty()) {
             if (reprKotlinType != null && multilineHeader && superTraits.size >= 2) {
-                sb.append(" :\n").append(superTraits.joinToString(",\n") { "$indent    $it" })
+                sb.append(" : ").append(superTraits.first())
+                for (st in superTraits.drop(1)) {
+                    sb.append(",\n").append("$indent        $st")
+                }
             } else {
                 sb.append(" : ").append(superTraits.joinToString(", "))
             }
@@ -2620,6 +2643,10 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                         discriminantArg = discArg,
                         isPublicEnum = !isLocalItem && vis == "public ",
                     )
+                val trimmedVariant = renderedVariant.trimStart()
+                if (prevVariantName != null && (trimmedVariant.startsWith("/**") || trimmedVariant.startsWith("//"))) {
+                    sb.append('\n')
+                }
                 sb.append(renderedVariant).append('\n')
                 prevVariantName = vName
             }
@@ -2889,8 +2916,13 @@ private fun KotlinJ2KEmitter.appendEnumVariantWithFields(
             specs[0].name == "value" &&
             vName == "Err"
     if (specs.none { it.isConcreteGenericForSwift }) {
-        val params = specs.joinToString(", ") { "public var ${it.name}: ${it.renderedType}" }
-        sb.append("${indent}public data class $vName$enumTypeParams($params) : $enumName$enumTypeArgsUse($superCallArgs)")
+        if (headerContext.isBatchCrateOutput && specs.isNotEmpty()) {
+            val multilineParams = specs.joinToString("\n") { "$indent    public var ${it.name}: ${it.renderedType}," }
+            sb.append("${indent}public data class $vName$enumTypeParams(\n$multilineParams\n$indent) : $enumName$enumTypeArgsUse($superCallArgs)")
+        } else {
+            val params = specs.joinToString(", ") { "public var ${it.name}: ${it.renderedType}" }
+            sb.append("${indent}public data class $vName$enumTypeParams($params) : $enumName$enumTypeArgsUse($superCallArgs)")
+        }
         if (addErrAlias) {
             sb.append(" {\n$indent    public val error: ${specs[0].renderedType} get() = value\n$indent}")
         }

@@ -296,6 +296,9 @@ internal class KotlinJ2KEmitter(
     internal var currentReceiverIsSharedBorrow: Boolean = false
     internal var currentReceiverIsMutBorrow: Boolean = false
     internal var usesRustChar: Boolean = false
+    internal var memberResolvedCloneCallCount: Int = 0
+    internal var inWrappingMethodChain: Boolean = false
+    internal var inInlineComparatorClosure: Boolean = false
     internal var usesSourceOption: Boolean = false
     internal var usesSourceResult: Boolean = false
     internal var usesSourceResultResidual: Boolean = false
@@ -1222,8 +1225,15 @@ private class KotlinFileImportSynthesizer(
         for ((symSimple, symPkg) in buildAutoCoreSymbols(activeCoreNs, usesExternalCore)) {
             if (headerContext.scalarChar &&
                 symPkg == "$activeCoreNs.char.methods" &&
-                symSimple in setOf("lenUtf8", "encodeUtf8", "isAscii") &&
-                !bodyTokens.hasUnqualifiedIdent("Char")
+                (
+                    (symSimple in setOf("lenUtf8", "encodeUtf8") && !bodyTokens.hasUnqualifiedIdent("Char")) ||
+                        (
+                            symSimple == "isAscii" &&
+                                !bodyTokens.hasUnqualifiedIdent("Char") &&
+                                !bodyTokens.hasUnqualifiedIdent("UByte") &&
+                                !bodyTokens.hasUnqualifiedIdent("String")
+                        )
+                )
             ) {
                 continue
             }
@@ -1272,7 +1282,13 @@ private class KotlinFileImportSynthesizer(
                     extName == "fmt" &&
                         extPkg == "$activeCoreNs.fmt" &&
                         !bodyTokens.hasNonThisMemberCall("fmt")
+                val isOnlyLocalMemberCloneCall =
+                    extName == "clone" &&
+                        extPkg == "$activeCoreNs.clone" &&
+                        emitter.memberResolvedCloneCallCount > 0 &&
+                        emitter.memberResolvedCloneCallCount == bodyTokens.memberCallCount("clone")
                 if (!isOnlyThisFmtCall &&
+                    !isOnlyLocalMemberCloneCall &&
                     canSynthesizeSymbolImport(extName, extPkg, allowDeclaredTopFn = extName == "clone") &&
                     bodyTokens.hasMemberCall(extName)
                 ) {
@@ -1390,7 +1406,7 @@ private class KotlinFileImportSynthesizer(
                 if (canSynthesizeSymbolImport(variantName, ownerPkg) &&
                     variantName !in inspector.enumVariantSimpleNames &&
                     variantName !in inspector.importedEnumVariantSimpleNames &&
-                    bodyTokens.hasIdent(variantName)
+                    bodyTokens.hasUnqualifiedIdent(variantName)
                 ) {
                     combinedExtraTypeImports += "import $variantOwner.$variantName"
                 }

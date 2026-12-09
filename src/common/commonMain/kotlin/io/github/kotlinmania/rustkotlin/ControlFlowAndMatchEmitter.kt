@@ -251,7 +251,10 @@ internal abstract class MatchPatternTraversal(
         )?.map { emitter.renderType(it, selfTypeName) }
             ?: emitter
                 .scopedAbiKeysForRenderedType(variantType)
-                .firstNotNullOfOrNull { emitter.headerContext.crateEnumVariantTupleFieldTypes[it] }
+                .firstNotNullOfOrNull {
+                    emitter.headerContext.crateEnumVariantTupleFieldTypes[it]
+                        ?: emitter.headerContext.externalCrateFnParamSimpleTypes[it]
+                }
 
     protected fun isScrutineeEnumNoneVariant(subjectText: String): Boolean {
         val explicitScrutineeTy = emitter.resolveScrutineeRenderedType(subjectText, selfTypeName, fallbackToSelf = false)
@@ -1627,7 +1630,9 @@ internal class MatchArmBindingExtractor(
                 rawSubIdent !in usedBodyIdents
         val lines = mutableListOf<String>()
         val accessTarget = resultOrControlFlowPayloadAccess(subjectText, coreResultInfo, subjectAlreadySmartCast)
-        if (!isUnusedSub && rawSubIdent != null && rawSubIdent != "_" && (sub is Pat.Ident || sub is Pat.Reference || sub is Pat.TypeAscription)) {
+        val unwrappedSubForConst = unwrapTransparent(sub)
+        val isNonBindingConstIdent = unwrappedSubForConst is Pat.Ident && !isBindingPatIdent(unwrappedSubForConst)
+        if (!isUnusedSub && !isNonBindingConstIdent && rawSubIdent != null && rawSubIdent != "_" && (sub is Pat.Ident || sub is Pat.Reference || sub is Pat.TypeAscription)) {
             val subNames = emitter.extractPatternBindingNames(sub, selfTypeName, includeCtorInTupleStruct = false, bindToScope = bindToScope)
             val boundName = subNames.singleOrNull()
             if (boundName != null && boundName != "_") {
@@ -1647,7 +1652,7 @@ internal class MatchArmBindingExtractor(
                 }
                 lines += "${indent}val $boundName = $accessTarget"
             }
-        } else if (!isUnusedSub && rawSubIdent != "_" && sub !is Pat.Wild && sub !is Pat.Rest) {
+        } else if (!isUnusedSub && !isNonBindingConstIdent && rawSubIdent != "_" && sub !is Pat.Wild && sub !is Pat.Rest) {
             val cleanProp = coreResultInfo.second.removeSuffix("()")
             val innerHolder =
                 if (bindToScope) {
@@ -1788,11 +1793,17 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
     }
     return try {
         val condTextRaw = withNeutralConditionContext { renderExpr(cond, indent, selfTypeName) }
-        val condText =
+        val condTextNormalized =
             if ('\n' in condTextRaw) {
-                "\n$indent    ${condTextRaw.replace("\n", "\n    ")}\n$indent"
+                stripBalancedOuterParens(condTextRaw.trim())
             } else {
                 condTextRaw
+            }
+        val condText =
+            if ('\n' in condTextNormalized) {
+                "\n$indent    ${condTextNormalized.replace("\n", "\n    ")}\n$indent"
+            } else {
+                condTextNormalized
             }
         val postCondSmartCast = currentSmartCastNonNullLocals
         val nullChecked = extractNullCheckedIdent(condTextRaw)
@@ -2111,7 +2122,7 @@ private fun KotlinJ2KEmitter.tryRenderLetCondIf(
                     is Expr.If -> "{\n$armIndent    ${renderExprIf(elseTarget, "$armIndent    ", selfTypeName)}\n$armIndent}"
                     else -> {
                         val rendered = renderExpr(elseTarget, armIndent, selfTypeName)
-                        if (savedTailOk) coerceTailFmtUnitToResultOk(elseTarget, rendered, selfTypeName) else rendered
+                        if (savedTailOk) coerceTailFmtUnitToResultOk(elseTarget, rendered, selfTypeName, armIndent) else rendered
                     }
                 }
         }
@@ -2227,7 +2238,7 @@ internal fun KotlinJ2KEmitter.renderElseBranchSuffix(expr: Expr.If, indent: Stri
                     val rendered = renderExpr(elseTarget, indent, selfTypeName)
                     val coerced =
                         if (currentTailExpectsUnitResultOk) {
-                            coerceTailFmtUnitToResultOk(elseTarget, rendered, selfTypeName)
+                            coerceTailFmtUnitToResultOk(elseTarget, rendered, selfTypeName, indent)
                         } else {
                             rendered
                         }
@@ -3910,7 +3921,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
             val rawLeaf = renderExpr(bodyExpr, bodyIndent, selfTypeName)
             val renderedLeaf =
                 if (savedTailOk && trailingLines.isEmpty()) {
-                    coerceTailFmtUnitToResultOk(bodyExpr, rawLeaf, selfTypeName)
+                    coerceTailFmtUnitToResultOk(bodyExpr, rawLeaf, selfTypeName, bodyIndent)
                 } else {
                     rawLeaf
                 }
@@ -3942,7 +3953,7 @@ internal fun KotlinJ2KEmitter.renderMatchArmBody(
     val isJumpExpr = bodyExpr is Expr.Return || bodyExpr is Expr.Break || bodyExpr is Expr.Continue
     val rendered =
         if (currentTailExpectsUnitResultOk && !isJumpExpr) {
-            coerceTailFmtUnitToResultOk(bodyExpr, rawRendered, selfTypeName)
+            coerceTailFmtUnitToResultOk(bodyExpr, rawRendered, selfTypeName, indent)
         } else {
             rawRendered
         }
@@ -4289,6 +4300,55 @@ internal fun KotlinJ2KEmitter.taggedOptionPayloadAccess(
         payloadTy != null -> "$subjectAtom.unwrap()"
         else -> "($subjectText as ${variantInfo.first}<*>).${variantInfo.second}"
     }
+}
+
+private fun stripBalancedOuterParens(text: String): String {
+    var cur = text.trim()
+    while (cur.startsWith("(") && cur.endsWith(")")) {
+        var depth = 0
+        var inStr = false
+        var inChar = false
+        var escaped = false
+        var closesAtEnd = true
+        for (i in 0 until cur.length - 1) {
+            val ch = cur[i]
+            if (escaped) {
+                escaped = false
+                continue
+            }
+            if (inStr) {
+                if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inStr = false
+                }
+                continue
+            }
+            if (inChar) {
+                if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '\'') {
+                    inChar = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inStr = true
+                '\'' -> inChar = true
+                '(' -> depth++
+                ')' -> {
+                    depth--
+                    if (depth == 0) {
+                        closesAtEnd = false
+                        break
+                    }
+                }
+            }
+        }
+        if (!closesAtEnd || depth != 1) break
+        cur = cur.substring(1, cur.length - 1).trim()
+    }
+    return cur
 }
 
 internal fun KotlinJ2KEmitter.renderMatchPatternCondition(

@@ -874,7 +874,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                     val coercedPtr = coerceRenderedExprToExpectedPointerType(retArg, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
                     val coercedDeref = coerceExprViaDerefIfNeeded(retArg, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
                     val coercedSelf = castTraitDefaultThisToSelfIfNeeded(coercedDeref, currentEnclosingReturnRenderedType)
-                    coerceTailFmtUnitToResultOk(retArg, coercedSelf, selfTypeName)
+                    coerceTailFmtUnitToResultOk(retArg, coercedSelf, selfTypeName, indent)
                 }
             val retKw = currentClosureLabel?.let { "return@$it" } ?: "return"
             if (valExpr != null) "$retKw $valExpr" else retKw

@@ -1267,7 +1267,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                         }
                     val rendered =
                         if (currentTailExpectsUnitResultOk && !hasSemi && isLastExecutableStmt) {
-                            coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName)
+                            coerceTailFmtUnitToResultOk(expr, rawRendered, selfTypeName, indent)
                         } else {
                             rawRendered
                         }
@@ -1378,7 +1378,7 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val coercedPtr = coerceRenderedExprToExpectedPointerType(expr, coercedTrait, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedDeref = coerceExprViaDerefIfNeeded(expr, coercedPtr, currentEnclosingReturnRenderedType, selfTypeName)
     val coercedSelf = castTraitDefaultThisToSelfIfNeeded(coercedDeref, currentEnclosingReturnRenderedType)
-    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedSelf, selfTypeName) else coercedSelf
+    val rendered = if (enclosingUnitResultOkExpr() != null) coerceTailFmtUnitToResultOk(expr, coercedSelf, selfTypeName, indent) else coercedSelf
     if (rendered.isBlank()) return ""
     if ((headerContext.isBatchCrateOutput && rendered.trimStart().startsWith("error(")) || blockEndsWithUnconditionalDiverge(expr)) {
         return "$indent$rendered"

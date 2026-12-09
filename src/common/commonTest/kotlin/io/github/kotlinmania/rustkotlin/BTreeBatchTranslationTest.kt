@@ -5811,7 +5811,7 @@ class BTreeBatchTranslationTest {
         val arrayChunksKt = renderCore(11, "iter.adapters.arraychunks")
         assertContains(arrayChunksKt, "import $coreNs.iter.adapters.rev.asIterator")
         assertContains(arrayChunksKt, "import $coreNs.iter.adapters.take.asIterator")
-        assertContains(arrayChunksKt, "this.iter.byRef().rev().asIterator().take(rem).asIterator().nextChunk(4)")
+        assertContains(arrayChunksKt, "this.iter\n        .byRef()\n        .rev()\n        .asIterator()\n        .take(rem)\n        .asIterator()\n        .nextChunk(4)")
 
         val copiedKt = renderCore(10, "iter.adapters.copied")
         assertContains(copiedKt, "iterNextChunk(this.copied().asIterator(), n)")
@@ -11546,7 +11546,7 @@ class BTreeBatchTranslationTest {
                         portLintDirective = "none",
                     ),
             ).text
-        assertContains(logKt, ") :\n    TraitA,\n    TraitB {")
+        assertContains(logKt, ") : TraitA,\n        TraitB {")
         assertContains(logKt, "override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
         assertContains(logKt, "final override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
         assertContains(logKt, "final override fun equals(other: Any?): Boolean =")
@@ -11743,7 +11743,7 @@ class BTreeBatchTranslationTest {
         assertContains(tablesKt, "if (\n")
         assertContains(tablesKt, "leaf\n        .binarySearchBy(")
         assertContains(tablesKt, "\n        .isOk()")
-        assertContains(tablesKt, "\n        .asReversed()\n        .fold(")
+        assertContains(tablesKt, "}.asReversed()\n        .fold(")
         assertContains(tablesKt, "\n        .first")
 
         // 2. anstyle Reset.kt: Display -> toString() calls this.fmt(it) without unused core.fmt.fmt import
@@ -11799,7 +11799,7 @@ class BTreeBatchTranslationTest {
                         portLintDirective = "none",
                     ),
             ).text
-        assertContains(envKt, "public fun default(): CommandEnv = CommandEnv(false, false, BTreeMap.new())")
+        assertContains(envKt, "public fun default(): CommandEnv = CommandEnv(false, false, BTreeMap.new<RustAllocString, RustAllocString?>())")
 
         // 4. SocketAddr: Pair disambiguated toSocketAddrs calls, (&*self.0, self.1) & (**self) -> .asStr(), Vec.into_iter() -> ArrayDeque
         val socketSource =
@@ -11913,5 +11913,245 @@ class BTreeBatchTranslationTest {
                     ),
             ).text
         assertContains(overrideKt, "public override fun specReadByte()")
+    }
+
+    @Test
+    fun wave67LintAndStdBatchFixes() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. rfold after multiline run { ... } keeps .asReversed() on the closing brace line
+        //    and multiline if ((when ... && when ...)) strips redundant outer parens.
+        val tablesSource =
+            """
+            pub fn probe(s: &str, a: u8, b: u8) -> usize {
+                if (match a { 1 | 2 => true, _ => false } && match b { 3 | 4 => true, _ => false }) {
+                    return 2;
+                }
+                s.chars().rfold((0usize, 0u8), |(sum, _), _| (sum + 1, 0)).0
+            }
+            """.trimIndent()
+        val tablesKt =
+            renderSingleKotlinFile(
+                source = tablesSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.unicodewidth.tables",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.unicodewidth",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        scalarChar = true,
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(tablesKt, "}.asReversed()\n        .fold(")
+        assertFalse(tablesKt.contains("}\n        .asReversed()"))
+        assertFalse(tablesKt.contains("if (\n        (when"))
+
+        // 2. Unused uppercase import, Err(CONST) binding suppression, local-member clone suppression,
+        //    unwrap_or(*self) -> ?: this, multiline fmt/compareTo/cmp/variants/chains.
+        val logLikeSource =
+            """
+            use core::sync::atomic::Ordering;
+            use core::fmt;
+
+            const INITIALIZING: usize = 1;
+
+            #[derive(Clone)]
+            pub struct Record {
+                pub x: i32,
+            }
+
+            pub struct RecordBuilder {
+                record: Record,
+            }
+
+            impl RecordBuilder {
+                pub fn a(&mut self) -> &mut Self { self }
+                pub fn b(&mut self) -> &mut Self { self }
+                pub fn c(&mut self) -> &mut Self { self }
+                pub fn d(&mut self) -> &mut Self { self }
+                pub fn build(&self) -> Record {
+                    self.record.clone()
+                }
+            }
+
+            #[repr(usize)]
+            #[derive(Copy, Clone, PartialEq, Eq)]
+            pub enum Level {
+                /// Error level
+                Error = 1,
+                /// Warn level
+                Warn = 2,
+            }
+
+            pub enum MaybeStr {
+                Static(&'static str),
+                Borrowed(&'static str),
+            }
+
+            impl fmt::Display for Level {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("lvl")
+                }
+            }
+
+            impl PartialOrd for Level {
+                fn partial_cmp(&self, other: &Level) -> Option<core::cmp::Ordering> {
+                    Some((*self as usize).cmp(&(*other as usize)))
+                }
+            }
+
+            impl Level {
+                pub fn from_usize(u: usize) -> Option<Level> {
+                    if u == 1 { Some(Level::Error) } else { None }
+                }
+                pub fn inc(&self) -> Level {
+                    Level::from_usize(2).unwrap_or(*self)
+                }
+            }
+
+            pub fn set_inner(res: Result<usize, usize>, mut b: RecordBuilder) -> i32 {
+                b.a().b().c().d();
+                match res {
+                    Err(INITIALIZING) => {
+                        let _ = INITIALIZING;
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+            """.trimIndent()
+        val logLikeKt =
+            renderSingleKotlinFile(
+                source = logLikeSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.log",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.log",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertFalse(logLikeKt.contains("import $coreNs.sync.atomic.Ordering"))
+        assertFalse(logLikeKt.contains("import $coreNs.clone.clone"))
+        assertFalse(logLikeKt.contains("val Initializing"))
+        assertContains(logLikeKt, "Level.fromUsize(2) ?: this")
+        assertContains(logLikeKt, "run {\n            f.append(\"lvl\")\n            Result.Ok<Unit,")
+        assertContains(logLikeKt, "public open operator fun compareTo(other: Level): Int =\n        when (this.partialCmp(other)) {")
+        assertContains(logLikeKt, "public data class Static(\n        public var value: String,\n    ) : MaybeStr()")
+        assertContains(logLikeKt, "Level(1)\n\n    /**")
+        assertFalse(logLikeKt.contains("import $coreNs.cmp.Ordering.Less"))
+        assertContains(logLikeKt, "b\n        .a()\n        .b()\n        .c()\n        .d()")
+
+        // 3. BTreeMap.new<K, V>(), 4.min(idx) -> minOf(4, idx), external SpecReadByte override,
+        //    external IpAddr.V4 field typing, Cloned wrapper, and fromIteratorFromIterVecT.
+        val stdSource =
+            """
+            use alloc::collections::BTreeMap;
+            use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+            #[derive(Default)]
+            pub struct EnvHolder {
+                pub vars: BTreeMap<String, Option<String>>,
+            }
+
+            pub fn clamp_four(idx: usize) -> usize {
+                4.min(idx)
+            }
+
+            pub fn unwrap_v4(ip: IpAddr, port: u16) -> (Ipv4Addr, u16) {
+                match ip {
+                    IpAddr::V4(ref a) => (*a, port),
+                    _ => unreachable!(),
+                }
+            }
+
+            pub fn cloned_addrs(xs: &[SocketAddr]) -> Result<core::iter::Cloned<core::slice::Iter<'_, SocketAddr>>, i32> {
+                Ok(xs.iter().cloned())
+            }
+
+            pub fn from_iter_vec(xs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+                Vec::from_iter(xs)
+            }
+            """.trimIndent()
+        val stdKt =
+            renderSingleKotlinFile(
+                source = stdSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.net.socketaddr",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        externalCrateSymbolPackages =
+                            mapOf(
+                                "alloc" to mapOf("fromIteratorFromIterVecT" to listOf("$allocNs.vec")),
+                            ),
+                        externalCrateFnParamSimpleTypes =
+                            mapOf(
+                                "IpAddr.V4" to listOf("Ipv4Addr"),
+                            ),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(stdKt, "BTreeMap.new<RustAllocString, RustAllocString?>()")
+        assertContains(stdKt, "minOf(4, idx)")
+        assertContains(stdKt, "Cloned(ArrayDeque(xs))")
+        assertContains(stdKt, "fromIteratorFromIterVecT(xs)")
+
+        // 4. External Kotlin ABI scanner captures 1-arg Result<T>? interface methods (SpecReadByte.specReadByte)
+        //    and nominal simple enum variant payload types (IpAddr.V4 -> Ipv4Addr).
+        val scannedRetTypes = linkedMapOf<String, String>()
+        val scannedParamTypes = linkedMapOf<String, List<String>>()
+        ExternalKotlinSymbolWalker(
+            sourceText =
+                """
+                package $allocNs.io.util
+                public interface SpecReadByte {
+                    public fun specReadByte(): Result<UByte>?
+                }
+                """.trimIndent(),
+            expectedCrateNs = allocNs,
+            pkgMapBySym = linkedMapOf(),
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = scannedRetTypes,
+            fnParamSimpleTypes = scannedParamTypes,
+            traitConstTypes = linkedMapOf(),
+        ).scan()
+        ExternalKotlinSymbolWalker(
+            sourceText =
+                """
+                package $coreNs.net.ipaddr
+                public sealed class IpAddr {
+                    public data class V4(public var value: Ipv4Addr) : IpAddr()
+                }
+                """.trimIndent(),
+            expectedCrateNs = coreNs,
+            pkgMapBySym = linkedMapOf(),
+            twoFieldResultFns = linkedSetOf(),
+            nullableReturnFns = linkedSetOf(),
+            fnConstParams = linkedMapOf(),
+            tupleStructArity = linkedMapOf(),
+            enumVariantTypeArity = linkedMapOf(),
+            unitEnumVariants = linkedSetOf(),
+            companionExtensionPackages = linkedMapOf(),
+            fnReturnTypes = scannedRetTypes,
+            fnParamSimpleTypes = scannedParamTypes,
+            traitConstTypes = linkedMapOf(),
+        ).scan()
+        assertContains(scannedRetTypes.keys, "SpecReadByte.specReadByte")
+        assertTrue(scannedParamTypes["IpAddr.V4"] == listOf("Ipv4Addr"))
     }
 }

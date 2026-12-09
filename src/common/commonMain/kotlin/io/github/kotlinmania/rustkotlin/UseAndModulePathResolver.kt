@@ -3007,10 +3007,17 @@ private class UseItemImportEmitter(
             if (isPubGlob && !shouldKeepPubWildcard(root, importPkg, bodyTokensForPubUseFilter)) {
                 continue
             }
+            val isUsedInBody =
+                when {
+                    bodyTokensForPubUseFilter == null -> true
+                    localBoundIdent.firstOrNull()?.isUpperCase() == true ->
+                        bodyTokensForPubUseFilter.hasUnqualifiedIdent(localBoundIdent)
+                    else -> bodyTokensForPubUseFilter.hasIdent(localBoundIdent)
+                }
             if (shouldFilterUnusedLeaf(item, root, localBoundIdent) &&
                 bodyTokensForPubUseFilter != null &&
                 localBoundIdent != "*" &&
-                !bodyTokensForPubUseFilter.hasIdent(localBoundIdent)
+                !isUsedInBody
             ) {
                 continue
             }

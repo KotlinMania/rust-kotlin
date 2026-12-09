@@ -1623,7 +1623,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "c.code.toUInt()")
         assertContains(out, "(if (flag) 1 else 0)")
         assertContains(out, "public fun <F : Float> readBits(a: F): UInt = a.BITS")
-        assertContains(out, "return run { f.append(\"bad input\"); Result.Ok<Unit, Error>(Unit) }")
+        assertContains(out, "return run {\n                f.append(\"bad input\")\n                Result.Ok<Unit, Error>(Unit)\n            }")
         assertContains(out, "import $coreNs.fmt.DebugStruct")
         assertFalse(out.contains("class DebugStruct("))
 

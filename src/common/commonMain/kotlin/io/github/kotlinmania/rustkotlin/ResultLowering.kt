@@ -850,6 +850,7 @@ internal fun KotlinJ2KEmitter.coerceTailFmtUnitToResultOk(
     expr: Expr,
     rendered: String,
     selfTypeName: String?,
+    indent: String = "",
 ): String {
     val okVal = enclosingUnitResultOkExpr() ?: return rendered
     if (isSourceResultConstructor(expr)) {
@@ -863,9 +864,17 @@ internal fun KotlinJ2KEmitter.coerceTailFmtUnitToResultOk(
         return rendered
     }
     val clean = rendered.trim()
+    val bodyIndent = "$indent    "
     return when {
         clean == "Unit" || clean == "{}" -> okVal
-        clean.contains('\n') -> "run {\n$rendered\n$okVal\n}"
+        clean.contains('\n') ->
+            if (headerContext.isBatchCrateOutput) {
+                val reindented = clean.replace("\n", "\n    ")
+                "run {\n$bodyIndent$reindented\n$bodyIndent$okVal\n$indent}"
+            } else {
+                "run {\n$rendered\n$okVal\n}"
+            }
+        headerContext.isBatchCrateOutput -> "run {\n$bodyIndent$clean\n$bodyIndent$okVal\n$indent}"
         else -> "run { $clean; $okVal }"
     }
 }

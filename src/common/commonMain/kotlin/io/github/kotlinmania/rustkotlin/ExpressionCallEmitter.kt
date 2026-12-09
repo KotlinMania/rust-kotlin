@@ -612,7 +612,12 @@ internal class CallLoweringContext(
             renderedArgList.size == 1 &&
             "Vec" !in emitter.inspector.declaredTypeNames
         ) {
-            val fromIterPkg = emitter.resolveCrateSubpackageTargetPkg("fromIteratorFromIterVecT")
+            val fromIterPkg =
+                emitter.resolveCrateSubpackageTargetPkg("fromIteratorFromIterVecT")
+                    ?: emitter.headerContext.externalCrateSymbolPackages.values
+                        .asSequence()
+                        .mapNotNull { it["fromIteratorFromIterVecT"]?.firstOrNull() }
+                        .firstOrNull()
             if (fromIterPkg != null) {
                 val fnRef = emitter.bindOrQualifyResolvedCrossSymbol("$fromIterPkg.fromIteratorFromIterVecT")
                 val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
@@ -2981,6 +2986,7 @@ internal class CallLoweringContext(
                     recvRendered = renderedArgList[0],
                     argRendered = renderedArgList[1],
                     allowWhenRecvUninferred = true,
+                    indent = indent,
                 )
             if (loweredCmp != null) return loweredCmp
         }

@@ -4959,7 +4959,7 @@ internal class ExternalKotlinSymbolWalker(
         if (declKw == "class" && openParenIdx >= 0 && punctAt(afterHeaderIdx) == ':') {
             val baseIdx = nextNonTriviaIndex(afterHeaderIdx + 1, endExclusive)
             if (identTextAt(baseIdx) != ownerCls) return
-            inspectFnParamSimpleTypes("$ownerCls.$variantName", packageName, openParenIdx, closeParenIdx)
+            inspectFnParamSimpleTypes("$ownerCls.$variantName", packageName, openParenIdx, closeParenIdx, allowNominalSimpleTypes = true)
             if (typeParamSlice == null || punctAt(nextNonTriviaIndex(baseIdx + 1, endExclusive)) != '<') return
             val typeArity = splitTopLevelCommaList(typeParamSlice).size
             if (typeArity <= 0) return
@@ -5171,6 +5171,10 @@ internal class ExternalKotlinSymbolWalker(
                     val resultType = "$resultHead<${args[0].trim()}, ${args[1].trim()}>" + if (hasTrailingQuestion) "?" else ""
                     fnReturnTypes.putIfMissing(returnKey, resultType)
                     fnReturnTypes.putIfMissing("$packageName.$returnKey", resultType)
+                } else if (resultHead in setOf("Result", "RustResult") && args.size == 1 && ownerClassName != null) {
+                    val resultType = "$resultHead<${args[0].trim()}>" + if (hasTrailingQuestion) "?" else ""
+                    fnReturnTypes.putIfMissing(returnKey, resultType)
+                    fnReturnTypes.putIfMissing("$packageName.$returnKey", resultType)
                 } else if (resultHead == "Triple" && args.size == 3) {
                     val resultType = "Triple<${args[0].trim()}, ${args[1].trim()}, ${args[2].trim()}>" + if (hasTrailingQuestion) "?" else ""
                     fnReturnTypes.putIfMissing(returnKey, resultType)
@@ -5336,6 +5340,7 @@ internal class ExternalKotlinSymbolWalker(
         packageName: String,
         openParenIdx: Int,
         closeParenIdx: Int,
+        allowNominalSimpleTypes: Boolean = false,
     ) {
         val types = mutableListOf<String>()
         for (range in splitTopLevelCommaTokenRanges(openParenIdx + 1, closeParenIdx)) {
@@ -5385,7 +5390,7 @@ internal class ExternalKotlinSymbolWalker(
                     ((normalizedTy.startsWith("List<") || normalizedTy.startsWith("MutableList<")) && normalizedTy.endsWith(">")) ||
                     normalizedTy.headKotlinTypePath() in setOf("Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "RangeBounds") ||
                     (
-                        paramKey.endsWith(".from") &&
+                        (allowNominalSimpleTypes || paramKey.endsWith(".from")) &&
                             normalizedTy.length > 1 &&
                             normalizedTy[0].isUpperCase() &&
                             normalizedTy.all { it.isLetterOrDigit() || it == '_' }

@@ -1486,6 +1486,7 @@ internal class KotlinCodeTokenIndex(
     val unqualifiedIdentifiers: Set<String>
     val unqualifiedCallNames: Set<String>
     val dotCallMemberNames: Set<String>
+    val dotCallMemberCounts: Map<String, Int>
     val nonThisDotCallMemberNames: Set<String>
     val maxTupleDestructuringArity: Int
     val hasZeroArgDotInvCall: Boolean
@@ -1496,6 +1497,7 @@ internal class KotlinCodeTokenIndex(
         val unqualifiedIdents = HashSet<String>(maxOf(16, tokens.size / 8))
         val unqualifiedCalls = HashSet<String>()
         val dotCalls = HashSet<String>()
+        val dotCallCounts = HashMap<String, Int>()
         val nonThisDotCalls = HashSet<String>()
         var maxTuple = 0
         var sawDotInv = false
@@ -1531,6 +1533,7 @@ internal class KotlinCodeTokenIndex(
                     val openCh = anyPunctAt(afterMember)
                     if (openCh == '(' || openCh == '{' || openCh == '<') {
                         dotCalls += member
+                        dotCallCounts[member] = (dotCallCounts[member] ?: 0) + 1
                         if (anyIdentAt(lastNonTriviaIdx) != "this") {
                             nonThisDotCalls += member
                         }
@@ -1562,6 +1565,7 @@ internal class KotlinCodeTokenIndex(
         unqualifiedIdentifiers = unqualifiedIdents
         unqualifiedCallNames = unqualifiedCalls
         dotCallMemberNames = dotCalls
+        dotCallMemberCounts = dotCallCounts
         nonThisDotCallMemberNames = nonThisDotCalls
         maxTupleDestructuringArity = maxTuple
         hasZeroArgDotInvCall = sawDotInv
@@ -1577,6 +1581,8 @@ internal class KotlinCodeTokenIndex(
     fun hasUnqualifiedCall(callName: String): Boolean = callName in unqualifiedCallNames
 
     fun hasMemberCall(memberName: String): Boolean = memberName in dotCallMemberNames
+
+    fun memberCallCount(memberName: String): Int = dotCallMemberCounts[memberName] ?: 0
 
     private fun findMatchingParenAnyDepth(openIdx: Int): Int {
         val baseInterp = tokens[openIdx].interpolationDepth

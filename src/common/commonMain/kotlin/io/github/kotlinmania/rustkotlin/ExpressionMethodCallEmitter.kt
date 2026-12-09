@@ -318,6 +318,44 @@ internal fun KotlinJ2KEmitter.isAppendableTypeParamReceiver(
 }
 
 internal fun KotlinJ2KEmitter.renderExprMethodCall(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String {
+    val startedChainWrap =
+        if (!inWrappingMethodChain && headerContext.isBatchCrateOutput && countMethodCallChainDepth(expr) >= 4) {
+            inWrappingMethodChain = true
+            true
+        } else {
+            false
+        }
+    return try {
+        renderExprMethodCallImpl(expr, indent, selfTypeName)
+    } finally {
+        if (startedChainWrap) {
+            inWrappingMethodChain = false
+        }
+    }
+}
+
+private fun KotlinJ2KEmitter.countMethodCallChainDepth(expr: Expr): Int {
+    var depth = 0
+    var cur: Expr = expr
+    while (true) {
+        val unwrapped = unwrapParenOrGroupExpr(cur)
+        if (unwrapped is Expr.MethodCall) {
+            depth++
+            cur = unwrapped.receiver
+        } else {
+            if (unwrapped is Expr.Call) {
+                val callee = unwrapParenOrGroupExpr(unwrapped.func)
+                if (callee is Expr.Path && callee.path.segments.len() >= 2) {
+                    depth++
+                }
+            }
+            break
+        }
+    }
+    return depth
+}
+
+private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String {
     val rawMethod = expr.method.toString()
     val cleanMethod = rawMethod.removePrefix("r#")
     if (cleanMethod == "collect") tryRenderRepeatedOwnedStringCollect(expr, indent, selfTypeName)?.let { return it }
@@ -636,6 +674,7 @@ private class MethodCallLoweringContext(
         runtimeIfExpr: (String, String) -> String,
     ): String {
         if (!isEager) return lazyExpr
+        if (KotlinTokenWalker(argText.trim()).isSingleSimpleIdentifierOrThis()) return lazyExpr
         if (emitter.isDirectDivergingRenderedExpr(argExpr, argText)) return "run { $receiver; $argText }"
         if (emitter.unwrapUnqualifiedOptionSomeArg(expr.receiver) != null) {
             val recvTmp = "optRecv${emitter.closureLabelCounter++}"
@@ -969,6 +1008,8 @@ private class MethodCallLoweringContext(
             } else {
                 rawMethodParamSimpleTypes
             }
+        val prevWrappingMethodChain = emitter.inWrappingMethodChain
+        emitter.inWrappingMethodChain = false
         renderedValueArgs =
             try {
                 val hasSourceResultCallback =
@@ -1484,6 +1525,7 @@ private class MethodCallLoweringContext(
                 emitter.currentExpectedParseTargetType = methodEntryParseTarget
                 emitter.currentClosureTupleElemType = savedTupleElemType
                 emitter.currentClosureSingleParamType = savedSingleParamType
+                emitter.inWrappingMethodChain = prevWrappingMethodChain
             }
     }
 
@@ -2070,6 +2112,25 @@ private object EarlyIntoIterAndCloneWitnessRule : MethodLoweringRule() {
     override fun tryRender(ctx: MethodCallLoweringContext): String? {
         val emitter = ctx.emitter
         val receiver = ctx.receiver
+        if (ctx.expr.turbofish == null &&
+            ctx.rawMethod in setOf("cloned", "copied") &&
+            ctx.allMethodArgs.isEmpty() &&
+            !emitter.hasCrateDeclaredTrait("Iterator")
+        ) {
+            val expectedIterAdapterTarget =
+                (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                    ?.let { rustResultOkPayloadType(it) ?: it }
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val wantedAdapter = if (ctx.rawMethod == "cloned") "Cloned" else "Copied"
+            if (expectedIterAdapterTarget == wantedAdapter) {
+                val subpkg = if (ctx.rawMethod == "cloned") "iter.adapters.cloned" else "iter.adapters.copied"
+                ctx.registerCoreSubpkgImport(subpkg, wantedAdapter)
+                return "$wantedAdapter($receiver)"
+            }
+        }
         if (receiver.endsWith(".iterator()") && ctx.expr.turbofish == null) {
             val baseIterable = receiver.removeSuffix(".iterator()")
             if (ctx.rawMethod in setOf("cloned", "copied") && ctx.allMethodArgs.isEmpty()) {
@@ -2267,6 +2328,17 @@ private object SynAndStringParseMethodRule : MethodLoweringRule() {
                     ?.trim()
             emitter.tryRenderStringPrimitiveParse(expr, receiver, inferredPrimitiveTarget, ctx.selfTypeName)?.let { return it }
             emitter.tryRenderStringFromStrParse(expr, receiver, inferredPrimitiveTarget, ctx.selfTypeName)?.let { return it }
+            val containerElemTarget =
+                inferredPrimitiveTarget
+                    ?.asKotlinRenderedType()
+                    ?.takeIf { it.simpleName in setOf("ArrayDeque", "List", "MutableList", "Vec", "Iterator") && it.typeArgs.isNotEmpty() }
+                    ?.typeArgs
+                    ?.firstOrNull()
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() && it != "*" }
+            if (containerElemTarget != null) {
+                emitter.tryRenderStringFromStrParse(expr, receiver, containerElemTarget, ctx.selfTypeName)?.let { return it }
+            }
             if (ctx.methodEntryParseTarget?.endsWith("?") == true) {
                 tryRenderOptionalSynParse(ctx, ctx.methodEntryParseTarget)?.let { return it }
             }
@@ -2863,6 +2935,19 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
+        if ((rawMethod == "max" || rawMethod == "min") && args.size == 1) {
+            val numericRecvKind =
+                ctx.recvNumericKindForMethod
+                    ?: emitter.inferExprNumericKind(ctx.expr.receiver, ctx.selfTypeName)
+                    ?: ctx.allMethodArgs
+                        .singleOrNull()
+                        ?.takeIf { emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Lit }
+                        ?.let { emitter.inferExprNumericKind(it, ctx.selfTypeName) }
+            if (numericRecvKind != null && numericRecvKind !in setOf(NumericKind.I128, NumericKind.U128, NumericKind.F16, NumericKind.F128)) {
+                val helper = if (rawMethod == "max") "maxOf" else "minOf"
+                return "$helper($receiver, ${args[0]})"
+            }
+        }
         if ((rawMethod == "max" || rawMethod == "min") && args.size == 1 && ctx.recvNumericKindForMethod == null) {
             val recvSimple =
                 ctx.localOrInferredRecvTy
@@ -3306,7 +3391,13 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                                 if (p0Raw != "_") extra[rustValueIdentToKotlin(p0Raw)] = elemTy
                                 if (p1Raw != "_") extra[rustValueIdentToKotlin(p1Raw)] = elemTy
                                 emitter.currentTypedLocals = emitter.currentTypedLocals + extra
-                                emitter.renderExpr(cbClosure, ctx.indent, ctx.selfTypeName).trim()
+                                val prevInlineCmp = emitter.inInlineComparatorClosure
+                                emitter.inInlineComparatorClosure = true
+                                try {
+                                    emitter.renderExpr(cbClosure, ctx.indent, ctx.selfTypeName).trim()
+                                } finally {
+                                    emitter.inInlineComparatorClosure = prevInlineCmp
+                                }
                             }
                         } else {
                             args[0].trim()
@@ -3745,7 +3836,8 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if ('\n' in ctx.recvAtom) {
                 val chainIndent = "${ctx.indent}    "
                 val indentedArg1 = args[1].replace("\n", "\n    ")
-                return "${ctx.recvAtom}\n$chainIndent.asReversed()\n$chainIndent.fold(${args[0]}, $indentedArg1)"
+                val asRevJoin = if (ctx.recvAtom.trimEnd().endsWith("}")) ".asReversed()" else "\n$chainIndent.asReversed()"
+                return "${ctx.recvAtom}$asRevJoin\n$chainIndent.fold(${args[0]}, $indentedArg1)"
             }
             return "${ctx.recvAtom}.asReversed().fold(${args[0]}, ${args[1]})"
         }
@@ -3871,6 +3963,19 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             }
         }
         if (noTypeArgs && rawMethod in setOf("cloned", "copied") && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {
+            val expectedIterAdapterTarget =
+                (ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType)
+                    ?.let { rustResultOkPayloadType(it) ?: it }
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+                    ?.substringAfterLast('.')
+            val wantedAdapter = if (rawMethod == "cloned") "Cloned" else "Copied"
+            if (expectedIterAdapterTarget == wantedAdapter) {
+                val subpkg = if (rawMethod == "cloned") "iter.adapters.cloned" else "iter.adapters.copied"
+                ctx.registerCoreSubpkgImport(subpkg, wantedAdapter)
+                return "$wantedAdapter(${ctx.receiver})"
+            }
             val recvHead =
                 ctx.inferredRecvTy
                     ?.removeSuffix("?")
@@ -3976,7 +4081,7 @@ private object UncheckedShiftAndUnconstrainedCmpRule : MethodLoweringRule() {
         val emitter = ctx.emitter
         val cleanRecvForCmp =
             ctx.inferredRecvTy ?: emitter.inferExprRenderedType(ctx.effectiveReceiverExpr, ctx.selfTypeName)?.removeSuffix("?")?.trim()
-        return emitter.tryRenderUnconstrainedCmpLowering(ctx.rawMethod, cleanRecvForCmp, ctx.receiver, ctx.renderedValueArgs[0])
+        return emitter.tryRenderUnconstrainedCmpLowering(ctx.rawMethod, cleanRecvForCmp, ctx.receiver, ctx.renderedValueArgs[0], indent = ctx.indent)
     }
 }
 
@@ -5796,8 +5901,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         } else if (specializedWrapperIterAdapterCall != null) {
                             specializedWrapperIterAdapterCall
                         } else if (needsConditionalIterAdapter) {
-                            val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
-                            "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"
+                            if (emitter.inWrappingMethodChain && '\n' !in args) {
+                                formatWrappingChainedCall(receiver, indent, "asIterator()\n$indent    .$method$effectiveTypeArgs($args)")
+                            } else {
+                                val recvAtom = if (emitter.isAtomicPostfixReceiver(expr.receiver, receiver)) receiver else "($receiver)"
+                                "$recvAtom.asIterator().$method$effectiveTypeArgs($args)"
+                            }
                         } else if (emitter.inTraitDefaultMethodBody &&
                             emitter.currentTraitSelfTypeParam != null &&
                             recvTrimmed != "this" &&
@@ -5814,7 +5923,35 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                                         .count { it is GenericParam.TypeParam } + emitter.currentTraitAssocParamNames.size
                             "($receiver as $enclName<${List(starArity) { "*" }.joinToString(", ")}>).$method$effectiveTypeArgs($args)"
                         } else {
-                            if ('\n' in receiver && args.isEmpty() && effectiveTypeArgs.isEmpty()) {
+                            if (method == "clone" && args.isEmpty() && effectiveTypeArgs.isEmpty()) {
+                                val cloneOwner =
+                                    (if (recvTrimmed == "this") selfTypeName else recvCleanTy)
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                        ?.simpleKotlinTypeName()
+                                if (cloneOwner != null &&
+                                    cloneOwner in emitter.inspector.declaredTypeNames &&
+                                    (
+                                        "clone" in emitter.inspector.instanceMethodsByType[cloneOwner].orEmpty() ||
+                                            emitter.file.items.any { item ->
+                                                (item is Item.Struct && rustTypeIdentToKotlin(item.ident.cleanIdent()) == cloneOwner && hasDeriveTrait(item.attrs, "Clone")) ||
+                                                    (item is Item.Enum && rustTypeIdentToKotlin(item.ident.cleanIdent()) == cloneOwner && hasDeriveTrait(item.attrs, "Clone"))
+                                            }
+                                    )
+                                ) {
+                                    emitter.memberResolvedCloneCallCount++
+                                }
+                            }
+                            if (emitter.inWrappingMethodChain && '\n' !in args) {
+                                formatWrappingChainedCall(receiver, indent, "$method$effectiveTypeArgs($args)")
+                            } else if (!emitter.inWrappingMethodChain &&
+                                emitter.headerContext.isBatchCrateOutput &&
+                                '\n' in args &&
+                                allMethodArgs.size == 1 &&
+                                !args.trimStart().startsWith("{")
+                            ) {
+                                "$receiver.$method$effectiveTypeArgs(\n$indent    ${args.replace("\n", "\n    ")},\n$indent)"
+                            } else if ('\n' in receiver && args.isEmpty() && effectiveTypeArgs.isEmpty()) {
                                 formatMultilineReceiverChainedCall(receiver, indent, method)
                             } else {
                                 "$receiver.$method$effectiveTypeArgs($args)"
@@ -5893,6 +6030,26 @@ private fun formatMultilineReceiverChainedCall(
         }
     }
     return "$receiver\n$chainIndent.$method()"
+}
+
+private fun formatWrappingChainedCall(
+    receiver: String,
+    indent: String,
+    callSuffix: String,
+): String {
+    val chainIndent = "$indent    "
+    if ('\n' !in receiver) {
+        val dotIdx = receiver.indexOf('.')
+        val parenIdx = receiver.indexOf('(')
+        if (dotIdx > 0 && parenIdx > dotIdx) {
+            val headIdent = receiver.substring(0, dotIdx)
+            if (headIdent.all { it.isLetterOrDigit() || it == '_' }) {
+                val afterHead = receiver.substring(dotIdx)
+                return "$headIdent\n$chainIndent$afterHead\n$chainIndent.$callSuffix"
+            }
+        }
+    }
+    return "$receiver\n$chainIndent.$callSuffix"
 }
 
 private fun KotlinJ2KEmitter.resolveCollidingSameFileGenericExtMethod(
@@ -6537,6 +6694,7 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
     recvRendered: String,
     argRendered: String,
     allowWhenRecvUninferred: Boolean = false,
+    indent: String = "",
 ): String? {
     val rule = activeRules().unconstrainedCmpRulesByName[rawMethod] ?: return null
     val recvBase = cleanRecvTy?.simpleKotlinTypeName()
@@ -6557,6 +6715,22 @@ internal fun KotlinJ2KEmitter.tryRenderUnconstrainedCmpLowering(
 
     val strippedRecv = stripUncheckedTypeParamCast(recvRendered, activeTypeParamNames)
     val strippedArg = stripUncheckedTypeParamCast(argRendered, activeTypeParamNames)
+    if (headerContext.isBatchCrateOutput && !inInlineComparatorClosure && rawMethod in setOf("cmp", "partial_cmp", "partialCmp")) {
+        val isPartial = rawMethod != "cmp"
+        val cmpHelper = if (isPartial) "kmPartialCompareValues" else "kmCompareValues"
+        val letOp = if (isPartial) "?.let" else ".let"
+        CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.$cmpHelper")
+        val ordRef = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
+        val i1 = "$indent    "
+        val i2 = "$indent        "
+        return "$cmpHelper($strippedRecv, $strippedArg)$letOp { cmpSign ->\n" +
+            "${i1}when {\n" +
+            "${i2}cmpSign < 0 -> $ordRef.Less\n" +
+            "${i2}cmpSign > 0 -> $ordRef.Greater\n" +
+            "${i2}else -> $ordRef.Equal\n" +
+            "$i1}\n" +
+            "$indent}"
+    }
     var cachedOrdRef: String? = null
     var cachedCfRef: String? = null
     return rule.action.render(
