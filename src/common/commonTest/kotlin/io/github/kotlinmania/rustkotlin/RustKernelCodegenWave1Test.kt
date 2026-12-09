@@ -207,4 +207,26 @@ class RustKernelCodegenWave1Test {
         assertContains(cHeader, "_Static_assert(offsetof(km_c_PacketHeader_t, length) == 4")
         assertContains(cHeader, "_Static_assert(offsetof(km_c_PacketHeader_t, checksum) == 8")
     }
+
+    @Test
+    fun wave2SpecializesUnannotatedBTreeMapNewFromReturnTypeAndImportsBareStrUtf8Error() {
+        val rustSource =
+            """
+            use alloc::collections::BTreeMap;
+
+            pub struct EnvKey(pub u32);
+
+            pub fn capture_map() -> BTreeMap<EnvKey, u32> {
+                let mut result = BTreeMap::new();
+                result
+            }
+
+            pub fn check_utf8() -> Result<String, str::Utf8Error> {
+                todo!()
+            }
+            """.trimIndent()
+        val kt = renderSingleKotlinFile(rustSource).text
+        assertContains(kt, "BTreeMap.new<EnvKey, UInt>()")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.error.Utf8Error")
+    }
 }

@@ -156,7 +156,13 @@ internal fun KotlinJ2KEmitter.resolveQualifiedRustStringLibrarySymbol(segments: 
             )
     return when {
         rawName in setOf("Utf8Error", "ParseBoolError") ->
-            if ((modules == listOf("str") || modules == listOf("str", "error")) && (fromStd || fromCore)) symbolPath else null
+            if ((root == "str" && modules.isEmpty()) ||
+                ((modules == listOf("str") || modules == listOf("str", "error")) && (fromStd || fromCore))
+            ) {
+                symbolPath
+            } else {
+                null
+            }
         modules == listOf("string") && (fromStd || fromAlloc) -> symbolPath
         modules.size == 2 && modules[0] == "prelude" && modules[1] in stdPreludeModules && fromStd -> symbolPath
         else -> null

@@ -6254,7 +6254,7 @@ private fun KotlinJ2KEmitter.tryResolveRustPathDependencyFromIntoCall(
     val pair = target.removePrefix("$namespace.") to source.removePrefix("$namespace.")
     if (pair !in provider.nominalCompanionFromPairs) return null
     val targetOwner = bindOrQualifyResolvedCrossSymbol(target)
-    registerCompanionExtensionImportIfNeeded("$targetOwner.from")
+    registerCompanionExtensionImportIfNeeded("$targetOwner.from", overloadable = true)
     return "$targetOwner.from($receiver)"
 }
 

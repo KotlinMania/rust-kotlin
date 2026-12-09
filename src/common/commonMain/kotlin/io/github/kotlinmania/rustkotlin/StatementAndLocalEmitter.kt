@@ -2824,6 +2824,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             val args =
                 if (ownerType == "BTreeMap" && mapType?.simpleName == "BTreeMap") {
                     inferEmptyMapLocalTypeArguments(pat, remainingStmts, selfTypeName)
+                        ?: currentEnclosingReturnRenderedType
+                            ?.let { ret -> if (ret.startsWith("Result<") && ret.endsWith(">")) rustResultOkPayloadType(ret) ?: ret else ret }
+                            ?.asKotlinRenderedType()
+                            ?.takeIf { it.simpleName == "BTreeMap" && it.typeArgs.size >= 2 }
+                            ?.typeArgs
+                            ?.take(2)
+                            ?.map(String::trim)
                 } else {
                     null
                 }
