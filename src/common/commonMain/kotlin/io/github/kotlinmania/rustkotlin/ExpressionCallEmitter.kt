@@ -1951,22 +1951,31 @@ internal class CallLoweringContext(
                             emitter.currentExpectedParseTargetType = null
                         }
                     }
-                    else ->
-                        renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
-                            .let { renderedArg ->
-                                // Rust coerces `*mut T` to a `*const T` parameter implicitly.
-                                if (expectedPointerKind == null &&
-                                    expectedParamSimpleType
-                                        ?.removeSuffix("?")
-                                        ?.trim()
-                                        ?.headKotlinTypePath()
-                                        ?.simpleKotlinTypeName() == "ConstPtr"
-                                ) {
-                                    coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
-                                } else {
-                                    renderedArg
+                    else -> {
+                        val expectedSimpleHead =
+                            expectedParamSimpleType
+                                ?.removeSuffix("?")
+                                ?.trim()
+                                ?.headKotlinTypePath()
+                                ?.simpleKotlinTypeName()
+                        val prevTarget = emitter.currentExpectedParseTargetType
+                        if (expectedSimpleHead == "Arguments") {
+                            emitter.currentExpectedParseTargetType = "Arguments"
+                        }
+                        try {
+                            renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
+                                .let { renderedArg ->
+                                    // Rust coerces `*mut T` to a `*const T` parameter implicitly.
+                                    if (expectedPointerKind == null && expectedSimpleHead == "ConstPtr") {
+                                        coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                                    } else {
+                                        renderedArg
+                                    }
                                 }
-                            }
+                        } finally {
+                            emitter.currentExpectedParseTargetType = prevTarget
+                        }
+                    }
                 }
             }
         } finally {
@@ -2894,11 +2903,20 @@ internal class CallLoweringContext(
                 }
                 else -> {
                     val arg0Ty = inferPointeeNormalizedType(rawArgs[0])
-                    arg0Ty != null &&
-                        ownerSimple in emitter.currentTypeParamTraitBounds[arg0Ty].orEmpty() &&
-                        emitter.currentTypeParamWitnessCalls.none {
-                            it.key.first == arg0Ty && rustFunctionIdentToKotlin(it.key.second) == methodBase
-                        }
+                    // `Display::fmt(x, f)` against the transliterated `core::fmt::Formatter` dispatches on `x`.
+                    val isCoreFormatterTraitFmt =
+                        methodBase == "fmt" &&
+                            ownerSimple in FMT_TRAIT_NAMES &&
+                            rawArgs.size == 2 &&
+                            emitter.isCoreFormatterExpr(rawArgs[1], selfTypeName)
+                    isCoreFormatterTraitFmt ||
+                        (
+                            arg0Ty != null &&
+                                ownerSimple in emitter.currentTypeParamTraitBounds[arg0Ty].orEmpty() &&
+                                emitter.currentTypeParamWitnessCalls.none {
+                                    it.key.first == arg0Ty && rustFunctionIdentToKotlin(it.key.second) == methodBase
+                                }
+                        )
                 }
             }
         if (ownerSimple == "PartialEq" && "PartialEq" !in emitter.inspector.declaredTypeNames && renderedArgList.size == 2) {

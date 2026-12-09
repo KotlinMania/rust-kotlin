@@ -1441,6 +1441,7 @@ private class KotlinFileImportSynthesizer(
                         "constPtrIdent" -> bodyTokens.hasIdent("ConstPtr") || bodyTokens.hasIdent("asPtr")
                         "asciiCharIdent" -> bodyTokens.hasIdent("AsciiChar")
                         "formatterIdent" -> bodyTokens.hasIdent("StringBuilder") || bodyTokens.hasIdent("Formatter")
+                        "stringBuilderFormatter" -> emitter.declaredCoreFmtFormatterPath() == null
                         else -> false
                     }
                 if (active) {

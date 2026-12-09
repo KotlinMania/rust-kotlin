@@ -256,7 +256,9 @@ coreExtensionImportRoutes:
   - { condition: always, subpkg: "str", symbols: "len isCharBoundary" }
   - { condition: always, subpkg: "mem.maybeuninit", symbols: "assumeInitDrop assumeInitRef assumeInitMut writeCopyOfSlice writeDefault" }
   - { condition: formatterIdent, subpkg: "fmt", symbols: "width precision" }
-  - { condition: always, subpkg: "fmt", symbols: "fmt writeFmt" }
+  - { condition: always, subpkg: "fmt", symbols: "fmt" }
+  # `writeFmt` is a runtime `StringBuilder`/`Appendable` extension; a transliterated `core::fmt::Formatter` declares it as a member.
+  - { condition: stringBuilderFormatter, subpkg: "fmt", symbols: "writeFmt" }
   - condition: atomicIdent
     subpkg: "sync.atomic"
     symbols:

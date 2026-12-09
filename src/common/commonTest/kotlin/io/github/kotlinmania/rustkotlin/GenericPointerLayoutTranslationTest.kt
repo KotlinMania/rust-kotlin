@@ -46,7 +46,7 @@ class GenericPointerLayoutTranslationTest {
             translateRustSourceToKotlin(
                 recognizeRust("fn advance<T>(p: *mut T) -> *mut T { unsafe { p.add(1) } }"),
             )
-        assertContains(output, "typeLayoutT: TypeLayout<T>")
+        assertContains(output, "typeLayoutT: TypeLayout<*>")
         assertContains(output, "p: MutPtr")
         assertFalse(output.contains("org.rustlang.runtime"))
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(output, "advance.kt")

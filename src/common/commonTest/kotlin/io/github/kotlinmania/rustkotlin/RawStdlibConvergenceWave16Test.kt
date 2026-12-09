@@ -77,6 +77,9 @@ class RawStdlibConvergenceWave16Test {
             ).text
         assertContains(kt, "f: Formatter", message = kt)
         assertContains(kt, "f.writeStr(", message = kt)
+        assertContains(kt, ".fmt(f)", message = kt)
+        assertFalse(kt.contains("Display.fmt("), kt)
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.fmt.writeFmt"), kt)
         assertFalse(kt.contains(".append("), kt)
     }
 

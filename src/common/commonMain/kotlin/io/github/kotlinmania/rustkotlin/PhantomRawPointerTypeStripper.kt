@@ -37,10 +37,12 @@ internal object PhantomRawPointerTypeStripper {
             return pass1
         }
         if (strippedIdents.isEmpty()) {
-            if (emptiedFnNamesOut != null && stillGenericFnNamesOut != null) {
-                OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNamesOut, stillGenericFnNamesOut).rewrite()
-            }
-            return pass1
+            val emptiedFnNames = linkedSetOf<String>()
+            val stillGenericFnNames = linkedSetOf<String>()
+            val pass2 = OrphanedFunTypeParamRewriter(pass1, strippedIdents, emptiedFnNames, stillGenericFnNames).rewrite()
+            emptiedFnNamesOut?.addAll(emptiedFnNames)
+            stillGenericFnNamesOut?.addAll(stillGenericFnNames)
+            return pass2
         }
         val emptiedFnNames = linkedSetOf<String>()
         val stillGenericFnNames = linkedSetOf<String>()
@@ -115,6 +117,83 @@ internal object PhantomRawPointerTypeStripper {
             return null
         }
 
+        /** Returns the extension receiver identifier (`MutPtr` in `fun <T> MutPtr.len()`), if any. */
+        private fun extractExtensionReceiverAfterAngle(closeAngleIdx: Int, declEndIdx: Int): String? {
+            val cur = nextNonTriviaIndex(closeAngleIdx + 1, declEndIdx)
+            val tok = tokens.getOrNull(cur) ?: return null
+            if (tok !is KotlinLexToken.Ident) return null
+            var afterName = nextNonTriviaIndex(cur + 1, declEndIdx)
+            if (punctAt(afterName) == '<') {
+                val innerClose = findMatchingTypeAngleToken(afterName)
+                if (innerClose > afterName) afterName = nextNonTriviaIndex(innerClose + 1, declEndIdx)
+            }
+            return if (punctAt(afterName) == '.') tok.rawText else null
+        }
+
+        private data class ParamTypeLayoutSpan(
+            val ltIdx: Int,
+            val gtIdx: Int,
+            val argIdent: String,
+        )
+
+        private fun findParamListParens(closeAngleIdx: Int, declEndIdx: Int): Pair<Int, Int>? {
+            var cur = nextNonTriviaIndex(closeAngleIdx + 1, declEndIdx)
+            while (cur < declEndIdx) {
+                val p = punctAt(cur)
+                if (p == '<') {
+                    val innerClose = findMatchingTypeAngleToken(cur)
+                    cur = if (innerClose > cur) nextNonTriviaIndex(innerClose + 1, declEndIdx) else cur + 1
+                    continue
+                }
+                if (p == '(') {
+                    var depth = 0
+                    var j = cur
+                    while (j < declEndIdx) {
+                        val tok = tokens[j]
+                        if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Punct) {
+                            if (tok.ch == '(') {
+                                depth++
+                            } else if (tok.ch == ')') {
+                                depth--
+                                if (depth == 0) return cur to j
+                            }
+                        }
+                        j++
+                    }
+                    return null
+                }
+                if (p == '{' || p == '=') return null
+                cur = nextNonTriviaIndex(cur + 1, declEndIdx)
+            }
+            return null
+        }
+
+        private fun collectParamTypeLayoutSpans(openParenIdx: Int, closeParenIdx: Int): List<ParamTypeLayoutSpan> {
+            val spans = mutableListOf<ParamTypeLayoutSpan>()
+            var i = openParenIdx + 1
+            while (i < closeParenIdx) {
+                val tok = tokens[i]
+                if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText == "TypeLayout") {
+                    val ltIdx = skipHorizontalWhitespace(i + 1)
+                    if (ltIdx < closeParenIdx && punctAt(ltIdx) == '<') {
+                        val gtIdx = findMatchingTypeAngleToken(ltIdx)
+                        if (gtIdx in (ltIdx + 1)..closeParenIdx) {
+                            val argIdx = nextNonTriviaIndex(ltIdx + 1, gtIdx)
+                            val afterArg = nextNonTriviaIndex(argIdx + 1, gtIdx)
+                            val argTok = tokens.getOrNull(argIdx)
+                            if (argTok is KotlinLexToken.Ident && afterArg >= gtIdx) {
+                                spans += ParamTypeLayoutSpan(ltIdx, gtIdx, argTok.rawText)
+                                i = gtIdx + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                i++
+            }
+            return spans
+        }
+
         override fun emitAt(index: Int, out: StringBuilder): Int {
             val tok = tokens[index]
             if (tok.interpolationDepth == 0 && tok is KotlinLexToken.Ident && tok.rawText == "fun") {
@@ -125,8 +204,30 @@ internal object PhantomRawPointerTypeStripper {
                     val closeAngleTok = tokens[closeAngleIdx]
                     val declEndIdx = findFunctionDeclarationEndToken(closeAngleIdx + 1)
                     val declFnName = extractDeclaredFnNameAfterAngle(closeAngleIdx, declEndIdx)
+                    // An erased raw-pointer receiver carries no pointee, so a type parameter unused elsewhere is dead.
+                    val erasedPointerReceiver = extractExtensionReceiverAfterAngle(closeAngleIdx, declEndIdx) in PHANTOM_RAW_POINTER_IDENTIFIERS
+                    val paramParens = findParamListParens(closeAngleIdx, declEndIdx)
+                    val paramLayoutSpans =
+                        if (paramParens != null) {
+                            collectParamTypeLayoutSpans(paramParens.first, paramParens.second)
+                        } else {
+                            emptyList()
+                        }
                     val bodyIdents = linkedSetOf<String>()
-                    collectCodeIdentifiers(closeAngleIdx + 1, declEndIdx, bodyIdents)
+                    var segStart = closeAngleIdx + 1
+                    for (span in paramLayoutSpans) {
+                        if (span.ltIdx > segStart) collectCodeIdentifiers(segStart, span.ltIdx, bodyIdents)
+                        segStart = span.gtIdx + 1
+                    }
+                    if (declEndIdx > segStart) collectCodeIdentifiers(segStart, declEndIdx, bodyIdents)
+                    // `TypeLayout<*>.writeNative(...)` expects `Nothing`, so retain `<T>` when `writeNative` is called.
+                    val effectiveParamLayoutSpans =
+                        if ("writeNative" in bodyIdents) {
+                            for (span in paramLayoutSpans) bodyIdents += span.argIdent
+                            emptyList()
+                        } else {
+                            paramLayoutSpans
+                        }
                     val rawTypeParams = splitTopLevelCommaList(source.substring(openAngleTok.end, closeAngleTok.start))
                     val boundIdentsByParam =
                         rawTypeParams.map { rawParam ->
@@ -149,7 +250,7 @@ internal object PhantomRawPointerTypeStripper {
                             if (!retainedFlags[pIdx]) continue
                             val paramName = extractTypeParamName(rawTypeParams[pIdx]) ?: continue
                             if (':' !in rawTypeParams[pIdx] &&
-                                (paramName in strippedIdents || declFnName == "cast") &&
+                                (paramName in strippedIdents || declFnName == "cast" || erasedPointerReceiver) &&
                                 paramName !in bodyIdents &&
                                 paramName !in referencedByRetainedParams
                             ) {
@@ -159,6 +260,10 @@ internal object PhantomRawPointerTypeStripper {
                         }
                     } while (changed)
                     val retainedParams = rawTypeParams.filterIndexed { pIdx, _ -> retainedFlags[pIdx] }
+                    val prunedNames =
+                        rawTypeParams
+                            .mapIndexedNotNull { pIdx, raw -> if (!retainedFlags[pIdx]) extractTypeParamName(raw) else null }
+                            .toSet()
                     if (declFnName != null) {
                         if (retainedParams.isEmpty() && rawTypeParams.isNotEmpty()) {
                             emptiedFnNamesOut += declFnName
@@ -168,13 +273,51 @@ internal object PhantomRawPointerTypeStripper {
                     }
                     if (retainedParams.size != rawTypeParams.size) {
                         out.append("fun")
-                        return if (retainedParams.isNotEmpty()) {
-                            out.append(" <").append(retainedParams.joinToString(", ") { it.trim() }).append('>')
-                            closeAngleIdx + 1
-                        } else {
-                            out.append(' ')
-                            skipHorizontalWhitespace(closeAngleIdx + 1)
+                        val resumeIdx =
+                            if (retainedParams.isNotEmpty()) {
+                                out.append(" <").append(retainedParams.joinToString(", ") { it.trim() }).append('>')
+                                closeAngleIdx + 1
+                            } else {
+                                out.append(' ')
+                                skipHorizontalWhitespace(closeAngleIdx + 1)
+                            }
+                        val spansToRewrite = effectiveParamLayoutSpans.filter { it.argIdent in prunedNames }
+                        if (spansToRewrite.isEmpty() || paramParens == null) {
+                            return resumeIdx
                         }
+                        val spanByLt = spansToRewrite.associateBy { it.ltIdx }
+                        var i = resumeIdx
+                        val paramEndExclusive = paramParens.second + 1
+                        var afterPrunedLayout = false
+                        while (i < paramEndExclusive) {
+                            val span = spanByLt[i]
+                            if (span != null) {
+                                out.append("<*>")
+                                afterPrunedLayout = true
+                                i = span.gtIdx + 1
+                                continue
+                            }
+                            val curTok = tokens[i]
+                            if (afterPrunedLayout &&
+                                curTok.interpolationDepth == 0 &&
+                                curTok is KotlinLexToken.Ident &&
+                                curTok.rawText == "NativeHandleTypeLayout"
+                            ) {
+                                val nextAfterLayout = skipHorizontalWhitespace(i + 1)
+                                if (nextAfterLayout < paramEndExclusive && punctAt(nextAfterLayout) == '(') {
+                                    out.append("NativeHandleTypeLayout<Any?>")
+                                    afterPrunedLayout = false
+                                    i++
+                                    continue
+                                }
+                            }
+                            if (curTok.interpolationDepth == 0 && curTok is KotlinLexToken.Punct && (curTok.ch == ',' || curTok.ch == ')')) {
+                                afterPrunedLayout = false
+                            }
+                            out.append(curTok.rawText)
+                            i++
+                        }
+                        return paramEndExclusive
                     }
                 }
             }
