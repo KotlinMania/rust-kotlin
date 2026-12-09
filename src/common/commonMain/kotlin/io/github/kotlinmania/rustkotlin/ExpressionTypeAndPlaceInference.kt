@@ -3362,12 +3362,14 @@ private class ExprTypeInferenceEngine(
                 ?.filterIsInstance<GenericArgument.TypeArg>()
                 ?.map { it.type }
                 .orEmpty()
-        resolveImplMethodReturnType(rawOwnerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
-            if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
-        }
-        if (ownerKt != rawOwnerKt) {
-            resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
+        if (rawOwnerKt !in emitter.activeTypeParamNames) {
+            resolveImplMethodReturnType(rawOwnerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
                 if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
+            }
+            if (ownerKt != rawOwnerKt) {
+                resolveImplMethodReturnType(ownerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
+                    if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
+                }
             }
         }
         if (rawOwnerKt !in emitter.activeTypeParamNames) {
@@ -3436,23 +3438,25 @@ private class ExprTypeInferenceEngine(
                 headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return substituteExternalOwnerRet(ownerKt, it) }
             }
         }
-        (
-            emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)
-                ?: if (ownerKt != rawOwnerKt) emitter.resolveMethodSignatureForOwner(ownerKt, methodKt) else null
-        )?.let { (_, sig) ->
-            if (explicitMethodTypeArgs.isNotEmpty()) {
-                emitter
-                    .substituteCallReturnType(
-                        sig = sig,
-                        implGenerics = null,
-                        implSelfType = null,
-                        explicitTypeArgs = explicitMethodTypeArgs,
-                        callArgs = expr.args.toList(),
-                        selfTypeName = recvTy,
-                    )?.let { return it }
-            }
-            extractReturnSynType(sig.output)?.let { retSyn ->
-                return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
+        if (rawOwnerKt !in emitter.activeTypeParamNames) {
+            (
+                emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)
+                    ?: if (ownerKt != rawOwnerKt) emitter.resolveMethodSignatureForOwner(ownerKt, methodKt) else null
+            )?.let { (_, sig) ->
+                if (explicitMethodTypeArgs.isNotEmpty()) {
+                    emitter
+                        .substituteCallReturnType(
+                            sig = sig,
+                            implGenerics = null,
+                            implSelfType = null,
+                            explicitTypeArgs = explicitMethodTypeArgs,
+                            callArgs = expr.args.toList(),
+                            selfTypeName = recvTy,
+                        )?.let { return it }
+                }
+                extractReturnSynType(sig.output)?.let { retSyn ->
+                    return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
+                }
             }
         }
         val enclosingTrait = emitter.currentEnclosingTraitDecl
@@ -3470,18 +3474,20 @@ private class ExprTypeInferenceEngine(
                     return emitter.renderType(retSyn, selfTypeName = recvTy.takeIf { '<' in it } ?: ownerKt)
                 }
         }
-        emitter.sameFileUniqueMethodWitnessTarget(ownerKt, rawMethod)?.let { (sig, _, ownerGen) ->
-            emitter
-                .substituteCallReturnType(
-                    sig = sig,
-                    implGenerics = ownerGen,
-                    implSelfType = null,
-                    explicitTypeArgs = explicitMethodTypeArgs,
-                    callArgs = expr.args.toList(),
-                    selfTypeName = recvTy,
-                )?.let { return it }
-            extractReturnSynType(sig.output)?.let { retSyn ->
-                return emitter.renderType(retSyn, selfTypeName = recvTy)
+        if (rawOwnerKt !in emitter.activeTypeParamNames) {
+            emitter.sameFileUniqueMethodWitnessTarget(ownerKt, rawMethod)?.let { (sig, _, ownerGen) ->
+                emitter
+                    .substituteCallReturnType(
+                        sig = sig,
+                        implGenerics = ownerGen,
+                        implSelfType = null,
+                        explicitTypeArgs = explicitMethodTypeArgs,
+                        callArgs = expr.args.toList(),
+                        selfTypeName = recvTy,
+                    )?.let { return it }
+                extractReturnSynType(sig.output)?.let { retSyn ->
+                    return emitter.renderType(retSyn, selfTypeName = recvTy)
+                }
             }
         }
         if (rawOwnerKt in emitter.activeTypeParamNames) {

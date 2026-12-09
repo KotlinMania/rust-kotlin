@@ -1778,12 +1778,19 @@ private class StructDeclarationEmitter(
                 !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "clone") &&
                 hasDeriveTrait(item.attrs, "Clone")
             ) {
-                val cloneOpenMod = if (useFinalAbiLayout) "" else "open "
+                val cloneMod =
+                    if (superTraits.any { it.simpleKotlinTypeName() in setOf("Clone", "AllocatorClone", "TrivialClone", "UseCloned") }) {
+                        "override "
+                    } else if (useFinalAbiLayout) {
+                        ""
+                    } else {
+                        "open "
+                    }
                 extraMembers +=
                     if (liveField != null) {
-                        "$indent    public ${cloneOpenMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
+                        "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
                     } else {
-                        "$indent    public ${cloneOpenMod}fun clone(): $selfTypeWithGenerics = $typeName(${fieldNameAndTypes.joinToString(", ") { it.first }})"
+                        "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $typeName(${fieldNameAndTypes.joinToString(", ") { it.first }})"
                     }
             }
             if (!isDataClass && !isOpaqueHandle && liveField == null) {

@@ -1118,7 +1118,7 @@ class SingleFileTranslationSynAndMacrosTest {
         assertContains(kt, "val matched = when {")
         assertContains(kt, "line!()".let { "u, \"wrapper.rs\"" })
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.builders.DebugStruct")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.builders.DebugTuple")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.builders.debugTupleNew")
         assertFalse(kt.contains("class DebugStruct("))
         assertFalse(kt.contains("class DebugTuple("))
         assertContains(kt, "public fun appendDebug(debug: DebugStruct, f: StringBuilder, label: String)")

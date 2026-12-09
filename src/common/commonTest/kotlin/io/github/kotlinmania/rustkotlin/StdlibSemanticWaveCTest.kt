@@ -1624,7 +1624,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "(if (flag) 1 else 0)")
         assertContains(out, "public fun <F : Float> readBits(a: F): UInt = a.BITS")
         assertContains(out, "return run {\n                f.append(\"bad input\")\n                Result.Ok<Unit, Error>(Unit)\n            }")
-        assertContains(out, "import $coreNs.fmt.builders.DebugStruct")
+        assertContains(out, "import $coreNs.fmt.builders.debugStructNew")
         assertFalse(out.contains("class DebugStruct("))
 
         val arithOpsOut =

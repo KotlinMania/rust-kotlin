@@ -3642,6 +3642,56 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                 ).emitItems(listOf(implItem))
             }
         }
+        val opBridgeSpec =
+            if (!isLocalItem && !headerContext.rawAbiMode && standaloneTraitKt != null) {
+                CORE_TRAIT_OPERATOR_BRIDGES.firstOrNull { it.traitName == standaloneTraitKt }
+            } else {
+                null
+            }
+        val opBridgeSelfBase = selfTypeRendered.simpleKotlinTypeName()
+        if (opBridgeSpec != null &&
+            opBridgeSelfBase.isNotEmpty() &&
+            opBridgeSelfBase !in KOTLIN_JVM_VALUE_TYPES &&
+            opBridgeSelfBase !in setOf("Unit", "Any", "String", "BigInteger") &&
+            opBridgeSelfBase !in collectGenericTypeParamNames(implGenerics)
+        ) {
+            val matchFn =
+                item.items
+                    .filterIsInstance<ImplItem.Fn>()
+                    .firstOrNull { !implItemHasDocOnlyCfg(it) && it.sig.hasSelfReceiver() && it.sig.cleanFnName() == opBridgeSpec.rustMethod }
+            if (matchFn != null) {
+                val activeGen = implGenerics
+                withGenericParamScope(activeGen) {
+                    val valueInputs =
+                        matchFn.sig.inputs
+                            .toList()
+                            .filterIsInstance<FnArg.Typed>()
+                    if ((!opBridgeSpec.takesRhs && valueInputs.isEmpty()) || (opBridgeSpec.takesRhs && valueInputs.size == 1)) {
+                        val rhsTypeRendered = valueInputs.firstOrNull()?.let { renderType(it.patType.ty, selfTypeRendered) }
+                        val retRendered =
+                            extractReturnSynType(matchFn.sig.output)
+                                ?.let { renderType(it, selfTypeRendered) }
+                                ?: selfTypeRendered
+                        val tpRendered = renderTypeParameters(activeGen, selfTypeName = selfTypeRendered)
+                        val whereRendered = renderWhereClause(activeGen.whereClause, selfTypeName = selfTypeRendered, ownerGenerics = activeGen)
+                        val sigKey =
+                            if (opBridgeSpec.takesRhs) {
+                                "ext:$opBridgeSelfBase.${opBridgeSpec.kotlinMethod}(${rhsTypeRendered.orEmpty()})"
+                            } else {
+                                "ext:$opBridgeSelfBase.${opBridgeSpec.kotlinMethod}()"
+                            }
+                        if (reserveUniqueSignature(scopeSignatures, sigKey)) {
+                            val tpPrefix = if (tpRendered.isEmpty()) "" else "$tpRendered "
+                            val paramDecl = if (opBridgeSpec.takesRhs) "rhs: $rhsTypeRendered" else ""
+                            val argPass = if (opBridgeSpec.takesRhs) "rhs" else ""
+                            val targetMethod = rustFunctionIdentToKotlin(opBridgeSpec.rustMethod)
+                            renderedMembers +=
+                                "${indent}public ${opBridgeSpec.kotlinModifier} fun $tpPrefix$selfTypeRendered.${opBridgeSpec.kotlinMethod}($paramDecl): $retRendered$whereRendered = this.$targetMethod($argPass)"
+                        }
+                    }
+                }
+            }
+        }
         if (!isLocalItem && traitPath != null && closureRecv == null && standaloneTraitKt != null) {
             val selfBase = selfTypeRendered.simpleKotlinTypeName()
             val rawSelfUnwrapped = unwrapSynType(item.selfType)
