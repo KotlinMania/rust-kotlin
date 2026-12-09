@@ -2927,9 +2927,15 @@ private class CrateAbiSessionScanner(
                                             if (tItem.sig.generics.params
                                                     .any { it is GenericParam.TypeParam }
                                             ) {
+                                                val methodTuple = Triple(tItem.sig, blk, Generics())
                                                 crateImplMethodAstCandidates
                                                     .getOrPut(cOwnerKt to rawFn) { mutableListOf() }
-                                                    .add(Triple(tItem.sig, blk, Generics()))
+                                                    .add(methodTuple)
+                                                if (curSubpkg.isNotEmpty()) {
+                                                    crateImplMethodAstCandidates
+                                                        .getOrPut("$curSubpkg.$cOwnerKt" to rawFn) { mutableListOf() }
+                                                        .add(methodTuple)
+                                                }
                                             }
                                         }
                                     }
@@ -3644,6 +3650,11 @@ private class CrateAbiSessionScanner(
                                     crateImplMethodAstCandidates
                                         .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
                                         .add(method)
+                                    if (curSubpkg.isNotEmpty()) {
+                                        crateImplMethodAstCandidates
+                                            .getOrPut("$curSubpkg.$implOwnerKt" to cleanRaw) { mutableListOf() }
+                                            .add(method)
+                                    }
                                     crateImplMethodOverloadCandidates
                                         .getOrPut(implOwnerKt to cleanRaw) { mutableListOf() }
                                         .add(qualifiedSelf to method)
@@ -3651,6 +3662,11 @@ private class CrateAbiSessionScanner(
                                         crateImplMethodAstCandidates
                                             .getOrPut(implOwnerKt to ktFn) { mutableListOf() }
                                             .add(method)
+                                        if (curSubpkg.isNotEmpty()) {
+                                            crateImplMethodAstCandidates
+                                                .getOrPut("$curSubpkg.$implOwnerKt" to ktFn) { mutableListOf() }
+                                                .add(method)
+                                        }
                                         crateImplMethodOverloadCandidates
                                             .getOrPut(implOwnerKt to ktFn) { mutableListOf() }
                                             .add(qualifiedSelf to method)

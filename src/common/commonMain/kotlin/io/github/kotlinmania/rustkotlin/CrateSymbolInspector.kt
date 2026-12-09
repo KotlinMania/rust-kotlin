@@ -518,6 +518,7 @@ internal class CrateSymbolInspector(
     val declaredTypeNames: MutableSet<String> = linkedSetOf()
     val attachableTypeNames: MutableSet<String> = linkedSetOf()
     val unitStructNames: MutableSet<String> = linkedSetOf()
+    val cloneDerivingTypes: MutableSet<String> = linkedSetOf()
     val enumTypeNames: MutableSet<String> = linkedSetOf()
     val unionTypeNames: MutableSet<String> = linkedSetOf()
     val associatedTypeDecls: MutableMap<String, AssocTypeDecl> = linkedMapOf()
@@ -592,6 +593,7 @@ internal class CrateSymbolInspector(
     fun mergeSharedModuleSymbols(other: CrateSymbolInspector) {
         declaredTypeNames.addAll(other.declaredTypeNames)
         unitStructNames.addAll(other.unitStructNames)
+        cloneDerivingTypes.addAll(other.cloneDerivingTypes)
         unionTypeNames.addAll(other.unionTypeNames)
         typeAliasTargets.putAll(other.typeAliasTargets)
         declaredConstNames.putAll(other.declaredConstNames)
@@ -1079,6 +1081,9 @@ internal class CrateSymbolInspector(
             declaredTypeNames += name
             attachableTypeNames += name
             recordTypeDefaultArgs(name, i.generics)
+        }
+        if (hasDeriveTrait(i.attrs, "Clone") || hasDeriveTrait(i.attrs, "Copy")) {
+            cloneDerivingTypes += name
         }
         when (val fields = i.fields) {
             is Fields.Unnamed -> {

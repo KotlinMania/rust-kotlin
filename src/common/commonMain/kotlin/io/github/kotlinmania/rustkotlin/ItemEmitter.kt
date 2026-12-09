@@ -474,6 +474,19 @@ internal inline fun <R> KotlinJ2KEmitter.withFunctionRenderScope(
     }
 }
 
+internal fun KotlinJ2KEmitter.shouldEmitConstAsComputedGetter(renderedType: String): Boolean {
+    val head =
+        renderedType
+            .removeSuffix("?")
+            .trim()
+            .headKotlinTypePath()
+            .simpleKotlinTypeName()
+    if (head.isEmpty() || head in inspector.enumTypeNames || head in inspector.declaredTraitsByName) return false
+    if (head.startsWith("Atomic") || head == "LocalKey" || head == "OnceLock") return false
+    val localStructFields = inspector.structFieldNamesByType[head]
+    return localStructFields != null && localStructFields.isNotEmpty()
+}
+
 private fun KotlinJ2KEmitter.renderConstOrStaticItem(
     leadingTrivia: String,
     attrs: List<Attribute>,
@@ -485,6 +498,7 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
     indent: String,
     scopeSignatures: MutableMap<String, Int>,
     isLocalItem: Boolean,
+    isConstItem: Boolean = false,
 ): String {
     val (headerSb, visStr) = beginItemHeaderAndVisibility(leadingTrivia, attrs, vis, indent, isLocalItem)
     val cleanRaw = rawIdent.removePrefix("r#")
@@ -525,6 +539,7 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
             typeText = renderedTy,
             initializerExpr = initExpr,
             multilineBatchIndent = headerContext.isBatchCrateOutput,
+            useComputedGetter = isConstItem && !isLocalItem && shouldEmitConstAsComputedGetter(renderedTy),
         ).render()
 }
 
@@ -562,6 +577,7 @@ internal fun KotlinJ2KEmitter.renderItemConst(
         indent = indent,
         scopeSignatures = scopeSignatures,
         isLocalItem = isLocalItem,
+        isConstItem = true,
     )
 }
 
@@ -582,6 +598,7 @@ internal fun KotlinJ2KEmitter.renderItemStatic(
         indent = indent,
         scopeSignatures = scopeSignatures,
         isLocalItem = isLocalItem,
+        isConstItem = false,
     )
 
 internal fun KotlinJ2KEmitter.renderItemType(
@@ -1245,16 +1262,22 @@ private fun KotlinJ2KEmitter.buildFieldEqualsAndHashCodeMethods(
     fields: List<Pair<String, String>>,
     memberIndent: String,
 ): List<String> {
-    val eqLines = mutableListOf<String>()
-    eqLines += "${memberIndent}override fun equals(other: Any?): Boolean {"
-    eqLines += "$memberIndent    if (this === other) return true"
-    eqLines += "$memberIndent    if (other !is $typeCheckTarget) return false"
-    for ((fName, fType) in fields) {
-        val cond = if (isPrimitiveArrayRenderedType(fType)) "!this.$fName.contentEquals(other.$fName)" else "this.$fName != other.$fName"
-        eqLines += "$memberIndent    if ($cond) return false"
-    }
-    eqLines += "$memberIndent    return true"
-    eqLines += "$memberIndent}"
+    val eqMethod =
+        if (fields.isEmpty()) {
+            "${memberIndent}override fun equals(other: Any?): Boolean = other is $typeCheckTarget"
+        } else {
+            val eqLines = mutableListOf<String>()
+            eqLines += "${memberIndent}override fun equals(other: Any?): Boolean {"
+            eqLines += "$memberIndent    if (this === other) return true"
+            eqLines += "$memberIndent    if (other !is $typeCheckTarget) return false"
+            for ((fName, fType) in fields) {
+                val cond = if (isPrimitiveArrayRenderedType(fType)) "!this.$fName.contentEquals(other.$fName)" else "this.$fName != other.$fName"
+                eqLines += "$memberIndent    if ($cond) return false"
+            }
+            eqLines += "$memberIndent    return true"
+            eqLines += "$memberIndent}"
+            eqLines.joinToString("\n")
+        }
 
     fun fieldHashExpr(fName: String, fType: String): String =
         when {
@@ -1277,7 +1300,7 @@ private fun KotlinJ2KEmitter.buildFieldEqualsAndHashCodeMethods(
                     append("$memberIndent    return result\n$memberIndent}")
                 }
         }
-    return listOf(eqLines.joinToString("\n"), hashMethod)
+    return listOf(eqMethod, hashMethod)
 }
 
 internal fun KotlinJ2KEmitter.buildArrayAwareDataClassMethods(
@@ -1745,7 +1768,7 @@ private class StructDeclarationEmitter(
                         "$indent    public ${cloneOpenMod}fun clone(): $selfTypeWithGenerics = $typeName(${fieldNameAndTypes.joinToString(", ") { it.first }})"
                     }
             }
-            if (!isDataClass && !isOpaqueHandle && liveField == null && fieldNameAndTypes.isNotEmpty()) {
+            if (!isDataClass && !isOpaqueHandle && liveField == null) {
                 val starSuffix = if (typeParamCount > 0) "<" + List(typeParamCount) { "*" }.joinToString(", ") + ">" else ""
                 val derivesEqOrHash =
                     hasDeriveTrait(item.attrs, "PartialEq") ||

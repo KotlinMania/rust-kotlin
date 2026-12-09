@@ -12290,4 +12290,287 @@ class BTreeBatchTranslationTest {
         assertContains(stdioAndNetKt, "p.stripPrefix(\".\").unwrapOr(p)")
         assertFalse(stdioAndNetKt.contains("p.stripPrefix(\".\") ?: p"))
     }
+
+    @Test
+    fun wave69AnstyleValueSemanticsAndStdProcessFsExitAndStdio() {
+        val coreNs = CoreIntrinsicLowering.DEFAULT_CORE_NAMESPACE
+        val allocNs = CoreIntrinsicLowering.DEFAULT_ALLOC_NAMESPACE
+        val stdNs = CoreIntrinsicLowering.DEFAULT_STD_NAMESPACE
+
+        // 1. anstyle-kotlin: 0-field unit struct equals/hashCode, computed getter for struct consts,
+        //    and by-value `mut self` cloning `this` before mutating fields.
+        val anstyleSource =
+            """
+            #[derive(Copy, Clone, Default, Debug, PartialEq, Eq, Hash)]
+            pub struct Reset;
+
+            #[derive(Copy, Clone, Default, PartialEq, Eq, Hash)]
+            pub struct Effects(u16);
+
+            impl Effects {
+                pub const PLAIN: Self = Effects(0);
+                pub const BOLD: Self = Effects(1);
+
+                pub const fn new() -> Self {
+                    Self::PLAIN
+                }
+
+                pub const fn insert(mut self, other: Effects) -> Self {
+                    self.0 |= other.0;
+                    self
+                }
+            }
+            """.trimIndent()
+        val anstyleKt =
+            renderSingleKotlinFile(
+                source = anstyleSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "ai.solace.tui.anstyle",
+                        projectGroup = "ai.solace.tui",
+                        projectNamespace = "ai.solace.tui.anstyle",
+                        crateNamespaces = mapOf("core" to coreNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(anstyleKt, "override fun equals(other: Any?): Boolean = other is Reset")
+        assertContains(anstyleKt, "override fun hashCode(): Int = 0")
+        assertContains(anstyleKt, "public val PLAIN: Effects\n            get() = Effects(0u.toUShort())")
+        assertContains(anstyleKt, "val selfMut = this.clone()")
+        assertContains(anstyleKt, "selfMut.value = selfMut.value or other.value")
+        assertContains(anstyleKt, "return selfMut")
+
+        // 2. thread_local! expands even when a crate-local `macro_rules! thread_local` exists (std::io::stdio),
+        //    AND cfg_select! in commonMain with only OS/family arms + `_` selects portable `_` arm (std::sys::exit).
+        val stdioExitSource =
+            """
+            macro_rules! thread_local {
+                (${'$'}(${'$'}t:tt)*) => {};
+            }
+
+            use core::cell::Cell;
+
+            thread_local! {
+                /// Captured output stream.
+                static OUTPUT_CAPTURE: Cell<Option<i32>> = const {
+                    Cell::new(None)
+                }
+            }
+
+            cfg_select! {
+                target_os = "linux" => {
+                    pub fn unique_thread_exit() {
+                        let _ = 1;
+                    }
+                }
+                _ => {
+                    pub fn unique_thread_exit() {}
+                }
+            }
+            """.trimIndent()
+        val stdioExitKt =
+            renderSingleKotlinFile(
+                source = stdioExitSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.exit",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(stdioExitKt, "public val OUTPUT_CAPTURE: Cell<Int?>")
+        assertContains(stdioExitKt, "public fun uniqueThreadExit() {}")
+        assertFalse(stdioExitKt.contains("val _ = 1"))
+
+        // 3. Crate-level: scoped Mutex.lock() resolution, ReadDir nominal Iterator element inference,
+        //    AsRef<Path> param deref coercion, and String -> Path.new(...) coercion.
+        val stdSources =
+            listOf(
+                "sync/poison/mutex.rs" to
+                    """
+                    pub struct PoisonError<T>(pub T);
+                    pub type LockResult<T> = Result<T, PoisonError<T>>;
+                    pub struct MutexGuard<T>(pub T);
+                    impl<T> core::ops::Deref for MutexGuard<T> {
+                        type Target = T;
+                        fn deref(&self) -> &T { &self.0 }
+                    }
+                    pub struct Mutex<T>(pub T);
+                    impl<T> Mutex<T> {
+                        pub fn lock(&self) -> LockResult<MutexGuard<T>> { Ok(MutexGuard(self.0)) }
+                    }
+                    """.trimIndent(),
+                "sync/nonpoison/mutex.rs" to
+                    """
+                    pub struct MutexGuard<T>(pub T);
+                    pub struct Mutex<T>(pub T);
+                    impl<T> Mutex<T> {
+                        pub fn lock(&self) -> MutexGuard<T> { MutexGuard(self.0) }
+                    }
+                    """.trimIndent(),
+                "path.rs" to
+                    """
+                    pub struct Path;
+                    impl Path {
+                        pub fn new(_s: &str) -> &Path { &Path }
+                        pub fn strip_prefix<P: AsRef<Path>>(&self, _base: P) -> Result<&Path, i32> { Ok(self) }
+                    }
+                    pub struct PathBuf;
+                    impl core::ops::Deref for PathBuf {
+                        type Target = Path;
+                        fn deref(&self) -> &Path { Path::new("") }
+                    }
+                    """.trimIndent(),
+                "fs.rs" to
+                    """
+                    use crate::path::{Path, PathBuf};
+                    pub struct DirEntry;
+                    impl DirEntry {
+                        pub fn path(&self) -> PathBuf { PathBuf }
+                    }
+                    pub struct ReadDir;
+                    impl Iterator for ReadDir {
+                        type Item = Result<DirEntry, i32>;
+                        fn next(&mut self) -> Option<Result<DirEntry, i32>> { None }
+                    }
+                    pub fn read_dir<P: AsRef<Path>>(_path: P) -> Result<ReadDir, i32> { Ok(ReadDir) }
+                    pub fn remove_file<P: AsRef<Path>>(_path: P) -> Result<(), i32> { Ok(()) }
+                    """.trimIndent(),
+                "sys/fs/common.rs" to
+                    """
+                    use crate::fs::{read_dir, remove_file};
+                    use crate::path::Path;
+                    use crate::sync::poison::mutex::Mutex;
+
+                    pub fn clean_dir(path: &Path) -> Result<(), i32> {
+                        for child in read_dir(path)? {
+                            let child = child?;
+                            remove_file(&child.path())?;
+                        }
+                        let _ = path.strip_prefix(".");
+                        Ok(())
+                    }
+
+                    pub fn lock_val(m: &Mutex<i32>) -> i32 {
+                        let _g = m.lock().unwrap_or_else(|e| e.0);
+                        0
+                    }
+                    """.trimIndent(),
+            )
+        val crateMeta = buildCrateRawAbiMetadataFromSources(stdSources, splitModuleRoots = true)
+        val commonHeader =
+            FileHeaderContext(
+                packageName = "$stdNs.sys.fs.common",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = stdNs,
+                crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                isBatchCrateOutput = true,
+                portLintDirective = "none",
+            ).withCrateMetadata(crateMeta)
+        val commonKt = renderSingleKotlinFile(stdSources.last().second, commonHeader).text
+        assertContains(commonKt, "removeFile(child1.path().deref())")
+        assertContains(commonKt, "path.stripPrefix(Path.new(\".\"))")
+        assertFalse(commonKt.contains("m.lock().deref()"), "Expected no bogus .deref() on LockResult:\n$commonKt")
+
+        // 4. CfgModuleDispatcher: unit enum variants (Stdio.Inherit/Null/MakePipe),
+        //    sibling-submodule Command.spawn extension, and alias-normalized Stdio.Companion.from(ChildPipe).
+        val processSources =
+            mapOf(
+                "sys/pipe/mod.rs" to
+                    """
+                    cfg_select! {
+                        unix => { mod unix; pub use unix::Pipe; }
+                        _ => { mod unsupported; pub use unsupported::Pipe; }
+                    }
+                    """.trimIndent(),
+                "sys/pipe/unix.rs" to "pub struct FileDesc;\npub type Pipe = FileDesc;\n",
+                "sys/pipe/unsupported.rs" to "pub struct Pipe;\n",
+                "sys/process/mod.rs" to
+                    """
+                    cfg_select! {
+                        unix => { mod unix; use unix as imp; }
+                        windows => { mod windows; use windows as imp; }
+                        _ => { mod unsupported; use unsupported as imp; }
+                    }
+                    pub use imp::{ChildPipe, Command, Stdio};
+                    """.trimIndent(),
+                "sys/process/unix/mod.rs" to
+                    """
+                    mod common;
+                    mod unix;
+                    pub use self::common::{ChildPipe, Command, Stdio};
+                    """.trimIndent(),
+                "sys/process/unix/common.rs" to
+                    """
+                    pub type ChildPipe = crate::sys::pipe::Pipe;
+                    pub struct Command;
+                    pub enum Stdio { Inherit, Null, MakePipe, Fd(ChildPipe) }
+                    impl From<crate::sys::pipe::unix::FileDesc> for Stdio {
+                        fn from(_fd: crate::sys::pipe::unix::FileDesc) -> Stdio { Stdio::Inherit }
+                    }
+                    """.trimIndent(),
+                "sys/process/unix/unix.rs" to
+                    """
+                    use super::common::{Command, Stdio};
+                    impl Command {
+                        pub fn spawn(&mut self, default: Stdio, needs_stdin: bool) -> i32 { 0 }
+                    }
+                    """.trimIndent(),
+                "sys/process/windows.rs" to
+                    """
+                    pub struct ChildPipe;
+                    pub struct Command;
+                    impl Command {
+                        pub fn spawn(&mut self, default: Stdio, needs_stdin: bool) -> i32 { 0 }
+                    }
+                    pub enum Stdio { Inherit, Null, MakePipe }
+                    impl From<ChildPipe> for Stdio {
+                        fn from(_pipe: ChildPipe) -> Stdio { Stdio::Inherit }
+                    }
+                    """.trimIndent(),
+                "sys/process/unsupported.rs" to
+                    """
+                    pub struct ChildPipe;
+                    pub struct Command;
+                    impl Command {
+                        pub fn spawn(&mut self, _default: Stdio, _needs_stdin: bool) -> i32 { 0 }
+                    }
+                    pub enum Stdio { Inherit, Null, MakePipe }
+                    impl From<ChildPipe> for Stdio {
+                        fn from(_pipe: ChildPipe) -> Stdio { Stdio::Inherit }
+                    }
+                    """.trimIndent(),
+            )
+        val procDispatcher =
+            findCfgModuleDispatcher(
+                file = recognizeRust(processSources.getValue("sys/process/mod.rs")).file,
+                moduleRelativePath = "sys/process/mod.rs",
+                baseProfile = CfgTargetProfile(),
+                readModuleSource = { processSources[it] },
+            )
+        val nonNullProcDispatcher = requireNotNull(procDispatcher) { "Expected process CfgModuleDispatcher" }
+        val commonProcKt =
+            translateModuleRootIntoFocusedChunks(
+                source = processSources.getValue("sys/process/mod.rs"),
+                modulePascalName = "Process",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.process",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Common(nonNullProcDispatcher),
+            ).single().text
+        assertContains(commonProcKt, "public data object Inherit : Stdio")
+        assertContains(commonProcKt, "public data object Null : Stdio")
+        assertContains(commonProcKt, "public data object MakePipe : Stdio")
+        assertContains(commonProcKt, "public expect fun Command.spawn(default: Stdio, needsStdin: Boolean): Int")
+        assertContains(commonProcKt, "public expect fun Stdio.Companion.from(value: ChildPipe): Stdio")
+    }
 }

@@ -573,6 +573,7 @@ internal open class KotlinDeclarationEmitter(
         typeText: String,
         initializerExpr: String,
         multilineBatchIndent: Boolean = false,
+        useComputedGetter: Boolean = false,
     ): KotlinDeclarationEmitter =
         apply {
             emitLeadingPreformatted(leadingHeader)
@@ -585,14 +586,29 @@ internal open class KotlinDeclarationEmitter(
             ident(name)
             punct(':')
             raw(typeText)
-            operator("=")
-            if (multilineBatchIndent && '\n' in initializerExpr) {
+            if (useComputedGetter) {
                 newline()
                 indented {
-                    raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                    if (multilineBatchIndent && '\n' in initializerExpr) {
+                        raw("get() =")
+                        newline()
+                        indented {
+                            raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                        }
+                    } else {
+                        raw("get() = $initializerExpr")
+                    }
                 }
             } else {
-                raw(initializerExpr)
+                operator("=")
+                if (multilineBatchIndent && '\n' in initializerExpr) {
+                    newline()
+                    indented {
+                        raw(KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit))
+                    }
+                } else {
+                    raw(initializerExpr)
+                }
             }
         }
 

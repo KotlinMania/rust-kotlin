@@ -944,6 +944,15 @@ internal abstract class CfgArmSelector<T> {
         }
         if (candidates.isEmpty()) return emptyList()
         val hasNonWildcard = candidates.any { !it.second }
+        val wildcardCandidate = candidates.firstOrNull { it.second }
+        if (wildcardCandidate != null &&
+            hasNonWildcard &&
+            TranslationSession.cfgTargetProfile.targetOs == null &&
+            TranslationSession.cfgTargetProfile.targetFamilies == null &&
+            candidates.filterNot { it.second }.all { (arm, _) -> isOsOrFamilyCfgPredicateTokens(arm.predicateTokens.orEmpty()) }
+        ) {
+            return if (wildcardCandidate.first.bodyTokens.isEmpty()) emptyList() else parseArmBody(wildcardCandidate.first.bodyTokens)
+        }
         val seenKeys = linkedSetOf<String>()
         val collected = mutableListOf<T>()
         for ((arm, isWildcard) in candidates) {
@@ -966,6 +975,24 @@ internal abstract class CfgArmSelector<T> {
             collected += parsed
         }
         return collected
+    }
+}
+
+private fun isOsOrFamilyCfgPredicateTokens(tokens: List<TokenTree>): Boolean {
+    val cursor = RustTokenCursor(tokens)
+    return when {
+        cursor.size == 1 -> cursor.identAt(0) in setOf("unix", "windows")
+        cursor.size == 3 && cursor.punctCharAt(1) == '=' ->
+            cursor.identAt(0) in setOf("target_os", "target_family", "target_vendor", "target_env")
+        cursor.size == 2 && cursor.identAt(0) in setOf("all", "any", "not") ->
+            cursor.groupAt(1)?.let { group ->
+                val parts =
+                    RustTokenCursor(group.stream().toList())
+                        .splitByTopLevelPunct(',')
+                        .filter { it.isNotEmpty() }
+                parts.isNotEmpty() && parts.any(::isOsOrFamilyCfgPredicateTokens)
+            } == true
+        else -> false
     }
 }
 

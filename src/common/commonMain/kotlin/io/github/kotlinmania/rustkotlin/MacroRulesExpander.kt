@@ -1416,6 +1416,14 @@ internal class MacroRulesFileExpander(
                 continue
             }
             if (item is Item.Macro && item.ident == null) {
+                val expandedThreadLocal = tryExpandThreadLocalMacro(item.mac)
+                if (expandedThreadLocal != null) {
+                    val expanded = withExpansionDepth(depth + 1) { expandAndFoldItemList(expandedThreadLocal, depth + 1) }
+                    val propagated = propagateOuterAttrsToItems(item.attrs, expanded)
+                    attachWrapperSpansToFirstExpandedItem(collectTransitiveWrapperSpansForItem(item), propagated)
+                    result.addAll(propagated)
+                    continue
+                }
                 val def = resolveLocalMacroDefinition(item.mac)
                 val builtinCfgName = if (def == null) resolveBuiltinCfgMacroName(item.mac) else null
                 if (builtinCfgName != null) {
@@ -1667,6 +1675,12 @@ internal class MacroRulesFileExpander(
                         result.addAll(expandedItems.map { Stmt.ItemStmt(item = it) })
                         continue
                     }
+                }
+                val expandedThreadLocalStmt = tryExpandThreadLocalMacro(stmt.mac)
+                if (expandedThreadLocalStmt != null) {
+                    val tlStmts = expandedThreadLocalStmt.map { Stmt.ItemStmt(item = it) }
+                    result.addAll(withExpansionDepth(depth + 1) { expandAndFoldBlockStmts(tlStmts, depth + 1) })
+                    continue
                 }
                 if (def != null) {
                     val expanded = tryExpandMacroStmts(def, stmt.mac, depth)

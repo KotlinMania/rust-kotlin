@@ -1433,6 +1433,7 @@ private fun executeTranslate(
     val partitionPlansByRoot = linkedMapOf<String, CrateCfgPartitionPlan>()
     val cfgDispatchersByInputPath = linkedMapOf<String, CfgModuleDispatcher>()
     val preScannedDispatcherExportsByRoot = linkedMapOf<String, MutableList<Triple<String, String, String>>>()
+    val preScannedDispatcherCompanionExtsByRoot = linkedMapOf<String, MutableMap<String, MutableList<String>>>()
     val disabledByRoot = mutableMapOf<String, Set<String>>()
     val disabledWithTestByRoot = mutableMapOf<String, Set<String>>()
     if (enableCfgPartitioning || (parsed.recursive && discovered.size > 1)) {
@@ -1519,6 +1520,18 @@ private fun executeTranslate(
                         }
                         for (raw in dispatcher.functions) {
                             exports += Triple(subpkg, raw, rustFunctionIdentToKotlin(raw))
+                        }
+                        for (ext in dispatcher.forwardedExtensionMethods) {
+                            val ownerKt = rustTypeIdentToKotlin(ext.ownerType)
+                            val ktFn =
+                                rustFunctionIdentToKotlin(
+                                    ext.member.method.sig
+                                        .cleanFnName(),
+                                )
+                            preScannedDispatcherCompanionExtsByRoot
+                                .getOrPut(discRoot) { linkedMapOf() }
+                                .getOrPut("$ownerKt.$ktFn") { mutableListOf() }
+                                .let { list -> if (subpkg !in list) list += subpkg }
                         }
                     }
                     dispatcher.refinedPosixBackendPath?.let { path ->
@@ -1866,8 +1879,18 @@ private fun executeTranslate(
     val batchSiblingSubpkgLeavesByRoot = linkedMapOf<String, MutableMap<String, String>>()
     val batchSiblingFlatModulesByRoot = linkedMapOf<String, MutableSet<String>>()
     val dispatcherExportsByRoot = linkedMapOf<String, MutableList<Triple<String, String, String>>>()
+    val dispatcherCompanionExtsByRoot = linkedMapOf<String, MutableMap<String, MutableList<String>>>()
     for ((discRoot, preExports) in preScannedDispatcherExportsByRoot) {
         dispatcherExportsByRoot.getOrPut(discRoot) { mutableListOf() }.addAll(preExports)
+    }
+    for ((discRoot, preExts) in preScannedDispatcherCompanionExtsByRoot) {
+        val target = dispatcherCompanionExtsByRoot.getOrPut(discRoot) { linkedMapOf() }
+        for ((k, subpkgs) in preExts) {
+            val dest = target.getOrPut(k) { mutableListOf() }
+            for (subpkg in subpkgs) {
+                if (subpkg !in dest) dest += subpkg
+            }
+        }
     }
     for (plan in plannedEntries) {
         val ent = plan.entry
@@ -1887,6 +1910,18 @@ private fun executeTranslate(
             }
             for (raw in dispatcher.functions) {
                 exports += Triple(subpkg, raw, rustFunctionIdentToKotlin(raw))
+            }
+            for (ext in dispatcher.forwardedExtensionMethods) {
+                val ownerKt = rustTypeIdentToKotlin(ext.ownerType)
+                val ktFn =
+                    rustFunctionIdentToKotlin(
+                        ext.member.method.sig
+                            .cleanFnName(),
+                    )
+                dispatcherCompanionExtsByRoot
+                    .getOrPut(discRoot) { linkedMapOf() }
+                    .getOrPut("$ownerKt.$ktFn") { mutableListOf() }
+                    .let { list -> if (subpkg !in list) list += subpkg }
             }
         }
         if (isRustModuleRootFileName(fileName)) continue
@@ -2095,6 +2130,7 @@ private fun executeTranslate(
             dispatcherExports.associate { (subpkg, name, kotlinName) ->
                 if (subpkg.isEmpty()) name to kotlinName else "$subpkg.$name" to "$subpkg.$kotlinName"
             }
+        val dispatcherCompanionExts = metadataRoot?.let(dispatcherCompanionExtsByRoot::get).orEmpty()
         val constantReexports = metadataRoot?.let(constantReexportsByRoot::get)
 
         val headerContext =
@@ -2151,7 +2187,18 @@ private fun executeTranslate(
                 cratePubUseReexports = crateMetadata.pubUseReexports - dispatcherReexports,
                 cratePlatformDispatcherExports = dispatcherKotlinPaths + constantReexports?.visiblePaths.orEmpty(),
                 cratePubUseGlobs = crateMetadata.pubUseGlobs,
-                crateCompanionExtensionSubpackages = crateMetadata.companionExtensionSubpackages,
+                crateCompanionExtensionSubpackages =
+                    if (dispatcherCompanionExts.isEmpty()) {
+                        crateMetadata.companionExtensionSubpackages
+                    } else {
+                        buildMap {
+                            putAll(crateMetadata.companionExtensionSubpackages)
+                            for ((k, subpkgs) in dispatcherCompanionExts) {
+                                val merged = (get(k).orEmpty() + subpkgs).distinct()
+                                put(k, merged)
+                            }
+                        }
+                    },
                 crateTypeAliasTargetOwners = crateMetadata.typeAliasTargetOwners,
                 crateAssocProjectingTypeAliases = crateMetadata.assocProjectingTypeAliases,
                 crateUnitStructs = crateMetadata.unitStructs,

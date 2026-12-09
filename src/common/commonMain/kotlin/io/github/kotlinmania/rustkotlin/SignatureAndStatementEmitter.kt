@@ -7028,8 +7028,57 @@ private class BindingSetMutationScanner(
     }
 }
 
+private class ByValueSelfMutationScanner(
+    emitter: KotlinJ2KEmitter,
+) : ScopedMutationAstScanner(emitter, includeCompoundBinaryAssign = true) {
+    private fun rootReferencesSelf(expr: Expr): Boolean {
+        var cur: Expr = expr
+        while (true) {
+            cur =
+                when (cur) {
+                    is Expr.Paren -> cur.expr
+                    is Expr.Group -> cur.expr
+                    is Expr.Field -> cur.base
+                    is Expr.Index -> cur.expr
+                    is Expr.Unary -> if (cur.op is UnOp.Deref) cur.expr else return false
+                    is Expr.Tuple -> return cur.elems.toList().any(::rootReferencesSelf)
+                    is Expr.Path -> return cur.qself == null && cur.path.isIdent("self")
+                    else -> return false
+                }
+        }
+    }
+
+    override fun matchesLhs(lhs: Expr): Boolean = rootReferencesSelf(lhs)
+
+    override fun visitExprReference(e: Expr.Reference) {
+        if (matched) return
+        if (e.mutability != null && rootReferencesSelf(e.expr)) {
+            markMatched()
+            return
+        }
+        super.visitExprReference(e)
+    }
+}
+
 internal fun KotlinJ2KEmitter.blockReassignsDirectSelf(block: Block): Boolean =
     DirectSelfReassignmentScanner(this).also { it.visitBlock(block) }.mutated
+
+private fun KotlinJ2KEmitter.blockMutatesSelf(block: Block): Boolean =
+    ByValueSelfMutationScanner(this).also { it.visitBlock(block) }.mutated
+
+private fun KotlinJ2KEmitter.canCloneByValueMutSelfOwner(selfTypeName: String): Boolean {
+    val ownerBase =
+        selfTypeName
+            .removeSuffix("?")
+            .trim()
+            .headKotlinTypePath()
+            .simpleKotlinTypeName()
+    if (ownerBase.isEmpty()) return false
+    val fields = inspector.structFieldNamesByType[ownerBase] ?: return false
+    if (fields.isEmpty()) return false
+    return ownerBase in inspector.cloneDerivingTypes ||
+        "clone" in inspector.instanceMethodsByType[ownerBase].orEmpty()
+}
 
 internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
     sig: Signature,
@@ -7042,11 +7091,27 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
     var paramIdx = 0
     for (arg in sig.inputs) {
         if (arg is FnArg.Receiver) {
-            if (hasWritableSliceReceiver || blockReassignsDirectSelf(block)) {
-                val shadowSelf = bindScopedValueIdent("self", arg.span(), mutable = true, baseKotlinName = "selfMut")
+            val isDirectSelfReassigned = blockReassignsDirectSelf(block)
+            val isByValueMutSelf =
+                !hasWritableSliceReceiver &&
+                    arg.kind is ReceiverKind.Value &&
+                    arg.mutability != null &&
+                    sig.cleanFnName() != "clone" &&
+                    selfTypeName != null &&
+                    canCloneByValueMutSelfOwner(selfTypeName)
+            val needsByValueClone = isByValueMutSelf && (isDirectSelfReassigned || blockMutatesSelf(block))
+            if (hasWritableSliceReceiver || isDirectSelfReassigned || needsByValueClone) {
+                val isVar = hasWritableSliceReceiver || isDirectSelfReassigned
+                val shadowSelf = bindScopedValueIdent("self", arg.span(), mutable = isVar, baseKotlinName = "selfMut")
                 if (selfTypeName != null) currentTypedLocals = currentTypedLocals + (shadowSelf to selfTypeName)
-                val binding = if (hasWritableSliceReceiver) "by this" else "= this"
-                shadows += "${innerIndent}var $shadowSelf $binding"
+                val kw = if (isVar) "var" else "val"
+                val binding =
+                    when {
+                        hasWritableSliceReceiver -> "by this"
+                        needsByValueClone -> "= this.clone()"
+                        else -> "= this"
+                    }
+                shadows += "${innerIndent}$kw $shadowSelf $binding"
             }
             continue
         }

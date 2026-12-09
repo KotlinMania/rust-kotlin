@@ -348,6 +348,28 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                             }
                         }
                 }
+            ?: parsed
+                .takeIf {
+                    it.simpleName.isNotEmpty() &&
+                        it.simpleName.first().isUpperCase() &&
+                        it.simpleName !in setOf("Unit", "Nothing", "Any", "Boolean", "Char", "String", "Result", "Option") &&
+                        resolveNumericKind(it.simpleName) == null
+                }?.let { nominal ->
+                    val owner = nominal.simpleName
+                    val nextRet =
+                        inspector.implMethodReturnSynTypes[owner to "next"]?.let { renderType(it, selfTypeName = nominal.nonNullText) }
+                            ?: scopedAbiKeysForRenderedType(nominal.nonNullText).firstNotNullOfOrNull { scopedKey ->
+                                headerContext.crateFnReturnTypes["$scopedKey.next"]
+                            }
+                            ?: headerContext.crateFnReturnTypes["$owner.next"]
+                            ?: headerContext.externalCrateFnReturnTypes["$owner.next"]
+                    nextRet
+                        ?.trim()
+                        ?.takeIf { it.endsWith("?") }
+                        ?.removeSuffix("?")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                }
     }
 
 internal fun KotlinJ2KEmitter.isKnownNonNullableNonOptionReceiver(
@@ -4502,7 +4524,56 @@ internal fun KotlinJ2KEmitter.getFnLookupIndex(): EmitterFnLookupIndex {
 
 internal fun Signature.typedParamSynTypeAt(idx: Int): SynType? {
     val typedParams = inputs.toList().filterIsInstance<FnArg.Typed>()
-    return typedParams.getOrNull(idx)?.patType?.ty
+    val rawTy = typedParams.getOrNull(idx)?.patType?.ty ?: return null
+    val rawPath = unwrapSynType(rawTy) as? SynType.Path
+    if (rawPath != null &&
+        rawPath.qself == null &&
+        rawPath.path.segments.len() == 1 &&
+        rawPath.path.segments
+            .last()
+            ?.arguments is PathArguments.None
+    ) {
+        val tpRaw = rawPath.path.lastCleanIdent()
+        if (tpRaw != null) {
+            val allBounds = mutableListOf<TypeParamBound.Trait>()
+            for (gp in generics.params.toList()) {
+                if (gp is GenericParam.TypeParam && gp.ident.cleanIdent() == tpRaw) {
+                    gp.bounds
+                        .toList()
+                        .filterIsInstance<TypeParamBound.Trait>()
+                        .filter { it.maybe == null }
+                        .let(allBounds::addAll)
+                }
+            }
+            generics.whereClause?.predicates?.toList()?.forEach { pred ->
+                if (pred is WherePredicate.TypePredicate) {
+                    val bPath = unwrapSynType(pred.boundedTy) as? SynType.Path
+                    if (bPath != null && bPath.qself == null && bPath.path.segments.len() == 1 && bPath.path.lastCleanIdent() == tpRaw) {
+                        pred.bounds
+                            .toList()
+                            .filterIsInstance<TypeParamBound.Trait>()
+                            .filter { it.maybe == null }
+                            .let(allBounds::addAll)
+                    }
+                }
+            }
+            val singleBound =
+                allBounds.singleOrNull { b ->
+                    b.path.lastCleanIdent() !in setOf("Sized", "Send", "Sync", "Unpin", "Copy", "Clone")
+                }
+            val lastSeg = singleBound?.path?.segments?.last()
+            if (lastSeg?.cleanIdent() in setOf("AsRef", "Into", "Borrow")) {
+                val typeArgs =
+                    (lastSeg?.arguments as? PathArguments.AngleBracketed)
+                        ?.args
+                        ?.toList()
+                        ?.filterIsInstance<GenericArgument.TypeArg>()
+                        .orEmpty()
+                if (typeArgs.size == 1) return typeArgs[0].type
+            }
+        }
+    }
+    return rawTy
 }
 
 internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
@@ -5306,8 +5377,23 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     }
     if (currentEnclosingFunctionName == "deref" && renderedExpr == "this") return renderedExpr
     val trimmedExpr = renderedExpr.trim()
-    if (trimmedExpr == "null" || trimmedExpr.startsWith("error(") || trimmedExpr.startsWith("\"")) return renderedExpr
+    if (trimmedExpr == "null" || trimmedExpr.startsWith("error(")) return renderedExpr
     val inferredActual = inferExprRenderedType(sourceExpr, selfTypeName)?.trim()
+    if (cleanExpected.simpleKotlinTypeName() == "Path" &&
+        "Path" !in inspector.declaredTypeNames &&
+        !trimmedExpr.startsWith("Path.new(") &&
+        (trimmedExpr.startsWith("\"") || inferredActual == "String")
+    ) {
+        val pathRef =
+            if ("Path" in importedSimpleNameToPkg) {
+                "Path"
+            } else {
+                val stdNs = CoreIntrinsicLowering.resolveStdNamespace(headerContext)
+                bindOrQualifyResolvedCrossSymbol("$stdNs.path.Path")
+            }
+        return "$pathRef.new($renderedExpr)"
+    }
+    if (trimmedExpr.startsWith("\"")) return renderedExpr
     val mutablePlaceInner = mutablePlaceValueType(inferredActual)
     if (mutablePlaceInner != null &&
         mutablePlaceValueType(cleanExpected) == null &&

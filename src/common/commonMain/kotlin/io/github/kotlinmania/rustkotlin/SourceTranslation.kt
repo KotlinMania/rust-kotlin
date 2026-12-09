@@ -348,7 +348,13 @@ internal class KotlinJ2KEmitter(
     internal fun emitFile(): String {
         val (renderedItems, indexedTopLevelFnKeys, standaloneItems) = emitTopLevelBodyDeclarations(emitTestSuite = true)
         cfgModuleEmission?.let {
-            renderedItems.addAll(0, renderCfgModuleTypes(it) + renderCfgModuleConstants(it) + renderCfgModuleFunctions(it))
+            renderedItems.addAll(
+                0,
+                renderCfgModuleTypes(it) +
+                    renderCfgModuleConstants(it) +
+                    renderCfgModuleFunctions(it) +
+                    renderCfgModuleExtensionMethods(it),
+            )
         }
 
         val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

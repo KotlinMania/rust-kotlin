@@ -2069,16 +2069,83 @@ internal class RustItemHeaderTokenScanner(
         return endIdx
     }
 
+    private fun collectSingleBoundConvertibleTargets(
+        clauses: List<List<TokenTree>>,
+        out: MutableMap<String, List<TokenTree>>,
+    ) {
+        val markerTraits = setOf("Sized", "Send", "Sync", "Unpin", "Copy", "Clone")
+        val convertibleTraits = setOf("AsRef", "Into", "Borrow")
+        for (clause in clauses) {
+            val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
+            val c = RustTokenCursor(stripped)
+            val tpName = c.cleanIdentAt(0) ?: continue
+            if (tpName == "const" || tpName.firstOrNull()?.isUpperCase() != true) continue
+            if (c.punctCharAt(1) != ':' || stripped.size <= 2) continue
+            val boundsToks = stripped.subList(2, stripped.size).takeWhile { (it as? TokenTree.Punct)?.value?.asChar() != '=' }
+            val nonMarkerBounds =
+                RustTokenCursor(boundsToks).splitByTopLevelPunct('+').filter { b ->
+                    val bc = RustTokenCursor(b)
+                    val firstIdent = bc.cleanIdentAt(0)
+                    b.isNotEmpty() &&
+                        bc.punctCharAt(0) != '\'' &&
+                        !(bc.punctCharAt(0) == '?' && bc.cleanIdentAt(1) == "Sized") &&
+                        firstIdent !in markerTraits
+                }
+            if (nonMarkerBounds.size != 1) continue
+            val bound = nonMarkerBounds[0]
+            val bc = RustTokenCursor(bound)
+            val ltIdx = (0 until bc.size).firstOrNull { bc.punctCharAt(it) == '<' } ?: continue
+            val closeIdx = bc.skipBalancedAngles(ltIdx) ?: continue
+            if (closeIdx != bound.size || ltIdx <= 0) continue
+            val traitIdent = bc.cleanIdentAt(ltIdx - 1) ?: continue
+            if (traitIdent !in convertibleTraits) continue
+            val innerArgs =
+                RustTokenCursor(bound.subList(ltIdx + 1, closeIdx - 1))
+                    .splitByTopLevelPunct(',')
+                    .filter { it.isNotEmpty() && (it.firstOrNull() as? TokenTree.Punct)?.value?.asChar() != '\'' }
+            if (innerArgs.size == 1 && innerArgs[0].isNotEmpty()) {
+                out[tpName] = innerArgs[0]
+            }
+        }
+    }
+
     fun extractNonMethodFnParamTokenLists(
         startIdx: Int,
         skipLeadingSelfReceiver: Boolean = false,
     ): List<List<TokenTree>>? {
         val fnIdx = skipFnQualifiersToFnKeyword(startIdx) ?: return null
         var afterIdent = fnIdx + 2
+        val convertibleParamTargets = linkedMapOf<String, List<TokenTree>>()
         if (punctCharAt(afterIdent) == '<') {
-            afterIdent = skipBalancedAngles(afterIdent) ?: return null
+            val closeAngles = skipBalancedAngles(afterIdent) ?: return null
+            if (closeAngles > afterIdent + 1) {
+                collectSingleBoundConvertibleTargets(
+                    RustTokenCursor(trees.subList(afterIdent + 1, closeAngles - 1)).splitByTopLevelPunct(','),
+                    convertibleParamTargets,
+                )
+            }
+            afterIdent = closeAngles
         }
         val paramsGrp = groupAt(afterIdent, Delimiter.Parenthesis) ?: return null
+        var scan = afterIdent + 1
+        while (scan < size) {
+            if (punctCharAt(scan) == ';' || groupAt(scan, Delimiter.Brace) != null) break
+            if (identAt(scan) == "where") {
+                val whereStart = scan + 1
+                var whereEnd = whereStart
+                while (whereEnd < size && punctCharAt(whereEnd) != ';' && groupAt(whereEnd, Delimiter.Brace) == null) {
+                    whereEnd++
+                }
+                if (whereEnd > whereStart) {
+                    collectSingleBoundConvertibleTargets(
+                        RustTokenCursor(trees.subList(whereStart, whereEnd)).splitByTopLevelPunct(','),
+                        convertibleParamTargets,
+                    )
+                }
+                break
+            }
+            scan++
+        }
         val clauses =
             RustTokenCursor(paramsGrp.stream().toList())
                 .splitByTopLevelPunct(',')
@@ -2094,7 +2161,9 @@ internal class RustItemHeaderTokenScanner(
                 if (skipLeadingSelfReceiver && clauseIdx == 0) continue
                 return null
             }
-            paramTypes += RustTypeSliceInspector(stripped).extractBareFnParamTypeTokens()
+            val rawParamToks = RustTypeSliceInspector(stripped).extractBareFnParamTypeTokens()
+            val singleTp = if (rawParamToks.size == 1) RustTokenCursor(rawParamToks).cleanIdentAt(0) else null
+            paramTypes += if (singleTp != null) convertibleParamTargets[singleTp] ?: rawParamToks else rawParamToks
         }
         return paramTypes
     }

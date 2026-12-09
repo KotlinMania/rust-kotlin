@@ -5042,7 +5042,11 @@ internal fun KotlinJ2KEmitter.renderImplItemConst(
     val ty = renderType(item.ty, selfTypeName)
     val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
     val effectiveVis = if (isOverride) "${vis}override " else vis
-    return sb.append("${indent}${effectiveVis}val $name: $ty = $expr").toString()
+    return if (!isLocalItem && shouldEmitConstAsComputedGetter(ty)) {
+        sb.append("${indent}${effectiveVis}val $name: $ty\n$indent    get() = $expr").toString()
+    } else {
+        sb.append("${indent}${effectiveVis}val $name: $ty = $expr").toString()
+    }
 }
 
 private fun KotlinJ2KEmitter.tryRenderSliceIndexOverloads(
