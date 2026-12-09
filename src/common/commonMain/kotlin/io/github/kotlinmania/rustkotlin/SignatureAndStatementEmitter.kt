@@ -5541,10 +5541,19 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         !headerContext.rawAbiMode &&
             selfTypeName?.simpleKotlinTypeName() in setOf("NonNull", "Unique", "AtomicPtr")
     val includeOwner = asTopLevelExtension || isCompanionMember || selfTypeName == null || isPhantomRawPtrOwner
+    val effectiveImplGenerics =
+        if (!headerContext.rawAbiMode &&
+            selfTypeName?.simpleKotlinTypeName() == "Pin" &&
+            sig.cleanFnName() in setOf("new_unchecked", "into_inner_unchecked")
+        ) {
+            null
+        } else {
+            implGenerics
+        }
     val combinedParams =
         mergeGenericParamsWithImplBounds(
             base = mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = includeOwner),
-            implGenerics = if (includeOwner && implGenerics != null && implGenerics !== ownerGenerics) implGenerics else null,
+            implGenerics = if (includeOwner && effectiveImplGenerics != null && effectiveImplGenerics !== ownerGenerics) effectiveImplGenerics else null,
         )
     val allParamsForWitness =
         mergeGenericParamsWithImplBounds(

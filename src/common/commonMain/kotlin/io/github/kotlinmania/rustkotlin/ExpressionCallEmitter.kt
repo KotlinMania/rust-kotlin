@@ -5996,9 +5996,11 @@ private object WrappingSaturatingLiteralCallRule : CalleeDispatchRule() {
                 u is Expr.Lit || (u is Expr.Unary && u.op is UnOp.Neg && emitter.unwrapParenOrGroupExpr(u.expr) is Expr.Lit)
             }
         if (!isLit) return null
-        val targetHint = emitter.currentExpectedParseTargetType ?: emitter.currentEnclosingReturnRenderedType ?: return null
-        val parsed = targetHint.removeSuffix("?").trim().asKotlinRenderedType() ?: return null
-        if (parsed.simpleName != base) return null
+        val parsed =
+            listOfNotNull(emitter.currentExpectedParseTargetType, emitter.currentEnclosingReturnRenderedType)
+                .mapNotNull { it.removeSuffix("?").trim().asKotlinRenderedType() }
+                .firstOrNull { it.simpleName == base }
+                ?: return null
         val innerKind =
             parsed.typeArgs
                 .firstOrNull()
