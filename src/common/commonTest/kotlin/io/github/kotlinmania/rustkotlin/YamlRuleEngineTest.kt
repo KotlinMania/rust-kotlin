@@ -171,14 +171,13 @@ class YamlRuleEngineTest {
         assertContains(kt, "val cow: String = text")
         assertContains(kt, ".takeIf { it.startsWith(\"pre_\") }?.removePrefix(\"pre_\")")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.drop")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.min")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.TAU")
         assertContains(kt, "drop(stripped)")
         assertContains(kt, "val tau = TAU")
         assertContains(kt, "1.1920929E-7f")
         assertContains(kt, "32u")
         assertContains(kt, "opt?.let({ v -> v + 1 }) ?: 0")
-        assertContains(kt, "min(mapped, items.len())")
+        assertContains(kt, "minOf(mapped, items.len())")
     }
 
     @Test

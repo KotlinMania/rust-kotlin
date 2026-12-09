@@ -218,8 +218,16 @@ internal fun KotlinJ2KEmitter.isRustOwnedStringType(ty: SynType?): Boolean =
 internal fun KotlinJ2KEmitter.isRenderedRustStr(type: String?): Boolean =
     type == "kotlin.String" || (type == "String" && kotlinBuiltinTypeName("String") == "String")
 
-internal fun FileHeaderContext.stdOsTypePath(name: String): String =
-    "${CoreIntrinsicLowering.resolveStdNamespace(this)}.ffi.$name"
+internal fun FileHeaderContext.stdOsTypePath(name: String): String {
+    val std = CoreIntrinsicLowering.resolveStdNamespace(this)
+    if (packageName == "$std.ffi.osstr" ||
+        crateSymbolSubpackages[name]?.contains("ffi.osstr") == true ||
+        externalCrateSymbolPackages["std"]?.get(name)?.any { it.endsWith(".ffi.osstr") } == true
+    ) {
+        return "$std.ffi.osstr.$name"
+    }
+    return "$std.ffi.$name"
+}
 
 internal fun KotlinJ2KEmitter.isRenderedStdOsType(type: String?, name: String): Boolean {
     val path = headerContext.stdOsTypePath(name)

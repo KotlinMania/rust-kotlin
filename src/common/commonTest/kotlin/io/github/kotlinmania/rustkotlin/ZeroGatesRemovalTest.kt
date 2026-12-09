@@ -155,8 +155,7 @@ class ZeroGatesRemovalTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.sync.atomic.Ordering")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.fmt.Error")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.drop")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.min")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.max")
+        assertContains(kt, "maxOf(minOf(x, y), 0)")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.slice.raw.fromRef")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f32.PI")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.result.Result")
@@ -168,8 +167,6 @@ class ZeroGatesRemovalTest {
         assertContains(kt, "marker = PhantomData()")
         assertFalse(kt.contains("MutableMap<"), "BTreeMap must not erase to MutableMap:\n$kt")
         assertFalse(kt.contains("MutableSet<"), "BTreeSet must not erase to MutableSet:\n$kt")
-        assertFalse(kt.contains("minOf("), "core::cmp::min must not rewrite to minOf:\n$kt")
-        assertFalse(kt.contains("maxOf("), "core::cmp::max must not rewrite to maxOf:\n$kt")
         ZeroUnderscoreIdentifierValidator.requireZeroViolations(kt, "ZeroGatesCrates.kt")
     }
 }

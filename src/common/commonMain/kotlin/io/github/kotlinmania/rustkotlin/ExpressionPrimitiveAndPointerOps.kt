@@ -227,8 +227,8 @@ private class ConcretePrimitiveOpEmitter(
             }
             if (rawMethod == "max" || rawMethod == "min") {
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)
-                val cmpFn = if (rawMethod == "max") "max" else "min"
-                return emitCorePackageMemberCall("$coreNs.cmp", cmpFn, rhs)
+                val helper = if (rawMethod == "max") "maxOf" else "minOf"
+                return "$helper($renderedRecv, $rhs)"
             }
             PrimitiveNumericOpCatalog.integerBinaryOpMethods[rawMethod]?.let { binMethod ->
                 val rhs = emitter.coerceNumericArgIfNeeded(extraExprs[0], renderedExtras[0], recvKind, selfTypeName)

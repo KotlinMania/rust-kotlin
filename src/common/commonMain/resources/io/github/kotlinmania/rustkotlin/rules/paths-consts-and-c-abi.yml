@@ -206,7 +206,7 @@ coreAutoImportRoutes:
   - { condition: always, subpkg: "ptr", symbols: "ConstPtr MutPtr" }
   - { condition: always, subpkg: "mem", symbols: "TypeLayout PrimitiveLayouts PrimitiveArrayLayouts fixedListTypeLayout" }
   - { condition: always, subpkg: "", symbols: "U128 I128 F16 F128 RustAny RustTypeId" }
-  - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
+  - { condition: always, subpkg: "fmt.builders", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
 
   # External `core` crate types and memory/pointer helper functions
   - { condition: externalCore, subpkg: "cmp", symbols: "Ordering" }

@@ -5941,6 +5941,29 @@ private object RustManuallyDropCallRule : CalleeDispatchRule() {
     }
 }
 
+private object PrimitiveCmpMinMaxCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        if (emitter.headerContext.rawAbiMode || ctx.rawArgs.size != 2) return null
+        val base = ctx.calleeBase
+        val isMin = base == "min" || base == "cmp.min" || base.endsWith(".cmp.min")
+        val isMax = base == "max" || base == "cmp.max" || base.endsWith(".cmp.max")
+        if (!isMin && !isMax) return null
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+        if (emitter.headerContext.packageName == "$coreNs.cmp") return null
+        val k0 = emitter.inferExprNumericKind(ctx.rawArgs[0], ctx.selfTypeName)
+        val k1 = emitter.inferExprNumericKind(ctx.rawArgs[1], ctx.selfTypeName)
+        val lit0 = (emitter.unwrapParenOrGroupExpr(ctx.rawArgs[0]) as? Expr.Lit)?.lit is Lit.Int
+        val lit1 = (emitter.unwrapParenOrGroupExpr(ctx.rawArgs[1]) as? Expr.Lit)?.lit is Lit.Int
+        if (k0 == null && k1 == null && !lit0 && !lit1) return null
+        if (k0 in setOf(NumericKind.F16, NumericKind.F128) || k1 in setOf(NumericKind.F16, NumericKind.F128)) return null
+        val helper = if (isMax) "maxOf" else "minOf"
+        val a0 = emitter.renderExpr(ctx.rawArgs[0], ctx.indent, ctx.selfTypeName)
+        val a1 = emitter.renderExpr(ctx.rawArgs[1], ctx.indent, ctx.selfTypeName)
+        return "$helper($a0, $a1)"
+    }
+}
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
@@ -5948,6 +5971,7 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
         MemReplaceCallRule,
         TransparentBoxNewCallRule,
         RustManuallyDropCallRule,
+        PrimitiveCmpMinMaxCallRule,
         KernelContainerFactoryCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,

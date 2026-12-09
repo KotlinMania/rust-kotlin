@@ -3370,69 +3370,71 @@ private class ExprTypeInferenceEngine(
                 if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
             }
         }
-        val crateMethodSig =
-            emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { scopedKey ->
-                CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)
-                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, methodKt)
-            }
-                ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, rawMethod)
-                ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, methodKt)
-                ?: if (ownerKt != rawOwnerKt) {
-                    CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)
-                        ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, methodKt)
-                } else {
-                    null
+        if (rawOwnerKt !in emitter.activeTypeParamNames) {
+            val crateMethodSig =
+                emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { scopedKey ->
+                    CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, rawMethod)
+                        ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, scopedKey, methodKt)
                 }
-        if (crateMethodSig != null && (explicitMethodTypeArgs.isNotEmpty() || recvParsed?.typeArgs?.isNotEmpty() == true)) {
-            emitter
-                .substituteCallReturnType(
-                    sig = crateMethodSig.first,
-                    implGenerics = crateMethodSig.third,
-                    implSelfType = null,
-                    explicitTypeArgs =
-                        run {
-                            val recvArgCount = crateMethodSig.third.params.count { it is GenericParam.TypeParam }
-                            val syntheticRecvArgs =
-                                if (recvArgCount > 0 && recvParsed != null && recvParsed.typeArgs.size == recvArgCount) {
-                                    recvParsed.typeArgs.mapNotNull(::renderedKotlinTypeToSynType)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, rawMethod)
+                    ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, rawOwnerKt, methodKt)
+                    ?: if (ownerKt != rawOwnerKt) {
+                        CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, rawMethod)
+                            ?: CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, ownerKt, methodKt)
+                    } else {
+                        null
+                    }
+            if (crateMethodSig != null && (explicitMethodTypeArgs.isNotEmpty() || recvParsed?.typeArgs?.isNotEmpty() == true)) {
+                emitter
+                    .substituteCallReturnType(
+                        sig = crateMethodSig.first,
+                        implGenerics = crateMethodSig.third,
+                        implSelfType = null,
+                        explicitTypeArgs =
+                            run {
+                                val recvArgCount = crateMethodSig.third.params.count { it is GenericParam.TypeParam }
+                                val syntheticRecvArgs =
+                                    if (recvArgCount > 0 && recvParsed != null && recvParsed.typeArgs.size == recvArgCount) {
+                                        recvParsed.typeArgs.mapNotNull(::renderedKotlinTypeToSynType)
+                                    } else {
+                                        emptyList()
+                                    }
+                                if (recvArgCount > 0 && syntheticRecvArgs.size == recvArgCount) {
+                                    syntheticRecvArgs + explicitMethodTypeArgs
                                 } else {
-                                    emptyList()
+                                    explicitMethodTypeArgs
                                 }
-                            if (recvArgCount > 0 && syntheticRecvArgs.size == recvArgCount) {
-                                syntheticRecvArgs + explicitMethodTypeArgs
-                            } else {
-                                explicitMethodTypeArgs
+                            },
+                        callArgs = expr.args.toList(),
+                        selfTypeName = recvTy,
+                    )?.let { substituted ->
+                        if ('*' !in substituted) return substituted
+                    }
+            }
+            emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
+            headerContext.crateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return it }
+            if (ownerKt != rawOwnerKt) {
+                headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
+            }
+            fun substituteExternalOwnerRet(ownerName: String, rawRet: String): String {
+                val formalTps = headerContext.externalCrateClassTypeParams[ownerName] ?: return rawRet
+                val actualArgs = recvParsed?.typeArgs ?: return rawRet
+                if (formalTps.isEmpty() || formalTps.size != actualArgs.size) return rawRet
+                val subst =
+                    buildMap {
+                        for ((formal, actual) in formalTps.zip(actualArgs)) {
+                            val cleanActual = actual.trim()
+                            if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
+                                put(formal, cleanActual)
                             }
-                        },
-                    callArgs = expr.args.toList(),
-                    selfTypeName = recvTy,
-                )?.let { substituted ->
-                    if ('*' !in substituted) return substituted
-                }
-        }
-        emitter.scopedAbiKeysForRenderedType(recvTy).firstNotNullOfOrNull { headerContext.crateFnReturnTypes["$it.$methodKt"] }?.let { return it }
-        headerContext.crateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return it }
-        if (ownerKt != rawOwnerKt) {
-            headerContext.crateFnReturnTypes["$ownerKt.$methodKt"]?.let { return it }
-        }
-        fun substituteExternalOwnerRet(ownerName: String, rawRet: String): String {
-            val formalTps = headerContext.externalCrateClassTypeParams[ownerName] ?: return rawRet
-            val actualArgs = recvParsed?.typeArgs ?: return rawRet
-            if (formalTps.isEmpty() || formalTps.size != actualArgs.size) return rawRet
-            val subst =
-                buildMap {
-                    for ((formal, actual) in formalTps.zip(actualArgs)) {
-                        val cleanActual = actual.trim()
-                        if (formal != cleanActual && cleanActual.isNotEmpty() && cleanActual != "*") {
-                            put(formal, cleanActual)
                         }
                     }
-                }
-            return if (subst.isNotEmpty()) substituteTypeParamsLexical(rawRet, subst) else rawRet
-        }
-        headerContext.externalCrateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return substituteExternalOwnerRet(rawOwnerKt, it) }
-        if (ownerKt != rawOwnerKt) {
-            headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return substituteExternalOwnerRet(ownerKt, it) }
+                return if (subst.isNotEmpty()) substituteTypeParamsLexical(rawRet, subst) else rawRet
+            }
+            headerContext.externalCrateFnReturnTypes["$rawOwnerKt.$methodKt"]?.let { return substituteExternalOwnerRet(rawOwnerKt, it) }
+            if (ownerKt != rawOwnerKt) {
+                headerContext.externalCrateFnReturnTypes["$ownerKt.$methodKt"]?.let { return substituteExternalOwnerRet(ownerKt, it) }
+            }
         }
         (
             emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)

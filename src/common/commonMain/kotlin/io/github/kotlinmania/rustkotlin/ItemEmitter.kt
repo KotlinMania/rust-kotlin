@@ -1643,6 +1643,16 @@ private class StructDeclarationEmitter(
                 superTraits += ruleSuperSpec.first
             }
             superTraits.addAll(emitter.renderDistinctSuperTraits(effectiveAttachedImpls, selfTypeWithGenerics, ownerIsPublic = (vis == "public ")))
+            if (!emitter.headerContext.rawAbiMode &&
+                hasDeriveTrait(item.attrs, "Copy") &&
+                superTraits.none { it.simpleKotlinTypeName() == "Copy" } &&
+                "Copy" !in emitter.inspector.declaredTypeNames &&
+                (emitter.hasCrateDeclaredTrait("Copy") || emitter.headerContext.packageName?.startsWith(CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)) == true)
+            ) {
+                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.marker.Copy")
+                superTraits += "Copy"
+            }
             if (!isLocalItem) {
                 emitter.applyCrossFileTraitImpls(
                     typeName = typeName,
