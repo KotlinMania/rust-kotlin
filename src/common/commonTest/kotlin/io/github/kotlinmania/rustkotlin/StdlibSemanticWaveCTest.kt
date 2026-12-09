@@ -550,7 +550,7 @@ class StdlibSemanticWaveCTest {
                             ),
                     ),
             )
-        assertContains(out, "is Result.Ok -> tryResult.okValue()")
+        assertContains(out, "is Result.Ok<*, *> -> tryResult.okValue()")
         assertContains(out, "is Cow.Borrowed ->")
         assertContains(out, "is Cow.Owned ->")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ops.range.RangeInclusive")
@@ -649,7 +649,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "import io.github.kotlinmania.rustlang.core.ffi.primitives.CChar")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.io.error.Error")
         assertContains(out, "import io.github.kotlinmania.rustlang.core.result.Result as RustResult")
-        assertContains(out, "is RustResult.Ok -> tryResult.okValue()")
+        assertContains(out, "is RustResult.Ok<*, *> -> tryResult.okValue()")
         assertContains(out, "takeUnit(Unit, 0.toUInt())")
         assertFalse(out.contains("as Unit"), "Unconstrained `as _` must not cast to Unit:\n$out")
         assertContains(out, "strlen(ConstPtr(0L)) + 1uL")
@@ -819,7 +819,7 @@ class StdlibSemanticWaveCTest {
         assertContains(out, "public fun cfContinueValue(): C = when (this) { is Continue -> value; is Break -> error(\"not Continue\") }")
         assertFalse(out.contains("override fun cfBreakValue"), "ControlFlow.Break must not override cfBreakValue():\n$out")
         assertFalse(out.contains("override fun cfContinueValue"), "ControlFlow.Continue must not override cfContinueValue():\n$out")
-        assertContains(out, "is Result.Ok -> tryResult.okValue()")
+        assertContains(out, "is Result.Ok<*, *> -> tryResult.okValue()")
         assertContains(out, "tryResult.cfContinueValue()")
         assertContains(out, "tryResult.cfBreakValue()")
         assertContains(out, "public fun <Output, I : SliceIndex<String, Output>> MyString.index(")

@@ -3259,7 +3259,7 @@ class Round2AndWitnessLoweringTest {
                     crateSymbolSubpackages = mapOf("NonZero" to listOf("num.nonzero")),
                 ),
             )
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo")
+        assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.num.nonzero.compareTo"), "NonZero.compareTo is an instance method, not a package-level function:\n$kt")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.nonzero.checkedAdd")
         assertContains(kt, "UInt.forwardChecked(start1, count)")
         assertContains(kt, "res < 0xD800u")

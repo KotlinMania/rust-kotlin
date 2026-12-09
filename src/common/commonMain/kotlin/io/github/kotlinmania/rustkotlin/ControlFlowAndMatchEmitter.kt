@@ -309,7 +309,7 @@ internal abstract class MatchPatternTraversal(
         if (emitter.findActiveBlockEnumGlobOwner("None") != null) return true
         val scrutineeBase = emitter.resolveScrutineeRenderedType(subjectText, selfTypeName)?.simpleKotlinTypeName()
         return scrutineeBase != null &&
-            scrutineeBase !in setOf("Option", "RustOption") &&
+            (scrutineeBase !in setOf("Option", "RustOption") || scrutineeBase in emitter.inspector.declaredTypeNames) &&
             emitter.enumOwnerContainsVariant(scrutineeBase, "None")
     }
 

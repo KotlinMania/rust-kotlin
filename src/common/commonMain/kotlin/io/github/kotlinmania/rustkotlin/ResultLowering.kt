@@ -446,7 +446,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(
         earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, targetErr),
         castEarlyPayloadTo = (sourceErr ?: targetErr)?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
-        useStarTypeArgs = sourceType == null || isUntypedResultScrutinee(sourceType),
+        useStarTypeArgs = true,
         convertEarlyPayload = { payload ->
             if (sourceErr == null || targetErr == null) payload else renderResultResidualConversion(sourceErr, targetErr, payload)
         },

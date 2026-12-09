@@ -6796,8 +6796,8 @@ class BTreeBatchTranslationTest {
 
         val bufReaderKt = renderAlloc(1, "io.bufreader")
         assertFalse("btree.node.reborrow" in bufReaderKt, bufReaderKt)
-        assertContains(bufReaderKt, "is Result.Ok -> tryResult.okValue()")
-        assertContains(bufReaderKt, "is Result.Err -> return Result.Err<Int, MyErr>(tryResult.errValue())")
+        assertContains(bufReaderKt, "is Result.Ok<*, *> -> tryResult.okValue()")
+        assertContains(bufReaderKt, "is Result.Err<*, *> -> return Result.Err<Int, MyErr>(tryResult.errValue())")
 
         val vecDequeKt = renderAlloc(2, "collections.vecdeque")
         assertContains(vecDequeKt, "where R : Try<R, B, Residual>")
@@ -12235,7 +12235,7 @@ class BTreeBatchTranslationTest {
         assertContains(lintKt, "override fun iterator(): Iterator<Int> =\n        object : AbstractIterator<Int>() {")
         assertContains(lintKt, "        when (this) {\n            Off -> 0")
         assertContains(lintKt, "fun firstFn() {}\n\n    // Comment before second local fn")
-        assertContains(lintKt, "    when (val tryResult = x) {\n        is Result.Ok -> tryResult.okValue()\n        is Result.Err -> return Result.Err<Unit, Int>(tryResult.errValue())\n    }")
+        assertContains(lintKt, "    when (val tryResult = x) {\n        is Result.Ok<*, *> -> tryResult.okValue()\n        is Result.Err<*, *> -> return Result.Err<Unit, Int>(tryResult.errValue())\n    }")
 
         // 3. Stdio.kt thread_local! { static OUTPUT_CAPTURE = const { Cell::new(None) } } +
         //    SocketAddr.kt fromIteratorFromIterVecT(...).intoIter() -> ArrayDeque(...asSlice()) +

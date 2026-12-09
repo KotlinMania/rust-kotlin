@@ -1525,13 +1525,6 @@ private class KotlinFileImportSynthesizer(
         extraImports: MutableList<String>,
         bodyTokens: KotlinCodeTokenIndex,
     ) {
-        val activeCoreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-        if (!headerContext.rawAbiMode &&
-            emitter.importedSimpleNameToPkg["NonZero"] == "$activeCoreNs.num.nonzero" &&
-            canSynthesizeSymbolImport("compareTo", "$activeCoreNs.num.nonzero")
-        ) {
-            extraImports += "import $activeCoreNs.num.nonzero.compareTo"
-        }
         val projNs = headerContext.projectNamespace.nonBlankNormalizedNs()
         val libcNs = FfiInteropCollector.resolveLibcNamespace(headerContext)
         if (headerContext.packageName != libcNs &&

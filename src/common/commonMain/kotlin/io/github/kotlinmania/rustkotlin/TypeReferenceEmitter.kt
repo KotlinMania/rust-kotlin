@@ -722,7 +722,17 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
             if (isStdlibDynAnyTraitObject(ty)) {
                 "RustAny"
             } else {
-                ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) } ?: "Any"
+                val renderedBound = ty.bounds.toList().firstNotNullOfOrNull { renderTypeParamBound(it, selfTypeName, forImplOrTraitType = true) }
+                if (renderedBound != null) {
+                    renderedBound
+                } else {
+                    val isFmtTrait =
+                        ty.bounds.toList().any { b ->
+                            val tr = (b as? TypeParamBound.Trait)?.takeIf { it.maybe == null } ?: return@any false
+                            tr.path.lastCleanIdent() in activeRules().words("fmtTraitNames")
+                        }
+                    if (isFmtTrait) "Any?" else "Any"
+                }
             }
         is SynType.Paren -> renderType(ty.elem, selfTypeName)
         is SynType.Group -> renderType(ty.elem, selfTypeName)

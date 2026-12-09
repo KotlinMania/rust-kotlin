@@ -911,11 +911,17 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
                     }
                 }
             val synthDefaults = synthesizeCalledNonSuperTraitDefaultFns(impl)
+            val effectiveOwnerGenerics =
+                if (!headerContext.rawAbiMode && ownerBaseName in setOf("NonNull", "Unique", "AtomicPtr")) {
+                    Generics.default()
+                } else {
+                    ownerGenerics
+                }
             try {
                 ImplBlockMemberEmitter(
                     emitter = this,
                     selfTypeName = effectiveSelfTypeName,
-                    ownerGenerics = ownerGenerics,
+                    ownerGenerics = effectiveOwnerGenerics,
                     implGenerics = impl.generics,
                     indent = indent,
                     isLocalItem = false,
