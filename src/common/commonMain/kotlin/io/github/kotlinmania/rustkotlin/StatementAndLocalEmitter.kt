@@ -2410,6 +2410,16 @@ private fun KotlinJ2KEmitter.inferUninitializedLocalTypeFromRemainingStmts(
                         if (inferred != null) return
                     }
                 }
+                if (e is Expr.Binary && (e.op is BinOp.BitOrAssign || e.op is BinOp.BitAndAssign || e.op is BinOp.BitXorAssign)) {
+                    val rhs = unwrapParenOrGroupExpr(e.right) as? Expr.Path
+                    if (rhs != null && rhs.qself == null && rhs.path.isIdent(rawIdent)) {
+                        val lhsTy = inferExprRenderedType(e.left, selfTypeName)?.removeSuffix("?")?.trim()
+                        if (lhsTy == "Boolean" || lhsTy?.let(this@inferUninitializedLocalTypeFromRemainingStmts::resolveNumericKind) != null) {
+                            inferred = lhsTy
+                            return
+                        }
+                    }
+                }
                 super.visitExpr(e)
             }
         }

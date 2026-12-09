@@ -5537,7 +5537,10 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             isRustOwnedStringType(extractReturnSynType(sig.output))
     val fnName = if (explicitlyConvertsToOwnedString) RUST_TO_STRING_METHOD else rustFunctionIdentToKotlin(rawFnName)
 
-    val includeOwner = asTopLevelExtension || isCompanionMember || selfTypeName == null
+    val isPhantomRawPtrOwner =
+        !headerContext.rawAbiMode &&
+            selfTypeName?.simpleKotlinTypeName() in setOf("NonNull", "Unique", "AtomicPtr")
+    val includeOwner = asTopLevelExtension || isCompanionMember || selfTypeName == null || isPhantomRawPtrOwner
     val combinedParams =
         mergeGenericParamsWithImplBounds(
             base = mergeGenericParams(ownerGenerics, sig.generics, includeOwnerParams = includeOwner),

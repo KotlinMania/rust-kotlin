@@ -5964,6 +5964,26 @@ private object PrimitiveCmpMinMaxCallRule : CalleeDispatchRule() {
     }
 }
 
+private object PhantomPointerDanglingCallRule : CalleeDispatchRule() {
+    override fun tryRender(ctx: CallLoweringContext): String? {
+        val emitter = ctx.emitter
+        if (emitter.headerContext.rawAbiMode || ctx.rawArgs.isNotEmpty()) return null
+        val base = ctx.calleeBase
+        if (base !in setOf("NonNull.dangling", "Unique.dangling")) return null
+        if ('<' in ctx.callee) return null
+        val inferredT =
+            emitter.currentExpectedParseTargetType
+                ?.removeSuffix("?")
+                ?.trim()
+                ?.asKotlinRenderedType()
+                ?.typeArgs
+                ?.firstOrNull()
+                ?.takeIf { it.isNotEmpty() && it != "*" }
+                ?: "Any"
+        return "${ctx.callee}<$inferredT>()"
+    }
+}
+
 private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
     listOf(
         DefaultTraitCallRule,
@@ -5972,6 +5992,7 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
         TransparentBoxNewCallRule,
         RustManuallyDropCallRule,
         PrimitiveCmpMinMaxCallRule,
+        PhantomPointerDanglingCallRule,
         KernelContainerFactoryCallRule,
         YamlCalleePatternDispatchRule,
         ZeroedAndPaddingCallRule,
