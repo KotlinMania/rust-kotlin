@@ -4643,21 +4643,6 @@ private object MutexGuardUnwrapMethodRule : MethodLoweringRule() {
                 ?.headKotlinTypePath()
                 ?.substringAfterLast('.')
         if (recvHead in GUARD_OWNERS) return ctx.receiver
-        val recvCall = ctx.emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) as? Expr.MethodCall ?: return null
-        if (recvCall.args.isEmpty() && recvCall.turbofish == null) {
-            val recvMethod = recvCall.method.toString().removePrefix("r#")
-            val innerHead =
-                ctx.emitter
-                    .inferExprRenderedType(recvCall.receiver, ctx.selfTypeName)
-                    ?.removeSuffix("?")
-                    ?.trim()
-                    ?.headKotlinTypePath()
-                    ?.substringAfterLast('.')
-            val matchesLock =
-                (recvMethod == "lock" && innerHead == "Mutex") ||
-                    (recvMethod in setOf("read", "write", "try_read", "try_write") && innerHead == "RwLock")
-            if (matchesLock) return ctx.receiver
-        }
         return null
     }
 }

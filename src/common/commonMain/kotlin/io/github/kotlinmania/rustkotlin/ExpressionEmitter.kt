@@ -383,7 +383,7 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
                 when {
                     mutableReferencePointeeType(baseRenderedTy) != null -> "($base).read()"
                     mutablePlaceValueType(baseRenderedTy) != null -> "($base).get()"
-                    refCellGuardPointeeType(baseRenderedTy) != null -> "($base).value"
+                    refCellGuardPointeeType(baseRenderedTy) != null && !isDeclaredGuardOwnField(baseRenderedTy, expr.member) -> "($base).value"
                     manuallyDroppedPayload != null -> "($base).deref()"
                     baseRenderedTy
                         ?.removeSuffix("?")
@@ -2235,3 +2235,14 @@ internal fun KotlinJ2KEmitter.collectUsedRawIdentsInExpr(expr: Expr): Set<String
 
 internal fun KotlinJ2KEmitter.collectUsedRawIdentsInBlock(block: Block): Set<String> =
     SingleSegmentRawIdentCollector().collectBlock(block)
+
+/** True when [member] names a declared field of a crate-local `Ref`/`RefMut` struct, so field access must not deref the guard. */
+internal fun KotlinJ2KEmitter.isDeclaredGuardOwnField(
+    guardRenderedTy: String?,
+    member: Member,
+): Boolean {
+    val owner = guardRenderedTy?.asKotlinRenderedType()?.simpleName ?: return false
+    if (owner !in inspector.declaredTypeNames) return false
+    val fieldName = (member as? Member.Named)?.ident?.toString()?.let(::rustFieldIdentToKotlin) ?: return false
+    return fieldName in inspector.structFieldNamesByType[owner].orEmpty()
+}

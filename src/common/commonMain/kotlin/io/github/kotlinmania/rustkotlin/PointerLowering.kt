@@ -1263,8 +1263,11 @@ internal fun KotlinJ2KEmitter.resolveLayoutType(
     return resolveLayoutType(alias.ty, substitutions + parameters.zip(segments.last().arguments.angleTypeArgs()), visiting + key)
 }
 
-internal fun KotlinJ2KEmitter.sourceStorageAlias(item: Item.ItemType): Item.Struct? {
-    val path = item.ty.unqualifiedPath() ?: return null
+internal fun KotlinJ2KEmitter.sourceStorageAlias(item: Item.ItemType): Item.Struct? = sourceStorageAliasTarget(item.ty)
+
+/** Returns the transparent storage struct when a Rust type alias with target [aliasTarget] is emitted as a concrete Kotlin class. */
+internal fun KotlinJ2KEmitter.sourceStorageAliasTarget(aliasTarget: SynType): Item.Struct? {
+    val path = aliasTarget.unqualifiedPath() ?: return null
     val declaration = transparentDeclaration(path.lastIdentText()) ?: return null
     if (sourceAssociatedParameters(declaration.generics).isEmpty()) return null
     return declaration.takeIf { sourceTransparentField(declaration, declaration.ident.toString()) != null }

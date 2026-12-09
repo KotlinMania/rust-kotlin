@@ -231,6 +231,11 @@ internal fun KotlinJ2KEmitter.extractOwnerAndFieldName(expr: Expr, selfTypeName:
     return ownerType to fieldName
 }
 
+/** True when a `Mutex`/`RwLock` receiver resolves to `std::sync`'s poisoning lock whose guards are wrapped in `LockResult`. */
+internal fun KotlinJ2KEmitter.isStdPoisonLockContext(lockType: String): Boolean =
+    importedSimpleNameToPkg[lockType]?.contains(".std.sync.") == true ||
+        headerContext.packageName?.contains(".std.") == true
+
 internal fun KotlinJ2KEmitter.isDequeIterFieldExpr(expr: Expr, selfTypeName: String?): Boolean {
     val (ownerType, fieldName) = extractOwnerAndFieldName(expr, selfTypeName) ?: return false
     return ownerType != null && fieldName in inspector.dequeIterFieldsByType[ownerType].orEmpty()
@@ -3236,9 +3241,7 @@ private class ExprTypeInferenceEngine(
                                             ?.trim()
                                             ?.takeIf { it.isNotEmpty() && it != "*" && it != "CVoid" }
                                     rawMethod == "lock" && effHead == "Mutex" && effSingleArg != null ->
-                                        if (emitter.importedSimpleNameToPkg["Mutex"]?.contains(".std.sync.") == true ||
-                                            emitter.headerContext.packageName?.contains(".std.") == true
-                                        ) {
+                                        if (emitter.isStdPoisonLockContext("Mutex")) {
                                             "${emitter.sourceResultName()}<MutexGuard<$effSingleArg>, PoisonError<MutexGuard<$effSingleArg>>>"
                                         } else {
                                             "MutexGuard<$effSingleArg>"
@@ -3246,9 +3249,17 @@ private class ExprTypeInferenceEngine(
                                     rawMethod == "lock" && effHead == "ReentrantLock" && effSingleArg != null ->
                                         "ReentrantLockGuard<$effSingleArg>"
                                     rawMethod in setOf("read", "try_read") && effHead == "RwLock" && effSingleArg != null ->
-                                        "RwLockReadGuard<$effSingleArg>"
+                                        if (rawMethod == "read" && emitter.isStdPoisonLockContext("RwLock")) {
+                                            "${emitter.sourceResultName()}<RwLockReadGuard<$effSingleArg>, PoisonError<RwLockReadGuard<$effSingleArg>>>"
+                                        } else {
+                                            "RwLockReadGuard<$effSingleArg>"
+                                        }
                                     rawMethod in setOf("write", "try_write") && effHead == "RwLock" && effSingleArg != null ->
-                                        "RwLockWriteGuard<$effSingleArg>"
+                                        if (rawMethod == "write" && emitter.isStdPoisonLockContext("RwLock")) {
+                                            "${emitter.sourceResultName()}<RwLockWriteGuard<$effSingleArg>, PoisonError<RwLockWriteGuard<$effSingleArg>>>"
+                                        } else {
+                                            "RwLockWriteGuard<$effSingleArg>"
+                                        }
                                     rawMethod == "borrow" && effHead == "RefCell" && effSingleArg != null ->
                                         "Ref<$effSingleArg>"
                                     rawMethod == "borrow_mut" && effHead == "RefCell" && effSingleArg != null ->
@@ -4332,6 +4343,8 @@ internal fun KotlinJ2KEmitter.resolveTypeAliasOwnerName(ownerKt: String): String
     while (seen.add(cur) && seen.size <= 8) {
         val targetTy = inspector.typeAliasTargets[cur]
         if (targetTy != null) {
+            // Aliases lowered to concrete storage classes own their companion object.
+            if (sourceStorageAliasTarget(targetTy) != null) break
             val unwrapped = unwrapSynType(targetTy) as? SynType.Path ?: break
             if (unwrapped.qself != null) break
             renderProjectedTypeAlias(unwrapped.path, selfTypeName = null)?.let { return it.simpleKotlinTypeName() }

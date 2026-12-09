@@ -1628,6 +1628,25 @@ private object SelfAndTypeParamPathRule : TypePathLoweringRule() {
     }
 }
 
+/**
+ * Returns the fully-qualified `core::fmt::Formatter` class path when the transliterated `core` crate declares it
+ * (either in the current crate or in scanned sibling `core` metadata), so `fmt::Formatter` resolves to the real
+ * declaration instead of the `StringBuilder` lowering used against runtimes that do not declare it.
+ */
+internal fun KotlinJ2KEmitter.declaredCoreFmtFormatterPath(): String? {
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val inCoreCrate = headerContext.packageName?.let { it == coreNs || it.startsWith("$coreNs.") } == true
+    val declaredHere = inCoreCrate && headerContext.crateSymbolSubpackages["Formatter"]?.contains("fmt") == true
+    val declaredExternally = externalCrateSymbolPackages("core", "Formatter").any { it == "$coreNs.fmt" }
+    return if (declaredHere || declaredExternally) "$coreNs.fmt.Formatter" else null
+}
+
+private fun KotlinJ2KEmitter.externalCrateSymbolPackages(crate: String, symbol: String): List<String> =
+    headerContext.externalCrateSymbolPackages[crate]
+        ?.get(symbol)
+        ?.toList()
+        .orEmpty()
+
 private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
     private val FMT_DEBUG_BUILDER_TYPES: Set<String>
         get() = activeRules().map("fmtDebugBuilderReturns").values.toSet()
@@ -1661,9 +1680,10 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                                 attachedTraitLast in FMT_TRAIT_NAMES
                         )
                 )
+        val coreFmtFormatter = emitter.declaredCoreFmtFormatterPath()
         if (isStdlibFmtModule) {
             when {
-                rawName == "Formatter" -> return "StringBuilder"
+                rawName == "Formatter" -> return coreFmtFormatter?.let(emitter::bindOrQualifyResolvedCrossSymbol) ?: "StringBuilder"
                 rawName == "Write" -> return "Appendable"
                 rawName == "Error" -> {
                     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
@@ -1679,7 +1699,7 @@ private object StdlibFmtAndFfiTypePathRule : TypePathLoweringRule() {
                     emitter.scopeBuilder.resolveModuleBinding("Formatter")?.importedPath?.let {
                         it.endsWith(".fmt.Formatter") || it == "fmt.Formatter"
                     } == true
-            if (fmtImported) return "StringBuilder"
+            if (fmtImported) return coreFmtFormatter?.let(emitter::bindOrQualifyResolvedCrossSymbol) ?: "StringBuilder"
         }
         if (ctx.rawSegments.size == 1 && ctx.lastSeg.arguments is PathArguments.None) {
             if (rawName in FMT_DEBUG_BUILDER_TYPES && rawName !in emitter.inspector.declaredTypeNames) {

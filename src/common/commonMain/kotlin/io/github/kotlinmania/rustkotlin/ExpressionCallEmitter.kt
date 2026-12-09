@@ -1951,7 +1951,22 @@ internal class CallLoweringContext(
                             emitter.currentExpectedParseTargetType = null
                         }
                     }
-                    else -> renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
+                    else ->
+                        renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
+                            .let { renderedArg ->
+                                // Rust coerces `*mut T` to a `*const T` parameter implicitly.
+                                if (expectedPointerKind == null &&
+                                    expectedParamSimpleType
+                                        ?.removeSuffix("?")
+                                        ?.trim()
+                                        ?.headKotlinTypePath()
+                                        ?.simpleKotlinTypeName() == "ConstPtr"
+                                ) {
+                                    coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
+                                } else {
+                                    renderedArg
+                                }
+                            }
                 }
             }
         } finally {
