@@ -816,6 +816,9 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
     emitEmptyCompanion: Boolean = false,
     isFinalClass: Boolean = false,
     isEnumClass: Boolean = false,
+    isDataClass: Boolean = false,
+    isSealedClass: Boolean = false,
+    isSimpleSealedEnum: Boolean = false,
     localStaticMembersOut: MutableList<String>? = null,
     localOuterIndent: String = indent,
 ): String {
@@ -841,6 +844,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
         }
         if (extraMembers.any { it.contains("fun hashCode(): Int") }) instanceSignatures["hashCode()"] = 1
         if (extraMembers.any { it.contains("fun equals(other: Any?): Boolean") }) instanceSignatures["equals(Any?)"] = 1
+        if (extraMembers.any { it.contains("fun toString(): String") }) instanceSignatures["toString()"] = 1
 
         val ownerFallbackAssocTypes =
             buildMap<String, SynType> {
@@ -953,6 +957,20 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
             isObjectOwner = isObjectOwner,
             isFinalClass = isFinalClass,
             isEnumClass = isEnumClass,
+            instanceSignatures = instanceSignatures,
+            instanceMembers = instanceMembers,
+        )
+        appendDisplayAndPartialEqBridgesIfEligible(
+            attachedImpls = attachedImpls,
+            typeName = typeName,
+            ownerBaseName = ownerBaseName,
+            indent = indent,
+            isLocalClass = isLocalClass,
+            isObjectOwner = isObjectOwner,
+            isDataClass = isDataClass,
+            isEnumClass = isEnumClass,
+            isSealedClass = isSealedClass,
+            isSimpleSealedEnum = isSimpleSealedEnum,
             instanceSignatures = instanceSignatures,
             instanceMembers = instanceMembers,
         )
@@ -1147,6 +1165,144 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
             if (reserveUniqueSignature(instanceSignatures, "get($idxBase)")) {
                 instanceMembers +=
                     "${indent}public ${openMod}operator fun get(index: $idxType): $outType = this.$targetMethod(index)"
+            }
+        }
+    }
+}
+
+private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
+    attachedImpls: List<Item.Impl>,
+    typeName: String,
+    ownerBaseName: String,
+    indent: String,
+    isLocalClass: Boolean,
+    isObjectOwner: Boolean,
+    isDataClass: Boolean,
+    isEnumClass: Boolean,
+    isSealedClass: Boolean,
+    isSimpleSealedEnum: Boolean,
+    instanceSignatures: MutableMap<String, Int>,
+    instanceMembers: MutableList<String>,
+) {
+    if (isLocalClass) return
+    val hasDisplayFmt =
+        attachedImpls.any { impl ->
+            if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) return@any false
+            val traitSeg =
+                impl.traitPath
+                    ?.path
+                    ?.segments
+                    ?.last() ?: return@any false
+            traitSeg.ident.toString().removePrefix("r#") == "Display" &&
+                impl.items.any { fn ->
+                    fn is ImplItem.Fn &&
+                        !implItemHasDocOnlyCfg(fn) &&
+                        fn.sig.cleanFnName() == "fmt" &&
+                        fn.sig.inputs.len() == 2 &&
+                        fn.sig.generics.params
+                            .isEmpty()
+                }
+        }
+    if (hasDisplayFmt &&
+        "StringBuilder" !in inspector.declaredTypeNames &&
+        instanceSignatures.keys.any { it == "fmt(StringBuilder)" } &&
+        reserveUniqueSignature(instanceSignatures, "toString()")
+    ) {
+        val toStringMod = if (isSealedClass) "final override " else "override "
+        instanceMembers += "${indent}${toStringMod}fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()"
+    }
+
+    if (isEnumClass || isObjectOwner || isDataClass) return
+    var hasSelfPartialEq = false
+    val crossRhsTypes = linkedSetOf<String>()
+    for (impl in attachedImpls) {
+        if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) continue
+        val traitSeg =
+            impl.traitPath
+                ?.path
+                ?.segments
+                ?.last() ?: continue
+        if (traitSeg.ident.toString().removePrefix("r#") != "PartialEq") continue
+        val hasEqFn =
+            impl.items.any { fn ->
+                fn is ImplItem.Fn &&
+                    !implItemHasDocOnlyCfg(fn) &&
+                    fn.sig.cleanFnName() == "eq" &&
+                    fn.sig.inputs.len() == 2 &&
+                    fn.sig.generics.params
+                        .isEmpty()
+            }
+        if (!hasEqFn) continue
+        val rhsSyn =
+            when (val args = traitSeg.arguments) {
+                is PathArguments.None -> null
+                is PathArguments.AngleBracketed ->
+                    (args.args.toList().singleOrNull() as? GenericArgument.TypeArg)?.type
+                else -> continue
+            }
+        if (rhsSyn == null) {
+            if (instanceSignatures.keys.any { it == "eq($typeName)" || it == "eq($ownerBaseName)" }) {
+                hasSelfPartialEq = true
+            }
+            continue
+        }
+        val rhsType = renderType(rhsSyn, selfTypeName = typeName).trim()
+        val rhsBase = rhsType.headKotlinTypePath().simpleKotlinTypeName()
+        if (rhsType.isEmpty() || rhsBase.isEmpty() || '<' in rhsType || rhsType.endsWith("?")) continue
+        if (rhsType == "Any" || rhsType in activeTypeParamNames) continue
+        if (instanceSignatures.keys.none { it == "eq($rhsType)" || it == "eq($rhsBase)" }) continue
+        if (rhsBase == ownerBaseName) {
+            hasSelfPartialEq = true
+        } else {
+            crossRhsTypes += rhsType
+        }
+    }
+    if (!hasSelfPartialEq && crossRhsTypes.isEmpty()) return
+    if (isSealedClass) {
+        if (!isSimpleSealedEnum && !hasSelfPartialEq) return
+        if (!reserveUniqueSignature(instanceSignatures, "equals(Any?)")) return
+        val branches = mutableListOf<String>()
+        if (hasSelfPartialEq && '<' !in typeName) {
+            branches += "$indent        is $typeName -> this.eq(other)"
+        }
+        for (rhs in crossRhsTypes) {
+            branches += "$indent        is $rhs -> this.eq(other)"
+        }
+        if (branches.isEmpty()) return
+        val elseExpr = if (hasSelfPartialEq && '<' !in typeName) "false" else "super.equals(other)"
+        branches += "$indent        else -> $elseExpr"
+        instanceMembers +=
+            "${indent}final override fun equals(other: Any?): Boolean =\n" +
+            "$indent    when (other) {\n" +
+            branches.joinToString("\n") +
+            "\n$indent    }"
+    } else if (crossRhsTypes.isNotEmpty() || (hasSelfPartialEq && '<' !in typeName)) {
+        val existingIdx = instanceMembers.indexOfFirst { it.trimStart().startsWith("override fun equals(other: Any?): Boolean") }
+        if (existingIdx >= 0) {
+            if (crossRhsTypes.isNotEmpty()) {
+                val existing = instanceMembers[existingIdx]
+                val marker = "if (this === other) return true"
+                if (marker in existing) {
+                    val checks = crossRhsTypes.joinToString("\n") { rhs -> "$indent    if (other is $rhs) return this.eq(other)" }
+                    instanceMembers[existingIdx] = existing.replaceFirst(marker, "$marker\n$checks")
+                }
+            }
+        } else if (reserveUniqueSignature(instanceSignatures, "equals(Any?)")) {
+            val branches = mutableListOf<String>()
+            if (hasSelfPartialEq && '<' !in typeName) {
+                branches += "$indent        is $typeName -> this.eq(other)"
+            }
+            for (rhs in crossRhsTypes) {
+                branches += "$indent        is $rhs -> this.eq(other)"
+            }
+            if (branches.isNotEmpty()) {
+                val elseExpr = if (hasSelfPartialEq && '<' !in typeName) "false" else "super.equals(other)"
+                branches += "$indent        else -> $elseExpr"
+                instanceMembers +=
+                    "${indent}override fun equals(other: Any?): Boolean =\n" +
+                    "$indent    when (other) {\n" +
+                    branches.joinToString("\n") +
+                    "\n$indent    }"
             }
         }
     }

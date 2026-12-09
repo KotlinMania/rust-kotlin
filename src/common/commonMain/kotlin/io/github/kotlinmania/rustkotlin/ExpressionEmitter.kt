@@ -188,9 +188,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
             }
         }
         val elemWantsMutableList = elemParseTarget?.startsWith("MutableList<") == true
-        val renderedElems =
+        val elemItems =
             try {
-                elems.joinToString(", ") { elem ->
+                elems.map { elem ->
                     val rendered = renderNarrowCoercedNumericExpr(elem, elemKind, indent, selfTypeName)
                     if (elemWantsMutableList &&
                         !rendered.startsWith("MutableList(") &&
@@ -208,7 +208,14 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
             } finally {
                 currentExpectedParseTargetType = prevParseTarget
             }
-        if (isMutableList) "mutableListOf($renderedElems)" else "listOf($renderedElems)"
+        val renderedElems = elemItems.joinToString(", ")
+        val fnName = if (isMutableList) "mutableListOf" else "listOf"
+        if (elemItems.size >= 4 && renderedElems.length >= 160 && '\n' !in renderedElems) {
+            val itemIndent = "$indent    "
+            "$fnName(\n$itemIndent${elemItems.joinToString(",\n$itemIndent")},\n$indent)"
+        } else {
+            "$fnName($renderedElems)"
+        }
     } else {
         val (repExpr, lenExpr) = repeatSpec!!
         val renderedElem =

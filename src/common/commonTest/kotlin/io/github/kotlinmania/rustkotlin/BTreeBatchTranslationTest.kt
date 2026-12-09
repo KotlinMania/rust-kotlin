@@ -11438,4 +11438,254 @@ class BTreeBatchTranslationTest {
         assertContains(pathsCommon, "public fun next(): String?")
         assertContains(pathsCommon, "public fun sizeHint(): Pair<Int, Int?>")
     }
+
+    @Test
+    fun `wave65 wraps long listOf tables and multiline run blocks and sealed Display PartialEq and Stdio followups`() {
+        val coreNs = "io.github.kotlinmania.rustlang.core"
+        val allocNs = "io.github.kotlinmania.rustlang.alloc"
+        val stdNs = "io.github.kotlinmania.rustlang.std"
+
+        // 1. Long static listOf table wrapping + multiline scalar-char chars() and from_le_bytes() (no semicolons)
+        val tableSource =
+            """
+            pub const BIG_TABLE: &[([u8; 3], [u8; 3])] = &[
+                ([0x05, 0x06, 0x00], [0x05, 0x06, 0x00]),
+                ([0x90, 0x08, 0x00], [0x91, 0x08, 0x00]),
+                ([0xE2, 0x08, 0x00], [0xE2, 0x08, 0x00]),
+                ([0xBE, 0x09, 0x00], [0xBE, 0x09, 0x00]),
+            ];
+
+            pub fn count_chars(s: &str) -> usize {
+                s.chars().rev().count()
+            }
+
+            pub fn decode_u32(b: [u8; 4]) -> u32 {
+                u32::from_le_bytes(b)
+            }
+            """.trimIndent()
+        val tableKt =
+            renderSingleKotlinFile(
+                source = tableSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.unicodewidth.tables",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.unicodewidth",
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        scalarChar = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(tableKt, "listOf(\n        Pair(")
+        assertFalse(tableKt.contains(";"), "Expected no single-line semicolons in emitted scalar-char / from_le_bytes blocks:\n$tableKt")
+
+        // 2. Multiline primary constructor with >= 2 supertypes + Display toString() + cross-type PartialEq on sealed class
+        val logSource =
+            """
+            use core::fmt;
+
+            pub trait TraitA {}
+            pub trait TraitB {}
+
+            #[derive(Debug, Clone)]
+            pub struct Style {
+                pub a: i32,
+                pub b: i32,
+                pub c: i32,
+            }
+            impl TraitA for Style {}
+            impl TraitB for Style {}
+            impl fmt::Display for Style {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("style")
+                }
+            }
+
+            #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+            #[repr(usize)]
+            pub enum Level {
+                Error = 1,
+                Info,
+            }
+            #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+            pub enum LevelFilter {
+                Off,
+                Error,
+                Info,
+            }
+            impl Level {
+                pub fn as_str(&self) -> &'static str {
+                    match self {
+                        Level::Error => "ERROR",
+                        Level::Info => "INFO",
+                    }
+                }
+            }
+            impl fmt::Display for Level {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str(self.as_str())
+                }
+            }
+            impl PartialEq<LevelFilter> for Level {
+                fn eq(&self, other: &LevelFilter) -> bool {
+                    *self as usize == *other as usize
+                }
+            }
+            """.trimIndent()
+        val logKt =
+            renderSingleKotlinFile(
+                source = logSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.log",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.log",
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertContains(logKt, ") :\n    TraitA,\n    TraitB {")
+        assertContains(logKt, "override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
+        assertContains(logKt, "final override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
+        assertContains(logKt, "final override fun equals(other: Any?): Boolean =")
+        assertContains(logKt, "is LevelFilter -> this.eq(other)")
+
+        // 3. Stdio followups: unbound-generic fn() -> T skips FnCallback, SpecReadByte override, BufReader::spec_read_byte(&mut *self.inner)
+        val stdioSource =
+            """
+            use alloc::io::buffered::bufreader::BufReader;
+            use alloc::io::util::SpecReadByte;
+            use crate::sync::poison::mutex::MutexGuard;
+
+            pub fn with_unbound_ret(f: fn() -> T) -> T {
+                f()
+            }
+
+            pub struct StdinRaw;
+
+            pub struct Stdin {
+                inner: &'static crate::sync::poison::mutex::Mutex<BufReader<StdinRaw>>,
+            }
+
+            impl Stdin {
+                pub fn lock(&self) -> StdinLock<'static> {
+                    StdinLock { inner: self.inner.lock().unwrap_or_else(|e| e.into_inner()) }
+                }
+            }
+
+            pub struct StdinLock<'a> {
+                inner: MutexGuard<'a, BufReader<StdinRaw>>,
+            }
+
+            impl SpecReadByte for StdinLock<'_> {
+                fn spec_read_byte(&mut self) -> Option<Result<u8, i32>> {
+                    BufReader::spec_read_byte(&mut *self.inner)
+                }
+            }
+            """.trimIndent()
+        val stdioKt =
+            renderSingleKotlinFile(
+                source = stdioSource,
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.io.stdio",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        externalCompanionExtensionPackages = mapOf("BufReader.specReadByte" to listOf("$allocNs.io.buffered.bufreader")),
+                        externalCrateFnReturnTypes = mapOf("SpecReadByte.specReadByte" to "Result<UByte, Error>?"),
+                        crateDerefTargetSpecs = mapOf("MutexGuard" to CrateDerefTargetSpec(listOf("T"), "T")),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+            ).text
+        assertFalse(stdioKt.contains(".lock().deref()"), "Expected no spurious .deref() on Stdin.lock():\n$stdioKt")
+        assertFalse(stdioKt.contains("fun interface FnCallback"), "Expected no FnCallback for unbound generic return:\n$stdioKt")
+        assertContains(stdioKt, "public override fun specReadByte()")
+        assertContains(stdioKt, "this.inner.deref().specReadByte()")
+        assertFalse(stdioKt.contains("BufReader.specReadByte("), "Expected receiver extension call instead of BufReader.specReadByte:\n$stdioKt")
+
+        // 4. CfgModuleDispatcher: type SplitPaths<'a> = iter::Map<..., impl FnMut(...) -> PathBuf> intersects with Windows struct SplitPaths
+        val pathsModSource =
+            """
+            cfg_select! {
+                target_family = "unix" => {
+                    mod unix;
+                    use unix as imp;
+                }
+                target_os = "windows" => {
+                    mod windows;
+                    use windows as imp;
+                }
+                _ => {
+                    mod unsupported;
+                    use unsupported as imp;
+                }
+            }
+            pub use imp::{SplitPaths, SplitPathsRef};
+            """.trimIndent()
+        val pathsUnix =
+            """
+            use crate::path::{Path, PathBuf};
+            use crate::{iter, slice};
+            pub type SplitPaths<'a> = iter::Map<
+                slice::Split<'a, u8, impl FnMut(&u8) -> bool + 'static>,
+                impl FnMut(&[u8]) -> PathBuf + 'static,
+            >;
+            pub type SplitPathsRef<'a> = iter::Map<
+                slice::Split<'a, u8, impl FnMut(&u8) -> bool + 'static>,
+                impl FnMut(&[u8]) -> &'_ Path + 'static,
+            >;
+            """.trimIndent()
+        val pathsWindows =
+            """
+            use crate::path::{self, PathBuf};
+            pub struct SplitPaths<'a> { _p: &'a str }
+            impl<'a> Iterator for SplitPaths<'a> {
+                type Item = PathBuf;
+                fn next(&mut self) -> Option<PathBuf> { None }
+            }
+            pub struct SplitPathsRef<'a> { _p: &'a str }
+            impl<'a> Iterator for SplitPathsRef<'a> {
+                type Item = &'a path::Path;
+                fn next(&mut self) -> Option<&'a path::Path> { None }
+            }
+            """.trimIndent()
+        val pathsSources =
+            mapOf(
+                "sys/paths/mod.rs" to pathsModSource,
+                "sys/paths/unix.rs" to pathsUnix,
+                "sys/paths/windows.rs" to pathsWindows,
+                "sys/paths/unsupported.rs" to pathsWindows,
+            )
+        val pathsDispatcher =
+            requireNotNull(
+                findCfgModuleDispatcher(
+                    file = recognizeRust(pathsModSource).file,
+                    moduleRelativePath = "sys/paths/mod.rs",
+                    readModuleSource = pathsSources::get,
+                ),
+            )
+        val pathsCommon =
+            translateModuleRootIntoFocusedChunks(
+                source = pathsModSource,
+                modulePascalName = "Paths",
+                headerContext =
+                    FileHeaderContext(
+                        packageName = "$stdNs.sys.paths",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = stdNs,
+                        crateNamespaces = mapOf("core" to coreNs, "alloc" to allocNs, "std" to stdNs),
+                        isBatchCrateOutput = true,
+                        portLintDirective = "none",
+                    ),
+                cfgModuleEmission = CfgModuleEmission.Common(pathsDispatcher),
+            ).joinToString("\n") { it.text }
+        assertContains(pathsCommon, "public expect class SplitPaths {")
+        assertContains(pathsCommon, "public fun next(): PathBuf?")
+        assertContains(pathsCommon, "public expect class SplitPathsRef {")
+        assertContains(pathsCommon, "public fun next(): Path?")
+    }
 }

@@ -2665,7 +2665,29 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
             val iTmp = "scIdx${emitter.closureLabelCounter++}"
             val hiTmp = "scHi${emitter.closureLabelCounter++}"
             val loTmp = "scLo${emitter.closureLabelCounter++}"
-            return "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<RustChar>($sTmp.length); var $iTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) { val $loTmp = $sTmp[$iTmp + 1].code; $outTmp.addLast(RustChar((0x10000 + (($hiTmp - 0xD800) shl 10) + ($loTmp - 0xDC00)).toUInt())); $iTmp += 2 } else { $outTmp.addLast(RustChar($hiTmp.toUInt())); $iTmp += 1 } }; $outTmp }"
+            val i0 = ctx.indent
+            val i1 = "$i0    "
+            val i2 = "$i1    "
+            val i3 = "$i2    "
+            return buildString {
+                append("run {\n")
+                append("${i1}val $sTmp = $receiver\n")
+                append("${i1}val $outTmp = ArrayDeque<RustChar>($sTmp.length)\n")
+                append("${i1}var $iTmp = 0\n")
+                append("${i1}while ($iTmp < $sTmp.length) {\n")
+                append("${i2}val $hiTmp = $sTmp[$iTmp].code\n")
+                append("${i2}if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) {\n")
+                append("${i3}val $loTmp = $sTmp[$iTmp + 1].code\n")
+                append("$i3$outTmp.addLast(RustChar((0x10000 + (($hiTmp - 0xD800) shl 10) + ($loTmp - 0xDC00)).toUInt()))\n")
+                append("$i3$iTmp += 2\n")
+                append("$i2} else {\n")
+                append("$i3$outTmp.addLast(RustChar($hiTmp.toUInt()))\n")
+                append("$i3$iTmp += 1\n")
+                append("$i2}\n")
+                append("$i1}\n")
+                append("$i1$outTmp\n")
+                append("$i0}")
+            }
         }
         if (noTypeArgs && args.isEmpty() && ctx.rawMethod == "char_indices" &&
             ctx.inferredRecvTy?.removeSuffix("?")?.trim() in setOf("String", "CharSequence")
@@ -2676,11 +2698,52 @@ private object DeclarativePostArgMethodRule : MethodLoweringRule() {
             val bTmp = "ciByte${emitter.closureLabelCounter++}"
             val hiTmp = "ciHi${emitter.closureLabelCounter++}"
             val chTmp = "ciCh${emitter.closureLabelCounter++}"
+            val i0 = ctx.indent
+            val i1 = "$i0    "
+            val i2 = "$i1    "
+            val i3 = "$i2    "
             return if (emitter.headerContext.scalarChar) {
                 CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.char.RustChar")
-                "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<Pair<Int, RustChar>>($sTmp.length); var $iTmp = 0; var $bTmp = 0; while ($iTmp < $sTmp.length) { val $hiTmp = $sTmp[$iTmp].code; val $chTmp = if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) { val cp = 0x10000 + (($hiTmp - 0xD800) shl 10) + ($sTmp[$iTmp + 1].code - 0xDC00); $iTmp += 2; RustChar(cp.toUInt()) } else { $iTmp += 1; RustChar($hiTmp.toUInt()) }; $outTmp.addLast(Pair($bTmp, $chTmp)); $bTmp += $chTmp.lenUtf8() }; $outTmp }"
+                buildString {
+                    append("run {\n")
+                    append("${i1}val $sTmp = $receiver\n")
+                    append("${i1}val $outTmp = ArrayDeque<Pair<Int, RustChar>>($sTmp.length)\n")
+                    append("${i1}var $iTmp = 0\n")
+                    append("${i1}var $bTmp = 0\n")
+                    append("${i1}while ($iTmp < $sTmp.length) {\n")
+                    append("${i2}val $hiTmp = $sTmp[$iTmp].code\n")
+                    append("${i2}val $chTmp =\n")
+                    append("${i3}if ($hiTmp in 0xD800..0xDBFF && $iTmp + 1 < $sTmp.length && $sTmp[$iTmp + 1].code in 0xDC00..0xDFFF) {\n")
+                    append("$i3    val cp = 0x10000 + (($hiTmp - 0xD800) shl 10) + ($sTmp[$iTmp + 1].code - 0xDC00)\n")
+                    append("$i3    $iTmp += 2\n")
+                    append("$i3    RustChar(cp.toUInt())\n")
+                    append("$i3} else {\n")
+                    append("$i3    $iTmp += 1\n")
+                    append("$i3    RustChar($hiTmp.toUInt())\n")
+                    append("$i3}\n")
+                    append("$i2$outTmp.addLast(Pair($bTmp, $chTmp))\n")
+                    append("$i2$bTmp += $chTmp.lenUtf8()\n")
+                    append("$i1}\n")
+                    append("$i1$outTmp\n")
+                    append("$i0}")
+                }
             } else {
-                "run { val $sTmp = $receiver; val $outTmp = ArrayDeque<Pair<Int, Char>>($sTmp.length); var $iTmp = 0; var $bTmp = 0; while ($iTmp < $sTmp.length) { val $chTmp = $sTmp[$iTmp]; $outTmp.addLast(Pair($bTmp, $chTmp)); val cCode = $chTmp.code; $bTmp += if (cCode < 0x80) 1 else if (cCode < 0x800) 2 else 3; $iTmp += 1 }; $outTmp }"
+                buildString {
+                    append("run {\n")
+                    append("${i1}val $sTmp = $receiver\n")
+                    append("${i1}val $outTmp = ArrayDeque<Pair<Int, Char>>($sTmp.length)\n")
+                    append("${i1}var $iTmp = 0\n")
+                    append("${i1}var $bTmp = 0\n")
+                    append("${i1}while ($iTmp < $sTmp.length) {\n")
+                    append("${i2}val $chTmp = $sTmp[$iTmp]\n")
+                    append("$i2$outTmp.addLast(Pair($bTmp, $chTmp))\n")
+                    append("${i2}val cCode = $chTmp.code\n")
+                    append("$i2$bTmp += if (cCode < 0x80) 1 else if (cCode < 0x800) 2 else 3\n")
+                    append("$i2$iTmp += 1\n")
+                    append("$i1}\n")
+                    append("$i1$outTmp\n")
+                    append("$i0}")
+                }
             }
         }
         val recvSeqHead =

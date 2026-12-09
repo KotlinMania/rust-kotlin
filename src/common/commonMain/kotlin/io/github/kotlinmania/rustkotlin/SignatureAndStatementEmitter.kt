@@ -6394,22 +6394,35 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                         hasReceiver &&
                             attachedTraitBase != null &&
                             attachedTraitBase in currentAttachedStructSuperTraitBaseNames &&
-                            attachedTraitBase in EXTERNAL_OVERRIDABLE_STDLIB_TRAITS &&
-                            when (attachedTraitBase) {
-                                "AsRef" -> effectiveFnName == "asRef"
-                                "AsMut" -> effectiveFnName == "asMut"
-                                "Borrow" -> effectiveFnName == "borrow"
-                                "BorrowMut" -> effectiveFnName == "borrowMut"
-                                "Extend" ->
-                                    hasCrateDeclaredTrait("Extend") &&
-                                        (
-                                            effectiveFnName == "extend" ||
-                                                effectiveFnName == "extendOne" ||
-                                                effectiveFnName == "extendReserve" ||
-                                                effectiveFnName == "extendOneUnchecked"
-                                        )
-                                else -> effectiveFnName == fnName
-                            }
+                            (
+                                (
+                                    attachedTraitBase in EXTERNAL_OVERRIDABLE_STDLIB_TRAITS &&
+                                        when (attachedTraitBase) {
+                                            "AsRef" -> effectiveFnName == "asRef"
+                                            "AsMut" -> effectiveFnName == "asMut"
+                                            "Borrow" -> effectiveFnName == "borrow"
+                                            "BorrowMut" -> effectiveFnName == "borrowMut"
+                                            "Extend" ->
+                                                hasCrateDeclaredTrait("Extend") &&
+                                                    (
+                                                        effectiveFnName == "extend" ||
+                                                            effectiveFnName == "extendOne" ||
+                                                            effectiveFnName == "extendReserve" ||
+                                                            effectiveFnName == "extendOneUnchecked"
+                                                    )
+                                            else -> effectiveFnName == fnName
+                                        }
+                                ) ||
+                                    (
+                                        effectiveFnName == fnName &&
+                                            (
+                                                "$attachedTraitBase.$effectiveFnName" in headerContext.crateFnReturnTypes ||
+                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.crateInstanceMethodKeys ||
+                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.externalCrateFnReturnTypes ||
+                                                    "$attachedTraitBase.$effectiveFnName" in headerContext.externalCrateFnParamSimpleTypes
+                                            )
+                                    )
+                            )
                     ) ||
                     (
                         effectiveFnName == RUST_TO_STRING_METHOD &&

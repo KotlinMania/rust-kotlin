@@ -4788,13 +4788,25 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
                 ownerKeys.any { ctx.rawArgs.size in emitter.headerContext.crateCompanionFnArities[it].orEmpty() }
             }
         if (hasCompanionArity) return null
+        val firstArgTy =
+            if (ctx.nonUnitArgs.isNotEmpty()) {
+                emitter.inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)?.removeSuffix("?")?.trim()
+            } else {
+                null
+            }
+        val firstArgMatchesOwner =
+            firstArgTy != null &&
+                (
+                    firstArgTy.headKotlinTypePath().simpleKotlinTypeName() == ownerKt ||
+                        emitter
+                            .resolveDirectDerefTarget(firstArgTy)
+                            ?.headKotlinTypePath()
+                            ?.simpleKotlinTypeName() == ownerKt
+                )
         val isExternalExtensionReceiverMethod =
             "$ownerKt.$methodKt" in emitter.headerContext.externalCompanionExtensionPackages &&
                 ctx.nonUnitArgs.isNotEmpty() &&
-                emitter
-                    .inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)
-                    ?.headKotlinTypePath()
-                    ?.simpleKotlinTypeName() == ownerKt
+                firstArgMatchesOwner
         val isKnownInstanceMethod =
             methodKt in emitter.inspector.instanceMethodsByType[ownerKt].orEmpty() ||
                 hasSameFileImplReceiverMethod ||
@@ -4837,10 +4849,22 @@ private object UfcsNominalReceiverPreCallRule : PreCalleeCallRule() {
             CoreIntrinsicLowering.registerCoreImport(emitter, fqExtMethod)
             emitter.overloadableExtensionImports += "import $fqExtMethod"
         }
+        val syntheticRecv =
+            if (firstArgTy != null && firstArgTy.headKotlinTypePath().simpleKotlinTypeName() != ownerKt) {
+                val unwrappedRef = (emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0]) as? Expr.Reference)?.expr ?: ctx.nonUnitArgs[0]
+                val unwrappedDeref = emitter.unwrapParenOrGroupExpr(unwrappedRef)
+                if (unwrappedDeref is Expr.Unary && unwrappedDeref.op is UnOp.Deref) {
+                    unwrappedDeref.expr
+                } else {
+                    ctx.nonUnitArgs[0]
+                }
+            } else {
+                ctx.nonUnitArgs[0]
+            }
         val syntheticCall =
             Expr.MethodCall(
                 attrs = emptyList(),
-                receiver = ctx.nonUnitArgs[0],
+                receiver = syntheticRecv,
                 dotToken =
                     io.github.kotlinmania.syn.token.Dot
                         .default(),
@@ -5978,28 +6002,54 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
     }
     val suffix = closureLabelCounter++
     val tmp = "bytesTmp$suffix"
+    val bodyIndent = "$indent    "
+    fun runBytesBlock(vararg lines: String): String =
+        buildString {
+            append("run {\n")
+            for (line in lines) {
+                append(bodyIndent).append(line).append('\n')
+            }
+            append(indent).append('}')
+        }
     if (effectivePrim == "ptr32size") {
         if (isBigEndian) {
             val off = "offTmp$suffix"
-            return "run { val $tmp = $bytesRendered; val $off = $tmp.size - 4; (($tmp[$off].toInt() shl 24) or ($tmp[$off + 1].toInt() shl 16) or ($tmp[$off + 2].toInt() shl 8) or $tmp[$off + 3].toInt()) }"
+            return runBytesBlock(
+                "val $tmp = $bytesRendered",
+                "val $off = $tmp.size - 4",
+                "(($tmp[$off].toInt() shl 24) or ($tmp[$off + 1].toInt() shl 16) or ($tmp[$off + 2].toInt() shl 8) or $tmp[$off + 3].toInt())",
+            )
         }
-        return "run { val $tmp = $bytesRendered; (($tmp[3].toInt() shl 24) or ($tmp[2].toInt() shl 16) or ($tmp[1].toInt() shl 8) or $tmp[0].toInt()) }"
+        return runBytesBlock(
+            "val $tmp = $bytesRendered",
+            "(($tmp[3].toInt() shl 24) or ($tmp[2].toInt() shl 16) or ($tmp[1].toInt() shl 8) or $tmp[0].toInt())",
+        )
     }
     return when (effectivePrim) {
         "u16", "i16" -> {
             val hi = if (isBigEndian) 0 else 1
             val lo = if (isBigEndian) 1 else 0
             val conv = if (effectivePrim == "u16") "toUShort" else "toShort"
-            "run { val $tmp = $bytesRendered; (($tmp[$hi].toInt() shl 8) or $tmp[$lo].toInt()).$conv() }"
+            runBytesBlock(
+                "val $tmp = $bytesRendered",
+                "(($tmp[$hi].toInt() shl 8) or $tmp[$lo].toInt()).$conv()",
+            )
         }
         "u32" -> {
             val idx = if (isBigEndian) listOf(0, 1, 2, 3) else listOf(3, 2, 1, 0)
-            "run { val $tmp = $bytesRendered; (($tmp[${idx[0]}].toUInt() shl 24) or ($tmp[${idx[1]}].toUInt() shl 16) or ($tmp[${idx[2]}].toUInt() shl 8) or $tmp[${idx[3]}].toUInt()) }"
+            runBytesBlock(
+                "val $tmp = $bytesRendered",
+                "(($tmp[${idx[0]}].toUInt() shl 24) or ($tmp[${idx[1]}].toUInt() shl 16) or ($tmp[${idx[2]}].toUInt() shl 8) or $tmp[${idx[3]}].toUInt())",
+            )
         }
         "i32", "f32" -> {
             val idx = if (isBigEndian) listOf(0, 1, 2, 3) else listOf(3, 2, 1, 0)
             val bits = "(($tmp[${idx[0]}].toInt() shl 24) or ($tmp[${idx[1]}].toInt() shl 16) or ($tmp[${idx[2]}].toInt() shl 8) or $tmp[${idx[3]}].toInt())"
-            if (effectivePrim == "f32") "run { val $tmp = $bytesRendered; ${kotlinF32TypeName()}.fromBits($bits) }" else "run { val $tmp = $bytesRendered; $bits }"
+            if (effectivePrim == "f32") {
+                runBytesBlock("val $tmp = $bytesRendered", "${kotlinF32TypeName()}.fromBits($bits)")
+            } else {
+                runBytesBlock("val $tmp = $bytesRendered", bits)
+            }
         }
         "u64", "i64", "f64" -> {
             val idx = if (isBigEndian) (0..7).toList() else (7 downTo 0).toList()
@@ -6009,7 +6059,11 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
                 idx.zip(shifts).joinToString(" or ") { (i, s) ->
                     if (s == 0) "$tmp[$i].$conv" else "($tmp[$i].$conv shl $s)"
                 }
-            if (effectivePrim == "f64") "run { val $tmp = $bytesRendered; Double.fromBits($terms) }" else "run { val $tmp = $bytesRendered; ($terms) }"
+            if (effectivePrim == "f64") {
+                runBytesBlock("val $tmp = $bytesRendered", "Double.fromBits($terms)")
+            } else {
+                runBytesBlock("val $tmp = $bytesRendered", "($terms)")
+            }
         }
         else -> null
     }

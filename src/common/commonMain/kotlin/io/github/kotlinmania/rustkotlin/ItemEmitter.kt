@@ -1735,7 +1735,22 @@ private class StructDeclarationEmitter(
                         ),
                     )
                 }
+                val hasDisplayImpl =
+                    effectiveAttachedImpls.any { impl ->
+                        !isDocOnlyCfgAttribute(impl.attrs) &&
+                            unwrapSynType(impl.selfType) !is SynType.Reference &&
+                            impl.traitPath?.path?.lastIdentText() == "Display" &&
+                            impl.items.any { fn ->
+                                fn is ImplItem.Fn &&
+                                    !implItemHasDocOnlyCfg(fn) &&
+                                    fn.sig.cleanFnName() == "fmt" &&
+                                    fn.sig.inputs.len() == 2 &&
+                                    fn.sig.generics.params
+                                        .isEmpty()
+                            }
+                    }
                 if (hasDeriveTrait(item.attrs, "Debug") &&
+                    !hasDisplayImpl &&
                     extraMembers.none { it.trimStart().startsWith("override fun toString(") } &&
                     !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "toString")
                 ) {
@@ -1754,10 +1769,18 @@ private class StructDeclarationEmitter(
                     else -> "open class "
                 }
             sb.append("$indent$vis$classKeyword$typeName$typeParams")
+            var hasMultilineCtor = false
             if (ctorParams.isNotEmpty() && !useBodyPropertiesForLargeStruct) {
+                hasMultilineCtor = emitter.headerContext.isBatchCrateOutput || ctorParams.any { it.contains('\n') } || ctorParams.size > 2
                 emitter.appendFormattedCtorParams(sb, indent, if (forceInternalPrimaryCtor) " internal constructor" else "", ctorParams)
             }
-            if (superTraits.isNotEmpty()) sb.append(" : ").append(superTraits.joinToString(", "))
+            if (superTraits.isNotEmpty()) {
+                if (hasMultilineCtor && superTraits.size >= 2) {
+                    sb.append(" :\n").append(superTraits.joinToString(",\n") { "$indent    $it" })
+                } else {
+                    sb.append(" : ").append(superTraits.joinToString(", "))
+                }
+            }
             sb.append(whereClause)
 
             val constGenericProps = collectConstGenericProperties()
@@ -1817,6 +1840,7 @@ private class StructDeclarationEmitter(
                         isLocalClass = isLocalItem,
                         structFieldNames = fieldNameAndTypes.mapTo(linkedSetOf()) { it.first },
                         isFinalClass = isDataClass || !classKeyword.startsWith("open "),
+                        isDataClass = isDataClass,
                         emitEmptyCompanion =
                             (!isLocalItem && !isDataClass && !useFinalAbiLayout && vis != "private " && isMultiFileCrate) ||
                                 emitter.hasStandaloneCompanionExtensionImpl(typeName),
@@ -2529,6 +2553,8 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                         extraCompanionMembers = enumLayoutMembers,
                         isLocalClass = isLocalItem,
                         emitEmptyCompanion = hasStandaloneCompanionExtensionImpl(typeName),
+                        isSealedClass = true,
+                        isSimpleSealedEnum = isSimpleEnum,
                     )
                 }
             }
@@ -2546,7 +2572,13 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                 },
             )
         }
-        if (superTraits.isNotEmpty()) sb.append(" : ").append(superTraits.joinToString(", "))
+        if (superTraits.isNotEmpty()) {
+            if (reprKotlinType != null && multilineHeader && superTraits.size >= 2) {
+                sb.append(" :\n").append(superTraits.joinToString(",\n") { "$indent    $it" })
+            } else {
+                sb.append(" : ").append(superTraits.joinToString(", "))
+            }
+        }
         sb.append(" {\n")
 
         withGenericParamScope(item.generics, extraTypeParams = enumParamRenames.values + enumAssocTypeParamNames) {

@@ -665,7 +665,7 @@ internal fun KotlinJ2KEmitter.isAtomicPostfixReceiver(sourceExpr: Expr, rendered
             rendered.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '\'' || it == '"' } &&
                 !rendered.contains("..")
         is Expr.MethodCall, is Expr.Index, is Expr.Call, is Expr.Tuple, is Expr.Array ->
-            hasNoTopLevelSpacesOrColons(rendered)
+            hasNoTopLevelSpacesOrColons(rendered) || (rendered.startsWith("run {") && rendered.endsWith("}"))
         else -> false
     }
 }
@@ -3386,13 +3386,9 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
             inExternAbiSignature = prevExternAbi
         }
     val referencedIds =
-        if (activeTypeParamNames.isEmpty()) {
-            emptySet()
-        } else {
-            buildSet {
-                for (inTy in inputTypes) addAll(KotlinTokenWalker(inTy).collectFilteredIdentifiers())
-                addAll(KotlinTokenWalker(outType).collectFilteredIdentifiers())
-            }
+        buildSet {
+            for (inTy in inputTypes) addAll(KotlinTokenWalker(inTy).collectFilteredIdentifiers())
+            addAll(KotlinTokenWalker(outType).collectFilteredIdentifiers())
         }
     val referencesGeneric = activeTypeParamNames.any { it in referencedIds }
     val hasUnboundSingleUpperParam =

@@ -5,11 +5,13 @@ import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TypeParamBound
@@ -628,7 +630,18 @@ private class DispatcherTypeSources(
                 return@withDispatcherProfile CfgDispatcherTypeApi(methods, constants, superTraits)
             }
             val typeAlias = activeItems.filterIsInstance<Item.ItemType>().firstOrNull { it.ident.cleanIdent() == type }
-            val aliasedType = typeAlias?.let { signatureImports(path, activeItems).qualifyType(it.ty) } as? SynType.Path
+            val aliasImports = signatureImports(path, activeItems)
+            val aliasedType = typeAlias?.let { aliasImports.qualifyType(it.ty) } as? SynType.Path
+            val shadowedForAlias = dispatcherTypeNames + (typeAlias?.generics?.typeParamIdentNames().orEmpty())
+            aliasedType?.let { mapPath ->
+                extractIterMapItemSynType(mapPath)?.let { rawItemTy ->
+                    val qualifiedItem = aliasImports.qualifyType(rawItemTy, shadowedForAlias)
+                    val synth = synthesizedIteratorDispatcherMembers(type, qualifiedItem)
+                    if (synth.isNotEmpty()) {
+                        return@withDispatcherProfile CfgDispatcherTypeApi(methods = synth)
+                    }
+                }
+            }
             val aliasSegments = aliasedType?.path?.cleanIdentStrings().orEmpty()
             val aliasTarget =
                 if (aliasSegments.isEmpty()) {
@@ -734,6 +747,51 @@ private fun synthesizedDefaultDispatcherMember(ownerType: String): CfgDispatcher
     val impl = parsed.items.filterIsInstance<Item.Impl>().singleOrNull() ?: return null
     val fn = impl.items.filterIsInstance<ImplItem.Fn>().singleOrNull() ?: return null
     return CfgDispatcherMember(fn, impl.generics, isPublic = true, declaredOwner = ownerType)
+}
+
+private fun extractIterMapItemSynType(pathType: SynType.Path): SynType? {
+    val lastSeg =
+        pathType.path.segments
+            .toList()
+            .lastOrNull() ?: return null
+    if (lastSeg.ident.cleanIdent() != "Map") return null
+    val typeArgs =
+        (lastSeg.arguments as? PathArguments.AngleBracketed)
+            ?.args
+            ?.toList()
+            .orEmpty()
+            .filterIsInstance<GenericArgument.TypeArg>()
+    if (typeArgs.size != 2) return null
+    return when (val mapperTy = unwrapSynType(typeArgs[1].type)) {
+        is SynType.FnPtr -> extractReturnSynType(mapperTy.output)
+        is SynType.ImplTrait ->
+            mapperTy.bounds.toList().filterIsInstance<TypeParamBound.Trait>().firstNotNullOfOrNull { bound ->
+                val seg =
+                    bound.path.segments
+                        .toList()
+                        .lastOrNull() ?: return@firstNotNullOfOrNull null
+                if (seg.ident.cleanIdent() !in setOf("Fn", "FnMut", "FnOnce")) return@firstNotNullOfOrNull null
+                val paren = seg.arguments as? PathArguments.Parenthesized ?: return@firstNotNullOfOrNull null
+                extractReturnSynType(paren.output)
+            }
+        else -> null
+    }
+}
+
+private fun synthesizedIteratorDispatcherMembers(
+    ownerType: String,
+    itemType: SynType,
+): List<CfgDispatcherMember> {
+    val itemText = itemType.toTokenStream().toString().trim()
+    if (itemText.isEmpty()) return emptyList()
+    val parsed =
+        recognizeRustOrNull(
+            "impl $ownerType { pub fn next(&mut self) -> Option<$itemText> {} pub fn size_hint(&self) -> (usize, Option<usize>) {} }",
+        )?.file ?: return emptyList()
+    val impl = parsed.items.filterIsInstance<Item.Impl>().singleOrNull() ?: return emptyList()
+    return impl.items.filterIsInstance<ImplItem.Fn>().map { fn ->
+        CfgDispatcherMember(fn, impl.generics, isPublic = true, declaredOwner = ownerType)
+    }
 }
 
 private fun tryBuildPlatformPolymorphicDispatcherFunction(
