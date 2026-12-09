@@ -23,7 +23,7 @@ stdlibPreludeReexportModules: "__private export prelude v1 rust_2015 rust_2018 r
 # Marker and auto-traits erased from Kotlin generic parameter bounds.
 ignoredTraitBounds:
   - "Sized MetaSized PointeeSized Unsize CoerceUnsized DispatchFromDyn"
-  - "Send Sync Unpin UnwindSafe RefUnwindSafe TrivialDrop Destruct Hasher Tuple"
+  - "Send Sync Unpin UnwindSafe RefUnwindSafe TrivialDrop Destruct Hasher Tuple Copy"
 
 fmtTraitNames: "Debug Display Octal LowerHex UpperHex Binary LowerExp UpperExp Pointer"
 

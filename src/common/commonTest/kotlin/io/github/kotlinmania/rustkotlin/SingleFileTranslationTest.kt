@@ -178,7 +178,7 @@ class SingleFileTranslationTest {
             """.trimIndent()
         val result = renderSingleKotlinFile(source)
         assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
-        assertContains(result.text, "when (val tryResult = u.arbitraryIter()) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err(tryResult.errValue()) }.collect()")
+        assertContains(result.text, "when (val tryResult = u.arbitraryIter()) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err(tryResult.errValue()) }.collect()")
     }
 
     @Test fun rustKotlinPropertiesAndPerFolderPackagePropertiesResolveViaKmIo() {
@@ -238,7 +238,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "import io.github.kotlinmania.rustlang.core.result.Result")
         assertContains(result.text, "public fun checkCrc(data: List<UByte>, start: Int): Result<Int, Error>")
         assertContains(result.text, "var reader = Crc32Reader.new(data, 0x9be3e0a3, false)")
-        assertContains(result.text, "val count = when (val tryResult = reader.read(buf[0 until 0])) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<Int, Error>(tryResult.errValue()) }")
+        assertContains(result.text, "val count = when (val tryResult = reader.read(buf[0 until 0])) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<Int, Error>(tryResult.errValue()) }")
         assertContains(result.text, "val reader1 = reader.intoInner()")
         assertContains(result.text, "consume(reader1)")
         assertContains(result.text, "var reader2 = Crc32Reader.new(((data).subList(start, (data).size)), 1, false)")
@@ -378,7 +378,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "in 49u.toUByte()..57u.toUByte() ->")
         assertContains(result.text, "val c = next")
         assertContains(result.text, "val other = next")
-        assertContains(result.text, "val matchVal = when (val tryResult = selfPeek) { is Result.Ok -> tryResult.okValue(); is Result.Err -> return Result.Err<UByte, Error>(tryResult.errValue()) }")
+        assertContains(result.text, "val matchVal = when (val tryResult = selfPeek) { is Result.Ok<*, *> -> tryResult.okValue(); is Result.Err<*, *> -> return Result.Err<UByte, Error>(tryResult.errValue()) }")
         assertContains(result.text, "matchVal != null && (matchVal == 32u.toUByte() || matchVal == 10u.toUByte() || matchVal == 9u.toUByte() || matchVal == 13u.toUByte()) -> Result.Ok<UByte, Error>(0u.toUByte())")
     }
 

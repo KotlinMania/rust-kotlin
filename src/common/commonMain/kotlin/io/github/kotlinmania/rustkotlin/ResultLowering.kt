@@ -369,6 +369,7 @@ internal fun renderTaggedTwoArmTry(
     earlyReturnTypeArgs: String,
     castEarlyPayloadTo: String?,
     isUntypedScrutinee: Boolean,
+    useStarTypeArgs: Boolean = isUntypedScrutinee,
     convertEarlyPayload: (String) -> String = { it },
     multilineIndent: String? = null,
 ): String {
@@ -379,7 +380,7 @@ internal fun renderTaggedTwoArmTry(
             "tryResult.$earlyReturnAccessor"
         }
     val payloadExpr = convertEarlyPayload(rawPayload)
-    val starArgs = if (!isUntypedScrutinee) "" else "<*, *>"
+    val starArgs = if (!useStarTypeArgs) "" else "<*, *>"
     val hasVarDecl = "var" in scrutineeExpr && KotlinTokenWalker(scrutineeExpr).tokens.any { it is KotlinLexToken.Ident && it.rawText == "var" }
     if (multilineIndent != null && !hasVarDecl) {
         val armIndent = "$multilineIndent    "
@@ -445,6 +446,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(
         earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, targetErr),
         castEarlyPayloadTo = (sourceErr ?: targetErr)?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
+        useStarTypeArgs = sourceType == null || isUntypedResultScrutinee(sourceType),
         convertEarlyPayload = { payload ->
             if (sourceErr == null || targetErr == null) payload else renderResultResidualConversion(sourceErr, targetErr, payload)
         },

@@ -1312,7 +1312,7 @@ class BTreeBatchTranslationTest {
                 portLintDirective = "none",
             ).withCrateMetadata(coreMeta)
         val copiedKt = renderSingleKotlinFile(copiedRs, coreHeader).text
-        assertContains(copiedKt, "T : Copy")
+        assertFalse(copiedKt.contains("T : Copy"), "Copy marker bound must be erased so Kotlin primitives work:\n$copiedKt")
         assertFalse(copiedKt.contains("Copy<"), copiedKt)
 
         val byRefKt = renderSingleKotlinFile(byRefRs, coreHeader.copy(packageName = "$coreNs.byrefsized")).text

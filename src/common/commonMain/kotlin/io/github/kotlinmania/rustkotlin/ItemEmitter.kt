@@ -1779,7 +1779,7 @@ private class StructDeclarationEmitter(
                 hasDeriveTrait(item.attrs, "Clone")
             ) {
                 val cloneMod =
-                    if (superTraits.any { it.simpleKotlinTypeName() in setOf("Clone", "AllocatorClone", "TrivialClone", "UseCloned") }) {
+                    if (superTraits.any { it.simpleKotlinTypeName() in setOf("Clone", "Copy", "AllocatorClone", "TrivialClone", "UseCloned") }) {
                         "override "
                     } else if (useFinalAbiLayout) {
                         ""
