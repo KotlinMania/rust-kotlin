@@ -2751,6 +2751,13 @@ internal class TypeParameterClauseEmitter(
         bound: TypeParamBound,
         forImplOrTraitType: Boolean = false,
         projectedAssociatedNames: Set<String> = emptySet(),
+    ): String? = renderTypeParamBound(bound, forImplOrTraitType, projectedAssociatedNames, expandingTraits = emptyList())
+
+    private fun renderTypeParamBound(
+        bound: TypeParamBound,
+        forImplOrTraitType: Boolean,
+        projectedAssociatedNames: Set<String>,
+        expandingTraits: List<Item.Trait>,
     ): String? {
         if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
         val segs = bound.path.segments.toList()
@@ -2771,6 +2778,11 @@ internal class TypeParameterClauseEmitter(
                 )?.items?.none { it is TraitItem.Fn } == true
         if (!forImplOrTraitType && ktTrait in emitter.headerContext.crateNonNominalOnlyTraits) {
             val traitAst = emitter.lookupDeclaredTraitAst(ktTrait, bound.path)
+            // Rust rejects a trait that is its own supertrait, so a declaration reached while it is already being
+            // expanded was named by a different trait sharing its simple name (`trait X: sealed::X`). Trait
+            // declarations are keyed by simple name, so that other trait has no declaration of its own to expand
+            // and contributes no bound. Removable once declarations are keyed by module path.
+            if (traitAst != null && expandingTraits.any { it === traitAst }) return null
             val superTraits =
                 traitAst
                     ?.supertraits
@@ -2807,8 +2819,15 @@ internal class TypeParameterClauseEmitter(
                     }
                     if (boundedTp != null) put("Self", boundedTp)
                 }
+            val expandingWithThis = if (traitAst != null) expandingTraits + traitAst else expandingTraits
             for (sup in superTraits) {
-                val renderedSup = renderTypeParamBound(sup, forImplOrTraitType = false, projectedAssociatedNames = projectedAssociatedNames)
+                val renderedSup =
+                    renderTypeParamBound(
+                        sup,
+                        forImplOrTraitType = false,
+                        projectedAssociatedNames = projectedAssociatedNames,
+                        expandingTraits = expandingWithThis,
+                    )
                 if (renderedSup != null) {
                     return if (superSubst.isNotEmpty()) substituteTypeParamsLexical(renderedSup, superSubst) else renderedSup
                 }

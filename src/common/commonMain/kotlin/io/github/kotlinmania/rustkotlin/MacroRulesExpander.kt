@@ -457,9 +457,21 @@ private class CfgPredicateTokenEvaluator(
                         return if (allTrue) true else null
                     }
                     "any" -> {
+                        val branches = clauses.map { CfgPredicateTokenEvaluator(it, forRuntimeCfgMacro) }
+                        // A source set for `any(feature = "a", feature = "b")` requires one feature named for the
+                        // disjunction; a profile that selects or rejects that name decides the predicate.
+                        val branchFeatures = branches.mapNotNull { it.singleFeatureName() }
+                        if (branches.isNotEmpty() && branchFeatures.size == branches.size) {
+                            val disjunction = cfgFeatureDisjunctionName(branchFeatures)
+                            when (lookupExplicitKvFlag("feature", disjunction, checkDisabledFirst = true)) {
+                                true -> return true
+                                false -> return false
+                                null -> if (profile.enabledFeatures?.contains(disjunction) == true) return true
+                            }
+                        }
                         var allFalse = true
-                        for (clause in clauses) {
-                            val sub = CfgPredicateTokenEvaluator(clause, forRuntimeCfgMacro).eval()
+                        for (branch in branches) {
+                            val sub = branch.eval()
                             if (sub == true) return true
                             if (sub != false) allFalse = false
                         }
@@ -494,6 +506,14 @@ private class CfgPredicateTokenEvaluator(
         }
         return resolveUnknownCfgOutcome(profile, forRuntimeCfgMacro)
     }
+
+    /** The feature name when this predicate is exactly `feature = "name"`. */
+    private fun singleFeatureName(): String? =
+        if (size == 3 && cleanIdentAt(0) == "feature" && punctCharAt(1) == '=') {
+            (trees[2] as? TokenTree.Literal)?.let(::unquoteCfgStringLiteral)
+        } else {
+            null
+        }
 
     private fun evalKeyValuePredicate(key: String, litText: String): Boolean? =
         when (key) {

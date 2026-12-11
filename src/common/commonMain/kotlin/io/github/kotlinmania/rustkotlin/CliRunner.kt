@@ -1,6 +1,9 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.io.files.SystemFileSystem
+import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.io.files.Path as KmPath
 
 internal const val CLI_VERSION_TEXT: String =
@@ -1618,9 +1621,15 @@ private fun executeTranslate(
                     disabledInMain && !allTestInputs && isProjectRootTarget && !parsed.toStdout &&
                         !isRelPathUnderDisabledModulePrefix(relPath, discRoot?.let(disabledWithTestByRoot::get).orEmpty())
                 val partitioned = partitions.any { it !is CfgSourcePartition.Core && it !is CfgSourcePartition.UnsupportedTarget }
+                val unsupported =
+                    partitions.all { it is CfgSourcePartition.UnsupportedTarget } ||
+                        (!partitioned && isUnsupportedTargetRustRelPath(relPath, baseCfgProfile))
+                if (unsupported && isTestSourcePath(ent.inputPath, null)) {
+                    val crateCfg = readExistingOrNull(ent.inputPath)?.let(::recognizeRustOrNull)?.file?.attrs?.let(::cargoHarnessCfgText)
+                    report("SKIP ${ent.inputPath}: no supported target satisfies ${crateCfg ?: "its cfg"}")
+                }
                 when {
-                    partitions.all { it is CfgSourcePartition.UnsupportedTarget } -> true
-                    !partitioned && isUnsupportedTargetRustRelPath(relPath, baseCfgProfile) -> true
+                    unsupported -> true
                     testOnly -> {
                         cfgTestOnlyEntryPaths += ent.inputPath
                         false
@@ -2477,6 +2486,56 @@ private fun executeTranslate(
             }
         }
 
+        // A test source that is planned and then writes nothing is named, with what in it has no Kotlin.
+        fun reportTestSourceWithoutKotlin() {
+            if (entryDirective != "tests" || !isBatchOutput || parsed.toStdout) return
+            val file = recognizeRustOrNull(source)?.file ?: return
+            val previous = TranslationSession.cfgTargetProfile
+            TranslationSession.cfgTargetProfile = entryCfgProfile
+            val reason =
+                try {
+                    val unexpanded = describeUnemittedSubstantiveItems(file, expandFileMacroRules(file, headerContext).file)
+                    when {
+                        isDocOnlyCfgAttribute(file.attrs) -> "${cargoHarnessCfgText(file.attrs)} is false there"
+                        unexpanded.isNotEmpty() -> "its macro invocations (${unexpanded.joinToString(", ")}) have no Kotlin translation"
+                        else -> return
+                    }
+                } finally {
+                    TranslationSession.cfgTargetProfile = previous
+                }
+            report("SKIP ${entry.inputPath}: nothing is written to ${entryPartition.testRoot}; $reason")
+        }
+
+        // A test function of a written test source that its source set leaves out is named with its predicate.
+        fun reportTestFunctionsLeftOut() {
+            if (entryDirective != "tests" || !isBatchOutput || parsed.toStdout) return
+            val file = recognizeRustOrNull(source)?.file ?: return
+            val previous = TranslationSession.cfgTargetProfile
+            TranslationSession.cfgTargetProfile = entryCfgProfile
+            try {
+                fun walk(items: List<Item>, path: List<String>, scope: List<Attribute>) {
+                    for (item in items) {
+                        val attributes = scope + item.attributes
+                        val inline = (item as? Item.Mod)?.content as? ModContent.Inline
+                        if (item is Item.Mod && inline != null) {
+                            walk(inline.items, path + item.ident.toString().removePrefix("r#"), attributes)
+                        } else if (item is Item.Fn &&
+                            item.attrs.any { it.path().lastCleanIdent() == "test" } &&
+                            isDocOnlyCfgAttribute(attributes)
+                        ) {
+                            val name = (path + item.sig.ident.toString().removePrefix("r#")).joinToString("::")
+                            report(
+                                "SKIP ${entry.inputPath}: test $name: ${cargoHarnessCfgText(attributes)} is false in ${entryPartition.testRoot}",
+                            )
+                        }
+                    }
+                }
+                walk(expandFileMacroRules(file, headerContext).file.items, emptyList(), emptyList())
+            } finally {
+                TranslationSession.cfgTargetProfile = previous
+            }
+        }
+
         val prevRawAbi = TranslationSession.rawAbiMode
         val prevFinalStructs = TranslationSession.finalStructs
         TranslationSession.rawAbiMode = rawAbiMode
@@ -2533,6 +2592,7 @@ private fun executeTranslate(
                         emptyList()
                     }
                 if (chunks.isEmpty()) {
+                    reportTestSourceWithoutKotlin()
                     emitInlineTestsIfPresent()
                     return
                 }
@@ -2580,6 +2640,9 @@ private fun executeTranslate(
                     partition = entryPartition,
                 )
                 result.diagnostics.forEach(report)
+                reportTestFunctionsLeftOut()
+            } else {
+                reportTestSourceWithoutKotlin()
             }
             emitInlineTestsIfPresent()
         } finally {
@@ -2610,6 +2673,7 @@ private fun executeTranslate(
             }
         }
         for ((harness, plan) in cargoHarnessPlans) {
+            plan.omissions.forEach { omission -> report("SKIP ${harness.entryPath}: $omission") }
             try {
                 val inferred =
                     inferFileHeaderContextWithResolvers(
