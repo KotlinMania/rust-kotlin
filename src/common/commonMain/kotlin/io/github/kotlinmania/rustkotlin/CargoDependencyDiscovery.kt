@@ -26,6 +26,8 @@ public data class CargoManifestInfo(
     val directMainPathAliases: Set<String> = emptySet(),
     val libraryName: String? = null,
     val integrationTestTargets: List<CargoIntegrationTestTarget> = emptyList(),
+    /** Cargo's `autotests`: unless the package table sets it false, each file in `tests` is a test target. */
+    val autoDiscoversTests: Boolean = true,
 )
 
 public data class CargoIntegrationTestTarget(
@@ -64,6 +66,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
     var packageName: String? = null
     var libraryPath: String? = null
     var libraryName: String? = null
+    var autoDiscoversTests = true
     val integrationTestTargets = mutableListOf<CargoIntegrationTestTarget>()
     var inTestTable = false
     var testName: String? = null
@@ -203,6 +206,10 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
             if (valStr != null) packageName = valStr
             continue
         }
+        if (currentSection == listOf("package") && key == "autotests") {
+            view.assignedBooleanValue()?.let { autoDiscoversTests = it }
+            continue
+        }
         if (currentSection == listOf("lib")) {
             when (key) {
                 "path" -> libraryPath = view.assignedStringValue()
@@ -259,6 +266,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
         directMainPathAliases = directMainPathAliases,
         libraryName = libraryName,
         integrationTestTargets = integrationTestTargets,
+        autoDiscoversTests = autoDiscoversTests,
     )
 }
 

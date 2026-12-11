@@ -57,7 +57,20 @@ internal data class CargoIntegrationTestVariant(
     internal val recognized: RecognizedRust,
 )
 
-/** Only explicit Cargo test harnesses in the current batch opt into this path. */
+/**
+ * The Cargo test targets among [inputPaths].
+ *
+ * A package's `[[test]]` tables are its targets. For a crate that `cargo package` packaged, the tables are read from
+ * the manifest its author wrote: packaging rewrites `Cargo.toml` for the archive it uploads, with `autotests = false`
+ * and a `[[test]]` table for each test file the archive holds, and keeps the author's manifest beside it as
+ * `Cargo.toml.orig`. Under that manifest Cargo's inference applies as well: unless it sets `autotests = false`, each
+ * `tests/<name>.rs` and `tests/<name>/main.rs` that no table claims by name or by path is a target. A test file
+ * brought in from the upstream repository, which the archive's manifest does not list, is so planned as the target
+ * its author's manifest makes it.
+ *
+ * A manifest that was never packaged (a repository checkout, a workspace member) contributes its `[[test]]` tables
+ * only. The files Cargo would infer there are translated file by file.
+ */
 internal fun discoverCargoIntegrationTestHarnesses(
     inputPaths: Collection<String>,
     readExistingOrNull: (String) -> String?,
@@ -86,11 +99,40 @@ internal fun discoverCargoIntegrationTestHarnesses(
         val libraryEntryPath =
             cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
                 .takeIf { it in inputs || readExistingOrNull(it) != null }
-        manifest.integrationTestTargets.filter { it.harness }.mapNotNull { target ->
-            val candidates = target.path?.let(::listOf) ?: listOf("tests/${target.name}.rs", "tests/${target.name}/main.rs")
-            val entry = candidates.map { cargoHarnessJoinPath(directory, it) }.singleOrNull { it in packageInputs } ?: return@mapNotNull null
+        val packagedFrom = readExistingOrNull(cargoHarnessJoinPath(directory, "Cargo.toml.orig"))?.let(::parseCargoTomlManifest)
+        val declared =
+            (packagedFrom ?: manifest).integrationTestTargets.map { target ->
+                val candidates = target.path?.let(::listOf) ?: listOf("tests/${target.name}.rs", "tests/${target.name}/main.rs")
+                target to candidates.map { cargoHarnessJoinPath(directory, it) }
+            }
+        val declaredNames = declared.mapTo(hashSetOf()) { (target, _) -> target.name }
+        val declaredPaths = declared.flatMapTo(hashSetOf()) { (_, paths) -> paths }
+        val testsDirectory = cargoHarnessJoinPath(directory, "tests")
+        val inferred =
+            if (packagedFrom?.autoDiscoversTests == true) {
+                packageInputs.mapNotNull { input ->
+                    val name = cargoInferredTestTargetName(input, testsDirectory) ?: return@mapNotNull null
+                    if (name in declaredNames || input in declaredPaths) return@mapNotNull null
+                    CargoIntegrationTestTarget(name) to listOf(input)
+                }
+            } else {
+                emptyList()
+            }
+        (declared + inferred).filter { (target, _) -> target.harness }.mapNotNull { (target, paths) ->
+            val entry = paths.singleOrNull { it in packageInputs } ?: return@mapNotNull null
             CargoIntegrationTestHarness(target, directory, entry, libraryAlias, libraryEntryPath)
         }
+    }
+}
+
+/** The name Cargo gives the test target it infers from [path]: `tests/<name>.rs` or `tests/<name>/main.rs`. */
+private fun cargoInferredTestTargetName(path: String, testsDirectory: String): String? {
+    if (!path.startsWith("$testsDirectory/")) return null
+    val segments = path.removePrefix("$testsDirectory/").split('/')
+    return when {
+        segments.size == 1 && segments[0].endsWith(".rs") -> segments[0].removeSuffix(".rs")
+        segments.size == 2 && segments[1] == "main.rs" -> segments[0]
+        else -> null
     }
 }
 
