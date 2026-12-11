@@ -210,6 +210,21 @@ internal fun CfgTargetProfile.forPartition(
 }
 
 /**
+ * The profile for reading a Cargo test crate whose root [partition] fixes some features while every other
+ * feature is still undecided: the partition's features are selected by cfg flags and
+ * [CfgTargetProfile.enabledFeatures] keeps its open-world value, so a test gated on a further feature is
+ * planned into the source set for that combination.
+ */
+internal fun CfgTargetProfile.forPartitionWithOpenFeatures(partition: CfgSourcePartition): CfgTargetProfile {
+    val closed = forPartition(partition, emptySet())
+    if (enabledFeatures != null || partition !is CfgSourcePartition.Feature) return closed
+    return closed.copy(
+        enabledFeatures = null,
+        enabledCfgFlags = closed.enabledCfgFlags + partition.requiredFeatures.map { "feature=$it" },
+    )
+}
+
+/**
  * Scans [sourcesByRelPath] to build a deterministic module-tree [CrateCfgPartitionPlan] mapping
  * feature- and target-gated modules to structured KMP source roots.
  */
@@ -489,12 +504,37 @@ private fun CfgNode.restrictToSelectedFeatures(profile: CfgTargetProfile): CfgNo
             if (cfgFalse in restricted) cfgFalse else CfgNode.All(restricted.filterNot { it == cfgTrue })
         }
         is CfgNode.Any -> {
-            val restricted = children.map { it.restrictToSelectedFeatures(profile) }
-            if (cfgTrue in restricted) cfgTrue else CfgNode.Any(restricted.filterNot { it == cfgFalse })
+            val branchFeatures = children.mapNotNull(::singlePositiveFeature)
+            val disjunctionFlags =
+                if (children.isNotEmpty() && branchFeatures.size == children.size) {
+                    cfgFeatureDisjunctionName(branchFeatures).let { name -> setOf("feature=$name", "feature=\"$name\"") }
+                } else {
+                    emptySet()
+                }
+            val disjunctionSelected =
+                disjunctionFlags.any { it in profile.enabledCfgFlags } ||
+                    (
+                        disjunctionFlags.isNotEmpty() &&
+                            profile.enabledFeatures?.contains(cfgFeatureDisjunctionName(branchFeatures)) == true
+                    )
+            when {
+                disjunctionFlags.any { it in profile.disabledCfgFlags } -> cfgFalse
+                disjunctionSelected -> cfgTrue
+                else -> {
+                    val restricted = children.map { it.restrictToSelectedFeatures(profile) }
+                    if (cfgTrue in restricted) cfgTrue else CfgNode.Any(restricted.filterNot { it == cfgFalse })
+                }
+            }
         }
         is CfgNode.Not -> inner.restrictToSelectedFeatures(profile).negated()
         is CfgNode.BareFlag -> this
     }
+
+/**
+ * The one feature a source set requires for `any(feature = "a", feature = "b")`. The planner names the source
+ * set with it and the cfg evaluators accept it as selecting that predicate.
+ */
+internal fun cfgFeatureDisjunctionName(features: List<String>): String = features.joinToString("-or-")
 
 /** Detect a vendor selection in the backend's Rust items, including nested impl items. */
 internal fun hasAppleVendorCfg(source: String): Boolean {
@@ -1387,7 +1427,7 @@ private fun collectPositiveAndNegatedSignals(
         is CfgNode.Any -> {
             val branchFeatures = node.children.mapNotNull { singlePositiveFeature(it) }
             if (node.children.isNotEmpty() && branchFeatures.size == node.children.size) {
-                positiveFeaturesOut += branchFeatures.joinToString("-or-")
+                positiveFeaturesOut += cfgFeatureDisjunctionName(branchFeatures)
             } else if (!node.mentionsKey("feature")) {
                 positiveTargetNodesOut += node
             }

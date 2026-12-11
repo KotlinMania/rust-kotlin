@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 
 internal data class SiblingCargoLibraryInfo(
@@ -46,6 +47,8 @@ internal data class CargoIntegrationTestHarness(
 internal data class CargoIntegrationTestHarnessPlan(
     val ownedInputPaths: Set<String>,
     val variants: List<CargoIntegrationTestVariant>,
+    /** Each test target or test function the plan leaves out, with the predicate that excluded it. */
+    val omissions: List<String> = emptyList(),
 )
 
 internal data class CargoIntegrationTestVariant(
@@ -113,7 +116,11 @@ internal fun planCargoIntegrationTestHarness(
         )
     val ownedPaths = linkedSetOf(harness.entryPath)
     if (testProfile.enabledFeatures?.containsAll(requiredFeatures) == false) {
-        return CargoIntegrationTestHarnessPlan(ownedPaths, emptyList())
+        return CargoIntegrationTestHarnessPlan(
+            ownedPaths,
+            emptyList(),
+            listOf("the test target requires features ${requiredFeatures.joinToString()}, which the selected features leave out"),
+        )
     }
     val testsDirectory = cargoHarnessJoinPath(harness.manifestRoot, "tests")
     val byProfile = mutableMapOf<CfgTargetProfile, CargoHarnessModuleAssembly>()
@@ -149,12 +156,20 @@ internal fun planCargoIntegrationTestHarness(
         } else {
             listOf(harnessPartition)
         }
+    val omissions = mutableListOf<String>()
+    val crateCfg = cargoHarnessCfgText(entry.file.attrs)
+    if (rootPartitions.isEmpty()) omissions += "no supported target satisfies $crateCfg"
     val testsByPartition = linkedMapOf<CfgSourcePartition, MutableSet<List<String>>>()
     val fallbackMacrosByPartition = linkedMapOf<CfgSourcePartition, MutableSet<List<String>>>()
     val featureNames = linkedSetOf<String>()
+    val testCfgByKey = linkedMapOf<List<String>, String>()
     for (rootPartition in rootPartitions) {
-        val moduleProfile = testProfile.forPartition(rootPartition, emptySet())
-        val unit = assemble(moduleProfile) ?: continue
+        val moduleProfile = testProfile.forPartitionWithOpenFeatures(rootPartition)
+        val unit = assemble(moduleProfile)
+        if (unit == null) {
+            omissions += "$crateCfg is false for ${rootPartition.testRoot}"
+            continue
+        }
         fun recordPartitions(
             target: MutableMap<CfgSourcePartition, MutableSet<List<String>>>,
             itemAttributes: List<Attribute>,
@@ -182,16 +197,19 @@ internal fun planCargoIntegrationTestHarness(
         fun scan(items: List<Item>, path: List<String>, attributes: List<Attribute>) {
             for ((index, item) in items.withIndex()) {
                 val itemAttributes = attributes + item.attributes
+                val testKey =
+                    if (item is Item.Fn && item.isCargoHarnessTest()) path + item.sig.ident.toString().removePrefix("r#") else null
+                if (testKey != null) testCfgByKey.getOrPut(testKey) { cargoHarnessCfgText(itemAttributes) }
                 if (isDocOnlyCfgAttribute(itemAttributes)) continue
                 val inline = (item as? Item.Mod)?.content as? ModContent.Inline
                 if (item is Item.Mod && inline != null) {
                     scan(inline.items, path + item.ident.toString().removePrefix("r#"), itemAttributes)
-                } else if (item is Item.Fn && item.isCargoHarnessTest()) {
+                } else if (item is Item.Fn && testKey != null) {
                     recordPartitions(
                         testsByPartition,
                         itemAttributes,
                         item.inlineTestBodyCfgAttributes(),
-                        path + item.sig.ident.toString().removePrefix("r#"),
+                        testKey,
                     )
                 } else if (item is Item.Macro && !item.mac.path.isIdent("macro_rules")) {
                     val macroKey = path + "#macro#$index"
@@ -211,17 +229,35 @@ internal fun planCargoIntegrationTestHarness(
             TranslationSession.cfgTargetProfile = previous
         }
     }
+    val plannedTests = testsByPartition.values.flatMapTo(hashSetOf()) { it }
+    for ((key, cfg) in testCfgByKey) {
+        if (key !in plannedTests) omissions += "test ${key.joinToString("::")}: no supported source set satisfies $cfg"
+    }
     val effectiveTestsByPartition =
         if (testsByPartition.isNotEmpty()) testsByPartition else fallbackMacrosByPartition
-    val variants =
-        effectiveTestsByPartition.mapNotNull { (partition, tests) ->
-            val profile = testProfile.forPartition(partition, featureNames)
-            val unit = assemble(profile) ?: return@mapNotNull null
-            val items = selectCargoHarnessTests(unit.file.items, emptyList(), tests)
-            CargoIntegrationTestVariant(partition, profile, unit.copy(file = unit.file.copy(items = items)))
+    val variants = mutableListOf<CargoIntegrationTestVariant>()
+    for ((partition, tests) in effectiveTestsByPartition) {
+        val profile = testProfile.forPartition(partition, featureNames)
+        val unit = assemble(profile)
+        if (unit == null) {
+            omissions += "${tests.size} test(s) planned for ${partition.testRoot}: $crateCfg is false there"
+            continue
         }
-    return CargoIntegrationTestHarnessPlan(ownedPaths, variants)
+        val items = selectCargoHarnessTests(unit.file.items, emptyList(), tests)
+        variants += CargoIntegrationTestVariant(partition, profile, unit.copy(file = unit.file.copy(items = items)))
+    }
+    if (variants.isEmpty() && omissions.isEmpty()) omissions += "it holds no test function and no macro invocation"
+    return CargoIntegrationTestHarnessPlan(ownedPaths, variants, omissions)
 }
+
+/** The `cfg` predicates among [attributes], as written, for a line that says why a test is left out. */
+internal fun cargoHarnessCfgText(attributes: List<Attribute>): String =
+    attributes
+        .mapNotNull { attribute ->
+            val meta = attribute.meta as? Meta.List ?: return@mapNotNull null
+            if (meta.path.isIdent("cfg")) "cfg(${meta.tokens.clone()})" else null
+        }.joinToString(" and ")
+        .ifEmpty { "its cfg" }
 
 private val CARGO_HARNESS_TEST_ATTR_NAMES: Set<String> =
     setOf("test", "wasm_bindgen_test", "test_case", "rstest", "quickcheck")
