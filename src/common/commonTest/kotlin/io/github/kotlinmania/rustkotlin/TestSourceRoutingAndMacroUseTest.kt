@@ -34,6 +34,10 @@ class TestSourceRoutingAndMacroUseTest {
                 fn verifies() {
                     assert_eq!(1, 1);
                 }
+
+                #[cfg(feature = "alloc")]
+                #[test]
+                fn needs_alloc() {}
                 """.trimIndent(),
             // mio 1.2.5 tests/aio.rs
             "/proj/tmp/sample/tests/bsd.rs" to
@@ -161,6 +165,11 @@ class TestSourceRoutingAndMacroUseTest {
         assertTrue("no supported target satisfies" in bsd && "freebsd" in bsd, bsd)
         val unexpandable = reported.single { it.startsWith("SKIP /proj/tmp/sample/tests/unexpandable.rs") }
         assertTrue("missing!" in unexpandable, unexpandable)
+
+        val either = written.entries.single { "/either/" in it.key }
+        assertTrue("fun needsAlloc()" !in either.value, either.value)
+        val needsAlloc = reported.single { it.startsWith("SKIP /proj/tmp/sample/tests/either.rs: test needs_alloc:") }
+        assertTrue("alloc" in needsAlloc && "ringOrAwsLcRsTest" in needsAlloc, needsAlloc)
     }
 
     @Test

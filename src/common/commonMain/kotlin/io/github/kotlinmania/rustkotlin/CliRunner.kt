@@ -1,6 +1,9 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.io.files.SystemFileSystem
+import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.io.files.Path as KmPath
 
 internal const val CLI_VERSION_TEXT: String =
@@ -2503,6 +2506,36 @@ private fun executeTranslate(
             report("SKIP ${entry.inputPath}: nothing is written to ${entryPartition.testRoot}; $reason")
         }
 
+        // A test function of a written test source that its source set leaves out is named with its predicate.
+        fun reportTestFunctionsLeftOut() {
+            if (entryDirective != "tests" || !isBatchOutput || parsed.toStdout) return
+            val file = recognizeRustOrNull(source)?.file ?: return
+            val previous = TranslationSession.cfgTargetProfile
+            TranslationSession.cfgTargetProfile = entryCfgProfile
+            try {
+                fun walk(items: List<Item>, path: List<String>, scope: List<Attribute>) {
+                    for (item in items) {
+                        val attributes = scope + item.attributes
+                        val inline = (item as? Item.Mod)?.content as? ModContent.Inline
+                        if (item is Item.Mod && inline != null) {
+                            walk(inline.items, path + item.ident.toString().removePrefix("r#"), attributes)
+                        } else if (item is Item.Fn &&
+                            item.attrs.any { it.path().lastCleanIdent() == "test" } &&
+                            isDocOnlyCfgAttribute(attributes)
+                        ) {
+                            val name = (path + item.sig.ident.toString().removePrefix("r#")).joinToString("::")
+                            report(
+                                "SKIP ${entry.inputPath}: test $name: ${cargoHarnessCfgText(attributes)} is false in ${entryPartition.testRoot}",
+                            )
+                        }
+                    }
+                }
+                walk(expandFileMacroRules(file, headerContext).file.items, emptyList(), emptyList())
+            } finally {
+                TranslationSession.cfgTargetProfile = previous
+            }
+        }
+
         val prevRawAbi = TranslationSession.rawAbiMode
         val prevFinalStructs = TranslationSession.finalStructs
         TranslationSession.rawAbiMode = rawAbiMode
@@ -2607,6 +2640,7 @@ private fun executeTranslate(
                     partition = entryPartition,
                 )
                 result.diagnostics.forEach(report)
+                reportTestFunctionsLeftOut()
             } else {
                 reportTestSourceWithoutKotlin()
             }
