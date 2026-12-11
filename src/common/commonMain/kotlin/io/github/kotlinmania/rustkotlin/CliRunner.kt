@@ -751,20 +751,32 @@ private fun isKmpProjectRootDirectory(
         readExistingOrNull("$norm/rustkotlin.properties") != null
 }
 
+/** The Rust sources that may export macros to a test target: its package's library and its path dependencies', by crate name. */
+private fun cargoHarnessMacroProviderSources(
+    harness: CargoIntegrationTestHarness,
+    readExistingOrNull: (String) -> String?,
+    resolveCrateExportSources: (String?) -> List<String>,
+): Map<String, List<String>> =
+    (
+        harness.pathDependencies.map { it.crateAlias to it.libraryEntryPath } +
+            listOfNotNull(harness.libraryEntryPath?.let { harness.libraryCrateAlias to it })
+    ).mapNotNull { (alias, entry) ->
+        (listOfNotNull(readExistingOrNull(entry)) + resolveCrateExportSources(entry)).takeIf { it.isNotEmpty() }?.let { alias to it }
+    }.toMap()
+
+/** The package segments the batch gives a file whose directory, from its batch root, is [relativeDir]. */
+private fun packageSegmentsOfRelativeDir(relativeDir: String): List<String> =
+    relativeDir
+        .split('/')
+        .filter { it.isNotEmpty() }
+        .map { seg -> rustModuleIdentToKotlin(seg.replace('-', '_')) }
+
 private fun computeEffectiveRelativePackageSegments(
     entry: DiscoveredRustInput,
     appendLeafStemSubpackage: Boolean,
     sharedInlineModuleRelFiles: Set<String> = emptySet(),
 ): List<String> {
-    val dirSegs =
-        if (entry.relativeDir.isEmpty()) {
-            emptyList()
-        } else {
-            entry.relativeDir
-                .split('/')
-                .filter { it.isNotEmpty() }
-                .map { seg -> rustModuleIdentToKotlin(seg.replace('-', '_')) }
-        }
+    val dirSegs = packageSegmentsOfRelativeDir(entry.relativeDir)
     if (!appendLeafStemSubpackage) return dirSegs
     val rustFileName = entry.moduleFileName
     if (isRustModuleRootFileName(rustFileName)) return dirSegs
@@ -1422,17 +1434,7 @@ private fun executeTranslate(
         if (isProjectRootTarget && parsed.recursive) {
             val props = resolveRustKotlinProperties(parsed.outputTarget)
             discoverCargoIntegrationTestHarnesses(rawDiscovered.map { it.inputPath }, readExistingOrNull).map { harness ->
-                val libraryMacroSources =
-                    harness.libraryEntryPath
-                        ?.let { libEntry ->
-                            listOfNotNull(readExistingOrNull(libEntry)) + resolveCrateExportSources(libEntry)
-                        }.orEmpty()
-                val macroProviders =
-                    if (libraryMacroSources.isEmpty()) {
-                        emptyMap()
-                    } else {
-                        mapOf(harness.libraryCrateAlias to libraryMacroSources)
-                    }
+                val macroProviders = cargoHarnessMacroProviderSources(harness, readExistingOrNull, resolveCrateExportSources)
                 harness to
                     planCargoIntegrationTestHarness(
                         harness = harness,
@@ -2672,6 +2674,13 @@ private fun executeTranslate(
                 translateDiscoveredEntry(plan)
             }
         }
+        val batchInputsByDirectory = rawDiscovered.groupBy { cargoHarnessParentPath(normalizeLexicalPath(it.inputPath)) }
+
+        // The package the batch writes the Rust files of [directory] into: where a target finds a library of the project.
+        fun batchNamespace(projectNamespace: String, directory: String): String? =
+            batchInputsByDirectory[directory]?.first()?.let { input ->
+                (listOf(projectNamespace) + packageSegmentsOfRelativeDir(input.relativeDir)).joinToString(".")
+            }
         for ((harness, plan) in cargoHarnessPlans) {
             plan.omissions.forEach { omission -> report("SKIP ${harness.entryPath}: $omission") }
             try {
@@ -2688,27 +2697,47 @@ private fun executeTranslate(
                         resolveCrateFlatFileModules = resolveCrateFlatFileModules,
                         resolveCrateExportSources = resolveCrateExportSources,
                     )
-                val libraryNamespace = normalizePackageOption(parsed.packageOverride) ?: inferred.projectNamespace
+                val projectNamespace = normalizePackageOption(parsed.packageOverride) ?: inferred.projectNamespace
+                // A package nested in the project has its library where the batch writes that directory. A library
+                // the batch does not hold was written by an earlier run of the port's own package: the project's namespace.
+                val libraryNamespace =
+                    projectNamespace?.let { namespace -> batchNamespace(namespace, harness.librarySourceRoot) ?: namespace }
+                val pathDependencyNamespaces =
+                    harness.pathDependencies.mapNotNull { dependency ->
+                        val namespace = projectNamespace ?: return@mapNotNull null
+                        batchNamespace(namespace, cargoHarnessParentPath(dependency.libraryEntryPath))?.let { dependency to it }
+                    }
+                // The directories between the batch root and the package, as the batch names them for every file there.
+                val packageSegments =
+                    rawDiscovered
+                        .firstOrNull { normalizeLexicalPath(it.inputPath) == harness.entryPath }
+                        ?.discoveryRoot
+                        ?.let(::normalizeLexicalPath)
+                        ?.takeIf { root -> harness.manifestRoot.startsWith("$root/") }
+                        ?.let { root ->
+                            val relative = harness.manifestRoot.removePrefix("$root/")
+                            val rootIsCargoTargetDirectory = root.substringAfterLast('/').lowercase() in CARGO_TARGET_ROOT_DIR_NAMES
+                            packageSegmentsOfRelativeDir(
+                                if (rootIsCargoTargetDirectory) relative else stripCargoContainerSegmentFromRelDir(relative),
+                            )
+                        }.orEmpty()
                 val targetName = harness.target.name.replace('-', '_')
                 val suiteBaseName = KotlinNamingPolicy.Default.toTypeIdentifier(targetName, allowRawAbi = false)
                 val cargoDiscovery = discoverCargoDependenciesFromDisk(harness.entryPath)
                 artifactWriter.registerCargoDiscovery(cargoDiscovery)
                 val libraryAliases = setOf(harness.libraryCrateAlias, rustModuleIdentToKotlin(harness.libraryCrateAlias))
                 val libraryNamespaces = libraryNamespace?.let { namespace -> libraryAliases.associateWith { namespace } }.orEmpty()
-                val crateNamespaces = cargoDiscovery.crateNamespaces + inferred.crateNamespaces + libraryNamespaces
-                val libraryMacroSources =
-                    harness.libraryEntryPath
-                        ?.let { entry ->
-                            listOfNotNull(readExistingOrNull(entry)) + resolveCrateExportSources(entry)
-                        }.orEmpty()
+                val dependencyNamespaces =
+                    pathDependencyNamespaces
+                        .flatMap { (dependency, namespace) ->
+                            listOf(dependency.crateAlias to namespace, rustModuleIdentToKotlin(dependency.crateAlias) to namespace)
+                        }.toMap()
+                val crateNamespaces = cargoDiscovery.crateNamespaces + inferred.crateNamespaces + dependencyNamespaces + libraryNamespaces
                 val macroProviderSources =
-                    if (libraryMacroSources.isEmpty()) {
-                        inferred.crateMacroProviderSources
-                    } else {
-                        inferred.crateMacroProviderSources + (harness.libraryCrateAlias to libraryMacroSources)
-                    }
+                    inferred.crateMacroProviderSources +
+                        cargoHarnessMacroProviderSources(harness, readExistingOrNull, resolveCrateExportSources)
                 if (resolvedProjectNamespaceForCatalog == null) {
-                    resolvedProjectNamespaceForCatalog = inferred.rootProjectNamespace ?: libraryNamespace
+                    resolvedProjectNamespaceForCatalog = inferred.rootProjectNamespace ?: projectNamespace
                 }
                 for (variant in plan.variants) {
                     val suffix =
@@ -2724,7 +2753,7 @@ private fun executeTranslate(
                     val suiteName = "${suiteBaseName}${suffix}Tests"
                     val variantPackage = suffix.takeIf(String::isNotEmpty)?.let(::rustModuleIdentToKotlin)
                     val packageName =
-                        listOfNotNull(libraryNamespace, "tests", rustModuleIdentToKotlin(targetName), variantPackage)
+                        (listOfNotNull(projectNamespace) + packageSegments + listOfNotNull("tests", rustModuleIdentToKotlin(targetName), variantPackage))
                             .joinToString(".")
                     val outputRoot =
                         requireNotNull(
@@ -2732,31 +2761,45 @@ private fun executeTranslate(
                         )
                     val targetPath = "$outputRoot/$suiteName.kt"
                     val externalAbi = discoverExternalCrateAbiFromDisk(harness.entryPath, crateNamespaces, variant.profile)
-                    val librarySymbols =
-                        if (libraryNamespace == null) {
-                            null
-                        } else {
-                            harness.libraryEntryPath?.let { libEntry ->
-                                val libRoot = libEntry.substringBeforeLast('/', missingDelimiterValue = harness.manifestRoot)
-                                val libraryProfile =
-                                    variant.profile.copy(
-                                        enabledCfgFlags = variant.profile.enabledCfgFlags - "test",
-                                        disabledCfgFlags = variant.profile.disabledCfgFlags + "test",
-                                    )
-                                val libraryInput = DiscoveredRustInput(libEntry, "", libRoot)
-                                obtainCrateMetadata(libraryInput, libRoot, inferred.rawAbiMode, inferred.finalClasses, libraryProfile)
-                                    .symbolSubpackages
-                                    .mapValues { (_, packages) ->
-                                        packages.map { path -> if (path.isEmpty()) libraryNamespace else "$libraryNamespace.$path" }
-                                    }
-                            }
+                    // Cargo compiles a test target's dependencies as normal library targets.
+                    val libraryProfile =
+                        variant.profile.copy(
+                            enabledCfgFlags = variant.profile.enabledCfgFlags - "test",
+                            disabledCfgFlags = variant.profile.disabledCfgFlags + "test",
+                        )
+
+                    fun libraryMetadata(entryPath: String, sourceRoot: String): CrateRawAbiMetadata =
+                        obtainCrateMetadata(
+                            DiscoveredRustInput(entryPath, "", sourceRoot),
+                            sourceRoot,
+                            inferred.rawAbiMode,
+                            inferred.finalClasses,
+                            libraryProfile,
+                        )
+
+                    fun CrateRawAbiMetadata.symbolPackagesIn(namespace: String): Map<String, List<String>> =
+                        symbolSubpackages.mapValues { (_, packages) ->
+                            packages.map { path -> if (path.isEmpty()) namespace else "$namespace.$path" }
                         }
-                    val targetAbi =
-                        if (librarySymbols == null) {
-                            externalAbi
-                        } else {
-                            externalAbi.copy(symbolPackages = externalAbi.symbolPackages + libraryAliases.associateWith { librarySymbols })
+                    val ownLibraryMetadata =
+                        (harness.libraryEntryPath ?: batchInputsByDirectory[harness.librarySourceRoot]?.first()?.inputPath)
+                            ?.let { libraryInput -> libraryMetadata(libraryInput, harness.librarySourceRoot) }
+                    val librarySymbols = libraryNamespace?.let { namespace -> ownLibraryMetadata?.symbolPackagesIn(namespace) }
+                    val pathDependencyMetadata =
+                        pathDependencyNamespaces.map { (dependency, namespace) ->
+                            Triple(
+                                dependency,
+                                namespace,
+                                libraryMetadata(dependency.libraryEntryPath, cargoHarnessParentPath(dependency.libraryEntryPath)),
+                            )
                         }
+                    val localSymbolPackages =
+                        pathDependencyMetadata
+                            .flatMap { (dependency, namespace, metadata) ->
+                                val symbols = metadata.symbolPackagesIn(namespace)
+                                listOf(dependency.crateAlias to symbols, rustModuleIdentToKotlin(dependency.crateAlias) to symbols)
+                            }.toMap() + librarySymbols?.let { symbols -> libraryAliases.associateWith { symbols } }.orEmpty()
+                    val targetAbi = externalAbi.copy(symbolPackages = externalAbi.symbolPackages + localSymbolPackages)
                     val header =
                         inferred
                             .copy(
@@ -2768,8 +2811,22 @@ private fun executeTranslate(
                                 selfCrateAliases = inferred.selfCrateAliases - libraryAliases,
                                 cfgTargetProfile = variant.profile,
                                 testClassName = suiteName,
+                                rustPathDependencyAbis =
+                                    pathDependencyMetadata.associate { (_, namespace, metadata) ->
+                                        namespace to { metadata.rustPathDependencyAbi() }
+                                    },
                             ).withExternalCrateAbi(targetAbi)
-                    val result = renderCargoIntegrationTestVariant(variant, header)
+                    val localCrates =
+                        CargoHarnessLocalCrates(
+                            pathDependencyMetadata.associate { (dependency, _, metadata) -> dependency.crateAlias to metadata } +
+                                ownLibraryMetadata?.let { mapOf(harness.libraryCrateAlias to it) }.orEmpty(),
+                        )
+                    val unit = variant.recognized
+                    val result =
+                        renderCargoIntegrationTestVariant(
+                            variant.copy(recognized = unit.copy(file = expandLocalCrateGlobImports(unit.file, localCrates))),
+                            header,
+                        )
                     artifactWriter.emitRenderedUnit(
                         targetPath = targetPath,
                         text = result.text,

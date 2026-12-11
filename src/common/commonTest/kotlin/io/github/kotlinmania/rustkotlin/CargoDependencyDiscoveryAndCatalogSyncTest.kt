@@ -898,7 +898,8 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             )
 
             val calcKt = readKmFileText(KmPath(demoRepo, "src/common/commonMain/kotlin/io/github/kotlinmania/demo/calc/Calc.kt"))
-            val testKt = readKmFileText(KmPath(demoRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/hashtest/HashTest.kt"))
+            val testKt =
+                readKmFileText(KmPath(demoRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/demo/tests/hashtest/HashTestTests.kt"))
             val featureRoot = "src/features/traits-preview"
             val featureKt = readKmFileText(KmPath(demoRepo, "$featureRoot/traitsPreviewMain/kotlin/io/github/kotlinmania/demo/traits/Traits.kt"))
             val updatedProps = readKmFileText(KmPath(demoRepo, "gradle.properties"))
@@ -1098,6 +1099,14 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 """.trimIndent() + "\n",
             )
             writeFile(
+                KmPath(abRepo, "tmp/ab_glyph/rasterizer/src/lib.rs"),
+                """
+                mod raster;
+
+                pub use raster::Rasterizer;
+                """.trimIndent() + "\n",
+            )
+            writeFile(
                 KmPath(abRepo, "tmp/ab_glyph/rasterizer/src/raster.rs"),
                 """
                 pub struct Rasterizer;
@@ -1188,7 +1197,7 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
                 )
             val issuesKt =
                 readKmFileText(
-                    KmPath(abRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/abglyph/rasterizer/issues/Issues.kt"),
+                    KmPath(abRepo, "src/common/commonTest/kotlin/io/github/kotlinmania/abglyph/rasterizer/tests/issues/IssuesTests.kt"),
                 )
             assertContains(outlinedKt, "import io.github.kotlinmania.abglyph.rasterizer.raster.Rasterizer")
             assertFalse(outlinedKt.contains("abglyphrasterizer"), "Workspace member must not emit external abglyphrasterizer:\n$outlinedKt")

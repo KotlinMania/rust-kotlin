@@ -55,31 +55,66 @@ class CargoAuthoredManifestTestTargetsTest {
     }
 
     @Test
-    fun aManifestThatWasNeverPackagedContributesItsDeclaredTargetsOnly() {
-        // h2 0.4.21 tests/h2-tests: a workspace member that is never packaged, so it has no `Cargo.toml.orig`.
+    fun aManifestThatWasNeverPackagedIsTheAuthorsOwn() {
+        // h2 0.4.21 tests/h2-tests: a package nested in the crate that is never packaged, so it has no `Cargo.toml.orig`.
         val sources =
             mapOf(
                 "/crate/Cargo.toml" to published,
                 "/crate/Cargo.toml.orig" to "[package]\nname = \"sample\"",
                 "/crate/src/lib.rs" to "",
-                "/crate/tests/member/Cargo.toml" to
-                    """
-                    [package]
-                    name = "member"
-                    publish = false
-
-                    [[test]]
-                    name = "declared"
-                    """.trimIndent(),
-                "/crate/tests/member/tests/declared.rs" to "#[test]\nfn listed() {}",
+                "/crate/tests/member/Cargo.toml" to "[package]\nname = \"member\"\npublish = false",
                 "/crate/tests/member/tests/server.rs" to "#[test]\nfn serves() {}",
             )
 
         val harness = harnesses(sources).single()
 
-        assertEquals("declared", harness.target.name)
+        assertEquals("server", harness.target.name)
         assertEquals("/crate/tests/member", harness.manifestRoot)
-        assertEquals("/crate/tests/member/tests/declared.rs", harness.entryPath)
+        assertEquals("/crate/tests/member/tests/server.rs", harness.entryPath)
+        assertEquals("/crate/tests/member/src", harness.librarySourceRoot)
+    }
+
+    @Test
+    fun aTargetCanNameTheProjectLibrariesItsPackageReachesByPath() {
+        // h2 0.4.21: tests/h2-tests depends on ../h2-support for its tests, and h2-support depends on h2 itself.
+        val sources =
+            mapOf(
+                "/crate/Cargo.toml" to "[package]\nname = \"sample\"\nautotests = false\n\n[lib]\nname = \"sample\"\npath = \"src/lib.rs\"",
+                "/crate/src/lib.rs" to "pub struct Codec;",
+                "/crate/tests/support/Cargo.toml" to
+                    """
+                    [package]
+                    name = "sample-support"
+
+                    [dependencies]
+                    sample = { path = "../.." }
+                    elsewhere = { path = "../not-in-the-project" }
+                    published = "1"
+                    """.trimIndent(),
+                "/crate/tests/support/src/lib.rs" to "pub mod prelude;",
+                "/crate/tests/member/Cargo.toml" to
+                    """
+                    [package]
+                    name = "member"
+
+                    [dev-dependencies]
+                    helpers = { package = "sample-support", path = "../support" }
+
+                    [build-dependencies]
+                    sample = { path = "../.." }
+                    """.trimIndent(),
+                "/crate/tests/member/tests/server.rs" to "use helpers::prelude::*;\n#[test]\nfn serves() {}",
+            )
+
+        val dependencies = harnesses(sources).single().pathDependencies
+
+        assertEquals(
+            listOf(
+                CargoPathDependencyLibrary("helpers", "/crate/tests/support", "/crate/tests/support/src/lib.rs"),
+                CargoPathDependencyLibrary("sample", "/crate", "/crate/src/lib.rs"),
+            ),
+            dependencies,
+        )
     }
 
     @Test

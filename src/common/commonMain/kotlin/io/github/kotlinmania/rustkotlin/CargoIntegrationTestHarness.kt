@@ -42,6 +42,17 @@ internal data class CargoIntegrationTestHarness(
     val entryPath: String,
     val libraryCrateAlias: String,
     val libraryEntryPath: String?,
+    /** The directory the package's library is compiled from, whether or not it holds the library's entry file. */
+    val librarySourceRoot: String,
+    /** The project's packages the target can name through its package's path dependencies. */
+    val pathDependencies: List<CargoPathDependencyLibrary> = emptyList(),
+)
+
+/** The library of a package that another package of the project depends on by path, under the name it is given there. */
+internal data class CargoPathDependencyLibrary(
+    val crateAlias: String,
+    val manifestRoot: String,
+    val libraryEntryPath: String,
 )
 
 internal data class CargoIntegrationTestHarnessPlan(
@@ -58,18 +69,14 @@ internal data class CargoIntegrationTestVariant(
 )
 
 /**
- * The Cargo test targets among [inputPaths].
+ * The Cargo test targets among [inputPaths], by Cargo's rule: each `[[test]]` table of the package's manifest, and,
+ * unless the manifest sets `autotests = false`, each `tests/<name>.rs` and `tests/<name>/main.rs` that no `[[test]]`
+ * table claims by name or by path.
  *
- * A package's `[[test]]` tables are its targets. For a crate that `cargo package` packaged, the tables are read from
- * the manifest its author wrote: packaging rewrites `Cargo.toml` for the archive it uploads, with `autotests = false`
- * and a `[[test]]` table for each test file the archive holds, and keeps the author's manifest beside it as
- * `Cargo.toml.orig`. Under that manifest Cargo's inference applies as well: unless it sets `autotests = false`, each
- * `tests/<name>.rs` and `tests/<name>/main.rs` that no table claims by name or by path is a target. A test file
- * brought in from the upstream repository, which the archive's manifest does not list, is so planned as the target
- * its author's manifest makes it.
- *
- * A manifest that was never packaged (a repository checkout, a workspace member) contributes its `[[test]]` tables
- * only. The files Cargo would infer there are translated file by file.
+ * The targets are read from the manifest the author wrote. `cargo package` rewrites `Cargo.toml` for the archive it
+ * uploads, with `autotests = false` and a `[[test]]` table for each test file the archive holds, and keeps the author's
+ * manifest beside it as `Cargo.toml.orig`. A test file brought in from the upstream repository is a target of that
+ * manifest alone. A manifest with no such copy beside it was never packaged and is the author's own.
  */
 internal fun discoverCargoIntegrationTestHarnesses(
     inputPaths: Collection<String>,
@@ -96,12 +103,13 @@ internal fun discoverCargoIntegrationTestHarnesses(
     return selected.flatMap { (directory, packageInputs) ->
         val manifest = requireNotNull(manifestByDirectory[directory])
         val libraryAlias = (manifest.libraryName ?: requireNotNull(manifest.packageName)).replace('-', '_')
-        val libraryEntryPath =
-            cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
-                .takeIf { it in inputs || readExistingOrNull(it) != null }
-        val packagedFrom = readExistingOrNull(cargoHarnessJoinPath(directory, "Cargo.toml.orig"))?.let(::parseCargoTomlManifest)
+        val libraryPath = cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
+        val libraryEntryPath = libraryPath.takeIf { it in inputs || readExistingOrNull(it) != null }
+        val pathDependencies = cargoPathDependencyLibraries(directory, manifest, readExistingOrNull)
+        val authored =
+            readExistingOrNull(cargoHarnessJoinPath(directory, "Cargo.toml.orig"))?.let(::parseCargoTomlManifest) ?: manifest
         val declared =
-            (packagedFrom ?: manifest).integrationTestTargets.map { target ->
+            authored.integrationTestTargets.map { target ->
                 val candidates = target.path?.let(::listOf) ?: listOf("tests/${target.name}.rs", "tests/${target.name}/main.rs")
                 target to candidates.map { cargoHarnessJoinPath(directory, it) }
             }
@@ -109,7 +117,7 @@ internal fun discoverCargoIntegrationTestHarnesses(
         val declaredPaths = declared.flatMapTo(hashSetOf()) { (_, paths) -> paths }
         val testsDirectory = cargoHarnessJoinPath(directory, "tests")
         val inferred =
-            if (packagedFrom?.autoDiscoversTests == true) {
+            if (authored.autoDiscoversTests) {
                 packageInputs.mapNotNull { input ->
                     val name = cargoInferredTestTargetName(input, testsDirectory) ?: return@mapNotNull null
                     if (name in declaredNames || input in declaredPaths) return@mapNotNull null
@@ -120,9 +128,53 @@ internal fun discoverCargoIntegrationTestHarnesses(
             }
         (declared + inferred).filter { (target, _) -> target.harness }.mapNotNull { (target, paths) ->
             val entry = paths.singleOrNull { it in packageInputs } ?: return@mapNotNull null
-            CargoIntegrationTestHarness(target, directory, entry, libraryAlias, libraryEntryPath)
+            CargoIntegrationTestHarness(
+                target,
+                directory,
+                entry,
+                libraryAlias,
+                libraryEntryPath,
+                cargoHarnessParentPath(libraryPath),
+                pathDependencies,
+            )
         }
     }
+}
+
+/**
+ * The libraries a test target of the package in [directory] can name through path dependencies: the package's
+ * `[dependencies]` and `[dev-dependencies]`, and the `[dependencies]` of each library so reached. A library that
+ * re-exports one of its dependencies by name (`pub use h2;`) puts that name in scope where it is glob-imported, so
+ * the indirect ones resolve under their own names as well. A name declared nearer the package wins.
+ */
+private fun cargoPathDependencyLibraries(
+    directory: String,
+    manifest: CargoManifestInfo,
+    readExistingOrNull: (String) -> String?,
+): List<CargoPathDependencyLibrary> {
+    val found = linkedMapOf<String, CargoPathDependencyLibrary>()
+    val visited = hashSetOf(directory)
+    val pending = ArrayDeque(listOf(Triple(directory, manifest, setOf(CargoDepSection.MAIN, CargoDepSection.DEV))))
+    while (pending.isNotEmpty()) {
+        val (packageDirectory, packageManifest, sections) = pending.removeFirst()
+        for (dependency in packageManifest.dependencies) {
+            if (dependency.section !in sections) continue
+            val path = dependency.localPaths.singleOrNull() ?: continue
+            val dependencyDirectory = normalizeLexicalPath(cargoHarnessJoinPath(packageDirectory, path))
+            val dependencyManifest =
+                readExistingOrNull(cargoHarnessJoinPath(dependencyDirectory, "Cargo.toml"))?.let(::parseCargoTomlManifest) ?: continue
+            if (dependencyManifest.packageName != dependency.packageName) continue
+            val entry = cargoHarnessJoinPath(dependencyDirectory, dependencyManifest.libraryPath ?: "src/lib.rs")
+            if (readExistingOrNull(entry) == null) continue
+            if (dependencyDirectory != directory && dependency.rustAlias !in found) {
+                found[dependency.rustAlias] = CargoPathDependencyLibrary(dependency.rustAlias, dependencyDirectory, entry)
+            }
+            if (visited.add(dependencyDirectory)) {
+                pending.addLast(Triple(dependencyDirectory, dependencyManifest, setOf(CargoDepSection.MAIN)))
+            }
+        }
+    }
+    return found.values.toList()
 }
 
 /** The name Cargo gives the test target it infers from [path]: `tests/<name>.rs` or `tests/<name>/main.rs`. */
@@ -553,7 +605,7 @@ private class CargoHarnessModuleGraph(
     }
 }
 
-private fun cargoHarnessParentPath(path: String): String {
+internal fun cargoHarnessParentPath(path: String): String {
     val parent = path.substringBeforeLast('/', missingDelimiterValue = "")
     return when {
         parent.isEmpty() && path.startsWith('/') -> "/"
