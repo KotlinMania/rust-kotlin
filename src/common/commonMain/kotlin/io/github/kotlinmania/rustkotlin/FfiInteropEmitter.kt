@@ -418,8 +418,13 @@ internal fun napiRelativeCandidatesJsArray(ffiModName: String): String {
             "src/js/node-$ffiModName/dist/build/Release/",
             "src/js/node-$ffiModName/dist/build/Debug/",
         )
-    return binNames
-        .flatMap { b -> prefixes.map { "$it$b" } }
+    val indexCandidates =
+        listOf(
+            "node-$ffiModName/index.js",
+            "kotlin/node-$ffiModName/index.js",
+            "src/js/node-$ffiModName/dist/index.js",
+        )
+    return (indexCandidates + binNames.flatMap { b -> prefixes.map { "$it$b" } })
         .joinToString(", ", prefix = "[", postfix = "]") { "'$it'" }
 }
 
@@ -2068,8 +2073,25 @@ internal fun buildJniResourceLoaderBody(
                 return
             }
         }
-        val resourcePath = "$resourcePrefix/native/${'$'}hostPlatform-${'$'}hostArch/${'$'}libFileName"
-        val stream = $jniObjectName::class.java.classLoader?.getResourceAsStream(resourcePath)
+        val preferDebug =
+            System.getProperty("kotlinmania.ffi.debug", "").equals("true", ignoreCase = true) ||
+                System.getenv("KOTLINMANIA_FFI_DEBUG").let { it == "1" || it.equals("true", ignoreCase = true) }
+        val resourcePaths =
+            if (preferDebug) {
+                listOf(
+                    "$resourcePrefix/native/${'$'}hostPlatform-${'$'}hostArch/debug/${'$'}libFileName",
+                    "$resourcePrefix/native/${'$'}hostPlatform-${'$'}hostArch/${'$'}libFileName",
+                )
+            } else {
+                listOf(
+                    "$resourcePrefix/native/${'$'}hostPlatform-${'$'}hostArch/${'$'}libFileName",
+                    "$resourcePrefix/native/${'$'}hostPlatform-${'$'}hostArch/debug/${'$'}libFileName",
+                )
+            }
+        val stream =
+            resourcePaths.firstNotNullOfOrNull { path ->
+                $jniObjectName::class.java.classLoader?.getResourceAsStream(path)
+            }
         if (stream != null) {
             val suffix = "." + libFileName.substringAfterLast('.')
             val extracted = java.nio.file.Files.createTempFile("$jniLibName-", suffix).toFile()
@@ -2323,26 +2345,56 @@ internal fun buildNapiIndexJsContent(ffiModName: String): String {
                 add("${ffiModName.substring(3)}_native.node")
             }
         }
-    val candidateLines =
-        listOf("Release", "Debug")
-            .flatMap { cfg -> binNames.map { bin -> "    './build/$cfg/$bin'," } }
-            .joinToString("\n")
+    val primary = binNames.first()
+    val prebuildReleaseLines =
+        binNames.joinToString("\n") { bin -> "        candidates.push(`./prebuilds/${'$'}{hostSlug}/$bin`);" }
+    val prebuildDebugLines =
+        binNames.joinToString("\n") { bin -> "        candidates.push(`./prebuilds/${'$'}{hostSlug}/debug/$bin`);" }
+    val buildReleaseLines =
+        binNames.joinToString("\n") { bin -> "    candidates.push('./build/Release/$bin');" }
+    val buildDebugLines =
+        binNames.joinToString("\n") { bin -> "    candidates.push('./build/Debug/$bin');" }
     return """
-        const candidates = [
-        $candidateLines
-        ];
+        const platformMap = { darwin: 'macos', linux: 'linux', win32: 'windows' };
+        const archMap = { arm64: 'aarch64', x64: 'x86_64' };
+        const hostSlug =
+            platformMap[process.platform] && archMap[process.arch]
+                ? `${'$'}{platformMap[process.platform]}-${'$'}{archMap[process.arch]}`
+                : null;
+        const preferDebug =
+            process.env.KOTLINMANIA_FFI_DEBUG === '1' ||
+            String(process.env.KOTLINMANIA_FFI_DEBUG || '').toLowerCase() === 'true';
+
+        const candidates = [];
+        if (hostSlug) {
+            if (preferDebug) {
+        $prebuildDebugLines
+        $prebuildReleaseLines
+            } else {
+        $prebuildReleaseLines
+        $prebuildDebugLines
+            }
+        }
+        if (preferDebug) {
+        $buildDebugLines
+        $buildReleaseLines
+        } else {
+        $buildReleaseLines
+        $buildDebugLines
+        }
+
         let loaded = null;
-        let lastErr = null;
+        const errors = [];
         for (const candidate of candidates) {
             try {
                 loaded = require(candidate);
                 break;
             } catch (err) {
-                lastErr = err;
+                errors.push(`${'$'}{candidate}: ${'$'}{err.message}`);
             }
         }
         if (!loaded) {
-            throw new Error('Could not load ${ffiModName}_native addon: ' + (lastErr ? lastErr.message : 'not found'));
+            throw new Error('Could not load $primary addon:\n' + errors.join('\n'));
         }
         module.exports = loaded;
         """.trimIndent() + "\n"
