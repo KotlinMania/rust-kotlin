@@ -206,7 +206,7 @@ coreAutoImportRoutes:
   - { condition: always, subpkg: "ptr", symbols: "ConstPtr MutPtr" }
   - { condition: always, subpkg: "mem", symbols: "TypeLayout PrimitiveLayouts PrimitiveArrayLayouts fixedListTypeLayout" }
   - { condition: always, subpkg: "", symbols: "U128 I128 F16 F128 RustAny RustTypeId" }
-  - { condition: always, subpkg: "fmt.builders", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap debugStructNew debugTupleNew debugListNew debugSetNew debugMapNew" }
+  - { condition: always, subpkg: "fmt", symbols: "DebugStruct DebugTuple DebugList DebugSet DebugMap" }
 
   # External `core` crate types and memory/pointer helper functions
   - { condition: externalCore, subpkg: "cmp", symbols: "Ordering" }
@@ -227,7 +227,8 @@ coreAutoImportRoutes:
   # Interior mutability (`Cell` / `RefCell` / `OnceCell`) and `RustChar` / ASCII helpers
   - { condition: coreOrScalarChar, subpkg: "cell", symbols: "Cell RefCell Ref RefMut" }
   - { condition: coreOrScalarChar, subpkg: "cell.once", symbols: "OnceCell" }
-  - { condition: coreOrScalarChar, subpkg: "char", symbols: "RustChar CharTryFromError RustCharIndex rustChars rustCharIndices" }
+  - { condition: coreOrScalarChar, subpkg: "char", symbols: "RustChar CharTryFromError RustCharIndex rustCharIndices" }
+  - { condition: coreOrScalarChar, subpkg: "str", symbols: "rustChars" }
   - condition: coreOrScalarChar
     subpkg: "char.methods"
     symbols:

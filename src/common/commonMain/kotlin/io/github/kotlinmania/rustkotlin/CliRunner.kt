@@ -1419,6 +1419,17 @@ private fun executeTranslate(
         if (isProjectRootTarget && parsed.recursive) {
             val props = resolveRustKotlinProperties(parsed.outputTarget)
             discoverCargoIntegrationTestHarnesses(rawDiscovered.map { it.inputPath }, readExistingOrNull).map { harness ->
+                val libraryMacroSources =
+                    harness.libraryEntryPath
+                        ?.let { libEntry ->
+                            listOfNotNull(readExistingOrNull(libEntry)) + resolveCrateExportSources(libEntry)
+                        }.orEmpty()
+                val macroProviders =
+                    if (libraryMacroSources.isEmpty()) {
+                        emptyMap()
+                    } else {
+                        mapOf(harness.libraryCrateAlias to libraryMacroSources)
+                    }
                 harness to
                     planCargoIntegrationTestHarness(
                         harness = harness,
@@ -1426,6 +1437,7 @@ private fun executeTranslate(
                         partitionDirOverrides = (props ?: resolveRustKotlinProperties(harness.entryPath))?.partitionDirs.orEmpty(),
                         partitionTargets = enableCfgPartitioning,
                         readExistingOrNull = readExistingOrNull,
+                        crateMacroProviderSources = macroProviders,
                     )
             }
         } else {
@@ -2067,7 +2079,34 @@ private fun executeTranslate(
                 )
             }
         artifactWriter.registerCargoDiscovery(cargoDiscovery)
-        val mergedCrateNamespaces = cargoDiscovery.crateNamespaces + inferredHeader.crateNamespaces
+        val siblingLibrary =
+            if (finalNamespace != null && !isRustLangSelfProject(finalNamespace, null)) {
+                findSiblingCargoLibrary(entry.inputPath, readExistingOrNull)
+            } else {
+                null
+            }
+        val siblingLibraryAliases =
+            siblingLibrary
+                ?.let { setOf(it.libraryCrateAlias, rustModuleIdentToKotlin(it.libraryCrateAlias)) }
+                .orEmpty()
+        val siblingLibraryNamespaces =
+            if (siblingLibrary != null && finalNamespace != null) {
+                siblingLibraryAliases.associateWith { finalNamespace }
+            } else {
+                emptyMap()
+            }
+        val mergedCrateNamespaces = cargoDiscovery.crateNamespaces + inferredHeader.crateNamespaces + siblingLibraryNamespaces
+        val siblingLibraryMacroSources =
+            siblingLibrary
+                ?.let { lib ->
+                    listOfNotNull(readExistingOrNull(lib.libraryEntryPath)) + resolveCrateExportSources(lib.libraryEntryPath)
+                }.orEmpty()
+        val mergedMacroProviderSources =
+            if (siblingLibrary == null || siblingLibraryMacroSources.isEmpty()) {
+                inferredHeader.crateMacroProviderSources
+            } else {
+                inferredHeader.crateMacroProviderSources + (siblingLibrary.libraryCrateAlias to siblingLibraryMacroSources)
+            }
         val pathDependenciesByNamespace =
             cargoDiscovery.rustPathDependencies
                 .mapNotNull { dependency ->
@@ -2120,16 +2159,32 @@ private fun executeTranslate(
 
         fun externalCrateAbi(profile: CfgTargetProfile): ExternalCrateAbiMetadata {
             val anchor = metadataRoot ?: entry.inputPath
-            return cachedExternalAbis.getOrPut(Triple(anchor, mergedCrateNamespaces, profile)) {
-                discoverExternalCrateAbiFromDisk(anchor, mergedCrateNamespaces, profile)
-            }
+            val baseAbi =
+                cachedExternalAbis.getOrPut(Triple(anchor, mergedCrateNamespaces, profile)) {
+                    discoverExternalCrateAbiFromDisk(anchor, mergedCrateNamespaces, profile)
+                }
+            if (siblingLibrary == null || finalNamespace == null) return baseAbi
+            val libRoot = siblingLibrary.libraryEntryPath.substringBeforeLast('/', missingDelimiterValue = siblingLibrary.manifestRoot)
+            val libraryProfile =
+                profile.copy(
+                    enabledCfgFlags = profile.enabledCfgFlags - "test",
+                    disabledCfgFlags = profile.disabledCfgFlags + "test",
+                )
+            val libraryInput = DiscoveredRustInput(siblingLibrary.libraryEntryPath, "", libRoot)
+            val librarySymbols =
+                obtainCrateMetadata(libraryInput, libRoot, rawAbiMode, finalStructs, libraryProfile)
+                    .symbolSubpackages
+                    .mapValues { (_, packages) ->
+                        packages.map { path -> if (path.isEmpty()) finalNamespace else "$finalNamespace.$path" }
+                    }
+            return baseAbi.copy(symbolPackages = baseAbi.symbolPackages + siblingLibraryAliases.associateWith { librarySymbols })
         }
 
         val mergedSubpkgRawLeafNames =
             (metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty()) + crateMetadata.subpackageRawLeafNames
         val mergedFlatFileModules =
             (inferredHeader.crateFlatFileModules + metadataRoot?.let { batchSiblingFlatModulesByRoot[it] }.orEmpty()).distinct()
-        val mergedSelfCrateAliases = crateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases
+        val mergedSelfCrateAliases = (crateMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases) - siblingLibraryAliases
         val dispatcherExports = metadataRoot?.let(dispatcherExportsByRoot::get).orEmpty()
 
         // A dispatcher export is a declaration in its own package in common code.
@@ -2172,6 +2227,7 @@ private fun executeTranslate(
                 portLintDirective = entryDirective,
                 crateMacroSources = inferredHeader.crateMacroSources,
                 crateExportedMacroSources = inferredHeader.crateExportedMacroSources,
+                crateMacroProviderSources = mergedMacroProviderSources,
                 crateFlatFileModules = mergedFlatFileModules,
                 crateSharedModuleFiles = crateMetadata.sharedInlineModuleRelFiles,
                 crateRustPreludePath = crateMetadata.rustPreludePath,

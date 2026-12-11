@@ -1990,11 +1990,16 @@ private class TypeParamWitnessAnalyzer(
                                                 null
                                             }
                                         }
+                                    val witnessPathRet =
+                                        (unwrappedInit as? Expr.Path)
+                                            ?.let { pathExpr -> extractWitnessPathKey(pathExpr) }
+                                            ?.let { (wTp, wConst) -> findTraitConstRenderedType(wTp, wConst) ?: wTp }
                                     val prevLocals = emitter.currentTypedLocals
                                     val inferred =
                                         try {
                                             emitter.currentTypedLocals = prevLocals + localRenderedTypes
                                             zeroArgWitnessRet
+                                                ?: witnessPathRet
                                                 ?: tryMethodRetTp
                                                 ?: emitter.inferExprRenderedType(initExpr, selfTypeName)
                                                 ?: emitter.inferExprNumericKind(initExpr, selfTypeName)?.let(emitter::numericKindToPureTypeName)

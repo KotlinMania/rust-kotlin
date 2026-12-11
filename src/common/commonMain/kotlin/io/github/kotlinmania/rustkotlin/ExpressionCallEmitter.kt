@@ -1405,6 +1405,12 @@ internal class CallLoweringContext(
         argIdx: Int,
     ): String? {
         val (_, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
+        calleeLookupKeys.firstNotNullOfOrNull { k ->
+            emitter.inspector.enumVariantFieldTypes[k]
+                ?.getOrNull(argIdx)
+                ?.let { emitter.renderType(it, selfTypeName) }
+                ?.takeIf { it.isNotEmpty() }
+        }?.let { return it }
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
             (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
                 ?.getOrNull(argIdx)
@@ -1525,13 +1531,22 @@ internal class CallLoweringContext(
         ) {
             return null
         }
+        val ownerPkg = ownerPart.headKotlinTypePath().substringBeforeLast('.', "")
+        val isForeignQualifiedOwner = ownerPkg.isNotEmpty() && ownerPkg != emitter.headerContext.packageName
         val hasDirectSameFileCompanion =
-            if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
-                (ktMethod to renderedArgList.size) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
-            } else {
-                ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
-            }
+            !isForeignQualifiedOwner &&
+                if (ownerSimple in emitter.inspector.companionMethodAritiesByType) {
+                    (ktMethod to renderedArgList.size) in emitter.inspector.companionMethodAritiesByType[ownerSimple].orEmpty()
+                } else {
+                    ktMethod in emitter.inspector.companionMethodsByType[ownerSimple].orEmpty()
+                }
         if (hasDirectSameFileCompanion) return null
+        if (ktMethod == "from" && nonUnitArgs.size == 1 && renderedArgList.size == 1) {
+            val arg0Ty = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            if (arg0Ty != null) {
+                emitter.tryResolveStandaloneFromIntoCall(arg0Ty, ownerPart, renderedArgList[0])?.let { return it }
+            }
+        }
         val standaloneCand = "$ktMethod${ownerSimple}T"
         val standaloneSpec = CrateFnAstRegistry.lookupStandaloneTraitFn(emitter.headerContext.crateFnAstRegistryKey, standaloneCand)
         val knownSameFile = standaloneCand in emitter.inspector.declaredTopLevelFnRawNames.map(::rustFunctionIdentToKotlin)
@@ -5712,8 +5727,14 @@ private object OptionAndResultCtorCallRule : CalleeDispatchRule() {
                 if (emitter.shouldRenderTaggedOptionSome(ctx.expr, args[0], ctx.selfTypeName)) {
                     return emitter.renderTaggedOptionSomeConstructor(ctx.expr, args[0], ctx.indent, ctx.selfTypeName)
                 }
-                val enclosingOpt = emitter.currentEnclosingReturnRenderedType?.takeIf { it.endsWith("?") }?.removeSuffix("?")
-                val optKind = enclosingOpt?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
+                val expectedOpt =
+                    emitter.currentExpectedParseTargetType?.takeIf { it.endsWith("?") }?.removeSuffix("?")
+                        ?: if (emitter.callArgumentNestingDepth == 0) {
+                            emitter.currentEnclosingReturnRenderedType?.takeIf { it.endsWith("?") }?.removeSuffix("?")
+                        } else {
+                            null
+                        }
+                val optKind = expectedOpt?.let(emitter::resolveNumericKind) ?: emitter.currentExpectedNumericKind
                 val savedParseTarget = emitter.currentExpectedParseTargetType
                 emitter.currentExpectedParseTargetType = savedParseTarget?.removeSuffix("?")
                 return try {

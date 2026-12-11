@@ -482,7 +482,17 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                     (unwrapParenOrGroupExpr(expr.right) as? Expr.Lit)?.let {
                         (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
                     } == true
-                if (!isPlainLit && inferExprNumericKind(expr.right, selfTypeName) != NumericKind.I32 && !rawRhs.endsWith(".toInt()")) {
+                val isDefaultIntLocal =
+                    (unwrapParenOrGroupExpr(expr.right) as? Expr.Path)
+                        ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+                        ?.path
+                        ?.segments
+                        ?.first()
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
+                        ?.let { rustIdentToKotlin(it) in currentDefaultPrimitiveLitLocals } == true
+                if (!isPlainLit && !isDefaultIntLocal && inferExprNumericKind(expr.right, selfTypeName) != NumericKind.I32 && !rawRhs.endsWith(".toInt()")) {
                     val recv = if (isAtomicPostfixReceiver(expr.right, rawRhs)) rawRhs else "($rawRhs)"
                     "$recv.toInt()"
                 } else {
@@ -770,6 +780,16 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         (unwrapParenOrGroupExpr(rightOperand) as? Expr.Lit)?.let {
             (it.lit as? Lit.Int)?.value?.suffix()?.isEmpty() == true
         } == true
+    val isDefaultIntLocalRight =
+        (unwrapParenOrGroupExpr(rightOperand) as? Expr.Path)
+            ?.takeIf { it.qself == null && it.path.segments.len() == 1 }
+            ?.path
+            ?.segments
+            ?.first()
+            ?.ident
+            ?.toString()
+            ?.removePrefix("r#")
+            ?.let { rustIdentToKotlin(it) in currentDefaultPrimitiveLitLocals } == true
     val isNonZeroDivOrRemRhs =
         (expr.op is BinOp.Div || expr.op is BinOp.Rem) &&
             inferExprRenderedType(rightOperand, selfTypeName)?.removeSuffix("?")?.trim()?.headKotlinTypePath() == "NonZero"
@@ -777,7 +797,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (isNonZeroDivOrRemRhs && !rawRight.endsWith(".get()")) {
             val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
             "$recv.get()"
-        } else if (isShiftOp && !isPlainIntLitRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
+        } else if (isShiftOp && !isPlainIntLitRight && !isDefaultIntLocalRight && rightInferredKind != NumericKind.I32 && !rawRight.endsWith(".toInt()")) {
             val recv = if (isAtomicPostfixReceiver(rightOperand, rawRight)) rawRight else "($rawRight)"
             "$recv.toInt()"
         } else if ((isCmpOp || isEqOp || isBitwiseOp || isArithOp) && leftInferredKind != null && isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind)) {

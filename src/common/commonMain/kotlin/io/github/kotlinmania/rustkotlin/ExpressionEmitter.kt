@@ -1270,6 +1270,11 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                 mappedSegs.joinToString(".")
             }
         }
+    if (!ctorPath.contains('.') && activeBlockEnumGlobOwners.isNotEmpty()) {
+        findActiveBlockEnumGlobOwner(ctorPath)?.let { blockOwner ->
+            ctorPath = "$blockOwner.$ctorPath"
+        }
+    }
     val ctorBase = ctorPath.simpleKotlinTypeName()
     if (!ctorPath.contains('.') &&
         ctorBase !in inspector.declaredTypeNames &&

@@ -1263,4 +1263,281 @@ class CargoDependencyDiscoveryAndCatalogSyncTest {
             deleteTree(root)
         }
     }
+
+    @Test
+    fun tomlManifestEditorInsertsMissingCommaWhenAppendingToMultilineBundle() {
+        val raw =
+            """
+            [bundles]
+            demo-commonMain = [
+              "kotlinx-collections-immutable"
+            ]
+            """.trimIndent() + "\n"
+        val editor = TomlManifestEditor(raw)
+        assertTrue(editor.addLibToExistingBundle("demo-commonMain", "rust-lang-kotlin"))
+        val rendered = editor.render()
+        assertContains(rendered, "  \"kotlinx-collections-immutable\",\n  \"rust-lang-kotlin\",\n]")
+    }
+
+    @Test
+    fun uppercaseLocalTypeUsePathDoesNotEmitBogusExternalCrateImport() {
+        val src =
+            """
+            pub fn run() -> usize {
+                enum State {
+                    Start,
+                    Done,
+                }
+                use State::*;
+                match Start {
+                    Start => 1,
+                    Done => 2,
+                }
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertFalse(
+            result.text.contains("import io.github.kotlinmania.State"),
+            "Uppercase local enum must not resolve as external crate:\n${result.text}",
+        )
+        assertFalse(
+            result.diagnostics.any { "unavailable external Rust crate 'State'" in it },
+            "Uppercase local enum must not be flagged as unavailable external crate: ${result.diagnostics}",
+        )
+    }
+
+    @Test
+    fun groupedCoreIterUseAndStdConvertInfallibleLowerCleanly() {
+        val src =
+            """
+            use {core::iter, std::convert::Infallible};
+            pub fn ok_unit() -> Result<(), Infallible> {
+                let _ = iter::empty::<u8>();
+                Ok::<_, std::convert::Infallible>(())
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertFalse(
+            result.diagnostics.any { "unavailable external Rust crate 'iter'" in it },
+            "core::iter module import must not be flagged as unavailable external crate: ${result.diagnostics}",
+        )
+        assertFalse(
+            result.text.contains("core.convert.Nothing"),
+            "std::convert::Infallible must not lower to invalid core.convert.Nothing:\n${result.text}",
+        )
+        assertTrue(
+            result.text.contains("Infallible"),
+            "Expected Infallible type to be preserved:\n${result.text}",
+        )
+    }
+
+    @Test
+    fun hoistedLocalEnumGlobUseQualifiesVariantsAndOrPatternBindings() {
+        val src =
+            """
+            pub fn step(input: &[u8]) -> usize {
+                enum State {
+                    Start,
+                    Next,
+                    NumericOnly { len: usize },
+                    Hyphen { len: usize },
+                }
+                use State::*;
+                let mut state = Start;
+                for &ch in input {
+                    state = match (state, ch) {
+                        (Start | Next, b'0'..=b'9') => NumericOnly { len: 1 },
+                        (NumericOnly { len } | Hyphen { len }, b'-') => Hyphen { len: len + 1 },
+                        _ => Next,
+                    };
+                }
+                match state {
+                    NumericOnly { len } | Hyphen { len } => len,
+                    Start | Next => 0,
+                }
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertTrue(
+            result.text.contains("State.Start"),
+            "Expected hoisted local enum unit variant to be qualified with State.Start:\n${result.text}",
+        )
+        assertTrue(
+            result.text.contains("State.NumericOnly("),
+            "Expected hoisted local enum struct variant to be qualified with State.NumericOnly:\n${result.text}",
+        )
+        assertTrue(
+            result.text.contains("State.Hyphen("),
+            "Expected hoisted local enum struct variant to be qualified with State.Hyphen:\n${result.text}",
+        )
+        assertTrue(
+            result.text.contains("as? State.NumericOnly)?.len ?:"),
+            "Expected multi-variant Pat.Or arm binding to use safe cast chain:\n${result.text}",
+        )
+    }
+
+    @Test
+    fun rangePatternMatchAddsElseAndCharsImportsCoreStrRustChars() {
+        val src =
+            """
+            pub fn to_hex(digit: u8) -> u8 {
+                match digit {
+                    0..=9 => b'0' + digit,
+                    10..=255 => b'A' - 10 + digit,
+                }
+            }
+            pub fn count_chars(s: &str) -> usize {
+                s.chars().count()
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertTrue(
+            result.text.contains("else -> error(\"unreachable\")"),
+            "Expected exhaustive range match to emit else -> error(\"unreachable\"):\n${result.text}",
+        )
+        assertFalse(
+            result.text.contains("core.char.rustChars"),
+            "rustChars must not be imported from core.char:\n${result.text}",
+        )
+        assertTrue(
+            result.text.contains("import io.github.kotlinmania.rustlang.core.str.rustChars"),
+            "Expected rustChars to be imported from core.str:\n${result.text}",
+        )
+    }
+
+    @Test
+    fun inlineModGenericClosureMethodInfersTupleStructFieldValue() {
+        val src =
+            """
+            pub struct Ipv4Addr([u8; 4]);
+            mod parser {
+                use super::Ipv4Addr;
+                pub(super) struct Parser<'a> { state: &'a [u8] }
+                impl<'a> Parser<'a> {
+                    fn read_separator<T, F>(&mut self, sep: char, index: usize, inner: F) -> Option<T>
+                    where
+                        F: FnOnce(&mut Parser<'_>) -> Option<T>,
+                    {
+                        inner(self)
+                    }
+                    pub(super) fn read_ipv4_addr(&mut self) -> Option<Ipv4Addr> {
+                        Some(Ipv4Addr([1, 2, 3, 4]))
+                    }
+                    pub(super) fn read_ipv6_addr(&mut self) -> Option<u8> {
+                        fn read_groups(p: &mut Parser<'_>) -> u8 {
+                            let ipv4 = p.read_separator(':', 0, |p| p.read_ipv4_addr());
+                            if let Some(v4_addr) = ipv4 {
+                                let [one, _two, _three, _four] = v4_addr.0;
+                                return one;
+                            }
+                            0
+                        }
+                        Some(read_groups(self))
+                    }
+                }
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertTrue(
+            result.text.contains("v4Addr.value"),
+            "Expected v4Addr.value instead of v4Addr.first:\n${result.text}",
+        )
+    }
+
+    @Test
+    fun sliceFirstOrNullDefaultIntShiftAndIrrefutableUnitStructErrMatch() {
+        val src =
+            """
+            pub struct InvalidDnsNameError;
+            pub fn peek_first(state: &[u8]) -> Option<char> {
+                state.first().map(|&b| char::from(b))
+            }
+            pub fn shift_by_untyped_local(pad: i32) -> i32 {
+                let mut used = 0;
+                let mut mask = 0;
+                mask |= pad << used;
+                used += 1;
+                mask + used
+            }
+            pub fn match_unit_struct_err(r: Result<i32, InvalidDnsNameError>) -> i32 {
+                match r {
+                    Ok(v) => v,
+                    Err(InvalidDnsNameError) => -1,
+                }
+            }
+            """.trimIndent()
+        val result =
+            renderSingleKotlinFile(
+                src,
+                FileHeaderContext(
+                    packageName = "io.github.kotlinmania.demo",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.demo",
+                    isBatchCrateOutput = true,
+                    portLintDirective = "none",
+                ),
+            )
+        assertTrue(
+            result.text.contains("state.firstOrNull()?.let"),
+            "Expected slice.first() to lower to firstOrNull():\n${result.text}",
+        )
+        assertFalse(
+            result.text.contains("used.toInt()"),
+            "Expected default Int local shift RHS to omit redundant .toInt():\n${result.text}",
+        )
+        assertFalse(
+            result.text.contains("is InvalidDnsNameError"),
+            "Expected irrefutable unit struct Err pattern to avoid redundant 'is InvalidDnsNameError':\n${result.text}",
+        )
+    }
 }

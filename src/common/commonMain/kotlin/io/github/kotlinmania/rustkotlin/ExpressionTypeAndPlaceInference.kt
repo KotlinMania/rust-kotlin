@@ -829,7 +829,22 @@ private class ExprTypeInferenceEngine(
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
             is Expr.Unsafe -> inferBlockTailType(expr.block.stmts)
             is Expr.Const -> inferBlockTailType(expr.block.stmts)
-            is Expr.If -> emitter.inferJointIfBranchResultType(expr, selfTypeName) ?: inferBlockTailType(expr.thenBranch.stmts)
+            is Expr.If ->
+                emitter.inferJointIfBranchResultType(expr, selfTypeName)
+                    ?: run {
+                        val cond = emitter.unwrapParenOrGroupExpr(expr.cond)
+                        if (cond is Expr.Let) {
+                            val prevTyped = emitter.currentTypedLocals
+                            try {
+                                emitter.recordOptionLetPatternLocalTypes(cond.pat, cond.expr, selfTypeName)
+                                inferBlockTailType(expr.thenBranch.stmts)
+                            } finally {
+                                emitter.currentTypedLocals = prevTyped
+                            }
+                        } else {
+                            inferBlockTailType(expr.thenBranch.stmts)
+                        }
+                    }
             is Expr.Match -> inferMatchResultType(expr)
             is Expr.Loop -> inferLoopBreakValueType(expr.body)
             is Expr.Repeat -> {
@@ -2974,7 +2989,10 @@ private class ExprTypeInferenceEngine(
                 ?.trim()
                 ?.simpleKotlinTypeName()
                 ?.let { owner -> emitter.sameFileUniqueImplMethod(owner, rawMethod)?.first?.sig }
-        if (sameFileMethodSig != null && sameFileMethodSig.hasSelfReceiver()) {
+        if (sameFileMethodSig != null &&
+            sameFileMethodSig.hasSelfReceiver() &&
+            sameFileMethodSig.generics.params.none { it is GenericParam.TypeParam }
+        ) {
             extractReturnSynType(sameFileMethodSig.output)?.let { retSyn ->
                 val unwrappedRet = unwrapSynType(retSyn) as? SynType.Path
                 if (unwrappedRet?.path?.lastCleanIdent() == "Option") {
@@ -3063,11 +3081,24 @@ private class ExprTypeInferenceEngine(
                         } else {
                             null
                         }
+                    val nominalOwner = parsedRecv?.simpleName?.takeIf { it.isNotEmpty() }
+                    val ktMethod = rustMethodIdentToKotlin(rawMethod)
+                    val nominalAsRefReturn =
+                        nominalOwner?.let { owner ->
+                            emitter.sameFileUniqueImplMethod(owner, rawMethod)?.first?.sig?.output?.let { out ->
+                                (out as? ReturnType.TypeReturn)?.ty?.let { retSyn ->
+                                    emitter.renderType(retSyn, selfTypeName = owner).trim().takeIf { it.isNotEmpty() }
+                                }
+                            } ?: emitter.scopedAbiKeysForRenderedType(owner).firstNotNullOfOrNull { scopedKey ->
+                                headerContext.crateFnReturnTypes["$scopedKey.$ktMethod"]
+                            } ?: headerContext.crateFnReturnTypes["$owner.$ktMethod"]
+                        }
                     parsedRecv
                         ?.singleArgOf("AsRef", "AsMut")
                         ?: parsedRecv?.singleArgOf("NonNull")
                         ?: nonNullFieldPointee
                         ?: parsedRecv?.singleArgOf("ArrayDeque")?.let { "List<$it>" }
+                        ?: nominalAsRefReturn
                         ?: lazyRecvType?.trim()?.takeIf { it.endsWith("?") }
                 }
             }
@@ -3374,6 +3405,26 @@ private class ExprTypeInferenceEngine(
                 ?.map { it.type }
                 .orEmpty()
         if (rawOwnerKt !in emitter.activeTypeParamNames) {
+            if (!expr.args.isEmpty()) {
+                val genericMethodSig =
+                    emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)
+                        ?: if (ownerKt != rawOwnerKt) emitter.resolveMethodSignatureForOwner(ownerKt, methodKt) else null
+                if (genericMethodSig != null &&
+                    genericMethodSig.second.generics.params.any { it is GenericParam.TypeParam }
+                ) {
+                    emitter
+                        .substituteCallReturnType(
+                            sig = genericMethodSig.second,
+                            implGenerics = null,
+                            implSelfType = null,
+                            explicitTypeArgs = explicitMethodTypeArgs,
+                            callArgs = expr.args.toList(),
+                            selfTypeName = recvTy,
+                        )?.let { substituted ->
+                            if ('*' !in substituted) return substituted
+                        }
+                }
+            }
             resolveImplMethodReturnType(rawOwnerKt, methodKt, fallbackSelfType = recvTy)?.let { resolvedImplRet ->
                 if (explicitMethodTypeArgs.isEmpty()) return resolvedImplRet
             }
@@ -4381,8 +4432,17 @@ internal fun KotlinJ2KEmitter.getMethodLookupIndex(): EmitterMethodLookupIndex {
     return try {
         val allFilesItems =
             buildList {
-                sharedMod?.items?.let(::addAll)
-                if (sharedMod !== file) addAll(file.items)
+                fun appendFlattened(items: List<Item>) {
+                    for (it in items) {
+                        add(it)
+                        val inline = (it as? Item.Mod)?.content as? ModContent.Inline
+                        if (inline != null) {
+                            appendFlattened(inline.items)
+                        }
+                    }
+                }
+                if (sharedMod != null) appendFlattened(sharedMod.items)
+                if (sharedMod !== file) appendFlattened(file.items)
             }
         val traitByName = linkedMapOf<String, Item.Trait>()
         traitByName.putAll(inspector.declaredTraitsByName)
@@ -5666,6 +5726,15 @@ internal fun replaceSelfSynTypeInSig(
     }
 }
 
+internal fun extractFnTraitBoundInputSynTypes(bound: TypeParamBound): List<SynType>? {
+    if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
+    val lastSeg = bound.path.segments.last() ?: return null
+    val rawName = lastSeg.cleanIdent()
+    if (rawName !in setOf("Fn", "FnMut", "FnOnce")) return null
+    val paren = lastSeg.arguments as? PathArguments.Parenthesized ?: return null
+    return paren.inputs.toList().map { it.ty }
+}
+
 internal fun extractFnTraitBoundOutputSynType(bound: TypeParamBound): SynType? {
     if (bound !is TypeParamBound.Trait || bound.maybe != null) return null
     val lastSeg = bound.path.segments.last() ?: return null
@@ -5845,6 +5914,31 @@ internal fun KotlinJ2KEmitter.substituteCallReturnType(
         }
         return null
     }
+    fun resolveFnTraitInputSyns(tpKt: String): List<SynType>? {
+        for (gp in sig.generics.params.toList()) {
+            if (gp is GenericParam.TypeParam && rustTypeIdentToKotlin(gp.ident.cleanIdent()) == tpKt) {
+                for (b in gp.bounds.toList()) {
+                    extractFnTraitBoundInputSynTypes(b)?.let { return it }
+                }
+            }
+        }
+        for (pred in collectCombinedWherePredicates(implGenerics?.whereClause, null, sig.generics.whereClause)) {
+            if (pred is WherePredicate.TypePredicate) {
+                val pKt =
+                    unwrapSynType(pred.boundedTy)
+                        .unqualifiedPath()
+                        ?.singleSegment()
+                        ?.cleanIdent()
+                        ?.let(::rustTypeIdentToKotlin)
+                if (pKt == tpKt) {
+                    for (b in pred.bounds.toList()) {
+                        extractFnTraitBoundInputSynTypes(b)?.let { return it }
+                    }
+                }
+            }
+        }
+        return null
+    }
     typedInputs.forEachIndexed { idx, fnArg ->
         val callArg = callArgs.getOrNull(idx) ?: return@forEachIndexed
         val unwrappedCallArg = unwrapParenOrGroupExpr(callArg)
@@ -5857,7 +5951,31 @@ internal fun KotlinJ2KEmitter.substituteCallReturnType(
                     ?.let(::rustTypeIdentToKotlin)
             val fnOutSyn = pPath?.takeIf { it in tpSet }?.let(::resolveFnTraitOutputSyn)
             if (fnOutSyn != null) {
-                val closureRetTy = inferExprRenderedType(unwrappedCallArg.body, selfTypeName)
+                val fnInputSyns = pPath.let(::resolveFnTraitInputSyns).orEmpty()
+                val closureInputs = unwrappedCallArg.inputs.toList()
+                val prevTypedLocals = currentTypedLocals
+                val extraLocals = linkedMapOf<String, String>()
+                closureInputs.forEachIndexed { cIdx, cPat ->
+                    val inSyn = fnInputSyns.getOrNull(cIdx) ?: return@forEachIndexed
+                    val effectiveIn = replaceSelfSynTypeInSig(inSyn, implSelfType)
+                    val renderedIn = renderType(effectiveIn, implSelfRendered).trim()
+                    if (renderedIn.isEmpty() || renderedIn == "*") return@forEachIndexed
+                    val identPat = unwrapTransparentPat(cPat)
+                    if (identPat is Pat.Ident) {
+                        val rawIdent = identPat.ident.cleanIdent()
+                        if (rawIdent != "_") {
+                            scopeBuilder.resolveLocalKotlinName(rawIdent)?.let { extraLocals[it] = renderedIn }
+                            extraLocals[rustValueIdentToKotlin(rawIdent)] = renderedIn
+                        }
+                    }
+                }
+                val closureRetTy =
+                    try {
+                        if (extraLocals.isNotEmpty()) currentTypedLocals = prevTypedLocals + extraLocals
+                        inferExprRenderedType(unwrappedCallArg.body, selfTypeName)
+                    } finally {
+                        currentTypedLocals = prevTypedLocals
+                    }
                 if (closureRetTy != null) {
                     matchParamAndArg(fnOutSyn, closureRetTy)
                 }

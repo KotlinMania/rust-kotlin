@@ -1548,6 +1548,10 @@ internal class TomlTokenLineView(
     fun lastCloseBracketToken(): TomlLexToken.RBracket? =
         significant.filterIsInstance<TomlLexToken.RBracket>().lastOrNull()
 
+    fun lastSignificantToken(): TomlLexToken? = significant.lastOrNull()
+
+    fun hasSignificantTokenBefore(offset: Int): Boolean = significant.any { it.end <= offset }
+
     fun containsStringValue(target: String): Boolean =
         significant.any { it is TomlLexToken.StringLit && it.value == target }
 
@@ -1642,13 +1646,26 @@ internal class TomlManifestEditor(
         }
         if (endLine > curBounds.last || closeBracket == null) return false
         if ((startLine..endLine).any { analyze(it).containsStringValue(libKey) }) return true
-        if (startLine == endLine) {
-            val lineText = lines[startLine]
+        if (startLine == endLine || analyze(endLine).hasSignificantTokenBefore(closeBracket.start)) {
+            val lineText = lines[endLine]
             val beforeClose = lineText.substring(0, closeBracket.start).trimEnd()
             val afterClose = lineText.substring(closeBracket.end)
             val sep = if (beforeClose.endsWith('[') || beforeClose.endsWith(',')) " " else ", "
-            lines[startLine] = """$beforeClose$sep"$libKey"]$afterClose"""
+            lines[endLine] = """$beforeClose$sep"$libKey"]$afterClose"""
         } else {
+            var prevLine = endLine - 1
+            while (prevLine >= startLine) {
+                val lastTok = analyze(prevLine).lastSignificantToken()
+                if (lastTok != null) {
+                    if (lastTok !is TomlLexToken.Comma && lastTok !is TomlLexToken.LBracket) {
+                        val lineText = lines[prevLine]
+                        lines[prevLine] =
+                            lineText.substring(0, lastTok.end) + "," + lineText.substring(lastTok.end)
+                    }
+                    break
+                }
+                prevLine--
+            }
             lines.add(endLine, """  "$libKey",""")
         }
         return true

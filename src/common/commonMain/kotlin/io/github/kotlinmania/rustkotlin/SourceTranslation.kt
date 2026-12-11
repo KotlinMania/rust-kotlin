@@ -502,6 +502,25 @@ internal class KotlinJ2KEmitter(
         child.importedSimpleNameToPkg.putAll(importedSimpleNameToPkg)
         child.samePackageUseRenames.putAll(samePackageUseRenames)
         child.builtinShadowedEnumVariantOwners.putAll(builtinShadowedEnumVariantOwners)
+        val hoistedEnumGlobOwners =
+            hoistedItems
+                .filterIsInstance<Item.Use>()
+                .flatMap { useItem ->
+                    val leaves = mutableListOf<UseLeaf>()
+                    collectUseLeaves(useItem.tree, emptyList(), leaves)
+                    leaves.mapNotNull { leaf ->
+                        val segs = leaf.segments
+                        if (segs.size >= 2 && segs.last() == "*") {
+                            val rawOwner = segs[segs.lastIndex - 1].removePrefix("r#")
+                            if (rawOwner.firstOrNull()?.isUpperCase() == true) rustTypeIdentToKotlin(rawOwner) else null
+                        } else {
+                            null
+                        }
+                    }
+                }
+        if (hoistedEnumGlobOwners.isNotEmpty()) {
+            child.activeBlockEnumGlobOwners = child.activeBlockEnumGlobOwners + hoistedEnumGlobOwners
+        }
         val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
         extraTypePathImports.addAll(child.extraTypePathImports)
         hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
@@ -1249,7 +1268,8 @@ private class KotlinFileImportSynthesizer(
             val isMemGet = symPkg == "$activeCoreNs.mem" && symSimple == "get"
             val isCharExtensionMethod =
                 symPkg == "$activeCoreNs.char.methods" ||
-                    (symPkg == "$activeCoreNs.char" && (symSimple == "rustChars" || symSimple == "rustCharIndices"))
+                    (symPkg == "$activeCoreNs.str" && symSimple == "rustChars") ||
+                    (symPkg == "$activeCoreNs.char" && symSimple == "rustCharIndices")
             val usedInBody =
                 when {
                     isMemGet -> bodyTokens.hasIdent(symSimple)
@@ -1360,12 +1380,30 @@ private class KotlinFileImportSynthesizer(
         symSimple: String,
         symPkg: String,
         allowDeclaredTopFn: Boolean = false,
-    ): Boolean =
-        headerContext.packageName != symPkg &&
-            symSimple !in inspector.declaredTypeNames &&
-            symSimple !in inspector.declaredConstNames.values &&
-            symSimple !in emitter.importedSimpleNameToPkg &&
-            (allowDeclaredTopFn || !emitter.isDeclaredTopLevelFnKotlinName(symSimple))
+    ): Boolean {
+        if (headerContext.packageName == symPkg ||
+            symSimple in inspector.declaredTypeNames ||
+            symSimple in inspector.declaredConstNames.values ||
+            symSimple in emitter.importedSimpleNameToPkg ||
+            (!allowDeclaredTopFn && emitter.isDeclaredTopLevelFnKotlinName(symSimple))
+        ) {
+            return false
+        }
+        val boundPkg =
+            emitter.scopeBuilder
+                .resolveModuleBinding(symSimple)
+                ?.takeIf { !it.isModuleImport }
+                ?.importedPath
+                ?.substringBeforeLast('.', missingDelimiterValue = "")
+        if (!boundPkg.isNullOrEmpty() && boundPkg != symPkg) return false
+        val currentPkg = headerContext.packageName
+        if (currentPkg != null) {
+            val currentSubpkg = emitter.currentSubpackageString()
+            if (currentSubpkg in headerContext.crateSymbolSubpackages[symSimple].orEmpty()) return false
+            if (headerContext.externalCrateSymbolPackages.values.any { currentPkg in it[symSimple].orEmpty() }) return false
+        }
+        return true
+    }
 
     private fun buildAutoCoreSymbols(
         activeCoreNs: String,

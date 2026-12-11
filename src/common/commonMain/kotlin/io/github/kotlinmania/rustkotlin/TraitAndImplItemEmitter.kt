@@ -3677,6 +3677,7 @@ internal fun KotlinJ2KEmitter.renderStandaloneItemImpl(
                     for (implItem in item.items) {
                         if (implItem !is ImplItem.Fn || implItemHasDocOnlyCfg(implItem) || implItem.sig.hasSelfReceiver()) continue
                         val rawFnName = implItem.sig.cleanFnName()
+                        if (rawStandaloneTrait in setOf("From", "TryFrom") && rawFnName in setOf("from", "try_from")) continue
                         val ktFnName = rustFunctionIdentToKotlin(implItem.sig.ident.toString())
                         val target =
                             if (baseType in COMPANION_CAPABLE_VALUE_TYPES &&

@@ -1523,7 +1523,10 @@ internal open class RustLiteralKotlinEmitter(
                 .map { it.toInt().toChar() }
                 .joinToString("")
         val encoded = "${renderKotlinDoubleQuotedString(text)}.encodeToByteArray()"
-        return when (emitter.currentExpectedParseTargetType?.removeSuffix("?")?.trim()) {
+        val expectedTarget =
+            emitter.currentExpectedParseTargetType
+                ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null
+        return when (expectedTarget?.removeSuffix("?")?.trim()) {
             "List<UByte>", "MutableList<UByte>" -> "$encoded.map { it.toUByte() }"
             "UByteArray" -> "$encoded.toUByteArray()"
             else -> encoded

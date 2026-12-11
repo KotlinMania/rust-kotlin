@@ -28,7 +28,6 @@ primitiveAndBuiltinTypes:
   c_void: CVoid
   FILE: FILE
   DIR: DIR
-  Infallible: Nothing # Rust uninhabited bottom type maps to Kotlin Nothing
 
 # Idiomatic camelCase replacements for Kotlin hard keywords (avoids backtick
 # escaping that trips Swift Export and ZeroUnderscoreIdentifierValidator).

@@ -2264,7 +2264,8 @@ private class KotlinImportPathResolver(
             emitter.resolveBestSubpackageForSymbol(typeKt)?.let { return qualifyInCrate(nsPrefix, it, typeKt) }
             emitter.resolveBestSubpackageForSymbol(leafSym)?.let { return qualifyInCrate(nsPrefix, it, leafSym) }
         }
-        if (leafSym !in inspector.declaredTypeNames &&
+        if (isInRustLangCrate() &&
+            leafSym !in inspector.declaredTypeNames &&
             leafSym !in inspector.declaredConstNames.values &&
             !emitter.isDeclaredTopLevelFnKotlinName(leafSym)
         ) {
@@ -2359,6 +2360,14 @@ private class KotlinImportPathResolver(
                 effectiveTail = effectiveTail,
                 isSelfImport = isSelfImport,
             )
+        }
+        val cleanRoot = root.removePrefix("r#")
+        if (cleanRoot.firstOrNull()?.isUpperCase() == true &&
+            cleanRoot !in headerContext.crateNamespaces &&
+            crateKey !in headerContext.crateNamespaces &&
+            headerContext.externalCrateSymbolPackages[crateKey] == null
+        ) {
+            return null
         }
         val joined = "$crateKey.$effectiveTail"
         val groupPrefix = cleanDotPrefix(headerContext.projectGroup)
@@ -2627,17 +2636,18 @@ private class UseItemImportEmitter(
         }
         if (segments.size != 2) return null
         val module = segments[1].removePrefix("r#")
-        if (module !in setOf("env", "error", "fmt", "io", "result", "option", "slice", "sync")) return null
         // These module names can also occur as function leaves elsewhere in the crate index.
         return when (module) {
-            "env" -> namespace?.takeIf { it == std }?.let { "$it.env" }
+            "env", "fs", "net", "os", "path", "process", "thread" ->
+                namespace?.takeIf { it == std }?.let { "$it.$module" }
             "io" -> namespace?.takeIf { it == std || it == alloc }?.let { "$it.io" }
-            "error" -> namespace?.takeIf { it == std || it == core }?.let { "$it.error" }
-            "result" -> namespace?.takeIf { it == std || it == core }?.let { "$core.result" }
-            "option" -> namespace?.takeIf { it == std || it == core }?.let { "$core.option" }
-            "slice" -> namespace?.takeIf { it == std || it == core }?.let { "$core.slice" }
-            "sync" -> namespace?.takeIf { it == std || it == core }?.let { "$it.sync" }
-            else -> namespace?.takeIf { it == std || it == core || it == alloc }?.let { "$it.fmt" }
+            "error", "sync", "time" -> namespace?.takeIf { it == std || it == core }?.let { "$it.$module" }
+            "fmt" -> namespace?.takeIf { it == std || it == core || it == alloc }?.let { "$it.fmt" }
+            "any", "ascii", "borrow", "cell", "cmp", "convert", "ffi", "future", "hash", "hint",
+            "iter", "marker", "mem", "num", "ops", "option", "panic", "pin", "ptr", "result",
+            "slice", "task",
+            -> namespace?.takeIf { it == std || it == core }?.let { "$core.$module" }
+            else -> null
         }
     }
 
@@ -2975,6 +2985,9 @@ private class UseItemImportEmitter(
                 val rawAlias = leaf.alias
                 if (rawAlias != null && (isImportedTypeLeaf(lastSeg, rawAlias, leaf.isSelfImport) || rawAlias.first().isUpperCase())) {
                     recordSamePackageRenameIfNeeded(rustTypeIdentToKotlin(rawAlias), fullImport)
+                }
+                if (rawAlias == null && finalSimpleName != "*" && finalSimpleName !in emitter.importedSimpleNameToPkg) {
+                    emitter.importedSimpleNameToPkg[finalSimpleName] = importPkg
                 }
                 continue
             }

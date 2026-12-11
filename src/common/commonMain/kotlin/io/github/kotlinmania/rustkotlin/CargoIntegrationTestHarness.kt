@@ -1,8 +1,39 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
+
+internal data class SiblingCargoLibraryInfo(
+    val manifestRoot: String,
+    val libraryCrateAlias: String,
+    val libraryEntryPath: String,
+)
+
+/** Resolve the sibling library crate for a Rust file outside its library source tree (e.g. tests/, benches/, examples/). */
+internal fun findSiblingCargoLibrary(
+    inputPath: String,
+    readExistingOrNull: (String) -> String?,
+): SiblingCargoLibraryInfo? {
+    val norm = normalizeLexicalPath(inputPath)
+    var directory = cargoHarnessParentPath(norm)
+    while (true) {
+        val manifest = readExistingOrNull(cargoHarnessJoinPath(directory, "Cargo.toml"))?.let(::parseCargoTomlManifest)
+        if (manifest?.packageName != null) {
+            val libraryAlias = (manifest.libraryName ?: manifest.packageName).replace('-', '_')
+            val libraryEntryPath = cargoHarnessJoinPath(directory, manifest.libraryPath ?: "src/lib.rs")
+            if (readExistingOrNull(libraryEntryPath) == null) return null
+            val libraryDir = cargoHarnessParentPath(libraryEntryPath)
+            if (norm == libraryEntryPath || norm.startsWith("$libraryDir/")) return null
+            return SiblingCargoLibraryInfo(directory, libraryAlias, libraryEntryPath)
+        }
+        val parent = cargoHarnessParentPath(directory)
+        if (parent == directory) return null
+        directory = parent
+    }
+}
 
 internal data class CargoIntegrationTestHarness(
     val target: CargoIntegrationTestTarget,
@@ -66,6 +97,7 @@ internal fun planCargoIntegrationTestHarness(
     partitionDirOverrides: Map<String, Pair<String, String>>,
     partitionTargets: Boolean,
     readExistingOrNull: (String) -> String?,
+    crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
 ): CargoIntegrationTestHarnessPlan {
     val requiredFeatures = harness.target.requiredFeatures
     val testProfile =
@@ -85,13 +117,24 @@ internal fun planCargoIntegrationTestHarness(
     }
     val testsDirectory = cargoHarnessJoinPath(harness.manifestRoot, "tests")
     val byProfile = mutableMapOf<CfgTargetProfile, CargoHarnessModuleAssembly>()
+    val macroDefs = collectCrateMacroDefinitions(emptyList(), emptyList(), crateMacroProviderSources)
     val entry = recognizeRust(requireNotNull(readExistingOrNull(harness.entryPath)) { "Cargo test entry ${harness.entryPath} is missing" })
     fun assemble(profile: CfgTargetProfile): RecognizedRust? =
         byProfile
             .getOrPut(profile) {
-                CargoHarnessModuleGraph(readExistingOrNull).assemble(harness.entryPath, entry, profile).also { assembly ->
-                    ownedPaths += assembly.modulePaths.filter { it.startsWith("$testsDirectory/") }
-                }
+                val assembly = CargoHarnessModuleGraph(readExistingOrNull).assemble(harness.entryPath, entry, profile)
+                ownedPaths += assembly.modulePaths.filter { it.startsWith("$testsDirectory/") }
+                val expanded =
+                    assembly.recognized?.let { recognized ->
+                        val previous = TranslationSession.cfgTargetProfile
+                        TranslationSession.cfgTargetProfile = profile
+                        try {
+                            recognized.copy(file = expandFileMacroRules(recognized.file, macroDefs).file)
+                        } finally {
+                            TranslationSession.cfgTargetProfile = previous
+                        }
+                    }
+                assembly.copy(recognized = expanded)
             }.recognized
 
     val harnessPartition =
@@ -107,37 +150,55 @@ internal fun planCargoIntegrationTestHarness(
             listOf(harnessPartition)
         }
     val testsByPartition = linkedMapOf<CfgSourcePartition, MutableSet<List<String>>>()
+    val fallbackMacrosByPartition = linkedMapOf<CfgSourcePartition, MutableSet<List<String>>>()
     val featureNames = linkedSetOf<String>()
     for (rootPartition in rootPartitions) {
         val moduleProfile = testProfile.forPartition(rootPartition, emptySet())
         val unit = assemble(moduleProfile) ?: continue
+        fun recordPartitions(
+            target: MutableMap<CfgSourcePartition, MutableSet<List<String>>>,
+            itemAttributes: List<Attribute>,
+            bodyCfgAttributes: List<Attribute>,
+            key: List<String>,
+        ) {
+            val partitions =
+                if (partitionTargets) {
+                    cargoHarnessTestCfgPartitions(
+                        itemAttributes,
+                        bodyCfgAttributes,
+                        rootPartition,
+                        moduleProfile,
+                        partitionDirOverrides,
+                    )
+                } else {
+                    listOf(rootPartition)
+                }
+            for (partition in partitions) {
+                if (partition is CfgSourcePartition.Feature) featureNames += partition.requiredFeatures
+                if (partition is CfgSourcePartition.FeatureFallback) featureNames += partition.disabledFeatures
+                target.getOrPut(partition) { linkedSetOf() } += key
+            }
+        }
         fun scan(items: List<Item>, path: List<String>, attributes: List<Attribute>) {
-            for (item in items) {
+            for ((index, item) in items.withIndex()) {
                 val itemAttributes = attributes + item.attributes
                 if (isDocOnlyCfgAttribute(itemAttributes)) continue
                 val inline = (item as? Item.Mod)?.content as? ModContent.Inline
                 if (item is Item.Mod && inline != null) {
                     scan(inline.items, path + item.ident.toString().removePrefix("r#"), itemAttributes)
                 } else if (item is Item.Fn && item.isCargoHarnessTest()) {
-                    val partitions =
-                        if (partitionTargets) {
-                            cargoHarnessTestCfgPartitions(
-                                itemAttributes,
-                                item.inlineTestBodyCfgAttributes(),
-                                rootPartition,
-                                moduleProfile,
-                                partitionDirOverrides,
-                            )
-                        } else {
-                            listOf(rootPartition)
-                        }
-                    for (partition in partitions) {
-                        if (partition is CfgSourcePartition.Feature) featureNames += partition.requiredFeatures
-                        if (partition is CfgSourcePartition.FeatureFallback) featureNames += partition.disabledFeatures
-                        testsByPartition.getOrPut(partition) { linkedSetOf() } += path +
-                            item.sig.ident
-                                .toString()
-                                .removePrefix("r#")
+                    recordPartitions(
+                        testsByPartition,
+                        itemAttributes,
+                        item.inlineTestBodyCfgAttributes(),
+                        path + item.sig.ident.toString().removePrefix("r#"),
+                    )
+                } else if (item is Item.Macro && !item.mac.path.isIdent("macro_rules")) {
+                    val macroKey = path + "#macro#$index"
+                    if (item.isCargoHarnessTestMacro()) {
+                        recordPartitions(testsByPartition, itemAttributes, emptyList(), macroKey)
+                    } else {
+                        recordPartitions(fallbackMacrosByPartition, itemAttributes, emptyList(), macroKey)
                     }
                 }
             }
@@ -150,8 +211,10 @@ internal fun planCargoIntegrationTestHarness(
             TranslationSession.cfgTargetProfile = previous
         }
     }
+    val effectiveTestsByPartition =
+        if (testsByPartition.isNotEmpty()) testsByPartition else fallbackMacrosByPartition
     val variants =
-        testsByPartition.mapNotNull { (partition, tests) ->
+        effectiveTestsByPartition.mapNotNull { (partition, tests) ->
             val profile = testProfile.forPartition(partition, featureNames)
             val unit = assemble(profile) ?: return@mapNotNull null
             val items = selectCargoHarnessTests(unit.file.items, emptyList(), tests)
@@ -160,10 +223,28 @@ internal fun planCargoIntegrationTestHarness(
     return CargoIntegrationTestHarnessPlan(ownedPaths, variants)
 }
 
-private fun Item.Fn.isCargoHarnessTest(): Boolean = attrs.any { it.path().lastCleanIdent() == "test" }
+private val CARGO_HARNESS_TEST_ATTR_NAMES: Set<String> =
+    setOf("test", "wasm_bindgen_test", "test_case", "rstest", "quickcheck")
+
+private fun Item.Fn.isCargoHarnessTest(): Boolean =
+    attrs.any { it.path().lastCleanIdent() in CARGO_HARNESS_TEST_ATTR_NAMES }
+
+private fun Item.Macro.isCargoHarnessTestMacro(): Boolean =
+    tokenStreamContainsIdent(mac.tokens, "fn")
+
+private fun tokenStreamContainsIdent(stream: TokenStream, target: String): Boolean {
+    for (tree in stream.clone().toList()) {
+        when (tree) {
+            is TokenTree.Ident -> if (tree.toString() == target) return true
+            is TokenTree.Group -> if (tokenStreamContainsIdent(tree.value.stream(), target)) return true
+            else -> Unit
+        }
+    }
+    return false
+}
 
 private fun selectCargoHarnessTests(items: List<Item>, path: List<String>, tests: Set<List<String>>): List<Item> =
-    items.mapNotNull { item ->
+    items.mapIndexedNotNull { index, item ->
         val inline = (item as? Item.Mod)?.content as? ModContent.Inline
         when {
             item is Item.Mod && inline != null -> {
@@ -174,6 +255,10 @@ private fun selectCargoHarnessTests(items: List<Item>, path: List<String>, tests
                 item.sig.ident
                     .toString()
                     .removePrefix("r#") !in tests -> null
+            item is Item.Macro &&
+                !item.mac.path.isIdent("macro_rules") &&
+                item.isCargoHarnessTestMacro() &&
+                path + "#macro#$index" !in tests -> null
             else -> item
         }
     }

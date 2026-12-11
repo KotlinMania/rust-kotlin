@@ -1310,7 +1310,7 @@ private class MethodCallLoweringContext(
                                 }
                             } else {
                                 val effectiveParseTarget =
-                                    if (cleanMethod in setOf("starts_with", "ends_with") &&
+                                    if (cleanMethod in setOf("starts_with", "ends_with", "strip_prefix", "strip_suffix") &&
                                         argIdx == 0 &&
                                         localOrInferredRecvTy?.removeSuffix("?")?.trim() in setOf("List<UByte>", "MutableList<UByte>")
                                     ) {
@@ -3127,6 +3127,9 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 fun qualifyTypeHead(ty: String): String {
                     val head = ty.headKotlinTypePath()
                     if ('.' in head) return head
+                    if (head in emitter.inspector.declaredTypeNames) {
+                        return emitter.headerContext.packageName?.let { "$it.$head" } ?: head
+                    }
                     val importedPkg = emitter.importedSimpleNameToPkg[head] ?: return head
                     return "$importedPkg.$head"
                 }
@@ -6303,6 +6306,7 @@ private fun matchStandaloneFromTypePattern(
     concrete: String,
     typeVars: Set<String>,
     bindings: MutableMap<String, String>,
+    qualifyHead: (String) -> String = { it },
 ): Int? {
     val pTrim = pattern.trim()
     val cTrim = concrete.trim()
@@ -6322,7 +6326,9 @@ private fun matchStandaloneFromTypePattern(
     val pHead = pClean.headKotlinTypePath()
     val cHead = cClean.headKotlinTypePath()
     if (pHead.simpleKotlinTypeName() != cHead.simpleKotlinTypeName()) return null
-    if ('.' in pHead && '.' in cHead && pHead != cHead) return null
+    val pQual = qualifyHead(pHead)
+    val cQual = qualifyHead(cHead)
+    if ('.' in pQual && '.' in cQual && pQual != cQual) return null
     val pArgs =
         if (pHasArgs) {
             KotlinTokenWalker.splitTopLevelCommaList(pClean.substringAfter('<').dropLast(1)).map { it.trim() }
@@ -6336,9 +6342,9 @@ private fun matchStandaloneFromTypePattern(
             emptyList()
         }
     if (pArgs.size != cArgs.size) return null
-    var score = if (pHead == cHead && '.' in pHead) 2 else 1
+    var score = if (pQual == cQual && '.' in pQual) 2 else 1
     for (i in pArgs.indices) {
-        val subScore = matchStandaloneFromTypePattern(pArgs[i], cArgs[i], typeVars, bindings) ?: return null
+        val subScore = matchStandaloneFromTypePattern(pArgs[i], cArgs[i], typeVars, bindings, qualifyHead) ?: return null
         score += subScore
     }
     return score
@@ -6351,6 +6357,14 @@ internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
 ): String? {
     val candidates = CrateFnAstRegistry.lookupStandaloneFromFns(headerContext.crateFnAstRegistryKey)
     if (candidates.isEmpty()) return null
+    fun qualifyHead(head: String): String {
+        if ('.' in head) return head
+        if (head in inspector.declaredTypeNames) {
+            return headerContext.packageName?.let { "$it.$head" } ?: head
+        }
+        val importedPkg = importedSimpleNameToPkg[head] ?: return head
+        return "$importedPkg.$head"
+    }
     val matches = mutableListOf<Triple<Int, String, CrateStandaloneTraitFnSpec>>()
     for ((fnName, spec) in candidates) {
         val paramSyn =
@@ -6370,8 +6384,8 @@ internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
         val paramPattern = renderType(paramSyn, selfTypeName = null).trim()
         val retPattern = renderType(spec.implSelfType, selfTypeName = null).trim()
         val bindings = linkedMapOf<String, String>()
-        val pScore = matchStandaloneFromTypePattern(paramPattern, recvRendered, typeVars, bindings) ?: continue
-        val rScore = matchStandaloneFromTypePattern(retPattern, targetTy, typeVars, bindings) ?: continue
+        val pScore = matchStandaloneFromTypePattern(paramPattern, recvRendered, typeVars, bindings, ::qualifyHead) ?: continue
+        val rScore = matchStandaloneFromTypePattern(retPattern, targetTy, typeVars, bindings, ::qualifyHead) ?: continue
         if (paramPattern in typeVars) {
             val boundAsAsRef =
                 (

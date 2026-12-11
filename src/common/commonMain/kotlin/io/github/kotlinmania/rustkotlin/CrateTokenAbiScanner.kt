@@ -3103,9 +3103,22 @@ private class CrateAbiSessionScanner(
                                     ?.filterIsInstance<GenericArgument.TypeArg>()
                                     ?.firstOrNull()
                                     ?.type
+                            val unwrappedFromRef = fromTy?.let(::unwrapSynType)
+                            val isMutFromRef = (unwrappedFromRef as? SynType.Reference)?.mutability != null
                             val fromSimple =
-                                when (val uFrom = fromTy?.let(::unwrapSynType)) {
-                                    is SynType.Path -> uFrom.path.lastKotlinTypeName()
+                                when (val uFrom = (unwrappedFromRef as? SynType.Reference)?.elem?.let(::unwrapSynType) ?: unwrappedFromRef) {
+                                    is SynType.Path ->
+                                        if (uFrom.path.lastIdentText() == "str") {
+                                            "String"
+                                        } else {
+                                            uFrom.path.lastKotlinTypeName()
+                                        }
+                                    is SynType.Slice ->
+                                        if (isMutFromRef) {
+                                            "MutableList"
+                                        } else {
+                                            "List"
+                                        }
                                     is SynType.Array -> {
                                         val elemRaw = (unwrapSynType(uFrom.elem) as? SynType.Path)?.path?.lastIdentText()
                                         when (elemRaw) {

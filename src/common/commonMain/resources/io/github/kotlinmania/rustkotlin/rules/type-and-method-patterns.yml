@@ -449,9 +449,9 @@ methodCallPatternRules:
   - { phase: preArg, receiver: potentialOption, match: "is_some", arity: 0, replace: "{recv} != null" }
   - { phase: preArg, receiver: nullableOption, match: "as_deref as_deref_mut as_ref as_mut", arity: 0, noTurbofish: true, replace: "{recv}" }
 
-  - { phase: preArg, receiver: fmtOrQueue, match: "debug_list", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugList", replace: "debugListNew({recv})" }
-  - { phase: preArg, receiver: fmtOrQueue, match: "debug_set", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugSet", replace: "debugSetNew({recv})" }
-  - { phase: preArg, receiver: fmtOrQueue, match: "debug_map", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugMap", replace: "debugMapNew({recv})" }
+  - { phase: preArg, receiver: fmtOrQueue, match: "debug_list", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugList", replace: "DebugList({recv})" }
+  - { phase: preArg, receiver: fmtOrQueue, match: "debug_set", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugSet", replace: "DebugSet({recv})" }
+  - { phase: preArg, receiver: fmtOrQueue, match: "debug_map", arity: 0, noTurbofish: true, unlessDeclaredTypes: "DebugMap", replace: "DebugMap({recv})" }
 
   - { phase: preArg, receiver: fmtOrQueue, match: "pop_front", arity: 0, replace: "{recv}.removeFirstOrNull()" }
   - { phase: preArg, receiver: dequeIter, match: "next", arity: 0, noTurbofish: true, replace: "{recv}.removeFirstOrNull()" }
@@ -463,6 +463,8 @@ methodCallPatternRules:
   - { phase: preArg, receiver: listOrIterable, match: "into_iter iter iter_mut", arity: 0, noTurbofish: true, replace: "ArrayDeque({recv})" }
   - { phase: preArg, receiver: vec, match: "last_mut", arity: 0, noTurbofish: true, replace: "{recv}.last()" }
   - { phase: preArg, receiver: vec, match: "first_mut", arity: 0, noTurbofish: true, replace: "{recv}.first()" }
+  - { phase: preArg, receiver: listOrIterable, match: "first first_mut", arity: 0, noTurbofish: true, replace: "{recv}.firstOrNull()" }
+  - { phase: preArg, receiver: listOrIterable, match: "last last_mut", arity: 0, noTurbofish: true, replace: "{recv}.lastOrNull()" }
   - { phase: preArg, receiver: intoSubstParam, match: "into", arity: 0, noTurbofish: true, replace: "{recv}" }
   - { phase: preArg, receiver: sharedBorrowRecv, match: "into_token_stream", arity: 0, noTurbofish: true, replace: "TokenStream.new().also {{ tokens -> {recvAtom}.toTokens(tokens) }}" }
 
@@ -474,8 +476,8 @@ methodCallPatternRules:
     noTurbofish: true
     unlessDeclaredTopFns: "chars"
     unlessAnyInstanceMethod: "chars"
-    unlessSelfRecursive: "{coreNs}.char#rustChars"
-    imports: ["{coreNs}.char.rustChars"]
+    unlessSelfRecursive: "{coreNs}.str#rustChars"
+    imports: ["{coreNs}.str.rustChars"]
     replace: "{recvAtom}.rustChars()"
   - { receiver: stringOrCharSeq, match: "split_at", arity: 1, noTurbofish: true, replace: "run {{ val s = {recv}; val i = {idx0}; Pair(s.substring(0, i), s.substring(i)) }}" }
   - { receiver: stringOrCharSeq, match: "bytes", arity: 0, noTurbofish: true, replace: "ArrayDeque({recvAtom}.encodeToByteArray().map {{ it.toUByte() }})" }
@@ -508,8 +510,8 @@ methodCallPatternRules:
   - { receiver: any, match: "position", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfFirst({arg0}).takeIf {{ it >= 0 }}" }
   - { receiver: any, match: "rposition", arity: 1, noTurbofish: true, replace: "{recvAtom}.indexOfLast({arg0}).takeIf {{ it >= 0 }}" }
   - { receiver: any, match: "enumerate", arity: 0, noTurbofish: true, replace: "{recvAtom}.mapIndexed {{ index, item -> Pair(index, item) }}" }
-  - { receiver: any, match: "debug_struct", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugStruct", replace: "debugStructNew({recv}, {arg0})" }
-  - { receiver: any, match: "debug_tuple", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugTuple", replace: "debugTupleNew({recv}, {arg0})" }
+  - { receiver: any, match: "debug_struct", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugStruct", replace: "DebugStruct({recv}, {arg0})" }
+  - { receiver: any, match: "debug_tuple", arity: 1, noTurbofish: true, unlessDeclaredTypes: "DebugTuple", replace: "DebugTuple({recv}, {arg0})" }
   - { receiver: fmtOrQueue, match: "push_back", arity: 1, noTurbofish: true, replace: "{recv}.addLast({arg0})" }
   - { receiver: mutableListOnly, match: "extend_from_slice", arity: 1, noTurbofish: true, replace: "{recv}.addAll({arg0})" }
 
