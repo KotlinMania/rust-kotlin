@@ -420,40 +420,69 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         return flatModules
     }
 
+    private fun addMacroSourceFile(
+        candidate: Node?,
+        visitedPaths: MutableSet<String>,
+        entries: MutableList<Pair<String, String>>,
+    ) {
+        if (candidate == null || !isRegularFile(candidate)) return
+        val resolvedCandidate = canonicalize(candidate)
+        val resolvedKey = pathKey(resolvedCandidate)
+        if (!visitedPaths.add(resolvedKey)) return
+        val text = readText(resolvedCandidate)
+        if (text.contains("macro_rules") || text.contains("macro ")) {
+            entries.add(resolvedKey to text)
+        }
+        if (text.contains("macro_use")) {
+            val baseDir = parentOf(resolvedCandidate) ?: return
+            addMacroUseModuleSources(text, baseDir, visitedPaths, entries)
+        }
+    }
+
+    private fun addMacroUseModuleSources(
+        declaringSource: String,
+        moduleDir: Node,
+        visitedPaths: MutableSet<String>,
+        entries: MutableList<Pair<String, String>>,
+    ) {
+        for (modName in extractMacroUseModuleNames(declaringSource)) {
+            addMacroSourceFile(childNamed(moduleDir, "$modName.rs"), visitedPaths, entries)
+            addMacroSourceFile(childNamed(moduleDir, modName)?.let { childNamed(it, "mod.rs") }, visitedPaths, entries)
+        }
+    }
+
     public fun collectMacroSourceEntries(inputDir: Node): List<Pair<String, String>> {
         val (crateSrcRoot, ancestorDirs) = findCrateSrcRootAndAncestors(inputDir)
         val visitedPaths = linkedSetOf<String>()
         val entries = mutableListOf<Pair<String, String>>()
-
-        fun addMacroSourceFile(candidate: Node?, followMacroUse: Boolean) {
-            if (candidate == null || !isRegularFile(candidate)) return
-            val resolvedCandidate = canonicalize(candidate)
-            val resolvedKey = pathKey(resolvedCandidate)
-            if (!visitedPaths.add(resolvedKey)) return
-            val text = readText(resolvedCandidate)
-            if (text.contains("macro_rules") || text.contains("macro ")) {
-                entries.add(resolvedKey to text)
-            }
-            if (followMacroUse && text.contains("macro_use")) {
-                val baseDir = parentOf(resolvedCandidate)
-                if (baseDir != null) {
-                    for (modName in extractMacroUseModuleNames(text)) {
-                        addMacroSourceFile(childNamed(baseDir, "$modName.rs"), followMacroUse = true)
-                        addMacroSourceFile(
-                            childNamed(baseDir, modName)?.let { childNamed(it, "mod.rs") },
-                            followMacroUse = true,
-                        )
-                    }
-                }
-            }
-        }
-
-        addMacroSourceFile(childNamed(crateSrcRoot, "lib.rs"), followMacroUse = true)
-        addMacroSourceFile(childNamed(crateSrcRoot, "macros.rs"), followMacroUse = true)
+        addMacroSourceFile(childNamed(crateSrcRoot, "lib.rs"), visitedPaths, entries)
+        addMacroSourceFile(childNamed(crateSrcRoot, "macros.rs"), visitedPaths, entries)
         for (dir in ancestorDirs) {
-            addMacroSourceFile(childNamed(dir, "mod.rs"), followMacroUse = true)
-            addMacroSourceFile(childNamed(dir, "macros.rs"), followMacroUse = true)
+            addMacroSourceFile(childNamed(dir, "mod.rs"), visitedPaths, entries)
+            addMacroSourceFile(childNamed(dir, "macros.rs"), visitedPaths, entries)
         }
+        return entries
+    }
+
+    /**
+     * The sources of the modules [rustFile] itself declares with `#[macro_use]`. Their macros are in scope in
+     * the rest of that file, whether it is a crate root (`tests/integration.rs` with `#[macro_use] mod support;`)
+     * or a module inside one.
+     */
+    public fun collectOwnMacroUseSourceEntries(rustFile: Node): List<Pair<String, String>> {
+        if (!isRegularFile(rustFile)) return emptyList()
+        val resolvedFile = canonicalize(rustFile)
+        val text = readText(resolvedFile)
+        if (!text.contains("macro_use")) return emptyList()
+        val parent = parentOf(resolvedFile) ?: return emptyList()
+        val fileName = nameOf(resolvedFile)
+        val declaresModulesBesideItself =
+            fileName in setOf("lib.rs", "main.rs", "mod.rs") || nameOf(parent) in CARGO_TARGET_ROOT_DIRECTORY_NAMES
+        val moduleDir =
+            if (declaresModulesBesideItself) parent else childNamed(parent, fileName.removeSuffix(".rs")) ?: return emptyList()
+        val visitedPaths = linkedSetOf(pathKey(resolvedFile))
+        val entries = mutableListOf<Pair<String, String>>()
+        addMacroUseModuleSources(text, moduleDir, visitedPaths, entries)
         return entries
     }
 
@@ -462,7 +491,10 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         val resolvedFile = canonicalize(rustFile)
         val inputDir = parentOf(resolvedFile) ?: return emptyList()
         val selfKey = pathKey(resolvedFile)
-        return collectMacroSourceEntries(inputDir).mapNotNull { (k, v) -> if (k != selfKey) v else null }
+        val crateEntries = collectMacroSourceEntries(inputDir).filter { (key, _) -> key != selfKey }
+        val crateKeys = crateEntries.mapTo(hashSetOf()) { it.first }
+        val ownEntries = collectOwnMacroUseSourceEntries(resolvedFile).filter { (key, _) -> key !in crateKeys }
+        return (crateEntries + ownEntries).map { it.second }
     }
 
     internal fun collectQualifiedExportSources(crateSrcRoot: Node): List<Pair<String, String>> {
@@ -891,11 +923,17 @@ internal fun discoverCrateMacroSourcesFromDisk(inputPath: String?): List<String>
     val resolvedFileStr = resolvedFile.toString()
     val inputDir = resolvedFile.parent ?: return emptyList()
     val entries =
-        diskMacroSourcesByDirCache.getOrPut(inputDir.toString()) {
-            KmPathFileTreeNavigator.collectMacroSourceEntries(inputDir)
-        }
-    return entries.mapNotNull { (k, v) -> if (k != resolvedFileStr) v else null }
+        diskMacroSourcesByDirCache
+            .getOrPut(inputDir.toString()) {
+                KmPathFileTreeNavigator.collectMacroSourceEntries(inputDir)
+            }.filter { (key, _) -> key != resolvedFileStr }
+    val crateKeys = entries.mapTo(hashSetOf()) { it.first }
+    val ownEntries = KmPathFileTreeNavigator.collectOwnMacroUseSourceEntries(resolvedFile).filter { (key, _) -> key !in crateKeys }
+    return (entries + ownEntries).map { it.second }
 }
+
+/** A file directly inside one of these directories of a Cargo package is the root of its own crate. */
+private val CARGO_TARGET_ROOT_DIRECTORY_NAMES = setOf("tests", "benches", "examples")
 
 internal fun discoverCrateExportSourcesFromDisk(inputPath: String?): List<String> {
     if (inputPath.isNullOrBlank()) return emptyList()
