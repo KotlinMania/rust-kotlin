@@ -1139,6 +1139,19 @@ private fun parseCargoPackageMetadata(manifestDir: String): Map<String, String> 
     return out
 }
 
+/**
+ * The text a compile-time string expression stands for (a literal, `concat!`, `stringify!`, `env!`), and whether it
+ * reads an environment variable only the crate's build script sets, which is then taken as empty.
+ */
+internal fun evaluateCompileTimeString(
+    tokens: List<TokenTree>,
+    sourceFilePath: String?,
+    profile: CfgTargetProfile,
+): Pair<String, Boolean>? {
+    val evaluator = CompileTimeMacroStringEvaluator(tokens, sourceFilePath, profile)
+    return evaluator.evaluate()?.let { it to evaluator.referencesUnresolvedBuildEnv }
+}
+
 internal fun resolveCompileTimeCargoEnv(
     varName: String,
     sourceFilePath: String?,

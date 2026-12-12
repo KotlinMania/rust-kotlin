@@ -14,6 +14,7 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.File
+import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
@@ -1108,6 +1109,44 @@ internal class MacroRulesFileExpander(
         return foldedShell.copy(items = expandedImplItems)
     }
 
+    override fun foldItemForeignMod(item: Item.ForeignMod): Item.ForeignMod {
+        val foldedShell = super.foldItemForeignMod(item.copy(items = emptyList()))
+        return foldedShell.copy(items = expandAndFoldForeignItemList(item.items, depth = activeExpansionDepth))
+    }
+
+    /**
+     * A macro invocation inside an `extern` block stands for the foreign items it expands to. ring declares every C
+     * function that way: `prefixed_extern!` expands to an `extern "C"` block of `prefixed_item!` invocations, each of
+     * which yields the function with its `link_name`. Left unexpanded, the block holds no declaration at all.
+     */
+    private fun expandAndFoldForeignItemList(items: List<ForeignItem>, depth: Int): List<ForeignItem> {
+        if (depth > MAX_MACRO_EXPANSION_DEPTH || activeExpansionDepth > MAX_MACRO_EXPANSION_DEPTH) {
+            return items.map(::foldForeignItem)
+        }
+        val result = mutableListOf<ForeignItem>()
+        for (item in items) {
+            val expanded =
+                (item as? ForeignItem.Macro)?.let { invocation ->
+                    resolveLocalMacroDefinition(invocation.mac)?.let { def -> tryExpandMacroForeignItem(def, invocation.mac, depth) }
+                }
+            if (item is ForeignItem.Macro && expanded != null) {
+                result.addAll(expanded.map { it.withOuterAttrs(item.attrs) })
+            } else {
+                result.add(foldForeignItem(item))
+            }
+        }
+        return result
+    }
+
+    private fun ForeignItem.withOuterAttrs(outer: List<Attribute>): ForeignItem =
+        when {
+            outer.isEmpty() -> this
+            this is ForeignItem.Fn -> copy(attrs = outer + attrs)
+            this is ForeignItem.Static -> copy(attrs = outer + attrs)
+            this is ForeignItem.Macro -> copy(attrs = outer + attrs)
+            else -> this
+        }
+
     override fun foldBlock(block: Block): Block =
         withSavedMacroDefs {
             val items = block.stmts.mapNotNull { (it as? Stmt.ItemStmt)?.item }
@@ -1759,6 +1798,13 @@ internal class MacroRulesFileExpander(
         if (substitutedStream.isEmpty()) return emptyList()
         val implItems = SynAstFragmentParser.parseNormalizedImplItems(substitutedStream) ?: return null
         return withExpansionDepth(depth + 1) { expandAndFoldImplItemList(implItems, depth + 1) }
+    }
+
+    private fun tryExpandMacroForeignItem(def: MacroRulesDef, invocation: Macro, depth: Int): List<ForeignItem>? {
+        val substitutedStream = expandMacroToTokenStream(def, invocation) ?: return null
+        if (substitutedStream.isEmpty()) return emptyList()
+        val foreignItems = SynAstFragmentParser.parseNormalizedForeignItems(substitutedStream) ?: return null
+        return withExpansionDepth(depth + 1) { expandAndFoldForeignItemList(foreignItems, depth + 1) }
     }
 
     private fun tryExpandMacroStmts(def: MacroRulesDef, invocation: Macro, depth: Int): List<Stmt>? {

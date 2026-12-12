@@ -711,6 +711,18 @@ internal object SynAstFragmentParser {
         return (parseNormalizedFile(wrapped)?.items?.singleOrNull() as? Item.Fn)?.block?.stmts
     }
 
+    fun parseNormalizedForeignItems(inner: TokenStream): List<ForeignItem>? {
+        val wrapped =
+            TokenStream.fromTokenTrees(
+                listOf(
+                    RustTokenCursor.identTree("extern"),
+                    RustTokenCursor.stringLiteralTree("C"),
+                    RustTokenCursor.groupStreamTree(Delimiter.Brace, inner),
+                ),
+            )
+        return (parseNormalizedFile(wrapped)?.items?.singleOrNull() as? Item.ForeignMod)?.items
+    }
+
     fun parseForeignFnFromTokens(fnTokens: List<TokenTree>): ForeignItem.Fn? {
         if (fnTokens.isEmpty()) return null
         val body = ArrayList<TokenTree>(fnTokens.size + 2)

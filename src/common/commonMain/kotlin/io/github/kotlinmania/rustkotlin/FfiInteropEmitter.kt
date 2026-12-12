@@ -830,7 +830,7 @@ internal class FfiInteropCollector(
         linkKind: String? = null,
         isSystemAbi: Boolean = false,
     ) {
-        val linkName = extractLinkNameAttribute(attrs) ?: rawRustName.removePrefix("r#")
+        val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
         val retBridge = classifyReturnAbiBridge(returnSynType, kotlinReturnType)
         foreignFunctions +=
             ForeignFnInteropSpec(
@@ -861,7 +861,7 @@ internal class FfiInteropCollector(
         isMutable: Boolean,
         defaultExpr: String,
     ) {
-        val linkName = extractLinkNameAttribute(attrs) ?: rawRustName.removePrefix("r#")
+        val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
         val rawBridge = classifyReturnAbiBridge(synType, kotlinType)
         val bridgeKind =
             if ((rawBridge == CAbiBridgeKind.CONST_CSTR || rawBridge == CAbiBridgeKind.MUT_CSTR) &&
@@ -1695,6 +1695,23 @@ internal class FfiInteropCollector(
 
         internal fun extractLinkNameAttribute(attrs: List<Attribute>): String? =
             extractStringMetaAttribute(attrs, "link_name")
+    }
+
+    /**
+     * The C symbol a foreign item's `link_name` gives it. rustc takes a string literal there, so a crate that computes
+     * the name writes it through a macro: ring's is `concat!(env!("RING_CORE_PREFIX"), stringify!(name))`.
+     */
+    private fun linkNameOf(attrs: List<Attribute>): String? {
+        extractLinkNameAttribute(attrs)?.let { return it }
+        val value =
+            attrs.firstNotNullOfOrNull { attr ->
+                (attr.meta as? Meta.NameValue)?.takeIf { it.path.isIdent("link_name") }?.value
+            } ?: return null
+        return evaluateCompileTimeString(
+            value.toTokenStream().toList(),
+            headerContext.sourceFilePath,
+            headerContext.cfgTargetProfile ?: CfgTargetProfile(),
+        )?.first
     }
 }
 
