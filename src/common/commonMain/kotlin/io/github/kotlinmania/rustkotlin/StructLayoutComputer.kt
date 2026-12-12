@@ -797,6 +797,14 @@ public object StructLayoutComputer {
         if (emitter.isOpaqueFfiHandleType(targetKt)) {
             return FieldLayoutSpec(0L, 1L, "0L", "1L", "$cleanRenderedKt.typeLayout()")
         }
+        // A type alias of another file that names a raw pointer, such as `PCSTR`, is that pointer.
+        if (!namesDeclaredStruct && !emitter.headerContext.rawAbiMode) {
+            emitter.ffiCollector.lookupCrossFilePointerAlias(cleanRenderedKt)?.let { (isMut, _) ->
+                val primitiveLayoutsRef = qualOrImportMemSymbol("PrimitiveLayouts", memPkg, emitter)
+                val factory = if (isMut) "mutPtrLayout" else "constPtrLayout"
+                return FieldLayoutSpec(ptrBytes, ptrBytes, "${ptrBytes}L", "${ptrBytes}L", "$primitiveLayoutsRef.$factory(${ptrBytes * 8L})")
+            }
+        }
         val localDecl = emitter.localReprCStruct(rawType)
         val nestedDecl = localDecl ?: structOfLayoutScope(targetKt, emitter)
         if (nestedDecl != null &&

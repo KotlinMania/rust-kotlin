@@ -1,6 +1,14 @@
 package io.github.kotlinmania.rustkotlin
 
 /**
+ * A foreign item that cannot be carried across the C boundary. Its file is not translated: the translator writes
+ * no body that stands in for a call it cannot make.
+ */
+internal class UncarriedForeignItemException(
+    message: String,
+) : IllegalStateException(message)
+
+/**
  * Unified callable entry across both `extern "C"` foreign functions and inline `c!` / `cpp!` blocks.
  */
 internal data class CallableInteropEntry(
@@ -17,6 +25,7 @@ internal data class CallableInteropEntry(
     val isBridgeable: Boolean,
     val kotlinTypeParams: List<String> = emptyList(),
     val layoutParams: List<String> = emptyList(),
+    val byValueResult: ByValueResultSpec? = null,
 )
 
 /**
@@ -39,8 +48,6 @@ internal abstract class PlatformActualsKotlinEmitter(
 
     protected open val stringifyVariadicArgs: Boolean = false
 
-    protected open val addonAvailabilityGuard: String? = null
-
     protected open fun initializeImports() = Unit
 
     protected open fun convertParamArg(param: InteropParamSpec, noStringConvEnabled: Boolean): String = param.kotlinName
@@ -54,29 +61,34 @@ internal abstract class PlatformActualsKotlinEmitter(
 
     protected abstract fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String
 
-    // A static the C wrapper cannot carry has no value on this side: reading or writing it fails, so no
-    // caller goes on with a value that C never produced.
-    protected open fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String {
-        val unsupported = "throw UnsupportedOperationException(\"Unsupported C ABI static bridge for ${st.kotlinName}\")"
-        return renderStaticPropertyDecl(st, unsupported, unsupported)
-    }
+    // A static whose type C cannot be told is not written: no body stands in for reading what C holds.
+    protected open fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String =
+        throw UncarriedForeignItemException(
+            "The foreign static ${st.cSymbolName} cannot be bound: its type ${st.kotlinType} has no layout to be read through at the address of the C symbol",
+        )
 
     protected open fun onBeforeDedupBridgeableCallable(entry: CallableInteropEntry) = Unit
 
     protected abstract fun renderBridgeableCallable(entry: CallableInteropEntry): String
 
-    // A C function the wrapper cannot carry is never called, so its Kotlin side fails: it does not return
-    // as if C had run, with nothing done or with a value C never produced.
-    protected open fun renderUnbridgeableCallable(entry: CallableInteropEntry): String =
-        collector.renderUnsupportedActualFunction(
-            visibilityPrefix = entry.visibilityPrefix,
-            kotlinName = entry.kotlinName,
-            params = entry.params,
-            kotlinReturnType = entry.kotlinReturnType,
-            returnBridgeKind = entry.returnBridgeKind,
-            isVariadic = entry.isVariadicFallback,
-            message = "Unsupported C ABI bridge for ${entry.kotlinName}",
+    // A C function with a parameter or result C cannot be told is not written: no body stands in for the call.
+    protected open fun renderUnbridgeableCallable(entry: CallableInteropEntry): String {
+        val reasons =
+            buildList {
+                for (param in entry.params) {
+                    if (param.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                        add("parameter ${param.kotlinName}: ${param.kotlinType} has no C type or no layout to be passed through")
+                    }
+                }
+                if (entry.returnBridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                    add("the result ${entry.kotlinReturnType} has no C type or no layout to be returned through")
+                }
+                if (entry.isVariadicFallback && entry.params.isEmpty()) add("it takes only variadic arguments")
+            }
+        throw UncarriedForeignItemException(
+            "The foreign function ${entry.kotlinName} cannot be bound: ${reasons.joinToString("; ")}",
         )
+    }
 
     protected open fun prependPreambleBlocks(blocks: MutableList<String>) = Unit
 
@@ -141,6 +153,7 @@ internal abstract class PlatformActualsKotlinEmitter(
                         isBridgeable = collector.isBridgeableInCWrapper(fn),
                         kotlinTypeParams = fn.kotlinTypeParams,
                         layoutParams = fn.layoutParams,
+                        byValueResult = fn.byValueResult,
                     ),
                 )
             }
@@ -163,22 +176,32 @@ internal abstract class PlatformActualsKotlinEmitter(
             }
         }
 
+    /**
+     * A static read and written through the wrapper's functions. [leadingArg] is passed before any other
+     * argument, where the platform's functions take the loaded library first.
+     */
     protected fun renderStandardStaticProperty(
         st: ForeignStaticInteropSpec,
         getterCallee: String,
         setterCallee: String? = null,
+        leadingArg: String? = null,
     ): String {
-        val addressOfType = st.addressOfType
-        if (addressOfType != null) {
-            val address = convertReturnExpr("$getterCallee()", "Long", CAbiBridgeKind.OPAQUE_PTR, "0L")
-            val linked = "($address).also { check(it != 0L) { \"The C symbol ${st.cSymbolName} is not linked\" } }"
-            return renderStaticPropertyDecl(st, "$addressOfType.TYPE_LAYOUT.readNative($linked)")
+        val getterCall = "$getterCallee(${leadingArg.orEmpty()})"
+        val addressLayout = st.addressLayoutExpr
+        if (addressLayout != null) {
+            imports += st.addressLayoutImports
+            val address = convertReturnExpr(getterCall, "Long", CAbiBridgeKind.OPAQUE_PTR, "0L")
+            return renderStaticPropertyDecl(
+                st,
+                "$addressLayout.readNative($address)",
+                if (st.isMutable) "$addressLayout.writeNative($address, value)" else null,
+            )
         }
-        val getBody = convertReturnExpr("$getterCallee()", st.kotlinType, st.bridgeKind, st.defaultExpr)
+        val getBody = convertReturnExpr(getterCall, st.kotlinType, st.bridgeKind, st.defaultExpr)
         val setCall =
-            if (st.isMutable) {
+            if (st.hasWrapperSetter) {
                 val setArg = convertParamArg(st.asSetterParamSpec(), noStringConvEnabled = true)
-                "${setterCallee ?: st.setterWrapperSymbolName}($setArg)"
+                "${setterCallee ?: st.setterWrapperSymbolName}(${listOfNotNull(leadingArg, setArg).joinToString(", ")})"
             } else {
                 null
             }
@@ -187,44 +210,26 @@ internal abstract class PlatformActualsKotlinEmitter(
 
     protected fun renderStaticPropertyDecl(
         st: ForeignStaticInteropSpec,
-        convertedGetExpr: String,
+        getExpr: String,
         setCallExpr: String? = null,
     ): String {
-        val guard = addonAvailabilityGuard
         val declarationPrefix = st.visibilityPrefix + collector.kotlinImplementationModifier
-        val getExpr =
-            if (guard != null) {
-                "if ($guard) $convertedGetExpr else throw UnsupportedOperationException(\"Native FFI addon is not available\")"
-            } else {
-                convertedGetExpr
-            }
         if (!st.isMutable) {
             return "${declarationPrefix}val ${st.kotlinName}: ${st.kotlinType}\n" +
                 "    get() = $getExpr"
         }
         val setterStmt = setCallExpr ?: error("Mutable static ${st.kotlinName} requires setCallExpr")
-        return if (guard != null) {
-            "${declarationPrefix}var ${st.kotlinName}: ${st.kotlinType}\n" +
-                "    get() = $getExpr\n" +
-                "    set(value) {\n" +
-                "        if ($guard) {\n" +
-                "            $setterStmt\n" +
-                "        } else {\n" +
-                "            throw UnsupportedOperationException(\"Native FFI addon is not available\")\n" +
-                "        }\n" +
-                "    }"
-        } else {
-            "${declarationPrefix}var ${st.kotlinName}: ${st.kotlinType}\n" +
-                "    get() = $getExpr\n" +
-                "    set(value) {\n" +
-                "        $setterStmt\n" +
-                "    }"
-        }
+        return "${declarationPrefix}var ${st.kotlinName}: ${st.kotlinType}\n" +
+            "    get() = $getExpr\n" +
+            "    set(value) {\n" +
+            "        $setterStmt\n" +
+            "    }"
     }
 
     protected fun renderStandardCallable(
         entry: CallableInteropEntry,
         calleeExpr: String,
+        leadingArg: String? = null,
     ): String {
         val baseArgs = entry.params.map { convertParamArg(it, entry.noStringConvEnabled) }
         val allArgs =
@@ -233,12 +238,19 @@ internal abstract class PlatformActualsKotlinEmitter(
             } else {
                 baseArgs
             }
-        val rawCall = "$calleeExpr(${allArgs.joinToString(", ")})"
+        val rawCall = "$calleeExpr(${(listOfNotNull(leadingArg) + allArgs).joinToString(", ")})"
+        val coreNamespace = CoreIntrinsicLowering.resolveCoreNamespace(collector.headerContext)
+        if (entry.returnBridgeKind == CAbiBridgeKind.NEVER || entry.kotlinReturnType == "Nothing") {
+            // Rust traps if a function declared never to return does; so does the port.
+            imports += "$coreNamespace.intrinsics.kmAbort"
+        }
         val bodyExpr = convertReturnExpr(rawCall, entry.kotlinReturnType, entry.returnBridgeKind, entry.returnDefaultExpr)
-        if (entry.params.any { it.byReference != null }) {
+        if (entry.params.any { it.byReference != null } || entry.byValueResult != null) {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(collector.headerContext)
             imports += "$coreNs.intrinsics.kmAlloc"
+            imports += "$coreNs.intrinsics.kmAllocZeroed"
             imports += "$coreNs.intrinsics.kmDealloc"
+            imports += entry.byValueResult?.imports.orEmpty()
             for (param in entry.params) imports += param.byReference?.imports.orEmpty()
             return renderByReferenceActualFunctionDecl(
                 visibilityPrefix = entry.visibilityPrefix,
@@ -248,10 +260,10 @@ internal abstract class PlatformActualsKotlinEmitter(
                 returnBridgeKind = entry.returnBridgeKind,
                 isVariadic = entry.isVariadicCall,
                 bodyExpr = bodyExpr,
-                addonAvailabilityGuard = addonAvailabilityGuard,
                 declarationModifier = collector.kotlinImplementationModifier,
                 kotlinTypeParams = entry.kotlinTypeParams,
                 layoutParams = entry.layoutParams,
+                byValueResult = entry.byValueResult,
             )
         }
         return renderActualFunctionDecl(
@@ -263,7 +275,6 @@ internal abstract class PlatformActualsKotlinEmitter(
             isVariadic = entry.isVariadicCall,
             rawCall = rawCall,
             bodyExpr = bodyExpr,
-            addonAvailabilityGuard = addonAvailabilityGuard,
             declarationModifier = collector.kotlinImplementationModifier,
         )
     }
@@ -280,6 +291,9 @@ internal abstract class NativeHostBridgeSourceEmitter(
     protected val nullLit: String = if (isCpp) "nullptr" else "NULL"
 
     protected open val directReturnOnDispatch: Boolean = false
+
+    /** False where the file includes a header that declares the structs and unions already. */
+    protected open val declaresAggregateTypes: Boolean = true
 
     protected open val defaultWindowsDllOrder: Pair<String, String> = "ucrtbase.dll" to "msvcrt.dll"
 
@@ -305,13 +319,14 @@ internal abstract class NativeHostBridgeSourceEmitter(
     fun emit(): String {
         val sb = StringBuilder()
         emitFileHeader(sb)
+        if (declaresAggregateTypes) sb.append(collector.renderCAggregateTypedefs())
         val emitted = linkedSetOf<String>()
         for (st in collector.foreignStatics) {
             if (!collector.isBridgeableStaticInCWrapper(st)) continue
             if (emitted.add(staticGetterDedupKey(st))) {
                 sb.append(renderStaticGetter(st)).append('\n')
             }
-            if (st.isMutable && emitted.add(staticSetterDedupKey(st))) {
+            if (st.hasWrapperSetter && emitted.add(staticSetterDedupKey(st))) {
                 sb.append(renderStaticSetter(st)).append('\n')
             }
         }
@@ -346,10 +361,11 @@ internal abstract class NativeHostBridgeSourceEmitter(
     }
 
     protected fun formatCFunctionParamTypes(fn: ForeignFnInteropSpec): String {
-        val cParamTypesOnly = fn.params.joinToString(", ") { cHeaderTypeForParam(it) }
+        val cParams = fn.cFunctionParams
+        val cParamTypesOnly = cParams.joinToString(", ", transform = ::cFunctionTypeForParam)
         return when {
             fn.isVariadic -> "$cParamTypesOnly, ..."
-            fn.params.isEmpty() -> "void"
+            cParams.isEmpty() -> "void"
             else -> cParamTypesOnly
         }
     }
@@ -460,6 +476,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         callArgs: String,
         hasReturn: Boolean,
         unusedParams: List<InteropParamSpec> = fn.params,
+        resultSink: String = "",
     ) {
         val symEsc = escapeCString(fn.cSymbolName)
         val failExpr = cFailureReturnExpr(fn, isCpp = isCpp)
@@ -477,7 +494,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
             sb.append("        HMODULE km_h_mod = LoadLibraryA(\"${escapeCString(fn.dllName)}\");\n")
             sb.append("        if (km_h_mod != $nullLit) km_fn_ptr = $procCast;\n")
             sb.append("    }\n")
-            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr)
+            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr, resultSink)
             sb.append("#else\n")
             for (p in unusedParams) {
                 sb.append("    (void)${p.cName};\n")
@@ -509,7 +526,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 preferredWin32Dll = resolvePreferredWin32Dll(fn),
                 extraPosixFallback = { appendPosixDynamicLookupFallbacks(it, fn, isCpp = isCpp) },
             )
-            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr)
+            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr, resultSink)
         }
     }
 
@@ -539,6 +556,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         callArgs: String,
         hasReturn: Boolean,
         failExpr: String,
+        resultSink: String = "",
     ) {
         if (directReturnOnDispatch) {
             sb.append("    if (km_fn_ptr != $nullLit) {\n")
@@ -546,14 +564,14 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 appendVariadicSwitch(
                     sb = sb,
                     callArgs = callArgs,
-                    stmtPrefix = if (hasReturn) "return " else "",
+                    stmtPrefix = if (hasReturn) "return " else resultSink,
                     stmtSuffix = if (hasReturn) "" else " break;",
                 )
                 if (!hasReturn) sb.append("        return;\n")
             } else if (hasReturn) {
                 sb.append("        return km_fn_ptr($callArgs);\n")
             } else {
-                sb.append("        km_fn_ptr($callArgs);\n        return;\n")
+                sb.append("        ${resultSink}km_fn_ptr($callArgs);\n        return;\n")
             }
             sb.append("    }\n")
             sb.append("    errno = ENOSYS;\n")
@@ -564,7 +582,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         if (!fn.isVariadic) {
             if (hasReturn) sb.append("    $cRet km_res;\n")
             sb.append("    if (km_fn_ptr != $nullLit) {\n")
-            sb.append(if (hasReturn) "        km_res = km_fn_ptr($callArgs);\n" else "        km_fn_ptr($callArgs);\n")
+            sb.append(if (hasReturn) "        km_res = km_fn_ptr($callArgs);\n" else "        ${resultSink}km_fn_ptr($callArgs);\n")
             sb.append("    } else {\n")
             sb.append("        errno = ENOSYS;\n")
             if (hasReturn) sb.append("        km_res = $failExpr;\n")
@@ -577,7 +595,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         appendVariadicSwitch(
             sb = sb,
             callArgs = callArgs,
-            stmtPrefix = if (hasReturn) "km_res = " else "",
+            stmtPrefix = if (hasReturn) "km_res = " else resultSink,
             stmtSuffix = " break;",
         )
         sb.append("    } else {\n")

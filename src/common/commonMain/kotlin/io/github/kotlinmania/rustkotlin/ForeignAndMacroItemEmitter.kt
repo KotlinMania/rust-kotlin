@@ -390,6 +390,7 @@ internal data class ForeignFnRenderContext(
     val isSystemAbi: Boolean,
     val attrs: List<Attribute> = foreign.attrs,
     val dllName: String? = null,
+    val byValueResult: ByValueResultSpec? = null,
 )
 
 internal sealed class ForeignFnEmissionStrategy {
@@ -470,6 +471,7 @@ internal sealed class ForeignFnEmissionStrategy {
                 params = hoistedParams,
                 kotlinTypeParams = localStructs.map { it.first },
                 layoutParams = layoutParams,
+                byValueResult = ctx.byValueResult,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
@@ -520,6 +522,7 @@ internal sealed class ForeignFnEmissionStrategy {
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
+                byValueResult = ctx.byValueResult,
             )
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig}"
         }
@@ -570,6 +573,13 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                         scopeBuilder.exitDef()
                     } ?: continue
                 val retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered)
+                val retSyn = extractReturnSynType(foreign.sig.output)
+                val byValueResult =
+                    if (retSyn != null && ffiCollector.classifyReturnAbiBridge(retSyn, retRendered) == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                        foreignByValueResult(retSyn, retRendered)
+                    } else {
+                        null
+                    }
                 out +=
                     ForeignFnEmissionStrategy.emit(
                         ForeignFnRenderContext(
@@ -588,6 +598,7 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                             isLocalItem = isLocalItem,
                             modLinkSpec = modLinkSpec,
                             isSystemAbi = isSystemAbi,
+                            byValueResult = byValueResult,
                         ),
                     )
             }
@@ -647,6 +658,7 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
     val isMut = foreign.mutability is StaticMutability.Mut
     val kw = if (isMut) "var" else "val"
     val defaultExpr = renderFallbackDefaultForRenderedType(ty)
+    val valueLayout = foreignStaticValueLayout(foreign.ty, ty)
     val isUnstableAllocMarker =
         rawIdent == "__rust_no_alloc_shim_is_unstable" || rawIdent == "__rust_no_alloc_shim_is_unstable_v2"
     return when {
@@ -667,6 +679,8 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             ffiCollector.recordHoistedExpectDeclaration("internal expect $kw $hoistedName: $ty")
             when {
@@ -693,6 +707,8 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             "$stTrivia$doc$indent${vis}expect $kw $name: $ty"
         }
@@ -754,10 +770,14 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                     } else {
                         foreignObjectReference(arg.patType.ty, pType, pName)
                     }
+                val classified = if (objectReference == null) ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType) else null
+                // A struct or union taken by value reaches C as the address of a copy, which the wrapper passes on by value.
+                val byValue = if (classified == CAbiBridgeKind.BY_VALUE_OBJECT) foreignByValueParam(arg.patType.ty, pType, pName) else null
                 val bridge =
                     when {
-                        objectReference == null -> ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
-                        objectReference.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
+                        byValue != null -> CAbiBridgeKind.OPAQUE_PTR
+                        classified != null -> classified
+                        objectReference?.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
                         // An object taken by reference with no layout to copy it through cannot be handed to C.
                         else -> CAbiBridgeKind.BY_VALUE_OBJECT
                     }
@@ -769,7 +789,8 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                         kotlinType = pType,
                         cType = pType,
                         bridgeKind = bridge,
-                        byReference = objectReference?.marshal,
+                        byReference = byValue?.second ?: objectReference?.marshal,
+                        byValueCType = byValue?.first,
                     )
                 params += "$pName: $pType"
                 paramIdx++

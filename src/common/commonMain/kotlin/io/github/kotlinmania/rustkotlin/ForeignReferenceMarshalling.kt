@@ -142,6 +142,7 @@ private fun KotlinJ2KEmitter.objectCopyRecipe(
                 layoutExpr = "$simple.typeLayout()",
                 copyBack = if (isMut) listOf("$paramName.${wrapperField.first} = $after.${wrapperField.first}") else emptyList(),
                 imports = emptyList(),
+                ownedCopy = simple to wrapperField.first,
             )
         }
         return structCopyRecipe(sameFile, simple, clean, typeArgs, isMut, paramName, declaredHere = true)
@@ -179,9 +180,11 @@ private fun KotlinJ2KEmitter.structCopyRecipe(
     val declParams = structDecl.generics.params.toList()
     if (declParams.any { it is GenericParam.ConstParam }) return null
     val typeParams = declParams.filterIsInstance<GenericParam.TypeParam>().map { rustTypeIdentToKotlin(it.ident.toString()) }
+    // The type is named as the signature names it: with its package where a bare name would be another type.
+    val owner = clean.headKotlinTypePath()
     val layoutExpr =
         if (typeParams.isEmpty()) {
-            if (declaredHere) "$simple.TYPE_LAYOUT" else "$simple.typeLayout()"
+            if (declaredHere) "$owner.TYPE_LAYOUT" else "$owner.typeLayout()"
         } else {
             if (typeArgs.size != typeParams.size) return null
             // The layout of a type argument is worked out in this file, where the argument is written.
@@ -197,17 +200,76 @@ private fun KotlinJ2KEmitter.structCopyRecipe(
                 } finally {
                     declaringFileLayoutScope = previousScope
                 }
-            val head = clean.headKotlinTypePath()
-            "$simple.typeLayout${clean.removePrefix(head)}(${argLayouts.joinToString(", ")})"
+            "$owner.typeLayout${clean.removePrefix(owner)}(${argLayouts.joinToString(", ")})"
         }
     val after = "${paramName}After"
+    // From another file a one-field wrapper is not known to hold its field as a property or in native memory;
+    // read through its layout it may be a view, so a value that outlives the memory is built from the field.
+    val repr = StructLayoutComputer.parseStructRepr(structDecl.attrs)
+    val mayBeView = !declaredHere && typeParams.isEmpty() && layout.fields.size == 1 && (repr.isTransparent || (repr.isReprC && repr.explicitAlign != null))
     return ByReferenceMarshalSpec(
         valueLocal = paramName,
         valueInit = null,
         layoutExpr = layoutExpr,
         copyBack = if (isMut) layout.fields.map { "$paramName.${it.kotlinFieldName} = $after.${it.kotlinFieldName}" } else emptyList(),
         imports = emptyList(),
+        ownedCopy = if (mayBeView) owner to layout.fields.single().kotlinFieldName else null,
     )
+}
+
+/**
+ * A struct or union that C takes by value: the C type it is declared as, and how the Kotlin side hands it over,
+ * which is as the address of a copy written through its layout. Null where either is not known.
+ */
+internal fun KotlinJ2KEmitter.foreignByValueParam(
+    type: SynType,
+    renderedType: String,
+    paramName: String,
+): Pair<String, ByReferenceMarshalSpec>? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = paramName) ?: return null
+    val cType = cValueTypeOf(unwrapped) ?: return null
+    return cType to recipe
+}
+
+/** A struct or union that C returns by value, or null where its C type or its layout is not known. */
+internal fun KotlinJ2KEmitter.foreignByValueResult(
+    type: SynType,
+    renderedType: String,
+): ByValueResultSpec? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = "kmRet") ?: return null
+    // An array has no size until there is a value of it, and C returns no array by value.
+    if (recipe.valueInit != null || "kmRet." in recipe.layoutExpr || "kmRetValue" in recipe.layoutExpr) return null
+    val cType = cValueTypeOf(unwrapped) ?: return null
+    val read = "kmRetLayout.readNative($RESULT_SLOT_ADDRESS_LOCAL)"
+    return ByValueResultSpec(
+        kotlinType = clean,
+        layoutExpr = recipe.layoutExpr,
+        ownedReadExpr = recipe.ownedCopy?.let { (constructor, field) -> "$constructor($read.$field)" } ?: read,
+        cType = cType,
+        imports = recipe.imports,
+    )
+}
+
+/** The layout a static of [type] is read and written through at the address of the C symbol, with what it imports. */
+internal fun KotlinJ2KEmitter.foreignStaticValueLayout(
+    type: SynType,
+    renderedType: String,
+): Pair<String, List<String>>? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = "kmStatic") ?: return null
+    if (recipe.valueInit != null || "kmStatic" in recipe.layoutExpr) return null
+    return recipe.layoutExpr to recipe.imports
 }
 
 /** The union of this file that [ktName] names, where one declaration does. */

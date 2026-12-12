@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -111,7 +112,7 @@ class ForeignReferenceMarshallingTest {
     }
 
     @Test
-    fun anObjectWithNoLayoutToCopyItThroughIsNotHandedToC() {
+    fun aFunctionThatTakesAnObjectWithNoLayoutIsNotTranslatedAndNoBodyStandsInForIt() {
         // A struct that holds a `Vec` is not one value in memory with a layout C could read.
         val unlaidOut =
             """
@@ -123,12 +124,9 @@ class ForeignReferenceMarshallingTest {
                 fn probe_holder(value: &mut Holder);
             }
             """.trimIndent()
-        val files = renderSingleKotlinFile(unlaidOut, header).companionFiles
-        for (kind in listOf(CompanionInteropKind.JvmKotlinActuals, CompanionInteropKind.NativeKotlinActuals, CompanionInteropKind.JsKotlinActuals)) {
-            val body = function(files.single { it.kind == kind }.content, "probeHolder")
-            assertContains(body, "throw UnsupportedOperationException(\"Unsupported C ABI bridge for probeHolder\")", message = body)
-            assertFalse("value.rawAddress" in body, body)
-        }
+        val failure = assertFailsWith<UncarriedForeignItemException> { renderSingleKotlinFile(unlaidOut, header) }
+        assertContains(failure.message.orEmpty(), "probeHolder")
+        assertContains(failure.message.orEmpty(), "parameter value: Holder")
     }
 
     @Test

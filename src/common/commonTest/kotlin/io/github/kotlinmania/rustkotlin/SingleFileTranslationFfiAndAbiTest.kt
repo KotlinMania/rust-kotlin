@@ -3,6 +3,7 @@ package io.github.kotlinmania.rustkotlin
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -1168,11 +1169,7 @@ class SingleFileTranslationFfiAndAbiTest {
         assertTrue("ffi.WordOrBytes" in meta.valueParamPackTemplates)
         assertTrue("ffi.HookCbFn" in meta.fnPtrInvokeTemplates)
 
-        val chunks =
-            translateModuleRootIntoFocusedChunks(
-                source = sources[1].second,
-                modulePascalName = "Ffi",
-                headerContext =
+        val ffiHeaderContext =
                     FileHeaderContext(
                         packageName = "io.github.kotlinmania.demo.ffi",
                         projectGroup = "io.github.kotlinmania",
@@ -1190,11 +1187,25 @@ class SingleFileTranslationFfiAndAbiTest {
                         crateValueReturnUnpackTemplates = meta.valueReturnUnpackTemplates,
                         crateFnPtrInvokeTemplates = meta.fnPtrInvokeTemplates,
                         crateFnParamNumericKinds = meta.fnParamNumericKinds,
-                    ),
+                    )
+        // In raw ABI mode a struct or union has no layout to be passed or returned through, so a function that
+        // takes one by value is not bound: its file is refused, and no body is written that stands in for the call.
+        val refusal =
+            assertFailsWith<UncarriedForeignItemException> {
+                translateModuleRootIntoFocusedChunks(source = sources[1].second, modulePascalName = "Ffi", headerContext = ffiHeaderContext)
+            }
+        assertContains(refusal.message.orEmpty(), "DispatchPair")
+        assertContains(refusal.message.orEmpty(), "parameter pair: PairWord")
+        assertContains(refusal.message.orEmpty(), "the result PairWord")
+
+        val chunks =
+            translateModuleRootIntoFocusedChunks(
+                source = sources[1].second.lines().filterNot { "fn DispatchPair(" in it }.joinToString("\n"),
+                modulePascalName = "Ffi",
+                headerContext = ffiHeaderContext,
             )
         val allChunkText = chunks.joinToString("\n\n") { it.text }
         assertContains(allChunkText, "public fun utf8_ptr(lit: String): Long")
-        assertContains(allChunkText, "public expect fun DispatchPair(pair: PairWord, blk: Block16, u: WordOrBytes, cb: HookCb): PairWord")
         assertContains(allChunkText, "public expect fun ResolveHook(): HookCb")
     }
 

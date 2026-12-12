@@ -316,8 +316,8 @@ class ForeignGenericLayoutMarshallingTest {
         // Rust stores through the address of C's own `uint32_t`; the Kotlin atomic is a view of that address.
         val actuals = jvm(rendered)
         assertContains(actuals, "actual val AVX2_AVAILABLE: AtomicU32")
-        assertContains(actuals, "AtomicU32.TYPE_LAYOUT.readNative((IntelJniBridge.probeIntelGetAVX2AVAILABLE())")
-        assertContains(actuals, "check(it != 0L) { \"The C symbol avx2_available is not linked\" }")
+        assertContains(actuals, "AtomicU32.TYPE_LAYOUT.readNative(IntelJniBridge.probeIntelGetAVX2AVAILABLE())")
+        assertFalse("check(" in actuals, actuals)
         assertContains(actuals, "external fun probeIntelGetAVX2AVAILABLE(): Long")
 
         val jni = rendered.companionFiles.single { it.kind == CompanionInteropKind.JniCSource }.content

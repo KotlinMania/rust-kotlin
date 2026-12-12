@@ -21,7 +21,6 @@ class ForeignItemBridgeHonestyTest {
             isBatchCrateOutput = true,
         )
 
-    /** A struct passed by value is not something the C wrapper carries, so none of these three is bridged. */
     private val byValue =
         """
         pub struct Block {
@@ -37,46 +36,40 @@ class ForeignItemBridgeHonestyTest {
         }
         """.trimIndent()
 
-    /** The platforms whose bindings call the C wrapper; the Wasm host imports say what they lack in their own words. */
-    private val wrapperActualKinds =
+    private val kotlinActualKinds =
         setOf(
             CompanionInteropKind.JvmKotlinActuals,
             CompanionInteropKind.AndroidKotlinActuals,
             CompanionInteropKind.NativeKotlinActuals,
             CompanionInteropKind.JsKotlinActuals,
             CompanionInteropKind.WasmJsKotlinActuals,
+            CompanionInteropKind.WasmWasiKotlinActuals,
         )
 
-    /** The text of one `actual` declaration: from its line to the next blank line. */
-    private fun declaration(content: String, marker: String): String {
-        val start = content.indexOf(marker)
-        assertTrue(start >= 0, "$marker is declared in:\n$content")
-        val end = content.indexOf("\n\n", start).let { if (it < 0) content.length else it }
-        return content.substring(start, end)
-    }
-
     @Test
-    fun aFunctionTheWrapperCannotCarryFailsOnEveryPlatformAndSaysWhichFunction() {
+    fun noPlatformsBindingThrowsOrReturnsAMadeUpValueInPlaceOfACallToC() {
         val rendered = renderSingleKotlinFile(byValue, header)
-        val actuals = rendered.companionFiles.filter { it.kind in wrapperActualKinds }
-        assertEquals(wrapperActualKinds, actuals.map { it.kind }.toSet(), "one actuals file per platform")
+        val actuals = rendered.companionFiles.filter { it.kind in kotlinActualKinds }
+        assertEquals(kotlinActualKinds, actuals.map { it.kind }.toSet(), "one actuals file per platform")
 
         for (file in actuals) {
-            for (name in listOf("probeAbsorb", "probeCount", "probeMake")) {
-                val text = declaration(file.content, "actual fun $name(")
-                assertContains(text, "throw UnsupportedOperationException(\"Unsupported C ABI bridge for $name\")", message = "${file.relativePath}: $name\n$text")
+            for (refused in listOf("throw ", "UnsupportedOperationException", "error(", "TODO(", "check(", "Block()")) {
+                assertFalse(refused in file.content, "${file.relativePath} contains `$refused`:\n${file.content}")
+            }
+            // Each declaration is written and reaches the wrapper.
+            for (name in listOf("probeAbsorb", "probeCount", "probeMake", "PROBE_STATE")) {
+                assertContains(file.content, " $name", message = file.relativePath)
             }
         }
     }
 
     @Test
-    fun aStaticTheWrapperCannotCarryFailsWhenReadInsteadOfYieldingAMadeUpValue() {
-        val rendered = renderSingleKotlinFile(byValue, header)
-        for (file in rendered.companionFiles.filter { it.kind in wrapperActualKinds }) {
-            val text = declaration(file.content, "actual val PROBE_STATE")
-            assertContains(text, "throw UnsupportedOperationException(", message = "${file.relativePath}\n$text")
-            assertFalse("Block()" in text, "${file.relativePath} builds no value of its own:\n$text")
-        }
+    fun onWasmWasiAnAddressIsPassedToTheImportedWrapperAsTheOffsetInLinearMemoryItIs() {
+        val wasi = renderSingleKotlinFile(byValue, header).companionFiles.single { it.kind == CompanionInteropKind.WasmWasiKotlinActuals }.content
+        assertContains(wasi, "@kotlin.wasm.WasmImport(\"probe\", \"probeGcmKernelProbeCount\")\nprivate external fun wasiProbeGcmKernelProbeCount(p0: Int): Int")
+        assertContains(wasi, "wasiProbeGcmKernelProbeCount(blockAddr.toInt())")
+        assertContains(wasi, "wasiProbeGcmKernelProbeMake(kmRetAddr.toInt())")
+        assertContains(wasi, "Block.TYPE_LAYOUT.readNative(wasiProbeGcmKernelGetPROBESTATE().toUInt().toLong())")
     }
 
     private val plain =

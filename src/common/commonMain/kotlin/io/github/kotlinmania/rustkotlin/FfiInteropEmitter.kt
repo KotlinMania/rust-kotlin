@@ -208,6 +208,11 @@ internal data class ByReferenceMarshalSpec(
     /** Statements that put the value read back, held in the local `<parameter>After`, into the object. Empty for `&T`. */
     val copyBack: List<String>,
     val imports: List<String>,
+    /**
+     * Set where reading through the layout gives a view of the memory read, not a value of its own: the
+     * constructor that makes an owned value, and the field of the view it is given.
+     */
+    val ownedCopy: Pair<String, String>? = null,
 )
 
 internal data class InteropParamSpec(
@@ -217,6 +222,13 @@ internal data class InteropParamSpec(
     val cType: String = "",
     val bridgeKind: CAbiBridgeKind,
     val byReference: ByReferenceMarshalSpec? = null,
+    /**
+     * Set for a struct or union that C takes by value: the C type it is declared as. The wrapper is given the
+     * address of a copy, as for a reference, and passes what is there.
+     */
+    val byValueCType: String? = null,
+    /** True for the address a by-value result is stored at: an argument of the wrapper, not of the C function. */
+    val isResultSlot: Boolean = false,
 ) {
     /** The local that holds the address of this parameter's native copy while C runs. */
     val byReferenceAddressLocal: String
@@ -247,7 +259,15 @@ internal data class ForeignFnInteropSpec(
     val kotlinTypeParams: List<String> = emptyList(),
     /** Parameters of the Kotlin function that C does not receive: the layout of each such struct, as `name: Type`. */
     val layoutParams: List<String> = emptyList(),
-)
+    /** Set where C returns a struct or union by value. The wrapper then returns nothing and stores the result. */
+    val byValueResult: ByValueResultSpec? = null,
+) {
+    /** The parameters the C function itself takes. */
+    val cFunctionParams: List<InteropParamSpec> get() = params.filterNot { it.isResultSlot }
+
+    /** The type the C function itself returns. */
+    val cFunctionReturnType: String get() = byValueResult?.cType ?: cHeaderTypeForBridge(returnBridgeKind)
+}
 
 internal data class ForeignStaticInteropSpec(
     val visibilityPrefix: String,
@@ -260,11 +280,15 @@ internal data class ForeignStaticInteropSpec(
     val isMutable: Boolean,
     val defaultExpr: String,
     /**
-     * Set for a static whose Kotlin type is a view of an address, such as an atomic: the wrapper gives the
-     * address of the C symbol, and the Kotlin value is this type at that address, so a store reaches C's own storage.
+     * Set for a static that is not one scalar: the wrapper gives the address of the C symbol, and the Kotlin side
+     * reads and writes there through this layout. An atomic is then a view of C's own storage.
      */
-    val addressOfType: String? = null,
+    val addressLayoutExpr: String? = null,
+    val addressLayoutImports: List<String> = emptyList(),
 ) {
+    /** Whether the wrapper has a function that stores a value in the static. */
+    val hasWrapperSetter: Boolean get() = isMutable && addressLayoutExpr == null
+
     val getterWrapperSymbolName: String get() = getterSymbolName
     val setterWrapperSymbolName: String get() = setterSymbolName
 
@@ -415,6 +439,16 @@ internal fun cHeaderTypeForBridge(kind: CAbiBridgeKind): String =
 internal fun cHeaderTypeForParam(param: InteropParamSpec): String =
     cHeaderTypeForBridge(param.bridgeKind)
 
+/** A parameter's type in the C function itself: the struct it takes by value, where it takes one. */
+internal fun cFunctionTypeForParam(param: InteropParamSpec): String =
+    param.byValueCType ?: cHeaderTypeForParam(param)
+
+/** What the wrapper passes to the C function for [param], given the pointer expression it holds. */
+internal fun cFunctionArgForParam(
+    param: InteropParamSpec,
+    pointerExpr: String,
+): String = param.byValueCType?.let { "*($it*)$pointerExpr" } ?: pointerExpr
+
 internal fun cHeaderTypeForReturn(fn: ForeignFnInteropSpec): String =
     cHeaderTypeForBridge(fn.returnBridgeKind)
 
@@ -445,7 +479,7 @@ internal fun formatKotlinActualParamsSig(
     isVariadic: Boolean,
     layoutParams: List<String> = emptyList(),
 ): String {
-    val baseParams = params.map { "${it.kotlinName}: ${it.kotlinType}" } + layoutParams
+    val baseParams = params.filterNot { it.isResultSlot }.map { "${it.kotlinName}: ${it.kotlinType}" } + layoutParams
     return (if (isVariadic) baseParams + "vararg variadicArgs: Long" else baseParams).joinToString(", ")
 }
 
@@ -462,13 +496,21 @@ internal fun renderByReferenceActualFunctionDecl(
     returnBridgeKind: CAbiBridgeKind,
     isVariadic: Boolean,
     bodyExpr: String,
-    addonAvailabilityGuard: String?,
     declarationModifier: String,
     kotlinTypeParams: List<String> = emptyList(),
     layoutParams: List<String> = emptyList(),
+    byValueResult: ByValueResultSpec? = null,
 ): String {
     val paramsSig = formatKotlinActualParamsSig(params, isVariadic, layoutParams)
     val typeParamsPart = if (kotlinTypeParams.isEmpty()) "" else "<${kotlinTypeParams.joinToString(", ")}> "
+    if (byValueResult != null) {
+        return renderByValueResultActualFunctionDecl(
+            signature = "$visibilityPrefix${declarationModifier}fun $typeParamsPart$kotlinName($paramsSig): ${byValueResult.kotlinType}",
+            params = params,
+            callStatement = bodyExpr,
+            byValueResult = byValueResult,
+        )
+    }
     val returnsValue = returnBridgeKind != CAbiBridgeKind.VOID && returnBridgeKind != CAbiBridgeKind.NEVER && kotlinReturnType != "Nothing"
     val retSuffix =
         when {
@@ -479,9 +521,6 @@ internal fun renderByReferenceActualFunctionDecl(
     val byRef = params.filter { it.byReference != null }
     return buildString {
         append("$visibilityPrefix${declarationModifier}fun $typeParamsPart$kotlinName($paramsSig)$retSuffix {\n")
-        if (addonAvailabilityGuard != null) {
-            append("    if (!($addonAvailabilityGuard)) throw UnsupportedOperationException(\"Native FFI addon is not available\")\n")
-        }
         for (p in byRef) {
             val spec = p.byReference!!
             val n = p.kotlinName
@@ -507,9 +546,63 @@ internal fun renderByReferenceActualFunctionDecl(
         }
         when {
             returnsValue -> append("        return kmResult\n")
-            retSuffix == ": Nothing" -> append("        error(\"Unreachable noreturn C function $kotlinName\")\n")
+            retSuffix == ": Nothing" -> append("        kmAbort()\n")
         }
         append("    } finally {\n")
+        for (p in byRef.asReversed()) {
+            val n = p.kotlinName
+            append("        if (${p.byReferenceAddressLocal} != 0L) kmDealloc(${p.byReferenceAddressLocal}, ${n}Size, ${n}Align)\n")
+        }
+        append("    }\n")
+        append("}")
+    }
+}
+
+/**
+ * The body of a function whose C counterpart returns a struct or union by value: the result has an address to be
+ * stored at, C stores it there, and the value is read through its layout before the memory is freed.
+ */
+private fun renderByValueResultActualFunctionDecl(
+    signature: String,
+    params: List<InteropParamSpec>,
+    callStatement: String,
+    byValueResult: ByValueResultSpec,
+): String {
+    val byRef = params.filter { it.byReference != null }
+    val slot = RESULT_SLOT_ADDRESS_LOCAL
+    return buildString {
+        append("$signature {\n")
+        for (p in byRef) {
+            val spec = p.byReference!!
+            val n = p.kotlinName
+            if (spec.valueInit != null) append("    val ${spec.valueLocal} = ${spec.valueInit}\n")
+            append("    val ${n}Layout = ${spec.layoutExpr}\n")
+            append("    val ${n}Size = maxOf(1L, ${n}Layout.sizeBytes)\n")
+            append("    val ${n}Align = maxOf(1L, ${n}Layout.alignBytes)\n")
+            append("    var ${p.byReferenceAddressLocal} = 0L\n")
+        }
+        append("    val kmRetLayout = ${byValueResult.layoutExpr}\n")
+        append("    val kmRetSize = maxOf(1L, kmRetLayout.sizeBytes)\n")
+        append("    val kmRetAlign = maxOf(1L, kmRetLayout.alignBytes)\n")
+        append("    var $slot = 0L\n")
+        append("    try {\n")
+        for (p in byRef) {
+            val spec = p.byReference!!
+            val n = p.kotlinName
+            append("        ${p.byReferenceAddressLocal} = kmAlloc(${n}Size, ${n}Align)\n")
+            append("        ${n}Layout.writeNative(${p.byReferenceAddressLocal}, ${spec.valueLocal})\n")
+        }
+        append("        $slot = kmAllocZeroed(kmRetSize, kmRetAlign)\n")
+        append("        $callStatement\n")
+        for (p in byRef) {
+            val spec = p.byReference!!
+            if (spec.copyBack.isEmpty()) continue
+            append("        val ${p.kotlinName}After = ${p.kotlinName}Layout.readNative(${p.byReferenceAddressLocal})\n")
+            for (stmt in spec.copyBack) append("        $stmt\n")
+        }
+        append("        return ${byValueResult.ownedReadExpr}\n")
+        append("    } finally {\n")
+        append("        if ($slot != 0L) kmDealloc($slot, kmRetSize, kmRetAlign)\n")
         for (p in byRef.asReversed()) {
             val n = p.kotlinName
             append("        if (${p.byReferenceAddressLocal} != 0L) kmDealloc(${p.byReferenceAddressLocal}, ${n}Size, ${n}Align)\n")
@@ -528,34 +621,17 @@ internal fun renderActualFunctionDecl(
     isVariadic: Boolean,
     rawCall: String,
     bodyExpr: String,
-    addonAvailabilityGuard: String? = null,
     declarationModifier: String = "actual ",
 ): String {
     val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
     val retSuffix = if (returnBridgeKind == CAbiBridgeKind.VOID) "" else ": $kotlinReturnType"
     val signature = "$visibilityPrefix${declarationModifier}fun $kotlinName($paramsSig)"
-    if (addonAvailabilityGuard != null) {
-        val addonCallBlock =
-            "    if ($addonAvailabilityGuard) {\n" +
-                "        $rawCall\n" +
-                "    } else {\n" +
-                "        throw UnsupportedOperationException(\"Native FFI addon is not available\")\n" +
-                "    }"
-        return when {
-            returnBridgeKind == CAbiBridgeKind.VOID ->
-                "$signature {\n$addonCallBlock\n}"
-            returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
-                "$signature: Nothing {\n$addonCallBlock\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
-            else ->
-                "$signature$retSuffix =\n" +
-                    "    if ($addonAvailabilityGuard) $bodyExpr else throw UnsupportedOperationException(\"Native FFI addon is not available\")"
-        }
-    }
     return when {
         returnBridgeKind == CAbiBridgeKind.VOID ->
             "$signature {\n    $bodyExpr\n}"
-        returnBridgeKind == CAbiBridgeKind.NEVER ->
-            "$signature: Nothing {\n    $rawCall\n    error(\"Unreachable noreturn C function $kotlinName\")\n}"
+        // Rust traps if a function declared never to return does; so does the port.
+        returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
+            "$signature: Nothing {\n    $rawCall\n    kmAbort()\n}"
         else ->
             "$signature$retSuffix =\n    $bodyExpr"
     }
@@ -650,6 +726,19 @@ internal class FfiInteropCollector(
     internal val inlineFunctions = mutableListOf<InlineCFunctionSpec>()
     internal val reprCStructs = mutableListOf<ReprCStructCCompanionSpec>()
     private val recordedReprCStructNames = linkedSetOf<String>()
+
+    /** The C declarations of the structs and unions that cross by value, each after the ones its members name. */
+    internal val cAggregateTypedefs = linkedMapOf<String, String>()
+
+    internal fun recordCAggregateTypedef(
+        cTypeName: String,
+        declaration: String,
+    ) {
+        cAggregateTypedefs.getOrPut(cTypeName) { declaration }
+    }
+
+    internal fun renderCAggregateTypedefs(): String =
+        cAggregateTypedefs.values.joinToString("") { "$it\n" }
 
     internal fun recordReprCStruct(
         layout: ComputedStructLayout,
@@ -1062,8 +1151,41 @@ internal class FfiInteropCollector(
         isSystemAbi: Boolean = false,
         kotlinTypeParams: List<String> = emptyList(),
         layoutParams: List<String> = emptyList(),
+        byValueResult: ByValueResultSpec? = null,
     ) {
         val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
+        if (byValueResult != null) {
+            // The wrapper returns nothing: it is given the address the result is stored at, after the others.
+            val slot =
+                InteropParamSpec(
+                    kotlinName = RESULT_SLOT_ADDRESS_LOCAL,
+                    cName = RESULT_SLOT_C_PARAM,
+                    kotlinType = "Long",
+                    bridgeKind = CAbiBridgeKind.OPAQUE_PTR,
+                    isResultSlot = true,
+                )
+            foreignFunctions +=
+                ForeignFnInteropSpec(
+                    visibilityPrefix = visibilityPrefix,
+                    kotlinName = kotlinName,
+                    cSymbolName = linkName,
+                    wrapperSymbolName = allocateUniqueWrapperSymbol(kotlinName),
+                    params = params.mapIndexed { idx, p -> p.copy(cName = sanitizeCParamIdentifier(p.cName, idx)) } + slot,
+                    kotlinReturnType = "Unit",
+                    cReturnType = cHeaderTypeForBridge(CAbiBridgeKind.VOID),
+                    returnBridgeKind = CAbiBridgeKind.VOID,
+                    isVariadic = isVariadic,
+                    returnDefaultExpr = "",
+                    dllName = dllName,
+                    linkLibrary = linkLibrary,
+                    linkKind = linkKind,
+                    isSystemAbi = isSystemAbi,
+                    kotlinTypeParams = kotlinTypeParams,
+                    layoutParams = layoutParams,
+                    byValueResult = byValueResult,
+                )
+            return
+        }
         val retBridge = classifyReturnAbiBridge(returnSynType, kotlinReturnType)
         foreignFunctions +=
             ForeignFnInteropSpec(
@@ -1095,16 +1217,21 @@ internal class FfiInteropCollector(
         kotlinType: String,
         isMutable: Boolean,
         defaultExpr: String,
+        valueLayoutExpr: String? = null,
+        valueLayoutImports: List<String> = emptyList(),
     ) {
         val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
         val rawBridge = classifyReturnAbiBridge(synType, kotlinType)
-        // Rust reaches an atomic static by its address and stores through it; so does the Kotlin side.
-        val addressOfType =
+        // Rust reaches an atomic static by its address and stores through it; so does the Kotlin side. A static
+        // of struct type is read and written at that address through its layout.
+        val atomicLayout =
             kotlinType
                 .trim()
                 .takeIf { !isMutable && it.substringAfterLast('.') in CORE_ATOMIC_TYPES && it.substringAfterLast('.') !in localDeclaredTypeNames }
+                ?.let { "$it.TYPE_LAYOUT" }
+        val addressLayoutExpr = atomicLayout ?: valueLayoutExpr.takeIf { rawBridge == CAbiBridgeKind.BY_VALUE_OBJECT }
         val bridgeKind =
-            if (addressOfType != null ||
+            if (addressLayoutExpr != null ||
                 (
                     (rawBridge == CAbiBridgeKind.CONST_CSTR || rawBridge == CAbiBridgeKind.MUT_CSTR) &&
                         kotlinType != "String?" && kotlinType != "String"
@@ -1125,7 +1252,8 @@ internal class FfiInteropCollector(
                 bridgeKind = bridgeKind,
                 isMutable = isMutable,
                 defaultExpr = defaultExpr,
-                addressOfType = addressOfType,
+                addressLayoutExpr = addressLayoutExpr,
+                addressLayoutImports = if (atomicLayout == null && addressLayoutExpr != null) valueLayoutImports else emptyList(),
             )
     }
 
@@ -1611,26 +1739,6 @@ internal class FfiInteropCollector(
                 existing == "kotlinx.cinterop.ExperimentalForeignApi" ||
                 extractImportLocalName(existing) in rawIdents
         }
-    }
-
-    internal fun renderUnsupportedActualFunction(
-        visibilityPrefix: String,
-        kotlinName: String,
-        params: List<InteropParamSpec>,
-        kotlinReturnType: String,
-        returnBridgeKind: CAbiBridgeKind,
-        isVariadic: Boolean = false,
-        message: String = "Native FFI is not available on WasmWasi",
-    ): String {
-        val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
-        val signature = "$visibilityPrefix${kotlinImplementationModifier}fun $kotlinName($paramsSig)"
-        if (returnBridgeKind == CAbiBridgeKind.VOID) {
-            return "$signature {\n" +
-                "    throw UnsupportedOperationException(\"$message\")\n" +
-                "}"
-        }
-        return "$signature: $kotlinReturnType =\n" +
-            "    throw UnsupportedOperationException(\"$message\")"
     }
 
     internal fun wrapLongAddressForPointerReturn(

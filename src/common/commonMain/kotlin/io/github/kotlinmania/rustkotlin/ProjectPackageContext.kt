@@ -460,8 +460,32 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         for (dir in ancestorDirs) {
             addMacroSourceFile(childNamed(dir, "mod.rs"), visitedPaths, entries)
             addMacroSourceFile(childNamed(dir, "macros.rs"), visitedPaths, entries)
+            addModuleFileBesideDirectory(dir, visitedPaths, entries)
         }
         return entries
+    }
+
+    /**
+     * A module written as `gcm.rs` beside the directory `gcm/` declares that directory's modules. Its own macros,
+     * and those of the modules it declares with `#[macro_use]`, are in scope in the files of the directory.
+     */
+    private fun addModuleFileBesideDirectory(
+        dir: Node,
+        visitedPaths: MutableSet<String>,
+        entries: MutableList<Pair<String, String>>,
+    ) {
+        val parent = parentOf(dir) ?: return
+        val moduleFile = childNamed(parent, "${nameOf(dir)}.rs")?.takeIf(::isRegularFile) ?: return
+        val resolvedFile = canonicalize(moduleFile)
+        val resolvedKey = pathKey(resolvedFile)
+        if (!visitedPaths.add(resolvedKey)) return
+        val text = readText(resolvedFile)
+        if (text.contains("macro_rules") || text.contains("macro ")) {
+            entries.add(resolvedKey to text)
+        }
+        if (text.contains("macro_use")) {
+            addMacroUseModuleSources(text, dir, visitedPaths, entries)
+        }
     }
 
     /**
