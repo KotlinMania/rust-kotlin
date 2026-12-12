@@ -982,7 +982,9 @@ public object StructLayoutComputer {
         val previousTypeParams = emitter.activeTypeParamNames
         emitter.activeTypeParamNames = previousTypeParams + emitter.collectGenericTypeParamNames(item.generics)
         try {
-            for ((idx, field) in item.fields.named.toList().withIndex()) {
+            for ((idx, field) in item.fields.named
+                .toList()
+                .withIndex()) {
                 if (isDocOnlyCfgAttribute(field.attrs)) continue
                 val name = rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
                 if (!seenNames.add(name)) continue

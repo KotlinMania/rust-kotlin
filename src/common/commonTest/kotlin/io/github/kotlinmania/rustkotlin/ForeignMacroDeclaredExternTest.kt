@@ -15,53 +15,53 @@ class ForeignMacroDeclaredExternTest {
 
     private val sources: Map<String, String> =
         mapOf(
-                    "$sourceRoot/lib.rs" to "mod gcm;\n",
-                    "$sourceRoot/gcm.rs" to "#[macro_use]\nmod ffi;\n\nmod clmul;\n",
-                    "$sourceRoot/gcm/ffi.rs" to
-                        """
-                        macro_rules! htable_new {
-                            ( ${'$'}name:ident, ${'$'}value:expr ${'$'}(,)? ) => {{
-                                use crate::gcm::ffi::HTable;
-                                extern "C" {
-                                    fn ${'$'}name(HTable: &mut HTable, h: &[u64; 2]);
-                                }
-                                HTable::new(${'$'}name, ${'$'}value)
-                            }};
+            "$sourceRoot/lib.rs" to "mod gcm;\n",
+            "$sourceRoot/gcm.rs" to "#[macro_use]\nmod ffi;\n\nmod clmul;\n",
+            "$sourceRoot/gcm/ffi.rs" to
+                """
+                macro_rules! htable_new {
+                    ( ${'$'}name:ident, ${'$'}value:expr ${'$'}(,)? ) => {{
+                        use crate::gcm::ffi::HTable;
+                        extern "C" {
+                            fn ${'$'}name(HTable: &mut HTable, h: &[u64; 2]);
                         }
+                        HTable::new(${'$'}name, ${'$'}value)
+                    }};
+                }
 
-                        #[repr(C)]
-                        pub struct HTable {
-                            table: [u64; 32],
-                        }
+                #[repr(C)]
+                pub struct HTable {
+                    table: [u64; 32],
+                }
 
-                        impl HTable {
-                            pub(super) unsafe fn new(
-                                init: unsafe extern "C" fn(HTable: &mut HTable, &[u64; 2]),
-                                value: [u64; 2],
-                            ) -> Self {
-                                let mut r = Self { table: [0; 32] };
-                                unsafe { init(&mut r, &value) };
-                                r
-                            }
-                        }
-                        """.trimIndent(),
-                    "$sourceRoot/gcm/clmul.rs" to
-                        """
-                        use super::ffi::HTable;
+                impl HTable {
+                    pub(super) unsafe fn new(
+                        init: unsafe extern "C" fn(HTable: &mut HTable, &[u64; 2]),
+                        value: [u64; 2],
+                    ) -> Self {
+                        let mut r = Self { table: [0; 32] };
+                        unsafe { init(&mut r, &value) };
+                        r
+                    }
+                }
+                """.trimIndent(),
+            "$sourceRoot/gcm/clmul.rs" to
+                """
+                use super::ffi::HTable;
 
-                        pub struct Key {
-                            h_table: HTable,
-                        }
+                pub struct Key {
+                    h_table: HTable,
+                }
 
-                        impl Key {
-                            pub fn new(value: [u64; 2]) -> Self {
-                                Self {
-                                    h_table: unsafe { htable_new!(gcm_init_clmul, value) },
-                                }
-                            }
+                impl Key {
+                    pub fn new(value: [u64; 2]) -> Self {
+                        Self {
+                            h_table: unsafe { htable_new!(gcm_init_clmul, value) },
                         }
-                        """.trimIndent(),
-                )
+                    }
+                }
+                """.trimIndent(),
+        )
 
     /** The crate's files as a tree, so that the macros in scope for a file are found the way they are on disk. */
     private class MapNavigator(

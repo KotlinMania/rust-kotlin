@@ -1170,24 +1170,24 @@ class SingleFileTranslationFfiAndAbiTest {
         assertTrue("ffi.HookCbFn" in meta.fnPtrInvokeTemplates)
 
         val ffiHeaderContext =
-                    FileHeaderContext(
-                        packageName = "io.github.kotlinmania.demo.ffi",
-                        projectGroup = "io.github.kotlinmania",
-                        projectNamespace = "io.github.kotlinmania.demo",
-                        portLintDirective = "none",
-                        rawAbiMode = true,
-                        finalClasses = true,
-                        crateTypeAliasDefaults = meta.typeAliasDefaults,
-                        crateOptionFnTypes = meta.optionFnTypes,
-                        crateNumericTypeKinds = meta.numericTypeKinds,
-                        crateStructFieldTypes = meta.structFieldTypes,
-                        crateSymbolSubpackages = meta.symbolSubpackages,
-                        crateSubpackageRawLeafNames = meta.subpackageRawLeafNames,
-                        crateValueParamPackTemplates = meta.valueParamPackTemplates,
-                        crateValueReturnUnpackTemplates = meta.valueReturnUnpackTemplates,
-                        crateFnPtrInvokeTemplates = meta.fnPtrInvokeTemplates,
-                        crateFnParamNumericKinds = meta.fnParamNumericKinds,
-                    )
+            FileHeaderContext(
+                packageName = "io.github.kotlinmania.demo.ffi",
+                projectGroup = "io.github.kotlinmania",
+                projectNamespace = "io.github.kotlinmania.demo",
+                portLintDirective = "none",
+                rawAbiMode = true,
+                finalClasses = true,
+                crateTypeAliasDefaults = meta.typeAliasDefaults,
+                crateOptionFnTypes = meta.optionFnTypes,
+                crateNumericTypeKinds = meta.numericTypeKinds,
+                crateStructFieldTypes = meta.structFieldTypes,
+                crateSymbolSubpackages = meta.symbolSubpackages,
+                crateSubpackageRawLeafNames = meta.subpackageRawLeafNames,
+                crateValueParamPackTemplates = meta.valueParamPackTemplates,
+                crateValueReturnUnpackTemplates = meta.valueReturnUnpackTemplates,
+                crateFnPtrInvokeTemplates = meta.fnPtrInvokeTemplates,
+                crateFnParamNumericKinds = meta.fnParamNumericKinds,
+            )
         // In raw ABI mode a struct or union has no layout to be passed or returned through, so a function that
         // takes one by value is not bound: its file is refused, and no body is written that stands in for the call.
         val refusal =
@@ -1200,7 +1200,12 @@ class SingleFileTranslationFfiAndAbiTest {
 
         val chunks =
             translateModuleRootIntoFocusedChunks(
-                source = sources[1].second.lines().filterNot { "fn DispatchPair(" in it }.joinToString("\n"),
+                source =
+                    sources[1]
+                        .second
+                        .lines()
+                        .filterNot { "fn DispatchPair(" in it }
+                        .joinToString("\n"),
                 modulePascalName = "Ffi",
                 headerContext = ffiHeaderContext,
             )

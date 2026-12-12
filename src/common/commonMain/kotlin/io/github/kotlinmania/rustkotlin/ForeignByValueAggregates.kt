@@ -277,7 +277,10 @@ private fun KotlinJ2KEmitter.cUnionTypeOf(
     if (ktName in visiting) return null
     val substitutions = substitutionsFor(decl.generics, typeArgs) ?: return null
     val repr = StructLayoutComputer.parseStructRepr(decl.attrs)
-    val members = decl.fields.named.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) || isZeroSizedMarker(it.ty) }
+    val members =
+        decl.fields.named
+            .toList()
+            .filterNot { isDocOnlyCfgAttribute(it.attrs) || isZeroSizedMarker(it.ty) }
     if (members.isEmpty()) return null
     val memberDecls = members.mapIndexed { idx, field -> cMemberDeclOf(field.ty, "m$idx", substitutions, visiting + ktName) ?: return null }
     val suffix = substitutedSuffix(decl.generics, substitutions, visiting + ktName) ?: return null

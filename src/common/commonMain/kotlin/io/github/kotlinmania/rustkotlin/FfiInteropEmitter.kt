@@ -123,8 +123,17 @@ internal data class TransparentNewtypeAbiSpec(
 /** core's atomics that hold one scalar: each is a view of the address it is given, with a `TYPE_LAYOUT` that makes one. */
 internal val CORE_ATOMIC_TYPES: Set<String> =
     setOf(
-        "AtomicBool", "AtomicI8", "AtomicU8", "AtomicI16", "AtomicU16", "AtomicI32", "AtomicU32",
-        "AtomicI64", "AtomicU64", "AtomicIsize", "AtomicUsize",
+        "AtomicBool",
+        "AtomicI8",
+        "AtomicU8",
+        "AtomicI16",
+        "AtomicU16",
+        "AtomicI32",
+        "AtomicU32",
+        "AtomicI64",
+        "AtomicU64",
+        "AtomicIsize",
+        "AtomicUsize",
     )
 
 /** Splits the text between a type's angle brackets at the commas that are not inside a nested pair. */
