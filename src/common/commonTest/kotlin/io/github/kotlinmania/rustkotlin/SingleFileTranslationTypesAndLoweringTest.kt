@@ -1940,4 +1940,47 @@ class SingleFileTranslationTypesAndLoweringTest {
         assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.write")) { "Unexpected unused mutptr.write:\n$kt" }
         assert(!kt.contains("gnu.sifields")) { "Unexpected unused gnu.sifields:\n$kt" }
     }
+
+    @Test
+    fun wave9FromRefCastOmitsUnusedMutPtrCast() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct siginfo_t {
+                pub si_signo: i32,
+            }
+
+            #[repr(C)]
+            struct siginfo_sigfault {
+                si_signo: i32,
+                si_addr: *mut i8,
+            }
+
+            extern "C" {
+                pub fn f(p: *mut u8);
+            }
+
+            impl siginfo_t {
+                pub unsafe fn si_addr(&self) -> *mut i8 {
+                    (*core::ptr::from_ref(self).cast::<siginfo_sigfault>()).si_addr
+                }
+            }
+            """.trimIndent()
+
+        val kt =
+            renderSingleKotlinFile(
+                rs,
+                FileHeaderContext(
+                    portLintSourcePath = "uclibc/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.uclibc",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ),
+            ).text
+
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.constptr.cast")
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.cast")) { "Unexpected unused mutptr.cast:\n$kt" }
+    }
 }

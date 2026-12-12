@@ -1898,14 +1898,29 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
         val nonUnitArgs = ctx.nonUnitArgs
         val recvRawPtrRenderedTy = emitter.inferExprRenderedType(expr.receiver, ctx.selfTypeName)
         val recvRawPtrHead = recvRawPtrRenderedTy?.headKotlinTypePath()?.substringAfterLast('.')
+        val inferredCastHelperHead =
+            when {
+                recvRawPtrHead == "MutPtr" || recvRawPtrHead == "ConstPtr" -> null
+                ctx.recvAtom.startsWith("constPtrFromRustCast(") -> "ConstPtr"
+                ctx.recvAtom.startsWith("mutPtrFromRustCast(") -> "MutPtr"
+                else -> null
+            }
+        val effectiveRecvRawPtrHead = recvRawPtrHead ?: inferredCastHelperHead
         val sourcePointee =
             rawPointerPointeeType(recvRawPtrRenderedTy)
-                ?: if (rawMethod in setOf("cast", "cast_mut", "cast_const") && (recvRawPtrHead == "MutPtr" || recvRawPtrHead == "ConstPtr")) {
+                ?: if (rawMethod in setOf("cast", "cast_mut", "cast_const") &&
+                    (effectiveRecvRawPtrHead == "MutPtr" || effectiveRecvRawPtrHead == "ConstPtr")
+                ) {
                     "*"
                 } else {
                     return null
                 }
-        val isMutPtr = isMutRawPointerRenderedType(recvRawPtrRenderedTy)
+        val isMutPtr =
+            if (inferredCastHelperHead != null) {
+                inferredCastHelperHead == "MutPtr"
+            } else {
+                isMutRawPointerRenderedType(recvRawPtrRenderedTy)
+            }
         val ptrSubpkg = if (isMutPtr) "mutptr" else "constptr"
         val ptrMemberPkg = "${ctx.coreNs}.ptr.$ptrSubpkg"
         val currentPkg = emitter.headerContext.packageName
