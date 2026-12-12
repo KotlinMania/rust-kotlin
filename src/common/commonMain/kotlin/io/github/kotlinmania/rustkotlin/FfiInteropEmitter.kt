@@ -69,6 +69,8 @@ private fun ffiPlatformForSourceRoot(root: String): FfiKotlinPlatform? =
         root.startsWith("src/jvm/") -> FfiKotlinPlatform.Jvm
         root.startsWith("src/android/jvm/") -> FfiKotlinPlatform.AndroidJvm
         root.startsWith("src/native/") || root.startsWith("src/apple/") || root.startsWith("src/android/native/") -> FfiKotlinPlatform.Native
+        // The aarch64 and x86_64 source sets sit under nativeMain and only native targets compile them.
+        root.startsWith("src/targets/aarch64/") || root.startsWith("src/targets/x86_64/") -> FfiKotlinPlatform.Native
         root == "src/js/wasm/wasmWasiMain" || root == "src/js/wasm/wasmWasiTest" -> FfiKotlinPlatform.WasmWasi
         else -> null
     }
@@ -1358,46 +1360,6 @@ internal class FfiInteropCollector(
             existing.endsWith(".*") ||
                 existing == "kotlinx.cinterop.ExperimentalForeignApi" ||
                 extractImportLocalName(existing) in rawIdents
-        }
-    }
-
-    internal fun renderStaticActualProperty(st: ForeignStaticInteropSpec): String =
-        if (st.isMutable) {
-            val backingName = "ffiStatic${toPascalCaseIdentifierPart(st.kotlinName)}"
-            "private var $backingName: ${st.kotlinType} = ${st.defaultExpr}\n" +
-                "${st.visibilityPrefix}actual var ${st.kotlinName}: ${st.kotlinType}\n" +
-                "    get() = $backingName\n" +
-                "    set(value) {\n" +
-                "        $backingName = value\n" +
-                "    }"
-        } else {
-            "${st.visibilityPrefix}actual val ${st.kotlinName}: ${st.kotlinType}\n" +
-                "    get() = ${st.defaultExpr}"
-        }
-
-    internal fun renderFallbackActualFunction(
-        visibilityPrefix: String,
-        kotlinName: String,
-        params: List<InteropParamSpec>,
-        kotlinReturnType: String,
-        returnBridgeKind: CAbiBridgeKind,
-        returnDefaultExpr: String,
-        isVariadic: Boolean = false,
-    ): String {
-        val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
-        val retSuffix = if (returnBridgeKind == CAbiBridgeKind.VOID) "" else ": $kotlinReturnType"
-        return when {
-            returnBridgeKind == CAbiBridgeKind.VOID ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig) {\n}"
-            returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig): Nothing =\n" +
-                    "    error(\"Unreachable noreturn C function $kotlinName\")"
-            returnBridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
-                    "    throw UnsupportedOperationException(\"Unsupported C ABI aggregate bridge for $kotlinName\")"
-            else ->
-                "${visibilityPrefix}actual fun $kotlinName($paramsSig)$retSuffix =\n" +
-                    "    $returnDefaultExpr"
         }
     }
 

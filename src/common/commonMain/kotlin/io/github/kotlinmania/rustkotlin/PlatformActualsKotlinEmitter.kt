@@ -54,45 +54,34 @@ internal abstract class PlatformActualsKotlinEmitter(
 
     protected abstract fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String
 
-    protected open fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String =
-        if (collector.emitsExpectDeclarations) {
-            collector.renderStaticActualProperty(st)
-        } else {
-            val unsupported = "throw UnsupportedOperationException(\"Unsupported C ABI static bridge for ${st.kotlinName}\")"
-            renderStaticPropertyDecl(st, unsupported, unsupported)
-        }
+    // A static the C wrapper cannot carry has no value on this side: reading or writing it fails, so no
+    // caller goes on with a value that C never produced.
+    protected open fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String {
+        val unsupported = "throw UnsupportedOperationException(\"Unsupported C ABI static bridge for ${st.kotlinName}\")"
+        return renderStaticPropertyDecl(st, unsupported, unsupported)
+    }
 
     protected open fun onBeforeDedupBridgeableCallable(entry: CallableInteropEntry) = Unit
 
     protected abstract fun renderBridgeableCallable(entry: CallableInteropEntry): String
 
+    // A C function the wrapper cannot carry is never called, so its Kotlin side fails: it does not return
+    // as if C had run, with nothing done or with a value C never produced.
     protected open fun renderUnbridgeableCallable(entry: CallableInteropEntry): String =
-        if (unbridgeableThrowsAddonError || !collector.emitsExpectDeclarations) {
-            collector.renderUnsupportedActualFunction(
-                visibilityPrefix = entry.visibilityPrefix,
-                kotlinName = entry.kotlinName,
-                params = entry.params,
-                kotlinReturnType = entry.kotlinReturnType,
-                returnBridgeKind = entry.returnBridgeKind,
-                isVariadic = entry.isVariadicFallback,
-                message =
-                    if (unbridgeableThrowsAddonError) {
-                        "Native FFI addon is not available"
-                    } else {
-                        "Unsupported C ABI bridge for ${entry.kotlinName}"
-                    },
-            )
-        } else {
-            collector.renderFallbackActualFunction(
-                visibilityPrefix = entry.visibilityPrefix,
-                kotlinName = entry.kotlinName,
-                params = entry.params,
-                kotlinReturnType = entry.kotlinReturnType,
-                returnBridgeKind = entry.returnBridgeKind,
-                returnDefaultExpr = entry.returnDefaultExpr,
-                isVariadic = entry.isVariadicFallback,
-            )
-        }
+        collector.renderUnsupportedActualFunction(
+            visibilityPrefix = entry.visibilityPrefix,
+            kotlinName = entry.kotlinName,
+            params = entry.params,
+            kotlinReturnType = entry.kotlinReturnType,
+            returnBridgeKind = entry.returnBridgeKind,
+            isVariadic = entry.isVariadicFallback,
+            message =
+                if (unbridgeableThrowsAddonError) {
+                    "Native FFI addon is not available"
+                } else {
+                    "Unsupported C ABI bridge for ${entry.kotlinName}"
+                },
+        )
 
     protected open fun prependPreambleBlocks(blocks: MutableList<String>) = Unit
 
