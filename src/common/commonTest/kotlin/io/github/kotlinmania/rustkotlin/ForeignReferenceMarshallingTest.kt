@@ -249,4 +249,42 @@ class ForeignReferenceMarshallingTest {
         // A generic struct has no layout of its own to copy through.
         assertContains(function(jvm, "hwTable"), "throw UnsupportedOperationException(")
     }
+
+    @Test
+    fun aTransparentNewtypeOverAnArrayOfAnAliasedWordIsCopiedAsThatArray() {
+        // ring 0.17.14: `N0([Limb; 2])`, where `Limb` is an alias that ends at `u64`, taken by `&N0`.
+        val sourceRoot = "/crate/src"
+        val output =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
+                sources =
+                    mapOf(
+                        "$sourceRoot/lib.rs" to "mod limb;\nmod n0;\nmod mont;\n",
+                        "$sourceRoot/limb.rs" to "type CompilerWord = u64;\npub type Limb = CompilerWord;\n",
+                        "$sourceRoot/n0.rs" to
+                            """
+                            use crate::limb::Limb;
+
+                            #[repr(transparent)]
+                            pub struct N0([Limb; 2]);
+                            """.trimIndent(),
+                        "$sourceRoot/mont.rs" to
+                            """
+                            use crate::{limb::Limb, n0::N0};
+
+                            extern "C" {
+                                fn bn_mul_mont(r: *mut Limb, a: *const Limb, n0: &N0, num: usize);
+                            }
+                            """.trimIndent(),
+                    ),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        assertContains(output.entries.single { it.key.endsWith("/mont/Mont.kt") }.value, "expect fun bnMulMont(r: MutPtr, a: ConstPtr, n0: N0, num: ULong)")
+        val body = function(output.entries.single { it.key.endsWith("MontJvmActuals.kt") }.value, "bnMulMont")
+        assertContains(body, "val n0Value = n0.value")
+        assertContains(body, "val n0Layout = PrimitiveArrayLayouts.uLongArray(n0Value.size)")
+        assertContains(body, "MontJniBridge.sampleMontBnMulMont(r.rawAddress, a.rawAddress, n0Addr, num.toLong())")
+        assertFalse("n0After" in body, body)
+    }
 }

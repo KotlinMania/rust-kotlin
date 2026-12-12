@@ -1259,7 +1259,8 @@ private class CrateAbiSessionScanner(
     private fun primitiveArrayTypeOfField(fieldType: RustTypeSliceInspector, subpkg: String): String? {
         val direct =
             if (fieldType.size == 1 && fieldType.groupAt(0, Delimiter.Bracket) != null) {
-                fieldType.mapFieldTypeQuick(rawAbiMode)
+                // The element may be an alias of a primitive, as ring's `[Limb; 2]` is.
+                fieldType.mapFieldTypeQuick(rawAbiMode, numericKinds = numericKinds, subpkg = subpkg)
             } else {
                 null
             }
