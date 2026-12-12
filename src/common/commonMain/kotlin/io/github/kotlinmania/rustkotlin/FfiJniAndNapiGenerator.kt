@@ -281,7 +281,11 @@ private class JniHostSourceEmitter(
         val jniRet = jniCTypeForReturn(st.bridgeKind)
         val sb = beginJniFunction(jniRet, st.getterWrapperSymbolName)
         val cRet = appendStaticSymbolPtrLookup(sb, st)
-        sb.append("    $cRet km_res = (km_sym_ptr != NULL) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")
+        if (st.addressOfType != null) {
+            sb.append("    $cRet km_res = km_sym_ptr;\n")
+        } else {
+            sb.append("    $cRet km_res = (km_sym_ptr != NULL) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")
+        }
         sb.append("    return ${jniReturnCastExpr(st.bridgeKind, jniRet)};\n}\n")
         return sb.toString()
     }
@@ -375,7 +379,6 @@ private class JsActualsEmitter(
     private var usesAddon = false
 
     override val fileOptIns: List<String> = listOf("ExperimentalUnsignedTypes::class")
-    override val unbridgeableThrowsAddonError: Boolean = true
     override val stringifyVariadicArgs: Boolean = true
     override val addonAvailabilityGuard: String = "$addonPropName != null"
 
@@ -508,7 +511,11 @@ private class NapiCppHostSourceEmitter(
     override fun renderStaticGetter(st: ForeignStaticInteropSpec): String {
         val sb = beginNapiFunction(st.getterWrapperSymbolName)
         val cRet = appendStaticSymbolPtrLookup(sb, st)
-        sb.append("    $cRet km_res = (km_sym_ptr != nullptr) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")
+        if (st.addressOfType != null) {
+            sb.append("    $cRet km_res = km_sym_ptr;\n")
+        } else {
+            sb.append("    $cRet km_res = (km_sym_ptr != nullptr) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")
+        }
         sb.append(renderNapiReturnStatement(st.bridgeKind)).append("}\n")
         return sb.toString()
     }

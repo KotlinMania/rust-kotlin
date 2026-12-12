@@ -169,6 +169,10 @@ private class CWrapperHostSourceEmitter(
         val cType = cHeaderTypeForBridge(st.bridgeKind)
         sb.append("$cType ${st.getterSymbolName}(void) {\n")
         appendStaticSymbolPtrLookup(sb, st)
+        if (st.addressOfType != null) {
+            sb.append("    return km_sym_ptr;\n}\n")
+            return sb.toString()
+        }
         sb.append("    if (km_sym_ptr != NULL) {\n        return *km_sym_ptr;\n    }\n")
         sb.append("    return ${cDefaultFailureLiteral(st.bridgeKind)};\n}\n")
         return sb.toString()
@@ -506,7 +510,6 @@ private class WasmJsActualsEmitter(
     private var usesAddon = false
 
     override val fileOptIns: List<String> = listOf("ExperimentalUnsignedTypes::class", "ExperimentalWasmJsInterop::class")
-    override val unbridgeableThrowsAddonError: Boolean = true
     override val stringifyVariadicArgs: Boolean = true
     override val addonAvailabilityGuard: String = availPropName
 

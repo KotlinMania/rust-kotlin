@@ -37,14 +37,14 @@ class ForeignItemBridgeHonestyTest {
         }
         """.trimIndent()
 
-    private val kotlinActualKinds =
+    /** The platforms whose bindings call the C wrapper; the Wasm host imports say what they lack in their own words. */
+    private val wrapperActualKinds =
         setOf(
             CompanionInteropKind.JvmKotlinActuals,
             CompanionInteropKind.AndroidKotlinActuals,
             CompanionInteropKind.NativeKotlinActuals,
             CompanionInteropKind.JsKotlinActuals,
             CompanionInteropKind.WasmJsKotlinActuals,
-            CompanionInteropKind.WasmWasiKotlinActuals,
         )
 
     /** The text of one `actual` declaration: from its line to the next blank line. */
@@ -56,15 +56,15 @@ class ForeignItemBridgeHonestyTest {
     }
 
     @Test
-    fun aFunctionTheWrapperCannotCarryFailsOnEveryPlatformInsteadOfReturningAsIfCHadRun() {
+    fun aFunctionTheWrapperCannotCarryFailsOnEveryPlatformAndSaysWhichFunction() {
         val rendered = renderSingleKotlinFile(byValue, header)
-        val actuals = rendered.companionFiles.filter { it.kind in kotlinActualKinds }
-        assertEquals(kotlinActualKinds, actuals.map { it.kind }.toSet(), "one actuals file per platform")
+        val actuals = rendered.companionFiles.filter { it.kind in wrapperActualKinds }
+        assertEquals(wrapperActualKinds, actuals.map { it.kind }.toSet(), "one actuals file per platform")
 
         for (file in actuals) {
             for (name in listOf("probeAbsorb", "probeCount", "probeMake")) {
                 val text = declaration(file.content, "actual fun $name(")
-                assertContains(text, "throw UnsupportedOperationException(", message = "${file.relativePath}: $name\n$text")
+                assertContains(text, "throw UnsupportedOperationException(\"Unsupported C ABI bridge for $name\")", message = "${file.relativePath}: $name\n$text")
             }
         }
     }
@@ -72,9 +72,7 @@ class ForeignItemBridgeHonestyTest {
     @Test
     fun aStaticTheWrapperCannotCarryFailsWhenReadInsteadOfYieldingAMadeUpValue() {
         val rendered = renderSingleKotlinFile(byValue, header)
-        val actuals = rendered.companionFiles.filter { it.kind in kotlinActualKinds }
-
-        for (file in actuals) {
+        for (file in rendered.companionFiles.filter { it.kind in wrapperActualKinds }) {
             val text = declaration(file.content, "actual val PROBE_STATE")
             assertContains(text, "throw UnsupportedOperationException(", message = "${file.relativePath}\n$text")
             assertFalse("Block()" in text, "${file.relativePath} builds no value of its own:\n$text")

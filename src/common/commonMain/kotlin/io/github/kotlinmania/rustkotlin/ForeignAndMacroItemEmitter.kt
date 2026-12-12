@@ -439,12 +439,37 @@ internal sealed class ForeignFnEmissionStrategy {
                     existingScopeNames = emitter.topLevelSignatureCounts.keys,
                 )
             val retSynTy = extractReturnSynType(ctx.foreign.sig.output)
+            // The hoisted function is declared outside the function that declares a local struct, so it cannot
+            // name the struct or its layout. It is generic in each such struct instead, and is given the layout.
+            val localStructs =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .map { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(it.ident.toString())) to "${it.localTypeLayoutName()}()" }
+                    .filter { (name, layoutCall) ->
+                        ctx.interopParams.any { p -> name in extractIdentifierTokens(p.kotlinType) && p.byReference?.layoutExpr?.contains(layoutCall) == true }
+                    }.distinctBy { it.first }
+            val layoutParamNames = localStructs.map { StructLayoutComputer.typeLayoutParamName(it.first) }
+            val layoutParams = localStructs.mapIndexed { idx, (name, _) -> "${layoutParamNames[idx]}: TypeLayout<$name>" }
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val hoistedParams =
+                if (localStructs.isEmpty()) {
+                    ctx.interopParams
+                } else {
+                    ctx.interopParams.map { p ->
+                        val marshal = p.byReference ?: return@map p
+                        var layoutExpr = marshal.layoutExpr
+                        for ((idx, local) in localStructs.withIndex()) layoutExpr = layoutExpr.replace(local.second, layoutParamNames[idx])
+                        p.copy(byReference = marshal.copy(layoutExpr = layoutExpr, imports = marshal.imports + "$coreNs.mem.TypeLayout"))
+                    }
+                }
             collector.recordForeignFunction(
                 visibilityPrefix = "internal ",
                 kotlinName = hoistedName,
                 rawRustName = ctx.rawFnName,
                 attrs = ctx.attrs,
-                params = ctx.interopParams,
+                params = hoistedParams,
+                kotlinTypeParams = localStructs.map { it.first },
+                layoutParams = layoutParams,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
@@ -455,16 +480,23 @@ internal sealed class ForeignFnEmissionStrategy {
                 isSystemAbi = ctx.isSystemAbi,
             )
             if (collector.emitsExpectDeclarations) {
+                val typeParamsPart = if (localStructs.isEmpty()) "" else "<${localStructs.joinToString(", ") { it.first }}> "
+                val paramsText = ctx.interopParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
                 val hoistedSig =
                     ctx.sig
-                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $hoistedName(")
+                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $typeParamsPart$hoistedName(")
                         .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
+                        .let { sig ->
+                            if (layoutParams.isEmpty()) sig else sig.replaceFirst("($paramsText", "($paramsText, ${layoutParams.joinToString(", ")}")
+                        }
+                if (layoutParams.isNotEmpty()) CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.TypeLayout")
                 collector.recordHoistedExpectDeclaration("internal $hoistedSig")
             }
             val wrapperSig = ctx.sig.replaceFirst("expect fun ", "fun ")
             val callArgs =
                 buildList {
                     for (p in ctx.interopParams) add(p.kotlinName)
+                    for (local in localStructs) add(local.second)
                     if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
                 }.joinToString(", ")
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$wrapperSig = $hoistedName($callArgs)"

@@ -15,6 +15,8 @@ internal data class CallableInteropEntry(
     val isVariadicCall: Boolean,
     val isVariadicFallback: Boolean,
     val isBridgeable: Boolean,
+    val kotlinTypeParams: List<String> = emptyList(),
+    val layoutParams: List<String> = emptyList(),
 )
 
 /**
@@ -34,8 +36,6 @@ internal abstract class PlatformActualsKotlinEmitter(
     protected abstract val fileOptIns: List<String>
 
     protected open val leadingComment: String? = null
-
-    protected open val unbridgeableThrowsAddonError: Boolean = false
 
     protected open val stringifyVariadicArgs: Boolean = false
 
@@ -75,12 +75,7 @@ internal abstract class PlatformActualsKotlinEmitter(
             kotlinReturnType = entry.kotlinReturnType,
             returnBridgeKind = entry.returnBridgeKind,
             isVariadic = entry.isVariadicFallback,
-            message =
-                if (unbridgeableThrowsAddonError) {
-                    "Native FFI addon is not available"
-                } else {
-                    "Unsupported C ABI bridge for ${entry.kotlinName}"
-                },
+            message = "Unsupported C ABI bridge for ${entry.kotlinName}",
         )
 
     protected open fun prependPreambleBlocks(blocks: MutableList<String>) = Unit
@@ -144,6 +139,8 @@ internal abstract class PlatformActualsKotlinEmitter(
                         isVariadicCall = fn.isVariadic,
                         isVariadicFallback = fn.isVariadic,
                         isBridgeable = collector.isBridgeableInCWrapper(fn),
+                        kotlinTypeParams = fn.kotlinTypeParams,
+                        layoutParams = fn.layoutParams,
                     ),
                 )
             }
@@ -171,6 +168,12 @@ internal abstract class PlatformActualsKotlinEmitter(
         getterCallee: String,
         setterCallee: String? = null,
     ): String {
+        val addressOfType = st.addressOfType
+        if (addressOfType != null) {
+            val address = convertReturnExpr("$getterCallee()", "Long", CAbiBridgeKind.OPAQUE_PTR, "0L")
+            val linked = "($address).also { check(it != 0L) { \"The C symbol ${st.cSymbolName} is not linked\" } }"
+            return renderStaticPropertyDecl(st, "$addressOfType.TYPE_LAYOUT.readNative($linked)")
+        }
         val getBody = convertReturnExpr("$getterCallee()", st.kotlinType, st.bridgeKind, st.defaultExpr)
         val setCall =
             if (st.isMutable) {
@@ -247,6 +250,8 @@ internal abstract class PlatformActualsKotlinEmitter(
                 bodyExpr = bodyExpr,
                 addonAvailabilityGuard = addonAvailabilityGuard,
                 declarationModifier = collector.kotlinImplementationModifier,
+                kotlinTypeParams = entry.kotlinTypeParams,
+                layoutParams = entry.layoutParams,
             )
         }
         return renderActualFunctionDecl(

@@ -323,6 +323,13 @@ internal class KotlinJ2KEmitter(
         return if (headerContext.packageName == ownedString.substringBeforeLast('.')) ownedString.substringAfterLast('.') else baseKtName
     }
     internal val computedStructLayoutCache: MutableMap<String, ComputedStructLayout?> = linkedMapOf()
+
+    /**
+     * Set while the layout of a struct declared in another file of the crate is worked out: the scope that
+     * file's module names, and the structs it declares. A field's struct is then looked up among those, as
+     * the declaring file looks it up among its own.
+     */
+    internal var declaringFileLayoutScope: DeclaringFileLayoutScope? = null
     internal val requiredTypeLayoutParamsCache: MutableMap<String, List<Pair<String, String>>> = linkedMapOf()
     internal val inferExprRenderedTypeCache: MutableMap<InferExprCacheKey, String?> = hashMapOf()
     internal val activeSourceAssocLookupKeys: MutableSet<String> = hashSetOf()

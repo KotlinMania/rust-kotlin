@@ -27,14 +27,9 @@ class ForeignReferenceMarshallingTest {
             pub key: [u8; 16],
         }
 
-        pub struct Wrapped<T> {
-            pub inner: T,
-        }
-
         extern "C" {
             fn probe_update(state: &mut State, input: *const u8, len: usize) -> i32;
             fn probe_finish(state: &mut State, mac: &mut [u8; 16]);
-            fn probe_wrapped(value: &mut Wrapped<u8>);
         }
         """.trimIndent()
 
@@ -117,9 +112,22 @@ class ForeignReferenceMarshallingTest {
 
     @Test
     fun anObjectWithNoLayoutToCopyItThroughIsNotHandedToC() {
-        for (file in callingActuals) {
-            val body = function(file.content, "probeWrapped")
-            assertContains(body, "throw UnsupportedOperationException(", message = "${file.relativePath}\n$body")
+        // A struct that holds a `Vec` is not one value in memory with a layout C could read.
+        val unlaidOut =
+            """
+            pub struct Holder {
+                pub items: Vec<u8>,
+            }
+
+            extern "C" {
+                fn probe_holder(value: &mut Holder);
+            }
+            """.trimIndent()
+        val files = renderSingleKotlinFile(unlaidOut, header).companionFiles
+        for (kind in listOf(CompanionInteropKind.JvmKotlinActuals, CompanionInteropKind.NativeKotlinActuals, CompanionInteropKind.JsKotlinActuals)) {
+            val body = function(files.single { it.kind == kind }.content, "probeHolder")
+            assertContains(body, "throw UnsupportedOperationException(\"Unsupported C ABI bridge for probeHolder\")", message = body)
+            assertFalse("value.rawAddress" in body, body)
         }
     }
 
@@ -216,17 +224,13 @@ class ForeignReferenceMarshallingTest {
                                 pub words: [u32; 4],
                             }
 
-                            pub struct Table<T> {
-                                pub entries: T,
-                            }
                             """.trimIndent(),
                         "$sourceRoot/hw.rs" to
                             """
-                            use crate::ffi::{Key, Table};
+                            use crate::ffi::Key;
 
                             extern "C" {
                                 fn hw_expand(key: &Key, out: &mut Key);
-                                fn hw_table(table: &mut Table<u8>);
                             }
                             """.trimIndent(),
                     ),
@@ -246,8 +250,6 @@ class ForeignReferenceMarshallingTest {
         assertContains(expand, "out.words = outAfter.words")
         assertFalse("keyAfter" in expand, expand)
         assertContains(jvm, "import io.github.kotlinmania.sample.ffi.Key")
-        // A generic struct has no layout of its own to copy through.
-        assertContains(function(jvm, "hwTable"), "throw UnsupportedOperationException(")
     }
 
     @Test
