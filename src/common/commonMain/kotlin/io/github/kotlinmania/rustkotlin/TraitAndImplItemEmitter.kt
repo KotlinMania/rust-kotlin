@@ -891,7 +891,9 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
     localOuterIndent: String = indent,
 ): String {
     val prevObjectOwner = currentAttachedImplIsObjectOwner
+    val prevFinalClass = currentAttachedImplIsFinalClass
     currentAttachedImplIsObjectOwner = isObjectOwner
+    currentAttachedImplIsFinalClass = isFinalClass
     try {
         val instanceMembers = mutableListOf<String>()
         val companionMembers = mutableListOf<String>()
@@ -1051,6 +1053,7 @@ internal fun KotlinJ2KEmitter.renderAttachedImplMembers(
         return instanceMembers.filter { it.isNotBlank() }.joinToString("\n\n")
     } finally {
         currentAttachedImplIsObjectOwner = prevObjectOwner
+        currentAttachedImplIsFinalClass = prevFinalClass
     }
 }
 
@@ -1110,7 +1113,7 @@ private fun KotlinJ2KEmitter.appendOrderingCompareToBridgeIfEligible(
         implMatchesSelfOrderingTrait("PartialOrd", "partial_cmp") &&
             instanceSignatures.keys.any { it == "partialCmp($typeName)" || it == "partialCmp($ownerBaseName)" }
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || isFinalClass
+    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || currentAttachedImplIsFinalClass || isFinalClass
     val openMod = if (!useFinalAbiLayout && indent.isNotEmpty()) "open " else ""
     if ((hasSelfCmp || hasSelfPartialCmp) && reserveUniqueSignature(instanceSignatures, "compareTo($ownerBaseName)")) {
         val ordName = bindOrQualifyResolvedCrossSymbol("$coreNs.cmp.Ordering")
@@ -5362,7 +5365,7 @@ internal fun KotlinJ2KEmitter.renderImplItemFn(
             isPrivateInlineModTraitImpl -> "internal "
             else -> renderVisibility(item.vis)
         }
-    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses
+    val useFinalAbiLayout = headerContext.rawAbiMode || headerContext.finalClasses || currentAttachedImplIsFinalClass
     val openMod =
         if (!useFinalAbiLayout && !asTopLevelExtension && !isCompanionMember && !isLocalItem && !currentAttachedImplIsObjectOwner && indent.isNotEmpty()) {
             "open "

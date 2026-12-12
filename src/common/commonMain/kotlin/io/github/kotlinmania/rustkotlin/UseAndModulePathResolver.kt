@@ -287,7 +287,7 @@ internal fun KotlinJ2KEmitter.resolveBestSubpackageAmong(candidates: List<String
     return SubpackageAffinityScorer(cur).pickBest(candidates)
 }
 
-private class SubpackageAffinityScorer(
+internal class SubpackageAffinityScorer(
     private val cur: String,
 ) {
     private val curSegs: List<String> = if (cur.isEmpty()) emptyList() else cur.split('.')
@@ -490,12 +490,14 @@ internal fun KotlinJ2KEmitter.scopedAbiKeysForRenderedType(renderedType: String)
         } else if (importedPkg.startsWith("$nsPrefix.")) {
             addSubpkgAndAncestors(importedPkg.removePrefix("$nsPrefix."), clean)
         }
-    } else if (importedPkg == null) {
-        val bestSub = resolveBestSubpackageForSymbol(clean)
-        if (!bestSub.isNullOrEmpty()) addSubpkgAndAncestors(bestSub, clean)
+    } else {
+        val curSub = currentSubpackageString()
+        if (curSub.isNotEmpty()) addSubpkgAndAncestors(curSub, clean)
+        if (importedPkg == null) {
+            val bestSub = resolveBestSubpackageForSymbol(clean)
+            if (!bestSub.isNullOrEmpty()) addSubpkgAndAncestors(bestSub, clean)
+        }
     }
-    val curSub = currentSubpackageString()
-    if (curSub.isNotEmpty()) addSubpkgAndAncestors(curSub, clean)
     keys += clean
     return keys.distinct()
 }
@@ -603,6 +605,95 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
                     rustValueIdentToKotlin(leafRaw),
                     rustConstIdentToKotlin(leafRaw),
                 )
+            val moduleName = rustModuleIdentToKotlin(leafRaw.replace('-', '_'))
+            val curSub = currentSubpackageString()
+            val declaredHere =
+                leafRaw in inspector.declaredTopLevelFnRawNames ||
+                    ktCandidates.any { kt ->
+                        kt in inspector.declaredTypeNames ||
+                            kt in headerContext.moduleDeclaredTypeNames ||
+                            kt in inspector.declaredConstNames.values ||
+                            isDeclaredTopLevelFnKotlinName(kt)
+                    }
+            fun declaredDirectlyIn(sub: String): Boolean {
+                val declared =
+                    sub in headerContext.crateSymbolSubpackages[ktCandidates[0]].orEmpty() ||
+                        ktCandidates.drop(1).any { sub in headerContext.crateSymbolSubpackages[it].orEmpty() } ||
+                        (declaredHere && sub == curSub)
+                val reexported = (if (sub.isEmpty()) leafRaw else "$sub.$leafRaw") in headerContext.cratePubUseReexports
+                val modPath = if (sub.isEmpty()) moduleName else "$sub.$moduleName"
+                val childMod = headerContext.crateSubpackageRawLeafNames[modPath] == leafRaw
+                return declared || reexported || childMod
+            }
+            fun reachableTargetSubpackages(startSub: String): List<String> {
+                if (declaredDirectlyIn(startSub)) return listOf(startSub)
+                val nestedGlobs = headerContext.cratePubUseGlobs[startSub].orEmpty()
+                if (nestedGlobs.isEmpty()) return emptyList()
+                val visited = hashSetOf(startSub)
+                val queue = ArrayDeque<String>()
+                queue += startSub
+                val hits = mutableListOf<String>()
+                while (queue.isNotEmpty()) {
+                    val curNode = queue.removeFirst()
+                    for (nested in headerContext.cratePubUseGlobs[curNode].orEmpty()) {
+                        if (nested.firstOrNull() != "crate") continue
+                        val nextSub =
+                            nested.drop(1).joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                        if (!visited.add(nextSub)) continue
+                        if (declaredDirectlyIn(nextSub)) {
+                            hits += nextSub
+                        }
+                        if (headerContext.cratePubUseGlobs[nextSub]?.isNotEmpty() == true) {
+                            queue += nextSub
+                        }
+                    }
+                }
+                return hits
+            }
+            val candidateMatches = mutableListOf<Pair<String, List<String>?>>()
+            if (modSubpkg.isEmpty() && !declaredDirectlyIn("")) {
+                fun rawSegsForSubpkg(sub: String): List<String> {
+                    val subSegs = sub.split('.')
+                    return subSegs.indices.map { i ->
+                        val prefix = subSegs.take(i + 1).joinToString(".")
+                        headerContext.crateSubpackageRawLeafNames[prefix] ?: subSegs[i]
+                    }
+                }
+                var anc = currentSubpackageString()
+                while (anc.isNotEmpty()) {
+                    if (declaredDirectlyIn(anc)) {
+                        val directReexport = headerContext.cratePubUseReexports["$anc.$leafRaw"]
+                        val rewritten =
+                            if (directReexport != null && directReexport != origPrefix) {
+                                directReexport + tail
+                            } else {
+                                listOf("crate") + rawSegsForSubpkg(anc) + listOf(leafRaw) + tail
+                            }
+                        return rewritten
+                    }
+                    val ancMatches = mutableListOf<Pair<String, List<String>>>()
+                    for (globPrefix in headerContext.cratePubUseGlobs[anc].orEmpty()) {
+                        if (globPrefix.firstOrNull() != "crate") continue
+                        val targetSub =
+                            globPrefix.drop(1).joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                        val reached = reachableTargetSubpackages(targetSub)
+                        if (reached.isNotEmpty()) {
+                            val bestReached = resolveBestSubpackageAmong(reached) ?: targetSub
+                            ancMatches += bestReached to (globPrefix + listOf(leafRaw) + tail)
+                        }
+                    }
+                    if (ancMatches.isNotEmpty()) {
+                        if (ancMatches.size == 1) return ancMatches[0].second
+                        val bestSub = resolveBestSubpackageAmong(ancMatches.map { it.first })
+                        val chosen = ancMatches.firstOrNull { it.first == bestSub } ?: ancMatches[0]
+                        return chosen.second
+                    }
+                    anc = anc.substringBeforeLast('.', missingDelimiterValue = "")
+                }
+            }
+            if (modSubpkg.isNotEmpty() && declaredDirectlyIn(modSubpkg)) {
+                candidateMatches += modSubpkg to null
+            }
             for (globPrefix in globs) {
                 val targetSub =
                     if (globPrefix.firstOrNull() == "crate") {
@@ -624,19 +715,22 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
                         scopedVarKey in headerContext.crateEnumVariantTupleFieldTypes ||
                         "$enumKt.$varKt" in headerContext.crateEnumVariantTupleFieldTypes
                     ) {
-                        return globPrefix + listOf(leafRaw) + tail
+                        candidateMatches += enumSub to (globPrefix + listOf(leafRaw) + tail)
+                        continue
                     }
                 }
                 if (targetSub == modSubpkg) continue
-                val declaredInTarget = ktCandidates.any { targetSub in headerContext.crateSymbolSubpackages[it].orEmpty() }
-                val reexportedInTarget =
-                    (if (targetSub.isEmpty()) leafRaw else "$targetSub.$leafRaw") in headerContext.cratePubUseReexports
-                val moduleName = rustModuleIdentToKotlin(leafRaw.replace('-', '_'))
-                val modulePath = if (targetSub.isEmpty()) moduleName else "$targetSub.$moduleName"
-                val childModuleInTarget = headerContext.crateSubpackageRawLeafNames[modulePath] == leafRaw
-                if (declaredInTarget || reexportedInTarget || childModuleInTarget) {
-                    return globPrefix + listOf(leafRaw) + tail
+                val reached = reachableTargetSubpackages(targetSub)
+                if (reached.isNotEmpty()) {
+                    val bestReached = resolveBestSubpackageAmong(reached) ?: targetSub
+                    candidateMatches += bestReached to (globPrefix + listOf(leafRaw) + tail)
                 }
+            }
+            if (candidateMatches.isNotEmpty()) {
+                if (candidateMatches.size == 1) return candidateMatches[0].second
+                val bestSub = resolveBestSubpackageAmong(candidateMatches.map { it.first })
+                val chosen = candidateMatches.firstOrNull { it.first == bestSub } ?: candidateMatches[0]
+                return chosen.second
             }
         }
         return null
@@ -662,7 +756,7 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
     val curSubParts = if (curSub.isEmpty()) emptyList() else curSub.split('.')
     var cur = segs
     var guard = 0
-    while (guard++ < 6) {
+    while (guard++ < 10) {
         val firstRaw = cur.firstOrNull()?.removePrefix("r#") ?: break
         if (firstRaw == "self" && cur.size >= 3) {
             val secondRaw = cur[1].removePrefix("r#")
@@ -1596,7 +1690,16 @@ private class CrossModulePathTargetResolver(
                 val expectedRawLeaf = midSegs.last().removePrefix("r#")
                 if ((candSubpkg.isEmpty() && expectedRawLeaf in headerContext.crateFlatFileModules) ||
                     headerContext.crateSubpackageRawLeafNames[candSubpkg] == expectedRawLeaf ||
-                    headerContext.crateSymbolSubpackages[symSimple]?.contains(candSubpkg) == true
+                    headerContext.crateSymbolSubpackages[symSimple]?.contains(candSubpkg) == true ||
+                    (
+                        candSubpkg == emitter.currentSubpackageString() &&
+                            (
+                                symSimple in inspector.declaredTypeNames ||
+                                    symSimple in headerContext.moduleDeclaredTypeNames ||
+                                    symSimple in inspector.declaredConstNames.values ||
+                                    emitter.isDeclaredTopLevelFnKotlinName(symSimple)
+                            )
+                    )
                 ) {
                     return BranchDecision.Done(resolved to rawSegStrings.takeLast(trailingCount))
                 }
@@ -1784,6 +1887,15 @@ private class KotlinImportPathResolver(
             }
         }
         tryRedirectImplicitLocalOrCrateRoot(segs, root, boundRawAlias, isSelfImport, forceTypeLeaf)?.let { return it }
+        if (!isSelfImport &&
+            root in activeRules().words("stdlibCoreSubmodules") &&
+            root !in headerContext.crateNamespaces &&
+            headerContext.externalCrateSymbolPackages[root] == null &&
+            root !in headerContext.crateSubpackageRawLeafNames.values &&
+            !headerContext.isDocExample
+        ) {
+            resolve(listOf("core") + segs, boundRawAlias, isSelfImport, forceTypeLeaf)?.let { return it }
+        }
         if (root in IGNORED_USE_ROOTS) return null
         if (root in STDLIB_CRATE_ROOTS && segs.getOrNull(1) in STDLIB_MACRO_OR_PRIMITIVE_MODULES) return null
         if (!isSelfImport && segs != originalSegs) {
@@ -1905,6 +2017,18 @@ private class KotlinImportPathResolver(
         val leafSym = mappedTail.last()
         if (leafSym == "*" || headerContext.crateSymbolSubpackages.isEmpty()) return null
         val explicitModule = (baseSegs + mappedTail.dropLast(1)).joinToString(".")
+        val curSub = emitter.currentSubpackageString()
+        if (explicitModule == curSub &&
+            (
+                leafSym in inspector.declaredTypeNames ||
+                    leafSym in headerContext.moduleDeclaredTypeNames ||
+                    leafSym in inspector.declaredConstNames.values ||
+                    emitter.isDeclaredTopLevelFnKotlinName(leafSym) ||
+                    relSegs.last().removePrefix("r#") in inspector.declaredTopLevelFnRawNames
+            )
+        ) {
+            return qualifyInCrate(nsPrefix, explicitModule, leafSym)
+        }
         val candidates = headerContext.crateSymbolSubpackages[leafSym]
         if (candidates != null) {
             if (explicitModule in candidates) return qualifyInCrate(nsPrefix, explicitModule, leafSym)
@@ -2256,12 +2380,25 @@ private class KotlinImportPathResolver(
                 return "$nsPrefix.$leafMod"
             }
         }
+        fun currentFileQualifyIfLocal(sym: String, rawMatch: Boolean = false): String? {
+            if ("" in headerContext.crateSymbolSubpackages[sym].orEmpty()) return null
+            val inCurrentFile =
+                sym in inspector.declaredTypeNames ||
+                    sym in headerContext.moduleDeclaredTypeNames ||
+                    sym in inspector.declaredConstNames.values ||
+                    emitter.isDeclaredTopLevelFnKotlinName(sym) ||
+                    rawMatch
+            return if (inCurrentFile) qualifyInCrate(nsPrefix, emitter.currentSubpackageString(), sym) else null
+        }
         if (!isLowerIdent || emitter.isKnownFunctionLeafIdent(rawSeg)) {
+            currentFileQualifyIfLocal(leafSym, rawMatch = rawLeaf in inspector.declaredTopLevelFnRawNames)?.let { return it }
             emitter.resolveBestSubpackageForSymbol(leafSym)?.let { return qualifyInCrate(nsPrefix, it, leafSym) }
         }
         if (isLowerIdent) {
             val typeKt = rustTypeIdentToKotlin(rawSeg)
+            currentFileQualifyIfLocal(typeKt)?.let { return it }
             emitter.resolveBestSubpackageForSymbol(typeKt)?.let { return qualifyInCrate(nsPrefix, it, typeKt) }
+            currentFileQualifyIfLocal(leafSym, rawMatch = rawLeaf in inspector.declaredTopLevelFnRawNames)?.let { return it }
             emitter.resolveBestSubpackageForSymbol(leafSym)?.let { return qualifyInCrate(nsPrefix, it, leafSym) }
         }
         if (isInRustLangCrate() &&
@@ -2300,6 +2437,18 @@ private class KotlinImportPathResolver(
             } else {
                 explicitModule
             }
+        val curSub = emitter.currentSubpackageString()
+        if (explicitModule == curSub &&
+            (
+                leafSym in inspector.declaredTypeNames ||
+                    leafSym in headerContext.moduleDeclaredTypeNames ||
+                    leafSym in inspector.declaredConstNames.values ||
+                    emitter.isDeclaredTopLevelFnKotlinName(leafSym) ||
+                    rawLastClean in inspector.declaredTopLevelFnRawNames
+            )
+        ) {
+            return qualifyInCrate(nsPrefix, explicitModule, leafSym)
+        }
         val candidates = headerContext.crateSymbolSubpackages[leafSym]
         if (!candidates.isNullOrEmpty()) {
             val sub =

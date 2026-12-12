@@ -186,6 +186,15 @@ internal class KotlinJ2KEmitter(
                         ?: inspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
                 resolveParamEnumSpec = { ktType -> resolveSameFileEnumParamSpec(ktType) },
+                resolveImportedSymbolPkg = { simple ->
+                    importedSimpleNameToPkg[simple]
+                        ?: scopeBuilder
+                            .resolveModuleBinding(simple)
+                            ?.takeIf { !it.isModuleImport }
+                            ?.importedPath
+                            ?.substringBeforeLast('.', missingDelimiterValue = "")
+                            ?.takeIf { it.isNotEmpty() }
+                },
             )
     internal val scopeBuilder = ModuleScopeBuilder()
     internal val topLevelSignatureCounts = linkedMapOf<String, Int>()
@@ -277,6 +286,7 @@ internal class KotlinJ2KEmitter(
     internal var currentStructAbstractConstSpecs: Map<String, String> = emptyMap()
     internal var currentStructAbstractReceiverlessFnNames: Set<String> = emptySet()
     internal var currentAttachedImplIsObjectOwner: Boolean = false
+    internal var currentAttachedImplIsFinalClass: Boolean = false
     internal var inTraitDefaultMethodBody: Boolean = false
     internal var currentTraitSelfTypeParam: String? = null
     internal var currentTraitDefaultMethodNeedsUncheckedCastSuppress: Boolean = false

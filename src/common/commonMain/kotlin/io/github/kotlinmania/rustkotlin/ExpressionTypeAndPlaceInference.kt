@@ -819,11 +819,29 @@ private class ExprTypeInferenceEngine(
             is Expr.Call -> inferCallType(expr)
             is Expr.MethodCall -> inferMethodCallType(expr)
             is Expr.Macro ->
-                when {
-                    expr.mac.path.lastCleanIdent() == "format" && "format" !in emitter.macroDefs ->
-                        emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
-                    expr.mac.path.lastCleanIdent() == "format_args" && "format_args" !in emitter.macroDefs ->
-                        "String"
+                when (val macName = expr.mac.path.lastCleanIdent()) {
+                    "format" ->
+                        if ("format" !in emitter.macroDefs) {
+                            emitter.bindOrQualifyResolvedCrossSymbol(headerContext.ownedRustStringPath())
+                        } else {
+                            null
+                        }
+                    "format_args" ->
+                        if ("format_args" !in emitter.macroDefs) "String" else null
+                    "addr_of", "addr_of_mut" ->
+                        if (headerContext.rawAbiMode) {
+                            "Long"
+                        } else {
+                            val innerExpr =
+                                (
+                                    SynAstFragmentParser
+                                        .parseNormalizedBlockStmts(expr.mac.tokens.clone())
+                                        ?.singleOrNull() as? Stmt.ExprStmt
+                                )?.expr
+                            innerExpr
+                                ?.let { emitter.inferExprRenderedType(it, selfTypeName)?.removeSuffix("?")?.trim() }
+                                ?.let { pointee -> registerCorePtrType(isMut = macName == "addr_of_mut", pointee = pointee) }
+                        }
                     else -> null
                 }
             is Expr.BlockExpr -> inferBlockTailType(expr.block.stmts)
@@ -1161,9 +1179,29 @@ private class ExprTypeInferenceEngine(
                         null
                     }
                 (inspector.structFieldSynTypesByType[ownerKt]?.get(fieldKt) ?: localFieldSyn ?: crateFieldSyn)?.let { fieldSyn ->
-                    val rawRendered = emitter.renderType(fieldSyn, ownerKt)
+                    val structDecl =
+                        localStructDecl
+                            ?: emitter.file.findStructByKotlinName(ownerKt)
+                            ?: TranslationSession.sharedModuleFile?.findStructByKotlinName(ownerKt)
+                    val unionDecl =
+                        if (structDecl == null) {
+                            emitter.file.findUnionByKotlinName(ownerKt)
+                                ?: TranslationSession.sharedModuleFile?.findUnionByKotlinName(ownerKt)
+                        } else {
+                            null
+                        }
+                    val isReprC =
+                        (structDecl?.attrs ?: unionDecl?.attrs)?.let { StructLayoutComputer.parseStructRepr(it).isReprC } == true
+                    val rawRendered =
+                        (if (isReprC) emitter.renderReprCFieldFnPtrTypeOrNull(fieldSyn) else null)
+                            ?: emitter.renderType(fieldSyn, ownerKt)
+                    val isNonFinalUnion =
+                        !headerContext.finalClasses &&
+                            !headerContext.rawAbiMode &&
+                            (unionDecl != null || ownerKt in inspector.unionTypeNames)
+                    fun withUnionFieldNullability(rendered: String): String =
+                        if (isNonFinalUnion && !rendered.endsWith("?")) "$rendered?" else rendered
                     val parsedBase = baseTy.asKotlinRenderedType()
-                    val structDecl = localStructDecl ?: emitter.file.findStructByKotlinName(ownerKt)
                     val structGenerics =
                         structDecl?.generics
                             ?: emitter.scopedAbiKeysForRenderedType(baseTy).firstNotNullOfOrNull { scopedKey ->
@@ -1190,10 +1228,10 @@ private class ExprTypeInferenceEngine(
                                 }
                             }
                         if (subst.isNotEmpty()) {
-                            return substituteTypeParamsLexical(rawRendered, subst)
+                            return withUnionFieldNullability(substituteTypeParamsLexical(rawRendered, subst))
                         }
                     }
-                    return rawRendered
+                    return withUnionFieldNullability(rawRendered)
                 }
                 lookupScopedCrateFieldType(baseTy, ownerKt, fieldKt)
                     ?: if (aliasedOwnerKt != null && aliasedOwnerKt != rawOwnerKt) {

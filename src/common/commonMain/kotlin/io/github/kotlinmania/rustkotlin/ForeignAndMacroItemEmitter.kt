@@ -10,6 +10,7 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
 import io.github.kotlinmania.syn.SynType
@@ -440,7 +441,7 @@ internal sealed class ForeignFnEmissionStrategy {
                     baseKotlinName = ctx.fnName,
                     existingScopeNames = emitter.topLevelSignatureCounts.keys,
                 )
-            val retSynTy = extractReturnSynType(ctx.foreign.sig.output)
+            val retSynTy = extractForeignReturnSynType(ctx.foreign.sig.output)
             // The hoisted function is declared outside the function that declares a local struct, so it cannot
             // name the struct or its layout. It is generic in each such struct instead, and is given the layout.
             val localStructs =
@@ -508,7 +509,7 @@ internal sealed class ForeignFnEmissionStrategy {
 
     object CollectedExtern : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String {
-            val retType = extractReturnSynType(ctx.foreign.sig.output)
+            val retType = extractForeignReturnSynType(ctx.foreign.sig.output)
             ctx.emitter.ffiCollector.recordForeignFunction(
                 visibilityPrefix = ctx.vis,
                 kotlinName = ctx.fnName,
@@ -574,7 +575,7 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                         scopeBuilder.exitDef()
                     } ?: continue
                 val retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered)
-                val retSyn = extractReturnSynType(foreign.sig.output)
+                val retSyn = extractForeignReturnSynType(foreign.sig.output)
                 val byValueResult =
                     if (retSyn != null && ffiCollector.classifyReturnAbiBridge(retSyn, retRendered) == CAbiBridgeKind.BY_VALUE_OBJECT) {
                         foreignByValueResult(retSyn, retRendered)
@@ -720,6 +721,9 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
  * The Kotlin type of a function pointer in a foreign declaration: the address of a C function, which is what Rust
  * hands C there. Null when [ty] is not a function pointer, or an `Option` of one, by what this file declares.
  */
+private fun extractForeignReturnSynType(output: ReturnType): SynType? =
+    extractReturnSynType(output)?.takeUnless { it.unqualifiedPath()?.lastCleanIdent() == "c_void" }
+
 internal fun KotlinJ2KEmitter.foreignFunctionPointerType(ty: SynType): String? {
     val nullable = ffiCollector.foreignFunctionPointerNullability(ty) ?: return null
     // A declaration a macro wrote is first seen here; its type is the address type at its call sites too.
@@ -834,7 +838,7 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
         if (seenCount > 0) {
             return null
         }
-        val retType = extractReturnSynType(sig.output)
+        val retType = extractForeignReturnSynType(sig.output)
         val prevHint = currentSamNameHint
         currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}ResultCallback"
         val renderedReturn =

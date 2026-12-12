@@ -688,6 +688,7 @@ public data class FileHeaderContext(
     public val currentRelativeSourceDir: String? = null,
     public val isModuleRootSource: Boolean = false,
     public val moduleDeclaredTypeNames: Set<String> = emptySet(),
+    public val moduleDeclaredNominalTypeNames: Set<String> = emptySet(),
     public val crateTraitDefaultlessAssocTypes: Map<String, List<String>> = emptyMap(),
     public val crateTraitResultMethods: Map<String, List<String>> = emptyMap(),
     public val crateSelfParameterizedTraits: Set<String> = emptySet(),

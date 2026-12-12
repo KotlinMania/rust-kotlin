@@ -503,8 +503,14 @@ private class ScannerAttrGroupInspector(
         return defaultKind
     }
 
+    fun hasExplicitFixedWidthEnumRepr(): Boolean =
+        reprBodies().any { inner ->
+            (0 until inner.size).any { idx -> inner.identAt(idx) in FIXED_WIDTH_ENUM_REPR_IDENTS }
+        }
+
     companion object {
         private val NON_INT_ENUM_REPR_KINDS = setOf("I128", "U128", "F32", "F64", "BOOL")
+        private val FIXED_WIDTH_ENUM_REPR_IDENTS = setOf("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")
     }
 }
 
@@ -997,7 +1003,19 @@ internal class ModuleTokenTreeScanner(
                             isUnion = isUnion,
                             nullableStructFieldsOut = sink.nullableStructFields,
                         )
+                    if (!isUnion) {
+                        val fieldList = parsedFields.map { it.ktName }
+                        if (subpkg.isNotEmpty()) {
+                            sink.structFieldNames.putIfMissing("$subpkg.$ktType", fieldList)
+                        }
+                        if (sink.symbolSubpackages[ktType].orEmpty().size <= 1) {
+                            sink.structFieldNames.putIfMissing(ktType, fieldList)
+                        }
+                    }
                     if (parsedFields.isNotEmpty()) {
+                        for (fieldDecl in parsedFields) {
+                            collectFfiTokenTypeIdents(fieldDecl.typeTokens, rawAbiMode, sink.ffiReferencedIdents)
+                        }
                         val decl =
                             RawRecordTokenDecl(
                                 subpkg = subpkg,
@@ -1039,7 +1057,10 @@ internal class ModuleTokenTreeScanner(
                         excludedTypeParamNames = genTypeParams,
                         nullableStructFieldsOut = sink.nullableStructFields,
                     )
-                if (!isUnion && parsedFields.isNotEmpty()) {
+                for (fieldDecl in parsedFields) {
+                    collectFfiTokenTypeIdents(fieldDecl.typeTokens, rawAbiMode, sink.ffiReferencedIdents)
+                }
+                if (!isUnion) {
                     val fieldList = parsedFields.map { it.ktName }
                     if (subpkg.isNotEmpty()) {
                         sink.structFieldNames.putIfMissing("$subpkg.$ktType", fieldList)
@@ -1091,15 +1112,20 @@ internal class ModuleTokenTreeScanner(
                             }
                         }
                     }
-                } else if (!hasGenerics &&
-                    braceGrp != null &&
-                    (rawAbiMode || finalStructs) &&
-                    RustTypeSliceInspector(braceGrp.stream().toList()).isFieldlessNonEmptyEnumBody()
-                ) {
-                    val reprKind = attrInspector.extractEnumReprKind(rawAbiMode)
-                    val scopedKey = if (subpkg.isEmpty()) ktType else "$subpkg.$ktType"
-                    sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
-                    sink.putScopedDefault(subpkg, ktType, "$ktType.entries.first()")
+                } else if (!hasGenerics && braceGrp != null) {
+                    val enumBodyTokens = braceGrp.stream().toList()
+                    if (enumBodyTokens.isEmpty()) {
+                        sink.opaqueExternEnumDecls += subpkg to ktType
+                    } else if (RustTypeSliceInspector(enumBodyTokens).isFieldlessNonEmptyEnumBody()) {
+                        val reprKind = attrInspector.extractEnumReprKind(rawAbiMode)
+                        val scopedKey = if (subpkg.isEmpty()) ktType else "$subpkg.$ktType"
+                        if (rawAbiMode || finalStructs) {
+                            sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
+                            sink.putScopedDefault(subpkg, ktType, "$ktType.entries.first()")
+                        } else if (attrInspector.hasExplicitFixedWidthEnumRepr()) {
+                            sink.simpleEnumReprs.putIfMissing(scopedKey, reprKind)
+                        }
+                    }
                 }
             }
         }

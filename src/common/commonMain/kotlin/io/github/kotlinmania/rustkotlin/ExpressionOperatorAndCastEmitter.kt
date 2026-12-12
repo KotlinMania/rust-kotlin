@@ -418,8 +418,10 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             }
         }
     }
-    val leftPointer = rawPointerPointeeType(inferExprRenderedType(expr.left, selfTypeName))
-    val rightPointer = rawPointerPointeeType(inferExprRenderedType(expr.right, selfTypeName))
+    val leftInferred = inferExprRenderedType(expr.left, selfTypeName)
+    val rightInferred = inferExprRenderedType(expr.right, selfTypeName)
+    val leftPointer = rawPointerPointeeType(leftInferred)
+    val rightPointer = rawPointerPointeeType(rightInferred)
     val pointerComparison =
         when (expr.op) {
             is BinOp.Eq -> "=="
@@ -433,7 +435,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
     if (pointerComparison != null && (leftPointer != null || rightPointer != null)) {
         val left = renderExpr(expr.left, indent, selfTypeName)
         val right = renderExpr(expr.right, indent, selfTypeName)
-        return "(($left).rawAddress.toULong() $pointerComparison ($right).rawAddress.toULong())"
+        val leftAddr = if (leftInferred?.trim()?.endsWith("?") == true) "(($left)?.rawAddress ?: 0L)" else "($left).rawAddress"
+        val rightAddr = if (rightInferred?.trim()?.endsWith("?") == true) "(($right)?.rawAddress ?: 0L)" else "($right).rawAddress"
+        return "($leftAddr.toULong() $pointerComparison $rightAddr.toULong())"
     }
     val isBitwiseOp =
         when (expr.op) {
@@ -689,9 +693,21 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         }
     val leftInferredKind = directLeftKind ?: leftNullableScalarKind
     val rightInferredKind = directRightKind ?: rightNullableScalarKind
+    val leftShiftLiteralKind =
+        if (isShiftOp &&
+            savedKind != null &&
+            leftInferredKind == NumericKind.I32 &&
+            ((unwrapParenOrGroupExpr(leftOperand) as? Expr.Lit)?.lit as? Lit.Int)
+                ?.value
+                ?.suffix() in setOf("usize", "isize")
+        ) {
+            savedKind
+        } else {
+            leftInferredKind ?: savedKind
+        }
     val binarySharedKind =
         if (isShiftOp) {
-            leftInferredKind ?: savedKind
+            leftShiftLiteralKind
         } else {
             leftInferredKind ?: rightInferredKind ?: savedKind
         }
@@ -701,7 +717,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 when {
                     isCmpOp || (isEqOp && rightInferredKind != null) -> rightInferredKind
                     isBoolOrCmpOp -> null
-                    isShiftOp -> leftInferredKind ?: savedKind
+                    isShiftOp -> leftShiftLiteralKind
                     else -> binarySharedKind
                 }
             if (isBitwiseOp && leftOperand is Expr.Unary && leftOperand.op is UnOp.NotOp) {
@@ -1042,7 +1058,7 @@ internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, 
                         }
                     val pointeeLayout = resolveRawPointerPointeeLayout(inner, selfTypeName)
                     val ptrRendered = renderExpr(inner, indent, selfTypeName)
-                    if (expectedCastPointee != null) {
+                    if (expectedCastPointee != null && pointeeLayout.startsWith("NativeHandleTypeLayout<")) {
                         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
                         CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.rustDerefPtr")
                         return "rustDerefPtr<$expectedCastPointee>($ptrRendered)"

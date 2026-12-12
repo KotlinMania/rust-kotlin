@@ -377,6 +377,9 @@ internal fun String.simpleKotlinTypeName(): String = asKotlinRenderedType()?.sim
 internal fun File.findStructByKotlinName(ownerName: String): Item.Struct? =
     items.filterIsInstance<Item.Struct>().singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerName }
 
+internal fun File.findUnionByKotlinName(ownerName: String): Item.Union? =
+    items.filterIsInstance<Item.Union>().singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ownerName }
+
 internal fun extractSimpleSelfOwnerTypeName(selfTy: SynType, generics: Generics): String? {
     val typeParams = generics.kotlinTypeParamNames().toSet()
     return when (val u = unwrapSynType(selfTy)) {

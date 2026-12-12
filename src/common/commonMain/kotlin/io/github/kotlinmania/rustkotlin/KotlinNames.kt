@@ -266,7 +266,7 @@ internal fun tupleFieldPropertyName(index: Int, arity: Int): String =
 
 internal fun defaultInitializerForType(kotlinType: String): String {
     if (kotlinType == "CChar") return if (TranslationSession.rawAbiMode) "0" else "0u"
-    activeRules().groupedMap("defaultTypeInitializers")[kotlinType]?.let { return it }
+    activeRules().groupedMap("defaultTypeInitializers")[kotlinType.removePrefix("kotlin.")]?.let { return it }
     if (isConstRawPointerRenderedType(kotlinType)) return "ConstPtr(0L)"
     if (isMutRawPointerRenderedType(kotlinType)) return "MutPtr(0L)"
     if (kotlinType.endsWith("?") || kotlinType in TranslationSession.crateOptionFnTypes) return "null"

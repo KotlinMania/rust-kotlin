@@ -1683,7 +1683,14 @@ private fun executeTranslate(
         cfgProfile: CfgTargetProfile,
     ): CrateRawAbiMetadata {
         val moduleSources = metadataRoot?.let(partitionPlansByRoot::get)?.moduleSourcesForProfile(cfgProfile).orEmpty()
-        val metaKey = "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile|$moduleSources"
+        val entryRel =
+            if (entry.relativeDir.isEmpty()) entry.moduleFileName else "${entry.relativeDir}/${entry.moduleFileName}"
+        val includeUnsupportedTargets =
+            metadataRoot != null && isUnsupportedTargetRustRelPath(entryRel, cfgProfile)
+        val includeDisabledArchTargets =
+            metadataRoot != null && isDisabledPointerWidthOrArchRelPath(entryRel, cfgProfile)
+        val metaKey =
+            "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets"
         cachedMetadataByKey[metaKey]?.let { return it }
         val prevCfg = TranslationSession.cfgTargetProfile
         val prevRaw = TranslationSession.rawAbiMode

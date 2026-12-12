@@ -1469,12 +1469,13 @@ private class SourcePointerLayoutResolver(
         if (resolved is SynType.Array) {
             val elemRendered = emitter.renderType(resolved.elem, selfType)
             val length = emitter.renderExpr(resolved.len, "", selfType)
+            val lengthInt = emitter.normalizeArrayLengthToIntExpr(length, resolved.len, selfType)
             val primFactory = emitter.primitiveArrayLayoutFactory(resolved.elem, elemRendered, emitter.activeCfgProfile.pointerWidth.toLong())
             if (primFactory != null) {
-                return importMem("PrimitiveArrayLayouts", "PrimitiveArrayLayouts.$primFactory(($length).toInt())")
+                return importMem("PrimitiveArrayLayouts", "PrimitiveArrayLayouts.$primFactory($lengthInt)")
             }
             val elementLayout = resolve(resolved.elem, selfType, available, substitutions, visiting + rendered) ?: return null
-            return importMem("fixedListTypeLayout", "fixedListTypeLayout($elementLayout, ($length).toInt())")
+            return importMem("fixedListTypeLayout", "fixedListTypeLayout($elementLayout, $lengthInt)")
         }
         if (resolved is SynType.Slice) {
             val elementLayout = resolve(resolved.elem, selfType, available, substitutions, visiting + rendered) ?: return null
@@ -1505,6 +1506,14 @@ private class SourcePointerLayoutResolver(
                     val width = emitter.activeCfgProfile.pointerWidth
                     val prefix = if (primitive == "isize") "I" else "U"
                     return primitiveLayouts("$prefix$width")
+                }
+                val sourceKind = emitter.resolveNumericKind(emitter.renderType(sourceType, selfType))
+                if (sourceKind != null && (sourceKind != NumericKind.I32 || sourceType != resolved)) {
+                    scalarNumericCodecName(sourceKind)?.let { return primitiveLayouts(it) }
+                }
+                val renderedKind = emitter.resolveNumericKind(rendered)
+                if (renderedKind != null && renderedKind != NumericKind.I32) {
+                    scalarNumericCodecName(renderedKind)?.let { return primitiveLayouts(it) }
                 }
                 val wordKind = emitter.resolvePointerSizedNumericKind(signed = primitive == "isize")
                 val width = if (wordKind == NumericKind.I64 || wordKind == NumericKind.U64) 64 else 32

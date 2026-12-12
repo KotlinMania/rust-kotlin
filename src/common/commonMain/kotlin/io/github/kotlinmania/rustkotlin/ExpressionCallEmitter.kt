@@ -17,6 +17,7 @@ import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.PathSegmentList
 import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -1777,6 +1778,22 @@ internal class CallLoweringContext(
     }
 
     private fun resolveCalleeReturnRenderedType(plainCalleeBase: String): String? {
+        if ('.' !in plainCalleeBase) {
+            val synRet =
+                emitter.inspector.topLevelFnReturnSynTypes[plainCalleeBase]
+                    ?: emitter.sameFileUniqueTopFn(plainCalleeBase)?.sig?.output?.let { out ->
+                        (out as? ReturnType.TypeReturn)?.ty
+                    }
+            if (synRet != null) {
+                val prevExtern = emitter.inExternAbiSignature
+                if (plainCalleeBase in emitter.inspector.externFnKotlinNames) emitter.inExternAbiSignature = true
+                return try {
+                    emitter.renderType(synRet, selfTypeName)
+                } finally {
+                    emitter.inExternAbiSignature = prevExtern
+                }
+            }
+        }
         val (isExternalCalleePkg, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
         if (isExternalCalleePkg) return null
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
@@ -4654,6 +4671,24 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ptr.ConstPtr")
                         "ConstPtr($argAtom.fieldStorage.rawAddress)"
                     }
+                }
+                if (!emitter.headerContext.rawAbiMode &&
+                    isSelfArg &&
+                    ownerName != null &&
+                    ownerName !in setOf("ConstPtr", "MutPtr", "NonNull", "MutRef", "Ref", "SliceRef", "SliceMut", "RustMutableReference") &&
+                    (
+                        ownerStruct != null ||
+                            ownerName in emitter.headerContext.moduleDeclaredTypeNames ||
+                            (
+                                ownerName !in setOf("Unit", "Boolean", "Char", "String", "Any") &&
+                                    emitter.resolveNumericKind(ownerName) == null
+                            )
+                    )
+                ) {
+                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+                    val castFn = if (leafFn == "from_mut") "mutPtrFromRustCast" else "constPtrFromRustCast"
+                    CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.$castFn")
+                    return "$castFn(${ctx.renderArg(0)})"
                 }
             }
         }

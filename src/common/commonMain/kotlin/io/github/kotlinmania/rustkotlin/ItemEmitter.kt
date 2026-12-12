@@ -1023,6 +1023,10 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
     }
     val scopedKeys = scopedAbiKeysForRenderedType(clean)
     if (isAlreadyNullableRenderedType(clean)) return "null"
+    if (!headerContext.rawAbiMode && isCFnPtrType(clean)) {
+        ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+        return "$C_FN_PTR_TYPE.fromRawAddress(0L)"
+    }
     when (clean.removePrefix("kotlin.")) {
         "Boolean" -> return "false"
         "Char" -> return "'\\u0000'"
@@ -1043,15 +1047,23 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
         null -> {}
     }
     synthesizedSamDefaultsByName[clean]?.let { return it }
-    for (key in scopedKeys) {
-        headerContext.crateTypeAliasDefaults[key]?.let { def ->
-            val resolved =
-                when {
-                    '.' in clean && def == "$simpleClean()" -> "$clean()"
-                    '.' in clean && def == "$simpleClean.default()" -> "$clean.default()"
-                    else -> def
-                }
-            return registerPtrDefaultImportIfNeeded(resolved)
+    val isLocallyDeclaredNominal =
+        '.' !in clean &&
+            (
+                simpleClean in headerContext.moduleDeclaredNominalTypeNames ||
+                    (simpleClean in inspector.declaredTypeNames && simpleClean !in inspector.typeAliasTargets)
+            )
+    if (!isLocallyDeclaredNominal) {
+        for (key in scopedKeys) {
+            headerContext.crateTypeAliasDefaults[key]?.let { def ->
+                val resolved =
+                    when {
+                        '.' in clean && def == "$simpleClean()" -> "$clean()"
+                        '.' in clean && def == "$simpleClean.default()" -> "$clean.default()"
+                        else -> def
+                    }
+                return registerPtrDefaultImportIfNeeded(resolved)
+            }
         }
     }
     val parsed = clean.asKotlinRenderedType()
@@ -1119,6 +1131,9 @@ internal fun KotlinJ2KEmitter.renderFallbackDefaultForRenderedType(renderedType:
         supportsCompanionDefault(clean)
     ) {
         return "$clean.default()"
+    }
+    if (isLocallyDeclaredNominal && !headerContext.rawAbiMode && !headerContext.finalClasses) {
+        return "null as $clean"
     }
     return registerPtrDefaultImportIfNeeded(defaultInitializerForType(clean))
 }
@@ -1603,10 +1618,23 @@ private abstract class NominalTypeDeclarationEmitter(
         fieldTy: SynType,
         callbackSuffix: String,
         extraTraitAssocs: Collection<String>? = null,
-    ): String =
-        emitter.withSamHintScope(hint = "$typeName$callbackSuffix", extraTraitAssocs = extraTraitAssocs) {
+        isReprC: Boolean = false,
+    ): String {
+        if (isReprC) {
+            emitter.renderReprCFieldFnPtrTypeOrNull(fieldTy)?.let { return it }
+        }
+        return emitter.withSamHintScope(hint = "$typeName$callbackSuffix", extraTraitAssocs = extraTraitAssocs) {
             emitter.renderType(fieldTy, selfTypeName = selfTypeWithGenerics)
         }
+    }
+}
+
+internal fun KotlinJ2KEmitter.renderReprCFieldFnPtrTypeOrNull(fieldTy: SynType): String? {
+    if (headerContext.rawAbiMode) return null
+    val unwrapped = unwrapPaddingSynType(fieldTy)
+    val nullable = ffiCollector.explicitExternFnPtrNullability(unwrapped) ?: return null
+    ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+    return if (nullable) "$C_FN_PTR_TYPE?" else C_FN_PTR_TYPE
 }
 
 private class StructDeclarationEmitter(
@@ -2024,7 +2052,13 @@ private class StructDeclarationEmitter(
                         }
                         continue
                     }
-                    var fType = renderFieldTypeWithCallbackHint(field.ty, "${fName.replaceFirstChar { it.uppercase() }}Callback")
+                    val isReprCStruct = StructLayoutComputer.parseStructRepr(item.attrs).isReprC
+                    var fType =
+                        renderFieldTypeWithCallbackHint(
+                            field.ty,
+                            "${fName.replaceFirstChar { it.uppercase() }}Callback",
+                            isReprC = isReprCStruct,
+                        )
                     if (field.vis !is Visibility.Public && fType.startsWith("List<") && emitter.structImplsMutateField(effectiveAttachedImpls, rawFieldIdent)) {
                         fType = "Mutable$fType"
                     }
@@ -2054,7 +2088,14 @@ private class StructDeclarationEmitter(
                         recordField(propName, fType, fVis, defExpr, "", "")
                         continue
                     }
-                    val fType = renderFieldTypeWithCallbackHint(field.ty, "Field${idx}Callback", extraTraitAssocs = unnamedAssocs)
+                    val isReprCStruct = StructLayoutComputer.parseStructRepr(item.attrs).isReprC
+                    val fType =
+                        renderFieldTypeWithCallbackHint(
+                            field.ty,
+                            "Field${idx}Callback",
+                            extraTraitAssocs = unnamedAssocs,
+                            isReprC = isReprCStruct,
+                        )
                     val defExpr = if (includeDefaults) emitter.renderStructFieldDefaultOrNull(field.ty, fType, selfTypeWithGenerics) else null
                     recordField(propName, fType, fVis, defExpr, "", "")
                 }
@@ -2262,6 +2303,7 @@ private class UnionDeclarationEmitter(
         val typeParams = emitter.renderTypeParameters(item.generics, selfTypeName = selfTypeWithGenerics)
         val seenFieldNames = hashSetOf<String>()
         val unionFields = item.fields.named.toList()
+        val isReprCUnion = StructLayoutComputer.parseStructRepr(item.attrs).isReprC
         for ((idx, field) in unionFields.withIndex()) {
             if (isDocOnlyCfgAttribute(field.attrs)) continue
             val fName = rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
@@ -2269,7 +2311,12 @@ private class UnionDeclarationEmitter(
             val combinedHeader = emitter.renderLeadingTrivia(field, "$indent    ") + emitter.renderKDocFromAttributes(field.attrs, "$indent    ")
             val docPrefix = if (combinedHeader.isNotEmpty()) "\n$combinedHeader$indent    " else ""
             val fVis = emitter.renderVisibility(field.vis)
-            val fType = renderFieldTypeWithCallbackHint(field.ty, "${fName.replaceFirstChar { it.uppercase() }}Callback")
+            val fType =
+                renderFieldTypeWithCallbackHint(
+                    field.ty,
+                    "${fName.replaceFirstChar { it.uppercase() }}Callback",
+                    isReprC = isReprCUnion,
+                )
             if (useFinalAbiLayout) {
                 val defVal = emitter.renderStructFieldDefault(field.ty, fType, selfTypeWithGenerics)
                 recordField(fName, fType, fVis, defVal, combinedHeader, docPrefix)
@@ -2314,7 +2361,7 @@ private class UnionDeclarationEmitter(
         if (isDataClass && fieldNameAndTypes.any { emitter.isPrimitiveArrayRenderedType(it.second) }) {
             extraUnionMembers.addAll(emitter.buildArrayAwareDataClassMethods(typeName, fieldNameAndTypes, "$indent    "))
         }
-        if (!isLocalItem && !needsSwiftSafeUnionCtor) {
+        if (!isLocalItem) {
             StructLayoutComputer.computeUnionLayout(item, emitter)?.let { unionLayout ->
                 extraUnionCompanionMembers +=
                     StructLayoutComputer.renderUnionTypeLayoutMethod(
@@ -2323,6 +2370,7 @@ private class UnionDeclarationEmitter(
                         selfTypeWithGenerics = selfTypeWithGenerics,
                         indent = "$indent    ",
                         emitter = emitter,
+                        usePositionalCtor = needsSwiftSafeUnionCtor,
                     )
             }
         }
@@ -2778,12 +2826,15 @@ private fun KotlinJ2KEmitter.renderReprKotlinEnumClass(
 ): String {
     val reprKotlinType = fixedWidthReprType ?: extractEnumReprKotlinType(item.attrs) ?: "UInt"
     val reprNumKind = resolveNumericKind(reprKotlinType) ?: NumericKind.U32
+    val entries = variants.map { reprKotlinEnumEntryName(it, typeName) }.distinct()
     val enumLayoutMembers =
-        fixedWidthReprType
-            ?.let { reprType ->
-                val entries = variants.map { reprKotlinEnumEntryName(it, typeName) }.distinct()
-                listOf(renderFixedWidthEnumLayoutMember(typeName, reprType, entries, "$indent        "))
-            }.orEmpty()
+        if (fixedWidthReprType != null) {
+            listOf(renderFixedWidthEnumLayoutMember(typeName, fixedWidthReprType, entries, "$indent        "))
+        } else if (entries.isNotEmpty()) {
+            listOf(renderEnumFromValueMember(typeName, reprKotlinType, entries, "$indent        "))
+        } else {
+            emptyList()
+        }
     val enumFilteredImpls =
         attachedImpls.filterNot { it.traitPath?.path?.lastIdentText() in setOf("Clone", "Default") }
     val attachedMembers =
@@ -2849,6 +2900,22 @@ private fun KotlinJ2KEmitter.reprKotlinEnumEntryName(variant: Variant, typeName:
     return if (name == typeName) "${name}Variant" else name
 }
 
+private fun renderEnumFromValueMember(
+    typeName: String,
+    reprType: String,
+    variantNames: List<String>,
+    indent: String,
+): String =
+    buildString {
+        appendLine("${indent}public fun fromValue(value: $reprType): $typeName =")
+        appendLine("$indent    when (value) {")
+        for (variant in variantNames) {
+            appendLine("$indent        $typeName.$variant.value -> $typeName.$variant")
+        }
+        appendLine("$indent        else -> throw IllegalArgumentException(\"Invalid $typeName discriminant: \" + value)")
+        append("$indent    }")
+    }
+
 private fun KotlinJ2KEmitter.renderFixedWidthEnumLayoutMember(
     typeName: String,
     reprType: String,
@@ -2860,15 +2927,10 @@ private fun KotlinJ2KEmitter.renderFixedWidthEnumLayoutMember(
     val transparentLayout = bindOrQualifyResolvedCrossSymbol("$memPkg.TransparentTypeLayout")
     val primitiveLayout = requireNotNull(primitiveTypeLayoutExpression(reprType))
     return buildString {
+        appendLine(renderEnumFromValueMember(typeName, reprType, variantNames, indent))
+        appendLine()
         appendLine("${indent}public fun typeLayout(): $typeLayout<$typeName> =")
-        appendLine("$indent    $transparentLayout<$typeName, $reprType>($primitiveLayout, { discriminant ->")
-        appendLine("$indent        when (discriminant) {")
-        for (variant in variantNames) {
-            appendLine("$indent            $typeName.$variant.value -> $typeName.$variant")
-        }
-        appendLine("$indent            else -> throw IllegalArgumentException(\"Invalid $typeName discriminant: \" + discriminant)")
-        appendLine("$indent        }")
-        append("$indent    }, { it.value })")
+        append("$indent    $transparentLayout<$typeName, $reprType>($primitiveLayout, ::fromValue, { it.value })")
     }
 }
 

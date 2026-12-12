@@ -312,6 +312,22 @@ internal fun isUnsupportedTargetRustRelPath(
     }
 }
 
+internal fun isDisabledPointerWidthOrArchRelPath(
+    relPath: String,
+    cfgProfile: CfgTargetProfile,
+): Boolean {
+    if (cfgProfile.pointerWidth == 32) return false
+    val norm = relPath.replace('\\', '/').trimStart('/').trimEnd('/')
+    if (norm.isEmpty()) return false
+    val withoutExt = norm.substringBeforeLast('.')
+    val segs = withoutExt.split('/').filter { it.isNotEmpty() }
+    return segs.any { rawSeg ->
+        val seg = rawSeg.lowercase()
+        (seg == "b32" || seg in ARCHS_16_OR_32_BIT) &&
+            seg != cfgProfile.targetArch?.lowercase()
+    }
+}
+
 internal fun partitionCfgSelectBranchBodies(innerTrees: List<TokenTree>): List<Pair<List<TokenTree>, Boolean>>? =
     parseCfgSelectArms(innerTrees)?.let(::partitionCfgBranchArms)
 

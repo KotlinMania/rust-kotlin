@@ -309,7 +309,13 @@ internal class CastExpressionLowering(
         isSourceRawPtrOrAlias: Boolean,
     ): String {
         if (isSourceRawPtrOrAlias) {
-            return emitter.convertNumericReceiver("$atomicRecv.rawAddress", canonicalNumericTarget, NumericKind.I64)
+            val addrExpr =
+                if (sourceInferredForNum?.trim()?.endsWith("?") == true) {
+                    "($atomicRecv?.rawAddress ?: 0L)"
+                } else {
+                    "$atomicRecv.rawAddress"
+                }
+            return emitter.convertNumericReceiver(addrExpr, canonicalNumericTarget, NumericKind.I64)
         }
         if (mutableReferencePointeeType(sourceInferredForNum) != null) {
             return emitter.convertNumericReceiver("$atomicRecv.pointer.rawAddress", canonicalNumericTarget, NumericKind.I64)
@@ -327,6 +333,9 @@ internal class CastExpressionLowering(
                 if (nonNullLocalKind != null) {
                     return emitter.convertNumericReceiver("($atomicRecv!!)", canonicalNumericTarget, nonNullLocalKind)
                 }
+                if (cleanLocalBase != null && (rawPointerPointeeType(cleanLocalBase) != null || isCFnPtrType(cleanLocalBase))) {
+                    return emitter.convertNumericReceiver("($atomicRecv?.rawAddress ?: 0L)", canonicalNumericTarget, NumericKind.I64)
+                }
                 if (cleanLocalBase != "Any") {
                     error("Cannot expose an address for $inner ($localTy): the Rust pointer requires address-bearing storage")
                 }
@@ -342,7 +351,8 @@ internal class CastExpressionLowering(
             }
             val fieldTy = emitter.resolveFieldRenderedType(sourceExpr, selfTypeName)
             if (fieldTy != null && rawPointerPointeeType(fieldTy) != null) {
-                return emitter.convertNumericReceiver("$atomicRecv.rawAddress", canonicalNumericTarget, NumericKind.I64)
+                val addrExpr = if (fieldTy.trim().endsWith("?")) "($atomicRecv?.rawAddress ?: 0L)" else "$atomicRecv.rawAddress"
+                return emitter.convertNumericReceiver(addrExpr, canonicalNumericTarget, NumericKind.I64)
             }
             if (fieldTy != null && fieldTy.endsWith("?")) {
                 val nonNullFieldKind = fieldTy.removeSuffix("?").let(emitter::resolveNumericKind)
@@ -430,9 +440,10 @@ internal class CastExpressionLowering(
                         }
                     }
                     val enumKind =
-                        emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull {
-                            emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[it])
-                        } ?: NumericKind.U32
+                        emitter.scopedAbiKeysForRenderedType(prevKtType).firstNotNullOfOrNull { k ->
+                            emitter.numericKindFromScannerCode(emitter.headerContext.crateNumericTypeKinds[k])
+                                ?: emitter.headerContext.crateSimpleEnumReprs[k]?.let(emitter::resolveNumericKind)
+                        } ?: if (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses) NumericKind.U32 else NumericKind.I32
                     return emitter.convertNumericReceiver("$atomicRecv.value", canonicalNumericTarget, enumKind)
                 }
             }
@@ -508,6 +519,14 @@ internal fun KotlinJ2KEmitter.isAlreadyRenderedAsNumericKind(rendered: String, k
         }
     }
     if (hasTopLevelOperatorOutsidePostfix(s)) {
+        val shiftParts = splitTopLevelInfixWordOps(s, setOf("shl", "shr", "ushr"))
+        if (shiftParts != null && shiftParts.size >= 2 && isAlreadyRenderedAsNumericKind(shiftParts[0], kind)) {
+            return true
+        }
+        val bitParts = splitTopLevelInfixWordOps(s, setOf("or", "and", "xor"))
+        if (bitParts != null && bitParts.size >= 2 && bitParts.any { isAlreadyRenderedAsNumericKind(it, kind) }) {
+            return true
+        }
         return (kind == NumericKind.U64 && s.endsWith("uL") && !s.contains(".to")) ||
             (kind == NumericKind.U32 && s.endsWith("u") && !s.endsWith("uL") && !s.contains(".to")) ||
             (kind == NumericKind.I64 && s.endsWith("L") && !s.endsWith("uL") && !s.contains(".to"))
@@ -543,6 +562,58 @@ internal fun KotlinJ2KEmitter.isAlreadyRenderedAsNumericKind(rendered: String, k
         return isDecimalFloatLiteral(withoutSign)
     }
     return false
+}
+
+private fun splitTopLevelInfixWordOps(
+    text: String,
+    allowedOps: Set<String>,
+): List<String>? {
+    val walker = KotlinTokenWalker(text)
+    val toks = walker.tokens
+    var parenDepth = 0
+    var bracketDepth = 0
+    var braceDepth = 0
+    val splitRanges = mutableListOf<IntRange>()
+    for (idx in toks.indices) {
+        val tok = toks[idx]
+        if (tok.interpolationDepth != 0) continue
+        if (tok is KotlinLexToken.Punct) {
+            when (tok.ch) {
+                '(' -> parenDepth++
+                ')' -> if (parenDepth > 0) parenDepth--
+                '[' -> bracketDepth++
+                ']' -> if (bracketDepth > 0) bracketDepth--
+                '{' -> braceDepth++
+                '}' -> if (braceDepth > 0) braceDepth--
+                else ->
+                    if (parenDepth == 0 && bracketDepth == 0 && braceDepth == 0 &&
+                        tok.start > 0 && tok.ch in "+-*/%&|^=<>"
+                    ) {
+                        return null
+                    }
+            }
+            continue
+        }
+        if (parenDepth != 0 || bracketDepth != 0 || braceDepth != 0) continue
+        if (tok is KotlinLexToken.Ident && idx > 0 && idx < toks.lastIndex &&
+            toks[idx - 1] is KotlinLexToken.Whitespace && toks[idx + 1] is KotlinLexToken.Whitespace
+        ) {
+            if (tok.rawText in allowedOps) {
+                splitRanges += tok.start until tok.end
+            } else if (tok.rawText in setOf("shl", "shr", "ushr", "or", "and", "xor")) {
+                return null
+            }
+        }
+    }
+    if (splitRanges.isEmpty()) return null
+    val parts = mutableListOf<String>()
+    var cursor = 0
+    for (range in splitRanges) {
+        parts += text.substring(cursor, range.first).trim()
+        cursor = range.last + 1
+    }
+    parts += text.substring(cursor).trim()
+    return parts
 }
 
 private fun convertTo128BitBoxedNumeric(
@@ -3279,8 +3350,10 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
             }
         }
     }
-    if (simpleBase in inspector.declaredTypeNames &&
-        simpleBase !in inspector.typeAliasTargets &&
+    if ((
+            (simpleBase in inspector.declaredTypeNames && simpleBase !in inspector.typeAliasTargets) ||
+                simpleBase in headerContext.moduleDeclaredNominalTypeNames
+        ) &&
         simpleBase !in setOf("U128", "I128", "F16", "F128")
     ) {
         return null
@@ -3368,6 +3441,15 @@ internal fun KotlinJ2KEmitter.renderTypedNumericInitializer(
     if (kind == NumericKind.U8 || kind == NumericKind.U16 || kind == NumericKind.I8 || kind == NumericKind.I16) {
         val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
         return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
+    }
+    if (!isAlreadyRenderedAsNumericKind(rendered, kind) &&
+        kind !in setOf(NumericKind.I128, NumericKind.U128, NumericKind.F16, NumericKind.F128)
+    ) {
+        val inferred = inferExprNumericKind(core, selfTypeName)
+        if (inferred != null && inferred != kind) {
+            val suffix = NUMERIC_SUFFIX_BY_KIND.getValue(kind)
+            return if (!hasTopLevelOperatorOutsidePostfix(rendered) && rendered.endsWith(suffix)) rendered else "$recv$suffix"
+        }
     }
     return rendered
 }
@@ -3473,7 +3555,26 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
     val shapeKey = "(${inputTypes.joinToString(", ")})->$outType"
     synthesizedSamNamesByShape[shapeKey]?.let { return it }
 
-    val rawCandidate = rustTypeIdentToKotlin(currentSamNameHint ?: "FnCallback")
+    val defaultSamBase =
+        if (currentSamNameHint == null) {
+            val fileStem = headerContext.portLintSourcePath?.substringAfterLast('/')?.removeSuffix(".rs")
+            val modStem = fileStem?.let { rustModuleIdentToKotlin(it.replace('-', '_')) }
+            val pkg = headerContext.packageName.orEmpty()
+            if (fileStem != null &&
+                modStem != null &&
+                fileStem !in setOf("mod", "lib", "main") &&
+                pkg.isNotEmpty() &&
+                pkg != modStem &&
+                !pkg.endsWith(".$modStem")
+            ) {
+                "${rustTypeIdentToKotlin(fileStem)}FnCallback"
+            } else {
+                "FnCallback"
+            }
+        } else {
+            currentSamNameHint!!
+        }
+    val rawCandidate = rustTypeIdentToKotlin(defaultSamBase)
     var candidate = rawCandidate
     var suffixIdx = 1
     while (candidate in inspector.declaredTypeNames || candidate in synthesizedSamDeclarations) {
@@ -3723,6 +3824,7 @@ private fun KotlinJ2KEmitter.isNonNumericScopedAbiKey(key: String): Boolean {
     val scopedDef = headerContext.crateTypeAliasDefaults[key]
     return key in headerContext.cratePointerTypeAliases ||
         key in headerContext.crateOptionFnTypes ||
+        key in headerContext.crateStructFieldNames ||
         (
             scopedDef != null &&
                 scopedDef !in setOf("I128()", "U128()", "F16()", "F128()") &&

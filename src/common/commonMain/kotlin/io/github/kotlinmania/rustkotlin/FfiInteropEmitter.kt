@@ -738,6 +738,7 @@ internal class FfiInteropCollector(
     internal val resolveNumericKind: (String) -> NumericKind? = { null },
     private val resolveTypeAliasTarget: (String) -> SynType? = { null },
     private val resolveParamEnumSpec: (String) -> CAbiEnumParamSpec? = { null },
+    private val resolveImportedSymbolPkg: (String) -> String? = { null },
 ) {
     internal val preambles = mutableListOf<String>()
     internal val foreignFunctions = mutableListOf<ForeignFnInteropSpec>()
@@ -871,13 +872,20 @@ internal class FfiInteropCollector(
         return (encoded.substring(0, sep) == "mut") to encoded.substring(sep + 1)
     }
 
-    private fun currentSubpackageKey(): String? =
-        headerContext
+    private fun currentSubpackageKey(): String? {
+        val pkg = headerContext.packageName?.trim()?.removeSuffix(".")
+        val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+        if (!pkg.isNullOrEmpty() && !projNs.isNullOrEmpty()) {
+            if (pkg == projNs) return null
+            if (pkg.startsWith("$projNs.")) return pkg.removePrefix("$projNs.")
+        }
+        return headerContext
             .currentRelativeSourceDir
             ?.split('/')
             ?.filter { it.isNotEmpty() }
             ?.joinToString(".") { rustModuleIdentToKotlin(it) }
             ?.takeIf { it.isNotEmpty() }
+    }
 
     internal fun shadowsKotlinString(pkgName: String?): Boolean {
         if ("String" in localDeclaredTypeNames) return true
@@ -894,9 +902,60 @@ internal class FfiInteropCollector(
         return subpkg != null && stringSubpkgs?.contains(subpkg) == true
     }
 
+    private sealed class ScopedSymbolOwner {
+        data class CrateSubpackage(
+            val subpkg: String,
+        ) : ScopedSymbolOwner()
+
+        data object External : ScopedSymbolOwner()
+
+        data object Unknown : ScopedSymbolOwner()
+    }
+
+    private fun resolveScopedSymbolOwner(simple: String): ScopedSymbolOwner {
+        val curSub = currentSubpackageKey().orEmpty()
+        if (simple in localDeclaredTypeNames || simple in headerContext.moduleDeclaredTypeNames) {
+            return ScopedSymbolOwner.CrateSubpackage(curSub)
+        }
+        val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
+        fun pkgToOwner(pkg: String): ScopedSymbolOwner =
+            when {
+                projNs.isNullOrEmpty() -> ScopedSymbolOwner.Unknown
+                pkg == projNs -> ScopedSymbolOwner.CrateSubpackage("")
+                pkg.startsWith("$projNs.") -> ScopedSymbolOwner.CrateSubpackage(pkg.removePrefix("$projNs."))
+                else -> ScopedSymbolOwner.External
+            }
+        resolveImportedSymbolPkg(simple)?.let { pkg ->
+            return pkgToOwner(pkg)
+        }
+        val importedLine =
+            recordedImportLines.firstOrNull { line ->
+                val target = line.substringBefore(" as ").trim()
+                val bound = if (" as " in line) line.substringAfterLast(" as ").trim() else target.substringAfterLast('.')
+                bound == simple && !target.endsWith(".*")
+            }
+        if (importedLine != null) {
+            val impPkg = importedLine.substringBefore(" as ").trim().substringBeforeLast('.', "")
+            if (impPkg.isNotEmpty()) return pkgToOwner(impPkg)
+        }
+        val symSubs = headerContext.crateSymbolSubpackages[simple].orEmpty()
+        if (symSubs.isNotEmpty()) {
+            val best =
+                if (curSub in symSubs) {
+                    curSub
+                } else {
+                    SubpackageAffinityScorer(curSub).pickBest(symSubs)
+                }
+            if (best != null) return ScopedSymbolOwner.CrateSubpackage(best)
+        }
+        return ScopedSymbolOwner.Unknown
+    }
+
     internal fun lookupCrossFilePointerAlias(ident: String): Pair<Boolean, String>? {
         val simple = ident.substringAfterLast('.').removeSuffix("?").removePrefix("r#")
-        decodePointerAliasSpec(headerContext.cratePointerTypeAliases[ident])?.let { return it }
+        if ('.' in ident) {
+            decodePointerAliasSpec(headerContext.cratePointerTypeAliases[ident])?.let { return it }
+        }
         val mappedKt = KotlinNamingPolicy.Default.toTypeIdentifier(simple, allowRawAbi = headerContext.rawAbiMode)
         val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
         val curSub = currentSubpackageKey()
@@ -904,10 +963,24 @@ internal class FfiInteropCollector(
             decodePointerAliasSpec(headerContext.cratePointerTypeAliases["$scopePrefix.$simple"])?.let { return it }
             decodePointerAliasSpec(headerContext.cratePointerTypeAliases["$scopePrefix.$mappedKt"])?.let { return it }
             if ("$scopePrefix.$simple" in headerContext.crateNumericTypeKinds ||
-                "$scopePrefix.$mappedKt" in headerContext.crateNumericTypeKinds
+                "$scopePrefix.$mappedKt" in headerContext.crateNumericTypeKinds ||
+                "$scopePrefix.$simple" in headerContext.crateStructFieldNames ||
+                "$scopePrefix.$mappedKt" in headerContext.crateStructFieldNames
             ) {
                 return null
             }
+        }
+        when (val owner = resolveScopedSymbolOwner(mappedKt)) {
+            is ScopedSymbolOwner.External -> return null
+            is ScopedSymbolOwner.CrateSubpackage -> {
+                val prefix = owner.subpkg
+                val keySimple = if (prefix.isEmpty()) simple else "$prefix.$simple"
+                val keyKt = if (prefix.isEmpty()) mappedKt else "$prefix.$mappedKt"
+                decodePointerAliasSpec(headerContext.cratePointerTypeAliases[keySimple])?.let { return it }
+                decodePointerAliasSpec(headerContext.cratePointerTypeAliases[keyKt])?.let { return it }
+                return null
+            }
+            ScopedSymbolOwner.Unknown -> Unit
         }
         return decodePointerAliasSpec(headerContext.cratePointerTypeAliases[simple])
             ?: decodePointerAliasSpec(headerContext.cratePointerTypeAliases[mappedKt])
@@ -946,8 +1019,15 @@ internal class FfiInteropCollector(
                 else -> {
                     val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
                     val curSub = currentSubpackageKey()
-                    listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { reprMap["$it.$simple"] }
-                        ?: reprMap[simple]
+                    val directScoped =
+                        listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { reprMap["$it.$simple"] }
+                    directScoped
+                        ?: when (val owner = resolveScopedSymbolOwner(simple)) {
+                            is ScopedSymbolOwner.External -> null
+                            is ScopedSymbolOwner.CrateSubpackage ->
+                                reprMap[if (owner.subpkg.isEmpty()) simple else "${owner.subpkg}.$simple"]
+                            ScopedSymbolOwner.Unknown -> reprMap[simple]
+                        }
                 }
             } ?: return null
         val numKind = NumericKind.entries.firstOrNull { it.name == matchedRepr } ?: NumericKind.U32
@@ -1021,14 +1101,27 @@ internal class FfiInteropCollector(
         val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
         val curSub = currentSubpackageKey()
         val rawSpec =
-            (
-                if ('.' in clean && !clean.startsWith("kotlin.")) {
-                    val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
-                    rawMap[relKey]
-                } else {
-                    listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { rawMap["$it.$simple"] }
-                }
-            ) ?: rawMap[simple]
+            if ('.' in clean && !clean.startsWith("kotlin.")) {
+                val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
+                rawMap[relKey]
+            } else {
+                val localScoped = listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { rawMap["$it.$simple"] }
+                localScoped
+                    ?: when (val owner = resolveScopedSymbolOwner(simple)) {
+                        is ScopedSymbolOwner.External -> null
+                        is ScopedSymbolOwner.CrateSubpackage -> {
+                            val sub = owner.subpkg
+                            if (sub.isEmpty()) {
+                                rawMap[simple]?.takeUnless { rawMap.keys.any { k -> k.endsWith(".$simple") } }
+                            } else {
+                                rawMap["$sub.$simple"]
+                            }
+                        }
+                        ScopedSymbolOwner.Unknown -> {
+                            if (resolveNumericKind(clean) != null) null else rawMap[simple]
+                        }
+                    }
+            }
         // `Option<NonZero…>` is the bare integer in C, zero for `None`; that form is not carried here.
         val isNullable = renderedKotlinType.trim().endsWith("?")
         if (rawSpec == null) {
@@ -1050,11 +1143,23 @@ internal class FfiInteropCollector(
         val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
         if ('.' in clean && !clean.startsWith("kotlin.")) {
             val relKey = if (!projNs.isNullOrEmpty() && clean.startsWith("$projNs.")) clean.removePrefix("$projNs.") else clean
-            if (relKey in fnSet) return true
+            return relKey in fnSet
         }
         val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
         val curSub = currentSubpackageKey()
-        return listOfNotNull(curSub, curRel).distinct().any { "$it.$simple" in fnSet } || simple in fnSet
+        if (listOfNotNull(curSub, curRel).distinct().any { "$it.$simple" in fnSet }) return true
+        return when (val owner = resolveScopedSymbolOwner(simple)) {
+            is ScopedSymbolOwner.External -> false
+            is ScopedSymbolOwner.CrateSubpackage -> {
+                val sub = owner.subpkg
+                if (sub.isEmpty()) {
+                    simple in fnSet && fnSet.none { it.endsWith(".$simple") }
+                } else {
+                    "$sub.$simple" in fnSet
+                }
+            }
+            ScopedSymbolOwner.Unknown -> resolveNumericKind(clean) == null && simple in fnSet
+        }
     }
 
     private fun classifyScopedAbiBridge(
@@ -1089,7 +1194,7 @@ internal class FfiInteropCollector(
         classifyScopedAbiBridge(synType, renderedKotlinType, allowEnumParamBridge = true)
 
     fun classifyReturnAbiBridge(synType: SynType?, renderedKotlinType: String): CAbiBridgeKind =
-        classifyScopedAbiBridge(synType, renderedKotlinType, allowEnumParamBridge = false)
+        classifyScopedAbiBridge(synType, renderedKotlinType, allowEnumParamBridge = true)
 
     fun hasInteropContent(): Boolean =
         preambles.isNotEmpty() || foreignFunctions.isNotEmpty() || foreignStatics.isNotEmpty() || inlineFunctions.isNotEmpty()
@@ -1295,6 +1400,25 @@ internal class FfiInteropCollector(
             if (lastSeg?.cleanIdent() == "Option") {
                 val inner = lastSeg.arguments.firstAngleTypeArg()
                 if (inner != null && unwrapTypeAliases(inner, resolveTypeAliasTarget) is SynType.FnPtr) return true
+            }
+        }
+        return null
+    }
+
+    /**
+     * Whether [synType] is an explicit `extern` function pointer (e.g. `extern "C" fn(...)`) or `Option` of one.
+     * Used for `#[repr(C)]` struct and union fields, where an explicit ABI marks a C function address while a plain
+     * Rust `fn(...)` remains a Kotlin callable.
+     */
+    internal fun explicitExternFnPtrNullability(synType: SynType?): Boolean? {
+        if (headerContext.rawAbiMode || synType == null) return null
+        val unwrapped = unwrapTypeAliases(synType, resolveTypeAliasTarget)
+        if (unwrapped is SynType.FnPtr && unwrapped.abi != null) return false
+        if (unwrapped is SynType.Path && unwrapped.qself == null) {
+            val lastSeg = unwrapped.path.segments.last()
+            if (lastSeg?.cleanIdent() == "Option") {
+                val inner = lastSeg.arguments.firstAngleTypeArg()?.let { unwrapTypeAliases(it, resolveTypeAliasTarget) }
+                if (inner is SynType.FnPtr && inner.abi != null) return true
             }
         }
         return null
@@ -1600,14 +1724,20 @@ internal class FfiInteropCollector(
         val isRawPointerReturn = headerContext.rawAbiMode || kotlinReturnType == "Long" || retNonNullNumeric != null
         val desc = bridgeDescriptorFor(returnBridgeKind)
         val transSpec = lookupTransparentNewtypeSpec(kotlinReturnType)
+        val enumRetSpec = if (transSpec == null && !kotlinReturnType.endsWith("?")) lookupScopedEnumParamSpec(kotlinReturnType) else null
         val wrapScalarIfTransparent: (String) -> String = { expr ->
             val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
-            when (transSpec?.wrapKind) {
-                "DIRECT_CTOR" -> "$ctorName($expr)"
-                NON_ZERO_WRAP_KIND -> {
+            when {
+                transSpec?.wrapKind == "DIRECT_CTOR" -> "$ctorName($expr)"
+                transSpec?.wrapKind == NON_ZERO_WRAP_KIND -> {
                     val held = transSpec.valueKind
                     val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
                     "$ctorName.newUnchecked($heldExpr)"
+                }
+                enumRetSpec != null -> {
+                    val held = enumRetSpec.valueNumericKind
+                    val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
+                    "$ctorName.fromValue($heldExpr)"
                 }
                 else -> expr
             }
@@ -1709,6 +1839,12 @@ internal class FfiInteropCollector(
                             if (pkgName != "$coreNs.ptr") importsOut += "$coreNs.ptr.MutPtr"
                             "$simpleRet(MutPtr(${profile.ptrLongExpr}))"
                         }
+                        "HANDLE_LONG" ->
+                            if (kotlinReturnType.endsWith("?")) {
+                                "(${profile.ptrLongExpr}).let { if (it == 0L) null else $simpleRet(it) }"
+                            } else {
+                                "$simpleRet(${profile.ptrLongExpr})"
+                            }
                         else ->
                             wrapLongAddressForPointerReturn(
                                 addrExpr = profile.ptrLongExpr,
@@ -1909,6 +2045,13 @@ internal class FfiInteropCollector(
                 "(${param.kotlinName}?.${transSpec.fieldName}?.rawAddress ?: 0L)"
             } else {
                 "${param.kotlinName}.${transSpec.fieldName}.rawAddress"
+            }
+        }
+        if (transSpec != null && transSpec.wrapKind == "HANDLE_LONG") {
+            return if (ktType.endsWith("?")) {
+                "(${param.kotlinName}?.${transSpec.fieldName} ?: 0L)"
+            } else {
+                "${param.kotlinName}.${transSpec.fieldName}"
             }
         }
         val simpleKt = ktType.substringAfterLast('.')

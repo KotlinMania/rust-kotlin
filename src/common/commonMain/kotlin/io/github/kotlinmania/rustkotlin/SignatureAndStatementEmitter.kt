@@ -5737,6 +5737,12 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 val prevHint = currentSamNameHint
                 val prevExternAbi = inExternAbiSignature
                 val prevExternParam = inExternParamType
+                val forwardedToCFnPtr =
+                    !headerContext.rawAbiMode &&
+                        rawParam != null &&
+                        fnBlock != null &&
+                        ffiCollector.foreignFunctionPointerNullability(arg.patType.ty) != null &&
+                        (isExternCallForwarding || isParamForwardedToForeignFnPtr(fnBlock, rawParam))
                 currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}${pName.replaceFirstChar { it.uppercase() }}Callback"
                 if (isExternCallForwarding) {
                     inExternAbiSignature = true
@@ -5744,7 +5750,11 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 }
                 val pType =
                     try {
-                        renderType(arg.patType.ty, pTypeHelperSelf)
+                        if (forwardedToCFnPtr) {
+                            foreignFunctionPointerType(arg.patType.ty) ?: renderType(arg.patType.ty, pTypeHelperSelf)
+                        } else {
+                            renderType(arg.patType.ty, pTypeHelperSelf)
+                        }
                     } finally {
                         currentSamNameHint = prevHint
                         inExternAbiSignature = prevExternAbi
@@ -6459,7 +6469,7 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         when {
             isKotlinAnyOverride -> "override "
             effectiveFnName != fnName && "override" in openPrefix ->
-                if (headerContext.rawAbiMode || headerContext.finalClasses || asTopLevelExtension || isCompanionMember || currentAttachedImplIsObjectOwner) "" else "open "
+                if (headerContext.rawAbiMode || headerContext.finalClasses || asTopLevelExtension || isCompanionMember || currentAttachedImplIsObjectOwner || currentAttachedImplIsFinalClass) "" else "open "
             else -> openPrefix
         }
     val sigGenericParams = sig.generics.params.toList()
@@ -6765,25 +6775,28 @@ internal fun KotlinJ2KEmitter.isSingleCallExternForwardingWrapper(sig: Signature
         } ?: return false
     while (coreExpr is Expr.Cast) coreExpr = unwrapTransparentCastExpr(coreExpr.expr)
     if (coreExpr !is Expr.Call) return false
-    if (sig.abi == null) {
-        val calleePath = (unwrapParenOrGroupExpr(coreExpr.func) as? Expr.Path)?.takeIf { it.qself == null } ?: return false
-        val pathSegs = calleePath.path.segments.toList()
+    val calleePath = (unwrapParenOrGroupExpr(coreExpr.func) as? Expr.Path)?.takeIf { it.qself == null }
+    if (calleePath != null) {
         val segNames =
-            pathSegs.mapNotNull { seg ->
+            calleePath.path.segments.toList().mapNotNull { seg ->
                 val clean = seg.ident.toString().removePrefix("r#")
                 clean.takeIf(String::isNotEmpty)
             }
         val firstSeg = segNames.firstOrNull() ?: return false
-        if (firstSeg == "Self" || firstSeg.firstOrNull()?.isUpperCase() == true) return false
         val lastSeg = segNames.last()
         val calleeKt = rustFunctionIdentToKotlin(lastSeg)
         if (calleeKt !in inspector.externFnKotlinNames && lastSeg in inspector.declaredTopLevelFnRawNames) return false
-        if (!headerContext.rawAbiMode &&
-            calleeKt !in inspector.externFnKotlinNames &&
-            firstSeg !in setOf("libc", "ffi", "sys", "windows_sys")
-        ) {
-            return false
+        if (sig.abi == null) {
+            if (firstSeg == "Self" || firstSeg.firstOrNull()?.isUpperCase() == true) return false
+            if (!headerContext.rawAbiMode &&
+                calleeKt !in inspector.externFnKotlinNames &&
+                firstSeg !in setOf("libc", "ffi", "sys", "windows_sys")
+            ) {
+                return false
+            }
         }
+    } else if (sig.abi == null) {
+        return false
     }
     val sigInputs = sig.inputs.toList()
     val paramRawNames =
@@ -6803,6 +6816,62 @@ internal fun KotlinJ2KEmitter.isSingleCallExternForwardingWrapper(sig: Signature
         }
     visitor.visitBlock(block)
     return !visitor.matched
+}
+
+private fun KotlinJ2KEmitter.isParamForwardedToForeignFnPtr(
+    block: Block,
+    rawParam: String,
+): Boolean {
+    val localForeignParams = linkedMapOf<String, List<SynType>>()
+    for (stmt in block.stmts) {
+        val fm = (stmt as? Stmt.ItemStmt)?.item as? Item.ForeignMod ?: continue
+        if (itemHasDocOnlyCfg(fm)) continue
+        for (foreign in fm.items) {
+            if (foreign is io.github.kotlinmania.syn.ForeignItem.Fn && !foreignItemHasDocOnlyCfg(foreign)) {
+                localForeignParams[foreign.sig.cleanFnName()] =
+                    foreign.sig.inputs
+                        .toList()
+                        .filterIsInstance<FnArg.Typed>()
+                        .map { it.patType.ty }
+            }
+        }
+    }
+    if (localForeignParams.isEmpty()) return false
+
+    fun matchesForwardedParam(expr: Expr): Boolean {
+        var cur = unwrapParenOrGroupExpr(expr)
+        while (true) {
+            cur =
+                when {
+                    cur is Expr.Cast -> unwrapParenOrGroupExpr(cur.expr)
+                    cur is Expr.Call && singlePlainPathCleanIdent(cur.func) == "Some" && cur.args.size == 1 ->
+                        unwrapParenOrGroupExpr(cur.args.toList().single())
+                    else -> break
+                }
+        }
+        return singlePlainPathCleanIdent(cur) == rawParam
+    }
+
+    val visitor =
+        object : ScopedPredicateAstVisitor() {
+            override fun visitExprCall(e: Expr.Call) {
+                val callee = singlePlainPathCleanIdent(e.func)
+                val paramTypes = callee?.let(localForeignParams::get)
+                if (paramTypes != null) {
+                    val args = e.args.toList()
+                    for (idx in args.indices) {
+                        val pTy = paramTypes.getOrNull(idx) ?: continue
+                        if (ffiCollector.foreignFunctionPointerNullability(pTy) != null && matchesForwardedParam(args[idx])) {
+                            markMatched()
+                            return
+                        }
+                    }
+                }
+                super.visitExprCall(e)
+            }
+        }
+    visitor.visitBlock(block)
+    return visitor.matched
 }
 
 internal fun KotlinJ2KEmitter.resolveTupleElementSynTypes(synType: SynType?): List<SynType>? {

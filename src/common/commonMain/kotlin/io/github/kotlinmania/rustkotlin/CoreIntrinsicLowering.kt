@@ -1363,13 +1363,15 @@ public object CoreIntrinsicLowering {
         if (spec.rawName in setOf("__rust_alloc", "__rust_alloc_zeroed", "__rust_realloc")) return "MutPtr"
         val segCount = ((call.func as? Expr.Path)?.path?.segments?.size) ?: 0
         val isCoreSimdCall = isCoreSimdCallSite(spec, segCount, emitter, allowsimdSubpath = false)
-        if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall) return null
+        val isMemLayoutCall =
+            (segCount == 1 || spec.penultName == "mem") &&
+                spec.canonicalName in setOf("size_of", "size_of_val", "align_of", "align_of_val")
+        if (!spec.isIntrinsicsModuleCall && !isCoreSimdCall && !isMemLayoutCall) return null
         val canonical = spec.canonicalName
         if (canonical in setOf("ctpop", "ctlz", "ctlz_nonzero", "cttz", "cttz_nonzero")) return "UInt"
         if (canonical in setOf("needs_drop", "raw_eq", "likely", "unlikely")) return "Boolean"
         if (canonical in USIZE_RETURN_INTRINSICS) {
             return when {
-                emitter.currentExpectedNumericKind != null -> null
                 emitter.headerContext.rawAbiMode -> "ULong"
                 else -> "Int"
             }

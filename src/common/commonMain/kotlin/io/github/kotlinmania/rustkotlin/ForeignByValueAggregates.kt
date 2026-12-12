@@ -100,10 +100,17 @@ internal fun KotlinJ2KEmitter.staticIntegerValueOf(
 
 private fun liveFieldsOf(fields: Fields): List<Field> =
     when (fields) {
-        is Fields.Named -> fields.fields.named.toList()
-        is Fields.Unnamed -> fields.fields.unnamed.toList()
+        is Fields.Named ->
+            fields.fields.named
+                .toList()
+                .filterNot { isDocOnlyCfgAttribute(it.attrs) }
+                .distinctBy { it.ident?.cleanIdent() }
+        is Fields.Unnamed ->
+            fields.fields.unnamed
+                .toList()
+                .filterNot { isDocOnlyCfgAttribute(it.attrs) }
         is Fields.Unit -> emptyList()
-    }.filterNot { isDocOnlyCfgAttribute(it.attrs) }
+    }
 
 private fun isZeroSizedMarker(type: SynType): Boolean {
     val unwrapped = unwrapSynType(type)
@@ -122,7 +129,7 @@ private fun KotlinJ2KEmitter.structForValueType(
     ktName: String,
     rendered: String,
 ): Pair<Item.Struct, DeclaringFileLayoutScope?>? {
-    declaringFileLayoutScope?.let { scope -> return scope.structNamed(ktName)?.let { it to scope } }
+    declaringFileLayoutScope?.let { scope -> scope.structNamed(ktName)?.let { return it to scope } }
     val rawName = type.unqualifiedPath()?.lastCleanIdent()
     activeLocalBlockItems
         .filterIsInstance<Item.Struct>()
@@ -164,7 +171,7 @@ internal fun KotlinJ2KEmitter.cValueTypeOf(
     val simple = head.substringAfterLast('.')
     if (simple in setOf("ConstPtr", "MutPtr", "NonNull", "MutRef", "Ref")) return "void*"
     val typeArgs = lastSeg.arguments.angleTypeArgs()
-    val declaredHere = simple in inspector.declaredTypeNames
+    val declaredHere = simple in inspector.declaredTypeNames && simple !in inspector.typeAliasTargets
     if (!declaredHere) {
         when (resolvedLeaf) {
             "bool" -> return "bool"
@@ -172,7 +179,16 @@ internal fun KotlinJ2KEmitter.cValueTypeOf(
         }
         if (rendered == "Boolean") return "bool"
         val kind = resolveNumericKind(rendered)
-        if (kind == NumericKind.I32) return C_TYPE_OF_INT_RENDERED_LEAF[resolvedLeaf]
+        if (kind == NumericKind.I32) {
+            C_TYPE_OF_INT_RENDERED_LEAF[resolvedLeaf]?.let { return it }
+            val isKnownFixed32Alias =
+                resolvedLeaf !in setOf("usize", "isize", "size_t", "ssize_t", "ptrdiff_t") &&
+                    scopedAbiKeysForRenderedType(rendered).any { headerContext.crateNumericTypeKinds[it] == "I32" }
+            if (isKnownFixed32Alias || resolvedLeaf in setOf("pid_t", "suseconds_t", "clockid_t", "key_t", "id_t", "wchar_t")) {
+                return "int32_t"
+            }
+            return null
+        }
         C_TYPE_OF_NUMERIC_KIND[kind]?.let { return it }
         ffiCollector.lookupTransparentNewtypeSpec(rendered)?.let { spec ->
             return cHeaderTypeForBridge(spec.bridgeKind).takeIf { spec.bridgeKind != CAbiBridgeKind.BY_VALUE_OBJECT }

@@ -644,6 +644,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                 portLintDirective = "none",
                 isModuleRootSource = true,
                 moduleDeclaredTypeNames = fullInspector.declaredTypeNames + cfgModuleEmission?.dispatcher?.typeNames.orEmpty(),
+                moduleDeclaredNominalTypeNames = (fullInspector.declaredTypeNames - fullInspector.typeAliasTargets.keys),
             )
         val sharedDeclaredTypeNames = fullInspector.declaredTypeNames.toMutableSet()
         val sharedSamNamesByShape = linkedMapOf<String, String>()
@@ -662,6 +663,17 @@ internal fun translateModuleRootIntoFocusedChunks(
                         ?: fullInspector.typeAliasTargets[rustTypeIdentToKotlin(simple)]
                 },
                 resolveParamEnumSpec = { ktType -> latestEmitter?.resolveSameFileEnumParamSpec(ktType, fullInspector) },
+                resolveImportedSymbolPkg = { simple ->
+                    val em = latestEmitter
+                    em?.importedSimpleNameToPkg?.get(simple)
+                        ?: em
+                            ?.scopeBuilder
+                            ?.resolveModuleBinding(simple)
+                            ?.takeIf { !it.isModuleImport }
+                            ?.importedPath
+                            ?.substringBeforeLast('.', missingDelimiterValue = "")
+                            ?.takeIf { it.isNotEmpty() }
+                },
             )
         fun headerForChunk(chunkFileName: String): FileHeaderContext =
             if (chunkHeader.testClassName != null) {

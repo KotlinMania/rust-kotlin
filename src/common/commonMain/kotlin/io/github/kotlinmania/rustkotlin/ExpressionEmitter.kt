@@ -1796,6 +1796,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                     if (boundNames.isNotEmpty()) {
                         currentTypedLocals = currentTypedLocals + boundNames.associateWith { prevTupleElemType }
                     }
+                    renderedParam
                 } else if (prevSingleParamType != null && expr.inputs.size == 1 && renderedParam != null && ':' !in renderedParam) {
                     val unwrappedParamPat = unwrapTransparentPat(pat)
                     if (unwrappedParamPat is Pat.Tuple) {

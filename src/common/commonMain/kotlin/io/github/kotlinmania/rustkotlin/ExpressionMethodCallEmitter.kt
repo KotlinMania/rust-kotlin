@@ -1354,12 +1354,22 @@ private class MethodCallLoweringContext(
                                     emitter.currentExpectedParseTargetType = prevParseTarget
                                 }
                             }
+                        val baseRenderedArg =
+                            if (cleanMethod == "zip" &&
+                                argExpr !== expr.args.toList().getOrNull(argIdx) &&
+                                emitter.inferExprRenderedType(argExpr, selfTypeName)?.trim()?.endsWith("?") == true &&
+                                !renderedArg.endsWith("!!")
+                            ) {
+                                if (emitter.isAtomicPostfixReceiver(argExpr, renderedArg)) "$renderedArg!!" else "($renderedArg)!!"
+                            } else {
+                                renderedArg
+                            }
                         val methodRequiredTrait =
                             methodSig?.let { emitter.resolveSignatureRequiredTraitForArg(it, argIdx, selfTypeName) }
                         val adapterCoercedArg =
                             methodRequiredTrait
-                                ?.let { req -> emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, renderedArg, req, selfTypeName) }
-                                ?: renderedArg
+                                ?.let { req -> emitter.coerceExprViaConditionalTraitAdapterIfNeeded(argExpr, baseRenderedArg, req, selfTypeName) }
+                                ?: baseRenderedArg
                         val coercedArg =
                             when {
                                 sigPtrKind != null ->

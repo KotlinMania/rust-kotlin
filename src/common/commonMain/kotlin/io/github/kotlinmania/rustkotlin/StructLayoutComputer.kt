@@ -713,6 +713,31 @@ public object StructLayoutComputer {
                 layoutExpr = "$primitiveLayoutsRef.$factory<$pointeeKt>(${ptrBytes * 8L})",
             )
         }
+        if (!emitter.headerContext.rawAbiMode && isCFnPtrType(renderedFieldKt)) {
+            val isNullableFnPtr = renderedFieldKt.trim().endsWith("?")
+            val primitiveLayoutsRef = qualOrImportMemSymbol("PrimitiveLayouts", memPkg, emitter)
+            val transparentLayoutRef = qualOrImportMemSymbol("TransparentTypeLayout", memPkg, emitter)
+            val cFnPtrRef =
+                qualOrImportMemSymbol(
+                    C_FN_PTR_TYPE,
+                    "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.ffi",
+                    emitter,
+                )
+            val i64Layout = "$primitiveLayoutsRef.I64"
+            val layoutExpr =
+                if (isNullableFnPtr) {
+                    "$transparentLayoutRef<$cFnPtrRef?, Long>($i64Layout, { if (it == 0L) null else $cFnPtrRef.fromRawAddress(it) }, { it?.rawAddress ?: 0L })"
+                } else {
+                    "$transparentLayoutRef<$cFnPtrRef, Long>($i64Layout, { $cFnPtrRef.fromRawAddress(it) }, { it.rawAddress })"
+                }
+            return FieldLayoutSpec(
+                staticSize = ptrBytes,
+                staticAlign = ptrBytes,
+                sizeExpr = "${ptrBytes}L",
+                alignExpr = "${ptrBytes}L",
+                layoutExpr = layoutExpr,
+            )
+        }
         if (resolved is SynType.Array) {
             val elemRendered = emitter.renderType(resolved.elem, selfTypeName).trim()
             val elemSpec =
@@ -821,6 +846,48 @@ public object StructLayoutComputer {
                 alignExpr = nestedLayout.staticAlignBytes?.let { "${it}L" } ?: "$layout.alignBytes",
                 layoutExpr = layout,
             )
+        }
+        if (nestedDecl == null) {
+            val crossPair =
+                CrateFnAstRegistry.lookupStructInDeclaringScope(
+                    emitter.headerContext.crateFnAstRegistryKey,
+                    emitter.scopedAbiKeysForRenderedType(cleanRenderedKt) + targetKt,
+                )
+            if (crossPair != null) {
+                val (crossDecl, crossScope) = crossPair
+                if (!isOpaqueFfiHandleStruct(crossDecl) &&
+                    crossDecl.generics.params.none { it is GenericParam.TypeParam } &&
+                    crossDecl.fields !is Fields.Unit
+                ) {
+                    val previousScope = emitter.declaringFileLayoutScope
+                    emitter.declaringFileLayoutScope = crossScope
+                    val nestedLayout =
+                        try {
+                            if (keepsFieldInNativeMemory(crossDecl, targetKt, emitter)) {
+                                null
+                            } else {
+                                computeStructLayout(crossDecl, emitter, visiting)
+                            }
+                        } finally {
+                            emitter.declaringFileLayoutScope = previousScope
+                        }
+                    if (nestedLayout != null &&
+                        nestedLayout.fields.isNotEmpty() &&
+                        nestedLayout.requiredTypeLayoutParams.isEmpty() &&
+                        nestedLayout.bitfields.isEmpty()
+                    ) {
+                        val owner = cleanRenderedKt.headKotlinTypePath()
+                        val layout = "$owner.typeLayout()"
+                        return FieldLayoutSpec(
+                            staticSize = null,
+                            staticAlign = null,
+                            sizeExpr = "$layout.sizeBytes",
+                            alignExpr = "$layout.alignBytes",
+                            layoutExpr = layout,
+                        )
+                    }
+                }
+            }
         }
         return null
     }
@@ -1036,6 +1103,7 @@ public object StructLayoutComputer {
         selfTypeWithGenerics: String,
         indent: String,
         emitter: KotlinJ2KEmitter,
+        usePositionalCtor: Boolean = false,
     ): String {
         val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
         val typeLayoutRef = qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
@@ -1051,7 +1119,13 @@ public object StructLayoutComputer {
             append("$body    override val alignBytes: Long = listOf(${aligns.joinToString(", ")}).max()\n")
             append("$body    override val sizeBytes: Long = $alignUpRef(listOf(${sizes.joinToString(", ")}).max(), alignBytes)\n")
             append("$body    override fun readNative(addr: Long): $selfTypeWithGenerics =\n")
-            append("$body        $selfTypeWithGenerics(${layout.members.joinToString(", ") { "${it.kotlinFieldName} = ${it.ownedReadExpr}" }})\n")
+            val ctorArgs =
+                if (usePositionalCtor) {
+                    layout.members.joinToString(", ") { it.ownedReadExpr }
+                } else {
+                    layout.members.joinToString(", ") { "${it.kotlinFieldName} = ${it.ownedReadExpr}" }
+                }
+            append("$body        $selfTypeWithGenerics($ctorArgs)\n")
             append("$body    override fun writeNative(addr: Long, value: $selfTypeWithGenerics) {\n")
             for (member in layout.members) {
                 append("$body        value.${member.kotlinFieldName}?.let { (${member.layoutExpr}).writeNative(addr, it) }\n")

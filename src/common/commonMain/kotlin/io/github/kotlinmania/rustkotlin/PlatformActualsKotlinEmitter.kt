@@ -412,6 +412,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
         cSymbolName: String,
         preferredWin32Dll: String? = null,
         extraPosixFallback: ((StringBuilder) -> Unit)? = null,
+        win32SymbolName: String = cSymbolName,
     ) {
         val symEsc = escapeCString(cSymbolName)
         val windowsDlls = defaultWindowsDllOrder
@@ -434,20 +435,20 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 }
             }
 
-        fun appendWinDllLookupChain(dllNames: List<String>, index: Int, indent: String) {
+        fun appendWinDllLookupChain(dllNames: List<String>, index: Int, indent: String, winSymEsc: String, winSymRaw: String) {
             if (index >= dllNames.size) return
             val dllName = dllNames[index]
             val dllEsc = escapeCString(dllName)
             val handleVar = winHandleVarForDll(dllName)
             sb.append("${indent}HMODULE $handleVar = GetModuleHandleA(\"$dllEsc\");\n")
             sb.append("${indent}if ($handleVar == $nullLit) $handleVar = LoadLibraryA(\"$dllEsc\");\n")
-            sb.append("${indent}if ($handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"$symEsc\")")};\n")
-            if (!cSymbolName.startsWith("_")) {
-                sb.append("${indent}if ($ptrVarName == $nullLit && $handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"_$symEsc\")")};\n")
+            sb.append("${indent}if ($handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"$winSymEsc\")")};\n")
+            if (!winSymRaw.startsWith("_")) {
+                sb.append("${indent}if ($ptrVarName == $nullLit && $handleVar != $nullLit) $ptrVarName = ${winCast("GetProcAddress($handleVar, \"_$winSymEsc\")")};\n")
             }
             if (index + 1 < dllNames.size) {
                 sb.append("${indent}if ($ptrVarName == $nullLit) {\n")
-                appendWinDllLookupChain(dllNames, index + 1, "$indent    ")
+                appendWinDllLookupChain(dllNames, index + 1, "$indent    ", winSymEsc, winSymRaw)
                 sb.append("$indent}\n")
             }
         }
@@ -459,10 +460,11 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 add(windowsDlls.second)
             }.distinctBy { it.lowercase() }
 
+        val winSymEsc = escapeCString(win32SymbolName)
         sb.append("    static $ptrTypeDecl $ptrVarName = $nullLit;\n")
         sb.append("#ifdef _WIN32\n")
         sb.append("    if ($ptrVarName == $nullLit) {\n")
-        appendWinDllLookupChain(winDllChain, 0, "        ")
+        appendWinDllLookupChain(winDllChain, 0, "        ", winSymEsc, win32SymbolName)
         sb.append("    }\n")
         sb.append("#else\n")
         sb.append("    if ($ptrVarName == $nullLit) {\n")
@@ -512,7 +514,21 @@ internal abstract class NativeHostBridgeSourceEmitter(
             }
             sb.append("#endif\n")
         } else {
-            if (fn.isSystemAbi && !fn.isVariadic) {
+            val isWin32ReadWrite32 =
+                !fn.isVariadic &&
+                    fn.cSymbolName in setOf("read", "write") &&
+                    cRet == "int64_t" &&
+                    fn.params.size == 3
+            val win32LookupSym =
+                if (fn.cSymbolName == "lseek" && cRet == "int64_t") "_lseeki64" else fn.cSymbolName
+            if (isWin32ReadWrite32) {
+                val firstTwoTypes = cParamTypes.split(',').take(2).joinToString(",")
+                sb.append("#ifdef _WIN32\n")
+                sb.append("    typedef int32_t (*km_fn_t)($firstTwoTypes, uint32_t);\n")
+                sb.append("#else\n")
+                sb.append("    typedef $cRet (*km_fn_t)($cParamTypes);\n")
+                sb.append("#endif\n")
+            } else if (fn.isSystemAbi && !fn.isVariadic) {
                 sb.append("#ifdef _WIN32\n")
                 sb.append("    typedef $cRet (__stdcall *km_fn_t)($cParamTypes);\n")
                 sb.append("#else\n")
@@ -529,8 +545,9 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 cSymbolName = fn.cSymbolName,
                 preferredWin32Dll = resolvePreferredWin32Dll(fn),
                 extraPosixFallback = { appendPosixDynamicLookupFallbacks(it, fn, isCpp = isCpp) },
+                win32SymbolName = win32LookupSym,
             )
-            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr, resultSink)
+            appendDynamicFunctionCall(sb, fn, cRet, callArgs, hasReturn, failExpr, resultSink, isWin32ReadWrite32)
         }
     }
 
@@ -561,7 +578,16 @@ internal abstract class NativeHostBridgeSourceEmitter(
         hasReturn: Boolean,
         failExpr: String,
         resultSink: String = "",
+        isWin32ReadWrite32: Boolean = false,
     ) {
+        fun win32ReadWriteCallExpr(): String {
+            val parts = callArgs.split(',').map { it.trim() }
+            return if (isCpp) {
+                "static_cast<int64_t>(km_fn_ptr(${parts[0]}, ${parts[1]}, static_cast<uint32_t>(${parts[2]})))"
+            } else {
+                "(int64_t)km_fn_ptr(${parts[0]}, ${parts[1]}, (uint32_t)(${parts[2]}))"
+            }
+        }
         if (directReturnOnDispatch) {
             sb.append("    if (km_fn_ptr != $nullLit) {\n")
             if (fn.isVariadic) {
@@ -573,7 +599,15 @@ internal abstract class NativeHostBridgeSourceEmitter(
                 )
                 if (!hasReturn) sb.append("        return;\n")
             } else if (hasReturn) {
-                sb.append("        return km_fn_ptr($callArgs);\n")
+                if (isWin32ReadWrite32) {
+                    sb.append("#ifdef _WIN32\n")
+                    sb.append("        return ${win32ReadWriteCallExpr()};\n")
+                    sb.append("#else\n")
+                    sb.append("        return km_fn_ptr($callArgs);\n")
+                    sb.append("#endif\n")
+                } else {
+                    sb.append("        return km_fn_ptr($callArgs);\n")
+                }
             } else {
                 sb.append("        ${resultSink}km_fn_ptr($callArgs);\n        return;\n")
             }
@@ -586,7 +620,15 @@ internal abstract class NativeHostBridgeSourceEmitter(
         if (!fn.isVariadic) {
             if (hasReturn) sb.append("    $cRet km_res;\n")
             sb.append("    if (km_fn_ptr != $nullLit) {\n")
-            sb.append(if (hasReturn) "        km_res = km_fn_ptr($callArgs);\n" else "        ${resultSink}km_fn_ptr($callArgs);\n")
+            if (hasReturn && isWin32ReadWrite32) {
+                sb.append("#ifdef _WIN32\n")
+                sb.append("        km_res = ${win32ReadWriteCallExpr()};\n")
+                sb.append("#else\n")
+                sb.append("        km_res = km_fn_ptr($callArgs);\n")
+                sb.append("#endif\n")
+            } else {
+                sb.append(if (hasReturn) "        km_res = km_fn_ptr($callArgs);\n" else "        ${resultSink}km_fn_ptr($callArgs);\n")
+            }
             sb.append("    } else {\n")
             sb.append("        errno = ENOSYS;\n")
             if (hasReturn) sb.append("        km_res = $failExpr;\n")

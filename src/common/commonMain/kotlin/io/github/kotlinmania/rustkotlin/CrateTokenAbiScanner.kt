@@ -517,8 +517,9 @@ private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
 private val PRIMITIVE_SLICE_LIST_ELEMS: Set<String> =
     wordSet("Byte UByte Short UShort Int UInt Long ULong Float Double Char Boolean")
 
-private val diskCrateRawAbiMetadataCache = BoundedDiskCache<CrateRawAbiMetadata>(maxEntries = 32)
+private val diskCrateRawAbiMetadataCache = BoundedDiskCache<CrateRawAbiMetadata>(maxEntries = 16)
 private val diskExternalCrateAbiCache = BoundedDiskCache<ExternalCrateAbiMetadata>(maxEntries = 32)
+private val scannerTokensCache = BoundedDiskCache<List<TokenTree>>(maxEntries = 512)
 
 internal fun discoverCrateRawAbiMetadataFromDisk(
     inputPath: String?,
@@ -528,10 +529,21 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
     finalStructs: Boolean = false,
 ): CrateRawAbiMetadata {
     val resolvedRoot = KmPathFileTreeNavigator.resolveCrateSrcRootFromDisk(inputPath, sourceRoot) ?: return CrateRawAbiMetadata()
+    val normResolvedRoot = resolvedRoot.toString().replace('\\', '/').trimEnd('/')
+    val inputRel =
+        inputPath
+            ?.let { raw ->
+                val rawKm = KmPath(raw)
+                val canon = if (SystemFileSystem.exists(rawKm)) SystemFileSystem.resolve(rawKm) else rawKm
+                val normInput = canon.toString().replace('\\', '/')
+                if (normInput.startsWith("$normResolvedRoot/")) normInput.removePrefix("$normResolvedRoot/") else ""
+            }.orEmpty()
+    val includeUnsupportedTargets = isUnsupportedTargetRustRelPath(inputRel, TranslationSession.cfgTargetProfile)
+    val includeDisabledArchTargets = isDisabledPointerWidthOrArchRelPath(inputRel, TranslationSession.cfgTargetProfile)
     val moduleSources = TranslationSession.crateModuleSources
-    val cacheKey = "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources"
+    val cacheKey =
+        "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets"
     return diskCrateRawAbiMetadataCache.getOrPut(cacheKey) {
-        val normResolvedRoot = resolvedRoot.toString().replace('\\', '/').trimEnd('/')
         val collectedSources = mutableListOf<Pair<String, String>>()
 
         fun collectDir(dir: KmPath) {
@@ -543,7 +555,7 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
                     } else {
                         entry.name
                     }
-                if (isUnsupportedTargetRustRelPath(relEntry, TranslationSession.cfgTargetProfile)) continue
+                if (!includeUnsupportedTargets && isUnsupportedTargetRustRelPath(relEntry, TranslationSession.cfgTargetProfile)) continue
                 if (isKmDirectory(entry)) {
                     collectDir(entry)
                 } else if (isKmRegularFile(entry) && entry.name.endsWith(".rs", ignoreCase = true)) {
@@ -569,6 +581,8 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
             splitModuleRoots = splitModuleRoots,
             finalStructs = finalStructs,
             stripCargoContainerDirs = stripCargoContainers,
+            includeUnsupportedTargets = includeUnsupportedTargets,
+            includeDisabledArchTargets = includeDisabledArchTargets,
         )
     }
 }
@@ -722,6 +736,8 @@ internal fun buildCrateRawAbiMetadataFromSources(
     splitModuleRoots: Boolean = false,
     finalStructs: Boolean = false,
     stripCargoContainerDirs: Boolean = false,
+    includeUnsupportedTargets: Boolean = false,
+    includeDisabledArchTargets: Boolean = false,
 ): CrateRawAbiMetadata {
     if (sources.isEmpty()) return CrateRawAbiMetadata()
 
@@ -736,6 +752,8 @@ internal fun buildCrateRawAbiMetadataFromSources(
             splitModuleRoots = splitModuleRoots,
             finalStructs = finalStructs,
             stripCargoContainerDirs = stripCargoContainerDirs,
+            includeUnsupportedTargets = includeUnsupportedTargets,
+            includeDisabledArchTargets = includeDisabledArchTargets,
         ).scan(withLogicalModuleSources(sources, TranslationSession.crateModuleSources))
     } finally {
         TranslationSession.rawAbiMode = prevRawAbi
@@ -801,6 +819,7 @@ internal open class CrateTokenScanSink(
     val ambiguousSimpleEnumVariantTupleFields = hashSetOf<String>()
     val unitEnumVariants = linkedSetOf<String>()
     val transparentNewtypeDecls = mutableListOf<RawTransparentNewtypeDecl>()
+    val opaqueExternEnumDecls = mutableListOf<Pair<String, String>>()
     val transparentArrayNewtypes = linkedMapOf<String, String>()
     val selfAliases = linkedSetOf<String>()
     val rawPubUseLeaves = mutableListOf<PendingPubUseLeaf>()
@@ -904,6 +923,8 @@ private class CrateAbiSessionScanner(
     splitModuleRoots: Boolean,
     finalStructs: Boolean,
     stripCargoContainerDirs: Boolean = false,
+    private val includeUnsupportedTargets: Boolean = false,
+    private val includeDisabledArchTargets: Boolean = false,
 ) : CrateTokenScanSink(rawAbiMode, finalStructs, splitModuleRoots, stripCargoContainerDirs) {
     private val includedSubdirModules = linkedMapOf<String, String>()
     private val rootSelfDirModuleAliases = linkedSetOf<String>()
@@ -982,7 +1003,7 @@ private class CrateAbiSessionScanner(
         val rawNormalizedSources =
             sources
                 .map { (rel, txt) -> rel.replace('\\', '/').trimStart('/') to txt }
-                .filterNot { (rel, _) -> isUnsupportedTargetRustRelPath(rel, cfgProfile) }
+                .filterNot { (rel, _) -> !includeUnsupportedTargets && isUnsupportedTargetRustRelPath(rel, cfgProfile) }
         val skipCfgTest = "test" in cfgProfile.disabledCfgFlags || "test" !in cfgProfile.enabledCfgFlags
         val disabledModulePrefixes =
             collectCfgDisabledChildModuleRelPrefixes(
@@ -990,11 +1011,16 @@ private class CrateAbiSessionScanner(
                 cfgProfile = cfgProfile,
                 skipCfgTest = skipCfgTest,
             )
+        val effectiveDisabledPrefixes =
+            disabledModulePrefixes.filterNotTo(linkedSetOf()) { prefix ->
+                (includeUnsupportedTargets && isUnsupportedTargetRustRelPath(prefix, cfgProfile)) ||
+                    (includeDisabledArchTargets && isDisabledPointerWidthOrArchRelPath(prefix, cfgProfile))
+            }
         val normalizedSources =
-            if (disabledModulePrefixes.isEmpty()) {
+            if (effectiveDisabledPrefixes.isEmpty()) {
                 rawNormalizedSources
             } else {
-                rawNormalizedSources.filterNot { (rel, _) -> isRelPathUnderDisabledModulePrefix(rel, disabledModulePrefixes) }
+                rawNormalizedSources.filterNot { (rel, _) -> isRelPathUnderDisabledModulePrefix(rel, effectiveDisabledPrefixes) }
             }
         val byRelPath = normalizedSources.toMap()
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)
@@ -1350,6 +1376,9 @@ private class CrateAbiSessionScanner(
                 out.putScopedAndSimpleIfMissing(decl.subpkg, decl.ktName, specStr)
             }
         }
+        for ((subpkg, ktName) in opaqueExternEnumDecls) {
+            out.putScopedAndSimpleIfMissing(subpkg, ktName, "handle:OPAQUE_PTR:HANDLE_LONG")
+        }
         // An alias crosses the C boundary as the type it names does: one of core's NonZero integers as the
         // integer it holds, a transparent newtype as its field.
         fun specOfAliased(aliasKt: String): String? {
@@ -1687,7 +1716,11 @@ private class CrateAbiSessionScanner(
         }
         for ((subpkg, ktConst, leaf) in constLeafTargets) {
             val targetKt = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
-            val kind = classifyBuiltinLeaf(leaf, ktConst).second ?: numericKinds["$subpkg.$targetKt"] ?: numericKinds[targetKt]
+            val kind =
+                classifyBuiltinLeaf(leaf, "").second
+                    ?: numericKinds["$subpkg.$targetKt"]
+                    ?: resolveNumericKindAlongPubUse(targetKt, subpkg)
+                    ?: numericKinds[targetKt]
             if (kind != null) {
                 numericKinds.putScopedAndSimpleIfMissing(subpkg, ktConst, kind)
             }
@@ -3930,14 +3963,70 @@ private class CrateAbiSessionScanner(
         val scopedKey = if (subpkg.isEmpty()) ktIdent else "$subpkg.$ktIdent"
         if (pathIdents.size > 1) {
             val targetSubpkg = resolveRelativeTokenSubpkg(subpkg, pathIdents.dropLast(1))
-            val targetScopedKey = if (targetSubpkg.isEmpty()) ktIdent else "$targetSubpkg.$ktIdent"
-            numericKinds[targetScopedKey]?.let { return it }
-            if (aliasDefaults[targetScopedKey] == "false") return "BOOL"
+            if (targetSubpkg.isEmpty()) {
+                if ("" in symbolSubpackages[ktIdent].orEmpty()) {
+                    numericKinds[ktIdent]?.let { return it }
+                }
+                resolveNumericKindAlongPubUse(ktIdent, subpkg)?.let { return it }
+                if (subpkg.isNotEmpty()) {
+                    resolveNumericKindAlongPubUse(ktIdent, "")?.let { return it }
+                }
+            } else {
+                val targetScopedKey = "$targetSubpkg.$ktIdent"
+                numericKinds[targetScopedKey]?.let { return it }
+                if (aliasDefaults[targetScopedKey] == "false") return "BOOL"
+                resolveNumericKindAlongPubUse(ktIdent, targetSubpkg)?.let { return it }
+            }
         }
         numericKinds[scopedKey]?.let { return it }
+        resolveNumericKindAlongPubUse(ktIdent, subpkg)?.let { return it }
         numericKinds[ktIdent]?.let { return it }
         if ((aliasDefaults[scopedKey] ?: aliasDefaults[ktIdent]) == "false") return "BOOL"
         return null
+    }
+
+    private fun resolveNumericKindAlongPubUse(ktIdent: String, startSubpkg: String): String? {
+        if (startSubpkg.isNotEmpty()) {
+            numericKinds["$startSubpkg.$ktIdent"]?.takeIf { it.isNotEmpty() }?.let { return it }
+        }
+        val preferSupported =
+            startSubpkg.isEmpty() || !isUnsupportedTargetRustRelPath(startSubpkg.replace('.', '/'), cfgProfile)
+        val visited = hashSetOf(startSubpkg)
+        val queue = ArrayDeque<String>()
+        queue += startSubpkg
+        val matches = linkedMapOf<String, String>()
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            for (glob in rawPubUseGlobs[cur].orEmpty()) {
+                if (glob.firstOrNull() != "crate") continue
+                val nextSub =
+                    glob.drop(1).joinToString(".") { rustModuleIdentToKotlin(it.removePrefix("r#").replace('-', '_')) }
+                if (!visited.add(nextSub)) continue
+                val key = if (nextSub.isEmpty()) ktIdent else "$nextSub.$ktIdent"
+                val kind = numericKinds[key]?.takeIf { it.isNotEmpty() }
+                if (kind != null) {
+                    matches[nextSub] = kind
+                }
+                if (rawPubUseGlobs[nextSub]?.isNotEmpty() == true) {
+                    queue += nextSub
+                }
+            }
+        }
+        if (matches.isEmpty()) return null
+        val supportedMatches =
+            if (preferSupported) {
+                matches.keys.filterNot { it.isNotEmpty() && isUnsupportedTargetRustRelPath(it.replace('.', '/'), cfgProfile) }
+            } else {
+                emptyList()
+            }
+        val pool = if (supportedMatches.isNotEmpty()) supportedMatches else matches.keys.toList()
+        val bestSub =
+            if (pool.size == 1) {
+                pool[0]
+            } else {
+                SubpackageAffinityScorer(startSubpkg).pickBest(pool) ?: pool[0]
+            }
+        return matches[bestSub]
     }
 
     private fun resolveTokenTypePointerKind(
@@ -4357,7 +4446,7 @@ private class CrateAbiSessionScanner(
 }
 
 internal fun lexScannerTokens(sourceText: String): List<TokenTree> =
-    lexRustTokenTrees(sourceText)
+    scannerTokensCache.getOrPut(sourceText) { lexRustTokenTrees(sourceText) }
 
 private fun scalarKindSizeAndAlign(kind: String): Pair<Int, Int>? =
     SCANNER_SCALAR_DESCRIPTORS_BY_KIND[kind]?.sizeAlign
