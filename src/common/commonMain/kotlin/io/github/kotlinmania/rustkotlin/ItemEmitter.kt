@@ -2123,6 +2123,16 @@ private class StructDeclarationEmitter(
                     "$indent        public fun typeLayout(fieldLayout: TypeLayout<$fieldType> = $fieldLayoutDefault): TypeLayout<$selfTypeWithGenerics> = $pointerLayout"
             }
         }
+        // The layout of the struct as C sees it: the field's own layout, whatever layout an instance was
+        // built with. A value is written to and read from foreign memory through this.
+        val declaresScalarTypeLayout = transparentConcreteForSwift && hasConcreteScalarTransparentLayout(item)
+        if (!isLocalItem && !declaresScalarTypeLayout) {
+            StructLayoutComputer.nativeWrapperStorageLayoutExpr(item, emitter)?.let { storageLayout ->
+                extraCompanionMembers +=
+                    "$indent        public fun typeLayout(): TypeLayout<$selfTypeWithGenerics> = " +
+                    "TransparentTypeLayout($storageLayout, { ptr, layout -> $selfTypeWithGenerics(ptr, layout) }, { it.$fieldName })"
+            }
+        }
         return transparentConcreteForSwift
     }
 
@@ -2303,6 +2313,18 @@ private class UnionDeclarationEmitter(
         val isDataClass = wouldHaveBeenDataClass && !needsSwiftSafeUnionCtor
         if (isDataClass && fieldNameAndTypes.any { emitter.isPrimitiveArrayRenderedType(it.second) }) {
             extraUnionMembers.addAll(emitter.buildArrayAwareDataClassMethods(typeName, fieldNameAndTypes, "$indent    "))
+        }
+        if (!isLocalItem && !needsSwiftSafeUnionCtor) {
+            StructLayoutComputer.computeUnionLayout(item, emitter)?.let { unionLayout ->
+                extraUnionCompanionMembers +=
+                    StructLayoutComputer.renderUnionTypeLayoutMethod(
+                        layout = unionLayout,
+                        genericTypeParamsRendered = typeParams,
+                        selfTypeWithGenerics = selfTypeWithGenerics,
+                        indent = "$indent    ",
+                        emitter = emitter,
+                    )
+            }
         }
         val classKeyword =
             when {

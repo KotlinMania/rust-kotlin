@@ -91,6 +91,26 @@ public data class ComputedStructLayout(
     public val bitfields: List<ComputedBitfieldLayout> = emptyList(),
 )
 
+/** One member of a union: its property, its layout, and how a copy the union owns is read at `addr`. */
+internal data class UnionMemberLayout(
+    val kotlinFieldName: String,
+    val layoutExpr: String,
+    val ownedReadExpr: String,
+)
+
+internal data class ComputedUnionLayout(
+    val unionKotlinName: String,
+    val explicitAlign: Long?,
+    val members: List<UnionMemberLayout>,
+    val requiredTypeLayoutParams: List<TypeLayoutParamSpec>,
+)
+
+/** The module of another file of the crate, and how a struct that file declares is found by its Kotlin name. */
+internal class DeclaringFileLayoutScope(
+    val scopeKey: String,
+    val structNamed: (String) -> Item.Struct?,
+)
+
 public object StructLayoutComputer {
     public fun alignUp(offset: Long, align: Long): Long {
         if (align <= 1L) return offset
@@ -173,7 +193,13 @@ public object StructLayoutComputer {
     ): ComputedStructLayout? {
         val structKtName = emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(item.ident.toString()))
         if (structKtName in visiting) return null
-        val cacheKey = if (emitter.activeLocalBlockItems.any { it === item }) item.localTypeLayoutName() else structKtName
+        val declaringScope = emitter.declaringFileLayoutScope
+        val cacheKey =
+            when {
+                declaringScope != null -> "${declaringScope.scopeKey}::$structKtName"
+                emitter.activeLocalBlockItems.any { it === item } -> item.localTypeLayoutName()
+                else -> structKtName
+            }
         if (emitter.computedStructLayoutCache.containsKey(cacheKey)) {
             return emitter.computedStructLayoutCache[cacheKey]
         }
@@ -242,6 +268,14 @@ public object StructLayoutComputer {
     ): ComputedStructLayout? {
         if (!shouldEmitStructTypeLayout(item, emitter)) return null
         val repr = parseStructRepr(item.attrs)
+        // Whether a generic struct with no layout attribute gets a layout depends on what else its file
+        // does; from another file that is not known, so such a struct is taken to have none.
+        if (emitter.declaringFileLayoutScope != null &&
+            !item.generics.params.isEmpty() &&
+            !(repr.isReprC || repr.isTransparent || repr.packedAlign != null || repr.explicitAlign != null)
+        ) {
+            return null
+        }
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
         val memPkg = "$coreNs.mem"
         val ptrBytes = (emitter.activeCfgProfile.pointerWidth / 8).toLong()
@@ -268,7 +302,9 @@ public object StructLayoutComputer {
         emitter.activeTypeParamNames = prevStructTypeParams + emitter.collectGenericTypeParamNames(item.generics)
         emitter.activeConstParamNames = prevStructConstParams + emitter.collectGenericConstParamNames(item.generics)
         return try {
-            if (emitter.sourceTransparentField(item, selfWithGenerics) != null) {
+            // A one-field wrapper keeps its field in native memory or as a property, as its own file decides;
+            // from another file the two are not told apart, and either has a layout where the field has one.
+            if (emitter.declaringFileLayoutScope == null && emitter.sourceTransparentField(item, selfWithGenerics) != null) {
                 return null
             }
 
@@ -729,7 +765,18 @@ public object StructLayoutComputer {
             )
         }
         val path = resolved.unqualifiedPath() ?: return null
-        if (path.segments.last()?.arguments !is PathArguments.None) return null
+        if (path.segments.last()?.arguments !is PathArguments.None) {
+            return genericStructInstanceLayoutSpec(
+                path = path,
+                cleanRenderedKt = cleanRenderedKt,
+                selfTypeName = selfTypeName,
+                genericParamLayouts = genericParamLayouts,
+                usedTypeParams = usedTypeParams,
+                ptrBytes = ptrBytes,
+                emitter = emitter,
+                visiting = visiting,
+            )
+        }
         val singleSeg = path.segments.toList().singleOrNull()
         val singleIdent = singleSeg?.cleanIdent()
         if (singleIdent != null) {
@@ -741,16 +788,28 @@ public object StructLayoutComputer {
             }
         }
         val targetLeaf = path.lastCleanIdent() ?: return null
-        scalarLayoutSpec(targetLeaf, cleanRenderedKt, ptrBytes, memPkg, emitter)?.let { return it }
         val targetKt = rustTypeIdentToKotlin(targetLeaf)
+        // A struct the file declares under the name of a numeric type, such as `U128`, is that struct.
+        val namesDeclaredStruct = emitter.localReprCStruct(rawType) != null || structOfLayoutScope(targetKt, emitter) != null
+        if (!namesDeclaredStruct) {
+            scalarLayoutSpec(targetLeaf, cleanRenderedKt, ptrBytes, memPkg, emitter)?.let { return it }
+        }
         if (emitter.isOpaqueFfiHandleType(targetKt)) {
             return FieldLayoutSpec(0L, 1L, "0L", "1L", "$cleanRenderedKt.typeLayout()")
         }
+        // A type alias of another file that names a raw pointer, such as `PCSTR`, is that pointer.
+        if (!namesDeclaredStruct && !emitter.headerContext.rawAbiMode) {
+            emitter.ffiCollector.lookupCrossFilePointerAlias(cleanRenderedKt)?.let { (isMut, _) ->
+                val primitiveLayoutsRef = qualOrImportMemSymbol("PrimitiveLayouts", memPkg, emitter)
+                val factory = if (isMut) "mutPtrLayout" else "constPtrLayout"
+                return FieldLayoutSpec(ptrBytes, ptrBytes, "${ptrBytes}L", "${ptrBytes}L", "$primitiveLayoutsRef.$factory(${ptrBytes * 8L})")
+            }
+        }
         val localDecl = emitter.localReprCStruct(rawType)
-        val nestedDecl = localDecl ?: emitter.sameFileUniqueSimpleStruct(targetKt)
+        val nestedDecl = localDecl ?: structOfLayoutScope(targetKt, emitter)
         if (nestedDecl != null &&
             nestedDecl.generics.params.none { it is GenericParam.TypeParam } &&
-            emitter.sourceTransparentField(nestedDecl, targetKt) == null
+            !keepsFieldInNativeMemory(nestedDecl, targetKt, emitter)
         ) {
             val nestedLayout = computeStructLayout(nestedDecl, emitter, visiting) ?: return null
             if (nestedLayout.requiredTypeLayoutParams.isNotEmpty()) return null
@@ -764,6 +823,240 @@ public object StructLayoutComputer {
             )
         }
         return null
+    }
+
+    /** The struct a field's type names: one of this file, or of the file whose struct is being laid out. */
+    private fun structOfLayoutScope(
+        structKtName: String,
+        emitter: KotlinJ2KEmitter,
+    ): Item.Struct? {
+        val declaringScope = emitter.declaringFileLayoutScope ?: return emitter.sameFileUniqueStruct(structKtName)
+        return declaringScope.structNamed(structKtName)
+    }
+
+    /**
+     * Whether [decl] is a one-field wrapper whose field lives in native memory. Its own file decides that by
+     * what else the file does; from another file a wrapper that could be one is taken to be one.
+     */
+    private fun keepsFieldInNativeMemory(
+        decl: Item.Struct,
+        selfType: String,
+        emitter: KotlinJ2KEmitter,
+    ): Boolean {
+        if (emitter.declaringFileLayoutScope == null) return emitter.sourceTransparentField(decl, selfType) != null
+        if (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses) return false
+        val field = sourceSingleField(decl) ?: return false
+        if (field.ty is SynType.Ptr || field.ty is SynType.Reference) return false
+        val repr = parseStructRepr(decl.attrs)
+        return repr.isTransparent || (repr.isReprC && repr.explicitAlign != null) || !decl.generics.params.isEmpty()
+    }
+
+    /**
+     * A field whose type is a generic struct with its arguments given, such as `Elem<T>`. Its layout is that
+     * struct's `typeLayout`, called with the layout of each argument the struct's own layout reads.
+     */
+    private fun genericStructInstanceLayoutSpec(
+        path: Path,
+        cleanRenderedKt: String,
+        selfTypeName: String?,
+        genericParamLayouts: Map<String, String>,
+        usedTypeParams: MutableSet<String>,
+        ptrBytes: Long,
+        emitter: KotlinJ2KEmitter,
+        visiting: Set<String>,
+    ): FieldLayoutSpec? {
+        val lastSeg = path.segments.last() ?: return null
+        val targetKt = rustTypeIdentToKotlin(lastSeg.cleanIdent())
+        if (targetKt in emitter.activeTypeParamNames) return null
+        val decl = structOfLayoutScope(targetKt, emitter) ?: return null
+        if (isOpaqueFfiHandleStruct(decl) || keepsFieldInNativeMemory(decl, targetKt, emitter)) return null
+        val declParams = decl.generics.params.toList()
+        if (declParams.any { it is GenericParam.ConstParam }) return null
+        val typeParams = declParams.filterIsInstance<GenericParam.TypeParam>().map { rustTypeIdentToKotlin(it.ident.toString()) }
+        val typeArgs = lastSeg.arguments.angleTypeArgs()
+        if (typeParams.isEmpty() || typeArgs.size != typeParams.size) return null
+        val nested = computeStructLayout(decl, emitter, visiting) ?: return null
+        if (nested.bitfields.isNotEmpty()) return null
+        val argLayouts =
+            nested.requiredTypeLayoutParams.map { required ->
+                val index = typeParams.indexOfFirst { typeLayoutParamName(it) == required.paramName }
+                val arg = typeArgs.getOrNull(index) ?: return null
+                val argSpec =
+                    resolveFieldLayoutSpec(
+                        rawType = arg,
+                        renderedFieldKt = emitter.renderType(arg, selfTypeName).trim(),
+                        selfTypeName = selfTypeName,
+                        genericParamLayouts = genericParamLayouts,
+                        usedTypeParams = usedTypeParams,
+                        ptrBytes = ptrBytes,
+                        emitter = emitter,
+                        visiting = visiting,
+                    ) ?: return null
+                argSpec.layoutExpr
+            }
+        val owner = cleanRenderedKt.headKotlinTypePath()
+        val layout = "$owner.typeLayout${cleanRenderedKt.removePrefix(owner)}(${argLayouts.joinToString(", ")})"
+        val readsNoArgument = nested.requiredTypeLayoutParams.isEmpty()
+        val staticSize = nested.staticSizeBytes.takeIf { readsNoArgument }
+        val staticAlign = nested.staticAlignBytes.takeIf { readsNoArgument }
+        return FieldLayoutSpec(
+            staticSize = staticSize,
+            staticAlign = staticAlign,
+            sizeExpr = staticSize?.let { "${it}L" } ?: "$layout.sizeBytes",
+            alignExpr = staticAlign?.let { "${it}L" } ?: "$layout.alignBytes",
+            layoutExpr = layout,
+        )
+    }
+
+    /**
+     * The layout of a value of type [type], as an expression: what a field of that type would be read and
+     * written through. Null where the type has no layout here, or its layout reads a type parameter.
+     */
+    internal fun layoutExprOfType(
+        type: SynType,
+        emitter: KotlinJ2KEmitter,
+    ): String? {
+        val used = linkedSetOf<String>()
+        val spec =
+            resolveFieldLayoutSpec(
+                rawType = type,
+                renderedFieldKt = emitter.renderType(type, null),
+                selfTypeName = null,
+                genericParamLayouts = emptyMap(),
+                usedTypeParams = used,
+                ptrBytes = (emitter.activeCfgProfile.pointerWidth / 8).toLong(),
+                emitter = emitter,
+                visiting = emptySet(),
+            ) ?: return null
+        return spec.layoutExpr.takeIf { used.isEmpty() }
+    }
+
+    /**
+     * What a one-field wrapper that keeps its field in native memory stores there: the field's layout, with
+     * the alignment the struct asks for. Null where the field has no layout here or the struct is generic.
+     */
+    internal fun nativeWrapperStorageLayoutExpr(
+        item: Item.Struct,
+        emitter: KotlinJ2KEmitter,
+    ): String? {
+        if (!item.generics.params.isEmpty()) return null
+        val field = sourceSingleField(item) ?: return null
+        val structKtName = emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(item.ident.toString()))
+        val fieldSpec =
+            resolveFieldLayoutSpec(
+                rawType = field.ty,
+                renderedFieldKt = emitter.renderType(field.ty, structKtName),
+                selfTypeName = structKtName,
+                genericParamLayouts = emptyMap(),
+                usedTypeParams = linkedSetOf(),
+                ptrBytes = (emitter.activeCfgProfile.pointerWidth / 8).toLong(),
+                emitter = emitter,
+                visiting = setOf(structKtName),
+            ) ?: return null
+        val align = sourceStorageAlignment(item) ?: return fieldSpec.layoutExpr
+        val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
+        return "${qualOrImportMemSymbol("AlignedTypeLayout", memPkg, emitter)}(${fieldSpec.layoutExpr}, ${align}L)"
+    }
+
+    /**
+     * The layout of a `repr(C)` union whose Kotlin form holds each member as a nullable property: every member
+     * starts at the union's address, and the union is as large and as aligned as its largest member asks.
+     * Null where a member has no layout here.
+     */
+    internal fun computeUnionLayout(
+        item: Item.Union,
+        emitter: KotlinJ2KEmitter,
+    ): ComputedUnionLayout? {
+        if (emitter.headerContext.rawAbiMode || emitter.headerContext.finalClasses) return null
+        val repr = parseStructRepr(item.attrs)
+        if (!repr.isReprC || repr.packedAlign != null) return null
+        val declParams = item.generics.params.toList()
+        if (declParams.any { it is GenericParam.ConstParam }) return null
+        val unionKtName = rustTypeIdentToKotlin(item.ident.toString())
+        val genericParams = declParams.filterIsInstance<GenericParam.TypeParam>().map { rustTypeIdentToKotlin(it.ident.toString()) }
+        val selfWithGenerics = if (genericParams.isEmpty()) unionKtName else "$unionKtName<${genericParams.joinToString(", ")}>"
+        val ptrBytes = (emitter.activeCfgProfile.pointerWidth / 8).toLong()
+        val usedTypeParams = linkedSetOf<String>()
+        val members = mutableListOf<UnionMemberLayout>()
+        val seenNames = hashSetOf<String>()
+        val previousTypeParams = emitter.activeTypeParamNames
+        emitter.activeTypeParamNames = previousTypeParams + emitter.collectGenericTypeParamNames(item.generics)
+        try {
+            for ((idx, field) in item.fields.named.toList().withIndex()) {
+                if (isDocOnlyCfgAttribute(field.attrs)) continue
+                val name = rustFieldIdentToKotlin(field.ident?.toString() ?: "field$idx")
+                if (!seenNames.add(name)) continue
+                val rendered = emitter.renderType(field.ty, selfWithGenerics).trim()
+                if (emitter.isAlreadyNullableRenderedType(rendered)) return null
+                val wrapper =
+                    emitter
+                        .sameFileUniqueSimpleStruct(rendered)
+                        ?.takeIf { emitter.declaringFileLayoutScope == null }
+                        ?.let { decl -> emitter.sourceTransparentField(decl, rendered)?.let { decl to it.first } }
+                if (wrapper != null) {
+                    // A wrapper read from memory is a view of that memory; the union holds its own copy.
+                    nativeWrapperStorageLayoutExpr(wrapper.first, emitter) ?: return null
+                    val layout = "$rendered.typeLayout()"
+                    members += UnionMemberLayout(name, layout, "$rendered($layout.readNative(addr).${wrapper.second})")
+                    continue
+                }
+                val spec =
+                    resolveFieldLayoutSpec(
+                        rawType = field.ty,
+                        renderedFieldKt = rendered,
+                        selfTypeName = selfWithGenerics,
+                        genericParamLayouts = genericParams.associateWith(::typeLayoutParamName),
+                        usedTypeParams = usedTypeParams,
+                        ptrBytes = ptrBytes,
+                        emitter = emitter,
+                        visiting = setOf(unionKtName),
+                    ) ?: return null
+                members += UnionMemberLayout(name, spec.layoutExpr, "(${spec.layoutExpr}).readNative(addr)")
+            }
+        } finally {
+            emitter.activeTypeParamNames = previousTypeParams
+        }
+        if (members.isEmpty()) return null
+        val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
+        val typeLayoutRef = qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
+        return ComputedUnionLayout(
+            unionKotlinName = unionKtName,
+            explicitAlign = repr.explicitAlign,
+            members = members,
+            requiredTypeLayoutParams = usedTypeParams.map { TypeLayoutParamSpec(typeLayoutParamName(it), "$typeLayoutRef<$it>") },
+        )
+    }
+
+    /** The companion member that gives a union's layout: `typeLayout`, taking the layout of each type parameter a member is. */
+    internal fun renderUnionTypeLayoutMethod(
+        layout: ComputedUnionLayout,
+        genericTypeParamsRendered: String,
+        selfTypeWithGenerics: String,
+        indent: String,
+        emitter: KotlinJ2KEmitter,
+    ): String {
+        val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
+        val typeLayoutRef = qualOrImportMemSymbol("TypeLayout", memPkg, emitter)
+        val alignUpRef = qualOrImportMemSymbol("alignUpBytes", memPkg, emitter)
+        val fnTypeParams = if (genericTypeParamsRendered.isNotEmpty()) "$genericTypeParamsRendered " else ""
+        val paramsSig = layout.requiredTypeLayoutParams.joinToString(", ") { "${it.paramName}: ${it.paramType}" }
+        val aligns = layout.members.map { "(${it.layoutExpr}).alignBytes" } + listOfNotNull(layout.explicitAlign?.let { "${it}L" })
+        val sizes = layout.members.map { "(${it.layoutExpr}).sizeBytes" }
+        val body = "$indent        "
+        return buildString {
+            append("$indent    public fun ${fnTypeParams}typeLayout($paramsSig): $typeLayoutRef<$selfTypeWithGenerics> =\n")
+            append("${body}object : $typeLayoutRef<$selfTypeWithGenerics> {\n")
+            append("$body    override val alignBytes: Long = listOf(${aligns.joinToString(", ")}).max()\n")
+            append("$body    override val sizeBytes: Long = $alignUpRef(listOf(${sizes.joinToString(", ")}).max(), alignBytes)\n")
+            append("$body    override fun readNative(addr: Long): $selfTypeWithGenerics =\n")
+            append("$body        $selfTypeWithGenerics(${layout.members.joinToString(", ") { "${it.kotlinFieldName} = ${it.ownedReadExpr}" }})\n")
+            append("$body    override fun writeNative(addr: Long, value: $selfTypeWithGenerics) {\n")
+            for (member in layout.members) {
+                append("$body        value.${member.kotlinFieldName}?.let { (${member.layoutExpr}).writeNative(addr, it) }\n")
+            }
+            append("$body    }\n")
+            append("$body}")
+        }
     }
 
     private fun scalarLayoutSpec(

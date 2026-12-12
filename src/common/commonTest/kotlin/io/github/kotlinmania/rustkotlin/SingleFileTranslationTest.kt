@@ -642,7 +642,7 @@ class SingleFileTranslationTest {
                 "tmp/windows-sys/src/Win32/System/Console.rs" to
                     """
                     pub const STD_OUTPUT_HANDLE: u32 = 4294967285u32;
-                    windows_link::link!("kernel32.dll" "system" fn GetStdHandle(nstdhandle : u32) -> super::Foundation::HANDLE);
+                    windows_link::link!("kernel32.dll" "system" fn GetStdHandle(nstdhandle : u32) -> super::super::Foundation::HANDLE);
                     """.trimIndent(),
             )
         val written =
@@ -659,7 +659,7 @@ class SingleFileTranslationTest {
                     ),
                 sources = files,
                 dirRoot = "tmp/windows-sys/src",
-                useCrateMetadata = false,
+                useCrateMetadata = true,
                 rustKotlinProperties = RustKotlinProperties(rawAbi = true),
             )
 

@@ -802,6 +802,10 @@ internal fun KotlinJ2KEmitter.sameFileUniqueTopFn(rawName: String): Item.Fn? =
 internal fun KotlinJ2KEmitter.sameFileUniqueSimpleStruct(ktName: String): Item.Struct? =
     sameFileLayoutIndex().simpleStructsByKtName[ktName]
 
+/** The one struct of this file with the Kotlin name [ktName], generic or not. */
+internal fun KotlinJ2KEmitter.sameFileUniqueStruct(ktName: String): Item.Struct? =
+    sameFileLayoutIndex().structsByKtName[ktName]?.singleOrNull()
+
 internal fun KotlinJ2KEmitter.transparentDeclaration(owner: String?): Item.Struct? {
     val trimmed = owner?.headKotlinTypePath() ?: return null
     val idx = sameFileLayoutIndex()

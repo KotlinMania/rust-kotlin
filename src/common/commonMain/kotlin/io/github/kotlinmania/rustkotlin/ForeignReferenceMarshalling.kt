@@ -1,5 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.SynType
 
 /**
@@ -35,7 +37,7 @@ internal fun KotlinJ2KEmitter.foreignObjectReference(
     if (clean.endsWith("?")) return null
     val simple = clean.headKotlinTypePath().substringAfterLast('.')
     if (simple in ADDRESS_CARRYING_RENDERED_TYPES || resolveNumericKind(clean) != null || isOpaqueFfiHandleType(clean)) return null
-    return ForeignObjectReference(objectCopyRecipe(clean, isMut = reference.mutability != null, paramName = paramName))
+    return ForeignObjectReference(objectCopyRecipe(reference.elem, clean, isMut = reference.mutability != null, paramName = paramName))
 }
 
 /**
@@ -57,12 +59,16 @@ internal fun KotlinJ2KEmitter.foreignSharedReferenceAsObject(
     if (pointee.endsWith("?")) return null
     val simple = pointee.headKotlinTypePath().substringAfterLast('.')
     if (simple in ADDRESS_CARRYING_RENDERED_TYPES || resolveNumericKind(pointee) != null || isOpaqueFfiHandleType(pointee)) return null
-    val recipe = objectCopyRecipe(pointee, isMut = false, paramName = paramName) ?: return null
+    val recipe = objectCopyRecipe(reference.elem, pointee, isMut = false, paramName = paramName) ?: return null
     return pointee to recipe
 }
 
-/** How the object of Kotlin type [clean] is copied to native memory and back, or null if it has no layout. */
+/**
+ * How the object of Kotlin type [clean] is copied to native memory and back, or null if it has no layout.
+ * [pointee] is the Rust type the reference points at.
+ */
 private fun KotlinJ2KEmitter.objectCopyRecipe(
+    pointee: SynType,
     clean: String,
     isMut: Boolean,
     paramName: String,
@@ -99,22 +105,219 @@ private fun KotlinJ2KEmitter.objectCopyRecipe(
         )
     }
 
+    unionCopyRecipe(pointee, clean, isMut, paramName)?.let { return it }
+
+    // A struct declared in the function the C function is declared in: its layout is that function's own.
+    localReprCStruct(unwrapSynType(pointee))?.let { local ->
+        val layout = StructLayoutComputer.computeStructLayout(local, this) ?: return null
+        if (layout.requiredTypeLayoutParams.isNotEmpty() || layout.bitfields.isNotEmpty()) return null
+        return ByReferenceMarshalSpec(
+            valueLocal = paramName,
+            valueInit = null,
+            layoutExpr = "${local.localTypeLayoutName()}()",
+            copyBack = if (isMut) layout.fields.map { "$paramName.${it.kotlinFieldName} = $after.${it.kotlinFieldName}" } else emptyList(),
+            imports = emptyList(),
+        )
+    }
+
     // The file that declares a struct writes its layout; this file reads the same declaration to learn
     // whether there is one, and names it the way that file does.
-    val sameFile = sameFileUniqueSimpleStruct(simple)
-    val structDecl =
-        sameFile
-            ?: scopedAbiKeysForRenderedType(clean).firstNotNullOfOrNull { CrateFnAstRegistry.lookupStruct(headerContext.crateFnAstRegistryKey, it) }
-            ?: CrateFnAstRegistry.lookupStruct(headerContext.crateFnAstRegistryKey, simple)
-            ?: return null
-    if (!structDecl.generics.params.isEmpty() || isOpaqueFfiHandleStruct(structDecl)) return null
+    val typeArgs =
+        (unwrapSynType(pointee) as? SynType.Path)
+            ?.path
+            ?.segments
+            ?.last()
+            ?.arguments
+            ?.angleTypeArgs()
+            .orEmpty()
+    val sameFile = sameFileUniqueStruct(simple)
+    if (sameFile != null) {
+        if (isOpaqueFfiHandleStruct(sameFile)) return null
+        val wrapperField = sourceTransparentField(sameFile, clean)
+        if (wrapperField != null) {
+            StructLayoutComputer.nativeWrapperStorageLayoutExpr(sameFile, this) ?: return null
+            return ByReferenceMarshalSpec(
+                valueLocal = paramName,
+                valueInit = null,
+                layoutExpr = "$simple.typeLayout()",
+                copyBack = if (isMut) listOf("$paramName.${wrapperField.first} = $after.${wrapperField.first}") else emptyList(),
+                imports = emptyList(),
+                ownedCopy = simple to wrapperField.first,
+            )
+        }
+        return structCopyRecipe(sameFile, simple, clean, typeArgs, isMut, paramName, declaredHere = true)
+    }
+    val (structDecl, declaringScope) =
+        CrateFnAstRegistry.lookupStructInDeclaringScope(
+            headerContext.crateFnAstRegistryKey,
+            scopedAbiKeysForRenderedType(clean) + simple,
+        ) ?: return null
+    if (isOpaqueFfiHandleStruct(structDecl)) return null
+    val previousScope = declaringFileLayoutScope
+    declaringFileLayoutScope = declaringScope
+    return try {
+        structCopyRecipe(structDecl, simple, clean, typeArgs, isMut, paramName, declaredHere = false)
+    } finally {
+        declaringFileLayoutScope = previousScope
+    }
+}
+
+/**
+ * The recipe for a struct with a layout its own file writes: `TYPE_LAYOUT` or `typeLayout()` for a struct
+ * that is not generic, and for a generic one `typeLayout` called with the layout of each type argument it reads.
+ */
+private fun KotlinJ2KEmitter.structCopyRecipe(
+    structDecl: Item.Struct,
+    simple: String,
+    clean: String,
+    typeArgs: List<SynType>,
+    isMut: Boolean,
+    paramName: String,
+    declaredHere: Boolean,
+): ByReferenceMarshalSpec? {
     val layout = StructLayoutComputer.computeStructLayout(structDecl, this) ?: return null
-    if (layout.requiredTypeLayoutParams.isNotEmpty() || layout.bitfields.isNotEmpty()) return null
+    if (layout.bitfields.isNotEmpty()) return null
+    val declParams = structDecl.generics.params.toList()
+    if (declParams.any { it is GenericParam.ConstParam }) return null
+    val typeParams = declParams.filterIsInstance<GenericParam.TypeParam>().map { rustTypeIdentToKotlin(it.ident.toString()) }
+    // The type is named as the signature names it: with its package where a bare name would be another type.
+    val owner = clean.headKotlinTypePath()
+    val layoutExpr =
+        if (typeParams.isEmpty()) {
+            if (declaredHere) "$owner.TYPE_LAYOUT" else "$owner.typeLayout()"
+        } else {
+            if (typeArgs.size != typeParams.size) return null
+            // The layout of a type argument is worked out in this file, where the argument is written.
+            val previousScope = declaringFileLayoutScope
+            declaringFileLayoutScope = null
+            val argLayouts =
+                try {
+                    layout.requiredTypeLayoutParams.map { required ->
+                        val index = typeParams.indexOfFirst { StructLayoutComputer.typeLayoutParamName(it) == required.paramName }
+                        val arg = typeArgs.getOrNull(index) ?: return null
+                        StructLayoutComputer.layoutExprOfType(arg, this) ?: return null
+                    }
+                } finally {
+                    declaringFileLayoutScope = previousScope
+                }
+            "$owner.typeLayout${clean.removePrefix(owner)}(${argLayouts.joinToString(", ")})"
+        }
+    val after = "${paramName}After"
+    // From another file a one-field wrapper is not known to hold its field as a property or in native memory;
+    // read through its layout it may be a view, so a value that outlives the memory is built from the field.
+    val repr = StructLayoutComputer.parseStructRepr(structDecl.attrs)
+    val mayBeView = !declaredHere && typeParams.isEmpty() && layout.fields.size == 1 && (repr.isTransparent || (repr.isReprC && repr.explicitAlign != null))
     return ByReferenceMarshalSpec(
         valueLocal = paramName,
         valueInit = null,
-        layoutExpr = if (sameFile != null) "$simple.TYPE_LAYOUT" else "$simple.typeLayout()",
+        layoutExpr = layoutExpr,
         copyBack = if (isMut) layout.fields.map { "$paramName.${it.kotlinFieldName} = $after.${it.kotlinFieldName}" } else emptyList(),
+        imports = emptyList(),
+        ownedCopy = if (mayBeView) owner to layout.fields.single().kotlinFieldName else null,
+    )
+}
+
+/**
+ * A struct or union that C takes by value: the C type it is declared as, and how the Kotlin side hands it over,
+ * which is as the address of a copy written through its layout. Null where either is not known.
+ */
+internal fun KotlinJ2KEmitter.foreignByValueParam(
+    type: SynType,
+    renderedType: String,
+    paramName: String,
+): Pair<String, ByReferenceMarshalSpec>? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = paramName) ?: return null
+    val cType = cValueTypeOf(unwrapped) ?: return null
+    return cType to recipe
+}
+
+/** A struct or union that C returns by value, or null where its C type or its layout is not known. */
+internal fun KotlinJ2KEmitter.foreignByValueResult(
+    type: SynType,
+    renderedType: String,
+): ByValueResultSpec? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = "kmRet") ?: return null
+    // An array has no size until there is a value of it, and C returns no array by value.
+    if (recipe.valueInit != null || "kmRet." in recipe.layoutExpr || "kmRetValue" in recipe.layoutExpr) return null
+    val cType = cValueTypeOf(unwrapped) ?: return null
+    val read = "kmRetLayout.readNative($RESULT_SLOT_ADDRESS_LOCAL)"
+    return ByValueResultSpec(
+        kotlinType = clean,
+        layoutExpr = recipe.layoutExpr,
+        ownedReadExpr = recipe.ownedCopy?.let { (constructor, field) -> "$constructor($read.$field)" } ?: read,
+        cType = cType,
+        imports = recipe.imports,
+    )
+}
+
+/** The layout a static of [type] is read and written through at the address of the C symbol, with what it imports. */
+internal fun KotlinJ2KEmitter.foreignStaticValueLayout(
+    type: SynType,
+    renderedType: String,
+): Pair<String, List<String>>? {
+    val unwrapped = unwrapSynType(type)
+    if (unwrapped is SynType.Reference || unwrapped is SynType.Ptr || headerContext.rawAbiMode) return null
+    val clean = renderedType.trim()
+    if (clean.endsWith("?")) return null
+    val recipe = objectCopyRecipe(unwrapped, clean, isMut = false, paramName = "kmStatic") ?: return null
+    if (recipe.valueInit != null || "kmStatic" in recipe.layoutExpr) return null
+    return recipe.layoutExpr to recipe.imports
+}
+
+/** The union of this file that [ktName] names, where one declaration does. */
+internal fun KotlinJ2KEmitter.sameFileUnion(ktName: String): Item.Union? =
+    sameFileNestedItems(TranslationSession.sharedModuleFile?.items.orEmpty() + file.items)
+        .filterIsInstance<Item.Union>()
+        .singleOrNull { rustTypeIdentToKotlin(it.ident.toString()) == ktName }
+
+/**
+ * The recipe for a union of this file: its companion's `typeLayout`, called with the layout of each type
+ * argument a member is. What C wrote is read back as every member, since each is a view of the same bytes.
+ */
+private fun KotlinJ2KEmitter.unionCopyRecipe(
+    pointee: SynType,
+    clean: String,
+    isMut: Boolean,
+    paramName: String,
+): ByReferenceMarshalSpec? {
+    val head = clean.headKotlinTypePath()
+    val simple = head.substringAfterLast('.')
+    val unionDecl = sameFileUnion(simple) ?: return null
+    val layout = StructLayoutComputer.computeUnionLayout(unionDecl, this) ?: return null
+    val typeParams =
+        unionDecl.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.TypeParam>()
+            .map { rustTypeIdentToKotlin(it.ident.toString()) }
+    val typeArgs =
+        (unwrapSynType(pointee) as? SynType.Path)
+            ?.path
+            ?.segments
+            ?.last()
+            ?.arguments
+            ?.angleTypeArgs()
+            .orEmpty()
+    if (typeArgs.size != typeParams.size) return null
+    val argLayouts =
+        layout.requiredTypeLayoutParams.map { required ->
+            val index = typeParams.indexOfFirst { StructLayoutComputer.typeLayoutParamName(it) == required.paramName }
+            val arg = typeArgs.getOrNull(index) ?: return null
+            StructLayoutComputer.layoutExprOfType(arg, this) ?: return null
+        }
+    val after = "${paramName}After"
+    return ByReferenceMarshalSpec(
+        valueLocal = paramName,
+        valueInit = null,
+        layoutExpr = "$simple.typeLayout${clean.removePrefix(head)}(${argLayouts.joinToString(", ")})",
+        copyBack = if (isMut) layout.members.map { "$paramName.${it.kotlinFieldName} = $after.${it.kotlinFieldName}" } else emptyList(),
         imports = emptyList(),
     )
 }

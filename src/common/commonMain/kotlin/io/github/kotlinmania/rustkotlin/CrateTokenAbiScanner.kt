@@ -202,6 +202,32 @@ internal object CrateFnAstRegistry {
     ): Item.Struct? =
         if (key == null) null else registry[key]?.structItemsByKtName?.get(ktName)
 
+    /**
+     * The struct the first of [ktNames] to name one picks out, with the module that declares it: how that
+     * module scopes its name, and how another struct of the same module is found.
+     */
+    fun lookupStructInDeclaringScope(
+        key: String?,
+        ktNames: List<String>,
+    ): Pair<Item.Struct, DeclaringFileLayoutScope>? {
+        val structs = (if (key == null) null else registry[key])?.structItemsByKtName ?: return null
+        val struct = ktNames.firstNotNullOfOrNull { structs[it] } ?: return null
+
+        fun moduleOf(item: Item.Struct): String =
+            structs.entries
+                .firstOrNull { it.value === item && '.' in it.key }
+                ?.key
+                ?.substringBeforeLast('.')
+                .orEmpty()
+
+        val module = moduleOf(struct)
+        val scope =
+            DeclaringFileLayoutScope(scopeKey = "crate:$module") { name ->
+                if (module.isEmpty()) structs[name]?.takeIf { moduleOf(it).isEmpty() } else structs["$module.$name"]
+            }
+        return struct to scope
+    }
+
     fun lookupStructFieldSynType(
         key: String?,
         ownerKt: String,

@@ -481,7 +481,7 @@ class JvmNativeIoTest {
 
         assertContains(nativeActuals, "Bool(objc2FfiClsClassCheck(b.value))")
         assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassCheck(b.value))")
-        assertContains(jsActuals, "if (ffiClsClassNapiAddon != null) Bool((ffiClsClassNapiAddon.objc2FfiClsClassCheck(b.value) as Boolean))")
+        assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassCheck(b.value) as Boolean))")
         assertFalse(nativeActuals.contains("Bool()"))
         assertFalse(jvmActuals.contains("Bool()"))
         assertFalse(jsActuals.contains(": Bool =\n    throw UnsupportedOperationException"))

@@ -73,6 +73,8 @@ internal fun FfiInteropCollector.buildCHeaderContent(stemSnake: String): String 
         sb.append("#endif\n\n")
     }
 
+    sb.append(renderCAggregateTypedefs())
+
     val emittedPrototypes = linkedSetOf<String>()
     for (st in foreignStatics) {
         if (!isBridgeableStaticInCWrapper(st)) continue
@@ -80,7 +82,7 @@ internal fun FfiInteropCollector.buildCHeaderContent(stemSnake: String): String 
         if (emittedPrototypes.add(st.getterSymbolName)) {
             sb.append("$stCType ${st.getterSymbolName}(void);\n")
         }
-        if (st.isMutable && emittedPrototypes.add(st.setterSymbolName)) {
+        if (st.hasWrapperSetter && emittedPrototypes.add(st.setterSymbolName)) {
             sb.append("void ${st.setterSymbolName}($stCType km_val);\n")
         }
     }
@@ -107,6 +109,7 @@ private class CWrapperHostSourceEmitter(
     private val headerFileName: String,
 ) : NativeHostBridgeSourceEmitter(collector, isCpp = false) {
     override val directReturnOnDispatch: Boolean = true
+    override val declaresAggregateTypes: Boolean = false
     override val defaultWindowsDllOrder: Pair<String, String> = "msvcrt.dll" to "ucrtbase.dll"
 
     override fun staticGetterDedupKey(st: ForeignStaticInteropSpec): String = st.getterSymbolName
@@ -169,6 +172,10 @@ private class CWrapperHostSourceEmitter(
         val cType = cHeaderTypeForBridge(st.bridgeKind)
         sb.append("$cType ${st.getterSymbolName}(void) {\n")
         appendStaticSymbolPtrLookup(sb, st)
+        if (st.addressLayoutExpr != null) {
+            sb.append("    return km_sym_ptr;\n}\n")
+            return sb.toString()
+        }
         sb.append("    if (km_sym_ptr != NULL) {\n        return *km_sym_ptr;\n    }\n")
         sb.append("    return ${cDefaultFailureLiteral(st.bridgeKind)};\n}\n")
         return sb.toString()
@@ -197,18 +204,18 @@ private class CWrapperHostSourceEmitter(
 
         val symGuard = symbolPlatformGuard(fn.cSymbolName)
         val callArgs =
-            fn.params.joinToString(", ") { param ->
+            fn.cFunctionParams.joinToString(", ") { param ->
                 when (param.bridgeKind) {
                     CAbiBridgeKind.FILE_PTR -> "(FILE*)${param.cName}"
                     CAbiBridgeKind.DIR_PTR -> "(DIR*)${param.cName}"
-                    else -> param.cName
+                    else -> cFunctionArgForParam(param, param.cName)
                 }
             }
         val callExpr = "${fn.cSymbolName}($callArgs)"
 
         if (symGuard != null) sb.append("#if $symGuard\n")
         when (fn.returnBridgeKind) {
-            CAbiBridgeKind.VOID, CAbiBridgeKind.NEVER -> sb.append("    $callExpr;\n")
+            CAbiBridgeKind.VOID, CAbiBridgeKind.NEVER -> sb.append("    ${resultSinkOf(fn)}$callExpr;\n")
             else -> sb.append("    return ($retType)$callExpr;\n")
         }
         if (symGuard != null) {
@@ -240,15 +247,20 @@ private class CWrapperHostSourceEmitter(
         appendDynamicOrWin32DllDispatch(
             sb = sb,
             fn = fn,
-            cRet = retType,
+            cRet = fn.cFunctionReturnType,
             cParamTypes = formatCFunctionParamTypes(fn),
-            callArgs = fn.params.joinToString(", ") { it.cName },
+            callArgs = fn.cFunctionParams.joinToString(", ") { cFunctionArgForParam(it, it.cName) },
             hasReturn = hasNonVoidReturn(fn.returnBridgeKind),
+            resultSink = resultSinkOf(fn),
         )
         if (isAtexit) sb.append("#endif\n")
         sb.append("}\n")
         return sb.toString()
     }
+
+    /** Where a by-value result goes: the address the wrapper was given. */
+    private fun resultSinkOf(fn: ForeignFnInteropSpec): String =
+        fn.byValueResult?.let { "*(${it.cType}*)$RESULT_SLOT_C_PARAM = " }.orEmpty()
 
     override fun renderInlineFunction(fn: InlineCFunctionSpec): String =
         renderInlineWrapperCFunction(fn)
@@ -314,7 +326,7 @@ private class NativeActualsEmitter(
 
     override fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String {
         val (getterCallee, getterImport) = resolveCinteropCallee(st.getterWrapperSymbolName)
-        val setterPair = if (st.isMutable) resolveCinteropCallee(st.setterWrapperSymbolName) else null
+        val setterPair = if (st.hasWrapperSetter) resolveCinteropCallee(st.setterWrapperSymbolName) else null
         val rendered = renderStandardStaticProperty(st, getterCallee, setterPair?.first)
         val renderedTokens = extractIdentifierTokens(rendered)
         if (getterCallee in renderedTokens) imports += getterImport
@@ -346,31 +358,14 @@ internal fun FfiInteropCollector.renderWasmWasiScalarArgument(param: InteropPara
         else -> error("Not a scalar Wasm ABI parameter: ${param.bridgeKind}")
     }
 
-internal fun FfiInteropCollector.renderWasmWasiScalarReturn(
-    rawCall: String,
-    kotlinType: String,
-    kind: CAbiBridgeKind,
-): String {
-    if (kind == CAbiBridgeKind.BOOL) return "($rawCall != 0)"
-    if (kind == CAbiBridgeKind.VOID || kind == CAbiBridgeKind.NEVER) return rawCall
-    val numericKind = resolveNumericKind(kotlinType)
-    val conversion =
-        if (numericKind != null) {
-            conversionMethodForNumericKind(numericKind)
-        } else {
-            bridgeDescriptorFor(kind).defaultReturnConv
-                ?: when (kind) {
-                    CAbiBridgeKind.I8 -> "toByte"
-                    CAbiBridgeKind.I16 -> "toShort"
-                    else -> null
-                }
-        }
-    return if (conversion == null) rawCall else "$rawCall.$conversion()"
-}
-
 internal fun FfiInteropCollector.buildWasmWasiActualsKotlinContent(pkgName: String?): String =
     WasmWasiActualsEmitter(this, pkgName).emit()
 
+/**
+ * The bindings of a module on wasm32-wasi. The C wrapper is an import module; an address it is given lies in
+ * this module's linear memory, which is where the runtime allocates on this target, so a pointer is passed as the
+ * 32-bit address it is, as it is in a Rust build for the same target.
+ */
 private class WasmWasiActualsEmitter(
     collector: FfiInteropCollector,
     pkgName: String?,
@@ -380,81 +375,108 @@ private class WasmWasiActualsEmitter(
 
     override val fileOptIns: List<String> = listOf("ExperimentalUnsignedTypes::class", "ExperimentalWasmInterop::class")
     override val leadingComment: String =
-        "// The host must provide the C companion wrapper exports in import module $module."
+        "// The host provides the C wrapper as import module $module, over this module's linear memory."
+
+    /** What the wrapper takes or returns for a bridge kind: a scalar as itself, an address as 32 bits. */
+    private fun wasmTypeOf(kind: CAbiBridgeKind): String = wasmWasiScalarType(kind) ?: "Int"
 
     private fun importFunction(
         symbol: String,
-        params: List<InteropParamSpec>,
-        returnKind: CAbiBridgeKind,
+        paramTypes: List<String>,
+        returnType: String,
     ): String {
         val name = "wasi${toPascalCaseIdentifierPart(symbol)}"
         if (emittedImports.add(symbol)) {
-            val paramsSig = params.joinToString(", ") { "${it.kotlinName}: ${wasmWasiScalarType(it.bridgeKind)}" }
+            val paramsSig = paramTypes.mapIndexed { idx, type -> "p$idx: $type" }.joinToString(", ")
+            val retSuffix = if (returnType == "Unit") "" else ": $returnType"
             actualBlocks +=
                 "@kotlin.wasm.WasmImport(\"$module\", \"$symbol\")\n" +
-                "private external fun $name($paramsSig): ${wasmWasiScalarType(returnKind)}"
+                "private external fun $name($paramsSig)$retSuffix"
         }
         return name
     }
 
-    private fun renderWasmWasiStatic(st: ForeignStaticInteropSpec): String {
-        val isScalar = wasmWasiScalarType(st.bridgeKind) !in listOf(null, "Unit")
-        val unsupportedExpr =
-            "throw UnsupportedOperationException(\"WasmWasi foreign static ${st.cSymbolName} requires a host memory/aggregate ABI adapter\")"
-        val getter =
-            if (isScalar) {
-                val callee = importFunction(st.getterSymbolName, emptyList(), st.bridgeKind)
-                collector.renderWasmWasiScalarReturn("$callee()", st.kotlinType, st.bridgeKind)
-            } else {
-                unsupportedExpr
-            }
-        val setter =
-            when {
-                !st.isMutable -> null
-                isScalar -> {
-                    val param = st.asSetterParamSpec()
-                    val callee = importFunction(st.setterSymbolName, listOf(param), CAbiBridgeKind.VOID)
-                    "$callee(${collector.renderWasmWasiScalarArgument(param)})"
-                }
-                else -> unsupportedExpr
-            }
-        return renderStaticPropertyDecl(st, getter, setter)
+    /** A Kotlin string handed to C: its bytes and a terminating zero, copied to linear memory for the call. */
+    private fun withStringMarshal(
+        param: InteropParamSpec,
+        noStringConvEnabled: Boolean,
+    ): InteropParamSpec {
+        if (!param.isDirectStringBridge(noStringConvEnabled)) return param
+        val name = param.kotlinName
+        val text = if (param.kotlinType.endsWith("?")) "($name ?: \"\")" else name
+        val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(collector.headerContext)
+        return param.copy(
+            byReference =
+                ByReferenceMarshalSpec(
+                    valueLocal = "${name}Bytes",
+                    valueInit = "($text.encodeToByteArray() + 0.toByte()).toUByteArray()",
+                    layoutExpr = "PrimitiveArrayLayouts.uByteArray(${name}Bytes.size)",
+                    copyBack = emptyList(),
+                    imports = listOf("$coreNs.mem.PrimitiveArrayLayouts"),
+                ),
+        )
     }
 
-    private fun renderWasmWasiCallable(entry: CallableInteropEntry): String {
-        if (entry.isVariadicFallback ||
-            wasmWasiScalarType(entry.returnBridgeKind) == null ||
-            entry.params.any { wasmWasiScalarType(it.bridgeKind) in listOf(null, "Unit") }
-        ) {
-            return collector.renderUnsupportedActualFunction(
-                entry.visibilityPrefix,
-                entry.kotlinName,
-                entry.params,
-                entry.kotlinReturnType,
-                entry.returnBridgeKind,
-                entry.isVariadicFallback,
-                "WasmWasi FFI requires a host memory/callback/aggregate or variadic ABI adapter for ${entry.wrapperSymbolName}",
-            )
+    override fun convertParamArg(param: InteropParamSpec, noStringConvEnabled: Boolean): String {
+        if (param.byReference != null && param.isDirectStringBridge(noStringConvEnabled) && param.kotlinType.endsWith("?")) {
+            return "if (${param.kotlinName} == null) 0 else ${param.byReferenceAddressLocal}.toInt()"
         }
-        val callee = importFunction(entry.wrapperSymbolName, entry.params, entry.returnBridgeKind)
-        val signature = formatKotlinActualParamsSig(entry.params, isVariadic = false)
-        val call = "$callee(${entry.params.joinToString(", ") { collector.renderWasmWasiScalarArgument(it) }})"
-        return if (entry.returnBridgeKind == CAbiBridgeKind.NEVER) {
-            "${entry.visibilityPrefix}${collector.kotlinImplementationModifier}fun ${entry.kotlinName}($signature): Nothing {\n" +
-                "    $call\n    error(\"C noreturn function ${entry.wrapperSymbolName} returned\")\n}"
+        return if (wasmWasiScalarType(param.bridgeKind) == null) {
+            "${collector.renderPointerParamToLong(param)}.toInt()"
         } else {
-            val result = collector.renderWasmWasiScalarReturn(call, entry.kotlinReturnType, entry.returnBridgeKind)
-            "${entry.visibilityPrefix}${collector.kotlinImplementationModifier}fun ${entry.kotlinName}($signature): ${entry.kotlinReturnType} =\n    $result"
+            collector.renderWasmWasiScalarArgument(param)
         }
     }
 
-    override fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String = renderWasmWasiStatic(st)
+    override fun convertReturnExpr(
+        rawCall: String,
+        kotlinReturnType: String,
+        returnBridgeKind: CAbiBridgeKind,
+        returnDefaultExpr: String,
+    ): String =
+        collector.renderBridgeReturnConversion(
+            rawCall = rawCall,
+            kotlinReturnType = kotlinReturnType,
+            returnBridgeKind = returnBridgeKind,
+            returnDefaultExpr = returnDefaultExpr,
+            pkgName = pkgName,
+            importsOut = imports,
+            profile =
+                BridgeReturnConversionProfile(
+                    subIntBase =
+                        when (returnBridgeKind) {
+                            CAbiBridgeKind.I8 -> "$rawCall.toByte()"
+                            CAbiBridgeKind.I16 -> "$rawCall.toShort()"
+                            else -> rawCall
+                        },
+                    i64Base = rawCall,
+                    u64Base = "$rawCall.toULong()",
+                    // An address is an unsigned 32-bit offset into linear memory.
+                    ptrLongExpr = "$rawCall.toUInt().toLong()",
+                    boolExpr = "($rawCall != 0)",
+                    f32Expr = rawCall,
+                    f64Expr = rawCall,
+                    fallbackNonScalar = returnDefaultExpr,
+                ),
+        )
 
-    override fun renderUnbridgeableStatic(st: ForeignStaticInteropSpec): String = renderWasmWasiStatic(st)
+    override fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String {
+        val getter = importFunction(st.getterSymbolName, emptyList(), wasmTypeOf(st.bridgeKind))
+        val setter = if (st.hasWrapperSetter) importFunction(st.setterSymbolName, listOf(wasmTypeOf(st.bridgeKind)), "Unit") else null
+        return renderStandardStaticProperty(st, getter, setter)
+    }
 
-    override fun renderBridgeableCallable(entry: CallableInteropEntry): String = renderWasmWasiCallable(entry)
-
-    override fun renderUnbridgeableCallable(entry: CallableInteropEntry): String = renderWasmWasiCallable(entry)
+    override fun renderBridgeableCallable(entry: CallableInteropEntry): String {
+        val prepared = entry.copy(params = entry.params.map { withStringMarshal(it, entry.noStringConvEnabled) })
+        val variadicTypes = if (entry.isVariadicCall) listOf("Int", "Long", "Long", "Long", "Long") else emptyList()
+        val callee =
+            importFunction(
+                symbol = entry.wrapperSymbolName,
+                paramTypes = prepared.params.map { wasmTypeOf(it.bridgeKind) } + variadicTypes,
+                returnType = if (entry.returnBridgeKind == CAbiBridgeKind.NEVER) "Unit" else wasmTypeOf(entry.returnBridgeKind),
+            )
+        return renderStandardCallable(prepared, callee)
+    }
 }
 
 internal fun wasmJsInteropTypeForParam(
@@ -480,11 +502,13 @@ internal fun renderWasmJsExternalDecl(
     returnType: String,
     ffiModName: String,
 ): String {
+    // The loaded addon is the first argument, so a call reads the property that loads it.
     val jsParamNames = paramTypes.indices.joinToString(", ") { "p$it" }
-    val ktParams = paramTypes.mapIndexed { idx, t -> "p$idx: $t" }.joinToString(", ")
+    val jsAllParams = (listOf("addon") + paramTypes.indices.map { "p$it" }).joinToString(", ")
+    val ktParams = (listOf("addon: JsAny?") + paramTypes.mapIndexed { idx, t -> "p$idx: $t" }).joinToString(", ")
     val retSuffix = if (returnType == "Unit") "" else ": $returnType"
     val wasmFnName = "wasm${toPascalCaseIdentifierPart(wrapperSymbolName)}"
-    return "@JsFun(\"($jsParamNames) => globalThis.__km_napi_$ffiModName.$wrapperSymbolName($jsParamNames)\")\n" +
+    return "@JsFun(\"($jsAllParams) => addon.$wrapperSymbolName($jsParamNames)\")\n" +
         "private external fun $wasmFnName($ktParams)$retSuffix"
 }
 
@@ -500,15 +524,13 @@ private class WasmJsActualsEmitter(
     private val stemPascal: String,
     private val ffiModName: String,
 ) : PlatformActualsKotlinEmitter(collector, pkgName) {
-    private val availPropName = "${stemPascal.replaceFirstChar { it.lowercase() }}NapiAvailable"
+    private val addonPropName = "${stemPascal.replaceFirstChar { it.lowercase() }}NapiAddon"
     private val externalDecls = mutableListOf<String>()
     private val emittedExternals = linkedSetOf<String>()
     private var usesAddon = false
 
     override val fileOptIns: List<String> = listOf("ExperimentalUnsignedTypes::class", "ExperimentalWasmJsInterop::class")
-    override val unbridgeableThrowsAddonError: Boolean = true
     override val stringifyVariadicArgs: Boolean = true
-    override val addonAvailabilityGuard: String = availPropName
 
     override fun convertParamArg(param: InteropParamSpec, noStringConvEnabled: Boolean): String =
         collector.renderJsOrWasmParamConversion(param, noStringConvEnabled)
@@ -530,7 +552,7 @@ private class WasmJsActualsEmitter(
     override fun renderBridgeableStatic(st: ForeignStaticInteropSpec): String {
         usesAddon = true
         registerExternalIfNeeded(st.getterWrapperSymbolName, emptyList(), wasmJsInteropTypeForReturn(st.bridgeKind, ktStringType))
-        if (st.isMutable) {
+        if (st.hasWrapperSetter) {
             val setterType = wasmJsInteropTypeForParam(st.asSetterParamSpec(), noStringConvEnabled = true, ktStringType = ktStringType)
             registerExternalIfNeeded(st.setterWrapperSymbolName, listOf(setterType), "Unit")
         }
@@ -538,6 +560,7 @@ private class WasmJsActualsEmitter(
             st = st,
             getterCallee = "wasm${toPascalCaseIdentifierPart(st.getterWrapperSymbolName)}",
             setterCallee = "wasm${toPascalCaseIdentifierPart(st.setterWrapperSymbolName)}",
+            leadingArg = addonPropName,
         )
     }
 
@@ -554,17 +577,17 @@ private class WasmJsActualsEmitter(
 
     override fun renderBridgeableCallable(entry: CallableInteropEntry): String {
         usesAddon = true
-        return renderStandardCallable(entry, "wasm${toPascalCaseIdentifierPart(entry.wrapperSymbolName)}")
+        return renderStandardCallable(entry, "wasm${toPascalCaseIdentifierPart(entry.wrapperSymbolName)}", leadingArg = addonPropName)
     }
 
     override fun prependPreambleBlocks(blocks: MutableList<String>) {
         if (!usesAddon) return
-        val initJs = "() => { ${buildNodeNapiLoaderJsBody(ffiModName, returnBooleanStatus = true)}}"
+        val loadJs = "() => { ${buildNodeNapiLoaderJsBody(ffiModName, returnBooleanStatus = false)}}"
         blocks.add(
             0,
-            "@JsFun(\"$initJs\")\n" +
-                "private external fun init${stemPascal}NapiAddon(): Boolean\n\n" +
-                "private val $availPropName: Boolean = init${stemPascal}NapiAddon()\n\n" +
+            "@JsFun(\"$loadJs\")\n" +
+                "private external fun load${stemPascal}NapiAddon(): JsAny?\n\n" +
+                "private val $addonPropName: JsAny? = load${stemPascal}NapiAddon()\n\n" +
                 externalDecls.joinToString("\n\n"),
         )
     }

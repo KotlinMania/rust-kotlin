@@ -390,6 +390,7 @@ internal data class ForeignFnRenderContext(
     val isSystemAbi: Boolean,
     val attrs: List<Attribute> = foreign.attrs,
     val dllName: String? = null,
+    val byValueResult: ByValueResultSpec? = null,
 )
 
 internal sealed class ForeignFnEmissionStrategy {
@@ -439,12 +440,38 @@ internal sealed class ForeignFnEmissionStrategy {
                     existingScopeNames = emitter.topLevelSignatureCounts.keys,
                 )
             val retSynTy = extractReturnSynType(ctx.foreign.sig.output)
+            // The hoisted function is declared outside the function that declares a local struct, so it cannot
+            // name the struct or its layout. It is generic in each such struct instead, and is given the layout.
+            val localStructs =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .map { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(it.ident.toString())) to "${it.localTypeLayoutName()}()" }
+                    .filter { (name, layoutCall) ->
+                        ctx.interopParams.any { p -> name in extractIdentifierTokens(p.kotlinType) && p.byReference?.layoutExpr?.contains(layoutCall) == true }
+                    }.distinctBy { it.first }
+            val layoutParamNames = localStructs.map { StructLayoutComputer.typeLayoutParamName(it.first) }
+            val layoutParams = localStructs.mapIndexed { idx, (name, _) -> "${layoutParamNames[idx]}: TypeLayout<$name>" }
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
+            val hoistedParams =
+                if (localStructs.isEmpty()) {
+                    ctx.interopParams
+                } else {
+                    ctx.interopParams.map { p ->
+                        val marshal = p.byReference ?: return@map p
+                        var layoutExpr = marshal.layoutExpr
+                        for ((idx, local) in localStructs.withIndex()) layoutExpr = layoutExpr.replace(local.second, layoutParamNames[idx])
+                        p.copy(byReference = marshal.copy(layoutExpr = layoutExpr, imports = marshal.imports + "$coreNs.mem.TypeLayout"))
+                    }
+                }
             collector.recordForeignFunction(
                 visibilityPrefix = "internal ",
                 kotlinName = hoistedName,
                 rawRustName = ctx.rawFnName,
                 attrs = ctx.attrs,
-                params = ctx.interopParams,
+                params = hoistedParams,
+                kotlinTypeParams = localStructs.map { it.first },
+                layoutParams = layoutParams,
+                byValueResult = ctx.byValueResult,
                 kotlinReturnType = ctx.retRendered,
                 returnSynType = retSynTy,
                 isVariadic = ctx.foreign.sig.variadic != null,
@@ -455,16 +482,23 @@ internal sealed class ForeignFnEmissionStrategy {
                 isSystemAbi = ctx.isSystemAbi,
             )
             if (collector.emitsExpectDeclarations) {
+                val typeParamsPart = if (localStructs.isEmpty()) "" else "<${localStructs.joinToString(", ") { it.first }}> "
+                val paramsText = ctx.interopParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
                 val hoistedSig =
                     ctx.sig
-                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $hoistedName(")
+                        .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $typeParamsPart$hoistedName(")
                         .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
+                        .let { sig ->
+                            if (layoutParams.isEmpty()) sig else sig.replaceFirst("($paramsText", "($paramsText, ${layoutParams.joinToString(", ")}")
+                        }
+                if (layoutParams.isNotEmpty()) CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.TypeLayout")
                 collector.recordHoistedExpectDeclaration("internal $hoistedSig")
             }
             val wrapperSig = ctx.sig.replaceFirst("expect fun ", "fun ")
             val callArgs =
                 buildList {
                     for (p in ctx.interopParams) add(p.kotlinName)
+                    for (local in localStructs) add(local.second)
                     if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
                 }.joinToString(", ")
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}$wrapperSig = $hoistedName($callArgs)"
@@ -488,6 +522,7 @@ internal sealed class ForeignFnEmissionStrategy {
                 linkLibrary = ctx.modLinkSpec?.name,
                 linkKind = ctx.modLinkSpec?.kind,
                 isSystemAbi = ctx.isSystemAbi,
+                byValueResult = ctx.byValueResult,
             )
             return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig}"
         }
@@ -538,6 +573,13 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                         scopeBuilder.exitDef()
                     } ?: continue
                 val retDefault = if (retRendered == "Unit") "" else renderFallbackDefaultForRenderedType(retRendered)
+                val retSyn = extractReturnSynType(foreign.sig.output)
+                val byValueResult =
+                    if (retSyn != null && ffiCollector.classifyReturnAbiBridge(retSyn, retRendered) == CAbiBridgeKind.BY_VALUE_OBJECT) {
+                        foreignByValueResult(retSyn, retRendered)
+                    } else {
+                        null
+                    }
                 out +=
                     ForeignFnEmissionStrategy.emit(
                         ForeignFnRenderContext(
@@ -556,6 +598,7 @@ internal fun KotlinJ2KEmitter.renderItemForeignMod(
                             isLocalItem = isLocalItem,
                             modLinkSpec = modLinkSpec,
                             isSystemAbi = isSystemAbi,
+                            byValueResult = byValueResult,
                         ),
                     )
             }
@@ -615,6 +658,7 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
     val isMut = foreign.mutability is StaticMutability.Mut
     val kw = if (isMut) "var" else "val"
     val defaultExpr = renderFallbackDefaultForRenderedType(ty)
+    val valueLayout = foreignStaticValueLayout(foreign.ty, ty)
     val isUnstableAllocMarker =
         rawIdent == "__rust_no_alloc_shim_is_unstable" || rawIdent == "__rust_no_alloc_shim_is_unstable_v2"
     return when {
@@ -635,6 +679,8 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             ffiCollector.recordHoistedExpectDeclaration("internal expect $kw $hoistedName: $ty")
             when {
@@ -661,6 +707,8 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
                 kotlinType = ty,
                 isMutable = isMut,
                 defaultExpr = defaultExpr,
+                valueLayoutExpr = valueLayout?.first,
+                valueLayoutImports = valueLayout?.second.orEmpty(),
             )
             "$stTrivia$doc$indent${vis}expect $kw $name: $ty"
         }
@@ -722,10 +770,14 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                     } else {
                         foreignObjectReference(arg.patType.ty, pType, pName)
                     }
+                val classified = if (objectReference == null) ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType) else null
+                // A struct or union taken by value reaches C as the address of a copy, which the wrapper passes on by value.
+                val byValue = if (classified == CAbiBridgeKind.BY_VALUE_OBJECT) foreignByValueParam(arg.patType.ty, pType, pName) else null
                 val bridge =
                     when {
-                        objectReference == null -> ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
-                        objectReference.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
+                        byValue != null -> CAbiBridgeKind.OPAQUE_PTR
+                        classified != null -> classified
+                        objectReference?.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
                         // An object taken by reference with no layout to copy it through cannot be handed to C.
                         else -> CAbiBridgeKind.BY_VALUE_OBJECT
                     }
@@ -737,7 +789,8 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                         kotlinType = pType,
                         cType = pType,
                         bridgeKind = bridge,
-                        byReference = objectReference?.marshal,
+                        byReference = byValue?.second ?: objectReference?.marshal,
+                        byValueCType = byValue?.first,
                     )
                 params += "$pName: $pType"
                 paramIdx++
