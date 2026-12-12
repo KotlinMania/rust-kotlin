@@ -588,11 +588,16 @@ internal class FfiInteropCollector(
 
     private val kotlinSourceRoot = headerContext.kotlinOutputPath?.let(::kotlinOutputSourceRoot)
     private val kotlinPlatform = kotlinSourceRoot?.let(::ffiPlatformForSourceRoot)
+    private val kotlinSourceSet = kotlinSourceRoot.orEmpty().substringAfterLast('/')
+
+    // A module's inline tests are a second file of the same module, in a test source set that every platform
+    // compiles. Their bindings are named for that source set, so they stand beside the module's own.
+    private val isSharedTestSourceSet = kotlinPlatform == null && kotlinSourceSet.endsWith("Test")
     private val sourceSetSuffix =
-        if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
-            ""
-        } else {
-            "_${sanitizeCSymbolPart(kotlinSourceRoot.orEmpty().substringAfterLast('/'))}"
+        when {
+            kotlinPlatform == FfiKotlinPlatform.WasmWasi -> ""
+            kotlinPlatform != null || isSharedTestSourceSet -> "_${sanitizeCSymbolPart(kotlinSourceSet)}"
+            else -> ""
         }
 
     internal val emitsExpectDeclarations: Boolean
@@ -1048,7 +1053,11 @@ internal class FfiInteropCollector(
         if (!hasInteropContent()) return emptyList()
 
         val localStemSnake = computeStemSnake(headerContext)
-        val localStemPascal = KotlinNamingPolicy.Default.toTypeIdentifier(localStemSnake, allowRawAbi = false)
+        // The JVM gives each file a class named for it: a test file's actuals must not take the name the
+        // module's own actuals have in the main compilation.
+        val localStemPascal =
+            KotlinNamingPolicy.Default.toTypeIdentifier(localStemSnake, allowRawAbi = false) +
+                if (isSharedTestSourceSet) kotlinSourceSet.replaceFirstChar(Char::uppercaseChar) else ""
         val cinteropStemSnake = computeCInteropStemSnake(headerContext) + sourceSetSuffix
         val cinteropStemPascal = KotlinNamingPolicy.Default.toTypeIdentifier(cinteropStemSnake, allowRawAbi = false)
         val ffiModName = computeFfiModuleNameLower(headerContext)
@@ -2447,15 +2456,32 @@ private fun extractDeclaredPackageDirectory(kotlinSource: String): String? {
     return null
 }
 
+private const val ANDROID_MAIN_SOURCE_ROOT = "src/android/jvm/androidMain"
+private const val ANDROID_HOST_TEST_SOURCE_ROOT = "src/android/jvm/androidHostTest"
+private const val ANDROID_DEVICE_TEST_SOURCE_ROOT = "src/android/jvm/androidDeviceTest"
+
+/** The source root of the test compilation beside [mainSourceRoot]; Android's first, of its two. */
+private fun testSourceRootBeside(mainSourceRoot: String): String =
+    if (mainSourceRoot == ANDROID_MAIN_SOURCE_ROOT) ANDROID_HOST_TEST_SOURCE_ROOT else mainSourceRoot.removeSuffix("Main") + "Test"
+
+/** Whether [sourceRoot] is a test source set that every platform compiles, outside the feature directories. */
+private fun isSharedTestSourceRoot(sourceRoot: String): Boolean =
+    sourceRoot.endsWith("Test") && !sourceRoot.startsWith("src/features/") && ffiPlatformForSourceRoot(sourceRoot) == null
+
 private fun renderStructuredKmpCompanionPath(
     projectRootPrefix: String,
     pkgDir: String,
     companion: CompanionInteropFile,
     featureSourceRoot: String? = null,
+    expectInSharedTestSourceSet: Boolean = false,
 ): String {
     val relKtPath = if (pkgDir.isEmpty()) companion.relativePath else "$pkgDir/${companion.relativePath}"
     fun kotlinActualPath(baseSourceRoot: String): String {
-        if (featureSourceRoot == null) return "$projectRootPrefix$baseSourceRoot/kotlin/$relKtPath"
+        if (featureSourceRoot == null) {
+            // An `expect` in a test source set is seen by test compilations only, so its actuals go there.
+            val sourceRoot = if (expectInSharedTestSourceSet) testSourceRootBeside(baseSourceRoot) else baseSourceRoot
+            return "$projectRootPrefix$sourceRoot/kotlin/$relKtPath"
+        }
         val featureDir = featureSourceRoot.substringBeforeLast('/')
         val expectSourceSet = featureSourceRoot.substringAfterLast('/')
         val actualMainSourceSet = baseSourceRoot.substringAfterLast('/')
@@ -2489,6 +2515,22 @@ private fun renderStructuredKmpCompanionPath(
     }
 }
 
+/**
+ * Every path [companion] is written to. One, except for the Android actuals of an `expect` in a shared test
+ * source set: Android compiles that source set twice, for host tests and for device tests, and each needs them.
+ */
+public fun resolveCompanionOutputPaths(
+    targetKotlinPath: String,
+    companion: CompanionInteropFile,
+    batchOutputRoot: String? = null,
+): List<String> {
+    val path = resolveCompanionOutputPath(targetKotlinPath, companion, batchOutputRoot)
+    if (companion.kind !is CompanionInteropKind.AndroidKotlinActuals) return listOf(path)
+    val primarySourceRoot = kotlinOutputSourceRoot(targetKotlinPath) ?: return listOf(path)
+    if (!isSharedTestSourceRoot(primarySourceRoot)) return listOf(path)
+    return listOf(path, path.replace("$ANDROID_HOST_TEST_SOURCE_ROOT/kotlin/", "$ANDROID_DEVICE_TEST_SOURCE_ROOT/kotlin/"))
+}
+
 public fun resolveCompanionOutputPath(
     targetKotlinPath: String,
     companion: CompanionInteropFile,
@@ -2515,7 +2557,13 @@ public fun resolveCompanionOutputPath(
                 return "$sourceSetKotlinRoot$relativePath"
             }
             val featureSourceRoot = kotlinSourceRoot.takeIf { it.startsWith("src/features/") }
-            return renderStructuredKmpCompanionPath(detectedRootPrefix, outputPkgDir, companion, featureSourceRoot)
+            return renderStructuredKmpCompanionPath(
+                detectedRootPrefix,
+                outputPkgDir,
+                companion,
+                featureSourceRoot,
+                expectInSharedTestSourceSet = isSharedTestSourceRoot(kotlinSourceRoot),
+            )
         }
     }
     if (batchOutputRoot != null) {

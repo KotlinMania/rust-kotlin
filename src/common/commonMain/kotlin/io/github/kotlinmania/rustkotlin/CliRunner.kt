@@ -1148,13 +1148,13 @@ private class CliArtifactWriter(
                 ) {
                     ffiEmittingProjectRoots[projRoot] = defaultFfiNamePascal
                 }
-                for (companion in companionFiles) {
-                    val companionOutPath =
-                        resolveCompanionOutputPath(
-                            targetKotlinPath = targetOut,
-                            companion = companion,
-                            batchOutputRoot = batchOutputRoot,
-                        )
+                for ((companion, companionOutPath) in companionFiles.flatMap { companion ->
+                    resolveCompanionOutputPaths(
+                        targetKotlinPath = targetOut,
+                        companion = companion,
+                        batchOutputRoot = batchOutputRoot,
+                    ).map { companion to it }
+                }) {
                     if (companion.kind is CompanionInteropKind.NapiCppSource) {
                         val ffiMod = companion.ffiModuleName.ifEmpty { "ffi" }
                         napiBindingSourcesByModule
