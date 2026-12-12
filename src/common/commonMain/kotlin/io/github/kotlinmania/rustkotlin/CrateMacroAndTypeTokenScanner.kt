@@ -526,6 +526,8 @@ internal fun collectFfiTokenTypeIdents(
     }
 }
 
+private val ASSOCIATED_TYPE_NAMES_IN_MACRO_BODIES = setOf("Item", "Output", "Source", "IntoIter", "Target", "Residual")
+
 internal data class PendingPubUseLeaf(
     val subpkg: String,
     val rawModSegs: List<String>,
@@ -860,16 +862,13 @@ internal class ModuleTokenTreeScanner(
             "enum" ->
                 scanEnumItem(cursor, baseIdx, isPublic = isPublic, subpkg, pendingAttrs, skippedByCfg, insideCEnumMacro)
             "type" ->
-                if (isPublic) {
-                    cursor.scanPubTypeDeclaration(baseIdx, subpkg, skippedByCfg, sink)
+                // A private alias is recorded as a public one is: a public alias often names it, as ring's
+                // `pub type Limb = bb::Word` reaches `type CompilerWord = u64`, and the chain stops where a
+                // link is missing. A `type` with no `pub` under one of these names is an associated type that
+                // a macro body carries, not an alias of the module.
+                if (isPublic || cursor.identAt(baseIdx + 1) !in ASSOCIATED_TYPE_NAMES_IN_MACRO_BODIES) {
+                    cursor.scanTypeAliasDeclaration(baseIdx, subpkg, skippedByCfg, sink)
                 } else {
-                    val rawIdent = cursor.identAt(baseIdx + 1)
-                    if (rawIdent != null &&
-                        !skippedByCfg &&
-                        rawIdent !in setOf("Item", "Output", "Source", "IntoIter", "Target", "Residual")
-                    ) {
-                        sink.registerSymbol(KotlinNamingPolicy.Default.toTypeIdentifier(rawIdent, allowRawAbi = rawAbiMode), subpkg)
-                    }
                     cursor.skipAfterItemHeader(baseIdx + 1, semicolonOnly = true)
                 }
             "const" -> {
@@ -1968,7 +1967,7 @@ internal class RustItemHeaderTokenScanner(
         return bodies.firstOrNull()?.takeIf { it.isNotEmpty() }
     }
 
-    fun scanPubTypeDeclaration(
+    fun scanTypeAliasDeclaration(
         typeKwIdx: Int,
         subpkg: String,
         skippedByCfg: Boolean,

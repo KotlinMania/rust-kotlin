@@ -113,7 +113,32 @@ internal data class TransparentNewtypeAbiSpec(
     val fieldName: String,
     val bridgeKind: CAbiBridgeKind,
     val wrapKind: String,
+    /** The kind of the Kotlin value [fieldName] yields, where it is not the one [bridgeKind] carries. */
+    val valueKind: NumericKind? = null,
 )
+
+/** The wrap kind of core's NonZero integers: unwrapped with `get()`, built with `newUnchecked`. */
+internal const val NON_ZERO_WRAP_KIND = "NON_ZERO"
+
+private val SCALAR_NEWTYPE_WRAP_KINDS = setOf("DIRECT_CTOR", NON_ZERO_WRAP_KIND)
+
+/**
+ * core's NonZero integers, each with the kind of the Kotlin value its `get()` yields. In C each is the integer
+ * it holds, which for `usize` and `isize` is as wide as a pointer; the Kotlin classes hold those two as `Int`.
+ */
+internal val CORE_NON_ZERO_INTEGER_VALUE_KINDS: Map<String, NumericKind> =
+    mapOf(
+        "NonZeroU8" to NumericKind.U8,
+        "NonZeroU16" to NumericKind.U16,
+        "NonZeroU32" to NumericKind.U32,
+        "NonZeroU64" to NumericKind.U64,
+        "NonZeroUsize" to NumericKind.I32,
+        "NonZeroI8" to NumericKind.I8,
+        "NonZeroI16" to NumericKind.I16,
+        "NonZeroI32" to NumericKind.I32,
+        "NonZeroI64" to NumericKind.I64,
+        "NonZeroIsize" to NumericKind.I32,
+    )
 
 internal enum class CAbiBridgeKind {
     VOID,
@@ -682,9 +707,20 @@ internal class FfiInteropCollector(
         return CAbiEnumParamSpec(bridgeKind = bridgeKind, usesValueProperty = true, valueNumericKind = numKind)
     }
 
+    private fun coreNonZeroAbiSpec(coreName: String): TransparentNewtypeAbiSpec? {
+        val valueKind = CORE_NON_ZERO_INTEGER_VALUE_KINDS[coreName] ?: return null
+        val widths = TargetCWidthProfile.from(activeCfgProfile)
+        val bridgeKind =
+            when (coreName) {
+                "NonZeroUsize" -> widths.ptrUnsigned
+                "NonZeroIsize" -> widths.ptrSigned
+                else -> NUMERIC_KIND_TO_BRIDGE_KIND.getValue(valueKind)
+            }
+        return TransparentNewtypeAbiSpec(fieldName = "get()", bridgeKind = bridgeKind, wrapKind = NON_ZERO_WRAP_KIND, valueKind = valueKind)
+    }
+
     internal fun lookupTransparentNewtypeSpec(renderedKotlinType: String): TransparentNewtypeAbiSpec? {
         val rawMap = headerContext.crateTransparentNewtypes
-        if (rawMap.isEmpty()) return null
         val clean = renderedKotlinType.removeSuffix("?").trim()
         val simple = clean.substringAfterLast('.')
         val projNs = headerContext.projectNamespace?.trim()?.removeSuffix(".")
@@ -698,9 +734,16 @@ internal class FfiInteropCollector(
                 } else {
                     listOfNotNull(curSub, curRel).distinct().firstNotNullOfOrNull { rawMap["$it.$simple"] }
                 }
-            ) ?: rawMap[simple] ?: return null
+            ) ?: rawMap[simple]
+        // `Option<NonZero…>` is the bare integer in C, zero for `None`; that form is not carried here.
+        val isNullable = renderedKotlinType.trim().endsWith("?")
+        if (rawSpec == null) {
+            val declaredHere = simple in localDeclaredTypeNames || !headerContext.crateSymbolSubpackages[simple].isNullOrEmpty()
+            return if (isNullable || declaredHere) null else coreNonZeroAbiSpec(simple)
+        }
         val parts = rawSpec.split(':')
         if (parts.size != 3) return null
+        if (parts[2] == NON_ZERO_WRAP_KIND) return if (isNullable) null else coreNonZeroAbiSpec(parts[1])
         val bridgeKind = CAbiBridgeKind.entries.firstOrNull { it.name == parts[1] } ?: return null
         return TransparentNewtypeAbiSpec(fieldName = parts[0], bridgeKind = bridgeKind, wrapKind = parts[2])
     }
@@ -1139,11 +1182,15 @@ internal class FfiInteropCollector(
         val desc = bridgeDescriptorFor(returnBridgeKind)
         val transSpec = lookupTransparentNewtypeSpec(kotlinReturnType)
         val wrapScalarIfTransparent: (String) -> String = { expr ->
-            if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
-                val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
-                "$ctorName($expr)"
-            } else {
-                expr
+            val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
+            when (transSpec?.wrapKind) {
+                "DIRECT_CTOR" -> "$ctorName($expr)"
+                NON_ZERO_WRAP_KIND -> {
+                    val held = transSpec.valueKind
+                    val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
+                    "$ctorName.newUnchecked($heldExpr)"
+                }
+                else -> expr
             }
         }
         return when (returnBridgeKind) {
@@ -1426,9 +1473,9 @@ internal class FfiInteropCollector(
         convMethod: String,
     ): String {
         val transSpec = lookupTransparentNewtypeSpec(param.kotlinType)
-        if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
+        if (transSpec != null && transSpec.wrapKind in SCALAR_NEWTYPE_WRAP_KINDS) {
             val unwrappedExpr = "${param.kotlinName}.${transSpec.fieldName}"
-            val transNk = NUMERIC_KIND_TO_BRIDGE_KIND.entries.firstOrNull { it.value == transSpec.bridgeKind }?.key
+            val transNk = transSpec.valueKind ?: NUMERIC_KIND_TO_BRIDGE_KIND.entries.firstOrNull { it.value == transSpec.bridgeKind }?.key
             return if (transNk == targetKind) unwrappedExpr else "$unwrappedExpr.$convMethod()"
         }
         val paramKind = if (!param.kotlinType.endsWith("?")) resolveNumericKind(param.kotlinType) else null

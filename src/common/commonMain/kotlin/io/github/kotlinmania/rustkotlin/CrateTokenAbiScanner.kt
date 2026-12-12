@@ -1283,6 +1283,29 @@ private class CrateAbiSessionScanner(
                 out.putScopedAndSimpleIfMissing(decl.subpkg, decl.ktName, specStr)
             }
         }
+        // An alias crosses the C boundary as the type it names does: one of core's NonZero integers as the
+        // integer it holds, a transparent newtype as its field.
+        fun specOfAliased(aliasKt: String): String? {
+            var cur = aliasKt
+            repeat(8) {
+                val leaf = aliasLeafTargets[cur] ?: return null
+                val leafKt = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
+                if (leafKt in CORE_NON_ZERO_INTEGER_VALUE_KINDS && symbolSubpackages[leafKt].isNullOrEmpty()) {
+                    return "get():$leafKt:$NON_ZERO_WRAP_KIND"
+                }
+                out[leafKt]?.let { return it }
+                if (leafKt == cur) return null
+                cur = leafKt
+            }
+            return null
+        }
+        for ((scopedKey, subpkgAndLeaf) in qualifiedAliasLeafTargets) {
+            val simpleKt = scopedKey.substringAfterLast('.')
+            specOfAliased(simpleKt)?.let { out.putScopedAndSimpleIfMissing(subpkgAndLeaf.first, simpleKt, it) }
+        }
+        for (aliasKt in aliasLeafTargets.keys.toList()) {
+            specOfAliased(aliasKt)?.let { out.putIfMissing(aliasKt, it) }
+        }
         return out
     }
 
