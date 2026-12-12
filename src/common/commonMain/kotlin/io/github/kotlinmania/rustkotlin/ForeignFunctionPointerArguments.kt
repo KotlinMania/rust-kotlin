@@ -46,7 +46,11 @@ internal fun KotlinJ2KEmitter.renderBoundCFunctionArgument(
 
 private fun KotlinJ2KEmitter.singlePlainIdentOf(expr: Expr): String? {
     val path = (unwrapParenOrGroupExpr(expr) as? Expr.Path)?.takeIf { it.qself == null } ?: return null
-    val segment = path.path.segments.toList().singleOrNull()?.takeIf { it.arguments is PathArguments.None } ?: return null
+    val segment =
+        path.path.segments
+            .toList()
+            .singleOrNull()
+            ?.takeIf { it.arguments is PathArguments.None } ?: return null
     return segment.cleanIdent()
 }
 
