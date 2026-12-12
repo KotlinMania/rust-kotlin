@@ -2314,6 +2314,7 @@ private fun executeTranslate(
                 crateUnitEnumVariants = crateMetadata.unitEnumVariants,
                 crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,
                 crateTransparentNewtypes = crateMetadata.transparentNewtypes,
+                crateTransparentArrayNewtypes = crateMetadata.transparentArrayNewtypes,
                 crateOpaqueFfiHandleStructs = crateMetadata.opaqueFfiHandleStructs,
                 crateFnPtrTypeAliases = crateMetadata.fnPtrTypeAliases,
                 cfgTargetProfile = entryCfgProfile,

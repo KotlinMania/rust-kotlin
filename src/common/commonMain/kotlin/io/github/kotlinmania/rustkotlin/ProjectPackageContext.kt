@@ -676,6 +676,8 @@ public data class FileHeaderContext(
     public val crateUnitEnumVariants: Set<String> = emptySet(),
     public val crateSimpleEnumReprs: Map<String, String> = emptyMap(),
     public val crateTransparentNewtypes: Map<String, String> = emptyMap(),
+    /** A transparent newtype over a fixed array of a primitive: scoped name to `field:KotlinArrayType`. */
+    public val crateTransparentArrayNewtypes: Map<String, String> = emptyMap(),
     public val crateOpaqueFfiHandleStructs: Set<String> = emptySet(),
     public val crateFnPtrTypeAliases: Set<String> = emptySet(),
     public val scalarChar: Boolean = false,
@@ -815,6 +817,7 @@ public data class FileHeaderContext(
             crateUnitEnumVariants = crateMetadata.unitEnumVariants,
             crateSimpleEnumReprs = crateMetadata.simpleEnumReprs,
             crateTransparentNewtypes = crateMetadata.transparentNewtypes,
+            crateTransparentArrayNewtypes = crateMetadata.transparentArrayNewtypes,
             crateOpaqueFfiHandleStructs = crateMetadata.opaqueFfiHandleStructs,
             crateFnPtrTypeAliases = crateMetadata.fnPtrTypeAliases,
         )

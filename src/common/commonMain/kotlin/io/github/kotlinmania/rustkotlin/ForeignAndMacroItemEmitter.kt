@@ -707,14 +707,28 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                 val prevParam = inExternParamType
                 currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}${pName.replaceFirstChar { it.uppercase() }}Callback"
                 inExternParamType = true
+                val sharedObject: Pair<String, ByReferenceMarshalSpec>?
                 val pType =
                     try {
-                        renderType(arg.patType.ty, null)
+                        sharedObject = foreignSharedReferenceAsObject(arg.patType.ty, pName)
+                        sharedObject?.first ?: renderType(arg.patType.ty, null)
                     } finally {
                         inExternParamType = prevParam
                         currentSamNameHint = prevHint
                     }
-                val bridge = ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
+                val objectReference =
+                    if (sharedObject != null) {
+                        ForeignObjectReference(sharedObject.second)
+                    } else {
+                        foreignObjectReference(arg.patType.ty, pType, pName)
+                    }
+                val bridge =
+                    when {
+                        objectReference == null -> ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
+                        objectReference.marshal != null -> CAbiBridgeKind.OPAQUE_PTR
+                        // An object taken by reference with no layout to copy it through cannot be handed to C.
+                        else -> CAbiBridgeKind.BY_VALUE_OBJECT
+                    }
                 val cParamName = rawParam?.takeIf { it != "_" } ?: "arg$paramIdx"
                 interopParamsOut +=
                     InteropParamSpec(
@@ -723,6 +737,7 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                         kotlinType = pType,
                         cType = pType,
                         bridgeKind = bridge,
+                        byReference = objectReference?.marshal,
                     )
                 params += "$pName: $pType"
                 paramIdx++

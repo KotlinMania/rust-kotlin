@@ -1,0 +1,201 @@
+package io.github.kotlinmania.rustkotlin
+
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class ForeignReferenceMarshallingTest {
+    private val header =
+        FileHeaderContext(
+            portLintSourcePath = "poly.rs",
+            packageName = "io.github.kotlinmania.probe.poly",
+            projectGroup = "io.github.kotlinmania",
+            projectNamespace = "io.github.kotlinmania.probe",
+            crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+            projectFfiName = "probe",
+            isBatchCrateOutput = true,
+        )
+
+    private val source =
+        """
+        #[repr(C)]
+        pub struct State {
+            pub r0: u32,
+            pub r1: u32,
+            pub key: [u8; 16],
+        }
+
+        pub struct Wrapped<T> {
+            pub inner: T,
+        }
+
+        extern "C" {
+            fn probe_update(state: &mut State, input: *const u8, len: usize) -> i32;
+            fn probe_finish(state: &mut State, mac: &mut [u8; 16]);
+            fn probe_wrapped(value: &mut Wrapped<u8>);
+        }
+        """.trimIndent()
+
+    private val rendered by lazy { renderSingleKotlinFile(source, header) }
+
+    private val callingActuals by lazy {
+        rendered.companionFiles.filter {
+            it.kind == CompanionInteropKind.JvmKotlinActuals ||
+                it.kind == CompanionInteropKind.AndroidKotlinActuals ||
+                it.kind == CompanionInteropKind.NativeKotlinActuals ||
+                it.kind == CompanionInteropKind.JsKotlinActuals
+        }
+    }
+
+    /** One `actual` function: from its line to the brace that closes it at the left margin. */
+    private fun function(content: String, name: String): String {
+        val start = content.indexOf("actual fun $name(")
+        assertTrue(start >= 0, "$name is declared in:\n$content")
+        val end = content.indexOf("\n}", start)
+        return content.substring(start, if (end < 0) content.length else end + 2)
+    }
+
+    @Test
+    fun aStructTakenByMutableReferenceIsCopiedToNativeMemoryAndReadBackIntoTheObject() {
+        assertEquals(4, callingActuals.size, callingActuals.map { it.relativePath }.toString())
+        for (file in callingActuals) {
+            val body = function(file.content, "probeUpdate")
+            val expected =
+                listOf(
+                    "val stateLayout = State.TYPE_LAYOUT",
+                    "stateAddr = kmAlloc(stateSize, stateAlign)",
+                    "stateLayout.writeNative(stateAddr, state)",
+                    "val kmResult = ",
+                    "val stateAfter = stateLayout.readNative(stateAddr)",
+                    "state.r0 = stateAfter.r0",
+                    "state.r1 = stateAfter.r1",
+                    "state.key = stateAfter.key",
+                    "return kmResult",
+                    "if (stateAddr != 0L) kmDealloc(stateAddr, stateSize, stateAlign)",
+                )
+            var from = 0
+            for (line in expected) {
+                val at = body.indexOf(line, from)
+                assertTrue(at >= 0, "${file.relativePath}: `$line` in order in\n$body")
+                from = at
+            }
+            assertContains(body, "} finally {")
+        }
+    }
+
+    @Test
+    fun cIsGivenTheAddressOfTheCopyNotAnAddressOfTheObject() {
+        val jvm = rendered.companionFiles.single { it.kind == CompanionInteropKind.JvmKotlinActuals }.content
+        assertContains(function(jvm, "probeUpdate"), "PolyJniBridge.probePolyProbeUpdate(stateAddr, input.rawAddress, len.toLong())")
+        val native = rendered.companionFiles.single { it.kind == CompanionInteropKind.NativeKotlinActuals }.content
+        assertContains(function(native, "probeUpdate"), "probePolyProbeUpdate(stateAddr.toCPointer<ByteVar>(), input.rawAddress.toCPointer<ByteVar>(), len)")
+        for (file in callingActuals) {
+            assertFalse("state.rawAddress" in file.content, file.relativePath)
+            assertFalse("mac.rawAddress" in file.content, file.relativePath)
+            assertFalse("value.rawAddress" in file.content, file.relativePath)
+        }
+    }
+
+    @Test
+    fun aFixedArrayTakenByMutableReferenceIsCopiedOutAndBackIntoTheSameArray() {
+        for (file in callingActuals) {
+            val body = function(file.content, "probeFinish")
+            assertContains(body, "val macLayout = PrimitiveArrayLayouts.uByteArray(mac.size)", message = file.relativePath)
+            assertContains(body, "macLayout.writeNative(macAddr, mac)", message = file.relativePath)
+            assertContains(body, "macAfter.copyInto(mac)", message = file.relativePath)
+            // Both copies are freed, the later one first.
+            val freeMac = body.indexOf("kmDealloc(macAddr, macSize, macAlign)")
+            val freeState = body.indexOf("kmDealloc(stateAddr, stateSize, stateAlign)")
+            assertTrue(freeMac in 0 until freeState, "${file.relativePath}\n$body")
+            assertContains(file.content, "import io.github.kotlinmania.rustlang.core.intrinsics.kmAlloc")
+            assertContains(file.content, "import io.github.kotlinmania.rustlang.core.intrinsics.kmDealloc")
+            assertContains(file.content, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveArrayLayouts")
+        }
+    }
+
+    @Test
+    fun anObjectWithNoLayoutToCopyItThroughIsNotHandedToC() {
+        for (file in callingActuals) {
+            val body = function(file.content, "probeWrapped")
+            assertContains(body, "throw UnsupportedOperationException(", message = "${file.relativePath}\n$body")
+        }
+    }
+
+    @Test
+    fun aTransparentNewtypeOverAnArrayDeclaredInAnotherFileIsCopiedAsItsArray() {
+        val sourceRoot = "/crate/src"
+        val output =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
+                sources =
+                    mapOf(
+                        "$sourceRoot/lib.rs" to "mod ffi;\nmod clmul;\n",
+                        "$sourceRoot/ffi.rs" to
+                            """
+                            pub type Block = [u8; 16];
+
+                            #[repr(transparent)]
+                            pub struct Xi(pub Block);
+                            """.trimIndent(),
+                        "$sourceRoot/clmul.rs" to
+                            """
+                            use crate::ffi::Xi;
+
+                            extern "C" {
+                                fn gcm_gmult_clmul(xi: &mut Xi, h: *const u8);
+                            }
+                            """.trimIndent(),
+                    ),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        val jvm = output.entries.single { it.key.endsWith("ClmulJvmActuals.kt") }.value
+        val body = function(jvm, "gcmGmultClmul")
+        assertContains(body, "val xiValue = xi.")
+        assertContains(body, "val xiLayout = PrimitiveArrayLayouts.uByteArray(xiValue.size)")
+        assertContains(body, "xiLayout.writeNative(xiAddr, xiValue)")
+        assertContains(body, " = xiAfter")
+        assertFalse("xi.rawAddress" in jvm, jvm)
+    }
+
+    private val sharedSource =
+        """
+        #[repr(C)]
+        pub struct Key {
+            pub rounds: u32,
+            pub words: [u32; 4],
+        }
+
+        extern "C" {
+            fn probe_init(out: &mut [u8; 16], key: &Key, seed: &[u8; 32]);
+        }
+
+        pub fn run(out: &mut [u8; 16], key: &Key, seed: &[u8; 32]) {
+            unsafe { probe_init(out, key, seed) }
+        }
+        """.trimIndent()
+
+    @Test
+    fun aSharedReferenceIsDeclaredWithTheObjectItsCallersHoldAndCopiedInOnly() {
+        val shared = renderSingleKotlinFile(sharedSource, header)
+
+        // The caller passes the objects it holds, and the declaration takes them: no pointer type between the two.
+        assertContains(shared.text, "expect fun probeInit(out: UByteArray, key: Key, seed: UByteArray)")
+        assertContains(shared.text, "probeInit(out, key, seed)")
+
+        val jvm = shared.companionFiles.single { it.kind == CompanionInteropKind.JvmKotlinActuals }.content
+        val body = function(jvm, "probeInit")
+        assertContains(body, "val keyLayout = Key.TYPE_LAYOUT")
+        assertContains(body, "keyLayout.writeNative(keyAddr, key)")
+        assertContains(body, "val seedLayout = PrimitiveArrayLayouts.uByteArray(seed.size)")
+        assertContains(body, "PolyJniBridge.probePolyProbeInit(outAddr, keyAddr, seedAddr)")
+        // C may write through `&mut` only: `out` is read back, `key` and `seed` are not.
+        assertContains(body, "outAfter.copyInto(out)")
+        assertFalse("keyAfter" in body, body)
+        assertFalse("seedAfter" in body, body)
+        assertContains(body, "if (keyAddr != 0L) kmDealloc(keyAddr, keySize, keyAlign)")
+        assertContains(body, "if (seedAddr != 0L) kmDealloc(seedAddr, seedSize, seedAlign)")
+    }
+}

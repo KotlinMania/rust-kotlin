@@ -422,6 +422,7 @@ internal data class CrateRawAbiMetadata(
     val unitEnumVariants: Set<String> = emptySet(),
     val simpleEnumReprs: Map<String, String> = emptyMap(),
     val transparentNewtypes: Map<String, String> = emptyMap(),
+    val transparentArrayNewtypes: Map<String, String> = emptyMap(),
     val opaqueFfiHandleStructs: Set<String> = emptySet(),
     val fnPtrTypeAliases: Set<String> = emptySet(),
     val fnGenericLiftingSpecs: Map<String, FnGenericLiftingSpec> = emptyMap(),
@@ -765,6 +766,7 @@ internal open class CrateTokenScanSink(
     val ambiguousSimpleEnumVariantTupleFields = hashSetOf<String>()
     val unitEnumVariants = linkedSetOf<String>()
     val transparentNewtypeDecls = mutableListOf<RawTransparentNewtypeDecl>()
+    val transparentArrayNewtypes = linkedMapOf<String, String>()
     val selfAliases = linkedSetOf<String>()
     val rawPubUseLeaves = mutableListOf<PendingPubUseLeaf>()
     val rawPubUseGlobs = linkedMapOf<String, MutableList<List<String>>>()
@@ -1184,6 +1186,7 @@ private class CrateAbiSessionScanner(
             unitEnumVariants = unitEnumVariants,
             simpleEnumReprs = simpleEnumReprs,
             transparentNewtypes = resolvedTransparentNewtypes,
+            transparentArrayNewtypes = transparentArrayNewtypes,
             opaqueFfiHandleStructs = opaqueFfiHandleStructs,
             fnPtrTypeAliases = resolvedFnPtrTypeAliases,
             fnGenericLiftingSpecs = fnGenericLiftingSpecs,
@@ -1238,6 +1241,22 @@ private class CrateAbiSessionScanner(
         return segs.joinToString(".")
     }
 
+    /** The Kotlin primitive array a field's type is, written as `[u8; N]` or through an alias of one. */
+    private fun primitiveArrayTypeOfField(fieldType: RustTypeSliceInspector, subpkg: String): String? {
+        val direct =
+            if (fieldType.size == 1 && fieldType.groupAt(0, Delimiter.Bracket) != null) {
+                fieldType.mapFieldTypeQuick(rawAbiMode)
+            } else {
+                null
+            }
+        val throughAlias =
+            fieldType.simplePathLeafIdent()?.let { leaf ->
+                val aliasKt = KotlinNamingPolicy.Default.toTypeIdentifier(leaf, allowRawAbi = rawAbiMode)
+                (aliasDefaults["$subpkg.$aliasKt"] ?: aliasDefaults[aliasKt])?.substringBefore('(')
+            }
+        return (direct ?: throughAlias)?.takeIf { it in PRIMITIVE_ARRAY_TYPES }
+    }
+
     private fun resolveTransparentNewtypes(): Map<String, String> {
         val out = linkedMapOf<String, String>()
         for (decl in transparentNewtypeDecls) {
@@ -1274,7 +1293,14 @@ private class CrateAbiSessionScanner(
                                 "BOOL" -> "${decl.fieldKtName}:BOOL:DIRECT_CTOR"
                                 "I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64", "F32", "F64" ->
                                     "${decl.fieldKtName}:$kind:DIRECT_CTOR"
-                                else -> null
+                                else -> {
+                                    // A newtype over a fixed array has no scalar to cross as; taken by reference
+                                    // it is the array, which the boundary copies through native memory.
+                                    primitiveArrayTypeOfField(fSlice, decl.subpkg)?.let { arrayKt ->
+                                        transparentArrayNewtypes.putScopedAndSimpleIfMissing(decl.subpkg, decl.ktName, "${decl.fieldKtName}:$arrayKt")
+                                    }
+                                    null
+                                }
                             }
                         }
                     }

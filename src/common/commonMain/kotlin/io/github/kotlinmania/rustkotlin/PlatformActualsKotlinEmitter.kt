@@ -232,6 +232,23 @@ internal abstract class PlatformActualsKotlinEmitter(
             }
         val rawCall = "$calleeExpr(${allArgs.joinToString(", ")})"
         val bodyExpr = convertReturnExpr(rawCall, entry.kotlinReturnType, entry.returnBridgeKind, entry.returnDefaultExpr)
+        if (entry.params.any { it.byReference != null }) {
+            val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(collector.headerContext)
+            imports += "$coreNs.intrinsics.kmAlloc"
+            imports += "$coreNs.intrinsics.kmDealloc"
+            for (param in entry.params) imports += param.byReference?.imports.orEmpty()
+            return renderByReferenceActualFunctionDecl(
+                visibilityPrefix = entry.visibilityPrefix,
+                kotlinName = entry.kotlinName,
+                params = entry.params,
+                kotlinReturnType = entry.kotlinReturnType,
+                returnBridgeKind = entry.returnBridgeKind,
+                isVariadic = entry.isVariadicCall,
+                bodyExpr = bodyExpr,
+                addonAvailabilityGuard = addonAvailabilityGuard,
+                declarationModifier = collector.kotlinImplementationModifier,
+            )
+        }
         return renderActualFunctionDecl(
             visibilityPrefix = entry.visibilityPrefix,
             kotlinName = entry.kotlinName,

@@ -163,13 +163,35 @@ internal enum class CAbiBridgeKind {
     BY_VALUE_OBJECT,
 }
 
+/**
+ * How a parameter that Rust takes by reference reaches C when its Kotlin form is an object, which has no address.
+ * The value is written to native memory through its layout, C is given that address, and for `&mut` what C left
+ * there is read back into the object before the memory is freed.
+ */
+internal data class ByReferenceMarshalSpec(
+    /** The local the written value is read from: the parameter, or a local holding a transparent newtype's field. */
+    val valueLocal: String,
+    /** What [valueLocal] is initialised from, where it is not the parameter itself. */
+    val valueInit: String?,
+    /** The layout of the value: an expression of type `TypeLayout`. */
+    val layoutExpr: String,
+    /** Statements that put the value read back, held in the local `<parameter>After`, into the object. Empty for `&T`. */
+    val copyBack: List<String>,
+    val imports: List<String>,
+)
+
 internal data class InteropParamSpec(
     val kotlinName: String,
     val cName: String,
     val kotlinType: String,
     val cType: String = "",
     val bridgeKind: CAbiBridgeKind,
+    val byReference: ByReferenceMarshalSpec? = null,
 ) {
+    /** The local that holds the address of this parameter's native copy while C runs. */
+    val byReferenceAddressLocal: String
+        get() = "${kotlinName}Addr"
+
     fun isDirectStringBridge(noStringConvEnabled: Boolean): Boolean =
         bridgeKind == CAbiBridgeKind.CONST_CSTR &&
             !noStringConvEnabled &&
@@ -382,6 +404,73 @@ internal fun appendVariadicKotlinArgs(
 internal fun formatKotlinActualParamsSig(params: List<InteropParamSpec>, isVariadic: Boolean): String {
     val baseParams = params.map { "${it.kotlinName}: ${it.kotlinType}" }
     return (if (isVariadic) baseParams + "vararg variadicArgs: Long" else baseParams).joinToString(", ")
+}
+
+/**
+ * The declaration of a bridged function with parameters taken by reference as objects. Each is copied to native
+ * memory before the call; the call is given the addresses; what C wrote through a `&mut` is copied back; the
+ * memory is freed whether or not the call returns.
+ */
+internal fun renderByReferenceActualFunctionDecl(
+    visibilityPrefix: String,
+    kotlinName: String,
+    params: List<InteropParamSpec>,
+    kotlinReturnType: String,
+    returnBridgeKind: CAbiBridgeKind,
+    isVariadic: Boolean,
+    bodyExpr: String,
+    addonAvailabilityGuard: String?,
+    declarationModifier: String,
+): String {
+    val paramsSig = formatKotlinActualParamsSig(params, isVariadic)
+    val returnsValue = returnBridgeKind != CAbiBridgeKind.VOID && returnBridgeKind != CAbiBridgeKind.NEVER && kotlinReturnType != "Nothing"
+    val retSuffix =
+        when {
+            returnsValue -> ": $kotlinReturnType"
+            returnBridgeKind == CAbiBridgeKind.NEVER || kotlinReturnType == "Nothing" -> ": Nothing"
+            else -> ""
+        }
+    val byRef = params.filter { it.byReference != null }
+    return buildString {
+        append("$visibilityPrefix${declarationModifier}fun $kotlinName($paramsSig)$retSuffix {\n")
+        if (addonAvailabilityGuard != null) {
+            append("    if (!($addonAvailabilityGuard)) throw UnsupportedOperationException(\"Native FFI addon is not available\")\n")
+        }
+        for (p in byRef) {
+            val spec = p.byReference!!
+            val n = p.kotlinName
+            if (spec.valueInit != null) append("    val ${spec.valueLocal} = ${spec.valueInit}\n")
+            append("    val ${n}Layout = ${spec.layoutExpr}\n")
+            append("    val ${n}Size = maxOf(1L, ${n}Layout.sizeBytes)\n")
+            append("    val ${n}Align = maxOf(1L, ${n}Layout.alignBytes)\n")
+            append("    var ${p.byReferenceAddressLocal} = 0L\n")
+        }
+        append("    try {\n")
+        for (p in byRef) {
+            val spec = p.byReference!!
+            val n = p.kotlinName
+            append("        ${p.byReferenceAddressLocal} = kmAlloc(${n}Size, ${n}Align)\n")
+            append("        ${n}Layout.writeNative(${p.byReferenceAddressLocal}, ${spec.valueLocal})\n")
+        }
+        append(if (returnsValue) "        val kmResult = $bodyExpr\n" else "        $bodyExpr\n")
+        for (p in byRef) {
+            val spec = p.byReference!!
+            if (spec.copyBack.isEmpty()) continue
+            append("        val ${p.kotlinName}After = ${p.kotlinName}Layout.readNative(${p.byReferenceAddressLocal})\n")
+            for (stmt in spec.copyBack) append("        $stmt\n")
+        }
+        when {
+            returnsValue -> append("        return kmResult\n")
+            retSuffix == ": Nothing" -> append("        error(\"Unreachable noreturn C function $kotlinName\")\n")
+        }
+        append("    } finally {\n")
+        for (p in byRef.asReversed()) {
+            val n = p.kotlinName
+            append("        if (${p.byReferenceAddressLocal} != 0L) kmDealloc(${p.byReferenceAddressLocal}, ${n}Size, ${n}Align)\n")
+        }
+        append("    }\n")
+        append("}")
+    }
 }
 
 internal fun renderActualFunctionDecl(
@@ -1500,6 +1589,7 @@ internal class FfiInteropCollector(
     }
 
     internal fun renderPointerParamToLong(param: InteropParamSpec): String {
+        if (param.byReference != null) return param.byReferenceAddressLocal
         val ktType = param.kotlinType
         val transSpec = lookupTransparentNewtypeSpec(ktType)
         if (transSpec != null && transSpec.wrapKind in setOf("NON_NULL_PTR", "CONST_PTR", "MUT_PTR")) {
