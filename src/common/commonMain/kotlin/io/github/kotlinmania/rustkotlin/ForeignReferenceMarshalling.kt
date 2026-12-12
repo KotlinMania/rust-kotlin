@@ -99,14 +99,21 @@ private fun KotlinJ2KEmitter.objectCopyRecipe(
         )
     }
 
-    val structDecl = sameFileUniqueSimpleStruct(simple) ?: return null
+    // The file that declares a struct writes its layout; this file reads the same declaration to learn
+    // whether there is one, and names it the way that file does.
+    val sameFile = sameFileUniqueSimpleStruct(simple)
+    val structDecl =
+        sameFile
+            ?: scopedAbiKeysForRenderedType(clean).firstNotNullOfOrNull { CrateFnAstRegistry.lookupStruct(headerContext.crateFnAstRegistryKey, it) }
+            ?: CrateFnAstRegistry.lookupStruct(headerContext.crateFnAstRegistryKey, simple)
+            ?: return null
     if (!structDecl.generics.params.isEmpty() || isOpaqueFfiHandleStruct(structDecl)) return null
     val layout = StructLayoutComputer.computeStructLayout(structDecl, this) ?: return null
     if (layout.requiredTypeLayoutParams.isNotEmpty() || layout.bitfields.isNotEmpty()) return null
     return ByReferenceMarshalSpec(
         valueLocal = paramName,
         valueInit = null,
-        layoutExpr = "$simple.TYPE_LAYOUT",
+        layoutExpr = if (sameFile != null) "$simple.TYPE_LAYOUT" else "$simple.typeLayout()",
         copyBack = if (isMut) layout.fields.map { "$paramName.${it.kotlinFieldName} = $after.${it.kotlinFieldName}" } else emptyList(),
         imports = emptyList(),
     )

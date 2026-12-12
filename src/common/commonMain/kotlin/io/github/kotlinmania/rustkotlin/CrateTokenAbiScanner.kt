@@ -161,6 +161,8 @@ internal data class CrateFnAstSnapshot(
     val traitImplAstsByOwnerKt: Map<String, List<Item.Impl>> = emptyMap(),
     val structFieldSynTypes: Map<Pair<String, String>, SynType> = emptyMap(),
     val writableByteSliceExtMethodSubpkgs: Map<String, String> = emptyMap(),
+    /** Each struct of the crate that one Kotlin name, scoped or simple, picks out. */
+    val structItemsByKtName: Map<String, Item.Struct> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -181,7 +183,8 @@ internal object CrateFnAstRegistry {
             snapshot.scopedStandaloneFromFns.isNotEmpty() ||
             snapshot.methodResultErrorPaths.isNotEmpty() ||
             snapshot.standaloneStaticTraitMethods.isNotEmpty() ||
-            snapshot.inherentStaticMethods.isNotEmpty()
+            snapshot.inherentStaticMethods.isNotEmpty() ||
+            snapshot.structItemsByKtName.isNotEmpty()
         ) {
             registry.put(key, snapshot)
         }
@@ -192,6 +195,12 @@ internal object CrateFnAstRegistry {
         rawName: String,
     ): Item.Fn? =
         if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    fun lookupStruct(
+        key: String?,
+        ktName: String,
+    ): Item.Struct? =
+        if (key == null) null else registry[key]?.structItemsByKtName?.get(ktName)
 
     fun lookupStructFieldSynType(
         key: String?,
@@ -928,6 +937,7 @@ private class CrateAbiSessionScanner(
     private val crateImplMethodOverloadCandidates =
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
+    private val crateStructItemCandidates = linkedMapOf<String, MutableList<Item.Struct>>()
     private val crateStructFieldSynTypesCandidates = linkedMapOf<Pair<String, String>, MutableList<SynType>>()
     private val crateWritableByteSliceExtMethodSubpkgs = linkedMapOf<String, String>()
     private val crateTraitImplAstsByOwnerKt = linkedMapOf<String, MutableList<Item.Impl>>()
@@ -1008,8 +1018,10 @@ private class CrateAbiSessionScanner(
         val methodResultErrorPaths = methodResultErrorCandidates.mapNotNull { (key, paths) -> paths.singleOrNull()?.let { key to it } }.toMap()
         val projectedTypeAliases = projectedTypeAliasCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val pureBlanketTraitConsts = crateBlanketTraitConsts.filter { (_, spec) -> spec.traitKt !in nonBlanketTraitImplNames }
+        val uniqueStructItems = crateStructItemCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val fnAstRegistryKey =
-            if (uniqueTopFns.isNotEmpty() ||
+            if (uniqueStructItems.isNotEmpty() ||
+                uniqueTopFns.isNotEmpty() ||
                 uniqueImplMethods.isNotEmpty() ||
                 pureBlanketTraitConsts.isNotEmpty() ||
                 crateBlanketTraitDefaultFns.isNotEmpty() ||
@@ -1020,7 +1032,8 @@ private class CrateAbiSessionScanner(
             ) {
                 val fnKeyNames =
                     (
-                        uniqueTopFns.keys +
+                        uniqueStructItems.map { (name, item) -> "struct:$name:${item.toTokenStream()}" } +
+                            uniqueTopFns.keys +
                             uniqueImplMethods.keys.map { "${it.first}.${it.second}" } +
                             pureBlanketTraitConsts.map { "${it.first}:${it.second.helperFnName}" } +
                             crateBlanketTraitDefaultFns.map { "${it.sourceSubpkg.orEmpty()}:${it.helperFnName}#${it.valueArity}" } +
@@ -1057,6 +1070,7 @@ private class CrateAbiSessionScanner(
                         crateTraitImplAstsByOwnerKt.mapValues { (_, list) -> list.toList() },
                         crateStructFieldSynTypesCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                         crateWritableByteSliceExtMethodSubpkgs.toMap(),
+                        structItemsByKtName = uniqueStructItems,
                     ),
                 )
                 key
@@ -2304,6 +2318,10 @@ private class CrateAbiSessionScanner(
                             }
                         }
                         if (item is Item.Struct) {
+                            crateStructItemCandidates.getOrPut(ktName) { mutableListOf() }.add(item)
+                            if (curSubpkg.isNotEmpty()) {
+                                crateStructItemCandidates.getOrPut("$curSubpkg.$ktName") { mutableListOf() }.add(item)
+                            }
                             (item.fields as? Fields.Named)?.fields?.named?.toList()?.forEach { f ->
                                 val fRaw = f.ident?.toString() ?: return@forEach
                                 val fKt = rustFieldIdentToKotlin(fRaw)

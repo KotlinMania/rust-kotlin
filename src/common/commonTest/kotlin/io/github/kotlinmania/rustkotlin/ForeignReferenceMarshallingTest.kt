@@ -198,4 +198,55 @@ class ForeignReferenceMarshallingTest {
         assertContains(body, "if (keyAddr != 0L) kmDealloc(keyAddr, keySize, keyAlign)")
         assertContains(body, "if (seedAddr != 0L) kmDealloc(seedAddr, seedSize, seedAlign)")
     }
+
+    @Test
+    fun aStructDeclaredInAnotherFileIsCopiedThroughTheLayoutThatFileWrites() {
+        val sourceRoot = "/crate/src"
+        val output =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
+                sources =
+                    mapOf(
+                        "$sourceRoot/lib.rs" to "mod ffi;\nmod hw;\n",
+                        "$sourceRoot/ffi.rs" to
+                            """
+                            #[repr(C)]
+                            pub struct Key {
+                                pub rounds: u32,
+                                pub words: [u32; 4],
+                            }
+
+                            pub struct Table<T> {
+                                pub entries: T,
+                            }
+                            """.trimIndent(),
+                        "$sourceRoot/hw.rs" to
+                            """
+                            use crate::ffi::{Key, Table};
+
+                            extern "C" {
+                                fn hw_expand(key: &Key, out: &mut Key);
+                                fn hw_table(table: &mut Table<u8>);
+                            }
+                            """.trimIndent(),
+                    ),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        // The declaring file writes the layout this one names.
+        assertContains(output.entries.single { it.key.endsWith("/ffi/Ffi.kt") }.value, "public fun typeLayout(): StructTypeLayout<Key> = TYPE_LAYOUT")
+        assertContains(output.entries.single { it.key.endsWith("/hw/Hw.kt") }.value, "expect fun hwExpand(key: Key, out: Key)")
+
+        val jvm = output.entries.single { it.key.endsWith("HwJvmActuals.kt") }.value
+        val expand = function(jvm, "hwExpand")
+        assertContains(expand, "val keyLayout = Key.typeLayout()")
+        assertContains(expand, "keyLayout.writeNative(keyAddr, key)")
+        assertContains(expand, "val outLayout = Key.typeLayout()")
+        assertContains(expand, "out.rounds = outAfter.rounds")
+        assertContains(expand, "out.words = outAfter.words")
+        assertFalse("keyAfter" in expand, expand)
+        assertContains(jvm, "import io.github.kotlinmania.sample.ffi.Key")
+        // A generic struct has no layout of its own to copy through.
+        assertContains(function(jvm, "hwTable"), "throw UnsupportedOperationException(")
+    }
 }
