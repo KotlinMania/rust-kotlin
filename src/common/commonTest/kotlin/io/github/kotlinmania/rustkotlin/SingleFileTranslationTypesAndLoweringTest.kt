@@ -1877,4 +1877,67 @@ class SingleFileTranslationTypesAndLoweringTest {
         assert(!header.contains("uint32_t union;")) { "Bare C keyword 'union' emitted:\n$header" }
         assert(!header.contains("int64_t private;")) { "Bare C++ keyword 'private' emitted:\n$header" }
     }
+
+    @Test
+    fun wave9PrunesSpeculativeCorePointerReadWriteAndSifieldsUnusedImports() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct Sifields {
+                pub si_pid: i32,
+            }
+
+            #[repr(C)]
+            pub struct SiginfoF {
+                pub sifields: Sifields,
+            }
+
+            impl SiginfoF {
+                unsafe fn sifields(&self) -> Sifields {
+                    (*self).sifields
+                }
+                pub unsafe fn si_pid(&self) -> i32 {
+                    self.sifields().si_pid
+                }
+            }
+
+            pub unsafe fn cast_const_only(c: *const u8, _m: *mut u8) -> *const u32 {
+                c.cast::<u32>()
+            }
+
+            pub unsafe fn mutate_ref(flags: &mut i32) {
+                *flags = *flags | 1;
+            }
+            """.trimIndent()
+
+        val meta =
+            buildCrateRawAbiMetadataFromSources(
+                listOf(
+                    "gnu/mod.rs" to "impl SiginfoF { pub unsafe fn sifields(&self) -> i32 { 0 } }",
+                    "musl/mod.rs" to rs,
+                ),
+                rawAbiMode = false,
+                splitModuleRoots = true,
+            )
+
+        val kt =
+            renderSingleKotlinFile(
+                rs,
+                FileHeaderContext(
+                    portLintSourcePath = "musl/mod.rs",
+                    packageName = "io.github.kotlinmania.libc.musl",
+                    projectGroup = "io.github.kotlinmania",
+                    projectNamespace = "io.github.kotlinmania.libc",
+                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                    portLintDirective = "none",
+                ).withCrateMetadata(meta),
+            ).text
+
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ptr.constptr.cast")
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.cast")) { "Unexpected unused mutptr.cast:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.constptr.read")) { "Unexpected unused constptr.read:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.read")) { "Unexpected unused mutptr.read:\n$kt" }
+        assert(!kt.contains("import io.github.kotlinmania.rustlang.core.ptr.mutptr.write")) { "Unexpected unused mutptr.write:\n$kt" }
+        assert(!kt.contains("gnu.sifields")) { "Unexpected unused gnu.sifields:\n$kt" }
+    }
 }

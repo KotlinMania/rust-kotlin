@@ -2697,7 +2697,10 @@ internal fun buildJniResourceLoaderBody(
             }
         if (stream != null) {
             val suffix = "." + libFileName.substringAfterLast('.')
-            val extracted = java.nio.file.Files.createTempFile("$jniLibName-", suffix).toFile()
+            val extracted =
+                java.nio.file.Files
+                    .createTempFile("$jniLibName-", suffix)
+                    .toFile()
             extracted.deleteOnExit()
             stream.use { input ->
                 extracted.outputStream().use { output ->

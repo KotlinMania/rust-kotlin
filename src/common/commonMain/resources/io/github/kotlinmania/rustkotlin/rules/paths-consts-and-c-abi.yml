@@ -284,18 +284,18 @@ coreExtensionImportRoutes:
     symbols:
       - "isNull cast add sub offset byteAdd byteSub byteOffset"
       - "wrappingAdd wrappingSub wrappingOffset wrappingByteAdd wrappingByteSub wrappingByteOffset"
-      - "read readUnaligned readVolatile copyTo copyToNonoverlapping"
+      - "readUnaligned readVolatile copyTo copyToNonoverlapping"
       - "asRef asUninitRef asUninitSlice addr withAddr mapAddr exposeProvenance"
       - "castUninit castInit castSlice offsetFrom offsetFromUnsigned byteOffsetFrom byteOffsetFromUnsigned"
       - "isAligned isAlignedTo alignOffset withMetadataOf toRawParts mask len"
-      - "write writeUnaligned writeVolatile copyFrom copyFromNonoverlapping"
+      - "writeUnaligned writeVolatile copyFrom copyFromNonoverlapping"
       - "asMut asUninitMut asUninitSliceMut castConst dropInPlace replace swap splitAtMut"
   - condition: constPtrIdent
     subpkg: "ptr.constptr"
     symbols:
       - "isNull cast add sub offset byteAdd byteSub byteOffset"
       - "wrappingAdd wrappingSub wrappingOffset wrappingByteAdd wrappingByteSub wrappingByteOffset"
-      - "read readUnaligned readVolatile copyTo copyToNonoverlapping"
+      - "readUnaligned readVolatile copyTo copyToNonoverlapping"
       - "asRef asUninitRef asUninitSlice addr withAddr mapAddr exposeProvenance"
       - "castUninit castInit castSlice offsetFrom offsetFromUnsigned byteOffsetFrom byteOffsetFromUnsigned"
       - "isAligned isAlignedTo alignOffset withMetadataOf toRawParts mask len"

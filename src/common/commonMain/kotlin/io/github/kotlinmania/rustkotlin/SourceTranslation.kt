@@ -1323,7 +1323,17 @@ private class KotlinFileImportSynthesizer(
                             extraImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") } ||
                             combinedExtraTypeImports.any { it.startsWith("import $activeCoreNs.sync.atomic.") }
                     )
+            val explicitlyRegisteredCoreExtNames =
+                (extraImports + combinedExtraTypeImports)
+                    .mapNotNull { line ->
+                        if (isCoreOverloadableImport(line, activeCoreNs)) {
+                            line.removePrefix("import ").trim().substringAfterLast('.')
+                        } else {
+                            null
+                        }
+                    }.toSet()
             for ((extName, extPkg) in buildCoreExtensionSymbols(activeCoreNs, bodyTokens, hasAtomicOrderingImport)) {
+                if (extName in explicitlyRegisteredCoreExtNames) continue
                 val isOnlyThisFmtCall =
                     extName == "fmt" &&
                         extPkg == "$activeCoreNs.fmt" &&
@@ -1533,7 +1543,7 @@ private class KotlinFileImportSynthesizer(
                 }
             }
             val camelFn = symSimple.replaceFirstChar { it.lowercaseChar() }
-            if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasMemberCall(camelFn)) {
+            if (!canSynthesizeSymbolImport(camelFn, symPkg) || !bodyTokens.hasNonThisMemberCall(camelFn)) {
                 continue
             }
             val relSub =

@@ -4273,7 +4273,17 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
                     extSubpkgs.singleOrNull()
                 }
             } else if (effectiveOwnerSimple in inspector.declaredTypeNames) {
-                if (curSub in extSubpkgs) curSub else extSubpkgs.singleOrNull()
+                if (curSub in extSubpkgs) {
+                    curSub
+                } else if (
+                    methodPart in inspector.instanceMethodsByType[effectiveOwnerSimple].orEmpty() ||
+                    "$curSub.$effectiveOwnerSimple.$methodPart" in headerContext.crateInstanceMethodKeys ||
+                    (curSub.isEmpty() && "$effectiveOwnerSimple.$methodPart" in headerContext.crateInstanceMethodKeys)
+                ) {
+                    return true
+                } else {
+                    extSubpkgs.singleOrNull()
+                }
             } else {
                 extSubpkgs.singleOrNull()
             }
