@@ -294,9 +294,19 @@ internal data class ForeignStaticInteropSpec(
      */
     val addressLayoutExpr: String? = null,
     val addressLayoutImports: List<String> = emptyList(),
+    /**
+     * Set for a C function used as a value: the property is the address of the C symbol itself, which is what
+     * Rust hands on when it passes the function to C.
+     */
+    val isSymbolAddress: Boolean = false,
+    /** The Windows library the symbol is looked up in first. */
+    val dllName: String? = null,
 ) {
     /** Whether the wrapper has a function that stores a value in the static. */
     val hasWrapperSetter: Boolean get() = isMutable && addressLayoutExpr == null
+
+    /** Whether the wrapper's getter gives where the symbol is, in place of what it holds. */
+    val getterReturnsAddress: Boolean get() = addressLayoutExpr != null || isSymbolAddress
 
     val getterWrapperSymbolName: String get() = getterSymbolName
     val setterWrapperSymbolName: String get() = setterSymbolName
@@ -1052,6 +1062,7 @@ internal class FfiInteropCollector(
         renderedKotlinType: String,
         allowEnumParamBridge: Boolean = false,
     ): CAbiBridgeKind {
+        if (isCFnPtrType(renderedKotlinType)) return CAbiBridgeKind.CALLBACK_PTR
         lookupTransparentNewtypeSpec(renderedKotlinType)?.takeIf { allowEnumParamBridge || !it.paramOnly }?.let { return it.bridgeKind }
         if (isCrossFileFnPtrAlias(renderedKotlinType)) {
             return CAbiBridgeKind.CALLBACK_PTR
@@ -1265,6 +1276,74 @@ internal class FfiInteropCollector(
                 addressLayoutImports = if (atomicLayout == null && addressLayoutExpr != null) valueLayoutImports else emptyList(),
             )
     }
+
+    /** The C symbol a foreign item binds: its `link_name`, else its own name. */
+    internal fun foreignLinkName(attrs: List<Attribute>, rawRustName: String): String =
+        linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
+
+    /**
+     * Whether a type of a foreign declaration is a C function pointer: null when it is not, else whether it may
+     * be null (an `Option` of one). Rust hands C the function's address there, so the Kotlin type is the address
+     * too, [C_FN_PTR_TYPE], and never a Kotlin function, which has none.
+     */
+    internal fun foreignFunctionPointerNullability(synType: SynType?): Boolean? {
+        if (headerContext.rawAbiMode || synType == null) return null
+        val unwrapped = unwrapTypeAliases(synType, resolveTypeAliasTarget)
+        if (unwrapped is SynType.FnPtr) return false
+        if (unwrapped is SynType.Path && unwrapped.qself == null) {
+            val lastSeg = unwrapped.path.segments.last()
+            if (lastSeg?.cleanIdent() == "Option") {
+                val inner = lastSeg.arguments.firstAngleTypeArg()
+                if (inner != null && unwrapTypeAliases(inner, resolveTypeAliasTarget) is SynType.FnPtr) return true
+            }
+        }
+        return null
+    }
+
+    /** The import of [C_FN_PTR_TYPE], unless this file is in its package. */
+    internal fun cFnPtrImport(pkgName: String?): String? {
+        val pkg = "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.ffi"
+        return if (pkgName == pkg) null else "$pkg.$C_FN_PTR_TYPE"
+    }
+
+    private val foreignFunctionAddressNames = linkedMapOf<String, String>()
+
+    /**
+     * The property that is the address of the C function [cSymbolName], declared once however often the function
+     * is used as a value. Its getter finds the symbol the way a static bound by its address is found.
+     */
+    fun recordForeignFunctionAddress(
+        fnKotlinName: String,
+        cSymbolName: String,
+        existingScopeNames: Set<String>,
+    ): String =
+        foreignFunctionAddressNames.getOrPut(cSymbolName) {
+            var name = "${fnKotlinName}Address"
+            var suffix = 2
+            while (name in existingScopeNames || name in localDeclaredTypeNames || !allocatedHoistedExpectNames.add(name)) {
+                name = "${fnKotlinName}Address$suffix"
+                suffix++
+            }
+            foreignStatics +=
+                ForeignStaticInteropSpec(
+                    visibilityPrefix = "internal ",
+                    kotlinName = name,
+                    cSymbolName = cSymbolName,
+                    getterSymbolName = allocateUniqueWrapperSymbol("get_$name"),
+                    setterSymbolName = allocateUniqueWrapperSymbol("set_$name"),
+                    kotlinType = "Long",
+                    bridgeKind = CAbiBridgeKind.OPAQUE_PTR,
+                    isMutable = false,
+                    defaultExpr = "0L",
+                    isSymbolAddress = true,
+                )
+            recordHoistedExpectDeclaration("internal expect val $name: Long")
+            name
+        }
+
+    /** The foreign function that binds [cSymbolName], once its declaration has been read. */
+    internal fun foreignFunctionOfSymbol(cSymbolName: String): ForeignFnInteropSpec? =
+        foreignFunctions.firstOrNull { it.cSymbolName == cSymbolName }
 
     fun recordInlineExpressionMacro(
         mac: Macro,
@@ -1586,8 +1665,19 @@ internal class FfiInteropCollector(
                 if (isRawPointerReturn) {
                     profile.pointerImport?.let { importsOut += it }
                     renderRawPointerNumericReturn(profile, kotlinReturnType, retNonNullNumeric, profile.callbackConvertsNonLongNumeric)
+                } else if (isCFnPtrType(kotlinReturnType)) {
+                    // The function pointer C returns is the address it gave; a null one is no function.
+                    profile.pointerImport?.let { importsOut += it }
+                    cFnPtrImport(pkgName)?.let { importsOut += it }
+                    if (kotlinReturnType.endsWith("?")) {
+                        "(${profile.ptrLongExpr}).let { if (it == 0L) null else $C_FN_PTR_TYPE.fromRawAddress(it) }"
+                    } else {
+                        "$C_FN_PTR_TYPE.fromRawAddress(${profile.ptrLongExpr})"
+                    }
                 } else {
-                    "run {\n        $rawCall\n        $returnDefaultExpr\n    }"
+                    throw UncarriedForeignItemException(
+                        "A foreign function cannot be bound: its result $kotlinReturnType is a function pointer of a type whose C address cannot be made a value",
+                    )
                 }
             CAbiBridgeKind.CONST_CSTR,
             CAbiBridgeKind.MUT_CSTR,
@@ -1816,7 +1906,7 @@ internal class FfiInteropCollector(
         val transSpec = lookupTransparentNewtypeSpec(ktType)
         if (transSpec != null && transSpec.wrapKind in setOf("NON_NULL_PTR", "CONST_PTR", "MUT_PTR")) {
             return if (ktType.endsWith("?")) {
-                "${param.kotlinName}?.${transSpec.fieldName}?.rawAddress ?: 0L"
+                "(${param.kotlinName}?.${transSpec.fieldName}?.rawAddress ?: 0L)"
             } else {
                 "${param.kotlinName}.${transSpec.fieldName}.rawAddress"
             }
@@ -1832,8 +1922,14 @@ internal class FfiInteropCollector(
         if (headerContext.rawAbiMode || ktType == "Long" || nonNullNumeric != null) {
             return if (ktType == "Long" || nonNullNumeric == NumericKind.I64) param.kotlinName else "${param.kotlinName}.toLong()"
         }
-        if (param.bridgeKind == CAbiBridgeKind.CALLBACK_PTR) return "0L"
-        return "${param.kotlinName}.rawAddress"
+        if (param.bridgeKind == CAbiBridgeKind.CALLBACK_PTR && !isCFnPtrType(ktType)) {
+            // C is never handed a null in place of a function Rust passes.
+            throw UncarriedForeignItemException(
+                "A foreign function cannot be bound: parameter ${param.kotlinName}: $ktType is a function pointer of a type whose C address cannot be had",
+            )
+        }
+        // In parentheses: each platform goes on from the address with a call of its own.
+        return if (ktType.endsWith("?")) "(${param.kotlinName}?.rawAddress ?: 0L)" else "${param.kotlinName}.rawAddress"
     }
 
     companion object {
@@ -2089,6 +2185,12 @@ internal fun extractLinkSpecsFromLinkArgs(
         out += ForeignLinkSpec(name = linkName, kind = linkKind)
     }
 }
+
+/** The runtime's type for the address of a C function. */
+internal const val C_FN_PTR_TYPE = "CFnPtr"
+
+internal fun isCFnPtrType(kotlinType: String): Boolean =
+    kotlinType.trim().removeSuffix("?").substringAfterLast('.') == C_FN_PTR_TYPE
 
 internal fun isAtexitForeignFn(fn: ForeignFnInteropSpec): Boolean =
     fn.dllName == null &&
@@ -2497,7 +2599,12 @@ internal fun defaultKotlinFallbackForBridge(
                 kotlinType.substringAfterLast('.').startsWith("ConstPtr") -> "ConstPtr(0L)"
                 else -> "MutPtr(0L)"
             }
-        CAbiBridgeKind.CALLBACK_PTR -> if (kotlinType.endsWith("?")) "null" else "$kotlinType { }"
+        CAbiBridgeKind.CALLBACK_PTR ->
+            when {
+                kotlinType.endsWith("?") -> "null"
+                isCFnPtrType(kotlinType) -> "$C_FN_PTR_TYPE.fromRawAddress(0L)"
+                else -> "$kotlinType { }"
+            }
         CAbiBridgeKind.BY_VALUE_OBJECT -> if (kotlinType.endsWith("?")) "null" else "$kotlinType()"
         else -> "0"
     }

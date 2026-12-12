@@ -424,7 +424,12 @@ class ObjcExternMacrosTest {
         assertContains(nativeActuals, "name.ptr.rawAddress.toCPointer<ByteVar>()")
         assertContains(nativeActuals, "Bool(objc2FfiClsClassClassRespondsToSelector")
         assertContains(nativeActuals, "Sel(NonNull.newUnchecked(MutPtr(objc2FfiClsClassSelRegisterName")
-        assertContains(nativeActuals, "run {\n        objc2FfiClsClassClassReplaceMethod")
+        // A method's implementation is handed to C as its address, and the one C returns is that address.
+        assertContains(nativeActuals, "public actual fun classAddMethod(cls: MutPtr, name: Sel, imp: CFnPtr, types: ConstPtr): Bool")
+        assertContains(nativeActuals, "imp.rawAddress.toCPointer<ByteVar>()")
+        assertContains(nativeActuals, "public actual fun classReplaceMethod(cls: MutPtr, name: Sel, imp: CFnPtr, types: ConstPtr): CFnPtr? =")
+        assertContains(nativeActuals, ".let { if (it == 0L) null else CFnPtr.fromRawAddress(it) }")
+        assertFalse(nativeActuals.contains("Imp { }"), nativeActuals)
         assertContains(jvmActuals, "sel.ptr.rawAddress")
         assertContains(jvmActuals, "Bool(FfiClsClassJniBridge.objc2FfiClsClassClassAddMethod")
         assertContains(jsActuals, "Bool((ffiClsClassNapiAddon.objc2FfiClsClassClassRespondsToSelector")

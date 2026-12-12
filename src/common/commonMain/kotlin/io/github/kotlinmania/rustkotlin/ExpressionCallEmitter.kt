@@ -2114,6 +2114,7 @@ internal class CallLoweringContext(
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
+        emitter.renderBoundCFunctionArgument(expr.func, paramSynTy, unwrappedArg)?.let { return it }
         if (unwrappedArg is Expr.Path && unwrappedArg.qself == null && unwrappedArg.path.segments.size >= 2) {
             val pathSegs = unwrappedArg.path.segments.toList()
             val ownerRaw = pathSegs[pathSegs.size - 2].cleanIdent()

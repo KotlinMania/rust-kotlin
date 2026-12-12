@@ -171,8 +171,18 @@ private class CWrapperHostSourceEmitter(
         val sb = StringBuilder()
         val cType = cHeaderTypeForBridge(st.bridgeKind)
         sb.append("$cType ${st.getterSymbolName}(void) {\n")
+        // A function the wrapper calls by name is taken by name too: a header may give it no dynamic symbol.
+        val directFn = if (st.isSymbolAddress) collector.foreignFunctionOfSymbol(st.cSymbolName)?.takeIf(collector::canCallDirectlyInCWrapper) else null
+        if (directFn != null) {
+            val symGuard = symbolPlatformGuard(directFn.cSymbolName)
+            if (symGuard != null) sb.append("#if $symGuard\n")
+            sb.append("    return ($cType)(uintptr_t)&${directFn.cSymbolName};\n")
+            if (symGuard != null) sb.append("#else\n    return NULL;\n#endif\n")
+            sb.append("}\n")
+            return sb.toString()
+        }
         appendStaticSymbolPtrLookup(sb, st)
-        if (st.addressLayoutExpr != null) {
+        if (st.getterReturnsAddress) {
             sb.append("    return km_sym_ptr;\n}\n")
             return sb.toString()
         }

@@ -187,6 +187,9 @@ internal abstract class PlatformActualsKotlinEmitter(
         leadingArg: String? = null,
     ): String {
         val getterCall = "$getterCallee(${leadingArg.orEmpty()})"
+        if (st.isSymbolAddress) {
+            return renderStaticPropertyDecl(st, convertReturnExpr(getterCall, "Long", CAbiBridgeKind.OPAQUE_PTR, "0L"))
+        }
         val addressLayout = st.addressLayoutExpr
         if (addressLayout != null) {
             imports += st.addressLayoutImports
@@ -396,6 +399,7 @@ internal abstract class NativeHostBridgeSourceEmitter(
             ptrTypeDecl = "$cType*",
             castTargetType = "$cType*",
             cSymbolName = st.cSymbolName,
+            preferredWin32Dll = st.dllName,
         )
         return cType
     }

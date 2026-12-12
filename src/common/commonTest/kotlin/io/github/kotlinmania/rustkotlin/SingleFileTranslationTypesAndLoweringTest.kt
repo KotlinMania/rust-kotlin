@@ -4,6 +4,7 @@ import io.github.kotlinmania.rustlang.core.I128
 import io.github.kotlinmania.rustlang.core.U128
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 class SingleFileTranslationTypesAndLoweringTest {
@@ -291,7 +292,9 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertTrue(I128(-1L, 0uL).compareTo(I128(0L, 1uL)) < 0)
     }
 
-    @Test fun unwrappedExternFnCallbackCastToUsizeLowersViaExternFnPtr() {
+    // A Kotlin function has no C address. The cast is not written as a body that fails when it runs: the file is
+    // not translated, and the reason names the value.
+    @Test fun aKotlinFunctionCastToItsAddressFailsTheTranslationOfItsFile() {
         val source =
             """
             #[repr(C)]
@@ -315,22 +318,22 @@ class SingleFileTranslationTypesAndLoweringTest {
                 }
             }
             """.trimIndent()
-        val kt =
-            renderSingleKotlinFile(
-                source,
-                FileHeaderContext(
-                    packageName = "io.github.kotlinmania.libc.vxworks",
-                    projectGroup = "io.github.kotlinmania",
-                    projectNamespace = "io.github.kotlinmania.libc",
-                    crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
-                    portLintDirective = "none",
-                    finalClasses = true,
-                ),
-            ).text
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.ffi.ExternFnPtr")
-        assertContains(kt, "as? ExternFnPtr)?.rawAddress ?: error(")
-        assertFalse(kt.contains("hashCode()"), "Expected zero hashCode() address fabrication in:\n$kt")
-        assertFalse(Regex("""\b_[a-zA-Z0-9]|__""").containsMatchIn(kt), "Expected zero forbidden underscores in:\n$kt")
+        val failure =
+            assertFailsWith<IllegalStateException> {
+                renderSingleKotlinFile(
+                    source,
+                    FileHeaderContext(
+                        packageName = "io.github.kotlinmania.libc.vxworks",
+                        projectGroup = "io.github.kotlinmania",
+                        projectNamespace = "io.github.kotlinmania.libc",
+                        crateNamespaces = mapOf("core" to "io.github.kotlinmania.rustlang.core"),
+                        portLintDirective = "none",
+                        finalClasses = true,
+                    ),
+                )
+            }
+        assertContains(failure.message.orEmpty(), "Cannot expose an address for handler")
+        assertContains(failure.message.orEmpty(), "a Kotlin function has no C function address")
     }
 
     @Test fun foldNoneIdentityClosureLowersToLastOrNullWithoutNothingMismatch() {

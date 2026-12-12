@@ -281,7 +281,7 @@ private class JniHostSourceEmitter(
         val jniRet = jniCTypeForReturn(st.bridgeKind)
         val sb = beginJniFunction(jniRet, st.getterWrapperSymbolName)
         val cRet = appendStaticSymbolPtrLookup(sb, st)
-        if (st.addressLayoutExpr != null) {
+        if (st.getterReturnsAddress) {
             sb.append("    $cRet km_res = km_sym_ptr;\n")
         } else {
             sb.append("    $cRet km_res = (km_sym_ptr != NULL) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")
@@ -511,7 +511,7 @@ private class NapiCppHostSourceEmitter(
     override fun renderStaticGetter(st: ForeignStaticInteropSpec): String {
         val sb = beginNapiFunction(st.getterWrapperSymbolName)
         val cRet = appendStaticSymbolPtrLookup(sb, st)
-        if (st.addressLayoutExpr != null) {
+        if (st.getterReturnsAddress) {
             sb.append("    $cRet km_res = km_sym_ptr;\n")
         } else {
             sb.append("    $cRet km_res = (km_sym_ptr != nullptr) ? *km_sym_ptr : ${cDefaultFailureLiteral(st.bridgeKind)};\n")

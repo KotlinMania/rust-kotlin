@@ -566,6 +566,15 @@ internal class CrateSymbolInspector(
     val methodConstArrayParamBindings: MutableMap<String, Map<String, Pair<Int, String>>> = linkedMapOf()
     val collidingInlineForeignFnRenames: MutableMap<Pair<String, String>, String> = linkedMapOf()
     val collidingTopLevelForeignFnRenames: MutableMap<String, String> = linkedMapOf()
+
+    /** The attributes of each foreign function the file declares at its top level, by the function's Rust name. */
+    val topLevelForeignFnAttrs: MutableMap<String, List<Attribute>> = linkedMapOf()
+
+    /**
+     * The function-pointer types written as a parameter or the result of a foreign function, by the nodes
+     * themselves. Rust hands C a function's address there, so each is the address type wherever it is rendered.
+     */
+    val foreignDeclarationFnPtrTypes: MutableList<SynType.FnPtr> = mutableListOf()
     private val inlineModStack: ArrayDeque<String> = ArrayDeque()
     private val outerTopLevelFnArities: MutableSet<Pair<String, Int>> = linkedSetOf()
     private val inlineModForeignFns: MutableList<Triple<String, String, Int>> = mutableListOf()
@@ -637,6 +646,8 @@ internal class CrateSymbolInspector(
         enumVariantFieldTypes.putAll(other.enumVariantFieldTypes)
         collidingInlineForeignFnRenames.putAll(other.collidingInlineForeignFnRenames)
         collidingTopLevelForeignFnRenames.putAll(other.collidingTopLevelForeignFnRenames)
+        topLevelForeignFnAttrs.putAll(other.topLevelForeignFnAttrs)
+        foreignDeclarationFnPtrTypes.addAll(other.foreignDeclarationFnPtrTypes)
         selfParameterizedTraits.addAll(other.selfParameterizedTraits)
         traitSupertraits.putAll(other.traitSupertraits)
         traitSupertraitBindings.putAll(other.traitSupertraitBindings)
@@ -830,11 +841,28 @@ internal class CrateSymbolInspector(
         for (arg in sig.inputs.toList()) {
             if (arg is FnArg.Typed) {
                 recordFfiReferencedType(arg.patType.ty)
+                recordForeignDeclarationFnPtrType(arg.patType.ty)
             }
         }
         val out = sig.output
         if (out is ReturnType.TypeReturn) {
             recordFfiReferencedType(out.ty)
+            recordForeignDeclarationFnPtrType(out.ty)
+        }
+    }
+
+    /** Records [ty] when it is a function pointer, or an `Option` of one. */
+    internal fun recordForeignDeclarationFnPtrType(ty: SynType) {
+        val unwrapped = unwrapSynType(ty)
+        if (unwrapped is SynType.FnPtr) {
+            if (foreignDeclarationFnPtrTypes.none { it === unwrapped }) foreignDeclarationFnPtrTypes += unwrapped
+            return
+        }
+        if (unwrapped is SynType.Path && unwrapped.qself == null) {
+            val lastSeg = unwrapped.path.segments.last() ?: return
+            if (lastSeg.cleanIdent() != "Option") return
+            val inner = lastSeg.arguments.firstAngleTypeArg()?.let(::unwrapSynType) as? SynType.FnPtr ?: return
+            if (foreignDeclarationFnPtrTypes.none { it === inner }) foreignDeclarationFnPtrTypes += inner
         }
     }
 
@@ -858,6 +886,7 @@ internal class CrateSymbolInspector(
                                 }
                             } else {
                                 topLevelForeignFns += cleanRawFnIdent to foreignArity
+                                topLevelForeignFnAttrs.getOrPut(cleanRawFnIdent) { foreign.attrs }
                             }
                         }
                         recordForeignFnReferencedTypes(foreign.sig)

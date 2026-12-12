@@ -12,6 +12,7 @@ import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.StaticMutability
+import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.Visibility
 import io.github.kotlinmania.syn.span
 
@@ -715,6 +716,25 @@ private fun KotlinJ2KEmitter.renderForeignStaticItem(
     }
 }
 
+/**
+ * The Kotlin type of a function pointer in a foreign declaration: the address of a C function, which is what Rust
+ * hands C there. Null when [ty] is not a function pointer, or an `Option` of one, by what this file declares.
+ */
+internal fun KotlinJ2KEmitter.foreignFunctionPointerType(ty: SynType): String? {
+    val nullable = ffiCollector.foreignFunctionPointerNullability(ty) ?: return null
+    // A declaration a macro wrote is first seen here; its type is the address type at its call sites too.
+    inspector.recordForeignDeclarationFnPtrType(ty)
+    ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+    return if (nullable) "$C_FN_PTR_TYPE?" else C_FN_PTR_TYPE
+}
+
+/** [renderedType], unless it names a function-pointer alias another file of the crate declares: then the address type. */
+internal fun KotlinJ2KEmitter.foreignFunctionPointerTypeOfAlias(renderedType: String): String {
+    if (headerContext.rawAbiMode || !ffiCollector.isCrossFileFnPtrAlias(renderedType)) return renderedType
+    ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+    return if (renderedType.trim().endsWith("?")) "$C_FN_PTR_TYPE?" else C_FN_PTR_TYPE
+}
+
 internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
     sig: Signature,
     visPrefix: String,
@@ -755,22 +775,31 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
                 val prevParam = inExternParamType
                 currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}${pName.replaceFirstChar { it.uppercase() }}Callback"
                 inExternParamType = true
-                val sharedObject: Pair<String, ByReferenceMarshalSpec>?
+                var sharedObject: Pair<String, ByReferenceMarshalSpec>? = null
                 val pType =
                     try {
-                        sharedObject = foreignSharedReferenceAsObject(arg.patType.ty, pName)
-                        sharedObject?.first ?: renderType(arg.patType.ty, null)
+                        foreignFunctionPointerType(arg.patType.ty)
+                            ?: run {
+                                sharedObject = foreignSharedReferenceAsObject(arg.patType.ty, pName)
+                                foreignFunctionPointerTypeOfAlias(sharedObject?.first ?: renderType(arg.patType.ty, null))
+                            }
                     } finally {
                         inExternParamType = prevParam
                         currentSamNameHint = prevHint
                     }
+                val sharedMarshal = sharedObject?.second
                 val objectReference =
-                    if (sharedObject != null) {
-                        ForeignObjectReference(sharedObject.second)
-                    } else {
-                        foreignObjectReference(arg.patType.ty, pType, pName)
+                    when {
+                        sharedMarshal != null -> ForeignObjectReference(sharedMarshal)
+                        isCFnPtrType(pType) -> null
+                        else -> foreignObjectReference(arg.patType.ty, pType, pName)
                     }
-                val classified = if (objectReference == null) ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType) else null
+                val classified =
+                    when {
+                        objectReference != null -> null
+                        isCFnPtrType(pType) -> CAbiBridgeKind.CALLBACK_PTR
+                        else -> ffiCollector.classifyParamAbiBridge(arg.patType.ty, pType)
+                    }
                 // A struct or union taken by value reaches C as the address of a copy, which the wrapper passes on by value.
                 val byValue = if (classified == CAbiBridgeKind.BY_VALUE_OBJECT) foreignByValueParam(arg.patType.ty, pType, pName) else null
                 val bridge =
@@ -810,7 +839,7 @@ internal fun KotlinJ2KEmitter.renderForeignFunctionExpectSignature(
         currentSamNameHint = "${fnName.replaceFirstChar { it.uppercase() }}ResultCallback"
         val renderedReturn =
             try {
-                retType?.let { renderType(it, null) } ?: "Unit"
+                retType?.let { foreignFunctionPointerType(it) ?: foreignFunctionPointerTypeOfAlias(renderType(it, null)) } ?: "Unit"
             } finally {
                 currentSamNameHint = prevHint
             }

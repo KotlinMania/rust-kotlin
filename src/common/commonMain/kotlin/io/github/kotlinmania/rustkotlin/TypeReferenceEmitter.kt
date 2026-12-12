@@ -331,16 +331,14 @@ internal class CastExpressionLowering(
                     error("Cannot expose an address for $inner ($localTy): the Rust pointer requires address-bearing storage")
                 }
             }
+            if (cleanLocalBase != null && isCFnPtrType(cleanLocalBase)) {
+                return emitter.convertNumericReceiver("$atomicRecv.rawAddress", canonicalNumericTarget, NumericKind.I64)
+            }
             if (cleanLocalBase != null &&
                 (cleanLocalBase.endsWith("Callback") || cleanLocalBase.endsWith("Fn") || cleanLocalBase in emitter.synthesizedSamDeclarations)
             ) {
-                val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
-                CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.ffi.ExternFnPtr")
-                return emitter.convertNumericReceiver(
-                    "(($atomicRecv as? ExternFnPtr)?.rawAddress ?: error(\"Kotlin closure callback has no native C function address\"))",
-                    canonicalNumericTarget,
-                    NumericKind.I64,
-                )
+                // A function of the port has no C address, and nothing is written that would fail in its place.
+                error("Cannot expose an address for $inner ($localTy): a Kotlin function has no C function address")
             }
             val fieldTy = emitter.resolveFieldRenderedType(sourceExpr, selfTypeName)
             if (fieldTy != null && rawPointerPointeeType(fieldTy) != null) {
@@ -706,12 +704,18 @@ internal fun KotlinJ2KEmitter.renderType(ty: SynType, selfTypeName: String?): St
             }
         }
         is SynType.FnPtr -> {
-            val prevParam = inExternParamType
-            inExternParamType = false
-            try {
-                synthesizeOrReuseBareFnSam(ty, selfTypeName)
-            } finally {
-                inExternParamType = prevParam
+            if (!headerContext.rawAbiMode && inspector.foreignDeclarationFnPtrTypes.any { it === ty }) {
+                // Written in a foreign declaration it is the address of a C function, not a Kotlin function.
+                ffiCollector.cFnPtrImport(headerContext.packageName)?.let { CoreIntrinsicLowering.registerCoreImport(this, it) }
+                C_FN_PTR_TYPE
+            } else {
+                val prevParam = inExternParamType
+                inExternParamType = false
+                try {
+                    synthesizeOrReuseBareFnSam(ty, selfTypeName)
+                } finally {
+                    inExternParamType = prevParam
+                }
             }
         }
         is SynType.ImplTrait ->
