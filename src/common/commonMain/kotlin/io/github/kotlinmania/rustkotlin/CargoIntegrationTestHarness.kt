@@ -292,7 +292,14 @@ internal fun planCargoIntegrationTestHarness(
             for ((index, item) in items.withIndex()) {
                 val itemAttributes = attributes + item.attributes
                 val testKey =
-                    if (item is Item.Fn && item.isCargoHarnessTest()) path + item.sig.ident.toString().removePrefix("r#") else null
+                    if (item is Item.Fn && item.isCargoHarnessTest()) {
+                        path +
+                            item.sig.ident
+                                .toString()
+                                .removePrefix("r#")
+                    } else {
+                        null
+                    }
                 if (testKey != null) testCfgByKey.getOrPut(testKey) { cargoHarnessCfgText(itemAttributes) }
                 if (isDocOnlyCfgAttribute(itemAttributes)) continue
                 val inline = (item as? Item.Mod)?.content as? ModContent.Inline

@@ -1405,12 +1405,13 @@ internal class CallLoweringContext(
         argIdx: Int,
     ): String? {
         val (_, calleeLookupKeys) = resolveCalleePackageAndKeys(plainCalleeBase)
-        calleeLookupKeys.firstNotNullOfOrNull { k ->
-            emitter.inspector.enumVariantFieldTypes[k]
-                ?.getOrNull(argIdx)
-                ?.let { emitter.renderType(it, selfTypeName) }
-                ?.takeIf { it.isNotEmpty() }
-        }?.let { return it }
+        calleeLookupKeys
+            .firstNotNullOfOrNull { k ->
+                emitter.inspector.enumVariantFieldTypes[k]
+                    ?.getOrNull(argIdx)
+                    ?.let { emitter.renderType(it, selfTypeName) }
+                    ?.takeIf { it.isNotEmpty() }
+            }?.let { return it }
         return calleeLookupKeys.firstNotNullOfOrNull { k ->
             (emitter.headerContext.crateEnumVariantTupleFieldTypes[k] ?: emitter.headerContext.externalCrateFnParamSimpleTypes[k])
                 ?.getOrNull(argIdx)

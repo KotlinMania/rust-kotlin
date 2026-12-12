@@ -357,7 +357,13 @@ internal abstract class MatchPatternTraversal(
             }
         }
         val patType = qualifiedVariantType(path, subjectText)
-        if (segs.lastOrNull()?.ident?.toString()?.removePrefix("r#")?.let { rustTypeIdentToKotlin(it) in emitter.inspector.unitStructNames } == true) {
+        if (segs
+                .lastOrNull()
+                ?.ident
+                ?.toString()
+                ?.removePrefix("r#")
+                ?.let { rustTypeIdentToKotlin(it) in emitter.inspector.unitStructNames } == true
+        ) {
             return if (includeSubjectReceiver) "true" else "else"
         }
         if (emitter.lookupEnumVariantTypeArity(patType) > 0) {
@@ -577,7 +583,13 @@ internal class PatternPredicateInspector(
                 (!isIrrefutableUnitStruct && raw != "_" && !isBindingPatIdent(u)) || (u.subpat?.let(::isDiscriminatingSubpattern) ?: false)
             }
             is Pat.Path -> {
-                val last = u.path.segments.toList().lastOrNull()?.ident?.toString()?.removePrefix("r#")
+                val last =
+                    u.path.segments
+                        .toList()
+                        .lastOrNull()
+                        ?.ident
+                        ?.toString()
+                        ?.removePrefix("r#")
                 last == null || rustTypeIdentToKotlin(last) !in emitter.inspector.unitStructNames
             }
             is Pat.Tuple -> u.elems.toList().any(::isDiscriminatingSubpattern)
@@ -3015,7 +3027,10 @@ private fun KotlinJ2KEmitter.inferJointTupleMatchArmType(
         tupleArms += arm to tuple
     }
     if (tupleArms.size < 2) return null
-    val arity = tupleArms.first().second.elems.size
+    val arity =
+        tupleArms
+            .first()
+            .second.elems.size
     if (arity !in 2..3 || tupleArms.any { it.second.elems.size != arity }) return null
 
     val slotCandidates = Array(arity) { linkedSetOf<String>() }
@@ -3027,7 +3042,10 @@ private fun KotlinJ2KEmitter.inferJointTupleMatchArmType(
             val armLocals = linkedMapOf<String, String>()
             val pat = unwrapTransparentPat(armPattern(arm))
             if (pat is Pat.TupleStruct) {
-                val pathStr = pat.path.segments.toList().joinToString(".") { rustTypeIdentToKotlin(it.cleanIdent()) }
+                val pathStr =
+                    pat.path.segments
+                        .toList()
+                        .joinToString(".") { rustTypeIdentToKotlin(it.cleanIdent()) }
                 val lastKt = pat.path.lastKotlinTypeName()
                 val fieldSyns: List<SynType>? =
                     inspector.enumVariantFieldTypes[pathStr]

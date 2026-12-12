@@ -19,7 +19,9 @@ import io.github.kotlinmania.syn.gen.Visit
  * crate. Kotlin's `import pkg.*` reaches only what the package itself declares, not what the Rust module re-exports,
  * so each such name the target uses is given an explicit `use` of the path that declares it.
  */
-internal class CargoHarnessLocalCrates(private val metadataByAlias: Map<String, CrateRawAbiMetadata>) {
+internal class CargoHarnessLocalCrates(
+    private val metadataByAlias: Map<String, CrateRawAbiMetadata>,
+) {
     val isEmpty: Boolean get() = metadataByAlias.isEmpty()
 
     operator fun contains(alias: String): Boolean = alias in metadataByAlias
@@ -130,7 +132,9 @@ private fun Item.declaredName(): String? =
  * segment that names a type or a constant or is called, and the same shapes among the tokens of a macro invocation.
  * A lone lower-case segment that is not called is a local variable far more often than an imported item.
  */
-private class GlobImportedNameCollector(private val names: MutableSet<String>) : Visit() {
+private class GlobImportedNameCollector(
+    private val names: MutableSet<String>,
+) : Visit() {
     override fun visitItemMod(i: Item.Mod) = Unit
 
     override fun visitItemUse(i: Item.Use) = Unit
@@ -138,7 +142,12 @@ private class GlobImportedNameCollector(private val names: MutableSet<String>) :
     override fun visitPath(p: Path) {
         if (p.leadingColon == null) {
             val segments = p.segments.toList()
-            val first = segments.first().ident.toString().removePrefix("r#")
+            val first =
+                segments
+                    .first()
+                    .ident
+                    .toString()
+                    .removePrefix("r#")
             if (first !in PATH_KEYWORDS && (segments.size > 1 || first.first().isUpperCase())) names += first
         }
         super.visitPath(p)
@@ -147,7 +156,10 @@ private class GlobImportedNameCollector(private val names: MutableSet<String>) :
     override fun visitExprCall(e: Expr.Call) {
         val callee = (e.func as? Expr.Path)?.takeIf { it.qself == null }?.path
         if (callee != null && callee.leadingColon == null) {
-            callee.segments.toList().singleOrNull()?.let { names += it.ident.toString().removePrefix("r#") }
+            callee.segments
+                .toList()
+                .singleOrNull()
+                ?.let { names += it.ident.toString().removePrefix("r#") }
         }
         super.visitExprCall(e)
     }

@@ -3410,7 +3410,8 @@ private class ExprTypeInferenceEngine(
                     emitter.resolveMethodSignatureForOwner(rawOwnerKt, methodKt)
                         ?: if (ownerKt != rawOwnerKt) emitter.resolveMethodSignatureForOwner(ownerKt, methodKt) else null
                 if (genericMethodSig != null &&
-                    genericMethodSig.second.generics.params.any { it is GenericParam.TypeParam }
+                    genericMethodSig.second.generics.params
+                        .any { it is GenericParam.TypeParam }
                 ) {
                     emitter
                         .substituteCallReturnType(

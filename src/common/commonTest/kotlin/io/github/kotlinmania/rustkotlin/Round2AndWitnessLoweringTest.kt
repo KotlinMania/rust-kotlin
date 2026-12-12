@@ -4375,7 +4375,7 @@ class Round2AndWitnessLoweringTest {
                 ),
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.error.Utf8Error")
-        assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.rustChars")
+        assertContains(kt, "import io.github.kotlinmania.rustlang.core.str.rustChars")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.clone.cloneToUninit")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.makeAsciiLowercase")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.char.methods.escapeDebugExt")

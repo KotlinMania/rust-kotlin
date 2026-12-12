@@ -1334,7 +1334,7 @@ private class CrateAbiSessionScanner(
                 if (leafKt in CORE_NON_ZERO_INTEGER_VALUE_KINDS && symbolSubpackages[leafKt].isNullOrEmpty()) {
                     return "get():$leafKt:$NON_ZERO_WRAP_KIND"
                 }
-                out[leafKt]?.let { return it }
+                out[leafKt]?.let { existingSpec -> return existingSpec }
                 if (leafKt == cur) return null
                 cur = leafKt
             }

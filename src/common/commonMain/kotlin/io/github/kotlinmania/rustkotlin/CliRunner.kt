@@ -1627,7 +1627,12 @@ private fun executeTranslate(
                     partitions.all { it is CfgSourcePartition.UnsupportedTarget } ||
                         (!partitioned && isUnsupportedTargetRustRelPath(relPath, baseCfgProfile))
                 if (unsupported && isTestSourcePath(ent.inputPath, null)) {
-                    val crateCfg = readExistingOrNull(ent.inputPath)?.let(::recognizeRustOrNull)?.file?.attrs?.let(::cargoHarnessCfgText)
+                    val crateCfg =
+                        readExistingOrNull(ent.inputPath)
+                            ?.let(::recognizeRustOrNull)
+                            ?.file
+                            ?.attrs
+                            ?.let(::cargoHarnessCfgText)
                     report("SKIP ${ent.inputPath}: no supported target satisfies ${crateCfg ?: "its cfg"}")
                 }
                 when {
@@ -2526,7 +2531,13 @@ private fun executeTranslate(
                             item.attrs.any { it.path().lastCleanIdent() == "test" } &&
                             isDocOnlyCfgAttribute(attributes)
                         ) {
-                            val name = (path + item.sig.ident.toString().removePrefix("r#")).joinToString("::")
+                            val name =
+                                (
+                                    path +
+                                        item.sig.ident
+                                            .toString()
+                                            .removePrefix("r#")
+                                ).joinToString("::")
                             report(
                                 "SKIP ${entry.inputPath}: test $name: ${cargoHarnessCfgText(attributes)} is false in ${entryPartition.testRoot}",
                             )
