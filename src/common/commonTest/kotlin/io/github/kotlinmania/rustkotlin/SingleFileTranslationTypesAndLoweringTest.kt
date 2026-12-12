@@ -1835,4 +1835,46 @@ class SingleFileTranslationTypesAndLoweringTest {
         assert(!vxKt.contains(") or CDTRCTS).toUInt()")) { "Unexpected redundant .toUInt() on UInt bitwise expression:\n$vxKt" }
         assert(!vxKt.contains("MAX_PAGE_SHIFT.toInt()).toULong()")) { "Unexpected redundant .toULong() on uL shift:\n$vxKt" }
     }
+
+    @Test
+    fun wave9SanitizesCReservedKeywordsInReprCStructWrapperHeaders() {
+        val rs =
+            """
+            #[repr(C)]
+            pub struct sync_t {
+                pub _union: u32,
+                pub _private: i64,
+            }
+
+            extern "C" {
+                pub fn check_sync(s: *mut sync_t) -> i32;
+            }
+            """.trimIndent()
+
+        val out =
+            runSplitCrateCommand(
+                args =
+                    arrayOf(
+                        "translate",
+                        "--force",
+                        "-p",
+                        "io.github.kotlinmania.sample",
+                        "-o",
+                        "/proj/src/common/commonMain/kotlin/io/github/kotlinmania/sample",
+                        "tmp/sample/src/nto/mod.rs",
+                    ),
+                sources = mapOf("tmp/sample/src/nto/mod.rs" to rs),
+                dirRoot = "tmp/sample/src",
+                metadataStripPrefix = "tmp/sample/src/",
+                rustKotlinProperties = RustKotlinProperties(),
+            )
+
+        val header = out.getValue("/proj/src/native/interop/cinterop/nto_wrapper.h")
+        assertContains(header, "uint32_t field0Union;")
+        assertContains(header, "int64_t field1Private;")
+        assertContains(header, "offsetof(km_c_SyncT_t, field0Union) == 0")
+        assertContains(header, "offsetof(km_c_SyncT_t, field1Private) == 8")
+        assert(!header.contains("uint32_t union;")) { "Bare C keyword 'union' emitted:\n$header" }
+        assert(!header.contains("int64_t private;")) { "Bare C++ keyword 'private' emitted:\n$header" }
+    }
 }

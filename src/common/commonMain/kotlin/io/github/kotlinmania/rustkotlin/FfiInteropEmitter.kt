@@ -768,10 +768,11 @@ internal class FfiInteropCollector(
         val totalSize = layout.staticSizeBytes ?: return
         val totalAlign = layout.staticAlignBytes ?: return
         if (layout.fields.isEmpty()) return
-        val cName = layout.structKotlinName
+        val cName = layout.structKotlinName.removeSurrounding("`")
         if (cName in recordedReprCStructNames) return
         val cFields = mutableListOf<ReprCStructFieldCSpec>()
-        for (field in layout.fields) {
+        val usedFieldNames = mutableSetOf<String>()
+        for ((fieldIdx, field) in layout.fields.withIndex()) {
             val offset = field.staticOffsetBytes ?: return
             val fieldTypeClean = field.kotlinFieldType.trim()
             val numKind = emitter.resolveNumericKind(fieldTypeClean)
@@ -796,10 +797,14 @@ internal class FfiInteropCollector(
                         }
                     else -> null
                 } ?: return
+            var cFieldName = sanitizeCFieldIdentifier(field.kotlinFieldName, fieldIdx)
+            while (!usedFieldNames.add(cFieldName)) {
+                cFieldName = "${cFieldName}_$fieldIdx"
+            }
             cFields +=
                 ReprCStructFieldCSpec(
                     cType = cType,
-                    cName = field.kotlinFieldName,
+                    cName = cFieldName,
                     offsetBytes = offset,
                 )
         }
@@ -2610,6 +2615,12 @@ internal fun toCamelCaseIdentifierPart(raw: String): String =
 internal fun sanitizeCParamIdentifier(raw: String, index: Int): String {
     val clean = toCamelCaseIdentifierPart(raw)
     return if (clean in C_RESERVED_PARAM_NAMES) "arg${index}${toPascalCaseIdentifierPart(clean)}" else clean
+}
+
+internal fun sanitizeCFieldIdentifier(raw: String, index: Int): String {
+    val clean = raw.removeSurrounding("`").ifEmpty { "field$index" }
+    val valid = if (clean[0].isDigit()) "field_$clean" else clean
+    return if (valid in C_RESERVED_PARAM_NAMES) "field$index${toPascalCaseIdentifierPart(valid)}" else valid
 }
 
 private val C_RESERVED_PARAM_NAMES: Set<String>
