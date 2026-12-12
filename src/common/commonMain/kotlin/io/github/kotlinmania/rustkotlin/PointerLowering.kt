@@ -136,11 +136,9 @@ internal fun KotlinJ2KEmitter.shouldUseAddressBackedMutableReference(
             if (it == "Self") selfTypeName else rustTypeIdentToKotlin(it)
         }
     val renderedPkg = rendered?.let { importedSimpleNameToPkg[it] }
-    if (renderedPkg != null && (".libc" in renderedPkg || ".wasip1" in renderedPkg || ".windowssys" in renderedPkg)) {
-        return true
-    }
-    val decl = transparentDeclaration(rendered)
-    return decl != null && sourceTransparentField(decl, rendered ?: decl.ident.toString()) != null
+    // A struct of the crate that keeps its field in native memory is itself the handle on that memory:
+    // `&mut T` of it is `T`, in the file that declares it as in every other.
+    return renderedPkg != null && (".libc" in renderedPkg || ".wasip1" in renderedPkg || ".windowssys" in renderedPkg)
 }
 
 internal fun scalarNumericCodecName(kind: NumericKind?): String? =

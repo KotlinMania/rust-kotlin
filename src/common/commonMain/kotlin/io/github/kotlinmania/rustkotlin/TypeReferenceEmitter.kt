@@ -3416,6 +3416,26 @@ internal fun KotlinJ2KEmitter.extractOptionBareFn(ty: SynType): SynType.FnPtr? {
     return inner as? SynType.FnPtr
 }
 
+/**
+ * The type of one parameter of a function-pointer type. Where the pointer has a C ABI, the parameter is what the
+ * same parameter of a foreign function declaration is, so that a bound C function is a value of the type.
+ */
+private fun KotlinJ2KEmitter.renderBareFnInputType(
+    ty: SynType,
+    paramName: String,
+    selfTypeName: String?,
+    hasAbi: Boolean,
+): String {
+    if (!hasAbi || headerContext.rawAbiMode) return renderType(ty, selfTypeName)
+    val prevParam = inExternParamType
+    inExternParamType = true
+    return try {
+        foreignSharedReferenceAsObject(ty, paramName)?.first ?: renderType(ty, selfTypeName)
+    } finally {
+        inExternParamType = prevParam
+    }
+}
+
 internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, selfTypeName: String?): String {
     val prevHint = currentSamNameHint
     val prevExternAbi = inExternAbiSignature
@@ -3423,7 +3443,7 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
     inExternAbiSignature = prevExternAbi || (ty.abi != null)
     val (inputTypes, outType) =
         try {
-            val ins = ty.inputs.toList().map { renderType(it.ty, selfTypeName) }
+            val ins = ty.inputs.toList().mapIndexed { idx, arg -> renderBareFnInputType(arg.ty, "arg$idx", selfTypeName, hasAbi = ty.abi != null) }
             val out = extractReturnSynType(ty.output)?.let { renderType(it, selfTypeName) } ?: "Unit"
             ins to out
         } finally {
@@ -3484,7 +3504,7 @@ internal fun KotlinJ2KEmitter.renderBareFnSamInterface(
                 val baseName = if (rawBase == "errno") "errnum" else rawBase
                 val pName = if (usedNames.add(baseName)) baseName else "${baseName}$idx"
                 usedNames.add(pName)
-                val pType = renderType(arg.ty, selfTypeName = null)
+                val pType = renderBareFnInputType(arg.ty, pName, selfTypeName = null, hasAbi = bareFn.abi != null)
                 paramTypes += pType
                 "$pName: $pType"
             }

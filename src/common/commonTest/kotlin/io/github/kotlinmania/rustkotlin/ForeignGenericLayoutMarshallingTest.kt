@@ -170,9 +170,12 @@ class ForeignGenericLayoutMarshallingTest {
         assertContains(gmult, "htableLayout.writeNative(htableAddr, htable)")
         assertContains(gmult, "GcmJniBridge.probeGcmGcmGmult(xiAddr, htableAddr)")
         assertFalse("htableAfter" in gmult, gmult)
-        // `&mut HTable` in the struct's own file is a reference that carries the address already.
-        assertContains(rendered.text, "expect fun gcmInit(htable: MutRef<HTable>, h: ULongArray)")
-        assertContains(function(jvm(rendered), "gcmInit"), "GcmJniBridge.probeGcmGcmInit(htable.rawAddress, hAddr)")
+        // `&mut HTable` is the object too, in the struct's own file as in any other; what C wrote is read back.
+        assertContains(rendered.text, "expect fun gcmInit(htable: HTable, h: ULongArray)")
+        val init = function(jvm(rendered), "gcmInit")
+        assertContains(init, "val htableLayout = HTable.typeLayout()")
+        assertContains(init, "GcmJniBridge.probeGcmGcmInit(htableAddr, hAddr)")
+        assertContains(init, "htable.htable = htableAfter.htable")
     }
 
     @Test
