@@ -2253,6 +2253,108 @@ internal fun synchronizeProjectSourceSetDependencies(
     return toml to props
 }
 
+/** The platforms a feature is built for. The build takes, of these, the targets the feature has sources for. */
+internal const val FEATURE_TARGETS_EVERY_PLATFORM: String = "jvm,android,native,js,wasmJs,wasmWasi"
+
+/**
+ * Tells the build what it needs to compile the crate's Cargo features (`FeaturePartitionPlugin` in the template's
+ * `buildSrc`): their names in `project.features`, each feature's `targets`, and its `dependsOn`.
+ *
+ * A feature is built for every platform; the build leaves out a target the feature has no sources for. A feature
+ * depends on the features Cargo's `[features]` table says it enables, and on a partition for
+ * `any(feature = "a", feature = "b")` when it is, or enables, one of them. `project.features` lists a feature after
+ * the ones it depends on, because the build can only tie a feature to compilations that already exist.
+ *
+ * Code gated on two features (`all(feature = "a", feature = "b")`) sits in the folder of one of them. That does
+ * not make the one depend on the other: Cargo does not say so, and crates gate on both orders, which would make
+ * the two depend on each other.
+ *
+ * [featurePartitions] maps the name of each feature folder written to the features its code is gated on.
+ * A value already set in [existingProps] is kept.
+ */
+internal fun synchronizeProjectFeatureSettings(
+    existingProps: String,
+    featurePartitions: Map<String, Set<String>>,
+    cargoFeatures: Map<String, List<String>>,
+): String {
+    if (featurePartitions.isEmpty() || isManualProtectedContent(existingProps)) return existingProps
+    val written = featurePartitions.keys.sorted()
+    val rawBySlug =
+        (cargoFeatures.keys + featurePartitions.values.flatten()).associateBy(::sanitizePartitionSlug)
+
+    fun enabledBy(start: Collection<String>): Set<String> {
+        val on = linkedSetOf<String>()
+        val pending = ArrayDeque(start)
+        while (pending.isNotEmpty()) {
+            val feature = pending.removeFirst()
+            if (!on.add(feature)) continue
+            // `dep:name` and `crate/feature` turn on something outside this crate's own features.
+            cargoFeatures[feature].orEmpty().filter { it in cargoFeatures }.forEach(pending::addLast)
+        }
+        return on
+    }
+
+    fun isOn(partition: String, on: Set<String>): Boolean {
+        val raw = rawBySlug[partition] ?: partition
+        return raw in on || ("-or-" in raw && raw.split("-or-").any { it in on })
+    }
+    val dependsOn =
+        written.associateWith { name ->
+            if (name.startsWith("without-")) {
+                emptyList()
+            } else {
+                val on = enabledBy(listOf(rawBySlug[name] ?: name))
+                written.filter { other -> other != name && !other.startsWith("without-") && isOn(other, on) }
+            }
+        }
+    val ordered = mutableListOf<String>()
+    val remaining = written.toMutableList()
+    while (remaining.isNotEmpty()) {
+        // A cycle between features has no first member; take them in name order.
+        val next = remaining.firstOrNull { name -> dependsOn.getValue(name).all { it in ordered } } ?: remaining.first()
+        ordered += next
+        remaining -= next
+    }
+
+    val lines = existingProps.trimEnd('\n').split('\n').toMutableList()
+
+    fun keyAt(index: Int): String? {
+        val trimmed = lines[index].trim()
+        return if (trimmed.startsWith("#") || '=' !in trimmed) null else trimmed.substringBefore('=').trim()
+    }
+
+    fun valueAt(index: Int): String =
+        lines[index]
+            .removeSuffix("\r")
+            .substringAfter('=')
+            .trim()
+    var featuresLine = lines.indices.lastOrNull { keyAt(it) == "project.features" }
+    val listed = featuresLine?.let { valueAt(it).split(',').map(String::trim).filter(String::isNotEmpty) }.orEmpty()
+    val names = (listed.filterNot { it in ordered } + ordered).joinToString(",")
+    if (featuresLine == null) {
+        lines += "project.features=$names"
+        featuresLine = lines.lastIndex
+    } else {
+        lines[featuresLine] = "project.features=$names"
+    }
+    var insertAt = featuresLine + 1
+
+    fun ensure(key: String, value: String) {
+        val existing = lines.indices.lastOrNull { keyAt(it) == key }
+        when {
+            existing == null -> lines.add(insertAt++, "$key=$value")
+            valueAt(existing).isEmpty() -> lines[existing] = "$key=$value"
+        }
+    }
+    for (name in ordered) {
+        ensure("project.feature.$name.targets", FEATURE_TARGETS_EVERY_PLATFORM)
+        val needs = dependsOn.getValue(name).sortedBy(ordered::indexOf)
+        if (needs.isNotEmpty()) ensure("project.feature.$name.dependsOn", needs.joinToString(","))
+    }
+    val updated = lines.joinToString("\n", postfix = "\n")
+    return if (updated == existingProps || updated == "$existingProps\n") existingProps else updated
+}
+
 internal fun synchronizeProjectBenchmarkCatalog(
     projectNamespace: String?,
     existingToml: String,

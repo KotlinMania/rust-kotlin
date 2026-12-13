@@ -965,6 +965,10 @@ private class CliArtifactWriter(
     private val importedExternalByProjectRoot =
         linkedMapOf<String, MutableMap<CatalogImportScope, LinkedHashMap<String, DiscoveredKotlinCrateArtifact>>>()
     private val discoveredMissingCargoDeps = linkedMapOf<String, CargoDependencySpec>()
+
+    /** Per project root: each feature folder written, with the features its code is gated on. */
+    private val featurePartitionsByProjectRoot = linkedMapOf<String, MutableMap<String, MutableSet<String>>>()
+    private val cargoFeatures = linkedMapOf<String, List<String>>()
     private val ffiEmittingProjectRoots = linkedMapOf<String, String?>()
     private val preExistingNapiDistPaths = linkedMapOf<String, Boolean>()
     private val writtenBatchNapiDistPaths = hashSetOf<String>()
@@ -999,6 +1003,7 @@ private class CliArtifactWriter(
         for (missing in discovery.missingCargoDeps) {
             discoveredMissingCargoDeps.putIfAbsentCompat(missing.packageName, missing)
         }
+        cargoFeatures.putAll(discovery.cargoFeatures)
     }
 
     private fun isTestSourceKotlinPath(path: String): Boolean = kotlinSourceSetOfPath(path)?.endsWith("Test") == true
@@ -1188,6 +1193,12 @@ private class CliArtifactWriter(
                         else -> null
                     }
                 if (projRoot != null) {
+                    if (feature != null) {
+                        featurePartitionsByProjectRoot
+                            .getOrPut(projRoot) { linkedMapOf() }
+                            .getOrPut(feature) { linkedSetOf() }
+                            .addAll((partition as? CfgSourcePartition.Feature)?.requiredFeatures.orEmpty())
+                    }
                     val scope = catalogImportScope(targetOut, feature)
                     if (wrote) {
                         recordImportedExternalArtifacts(projRoot, scope, text)
@@ -1397,6 +1408,15 @@ private class CliArtifactWriter(
                         .sorted()
                         .joinToString(", ")
                 report("deps [$syncedNames] -> $catalogPath")
+            }
+        }
+        for ((projRootPrefix, partitions) in featurePartitionsByProjectRoot) {
+            val propsPath = "${projRootPrefix}gradle.properties"
+            val existingProps = readExistingOrNull(propsPath) ?: continue
+            val updatedProps = synchronizeProjectFeatureSettings(existingProps, partitions, cargoFeatures)
+            if (updatedProps != existingProps) {
+                writeForce(propsPath, updatedProps)
+                if (!parsed.quiet) report("features [${partitions.keys.sorted().joinToString(", ")}] -> $propsPath")
             }
         }
         if (!parsed.quiet && discoveredMissingCargoDeps.isNotEmpty()) {

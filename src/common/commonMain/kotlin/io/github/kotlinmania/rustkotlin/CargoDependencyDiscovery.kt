@@ -28,6 +28,8 @@ public data class CargoManifestInfo(
     val integrationTestTargets: List<CargoIntegrationTestTarget> = emptyList(),
     /** Cargo's `autotests`: unless the package table sets it false, each file in `tests` is a test target. */
     val autoDiscoversTests: Boolean = true,
+    /** The `[features]` table: each feature with what it turns on, in the manifest's order. */
+    val features: Map<String, List<String>> = emptyMap(),
 )
 
 public data class CargoIntegrationTestTarget(
@@ -60,6 +62,8 @@ public data class CargoDependencyDiscoveryResult(
     val allAvailableByNamespace: Map<String, DiscoveredKotlinCrateArtifact> = emptyMap(),
     val localWorkspaceCrateAliases: Set<String> = emptySet(),
     val rustPathDependencies: List<ResolvedRustPathDependency> = emptyList(),
+    /** The `[features]` table of the crate being translated. */
+    val cargoFeatures: Map<String, List<String>> = emptyMap(),
 )
 
 public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
@@ -79,6 +83,8 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
     val directMainPathAliases = linkedSetOf<String>()
     var currentSection: List<String> = emptyList()
     var inWorkspaceMembersArray = false
+    val features = linkedMapOf<String, MutableList<String>>()
+    var openFeatureArray: String? = null
 
     fun recordTestTarget() {
         if (!inTestTable) return
@@ -163,6 +169,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
             inTestTable = headerSegs == listOf("test") && view.isArrayOfTablesHeader()
             currentSection = headerSegs
             inWorkspaceMembersArray = false
+            openFeatureArray = null
             resolveSubtableDep(headerSegs)?.let { (sec, alias) ->
                 recordDep(alias, rawPkg = null, section = sec, isPathDep = false)
             }
@@ -184,7 +191,23 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
             }
             continue
         }
+        openFeatureArray?.let { feature ->
+            view.tokens.filterIsInstance<TomlLexToken.StringLit>().mapTo(features.getValue(feature)) { it.value }
+            if (view.lastCloseBracketToken() != null) openFeatureArray = null
+            continue
+        }
         val key = view.assignmentKey() ?: continue
+        if (currentSection == listOf("features")) {
+            val enabled = features.getOrPut(key) { mutableListOf() }
+            if (view.hasOpenBracketAfterEquals()) {
+                view.tokens
+                    .dropWhile { it !is TomlLexToken.LBracket }
+                    .filterIsInstance<TomlLexToken.StringLit>()
+                    .mapTo(enabled) { it.value }
+                if (view.lastCloseBracketToken() == null) openFeatureArray = key
+            }
+            continue
+        }
         if (inTestTable) {
             when (key) {
                 "name" -> testName = view.assignedStringValue()
@@ -267,6 +290,7 @@ public fun parseCargoTomlManifest(cargoTomlText: String): CargoManifestInfo {
         libraryName = libraryName,
         integrationTestTargets = integrationTestTargets,
         autoDiscoversTests = autoDiscoversTests,
+        features = features,
     )
 }
 
@@ -665,6 +689,12 @@ public fun discoverCargoDependenciesFromDisk(
                 manifests
                     .firstOrNull { (manifestPath, manifest) -> manifestPath in cargoTomlPaths && manifest.packageName != null }
                     ?.let { (manifestPath, manifest) -> resolveRustPathDependencies(manifestPath, manifest) }
+                    .orEmpty(),
+            cargoFeatures =
+                manifests
+                    .firstOrNull { (manifestPath, manifest) -> manifestPath in cargoTomlPaths && manifest.packageName != null }
+                    ?.second
+                    ?.features
                     .orEmpty(),
         )
     cargoDiscoveryCache[cacheKey] = result

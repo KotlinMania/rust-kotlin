@@ -1854,7 +1854,7 @@ private fun partitionSlugToCamelCase(slug: String): String =
         }.joinToString("")
         .ifEmpty { slug }
 
-private fun sanitizePartitionSlug(raw: String): String =
+internal fun sanitizePartitionSlug(raw: String): String =
     raw.trim().lowercase().replace('_', '-')
 
 private val retainedPartitionArchitectures = setOf("x86_64", "aarch64", "wasm32")
