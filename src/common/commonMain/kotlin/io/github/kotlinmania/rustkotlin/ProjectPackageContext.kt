@@ -1739,6 +1739,55 @@ internal class TomlManifestEditor(
         return true
     }
 
+    /** Removes [libKey] from the bundle [bundleName]; true when the bundle listed it. */
+    fun removeLibFromBundle(bundleName: String, libKey: String): Boolean {
+        val curBounds = findSectionBounds("bundles") ?: return false
+        val startLine =
+            ((curBounds.first + 1)..curBounds.last).firstOrNull { i ->
+                val view = analyze(i)
+                view.assignmentKey() == bundleName && view.hasOpenBracketAfterEquals()
+            } ?: return false
+        var endLine = startLine
+        while (endLine <= curBounds.last && analyze(endLine).lastCloseBracketToken() == null) endLine++
+        if (endLine > curBounds.last) return false
+        val entryLine = (startLine..endLine).firstOrNull { analyze(it).containsStringValue(libKey) } ?: return false
+        val significant =
+            analyze(entryLine).tokens.filterNot {
+                it is TomlLexToken.Whitespace || it is TomlLexToken.Newline || it is TomlLexToken.Comment
+            }
+        val entryIdx = significant.indexOfFirst { it is TomlLexToken.StringLit && it.value == libKey }
+        val entry = significant[entryIdx]
+        val next = significant.getOrNull(entryIdx + 1)
+        val previous = significant.getOrNull(entryIdx - 1)
+        val aloneOnItsLine = entryIdx == 0 && (next == null || (next is TomlLexToken.Comma && significant.size == 2))
+        if (aloneOnItsLine) {
+            lines.removeAt(entryLine)
+            return true
+        }
+        val text = lines[entryLine]
+        lines[entryLine] =
+            when {
+                next is TomlLexToken.Comma -> text.substring(0, entry.start) + text.substring(next.end).trimStart()
+                previous is TomlLexToken.Comma -> text.substring(0, previous.start) + text.substring(entry.end)
+                else -> text.substring(0, entry.start) + text.substring(entry.end)
+            }
+        return true
+    }
+
+    /** The key under `[libraries]` of the library whose module is [moduleCoord]. */
+    fun findLibraryKey(moduleCoord: String): String? {
+        val bounds = findSectionBounds("libraries") ?: return null
+        return ((bounds.first + 1)..bounds.last).firstNotNullOfOrNull { i ->
+            val view = analyze(i)
+            val key = view.assignmentKey() ?: return@firstNotNullOfOrNull null
+            val matches =
+                view.inlineStringProperty("module") == moduleCoord ||
+                    view.containsStringValue(moduleCoord) ||
+                    view.tokens.any { it is TomlLexToken.StringLit && it.value.startsWith("$moduleCoord:") }
+            key.takeIf { matches }
+        }
+    }
+
     fun render(): String {
         val joined = lines.joinToString("\n")
         return if (hadTrailingNewline || rawText.isEmpty()) "$joined\n" else joined
@@ -2108,6 +2157,100 @@ public fun synchronizeProjectExternalCatalog(
     if (currentToml == existingToml) return false
     writeToml(currentToml)
     return true
+}
+
+/** A `project.dependencies.sourceSet.<name>` line of `gradle.properties` gains [alias]; the text is returned. */
+internal fun ensureSourceSetDependencyInGradleProperties(
+    propsText: String,
+    sourceSet: String,
+    alias: String,
+): String {
+    val prefix = "project.dependencies.sourceSet."
+    val lines = propsText.split('\n').toMutableList()
+
+    fun keyAt(index: Int): String? {
+        val trimmed = lines[index].trim()
+        return if (trimmed.startsWith("#") || '=' !in trimmed) null else trimmed.substringBefore('=').trim()
+    }
+    val existing = lines.indices.firstOrNull { keyAt(it) == "$prefix$sourceSet" }
+    if (existing != null) {
+        val raw = lines[existing]
+        val cr = if (raw.endsWith('\r')) "\r" else ""
+        val aliases =
+            raw
+                .removeSuffix("\r")
+                .substringAfter('=')
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+        if (alias in aliases) return propsText
+        lines[existing] = "$prefix$sourceSet=${(aliases + alias).sorted().joinToString(",")}$cr"
+        return lines.joinToString("\n")
+    }
+    val bundleKeys =
+        setOf(
+            "project.dependencies.commonMainBundle",
+            "project.dependencies.commonTestBundle",
+            "project.dependencies.commonBenchmarkBundle",
+        )
+    val sourceSetLines = lines.indices.filter { keyAt(it)?.startsWith(prefix) == true }
+    val after =
+        sourceSetLines.lastOrNull { keyAt(it)!! < "$prefix$sourceSet" }
+            ?: sourceSetLines.firstOrNull()?.let { it - 1 }
+            ?: lines.indices.lastOrNull { keyAt(it) in bundleKeys }
+            ?: return propsText
+    val cr = if (after >= 0 && lines[after].endsWith('\r')) "\r" else ""
+    lines.add(after + 1, "$prefix$sourceSet=$alias$cr")
+    return lines.joinToString("\n")
+}
+
+/**
+ * A dependency goes where the files that import it go. Cargo declares a dependency for one target under
+ * `[target.'cfg(...)'.dependencies]`, and the only modules that can name it are under that cfg, which the
+ * translator writes to the source set the cfg selects. So an artifact imported only by files of a platform
+ * source set is declared for that source set (`project.dependencies.sourceSet.<name>`), and leaves the common
+ * bundle when no common file imports it: there it would be asked of every target, and a crate published for
+ * Windows alone does not resolve for the others.
+ *
+ * [importsBySourceSet] holds, per platform source set, the artifacts the files written to it import.
+ * [commonImports] says whether a common file imports an artifact, in this run or already on disk; the first
+ * argument is true for test source sets.
+ */
+internal fun synchronizeProjectSourceSetDependencies(
+    projectNamespace: String?,
+    existingToml: String,
+    existingProps: String?,
+    importsBySourceSet: Map<String, Collection<DiscoveredKotlinCrateArtifact>>,
+    commonImports: (Boolean, DiscoveredKotlinCrateArtifact) -> Boolean,
+): Pair<String, String?> {
+    if (importsBySourceSet.isEmpty() || existingProps == null) return existingToml to existingProps
+    if (isManualProtectedContent(existingToml) || isManualProtectedContent(existingProps)) return existingToml to existingProps
+    val namespace = projectNamespace?.trim()?.removeSuffix(".")
+
+    fun isSelf(art: DiscoveredKotlinCrateArtifact): Boolean =
+        (namespace != null && (art.namespace == namespace || namespace.startsWith("${art.namespace}."))) ||
+            (art.artifact == "rust-lang-kotlin" && isRustLangSelfProject(projectNamespace, existingProps))
+
+    fun coord(art: DiscoveredKotlinCrateArtifact): String = "${art.group}:${art.artifact}"
+
+    val (mainBundle, testBundle) = readGradleBundleConfig(existingProps)
+    var toml = existingToml
+    var props: String = existingProps
+    for (sourceSet in importsBySourceSet.keys.sorted()) {
+        val tests = sourceSet.endsWith("Test")
+        val mainOfTest = if (tests) importsBySourceSet["${sourceSet.removeSuffix("Test")}Main"].orEmpty().map(::coord).toSet() else emptySet()
+        for (art in importsBySourceSet.getValue(sourceSet).distinctBy(::coord).sortedBy { it.artifact }) {
+            if (isSelf(art) || commonImports(false, art)) continue
+            if (tests && (commonImports(true, art) || coord(art) in mainOfTest)) continue
+            toml = ensureExternalLibraryInLibsVersionsToml(toml, art.group, art.artifact, art.version)
+            val editor = TomlManifestEditor(toml)
+            val alias = editor.findLibraryKey(coord(art)) ?: continue
+            props = ensureSourceSetDependencyInGradleProperties(props, sourceSet, alias)
+            val commonBundle = if (tests) testBundle else mainBundle
+            if (commonBundle != null && editor.removeLibFromBundle(commonBundle, alias)) toml = editor.render()
+        }
+    }
+    return toml to props
 }
 
 internal fun synchronizeProjectBenchmarkCatalog(

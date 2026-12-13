@@ -168,6 +168,23 @@ private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(
     return copy(crossFileTraitImpls = visible, companionExtensionSubpackages = extensionSubpackages)
 }
 
+/** Every `.kt` file under [dir], at any depth; empty when [dir] is not a directory. */
+internal fun listKotlinFilesUnder(dir: String): List<String> {
+    val root = KmPath(dir)
+    if (SystemFileSystem.metadataOrNull(root)?.isDirectory != true) return emptyList()
+    val files = mutableListOf<String>()
+    val pending = ArrayDeque(listOf(root))
+    while (pending.isNotEmpty()) {
+        for (entry in SystemFileSystem.list(pending.removeFirst()).sortedBy { it.toString() }) {
+            when {
+                SystemFileSystem.metadataOrNull(entry)?.isDirectory == true -> pending.addLast(entry)
+                entry.name.endsWith(".kt") -> files += entry.toString().replace('\\', '/')
+            }
+        }
+    }
+    return files
+}
+
 /** IO is injected for focused invariant tests; renderers receive source text, never a writer. */
 internal fun runSingleFileCommand(
     args: Array<String>,
@@ -190,6 +207,7 @@ internal fun runSingleFileCommand(
         }
     },
     deleteKt: (String) -> Unit = { path -> SystemFileSystem.delete(KmPath(path), false) },
+    listKotlinFilesRecursively: (String) -> List<String> = ::listKotlinFilesUnder,
     collectRustFiles: ((List<String>) -> List<String>)? = null,
     report: (String) -> Unit = ::println,
     resolveRustKotlinProperties: (String?) -> RustKotlinProperties? = ::findNearestRustKotlinProperties,
@@ -247,6 +265,7 @@ internal fun runSingleFileCommand(
                 exists = exists,
                 isDirectory = isDirectory,
                 listKtFilesInDir = listKtFilesInDir,
+                listKotlinFilesRecursively = listKotlinFilesRecursively,
                 deleteKt = deleteKt,
                 collectRustFiles = effectiveCollectRustFiles,
                 report = report,
@@ -938,6 +957,7 @@ private class CliArtifactWriter(
     private val writeForce: (String, String) -> Unit,
     private val exists: (String) -> Boolean,
     private val listKtFilesInDir: (String) -> List<String>,
+    private val listKotlinFilesRecursively: (String) -> List<String>,
     private val deleteKt: (String) -> Unit,
     private val report: (String) -> Unit,
 ) {
@@ -952,10 +972,15 @@ private class CliArtifactWriter(
     private val managedNapiBindingGyps = linkedMapOf<String, ManagedNapiBindingGyp>()
     private val writtenKotlinPaths = linkedSetOf<String>()
 
+    /**
+     * Where a written file's imports count: its feature, whether it is a test, and the platform source set it
+     * was written to. [sourceSet] is null for the common source sets and for a feature's own source sets.
+     */
     private data class CatalogImportScope(
         val feature: String?,
         val tests: Boolean,
         val benchmarks: Boolean = false,
+        val sourceSet: String? = null,
     )
 
     private data class ManagedNapiBindingGyp(
@@ -976,14 +1001,28 @@ private class CliArtifactWriter(
         }
     }
 
-    private fun isTestSourceKotlinPath(path: String): Boolean {
+    private fun isTestSourceKotlinPath(path: String): Boolean = kotlinSourceSetOfPath(path)?.endsWith("Test") == true
+
+    /** The source set a Kotlin file is written to: the directory that holds its `kotlin` folder. */
+    private fun kotlinSourceSetOfPath(path: String): String? {
         val segs = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
         for (idx in 0 until segs.lastIndex) {
-            if (segs[idx + 1] == "kotlin" && segs[idx].endsWith("Test")) {
-                return true
-            }
+            if (segs[idx + 1] == "kotlin" && (segs[idx].endsWith("Test") || segs[idx].endsWith("Main"))) return segs[idx]
         }
-        return false
+        return null
+    }
+
+    private fun catalogImportScope(kotlinPath: String, feature: String?): CatalogImportScope {
+        val benchmarks = "src/common/commonBenchmark/kotlin/" in kotlinPath.replace('\\', '/')
+        val scopedFeature = feature.takeUnless { benchmarks }
+        return CatalogImportScope(
+            feature = scopedFeature,
+            tests = isTestSourceKotlinPath(kotlinPath),
+            benchmarks = benchmarks,
+            sourceSet =
+                kotlinSourceSetOfPath(kotlinPath)
+                    ?.takeUnless { benchmarks || scopedFeature != null || it == "commonMain" || it == "commonTest" },
+        )
     }
 
     private fun resolveRustLangArtifact(): DiscoveredKotlinCrateArtifact {
@@ -1030,6 +1069,29 @@ private class CliArtifactWriter(
             if (matched != null) {
                 targetMap["${matched.group}:${matched.artifact}"] = matched
             }
+        }
+    }
+
+    /**
+     * Whether a Kotlin file of the project's common source set, as it is on disk after this run's writes, imports
+     * from [namespace]. A run may translate part of a crate; the files it did not write still count.
+     */
+    private fun commonSourceSetOnDiskImports(
+        projRootPrefix: String,
+        tests: Boolean,
+        namespace: String,
+    ): Boolean {
+        val root = "${projRootPrefix}src/common/${if (tests) "commonTest" else "commonMain"}/kotlin"
+        return listKotlinFilesRecursively(root).any { path ->
+            readExistingOrNull(path)?.lineSequence()?.any { line ->
+                val trimmed = line.trimStart()
+                trimmed.startsWith("import ") &&
+                    trimmed
+                        .removePrefix("import ")
+                        .substringBefore(" as ")
+                        .trim()
+                        .let { it == namespace || it.startsWith("$namespace.") }
+            } == true
         }
     }
 
@@ -1119,20 +1181,14 @@ private class CliArtifactWriter(
                 val projRoot =
                     extractProjectRootPrefixFromKotlinPath(targetOut)
                         ?: resolveAncestorKmpProjectRootPrefix(parsed.outputTarget ?: targetOut, readExistingOrNull)
+                val feature =
+                    when (partition) {
+                        is CfgSourcePartition.Feature -> partition.name
+                        is CfgSourcePartition.FeatureFallback -> "without-${partition.fallbackName}"
+                        else -> null
+                    }
                 if (projRoot != null) {
-                    val feature =
-                        when (partition) {
-                            is CfgSourcePartition.Feature -> partition.name
-                            is CfgSourcePartition.FeatureFallback -> "without-${partition.fallbackName}"
-                            else -> null
-                        }
-                    val benchmarks = "src/common/commonBenchmark/kotlin/" in targetOut.replace('\\', '/')
-                    val scope =
-                        CatalogImportScope(
-                            feature = feature.takeUnless { benchmarks },
-                            tests = isTestSourceKotlinPath(targetOut),
-                            benchmarks = benchmarks,
-                        )
+                    val scope = catalogImportScope(targetOut, feature)
                     if (wrote) {
                         recordImportedExternalArtifacts(projRoot, scope, text)
                     }
@@ -1204,7 +1260,15 @@ private class CliArtifactWriter(
                             continue
                         }
                     }
-                    writeOutputFile(companionOutPath, companion.content)
+                    val wroteCompanion = writeOutputFile(companionOutPath, companion.content)
+                    // A platform actuals file is written to its own source set, and what it imports is asked there.
+                    if (wroteCompanion &&
+                        projRoot != null &&
+                        companionOutPath.endsWith(".kt") &&
+                        companion.kind !is CompanionInteropKind.CommonKotlinSupport
+                    ) {
+                        recordImportedExternalArtifacts(projRoot, catalogImportScope(companionOutPath, feature), companion.content)
+                    }
                 }
                 if (wrote && !parsed.quiet) {
                     report(writeSummary)
@@ -1295,6 +1359,29 @@ private class CliArtifactWriter(
                 updatedToml = catalog
                 updatedProps = props
             }
+            val commonThisRun =
+                mapOf(
+                    false to imports[CatalogImportScope(null, tests = false)]?.keys.orEmpty(),
+                    true to imports[CatalogImportScope(null, tests = true)]?.keys.orEmpty(),
+                )
+            val (placedToml, placedProps) =
+                synchronizeProjectSourceSetDependencies(
+                    projectNamespace = projectNamespace,
+                    existingToml = updatedToml,
+                    existingProps = updatedProps,
+                    importsBySourceSet =
+                        imports
+                            .filterKeys { it.sourceSet != null }
+                            .entries
+                            .groupBy({ it.key.sourceSet!! }, { it.value.values })
+                            .mapValues { (_, artifacts) -> artifacts.flatten() },
+                    commonImports = { tests, art ->
+                        "${art.group}:${art.artifact}" in commonThisRun.getValue(tests) ||
+                            commonSourceSetOnDiskImports(projRootPrefix, tests, art.namespace)
+                    },
+                )
+            updatedToml = placedToml
+            updatedProps = placedProps
             if (updatedProps != existingProps) updatedProps?.let { writeForce(propsPath, it) }
             if (updatedToml != existingToml) writeForce(catalogPath, updatedToml)
             if (updatedToml != existingToml && !parsed.quiet) {
@@ -1394,6 +1481,7 @@ private fun executeTranslate(
     exists: (String) -> Boolean,
     isDirectory: (String) -> Boolean,
     listKtFilesInDir: (String) -> List<String>,
+    listKotlinFilesRecursively: (String) -> List<String>,
     deleteKt: (String) -> Unit,
     collectRustFiles: (List<String>) -> List<String>,
     report: (String) -> Unit,
@@ -1670,6 +1758,7 @@ private fun executeTranslate(
             writeForce = writeForce,
             exists = exists,
             listKtFilesInDir = listKtFilesInDir,
+            listKotlinFilesRecursively = listKotlinFilesRecursively,
             deleteKt = deleteKt,
             report = report,
         )
