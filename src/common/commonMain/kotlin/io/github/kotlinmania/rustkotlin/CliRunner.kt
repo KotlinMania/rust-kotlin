@@ -2988,6 +2988,12 @@ private fun executeTranslate(
         artifactWriter.removeSupersededSplitOutputs(listKtFilesInDir, deleteKt)
     }
     artifactWriter.syncProjectMetadata(resolvedProjectNamespaceForCatalog)
+    if (isProjectRootTarget && parsed.recursive && batchOutputRoot != null && !parsed.dryRun && !parsed.toStdout) {
+        // The port keeps no Rust crate, so what the crate's build compiles beside its Rust is written into the port.
+        for (crateRoot in parsed.inputs.mapNotNull { findCrateRootOnDisk(it)?.toString() }.distinct()) {
+            writeCrateNativeSourcesToPort(KmPath(crateRoot), batchOutputRoot, writeForce, report)
+        }
+    }
     if (batchFailures.isNotEmpty()) {
         throw IllegalStateException(
             "Batch translation failed on ${batchFailures.size} file(s):\n${batchFailures.joinToString("\n")}",
