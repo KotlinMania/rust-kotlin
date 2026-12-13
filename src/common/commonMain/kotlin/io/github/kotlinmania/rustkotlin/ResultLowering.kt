@@ -449,12 +449,23 @@ internal fun KotlinJ2KEmitter.renderSourceResultTry(
         earlyReturnTypeArgs = buildExplicitResultTypeArgsSuffix(enclosingPair?.first, targetErr),
         castEarlyPayloadTo = (sourceErr ?: targetErr)?.takeIf(::isUsableExplicitResultTypeArg),
         isUntypedScrutinee = sourceType != null && isUntypedResultScrutinee(sourceType),
-        useStarTypeArgs = true,
+        useStarTypeArgs = !resultPayloadIsTypeParameter(sourceType),
         convertEarlyPayload = { payload ->
             if (sourceErr == null || targetErr == null) payload else renderResultResidualConversion(sourceErr, targetErr, payload)
         },
         multilineIndent = multilineIndent,
     )
+}
+
+/**
+ * True when the Ok or the Err type of a Result is a type parameter in scope. Kotlin gives the payload read through
+ * a star-projected `is Result.Ok<*, *>` the type `R?` there, which is not `R`; the arms are then written bare, so
+ * the smart cast keeps the scrutinee's own type arguments.
+ */
+private fun KotlinJ2KEmitter.resultPayloadIsTypeParameter(resultType: String?): Boolean {
+    if (resultType == null || isUntypedResultScrutinee(resultType)) return false
+    val (ok, err) = rustResultTypeArguments(resultType) ?: return false
+    return ok.trim() in activeTypeParamNames || err.trim() in activeTypeParamNames
 }
 
 private fun KotlinJ2KEmitter.dependencyMethodResultError(operand: Expr, selfType: String?): String? {

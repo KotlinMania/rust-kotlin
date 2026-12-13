@@ -735,6 +735,7 @@ private class BlockEmissionScope(
             val backwardLocalTarget =
                 if (!isValueTailExpr && idx + 1 < endIdx && stmt is Stmt.Local) {
                     inferLocalTargetFromNextTraitReturnStmt(stmt, stmts[idx + 1])
+                        ?: conversionLocalTargetFromBlockTail(stmt, idx, endIdx, effectiveLastExecIdx, returnsValue, blockEntryExpectedParseTarget)
                 } else {
                     null
                 }
@@ -783,6 +784,30 @@ private class BlockEmissionScope(
             }
             idx++
         }
+    }
+
+    /** The type a local that converts to its use must have, read from the statement that ends this block. */
+    private fun conversionLocalTargetFromBlockTail(
+        localStmt: Stmt.Local,
+        idx: Int,
+        endIdx: Int,
+        effectiveLastExecIdx: Int,
+        returnsValue: Boolean,
+        blockEntryExpectedParseTarget: String?,
+    ): String? {
+        if (effectiveLastExecIdx <= idx || effectiveLastExecIdx >= endIdx) return null
+        val tailExpected =
+            when {
+                !returnsValue -> blockEntryExpectedParseTarget
+                emitter.currentClosureLabel == null -> emitter.currentEnclosingReturnRenderedType
+                else -> null
+            }
+        return emitter.inferConversionLocalTargetFromTail(
+            localStmt = localStmt,
+            between = stmts.subList(idx + 1, effectiveLastExecIdx),
+            tailStmt = stmts[effectiveLastExecIdx],
+            tailExpected = tailExpected,
+        )
     }
 
     private fun inferLocalTargetFromNextTraitReturnStmt(
@@ -2029,7 +2054,7 @@ private fun KotlinJ2KEmitter.refineStarProjectedCallReturnTypeFromRhs(
     return if (isNullable) "$rebuilt?" else rebuilt
 }
 
-private fun patBindsRawIdent(pat: Pat, rawIdent: String): Boolean =
+internal fun patBindsRawIdent(pat: Pat, rawIdent: String): Boolean =
     when (pat) {
         is Pat.Ident ->
             pat.ident.toString().removePrefix("r#") == rawIdent ||

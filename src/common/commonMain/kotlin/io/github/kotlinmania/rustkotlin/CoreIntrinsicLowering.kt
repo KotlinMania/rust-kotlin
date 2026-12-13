@@ -888,6 +888,7 @@ public object CoreIntrinsicLowering {
         emitter: KotlinJ2KEmitter,
     ): List<String> {
         if (emitter.headerContext.rawAbiMode) return emptyList()
+        if (emitter.calleeIsLocalBinding(call.func)) return emptyList()
         val spec = resolveCoreIntrinsicCallSpec(call, emitter) ?: return emptyList()
         val rawName = spec.rawName
         val penultName = spec.penultName

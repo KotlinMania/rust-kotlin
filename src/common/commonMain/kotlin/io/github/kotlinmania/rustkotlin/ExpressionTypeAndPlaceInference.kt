@@ -2998,11 +2998,11 @@ private class ExprTypeInferenceEngine(
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                         (rawMethod == "get" || rawMethod == "get_mut") &&
                             expr.args.size == 1 &&
-                            expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) !is Expr.Range ->
+                            !emitter.isRangeExprOrRangeValue(expr.args.first(), selfTypeName) ->
                             return if (elemTy.endsWith("?")) elemTy else "$elemTy?"
                         (rawMethod == "get" || rawMethod == "get_mut") &&
                             expr.args.size == 1 &&
-                            expr.args.first()?.let(emitter::unwrapParenOrGroupExpr) is Expr.Range ->
+                            emitter.isRangeExprOrRangeValue(expr.args.first(), selfTypeName) ->
                             return if (rawMethod == "get_mut") "MutableList<$elemTy>?" else "List<$elemTy>?"
                         (rawMethod == "first" || rawMethod == "first_mut" || rawMethod == "last" || rawMethod == "last_mut") &&
                             expr.args.isEmpty() ->
@@ -3864,6 +3864,35 @@ internal fun unwrapExprParens(expr: Expr): Expr =
         is Expr.Group -> unwrapExprParens(expr.expr)
         else -> expr
     }
+
+/** Which bounds a range held in a value carries: `Range` both, `RangeFrom` its start, `RangeTo` its end. */
+internal enum class RangeValueBounds { START_END, START, END }
+
+/** The bounds of a `usize` range that is a value (a local, a parameter, a field) and not a range expression. */
+internal fun KotlinJ2KEmitter.rangeValueBoundsKind(arg: Expr, selfTypeName: String?): RangeValueBounds? {
+    if (unwrapParenOrGroupExpr(arg) is Expr.Range) return null
+    val parsed = inferExprRenderedType(arg, selfTypeName)?.removeSuffix("?")?.trim()?.asKotlinRenderedType() ?: return null
+    if (parsed.isNullable) return null
+    val kind =
+        when (parsed.simpleName) {
+            "Range" -> RangeValueBounds.START_END
+            "RangeFrom" -> RangeValueBounds.START
+            "RangeTo" -> RangeValueBounds.END
+            else -> return null
+        }
+    return kind.takeIf { parsed.singleTypeArg?.trim() == "Int" }
+}
+
+/** True when [arg] selects a sub-slice: a range expression, or a `usize` range held in a value. */
+internal fun KotlinJ2KEmitter.isRangeExprOrRangeValue(arg: Expr?, selfTypeName: String?): Boolean =
+    arg != null && (unwrapParenOrGroupExpr(arg) is Expr.Range || rangeValueBoundsKind(arg, selfTypeName) != null)
+
+/** True when the callee of a call is a bare name bound as a local or a parameter of the enclosing function. */
+internal fun KotlinJ2KEmitter.calleeIsLocalBinding(func: Expr): Boolean {
+    val path = (unwrapParenOrGroupExpr(func) as? Expr.Path)?.takeIf { it.qself == null }?.path ?: return false
+    val name = path.singleSegment()?.cleanIdent() ?: return false
+    return scopeBuilder.resolveLocalKotlinName(name) != null
+}
 
 internal fun KotlinJ2KEmitter.unwrapParenOrGroupExpr(expr: Expr): Expr =
     unwrapExprParens(expr)

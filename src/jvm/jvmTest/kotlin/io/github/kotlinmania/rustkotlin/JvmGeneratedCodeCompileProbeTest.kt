@@ -1730,4 +1730,309 @@ class JvmGeneratedCodeCompileProbeTest {
             deleteRecursively(tempRoot)
         }
     }
+
+    private fun compileAndVerify(
+        scratchName: String,
+        packageName: String,
+        rustSource: String,
+        probeBody: String,
+    ): String {
+        val root = File(scratchBase.toString(), "$scratchName-${randomLong()}").apply { mkdirs() }
+        try {
+            val generated = renderSingleKotlinFile(rustSource.trimIndent(), FileHeaderContext(packageName = packageName)).text
+            val source = File(root, "Generated.kt").apply { writeText(generated) }
+            val probe = File(root, "Probe.kt").apply { writeText("package $packageName\n\n${probeBody.trimIndent()}\n") }
+            val out = File(root, "out")
+            try {
+                compileGeneratedKotlinFiles(listOf(source, probe), out)
+            } catch (failure: AssertionError) {
+                throw AssertionError("${failure.message}\n--- generated ---\n$generated", failure)
+            }
+            URLClassLoader(arrayOf(out.toURI().toURL()), javaClass.classLoader).use { loader ->
+                loader.loadClass("$packageName.ProbeKt").getMethod("verify").invoke(null)
+            }
+            return generated
+        } finally {
+            deleteRecursively(KmPath(root.path))
+        }
+    }
+
+    @Test
+    fun aCallableParameterNamedLikeAPointerFunctionIsCalledWithTheBorrowedObject() {
+        val generated =
+            compileAndVerify(
+                scratchName = "callable-parameter-named-read",
+                packageName = "io.github.kotlinmania.callprobe",
+                rustSource =
+                    """
+                    pub struct Cursor {
+                        pos: usize,
+                    }
+
+                    impl Cursor {
+                        pub fn at_end(&self) -> bool {
+                            self.pos == 3
+                        }
+
+                        pub fn advance(&mut self) -> usize {
+                            self.pos += 1;
+                            self.pos
+                        }
+
+                        pub fn nested<F, R, E>(&mut self, read: F) -> Result<(usize, R), E>
+                        where
+                            F: FnOnce(&mut Cursor) -> Result<R, E>,
+                        {
+                            let start = self.pos;
+                            let r = read(self)?;
+                            Ok((self.pos - start, r))
+                        }
+                    }
+
+                    pub fn with_cursor<F, R, E>(incomplete: E, read: F) -> Result<R, E>
+                    where
+                        F: FnOnce(&mut Cursor) -> Result<R, E>,
+                    {
+                        let mut cursor = Cursor { pos: 0 };
+                        let result = read(&mut cursor)?;
+                        if cursor.at_end() {
+                            Ok(result)
+                        } else {
+                            Err(incomplete)
+                        }
+                    }
+
+                    pub fn with_optional<F, R, E>(present: bool, incomplete: E, write: F) -> Result<R, E>
+                    where
+                        F: FnOnce(Option<&mut Cursor>) -> Result<R, E>,
+                    {
+                        if present {
+                            let mut cursor = Cursor { pos: 0 };
+                            let result = write(Some(&mut cursor))?;
+                            if cursor.at_end() {
+                                Ok(result)
+                            } else {
+                                Err(incomplete)
+                            }
+                        } else {
+                            write(None)
+                        }
+                    }
+                    """,
+                probeBody =
+                    """
+                    import io.github.kotlinmania.rustlang.core.result.Result
+
+                    fun verify() {
+                        val whole = withCursor<String, String>("incomplete") { c -> c.advance(); c.advance(); Result.Ok("at ${'$'}{c.advance()}") }
+                        check(whole.okValue() == "at 3")
+                        val short = withCursor<String, String>("incomplete") { c -> Result.Ok("at ${'$'}{c.advance()}") }
+                        check(short.errValue() == "incomplete")
+                        val failed = withCursor<String, String>("incomplete") { c -> c.advance(); Result.Err("refused") }
+                        check(failed.errValue() == "refused")
+                        val absent = withOptional<Int, String>(false, "incomplete") { c -> Result.Ok(if (c == null) -1 else 1) }
+                        check(absent.okValue() == -1)
+                        val present = withOptional<Int, String>(true, "incomplete") { c -> c!!.advance(); c.advance(); Result.Ok(c.advance()) }
+                        check(present.okValue() == 3)
+                        val outer = Cursor(pos = 1)
+                        val nested = outer.nested<String, String> { c -> c.advance(); c.advance(); Result.Ok("inner") }
+                        check(nested.okValue() == Pair(2, "inner"))
+                        check(outer.atEnd())
+                    }
+                    """,
+            )
+        assertContains(generated, "read(cursor)")
+        assertContains(generated, "read(this)")
+        kotlin.test.assertFalse("asConstPtr" in generated, generated)
+        kotlin.test.assertFalse("typeLayoutT" in generated, generated)
+    }
+
+    @Test
+    fun aSliceGetWithARangeHeldInAVariableChecksBothBounds() {
+        compileAndVerify(
+            scratchName = "slice-get-range-variable",
+            packageName = "io.github.kotlinmania.rangeget",
+            rustSource =
+                """
+                pub struct Bytes<'a> {
+                    bytes: &'a [u8],
+                }
+
+                impl<'a> Bytes<'a> {
+                    pub fn new(bytes: &'a [u8]) -> Self {
+                        Self { bytes }
+                    }
+
+                    pub fn len(&self) -> usize {
+                        self.bytes.len()
+                    }
+
+                    pub fn subslice(&self, r: core::ops::Range<usize>) -> Option<Self> {
+                        self.bytes.get(r).map(|bytes| Self { bytes })
+                    }
+                }
+
+                pub fn between(bytes: &[u8], r: core::ops::Range<usize>) -> Option<&[u8]> {
+                    bytes.get(r)
+                }
+
+                pub fn from(bytes: &[u8], r: core::ops::RangeFrom<usize>) -> Option<&[u8]> {
+                    bytes.get(r)
+                }
+
+                pub fn up_to(bytes: &[u8], r: core::ops::RangeTo<usize>) -> Option<&[u8]> {
+                    bytes.get(r)
+                }
+
+                pub struct OutOfRange;
+
+                pub fn tail_len(bytes: &[u8], r: core::ops::RangeFrom<usize>) -> Result<usize, OutOfRange> {
+                    let tail = bytes.get(r).ok_or(OutOfRange)?;
+                    Ok(tail.len())
+                }
+                """,
+            probeBody =
+                """
+                import io.github.kotlinmania.rustlang.core.ops.range.Range
+                import io.github.kotlinmania.rustlang.core.ops.range.RangeFrom
+                import io.github.kotlinmania.rustlang.core.ops.range.RangeTo
+
+                fun verify() {
+                    val data = listOf<UByte>(10u, 20u, 30u, 40u)
+                    check(between(data, Range(1, 3)) == listOf<UByte>(20u, 30u))
+                    check(between(data, Range(4, 4)) == emptyList<UByte>())
+                    check(between(data, Range(0, 5)) == null)
+                    check(between(data, Range(3, 1)) == null)
+                    check(between(data, Range(5, 5)) == null)
+                    check(from(data, RangeFrom(3)) == listOf<UByte>(40u))
+                    check(from(data, RangeFrom(4)) == emptyList<UByte>())
+                    check(from(data, RangeFrom(5)) == null)
+                    check(upTo(data, RangeTo(2)) == listOf<UByte>(10u, 20u))
+                    check(upTo(data, RangeTo(5)) == null)
+                    check(tailLen(data, RangeFrom(1)).okValue() == 3)
+                    check(tailLen(data, RangeFrom(5)).isErr())
+                    val whole = Bytes.new(data)
+                    check(whole.subslice(Range(1, 4))!!.len() == 3)
+                    check(whole.subslice(Range(2, 9)) == null)
+                }
+                """,
+        )
+    }
+
+    @Test
+    fun aConversionTakesItsTargetFromWhereTheLocalIsReturned() {
+        val generated =
+            compileAndVerify(
+                scratchName = "conversion-target-from-return",
+                packageName = "io.github.kotlinmania.convprobe",
+                rustSource =
+                    """
+                    pub struct Raw {
+                        len: usize,
+                    }
+
+                    pub struct Wrapped {
+                        raw: Raw,
+                    }
+
+                    impl From<Raw> for Wrapped {
+                        fn from(raw: Raw) -> Self {
+                            Self { raw }
+                        }
+                    }
+
+                    pub struct Missing;
+
+                    impl Wrapped {
+                        pub fn len(&self) -> usize {
+                            self.raw.len
+                        }
+                    }
+
+                    pub fn raw_of(len: usize) -> Option<Raw> {
+                        if len == 0 {
+                            None
+                        } else {
+                            Some(Raw { len })
+                        }
+                    }
+
+                    pub fn mapped(len: usize) -> Result<Wrapped, Missing> {
+                        let ret = raw_of(len).map(From::from).ok_or(Missing)?;
+                        Ok(ret)
+                    }
+
+                    pub fn converted<R>(len: usize, extra: R) -> Result<(Wrapped, R), Missing> {
+                        let wrapped = raw_of(len).unwrap().into();
+                        Ok((wrapped, extra))
+                    }
+
+                    pub fn direct(len: usize) -> Wrapped {
+                        let wrapped = Raw { len }.into();
+                        wrapped
+                    }
+                    """,
+                probeBody =
+                    """
+                    fun verify() {
+                        check(mapped(4).okValue().len() == 4)
+                        check(mapped(0).isErr())
+                        val pair = converted(7, "extra").okValue()
+                        check(pair.first.len() == 7)
+                        check(pair.second == "extra")
+                        check(direct(2).len() == 2)
+                    }
+                    """,
+            )
+        kotlin.test.assertFalse(".into()" in generated, generated)
+        kotlin.test.assertFalse("From.from" in generated, generated)
+    }
+
+    @Test
+    fun aClosureThatGivesTheUnitValueHasAnEmptyBody() {
+        val generated =
+            compileAndVerify(
+                scratchName = "unit-valued-closure",
+                packageName = "io.github.kotlinmania.unitclosure",
+                rustSource =
+                    """
+                    pub struct Refused;
+
+                    pub fn discard(r: Result<u8, Refused>) -> Result<(), Refused> {
+                        r.map(|_| ())
+                    }
+
+                    pub fn discard_named(r: Result<u8, Refused>) -> Result<(), Refused> {
+                        r.map(|value| ())
+                    }
+
+                    pub fn discard_error(r: Result<u8, Refused>) -> Result<u8, ()> {
+                        r.map_err(|_| ())
+                    }
+
+                    pub fn run<F: FnOnce()>(f: F) {
+                        f()
+                    }
+
+                    pub fn run_nothing() {
+                        run(|| ())
+                    }
+                    """,
+                probeBody =
+                    """
+                    import io.github.kotlinmania.rustlang.core.result.Result
+
+                    fun verify() {
+                        check(discard(Result.Ok(7u)).okValue() == Unit)
+                        check(discard(Result.Err(Refused())).isErr())
+                        check(discardNamed(Result.Ok(7u)).okValue() == Unit)
+                        check(discardError(Result.Err(Refused())).errValue() == Unit)
+                        check(discardError(Result.Ok(7u)).okValue() == 7u.toUByte())
+                        runNothing()
+                    }
+                    """,
+            )
+        kotlin.test.assertFalse("{ Unit }" in generated, generated)
+        kotlin.test.assertFalse("-> Unit }" in generated, generated)
+    }
 }

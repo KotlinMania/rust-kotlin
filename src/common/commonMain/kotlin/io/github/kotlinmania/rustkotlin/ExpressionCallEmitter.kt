@@ -2356,25 +2356,27 @@ internal class CallLoweringContext(
             } else {
                 renderedArg
             }
+        // A local of the function shadows a standard-library function of the same name.
+        val stdlibCallSegs = if (emitter.calleeIsLocalBinding(expr.func)) emptyList() else rawCallSegs
         val effectivePtrKind =
             expectedPointerKind
                 ?: if (
-                    isStdlibConstPtrCallParam(rawCallSegs, paramSynTy, argIdx) ||
+                    isStdlibConstPtrCallParam(stdlibCallSegs, paramSynTy, argIdx) ||
                     (
                         argIdx in 0..1 &&
-                            rawCallSegs.size == 1 &&
-                            rawCallSegs[0] in setOf("eq", "addr_eq") &&
-                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawCallSegs[0])]?.endsWith(".ptr") == true
+                            stdlibCallSegs.size == 1 &&
+                            stdlibCallSegs[0] in setOf("eq", "addr_eq") &&
+                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(stdlibCallSegs[0])]?.endsWith(".ptr") == true
                     )
                 ) {
                     "CONST_PTR"
                 } else if (
-                    isStdlibMutPtrCallParam(rawCallSegs, paramSynTy, argIdx) ||
+                    isStdlibMutPtrCallParam(stdlibCallSegs, paramSynTy, argIdx) ||
                     (
                         argIdx == 0 &&
-                            rawCallSegs.size == 1 &&
-                            rawCallSegs[0] in setOf("write", "write_unaligned", "write_volatile", "write_bytes", "replace", "drop_in_place") &&
-                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(rawCallSegs[0])]?.endsWith(".ptr") == true
+                            stdlibCallSegs.size == 1 &&
+                            stdlibCallSegs[0] in setOf("write", "write_unaligned", "write_volatile", "write_bytes", "replace", "drop_in_place") &&
+                            emitter.importedSimpleNameToPkg[rustFunctionIdentToKotlin(stdlibCallSegs[0])]?.endsWith(".ptr") == true
                     )
                 ) {
                     "MUT_PTR"

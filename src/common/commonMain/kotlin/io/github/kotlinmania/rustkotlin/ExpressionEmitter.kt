@@ -1968,6 +1968,9 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                     currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
                     activeLocalBlockItems = prevActiveLocalBlockItems
                 }
+            } else if (hoistedDestructurings.isEmpty() && unwrapParenOrGroupExpr(body).let { it is Expr.Tuple && it.elems.isEmpty() }) {
+                // `|_| ()` gives the unit value: an empty lambda body. A written `Unit` there is an unused expression to Kotlin.
+                if (params.isEmpty()) "" else " "
             } else {
                 val bodyIndent = if (hoistedDestructurings.isEmpty()) indent else innerIndent
                 val renderedBody =

@@ -544,7 +544,13 @@ private fun KotlinJ2KEmitter.computeReceiverExpectedParseTarget(
         }
         "ok_or", "ok_or_else" -> {
             val outerTarget = methodEntryParseTarget ?: if (callArgumentNestingDepth == 0) currentEnclosingReturnRenderedType else null
-            rustResultTypeArguments(outerTarget)?.first?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+            val resultArguments = rustResultTypeArguments(outerTarget)
+            if (resultArguments == null && methodEntryParseTarget != null) {
+                // Under `?` the target is already the payload: the type the optional value holds.
+                methodEntryParseTarget
+            } else {
+                resultArguments?.first?.takeIf { it.isNotEmpty() && it != "*" && it != "Any?" }
+            }
         }
         "map_err", "or_else", "or", "assume_init", "assume_init_read" ->
             methodEntryParseTarget ?: currentEnclosingReturnRenderedType
@@ -1740,7 +1746,9 @@ private class MethodCallLoweringContext(
                     renderedValueArgs.isNotEmpty() &&
                     emitter.isFmtStringBuilderReceiver(allMethodArgs[0], renderedValueArgs[0], selfTypeName)
             "nonRangeArg0" ->
-                allMethodArgs.isNotEmpty() && emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) !is Expr.Range
+                allMethodArgs.isNotEmpty() &&
+                    emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) !is Expr.Range &&
+                    emitter.rangeValueBoundsKind(allMethodArgs[0], selfTypeName) == null
             "rangeFullArg0" ->
                 allMethodArgs.size == 1 &&
                     (emitter.unwrapParenOrGroupExpr(allMethodArgs[0]) as? Expr.Range)?.let {
@@ -1760,6 +1768,15 @@ private class MethodCallLoweringContext(
             "charPatOrClosureArg0" -> matchesArgGuard("charPatArg0") || matchesArgGuard("closureArg0")
             else -> throw IllegalArgumentException("Unknown method argGuard '$guard'")
         }
+
+    /**
+     * `From::from` or `Into::into` given to `map` on an optional value, as the conversion to the type the call must
+     * give. The one rule that takes a callback for `map` is the optional receiver's, whose inferred type is its payload.
+     */
+    private fun optionalMapConversionLambda(callback: Expr): String? {
+        if (rawMethod != "map") return null
+        return emitter.renderConversionPathAsLambda(callback, inferredRecvTy, methodEntryParseTarget)
+    }
 
     fun tryRenderDeclarativeMethodRules(
         rulesByName: Map<String, List<DeclarativeMethodPatternRule>>,
@@ -1854,7 +1871,8 @@ private class MethodCallLoweringContext(
                         null
                     } else {
                         allMethodArgs.getOrNull(0)?.let { argExpr ->
-                            renderedValueArgs.getOrNull(0)?.let { emitter.wrapMapCallbackArg(argExpr, it) }
+                            optionalMapConversionLambda(argExpr)
+                                ?: renderedValueArgs.getOrNull(0)?.let { emitter.wrapMapCallbackArg(argExpr, it) }
                         }
                     }
                 "cb1" ->
@@ -3146,82 +3164,8 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (expectedType != null) {
                 emitter.tryResolveRustPathDependencyFromIntoCall(expr.receiver, expectedType, ctx.recvAtom, ctx.selfTypeName)?.let { return it }
             }
-            val recvSimple = recvRendered?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-            val targetSimple = targetTy?.simpleKotlinTypeName()?.takeIf { it.isNotEmpty() }
-            if (targetSimple != null && recvSimple != null) {
-                fun qualifyTypeHead(ty: String): String {
-                    val head = ty.headKotlinTypePath()
-                    if ('.' in head) return head
-                    if (head in emitter.inspector.declaredTypeNames) {
-                        return emitter.headerContext.packageName?.let { "$it.$head" } ?: head
-                    }
-                    val importedPkg = emitter.importedSimpleNameToPkg[head] ?: return head
-                    return "$importedPkg.$head"
-                }
-                val qualifiedRecvHead = qualifyTypeHead(recvRendered)
-                val qualifiedTargetHead = qualifyTypeHead(targetTy)
-                val rangeConvNames = setOf("Range", "RangeInclusive", "RangeFrom", "RangeToInclusive")
-                fun resolveFromOwner(): String {
-                    val targetHead = targetTy.headKotlinTypePath()
-                    val targetPkg = targetHead.substringBeforeLast('.', "")
-                    return if ('.' in targetHead &&
-                        (targetSimple in emitter.inspector.declaredTypeNames || emitter.importedSimpleNameToPkg[targetSimple] != targetPkg)
-                    ) {
-                        targetHead
-                    } else {
-                        targetSimple
-                    }
-                }
-                when {
-                    recvRendered == targetTy && qualifiedRecvHead == qualifiedTargetHead ->
-                        return receiver
-                    recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
-                        val fnName = "from${recvSimple}T"
-                        CoreIntrinsicLowering.registerCoreImport(emitter, "${ctx.coreNs}.range.$fnName")
-                        return "$fnName(${ctx.recvAtom})"
-                    }
-                    recvSimple == "CString" && targetSimple == "CStr" ->
-                        return "${ctx.recvAtom}.asCStr()"
-                    recvSimple == "RustChar" && targetSimple == "UInt" ->
-                        return "${ctx.recvAtom}.value"
-                    emitter.resolveNumericKind(recvSimple) != null && emitter.resolveNumericKind(targetSimple) != null ->
-                        return emitter.convertNumericReceiver(ctx.recvAtom, targetSimple, emitter.resolveNumericKind(recvSimple))
-                    else -> {
-                        emitter.tryResolveStandaloneFromIntoCall(recvRendered, targetTy, ctx.recvAtom)?.let { return it }
-                        val matchesExternalFrom =
-                            emitter.headerContext.externalCrateFnParamSimpleTypes["$targetSimple.from#1"]?.singleOrNull() == recvSimple ||
-                                emitter.headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple ||
-                                (
-                                    targetSimple == "BorrowedBuf" &&
-                                        recvSimple in setOf("MutableList", "BorrowedCursor")
-                                )
-                        if (emitter.hasMatchingFromImplInFile(targetSimple, recvSimple) ||
-                            (targetSimple to recvSimple) in emitter.headerContext.crateFromImplPairs ||
-                            matchesExternalFrom
-                        ) {
-                            return "${resolveFromOwner()}.from(${ctx.recvAtom})"
-                        }
-                        val listElemTy =
-                            when {
-                                recvRendered.startsWith("MutableList<") && recvRendered.endsWith(">") ->
-                                    recvRendered.removePrefix("MutableList<").dropLast(1).trim()
-                                recvRendered.startsWith("List<") && recvRendered.endsWith(">") ->
-                                    recvRendered.removePrefix("List<").dropLast(1).trim()
-                                else -> null
-                            }
-                        val primArr = PrimitiveArrayTypeCatalog.arrayTypeForElem(listElemTy)
-                        val toArrMethod = primArr?.let(PrimitiveArrayTypeCatalog::toArrayMethodName)
-                        if (primArr != null &&
-                            toArrMethod != null &&
-                            (
-                                emitter.hasMatchingFromImplInFile(targetSimple, primArr) ||
-                                    (targetSimple to primArr) in emitter.headerContext.crateFromImplPairs
-                            )
-                        ) {
-                            return "${resolveFromOwner()}.from(${ctx.recvAtom}.$toArrMethod())"
-                        }
-                    }
-                }
+            if (recvRendered != null && targetTy != null) {
+                emitter.renderKnownIntoConversion(recvRendered, targetTy, receiver, ctx.recvAtom)?.let { return it }
             }
         }
         if (rawMethod == "take" && args.size == 1) {
@@ -4110,6 +4054,19 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
                             "run { val rRecv = ${ctx.recvAtom}; val rRng = ${args[0]}; if (rRng.first >= 0 && rRng.last + 1 <= rRecv.size && rRng.first <= rRng.last + 1) rRecv.subList(rRng.first, rRng.last + 1) else null }"
                     }
                 }
+                // A range held in a value is the runtime's range object: its bounds are read once and checked as Rust checks them.
+                when (emitter.rangeValueBoundsKind(arg0, ctx.selfTypeName)) {
+                    RangeValueBounds.START_END ->
+                        return "run { val rRecv = ${ctx.recvAtom}; val rArg = ${args[0]}; val rStart = rArg.start; val rEnd = rArg.end; " +
+                            "if (rStart in 0..rEnd && rEnd <= rRecv.size) rRecv.subList(rStart, rEnd) else null }"
+                    RangeValueBounds.START ->
+                        return "run { val rRecv = ${ctx.recvAtom}; val rStart = ${emitter.atomicRecvExpr(arg0, args[0])}.start; " +
+                            "if (rStart in 0..rRecv.size) rRecv.subList(rStart, rRecv.size) else null }"
+                    RangeValueBounds.END ->
+                        return "run { val rRecv = ${ctx.recvAtom}; val rEnd = ${emitter.atomicRecvExpr(arg0, args[0])}.end; " +
+                            "if (rEnd in 0..rRecv.size) rRecv.subList(0, rEnd) else null }"
+                    null -> Unit
+                }
             }
         }
         if (rawMethod == "size_hint" && args.isEmpty() && noTypeArgs) {
@@ -4412,8 +4369,14 @@ private object ErasedOptionCombinatorMethodRule : MethodLoweringRule() {
                     }?.let { mc ->
                         emitter.inferExprNumericKind(mc.receiver, ctx.selfTypeName)?.let(emitter::numericKindToPureTypeName)
                     }
+        // Under `?` the target is the payload itself; it names the type when the receiver's own type is not known.
+        val payloadTarget =
+            ctx.methodEntryParseTarget
+                ?.trim()
+                ?.takeIf { parseTargetRes == null && isUsableExplicitResultTypeArg(it) && it !in setOf("Any", "Any?", "Unit") }
         val okTy =
             when {
+                payloadTarget != null && (rawOkTy == null || rawOkTy == "Any") -> payloadTarget
                 rawOkTy != null &&
                     '<' !in rawOkTy &&
                     expectedRes?.first != null &&
@@ -6373,6 +6336,95 @@ private fun matchStandaloneFromTypePattern(
         score += subScore
     }
     return score
+}
+
+/**
+ * The Kotlin for `value.into()` where the value's type and the target type are both known: the value itself when
+ * they are the same type, a numeric conversion, or the target's `from` where the crate has that `From`. Null when
+ * no conversion between the two is known.
+ */
+internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
+    recvRendered: String,
+    targetTy: String,
+    receiver: String,
+    recvAtom: String,
+): String? {
+    val recvSimple = recvRendered.simpleKotlinTypeName().takeIf { it.isNotEmpty() } ?: return null
+    val targetSimple = targetTy.simpleKotlinTypeName().takeIf { it.isNotEmpty() } ?: return null
+    fun qualifyTypeHead(ty: String): String {
+        val head = ty.headKotlinTypePath()
+        if ('.' in head) return head
+        if (head in inspector.declaredTypeNames) {
+            return headerContext.packageName?.let { "$it.$head" } ?: head
+        }
+        val importedPkg = importedSimpleNameToPkg[head] ?: return head
+        return "$importedPkg.$head"
+    }
+    val qualifiedRecvHead = qualifyTypeHead(recvRendered)
+    val qualifiedTargetHead = qualifyTypeHead(targetTy)
+    val rangeConvNames = setOf("Range", "RangeInclusive", "RangeFrom", "RangeToInclusive")
+    fun resolveFromOwner(): String {
+        val targetHead = targetTy.headKotlinTypePath()
+        val targetPkg = targetHead.substringBeforeLast('.', "")
+        return if ('.' in targetHead &&
+            (targetSimple in inspector.declaredTypeNames || importedSimpleNameToPkg[targetSimple] != targetPkg)
+        ) {
+            targetHead
+        } else {
+            targetSimple
+        }
+    }
+    when {
+        recvRendered == targetTy && qualifiedRecvHead == qualifiedTargetHead ->
+            return receiver
+        recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
+            val fnName = "from${recvSimple}T"
+            CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.range.$fnName")
+            return "$fnName($recvAtom)"
+        }
+        recvSimple == "CString" && targetSimple == "CStr" ->
+            return "$recvAtom.asCStr()"
+        recvSimple == "RustChar" && targetSimple == "UInt" ->
+            return "$recvAtom.value"
+        resolveNumericKind(recvSimple) != null && resolveNumericKind(targetSimple) != null ->
+            return convertNumericReceiver(recvAtom, targetSimple, resolveNumericKind(recvSimple))
+        else -> {
+            tryResolveStandaloneFromIntoCall(recvRendered, targetTy, recvAtom)?.let { return it }
+            val matchesExternalFrom =
+                headerContext.externalCrateFnParamSimpleTypes["$targetSimple.from#1"]?.singleOrNull() == recvSimple ||
+                    headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple ||
+                    (
+                        targetSimple == "BorrowedBuf" &&
+                            recvSimple in setOf("MutableList", "BorrowedCursor")
+                    )
+            if (hasMatchingFromImplInFile(targetSimple, recvSimple) ||
+                (targetSimple to recvSimple) in headerContext.crateFromImplPairs ||
+                matchesExternalFrom
+            ) {
+                return "${resolveFromOwner()}.from($recvAtom)"
+            }
+            val listElemTy =
+                when {
+                    recvRendered.startsWith("MutableList<") && recvRendered.endsWith(">") ->
+                        recvRendered.removePrefix("MutableList<").dropLast(1).trim()
+                    recvRendered.startsWith("List<") && recvRendered.endsWith(">") ->
+                        recvRendered.removePrefix("List<").dropLast(1).trim()
+                    else -> null
+                }
+            val primArr = PrimitiveArrayTypeCatalog.arrayTypeForElem(listElemTy)
+            val toArrMethod = primArr?.let(PrimitiveArrayTypeCatalog::toArrayMethodName)
+            if (primArr != null &&
+                toArrMethod != null &&
+                (
+                    hasMatchingFromImplInFile(targetSimple, primArr) ||
+                        (targetSimple to primArr) in headerContext.crateFromImplPairs
+                )
+            ) {
+                return "${resolveFromOwner()}.from($recvAtom.$toArrMethod())"
+            }
+        }
+    }
+    return null
 }
 
 internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
