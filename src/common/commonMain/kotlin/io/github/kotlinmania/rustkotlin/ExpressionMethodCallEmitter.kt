@@ -6390,18 +6390,15 @@ internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
             return convertNumericReceiver(recvAtom, targetSimple, resolveNumericKind(recvSimple))
         else -> {
             tryResolveStandaloneFromIntoCall(recvRendered, targetTy, recvAtom)?.let { return it }
-            val matchesExternalFrom =
-                headerContext.externalCrateFnParamSimpleTypes["$targetSimple.from#1"]?.singleOrNull() == recvSimple ||
-                    headerContext.externalCrateFnParamSimpleTypes["$qualifiedTargetHead.from#1"]?.singleOrNull() == recvSimple ||
-                    (
-                        targetSimple == "BorrowedBuf" &&
-                            recvSimple in setOf("MutableList", "BorrowedCursor")
-                    )
+            val matchesBorrowedBuf = targetSimple == "BorrowedBuf" && recvSimple in setOf("MutableList", "BorrowedCursor")
             if (hasMatchingFromImplInFile(targetSimple, recvSimple) ||
                 (targetSimple to recvSimple) in headerContext.crateFromImplPairs ||
-                matchesExternalFrom
+                matchesBorrowedBuf
             ) {
                 return "${resolveFromOwner()}.from($recvAtom)"
+            }
+            externalCrateFromFunction(recvRendered, recvSimple, listOf(targetSimple, qualifiedTargetHead))?.let {
+                return "${resolveFromOwner()}.$it($recvAtom)"
             }
             val listElemTy =
                 when {
@@ -6425,6 +6422,32 @@ internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
         }
     }
     return null
+}
+
+/**
+ * The name of the function of another crate's type that is its `From` for a value of [recvRendered], or null when
+ * that crate has none. A `From` impl whose `from` would collide with an inherent `from` of the same parameter is
+ * written `from<Type>` in its own crate (`fromUByteSlice` for `From<&[u8]>`); that function is the conversion and
+ * the inherent one is not, so it is looked for first.
+ */
+private fun KotlinJ2KEmitter.externalCrateFromFunction(
+    recvRendered: String,
+    recvSimple: String,
+    targetOwners: List<String>,
+): String? {
+    val table = headerContext.externalCrateFnParamSimpleTypes
+
+    fun takesReceiver(key: String): Boolean =
+        table[key]?.singleOrNull()?.let { it == recvSimple || it.removeSuffix("?").trim() == recvRendered } == true
+    val sliceElement =
+        recvRendered
+            .asKotlinRenderedType()
+            ?.singleArgOf("List", "MutableList")
+            ?.trim()
+            ?.takeIf { element -> element.all { it.isLetterOrDigit() || it == '_' } }
+    val renamed = sliceElement?.let { "from${it}Slice" }
+    if (renamed != null && targetOwners.any { owner -> takesReceiver("$owner.$renamed#1") }) return renamed
+    return "from".takeIf { targetOwners.any { owner -> takesReceiver("$owner.from#1") } }
 }
 
 internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(

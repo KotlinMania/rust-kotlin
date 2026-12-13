@@ -2308,6 +2308,16 @@ internal fun CrateRawAbiMetadata.rustPathDependencyAbi(): RustPathDependencyAbi 
         instanceMethodKeys.filterTo(linkedSetOf()) { it.substringBeforeLast('.') in declaredNominalTypes },
     )
 
+/**
+ * True when [renderedType] names a unit struct declared by another crate of the project, such as the library a
+ * test target is written against: the value of such a path is `Type()`, and the bare name is its companion.
+ */
+internal fun KotlinJ2KEmitter.isExternalCrateUnitStruct(renderedType: String): Boolean {
+    val simple = renderedType.substringAfterLast('.')
+    if (simple !in headerContext.externalCrateUnitStructs || simple in inspector.declaredTypeNames) return false
+    return dependencyNominalTypePath(renderedType) != null
+}
+
 internal fun KotlinJ2KEmitter.lookupRustPathDependencyAbi(qualifiedName: String): Pair<String, RustPathDependencyAbi>? {
     val (namespace, resolveAbi) =
         headerContext.rustPathDependencyAbis.entries

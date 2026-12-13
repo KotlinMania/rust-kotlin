@@ -129,6 +129,62 @@ class JvmNativeIoTest {
     }
 
     @Test
+    fun discoverExternalCrateAbiFromDiskRecordsAClassWithNoPrimaryConstructorAsAUnitStruct() {
+        val base = prepareScratchDir()
+        val suffix = randomLong().toULong().toString()
+        val repoRoot = base.resolve("unit-structs-$suffix")
+        val readerDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/sealedbytes/lib/reader")
+        val testsDir = repoRoot.resolve("src/common/commonMain/kotlin/io/github/kotlinmania/sealedbytes/checks")
+        val gradlePropsPath = repoRoot.resolve("gradle.properties").toString()
+        val readerKtPath = readerDir.resolve("Reader.kt").toString()
+        val anchorPath = testsDir.resolve("Checks.kt").toString()
+        val crateNamespaces = mapOf("sealedbytesLib" to "io.github.kotlinmania.sealedbytes.lib")
+        try {
+            listOf(readerDir, testsDir).forEach { dir ->
+                SystemFileSystem.createDirectories(dir, mustCreate = false)
+            }
+            writeOverwrite(
+                gradlePropsPath,
+                "project.namespace=io.github.kotlinmania.sealedbytes\ncrate.sealedbytes_lib=io.github.kotlinmania.sealedbytes.lib\n",
+            )
+            writeOverwrite(
+                readerKtPath,
+                """
+                package io.github.kotlinmania.sealedbytes.lib.reader
+
+                public open class EndOfInput {
+                    public open fun clone(): EndOfInput = EndOfInput()
+                }
+
+                public open class Reader(
+                    public var i: Int,
+                )
+
+                public sealed class Step
+
+                public abstract class Source
+
+                public object Marker
+
+                public interface Readable
+                """.trimIndent() + "\n",
+            )
+            writeOverwrite(
+                anchorPath,
+                "package io.github.kotlinmania.sealedbytes.checks\npublic class Checks(public val count: Int)\n",
+            )
+
+            val scan = discoverExternalCrateAbiFromDisk(anchorPath, crateNamespaces)
+            assertEquals(listOf("io.github.kotlinmania.sealedbytes.lib.reader"), scan.symbolPackages["sealedbytesLib"].orEmpty()["Reader"])
+            assertEquals(setOf("EndOfInput"), scan.unitStructs)
+        } finally {
+            listOf(readerKtPath, anchorPath, gradlePropsPath).forEach { path ->
+                SystemFileSystem.delete(KmPath(path), mustExist = false)
+            }
+        }
+    }
+
+    @Test
     fun discoverExternalCrateAbiFromDiskFindsMultiCrateSymbolsAndInvalidatesOnNewFiles() {
         val base = prepareScratchDir()
         val suffix = randomLong().toULong().toString()

@@ -1285,7 +1285,8 @@ private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
     instanceMembers: MutableList<String>,
 ) {
     if (isLocalClass) return
-    val hasDisplayFmt =
+
+    fun hasFmtImplOf(traitName: String): Boolean =
         attachedImpls.any { impl ->
             if (isDocOnlyCfgAttribute(impl.attrs) || unwrapSynType(impl.selfType) is SynType.Reference) return@any false
             val traitSeg =
@@ -1293,7 +1294,7 @@ private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
                     ?.path
                     ?.segments
                     ?.last() ?: return@any false
-            traitSeg.ident.toString().removePrefix("r#") == "Display" &&
+            traitSeg.ident.toString().removePrefix("r#") == traitName &&
                 impl.items.any { fn ->
                     fn is ImplItem.Fn &&
                         !implItemHasDocOnlyCfg(fn) &&
@@ -1303,6 +1304,9 @@ private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
                             .isEmpty()
                 }
         }
+    // `{}` and `{:?}` are both written as a string template, which calls `toString()`. A hand-written `Display`
+    // is the text of `{}`; a type with a hand-written `Debug` and no `Display` can only be formatted with `{:?}`.
+    val hasDisplayFmt = hasFmtImplOf("Display") || hasFmtImplOf("Debug")
     if (hasDisplayFmt &&
         "StringBuilder" !in inspector.declaredTypeNames &&
         instanceSignatures.keys.any { it == "fmt(StringBuilder)" } &&

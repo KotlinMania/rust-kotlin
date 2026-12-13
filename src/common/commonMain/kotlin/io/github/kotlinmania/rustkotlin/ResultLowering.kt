@@ -652,6 +652,7 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
         return if (negate) "!$eq" else eq
     }
     renderNullLiteralEqualityFold(lhs, rhs, negate)?.let { return it }
+    renderOwnedStringToStrEquality(left, lhs, leftType, right, rhs, rightType, negate)?.let { return it }
     fun needsEqParens(e: Expr): Boolean {
         val bin = unwrapParenOrGroupExpr(e) as? Expr.Binary ?: return false
         return bin.op is BinOp.Eq || bin.op is BinOp.Ne
@@ -659,6 +660,35 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
     val l = if (needsEqParens(left)) "($lhs)" else lhs
     val r = if (needsEqParens(right)) "($rhs)" else rhs
     return "$l ${if (negate) "!=" else "=="} $r"
+}
+
+/**
+ * Rust compares an owned `String` with a `str` through `impl PartialEq<str> for String` and its mirror images,
+ * by their text. The owned string is its own Kotlin class, so the comparison is made on its `asStr()`.
+ */
+private fun KotlinJ2KEmitter.renderOwnedStringToStrEquality(
+    left: Expr,
+    lhs: String,
+    leftType: String?,
+    right: Expr,
+    rhs: String,
+    rightType: String?,
+    negate: Boolean,
+): String? {
+    val ownedName = headerContext.ownedRustStringPath().substringAfterLast('.')
+    if (ownedName in inspector.declaredTypeNames) return null
+
+    fun isOwned(type: String?): Boolean = type?.trim()?.let { !it.endsWith("?") && it.simpleKotlinTypeName() == ownedName } == true
+
+    fun isStr(type: String?): Boolean = type?.trim()?.removePrefix("kotlin.") == "String"
+
+    fun asStr(expr: Expr, rendered: String): String = "${if (isAtomicPostfixReceiver(expr, rendered)) rendered else "($rendered)"}.asStr()"
+    val op = if (negate) "!=" else "=="
+    return when {
+        isOwned(leftType) && isStr(rightType) -> "${asStr(left, lhs)} $op $rhs"
+        isStr(leftType) && isOwned(rightType) -> "$lhs $op ${asStr(right, rhs)}"
+        else -> null
+    }
 }
 
 internal fun rewriteEmptyListEqualitySide(

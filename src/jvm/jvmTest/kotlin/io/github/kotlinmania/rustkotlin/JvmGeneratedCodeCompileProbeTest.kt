@@ -2035,4 +2035,154 @@ class JvmGeneratedCodeCompileProbeTest {
         kotlin.test.assertFalse("{ Unit }" in generated, generated)
         kotlin.test.assertFalse("-> Unit }" in generated, generated)
     }
+
+    @Test
+    fun aTryInsideAMacroArgumentLeavesTheClosureItIsWrittenIn() {
+        val generated =
+            compileAndVerify(
+                scratchName = "try-in-macro-argument",
+                packageName = "io.github.kotlinmania.macrotry",
+                rustSource =
+                    """
+                    pub struct Refused;
+
+                    pub struct Bytes {
+                        pos: usize,
+                    }
+
+                    impl Bytes {
+                        pub fn next(&mut self) -> Result<u8, Refused> {
+                            self.pos += 1;
+                            if self.pos > 2 {
+                                Err(Refused)
+                            } else {
+                                Ok(self.pos as u8)
+                            }
+                        }
+                    }
+
+                    pub fn with_bytes<F, R>(read: F) -> Result<R, Refused>
+                    where
+                        F: FnOnce(&mut Bytes) -> Result<R, Refused>,
+                    {
+                        let mut bytes = Bytes { pos: 0 };
+                        read(&mut bytes)
+                    }
+
+                    pub fn first_two() -> Result<u8, Refused> {
+                        with_bytes(|bytes| {
+                            assert_eq!(1, bytes.next()?);
+                            assert_eq!(2, bytes.next()?);
+                            Ok(9)
+                        })
+                    }
+
+                    pub fn third_refuses() -> Result<u8, Refused> {
+                        with_bytes(|bytes| {
+                            assert_eq!(1, bytes.next()?);
+                            assert_eq!(2, bytes.next()?);
+                            assert_eq!(3, bytes.next()?);
+                            Ok(9)
+                        })
+                    }
+                    """,
+                probeBody =
+                    """
+                    fun verify() {
+                        check(firstTwo().okValue() == 9u.toUByte())
+                        check(thirdRefuses().isErr())
+                    }
+                    """,
+            )
+        kotlin.test.assertContains(generated, "return@closure")
+    }
+
+    @Test
+    fun aHandWrittenDebugImplIsTheTextOfTheDebugFormatAndAnOwnedStringComparesWithAStrByText() {
+        val generated =
+            compileAndVerify(
+                scratchName = "debug-impl-to-string",
+                packageName = "io.github.kotlinmania.debugtext",
+                rustSource =
+                    """
+                    use core::fmt;
+
+                    pub struct Sealed {
+                        pub secret: u8,
+                    }
+
+                    impl fmt::Debug for Sealed {
+                        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                            f.debug_struct("Sealed").finish()
+                        }
+                    }
+
+                    pub fn debug_text(value: &Sealed) -> String {
+                        format!("{:?}", value)
+                    }
+
+                    pub fn debug_is_sealed(value: &Sealed) -> bool {
+                        format!("{:?}", value) == "Sealed"
+                    }
+
+                    pub fn str_first_differs(value: &Sealed) -> bool {
+                        "Sealed" != format!("{:?}", value)
+                    }
+
+                    pub fn asserted(value: &Sealed) {
+                        assert_eq!(format!("{:?}", value), "Sealed");
+                    }
+                    """,
+                probeBody =
+                    """
+                    fun verify() {
+                        val sealed = Sealed(secret = 7u.toUByte())
+                        check(debugText(sealed).asStr() == "Sealed")
+                        check(debugIsSealed(sealed))
+                        check(!strFirstDiffers(sealed))
+                        asserted(sealed)
+                    }
+                    """,
+            )
+        kotlin.test.assertContains(generated, "override fun toString(): String = StringBuilder().also { this.fmt(it) }.toString()")
+        kotlin.test.assertContains(generated, ".asStr() == \"Sealed\"")
+    }
+
+    @Test
+    fun aByteStringLiteralBoundToALocalIsTheByteSliceItsUsesTake() {
+        val generated =
+            compileAndVerify(
+                scratchName = "byte-string-local",
+                packageName = "io.github.kotlinmania.bytelocal",
+                rustSource =
+                    """
+                    pub fn sum(bytes: &[u8]) -> u32 {
+                        let mut total = 0u32;
+                        for b in bytes {
+                            total += *b as u32;
+                        }
+                        total
+                    }
+
+                    pub fn sum_of_literal() -> u32 {
+                        let bytes = b"abc";
+                        sum(bytes)
+                    }
+
+                    pub fn literal_equals(bytes: &[u8]) -> bool {
+                        let expected = b"abc";
+                        bytes == expected
+                    }
+                    """,
+                probeBody =
+                    """
+                    fun verify() {
+                        check(sumOfLiteral() == 294u)
+                        check(literalEquals("abc".encodeToByteArray().map { it.toUByte() }))
+                        check(!literalEquals(listOf(1u.toUByte())))
+                    }
+                    """,
+            )
+        kotlin.test.assertContains(generated, "val bytes = \"abc\".encodeToByteArray().map { it.toUByte() }")
+    }
 }

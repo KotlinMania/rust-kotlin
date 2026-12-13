@@ -736,6 +736,7 @@ private class BlockEmissionScope(
                 if (!isValueTailExpr && idx + 1 < endIdx && stmt is Stmt.Local) {
                     inferLocalTargetFromNextTraitReturnStmt(stmt, stmts[idx + 1])
                         ?: conversionLocalTargetFromBlockTail(stmt, idx, endIdx, effectiveLastExecIdx, returnsValue, blockEntryExpectedParseTarget)
+                        ?: byteStringLocalSliceTarget(stmt)
                 } else {
                     null
                 }
@@ -784,6 +785,17 @@ private class BlockEmissionScope(
             }
             idx++
         }
+    }
+
+    /**
+     * `let slice = b"foo";` is a `&[u8; 3]`, which Rust hands unchanged to every use that takes a `&[u8]`. With no
+     * type written on the local nothing asks for the array, so the local is the byte slice its uses take.
+     */
+    private fun byteStringLocalSliceTarget(localStmt: Stmt.Local): String? {
+        if (localStmt.pat is Pat.TypeAscription) return null
+        (emitter.unwrapTransparentPat(localStmt.pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
+        val init = localStmt.init?.expr?.let(emitter::unwrapParenOrGroupExpr) as? Expr.Lit ?: return null
+        return "List<UByte>".takeIf { init.lit is Lit.ByteStr }
     }
 
     /** The type a local that converts to its use must have, read from the statement that ends this block. */
@@ -1773,6 +1785,19 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
     if (inferredLocalNumKind != null) {
         currentTypedLocals = currentTypedLocals + (patText to numericKindToPureTypeName(inferredLocalNumKind))
         return
+    }
+    if ((unwrapParenOrGroupExpr(initExpr) as? Expr.Lit)?.lit is Lit.ByteStr) {
+        // A byte-string literal is written for the type asked of it; the local has the type it was written as.
+        val writtenAs =
+            when {
+                rhs.endsWith(".encodeToByteArray().map { it.toUByte() }") -> "List<UByte>"
+                rhs.endsWith(".encodeToByteArray().toUByteArray()") -> "UByteArray"
+                else -> null
+            }
+        if (writtenAs != null) {
+            currentTypedLocals = currentTypedLocals + (patText to writtenAs)
+            return
+        }
     }
     val inferredRenderedTy =
         extractExplicitObjcMsgSendReturnType(rhs)

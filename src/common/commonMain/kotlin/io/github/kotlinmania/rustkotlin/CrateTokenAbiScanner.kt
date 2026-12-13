@@ -499,6 +499,7 @@ internal data class ExternalCrateAbiMetadata(
     val nullableReturnFns: Set<String> = emptySet(),
     val fnConstParams: Map<String, Pair<Int, List<String>>> = emptyMap(),
     val tupleStructArity: Map<String, Int> = emptyMap(),
+    val unitStructs: Set<String> = emptySet(),
     val enumVariantTypeArity: Map<String, Int> = emptyMap(),
     val unitEnumVariants: Set<String> = emptySet(),
     val companionExtensionPackages: Map<String, List<String>> = emptyMap(),
@@ -4772,6 +4773,7 @@ internal fun discoverExternalCrateAbiFromDisk(
     val nullableReturnFns = linkedSetOf<String>()
     val fnConstParams = linkedMapOf<String, Pair<Int, List<String>>>()
     val tupleStructArity = linkedMapOf<String, Int>()
+    val unitStructs = linkedSetOf<String>()
     val enumVariantTypeArity = linkedMapOf<String, Int>()
     val unitEnumVariants = linkedSetOf<String>()
     val companionExtensionPackagesRaw = linkedMapOf<String, LinkedHashSet<String>>()
@@ -4792,6 +4794,7 @@ internal fun discoverExternalCrateAbiFromDisk(
                 nullableReturnFns = nullableReturnFns,
                 fnConstParams = fnConstParams,
                 tupleStructArity = tupleStructArity,
+                unitStructs = unitStructs,
                 enumVariantTypeArity = enumVariantTypeArity,
                 unitEnumVariants = unitEnumVariants,
                 companionExtensionPackages = companionExtensionPackagesRaw,
@@ -4824,6 +4827,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             nullableReturnFns = nullableReturnFns,
             fnConstParams = fnConstParams,
             tupleStructArity = tupleStructArity,
+            unitStructs = unitStructs,
             enumVariantTypeArity = enumVariantTypeArity,
             unitEnumVariants = unitEnumVariants,
             companionExtensionPackages = companionExtensionPackagesRaw.mapValues { (_, pkgs) -> pkgs.sorted() },
@@ -4935,6 +4939,7 @@ internal class ExternalKotlinSymbolWalker(
     private val traitConstTypes: MutableMap<String, String>,
     private val structFieldTypes: MutableMap<String, String> = linkedMapOf(),
     private val classTypeParams: MutableMap<String, List<String>> = linkedMapOf(),
+    private val unitStructs: MutableSet<String> = linkedSetOf(),
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -5094,6 +5099,14 @@ internal class ExternalKotlinSymbolWalker(
         val isEffectivelyPublic = modifiers.none { it in setOf("private", "internal", "protected") }
         if (ownerCls == null && clsName != null && isEffectivelyPublic) {
             pkgMapBySym.getOrPut(clsName) { linkedSetOf() } += packageName
+            // A Rust unit struct is written as a class with no primary constructor.
+            if (declKw == "class" &&
+                openParenIdx < 0 &&
+                !hasExplicitCtorKw &&
+                modifiers.none { it in setOf("abstract", "sealed", "enum", "annotation", "data", "value", "inner") }
+            ) {
+                unitStructs += clsName
+            }
             if (typeParamSlice != null) {
                 val parsedTpNames =
                     splitTopLevelCommaList(typeParamSlice).mapNotNull { rawTp ->

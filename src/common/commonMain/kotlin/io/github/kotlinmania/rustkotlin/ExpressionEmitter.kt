@@ -7,6 +7,7 @@ import io.github.kotlinmania.rustkotlin.reused.starlark.FormatParser
 import io.github.kotlinmania.rustkotlin.reused.starlark.FormatToken
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.FieldValue
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.GenericArgument
@@ -24,6 +25,7 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.parse2
 import io.github.kotlinmania.syn.span
 
 internal fun KotlinJ2KEmitter.atomicRecvExpr(
@@ -2017,6 +2019,17 @@ internal fun KotlinJ2KEmitter.exprContainsDirectClosureReturn(body: Expr): Boole
             override fun visitExprReturn(e: Expr.Return) = markMatched()
 
             override fun visitExprTry(e: Expr.Try) = markMatched()
+
+            // A macro's arguments stay tokens until the macro is lowered, and a `?` or `return` written in one
+            // leaves the closure exactly as it does outside a macro: `assert_eq!(b'f', input.read_byte()?)`.
+            override fun visitMacro(m: Macro) {
+                val text = m.tokens.toString()
+                if ('?' !in text && "return" !in text) return
+                for (argument in RustTokenCursor.splitMacroCommaArgsWithComparisonFallback(m.tokens.clone())) {
+                    if (matched || argument.isEmpty()) continue
+                    parse2(ExprParse::parse, TokenStream.fromTokenTrees(argument)).getOrNull()?.let(::visitExpr)
+                }
+            }
         }
     visitor.visitExpr(body)
     return visitor.matched
