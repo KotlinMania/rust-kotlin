@@ -76,6 +76,39 @@ private fun ffiPlatformForSourceRoot(root: String): FfiKotlinPlatform? =
         else -> null
     }
 
+/**
+ * The C preprocessor condition for the architecture a source root is compiled for, or null when every
+ * architecture compiles it. The compiler defines these names itself for the target it is run for.
+ */
+internal fun cArchitectureConditionForSourceRoot(root: String?): String? =
+    when {
+        root == null -> null
+        root.startsWith("src/targets/aarch64/") -> "defined(__aarch64__) || defined(_M_ARM64)"
+        root.startsWith("src/targets/x86_64/") -> "defined(__x86_64__) || defined(_M_X64)"
+        else -> null
+    }
+
+/**
+ * [content] compiled under [condition] alone. The build compiles every wrapper for every target, and the Rust this
+ * one binds is compiled for one architecture: the C it calls exists there only.
+ *
+ * A header keeps its include guard outermost, so it reads as empty where the condition does not hold.
+ */
+internal fun withinCArchitectureCondition(
+    content: String,
+    condition: String?,
+    isHeader: Boolean,
+): String {
+    if (condition == null) return content
+    val open = "#if $condition\n"
+    val close = "#endif /* $condition */\n"
+    if (!isHeader) return open + content + close
+    val defineEnd = content.indexOf('\n', content.indexOf("#define ")) + 1
+    val lastEndif = content.lastIndexOf("#endif")
+    if (defineEnd <= 0 || lastEndif < defineEnd) return open + content + close
+    return content.substring(0, defineEnd) + open + content.substring(defineEnd, lastEndif) + close + content.substring(lastEndif)
+}
+
 private fun kotlinOutputSourceRoot(outputPath: String): String? {
     val normalized = outputPath.replace('\\', '/')
     val projectRoot = extractProjectRootPrefixFromKotlinPath(normalized) ?: return null
@@ -1614,12 +1647,18 @@ internal class FfiInteropCollector(
         return buildList {
             if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.Native) {
                 add(file("$cinteropStemPascal.def", CompanionInteropKind.CInteropDef, buildDefFileContent(cinteropPkg, headerFileName, cinteropStemSnake)))
-                add(file(headerFileName, CompanionInteropKind.CHeader, buildCHeaderContent(cinteropStemSnake)))
+                add(
+                    file(
+                        headerFileName,
+                        CompanionInteropKind.CHeader,
+                        withinCArchitectureCondition(buildCHeaderContent(cinteropStemSnake), cArchitectureCondition, isHeader = true),
+                    ),
+                )
                 add(
                     file(
                         "${cinteropStemSnake}_wrapper.$sourceExt",
                         if (usesCppLanguage) CompanionInteropKind.CppSource else CompanionInteropKind.CSource,
-                        buildCOrCppSourceContent(headerFileName),
+                        withinCArchitectureCondition(buildCOrCppSourceContent(headerFileName), cArchitectureCondition, isHeader = false),
                     ),
                 )
                 add(file("${localStemPascal}NativeActuals.kt", CompanionInteropKind.NativeKotlinActuals, buildNativeActualsKotlinContent(pkgName, cinteropPkg)))
@@ -1682,8 +1721,16 @@ internal class FfiInteropCollector(
         fn.returnBridgeKind != CAbiBridgeKind.BY_VALUE_OBJECT &&
             fn.params.none { it.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT }
 
+    /** Whether the crate's own C, which the port compiles, defines [symbol]: such a symbol is linked, not looked up. */
+    internal fun isCrateNativeSymbol(symbol: String): Boolean = symbol in TranslationSession.crateNativeSymbols
+
+    /** The C condition for the one architecture this file's source set is compiled for, or null. */
+    internal val cArchitectureCondition: String?
+        get() = cArchitectureConditionForSourceRoot(kotlinSourceRoot)
+
     internal fun canCallDirectlyInCWrapper(fn: ForeignFnInteropSpec): Boolean {
         if (!isBridgeableInCWrapper(fn) || fn.dllName != null || fn.isVariadic) return false
+        if (isCrateNativeSymbol(fn.cSymbolName)) return true
         if (isAtexitForeignFn(fn)) return false
         if (fn.returnBridgeKind == CAbiBridgeKind.CALLBACK_PTR || fn.params.any { it.bridgeKind == CAbiBridgeKind.CALLBACK_PTR }) {
             return false

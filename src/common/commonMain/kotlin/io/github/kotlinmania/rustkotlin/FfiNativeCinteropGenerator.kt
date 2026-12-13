@@ -119,7 +119,7 @@ private class CWrapperHostSourceEmitter(
     override fun emitFileHeader(sb: StringBuilder) {
         val needsDynamicLookup =
             collector.foreignFunctions.any { collector.isBridgeableInCWrapper(it) && !collector.canCallDirectlyInCWrapper(it) } ||
-                collector.foreignStatics.any(collector::isBridgeableStaticInCWrapper)
+                collector.foreignStatics.any { collector.isBridgeableStaticInCWrapper(it) && !collector.isCrateNativeSymbol(it.cSymbolName) }
         if (needsDynamicLookup) {
             sb.append("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n")
         }
@@ -165,6 +165,37 @@ private class CWrapperHostSourceEmitter(
         sb.append('\n')
         appendPreambles(sb)
         if (collector.usesCppLanguage) sb.append("extern \"C\" {\n\n")
+        appendCrateNativeDeclarations(sb)
+    }
+
+    /**
+     * Declares what the crate's own C or assembly defines and this file calls. The port compiles that C beside
+     * this file, so the linker joins the two: nothing is looked up when the program runs.
+     */
+    private fun appendCrateNativeDeclarations(sb: StringBuilder) {
+        val declared = linkedMapOf<String, String>()
+        for (fn in collector.foreignFunctions) {
+            if (!collector.isCrateNativeSymbol(fn.cSymbolName) || !collector.canCallDirectlyInCWrapper(fn)) continue
+            declared.getOrPut(fn.cSymbolName) { "extern ${fn.cFunctionReturnType} ${fn.cSymbolName}(${formatCFunctionParamTypes(fn)});" }
+        }
+        for (st in collector.foreignStatics) {
+            if (!collector.isCrateNativeSymbol(st.cSymbolName) || !collector.isBridgeableStaticInCWrapper(st)) continue
+            declared.getOrPut(st.cSymbolName) { "extern ${cHeaderTypeForBridge(st.bridgeKind)} ${st.cSymbolName};" }
+        }
+        if (declared.isEmpty()) return
+        sb.append("/* Defined by the crate's own C or assembly, which this port compiles and links. */\n")
+        declared.values.forEach { sb.append(it).append('\n') }
+        sb.append('\n')
+    }
+
+    /** The address of a static: the linker's for one the crate's own C defines, otherwise looked up. */
+    private fun appendStaticSymbolPtr(sb: StringBuilder, st: ForeignStaticInteropSpec) {
+        if (collector.isCrateNativeSymbol(st.cSymbolName)) {
+            val cType = cHeaderTypeForBridge(st.bridgeKind)
+            sb.append("    $cType* km_sym_ptr = &${st.cSymbolName};\n")
+        } else {
+            appendStaticSymbolPtrLookup(sb, st)
+        }
     }
 
     override fun renderStaticGetter(st: ForeignStaticInteropSpec): String {
@@ -181,7 +212,7 @@ private class CWrapperHostSourceEmitter(
             sb.append("}\n")
             return sb.toString()
         }
-        appendStaticSymbolPtrLookup(sb, st)
+        appendStaticSymbolPtr(sb, st)
         if (st.getterReturnsAddress) {
             sb.append("    return km_sym_ptr;\n}\n")
             return sb.toString()
@@ -195,7 +226,7 @@ private class CWrapperHostSourceEmitter(
         val sb = StringBuilder()
         val cType = cHeaderTypeForBridge(st.bridgeKind)
         sb.append("void ${st.setterSymbolName}($cType km_val) {\n")
-        appendStaticSymbolPtrLookup(sb, st)
+        appendStaticSymbolPtr(sb, st)
         sb.append("    if (km_sym_ptr != NULL) {\n        *km_sym_ptr = km_val;\n    }\n}\n")
         return sb.toString()
     }

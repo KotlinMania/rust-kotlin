@@ -175,6 +175,100 @@ class CrateNativeSourcesTest {
     }
 
     @Test
+    fun aNameWithABodyOrAValueIsDefinedAndADeclarationIsNot() {
+        val names = CDefinedNames()
+        scanCDefinedNames(
+            """
+            #include <string.h>
+            /* uint64_t in_a_comment(void) { } */
+            uint64_t demo_mul(uint64_t a, uint64_t b) { return a * b; }
+            static int helper(int x) { return x; }
+            void *memcpy(void *, const void *, size_t);
+            extern int demo_flag;
+            int demo_ready = 0;
+            uint32_t demo_caps[4] = {0};
+            const char *demo_name;
+            const char *const demo_text = "int in_a_string = 1;";
+            struct demo_state;
+            typedef int demo_int;
+            RING_NOINLINE // why
+            __attribute__((target("adx,bmi2")))
+            void demo_adx(uint8_t out[32], const uint8_t scalar[32]) {
+              memcpy(out, scalar, 32);
+              int local = 0;
+            }
+            """.trimIndent(),
+            isAssembly = false,
+            into = names,
+        )
+        assertEquals(setOf("demo_mul", "demo_ready", "demo_caps", "demo_name", "demo_text", "demo_adx"), names.defined)
+    }
+
+    @Test
+    fun assemblyDefinesTheNamesItsGloblLinesGive() {
+        val names = CDefinedNames()
+        scanCDefinedNames(
+            "#include <demo-core/asm_base.h>\n.text\n.globl demo_fast\n.hidden demo_fast\n  .global\t_demo_apple\n.private_extern _demo_apple\n" +
+                "demo_local:\n\tret\n",
+            isAssembly = true,
+            into = names,
+        )
+        assertEquals(setOf("demo_fast", "_demo_apple"), names.defined)
+        assertEquals(setOf("demo_fast", "_demo_apple", "demo_apple"), names.linkerNames())
+    }
+
+    @Test
+    fun aDefinedNameIsFoundUnderTheNameAHeaderRenamesItTo() {
+        val names = CDefinedNames()
+        scanCDefinedNames("uint64_t mul(uint64_t a, uint64_t b) { return a * b; }\n", isAssembly = false, into = names)
+        scanCDefinedNames(".globl _mul_asm\n", isAssembly = true, into = names)
+        scanCDefinedNames(
+            "#define mul demo_0_1_0_mul\n#  define _mul_asm _demo_0_1_0_mul_asm\n#define unused demo_0_1_0_unused\n#define CALL(x) g\n#define TWO a b\n",
+            isAssembly = false,
+            into = names,
+        )
+        val found = names.linkerNames()
+        assertTrue("demo_0_1_0_mul" in found)
+        assertTrue("demo_0_1_0_mul_asm" in found)
+        assertFalse("demo_0_1_0_unused" in found)
+        assertFalse("g" in found)
+        assertFalse("a" in found)
+    }
+
+    @Test
+    fun theDefinitionFileNamesTheAssemblysArchiveAndOneForEachCUnit() {
+        assertEquals(
+            "# The crate's own C and assembly, compiled from this folder: no declarations, only what the bindings link.\n" +
+                "package = io.github.kotlinmania.demo.csrc.cinterop\n" +
+                "staticLibraries = demo_wrapper.a csrc_crypto_bn_mont_wrapper.a csrc_crypto_mem_wrapper.a\n",
+            buildCrateNativeDefContent("io.github.kotlinmania.demo", "demo", planCrateNativeSources(crate)),
+        )
+        assertEquals("DemoCsrc.def", crateNativeDefFileName("Demo"))
+    }
+
+    @Test
+    fun anArchitecturesWrapperIsCompiledForThatArchitectureAlone() {
+        assertEquals("defined(__x86_64__) || defined(_M_X64)", cArchitectureConditionForSourceRoot("src/targets/x86_64/x86_64Main"))
+        assertEquals("defined(__aarch64__) || defined(_M_ARM64)", cArchitectureConditionForSourceRoot("src/targets/aarch64/aarch64Main"))
+        assertEquals(null, cArchitectureConditionForSourceRoot("src/common/commonMain"))
+        assertEquals(null, cArchitectureConditionForSourceRoot(null))
+        assertEquals("int f(void);\n", withinCArchitectureCondition("int f(void);\n", null, isHeader = false))
+        assertEquals(
+            "#if defined(__x86_64__) || defined(_M_X64)\nint f(void) { return 1; }\n#endif /* defined(__x86_64__) || defined(_M_X64) */\n",
+            withinCArchitectureCondition("int f(void) { return 1; }\n", "defined(__x86_64__) || defined(_M_X64)", isHeader = false),
+        )
+        assertEquals(
+            "#ifndef DEMO_H\n#define DEMO_H\n#if defined(__x86_64__) || defined(_M_X64)\n\nint f(void);\n\n" +
+                "#endif /* defined(__x86_64__) || defined(_M_X64) */\n#endif /* DEMO_H */\n",
+            withinCArchitectureCondition(
+                "#ifndef DEMO_H\n#define DEMO_H\n\nint f(void);\n\n#endif /* DEMO_H */\n",
+                "defined(__x86_64__) || defined(_M_X64)",
+                isHeader = true,
+            ),
+        )
+    }
+
+    @Test
     fun endToEndACratesCIsWrittenIntoThePortByteForByte() {
         val root = KmPath("build/test-scratch/crate-native-sources-test")
         deleteTree(root)
@@ -241,6 +335,118 @@ class CrateNativeSourcesTest {
             assertEquals("The licence of what third_party holds.\n", readKmFileText(KmPath(folder, "third_party/LICENSE")))
             assertFalse(SystemFileSystem.exists(KmPath(folder, "LICENSE")))
             assertTrue(said[0].endsWith("demo-kotlin/src/native/interop/cinterop"), said[0])
+        } finally {
+            clearCargoDiscoveryCache()
+            deleteTree(root)
+        }
+    }
+
+    @Test
+    fun endToEndABindingCallsTheCratesOwnCAndAnArchitecturesWrapperIsCompiledForItAlone() {
+        val root = KmPath("build/test-scratch/crate-native-calls-test")
+        deleteTree(root)
+        clearCargoDiscoveryCache()
+        try {
+            val demoRepo = KmPath(root, "ws/demo-kotlin")
+            writeFile(
+                KmPath(demoRepo, "gradle.properties"),
+                "project.group=io.github.kotlinmania\nproject.name=demo-kotlin\nproject.version=0.1.0\n" +
+                    "project.namespace=io.github.kotlinmania.demo\nproject.features=\n" +
+                    "project.ffi.native=true\nproject.ffi.jvm=true\nproject.ffi.napi=true\nproject.ffi.name=Demo\n" +
+                    "project.dependencies.commonMainBundle=demo-commonMain\n",
+            )
+            writeFile(
+                KmPath(demoRepo, "gradle/libs.versions.toml"),
+                "[versions]\nkotlin = \"2.4.21\"\n\n[libraries]\n\n[bundles]\ndemo-commonMain = [\n]\n",
+            )
+            val crateRoot = KmPath(demoRepo, "tmp/demo")
+            writeFile(KmPath(crateRoot, "Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n")
+            writeFile(
+                KmPath(crateRoot, "src/lib.rs"),
+                """
+                extern "C" {
+                    #[link_name = "demo_0_1_0_mul"]
+                    fn mul(a: u64, b: u64) -> u64;
+                    fn getpid() -> i32;
+                }
+
+                pub fn product(a: u64, b: u64) -> u64 {
+                    unsafe { mul(a, b) }
+                }
+
+                pub fn process() -> i32 {
+                    unsafe { getpid() }
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                pub mod fast;
+                """.trimIndent() + "\n",
+            )
+            writeFile(
+                KmPath(crateRoot, "src/fast.rs"),
+                """
+                extern "C" {
+                    #[link_name = "demo_0_1_0_mul_adx"]
+                    fn mul_adx(a: u64, b: u64) -> u64;
+                }
+
+                pub fn product_adx(a: u64, b: u64) -> u64 {
+                    unsafe { mul_adx(a, b) }
+                }
+                """.trimIndent() + "\n",
+            )
+            writeFile(KmPath(crateRoot, "include/demo-core/base.h"), "#include <demo_generated/prefix.h>\n#include <stdint.h>\n")
+            writeFile(
+                KmPath(crateRoot, "pregenerated/demo_generated/prefix.h"),
+                "#define mul demo_0_1_0_mul\n#define mul_adx demo_0_1_0_mul_adx\n",
+            )
+            writeFile(
+                KmPath(crateRoot, "crypto/mul.c"),
+                "#include <demo-core/base.h>\n#include <unistd.h>\nuint64_t mul(uint64_t a, uint64_t b) { (void)getpid(); return a * b; }\n",
+            )
+            writeFile(KmPath(crateRoot, "pregenerated/mul_adx-elf.S"), "#include <demo-core/base.h>\n.globl mul_adx\nmul_adx:\n\tret\n")
+
+            val reported = mutableListOf<String>()
+            runSingleFileCommand(
+                args = arrayOf("-r", "--force", "-o", demoRepo.toString(), KmPath(crateRoot, "src").toString()),
+                report = { reported += it },
+            )
+
+            val folder = KmPath(demoRepo, "src/native/interop/cinterop")
+            val written = SystemFileSystem.list(folder).map { it.name }.sorted()
+            val listing = written.joinToString(", ") + "\n" + reported.joinToString("\n")
+            fun wrapperWith(needle: String, suffix: String): String {
+                val name =
+                    written.firstOrNull { !it.startsWith("csrc_") && it.endsWith(suffix) && needle in readKmFileText(KmPath(folder, it)) }
+                        ?: error("no $suffix with $needle among: $listing")
+                return readKmFileText(KmPath(folder, name))
+            }
+
+            // The function the crate's C defines is declared and called; nothing looks it up.
+            val shared = wrapperWith("demo_0_1_0_mul(", "_wrapper.c")
+            assertTrue("extern uint64_t demo_0_1_0_mul(uint64_t, uint64_t);" in shared, shared)
+            assertFalse("\"demo_0_1_0_mul\"" in shared, shared)
+            assertFalse(shared.startsWith("#if defined(__x86_64__)"), shared)
+            // The one the crate only calls is the system's, and is not declared as the crate's.
+            assertFalse("extern int32_t getpid" in shared, shared)
+
+            // The x86_64 module's wrapper and header are compiled for x86_64 alone.
+            val fast = wrapperWith("demo_0_1_0_mul_adx(", "_wrapper.c")
+            assertTrue(fast.startsWith("#if defined(__x86_64__) || defined(_M_X64)\n"), fast)
+            assertTrue(fast.endsWith("#endif /* defined(__x86_64__) || defined(_M_X64) */\n"), fast)
+            assertTrue("extern uint64_t demo_0_1_0_mul_adx(uint64_t, uint64_t);" in fast, fast)
+            assertFalse("dlsym" in fast, fast)
+            val fastHeader = wrapperWith("MulAdx", "_wrapper.h")
+            assertTrue("#if defined(__x86_64__) || defined(_M_X64)\n" in fastHeader, fastHeader)
+            assertTrue(fastHeader.trimEnd().endsWith("_WRAPPER_H */"), fastHeader)
+
+            // One definition file links what the build makes of the crate's C.
+            assertEquals(
+                "# The crate's own C and assembly, compiled from this folder: no declarations, only what the bindings link.\n" +
+                    "package = io.github.kotlinmania.demo.csrc.cinterop\n" +
+                    "staticLibraries = demo_wrapper.a csrc_crypto_mul_wrapper.a\n",
+                readKmFileText(KmPath(folder, "DemoCsrc.def")),
+            )
         } finally {
             clearCargoDiscoveryCache()
             deleteTree(root)

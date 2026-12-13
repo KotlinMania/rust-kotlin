@@ -59,7 +59,7 @@ public data class FolderPackageProperties(
     public val crateNamespaces: Map<String, String> = emptyMap(),
 )
 
-private fun parsePropertiesMap(content: String): Pair<Map<String, String>, String?> {
+internal fun parsePropertiesMap(content: String): Pair<Map<String, String>, String?> {
     val map = linkedMapOf<String, String>()
     var bareLine: String? = null
     for (rawLine in content.lineSequence()) {

@@ -61,6 +61,13 @@ internal object TranslationSession {
     var sourceFilePath: String? = null
     var currentRelativeSourceDir: String? = null
     var cfgTargetProfile: CfgTargetProfile = CfgTargetProfile()
+
+    /**
+     * The names the crate's own C and assembly define for the linker, when that C is written into the port being
+     * translated into. A C function the Rust declares under one of these names is linked from the port's own
+     * build, so its binding calls it; it is not looked up in the running process.
+     */
+    var crateNativeSymbols: Set<String> = emptySet()
     var crateModuleSources: Map<String, String> = emptyMap()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
     var crateOptionFnTypes: Set<String> = emptySet()

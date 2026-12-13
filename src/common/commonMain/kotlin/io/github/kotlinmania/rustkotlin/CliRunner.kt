@@ -241,6 +241,7 @@ internal fun runSingleFileCommand(
     val prevRulesDir = TranslationSession.rulesDirOverride
     val prevRuleRegOverride = TranslationSession.activeRuleRegistryOverride
     val prevCfgProfile = TranslationSession.cfgTargetProfile
+    val prevCrateNativeSymbols = TranslationSession.crateNativeSymbols
     TranslationSession.splitModuleRoots = true
     TranslationSession.rulesDirOverride = parsed.rulesDirOverride
     TranslationSession.activeRuleRegistryOverride =
@@ -282,6 +283,7 @@ internal fun runSingleFileCommand(
         TranslationSession.rulesDirOverride = prevRulesDir
         TranslationSession.activeRuleRegistryOverride = prevRuleRegOverride
         TranslationSession.cfgTargetProfile = prevCfgProfile
+        TranslationSession.crateNativeSymbols = prevCrateNativeSymbols
     }
 }
 
@@ -1766,6 +1768,18 @@ private fun executeTranslate(
         } else {
             null
         }
+    // The C a crate ships beside its Rust goes into the port with it. It is read before anything is translated,
+    // so a binding to a function that C defines is written as a call to it.
+    val crateNativeSources =
+        if (isProjectRootTarget && parsed.recursive && !parsed.dryRun && !parsed.toStdout) {
+            parsed.inputs
+                .mapNotNull { findCrateRootOnDisk(it)?.toString() }
+                .distinct()
+                .map { readCrateNativeSourcesFromDisk(KmPath(it)) }
+        } else {
+            emptyList()
+        }
+    TranslationSession.crateNativeSymbols = crateNativeSources.flatMapTo(hashSetOf()) { it.symbolNames }
     val cachedMetadataByKey = mutableMapOf<String, CrateRawAbiMetadata>()
     val cachedPathDependencyAbisByKey = mutableMapOf<String, Lazy<RustPathDependencyAbi>>()
     val cachedExternalAbis = mutableMapOf<Triple<String, Map<String, String>, CfgTargetProfile>, ExternalCrateAbiMetadata>()
@@ -2990,8 +3004,8 @@ private fun executeTranslate(
     artifactWriter.syncProjectMetadata(resolvedProjectNamespaceForCatalog)
     if (isProjectRootTarget && parsed.recursive && batchOutputRoot != null && !parsed.dryRun && !parsed.toStdout) {
         // The port keeps no Rust crate, so what the crate's build compiles beside its Rust is written into the port.
-        for (crateRoot in parsed.inputs.mapNotNull { findCrateRootOnDisk(it)?.toString() }.distinct()) {
-            writeCrateNativeSourcesToPort(KmPath(crateRoot), batchOutputRoot, writeForce, report)
+        for (sources in crateNativeSources) {
+            writeCrateNativeSourcesToPort(sources, batchOutputRoot, readExistingOrNull("$batchOutputRoot/gradle.properties"), writeForce, report)
         }
     }
     if (batchFailures.isNotEmpty()) {
