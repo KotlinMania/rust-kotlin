@@ -245,6 +245,7 @@ internal fun runSingleFileCommand(
     val prevCrateNativeNameConditions = TranslationSession.crateNativeNameConditions
     val prevCrateNativeAddonSources = TranslationSession.crateNativeAddonSources
     val prevCrateNativeAddonIncludeDir = TranslationSession.crateNativeAddonIncludeDir
+    val prevCrateNativeAddonObjects = TranslationSession.crateNativeAddonObjects
     TranslationSession.splitModuleRoots = true
     TranslationSession.rulesDirOverride = parsed.rulesDirOverride
     TranslationSession.activeRuleRegistryOverride =
@@ -290,6 +291,7 @@ internal fun runSingleFileCommand(
         TranslationSession.crateNativeNameConditions = prevCrateNativeNameConditions
         TranslationSession.crateNativeAddonSources = prevCrateNativeAddonSources
         TranslationSession.crateNativeAddonIncludeDir = prevCrateNativeAddonIncludeDir
+        TranslationSession.crateNativeAddonObjects = prevCrateNativeAddonObjects
     }
 }
 
@@ -1301,10 +1303,16 @@ private class CliArtifactWriter(
         val gypFolder = bindingGypPath.replace('\\', '/').substringBeforeLast('/')
         val portRoot = batchOutputRoot.orEmpty()
         fun fromGyp(portPath: String): String = relativePathFromFolder(gypFolder, "$portRoot/$portPath")
+        val objects = TranslationSession.crateNativeAddonObjects.map { it.copy(paths = it.paths.map(::fromGyp)) }
+        // Where the crate has objects for a platform, they stand in for its assembly there: see the build file's writer.
+        val (assembly, compiled) =
+            TranslationSession.crateNativeAddonSources.partition { objects.isNotEmpty() && (it.endsWith(".S") || it.endsWith(".s")) }
         return buildNapiBindingGypContent(
             ffiModName = state.ffiModuleName,
-            sources = bindingSources + TranslationSession.crateNativeAddonSources.map(::fromGyp),
+            sources = bindingSources + compiled.map(::fromGyp),
             includeDirs = listOfNotNull(TranslationSession.crateNativeAddonIncludeDir).map(::fromGyp),
+            assemblySources = assembly.map(::fromGyp),
+            prebuiltObjects = objects,
         )
     }
 
@@ -1803,6 +1811,13 @@ private fun executeTranslate(
             .distinct()
             .map { "$CRATE_NATIVE_SOURCE_FOLDER/$it" }
     TranslationSession.crateNativeAddonIncludeDir = CRATE_NATIVE_SOURCE_FOLDER.takeIf { TranslationSession.crateNativeAddonSources.isNotEmpty() }
+    TranslationSession.crateNativeAddonObjects =
+        crateNativeSources
+            .filter { it.isWritable }
+            .flatMap { it.plan.prebuiltObjects }
+            .mapNotNull { prebuilt -> napiPlatformOf(prebuilt.target)?.let { it to "$CRATE_NATIVE_SOURCE_FOLDER/${prebuilt.destination}" } }
+            .groupBy({ it.first }, { it.second })
+            .map { (platform, paths) -> NapiPrebuiltObjects(os = platform.first, arch = platform.second, paths = paths.sorted()) }
     val cachedMetadataByKey = mutableMapOf<String, CrateRawAbiMetadata>()
     val cachedPathDependencyAbisByKey = mutableMapOf<String, Lazy<RustPathDependencyAbi>>()
     val cachedExternalAbis = mutableMapOf<Triple<String, Map<String, String>, CfgTargetProfile>, ExternalCrateAbiMetadata>()

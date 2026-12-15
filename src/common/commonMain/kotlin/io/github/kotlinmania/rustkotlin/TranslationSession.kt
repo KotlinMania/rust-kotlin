@@ -82,6 +82,12 @@ internal object TranslationSession {
      */
     var crateNativeAddonSources: List<String> = emptyList()
     var crateNativeAddonIncludeDir: String? = null
+
+    /**
+     * The crate's prebuilt objects the Node addon links, by path from the port's root: one entry for each platform
+     * the crate has objects for.
+     */
+    var crateNativeAddonObjects: List<NapiPrebuiltObjects> = emptyList()
     var crateModuleSources: Map<String, String> = emptyMap()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
     var crateOptionFnTypes: Set<String> = emptySet()

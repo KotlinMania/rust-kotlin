@@ -2978,13 +2978,114 @@ internal fun relativePathFromFolder(folder: String, path: String): String {
     return (List(from.size - shared) { ".." } + to.drop(shared)).joinToString("/")
 }
 
+/**
+ * Objects a crate ships already assembled for one platform the addon is built on: [os] and [arch] as a
+ * `binding.gyp` condition tests them (`OS`, `target_arch`), and the objects' [paths].
+ */
+internal data class NapiPrebuiltObjects(
+    val os: String,
+    val arch: String,
+    val paths: List<String>,
+)
+
+/** [target] as a `binding.gyp` condition tests it: `OS` and `target_arch`. Null where the addon is not built. */
+internal fun napiPlatformOf(target: CratePrebuiltObjectTarget): Pair<String, String>? {
+    val os = if (target.os == "windows") "win" else return null
+    val arch =
+        when (target.architecture) {
+            "x86_64" -> "x64"
+            "aarch64" -> "arm64"
+            else -> return null
+        }
+    return os to arch
+}
+
+/** What one side of a `binding.gyp` condition adds: lists by their key, and conditions of its own. */
+private class GypBranch(
+    val lists: List<Pair<String, List<String>>> = emptyList(),
+    val conditions: List<GypCondition> = emptyList(),
+)
+
+/** One entry of a `conditions` list: [test], what is added where it holds, and where it does not. */
+private class GypCondition(
+    val test: String,
+    val then: GypBranch,
+    val otherwise: GypBranch?,
+)
+
+private fun renderGypBranch(
+    branch: GypBranch,
+    indent: String,
+): String {
+    val entries =
+        branch.lists.map { (key, values) ->
+            "$indent  \"$key\": [\n" + values.joinToString(",\n") { "$indent    \"$it\"" } + "\n$indent  ]"
+        } +
+            listOfNotNull(
+                branch.conditions.takeIf { it.isNotEmpty() }?.let { conditions ->
+                    "$indent  \"conditions\": [\n" +
+                        conditions.joinToString(",\n") { renderGypCondition(it, "$indent    ") } +
+                        "\n$indent  ]"
+                },
+            )
+    return "$indent{\n" + entries.joinToString(",\n") + "\n$indent}"
+}
+
+private fun renderGypCondition(
+    condition: GypCondition,
+    indent: String,
+): String {
+    val sides = listOfNotNull(condition.then, condition.otherwise).joinToString(",\n") { renderGypBranch(it, "$indent  ") }
+    return "$indent[\n$indent  \"${condition.test}\",\n$sides\n$indent]"
+}
+
+/**
+ * The conditions that give the addon a crate's prebuilt objects.
+ *
+ * On a platform the crate has objects for, the objects are linked and [assemblySources] are left out: the objects
+ * are that assembly, already assembled, and the crate's own build links them in its place. Everywhere else the
+ * assembly is compiled.
+ */
+private fun napiPrebuiltObjectConditions(
+    assemblySources: List<String>,
+    prebuiltObjects: List<NapiPrebuiltObjects>,
+): List<GypCondition> {
+    val assembly = if (assemblySources.isEmpty()) null else GypBranch(lists = listOf("sources" to assemblySources))
+    val byOs = prebuiltObjects.groupBy { it.os }.toList().sortedBy { it.first }
+
+    fun architectures(groups: List<NapiPrebuiltObjects>): GypBranch? {
+        val first = groups.firstOrNull() ?: return assembly
+        val objects = GypBranch(lists = listOf("libraries" to first.paths))
+        return GypBranch(conditions = listOf(GypCondition("target_arch=='${first.arch}'", objects, architectures(groups.drop(1)))))
+    }
+
+    fun operatingSystems(groups: List<Pair<String, List<NapiPrebuiltObjects>>>): GypBranch? {
+        val (os, ofOs) = groups.firstOrNull() ?: return assembly
+        val then = architectures(ofOs.sortedBy { it.arch }) ?: return assembly
+        return GypBranch(conditions = listOf(GypCondition("OS=='$os'", then, operatingSystems(groups.drop(1)))))
+    }
+
+    return operatingSystems(byOs)?.conditions.orEmpty()
+}
+
+/**
+ * The addon's build file. [sources] are compiled on every platform. With [prebuiltObjects], [assemblySources] are
+ * compiled where the crate has no objects, and the objects linked where it has (see
+ * [napiPrebuiltObjectConditions]); a caller with no objects gives its assembly among [sources].
+ */
 internal fun buildNapiBindingGypContent(
     ffiModName: String,
     sources: List<String>,
     includeDirs: List<String> = emptyList(),
+    assemblySources: List<String> = emptyList(),
+    prebuiltObjects: List<NapiPrebuiltObjects> = emptyList(),
 ): String {
     val sourcesLines = sources.joinToString(",\n            ") { "\"$it\"" }
     val includeDirLines = includeDirs.joinToString("") { ",\n                \"$it\"" }
+    val objectConditions =
+        napiPrebuiltObjectConditions(assemblySources, prebuiltObjects)
+            .joinToString("") { ",\n" + renderGypCondition(it, "        ") }
+            .replace("\n", "\n        ")
     return """
         {
           "targets": [
@@ -3008,7 +3109,7 @@ internal fun buildNapiBindingGypContent(
                   {
                     "libraries": [ "-lm" ]
                   }
-                ]
+                ]$objectConditions
               ],
               "xcode_settings": {
                 "GCC_ENABLE_CPP_EXCEPTIONS": "YES",
