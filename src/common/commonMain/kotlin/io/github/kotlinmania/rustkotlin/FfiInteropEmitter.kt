@@ -2021,6 +2021,8 @@ internal class FfiInteropCollector(
                 add("SliceRef" to "$coreNs.ptr")
                 add("SliceMut" to "$coreNs.ptr")
                 add("RustMutableReference" to "$coreNs.mem")
+                // A generic struct's layout is built from its arguments' layouts: `BitLength.typeLayout<CInt>(PrimitiveLayouts.I32)`.
+                add("PrimitiveLayouts" to "$coreNs.mem")
                 add("F16" to coreNs)
                 add("F128" to coreNs)
                 add("I128" to coreNs)

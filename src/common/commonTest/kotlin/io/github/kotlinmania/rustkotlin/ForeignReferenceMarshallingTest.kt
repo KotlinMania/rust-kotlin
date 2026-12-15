@@ -287,4 +287,40 @@ class ForeignReferenceMarshallingTest {
         assertContains(body, "MontJniBridge.sampleMontBnMulMont(r.rawAddress, a.rawAddress, n0Addr, num.toLong())")
         assertFalse("n0After" in body, body)
     }
+
+    @Test
+    fun theLayoutAGenericStructIsCopiedByIsImportedWhereItIsUsed() {
+        val sourceRoot = "/crate/src"
+        val output =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", "io.github.kotlinmania.sample", "-o", "/crate/out", sourceRoot),
+                sources =
+                    mapOf(
+                        "$sourceRoot/lib.rs" to "mod bits;\nmod vp;\n",
+                        "$sourceRoot/bits.rs" to
+                            """
+                            #[repr(transparent)]
+                            pub struct BitLength<T = usize>(T);
+                            """.trimIndent(),
+                        "$sourceRoot/vp.rs" to
+                            """
+                            use crate::bits::BitLength;
+                            use core::ffi::c_int;
+
+                            extern "C" {
+                                fn set_encrypt_key(user_key: *const u8, bits: BitLength<c_int>, key: *mut u8) -> c_int;
+                            }
+                            """.trimIndent(),
+                    ),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            )
+        val actuals = output.filter { (path, content) -> path.endsWith("Actuals.kt") && "actual fun setEncryptKey" in content }
+
+        assertEquals(6, actuals.size, "one for each platform: ${actuals.keys}")
+        for ((path, content) in actuals) {
+            assertContains(content, "BitLength.typeLayout<CInt>(PrimitiveLayouts.I32)", message = path)
+            assertContains(content, "import io.github.kotlinmania.rustlang.core.mem.PrimitiveLayouts\n", message = path)
+        }
+    }
 }
