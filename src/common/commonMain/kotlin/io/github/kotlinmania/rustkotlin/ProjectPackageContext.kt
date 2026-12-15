@@ -2355,6 +2355,57 @@ internal fun synchronizeProjectFeatureSettings(
     return if (updated == existingProps || updated == "$existingProps\n") existingProps else updated
 }
 
+/** The architecture whose own source set [path], relative to the project root, is in; null when every one compiles it. */
+internal fun architectureOfSourcePath(path: String): String? =
+    path
+        .takeIf { it.startsWith("src/targets/") }
+        ?.removePrefix("src/targets/")
+        ?.substringBefore('/')
+        ?.takeIf { it == "aarch64" || it == "x86_64" }
+
+/**
+ * Tells the build that the code in `src/targets/<arch>` is a build of its own on the platforms whose one artifact runs
+ * on every architecture. Native targets compile it in their main build and are not named.
+ *
+ * Android compiles a feature with its main code, and two architectures can declare the same names, so one Android
+ * build holds one of them: `aarch64`, unless a build sets the two `targets` properties otherwise.
+ *
+ * A value already set in [existingProps] is kept.
+ */
+internal fun synchronizeProjectArchitectureSettings(existingProps: String, architectures: Set<String>): String {
+    if (architectures.isEmpty() || isManualProtectedContent(existingProps)) return existingProps
+    val lines = existingProps.trimEnd('\n').split('\n').toMutableList()
+
+    fun indexOfKey(key: String): Int = lines.indexOfLast { !it.trimStart().startsWith("#") && '=' in it && it.substringBefore('=').trim() == key }
+
+    var featuresLine = indexOfKey("project.features")
+    val listed = if (featuresLine < 0) "" else lines[featuresLine].substringAfter('=')
+    val names = (listed.split(',').map(String::trim).filter(String::isNotEmpty) + architectures.sorted()).distinct()
+    if (featuresLine < 0) {
+        lines += ""
+        featuresLine = lines.lastIndex
+    }
+    lines[featuresLine] = "project.features=${names.joinToString(",")}"
+    val missing =
+        architectures
+            .sorted()
+            .flatMap { arch ->
+                val folder = "src/targets/$arch"
+                buildList {
+                    add("dir" to folder)
+                    // The build derives a feature's source set from its name in camel case, which drops the underscore.
+                    if ('_' in arch) {
+                        add("mainDir" to "$folder/${arch}Main")
+                        add("testDir" to "$folder/${arch}Test")
+                    }
+                    add("targets" to if (arch == "aarch64") "jvm,android,js,wasmJs,wasmWasi" else "jvm,js,wasmJs,wasmWasi")
+                }.map { (key, value) -> "project.feature.$arch.$key" to value }
+            }.filter { (key, _) -> indexOfKey(key) < 0 }
+    lines.addAll(featuresLine + 1, missing.map { (key, value) -> "$key=$value" })
+    val updated = lines.joinToString("\n", postfix = "\n")
+    return if (updated == existingProps || updated == "$existingProps\n") existingProps else updated
+}
+
 internal fun synchronizeProjectBenchmarkCatalog(
     projectNamespace: String?,
     existingToml: String,

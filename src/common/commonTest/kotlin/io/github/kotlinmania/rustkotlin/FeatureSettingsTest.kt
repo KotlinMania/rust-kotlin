@@ -138,6 +138,29 @@ class FeatureSettingsTest {
         assertEquals("# rust-kotlin: manual\n$props", synchronizeProjectFeatureSettings("# rust-kotlin: manual\n$props", mapOf("a" to setOf("a")), emptyMap()))
     }
 
+    private val architectureLines =
+        "project.feature.aarch64.dir=src/targets/aarch64\n" +
+            "project.feature.aarch64.targets=jvm,android,js,wasmJs,wasmWasi\n" +
+            "project.feature.x86_64.dir=src/targets/x86_64\n" +
+            "project.feature.x86_64.mainDir=src/targets/x86_64/x86_64Main\n" +
+            "project.feature.x86_64.testDir=src/targets/x86_64/x86_64Test\n" +
+            "project.feature.x86_64.targets=jvm,js,wasmJs,wasmWasi\n"
+
+    @Test
+    fun anArchitecturesCodeIsABuildOfItsOwnOnThePlatformsThatRunOnBoth() {
+        val updated = synchronizeProjectArchitectureSettings(props, setOf("x86_64", "aarch64"))
+        assertContains(updated, "project.features=aarch64,x86_64\n${architectureLines}project.test.extraTasks=\n")
+        assertEquals(updated, synchronizeProjectArchitectureSettings(updated, setOf("aarch64", "x86_64")))
+
+        // The Cargo features are added beside them, and what a port has set is kept.
+        val withFeatures = synchronizeProjectFeatureSettings(updated, mapOf("alloc" to setOf("alloc")), mapOf("alloc" to emptyList()))
+        assertContains(withFeatures, "project.features=aarch64,x86_64,alloc\n")
+        val set = props.replace("project.features=\n", "project.features=alloc\nproject.feature.aarch64.targets=jvm\n")
+        val kept = synchronizeProjectArchitectureSettings(set, setOf("aarch64"))
+        assertContains(kept, "project.features=alloc,aarch64\nproject.feature.aarch64.dir=src/targets/aarch64\nproject.feature.aarch64.targets=jvm\n")
+        assertEquals(props, synchronizeProjectArchitectureSettings(props, emptySet()))
+    }
+
     @Test
     fun endToEndACratesFeaturesAreNamedWithTheirTargetsAndWhatTheyNeed() {
         val root = KmPath("build/test-scratch/feature-settings-test")
@@ -171,11 +194,17 @@ class FeatureSettingsTest {
                 pub mod heap;
                 #[cfg(feature = "std")]
                 pub mod io;
+                #[cfg(target_arch = "aarch64")]
+                pub mod neon;
+                #[cfg(target_arch = "x86_64")]
+                pub mod avx;
                 """.trimIndent() + "\n",
             )
             writeFile(KmPath(demoRepo, "tmp/demo/src/plain.rs"), "pub fn one() -> u32 {\n    1\n}\n")
             writeFile(KmPath(demoRepo, "tmp/demo/src/heap.rs"), "pub fn two() -> u32 {\n    2\n}\n")
             writeFile(KmPath(demoRepo, "tmp/demo/src/io.rs"), "pub fn three() -> u32 {\n    3\n}\n")
+            writeFile(KmPath(demoRepo, "tmp/demo/src/neon.rs"), "pub fn four() -> u32 {\n    4\n}\n")
+            writeFile(KmPath(demoRepo, "tmp/demo/src/avx.rs"), "pub fn five() -> u32 {\n    5\n}\n")
 
             runSingleFileCommand(
                 args = arrayOf("-r", "--force", KmPath(demoRepo, "tmp/demo").toString(), "-o", demoRepo.toString()),
@@ -193,10 +222,11 @@ class FeatureSettingsTest {
             val updatedProps = readKmFileText(KmPath(demoRepo, "gradle.properties"))
             assertContains(
                 updatedProps,
-                "project.features=alloc,std\n" +
+                "project.features=aarch64,x86_64,alloc,std\n" +
                     "project.feature.alloc.targets=$everyPlatform\n" +
                     "project.feature.std.targets=$everyPlatform\n" +
-                    "project.feature.std.dependsOn=alloc\n",
+                    "project.feature.std.dependsOn=alloc\n" +
+                    architectureLines,
             )
         } finally {
             clearCargoDiscoveryCache()

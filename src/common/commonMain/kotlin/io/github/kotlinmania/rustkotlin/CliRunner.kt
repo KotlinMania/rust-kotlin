@@ -978,6 +978,7 @@ private class CliArtifactWriter(
 
     /** Per project root: each feature folder written, with the features its code is gated on. */
     private val featurePartitionsByProjectRoot = linkedMapOf<String, MutableMap<String, MutableSet<String>>>()
+    private val architecturesByProjectRoot = linkedMapOf<String, MutableSet<String>>()
     private val cargoFeatures = linkedMapOf<String, List<String>>()
     private val ffiEmittingProjectRoots = linkedMapOf<String, String?>()
     private val preExistingNapiDistPaths = linkedMapOf<String, Boolean>()
@@ -1203,6 +1204,9 @@ private class CliArtifactWriter(
                         else -> null
                     }
                 if (projRoot != null) {
+                    architectureOfSourcePath(targetOut.removePrefix(projRoot))?.let { architecture ->
+                        architecturesByProjectRoot.getOrPut(projRoot) { linkedSetOf() }.add(architecture)
+                    }
                     if (feature != null) {
                         featurePartitionsByProjectRoot
                             .getOrPut(projRoot) { linkedMapOf() }
@@ -1431,6 +1435,15 @@ private class CliArtifactWriter(
                         .sorted()
                         .joinToString(", ")
                 report("deps [$syncedNames] -> $catalogPath")
+            }
+        }
+        for ((projRootPrefix, architectures) in architecturesByProjectRoot) {
+            val propsPath = "${projRootPrefix}gradle.properties"
+            val existingProps = readExistingOrNull(propsPath) ?: continue
+            val updatedProps = synchronizeProjectArchitectureSettings(existingProps, architectures)
+            if (updatedProps != existingProps) {
+                writeForce(propsPath, updatedProps)
+                if (!parsed.quiet) report("architectures [${architectures.sorted().joinToString(", ")}] -> $propsPath")
             }
         }
         for ((projRootPrefix, partitions) in featurePartitionsByProjectRoot) {
