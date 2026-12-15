@@ -70,11 +70,16 @@ private fun ffiPlatformForSourceRoot(root: String): FfiKotlinPlatform? =
         root.startsWith("src/jvm/") -> FfiKotlinPlatform.Jvm
         root.startsWith("src/android/jvm/") -> FfiKotlinPlatform.AndroidJvm
         root.startsWith("src/native/") || root.startsWith("src/apple/") || root.startsWith("src/android/native/") -> FfiKotlinPlatform.Native
-        // The aarch64 and x86_64 source sets sit under nativeMain and only native targets compile them.
-        root.startsWith("src/targets/aarch64/") || root.startsWith("src/targets/x86_64/") -> FfiKotlinPlatform.Native
         root == "src/js/wasm/wasmWasiMain" || root == "src/js/wasm/wasmWasiTest" -> FfiKotlinPlatform.WasmWasi
         else -> null
     }
+
+/**
+ * Whether [root] is a build of its own that every platform can be part of: a Cargo feature's, or an architecture's.
+ * An `expect` there has its actuals in that build's `ffi` folder, not in the platforms' shared source sets.
+ */
+private fun isSelectiveBuildSourceRoot(root: String): Boolean =
+    root.startsWith("src/features/") || cArchitectureConditionForSourceRoot(root) != null
 
 /**
  * The C preprocessor condition for the architecture a source root is compiled for, or null when every
@@ -875,10 +880,13 @@ internal class FfiInteropCollector(
     // A module's inline tests are a second file of the same module, in a test source set that every platform
     // compiles. Their bindings are named for that source set, so they stand beside the module's own.
     private val isSharedTestSourceSet = kotlinPlatform == null && kotlinSourceSet.endsWith("Test")
+
+    // Two architectures can hold the same module, and every C file of the port is in one folder and one library.
+    private val isArchitectureSourceSet = cArchitectureConditionForSourceRoot(kotlinSourceRoot) != null
     private val sourceSetSuffix =
         when {
             kotlinPlatform == FfiKotlinPlatform.WasmWasi -> ""
-            kotlinPlatform != null || isSharedTestSourceSet -> "_${sanitizeCSymbolPart(kotlinSourceSet)}"
+            kotlinPlatform != null || isSharedTestSourceSet || isArchitectureSourceSet -> "_${sanitizeCSymbolPart(kotlinSourceSet)}"
             else -> ""
         }
 
@@ -1693,11 +1701,23 @@ internal class FfiInteropCollector(
                         else -> null
                     }
                 val content = if (compilationGuard == null) jniSource else "#if $compilationGuard\n$jniSource\n#endif\n"
-                add(file("${cSymbolPrefix}_jni.c", CompanionInteropKind.JniCSource, content))
+                add(
+                    file(
+                        "${cSymbolPrefix}_jni.c",
+                        CompanionInteropKind.JniCSource,
+                        withinCArchitectureCondition(content, cArchitectureCondition, isHeader = false),
+                    ),
+                )
             }
             if (kotlinPlatform == null) {
                 add(file("${localStemPascal}JsActuals.kt", CompanionInteropKind.JsKotlinActuals, buildJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName)))
-                add(file("${cSymbolPrefix}_bindings.cpp", CompanionInteropKind.NapiCppSource, buildNapiCppSourceContent(cinteropStemSnake)))
+                add(
+                    file(
+                        "${cSymbolPrefix}_bindings.cpp",
+                        CompanionInteropKind.NapiCppSource,
+                        withinCArchitectureCondition(buildNapiCppSourceContent(cinteropStemSnake), cArchitectureCondition, isHeader = false),
+                    ),
+                )
                 add(file("package.json", CompanionInteropKind.NapiDistFile, buildNapiPackageJsonContent(ffiModName)))
                 add(file("binding.gyp", CompanionInteropKind.NapiDistFile, buildNapiBindingGypContent(ffiModName, cSymbolPrefix)))
                 add(file("index.js", CompanionInteropKind.NapiDistFile, buildNapiIndexJsContent(ffiModName)))
@@ -3216,7 +3236,7 @@ private fun testSourceRootBeside(mainSourceRoot: String): String =
 
 /** Whether [sourceRoot] is a test source set that every platform compiles, outside the feature directories. */
 private fun isSharedTestSourceRoot(sourceRoot: String): Boolean =
-    sourceRoot.endsWith("Test") && !sourceRoot.startsWith("src/features/") && ffiPlatformForSourceRoot(sourceRoot) == null
+    sourceRoot.endsWith("Test") && !isSelectiveBuildSourceRoot(sourceRoot) && ffiPlatformForSourceRoot(sourceRoot) == null
 
 private fun renderStructuredKmpCompanionPath(
     projectRootPrefix: String,
@@ -3306,7 +3326,7 @@ public fun resolveCompanionOutputPath(
                 val relativePath = if (outputPkgDir.isEmpty()) companion.relativePath else "$outputPkgDir/${companion.relativePath}"
                 return "$sourceSetKotlinRoot$relativePath"
             }
-            val featureSourceRoot = kotlinSourceRoot.takeIf { it.startsWith("src/features/") }
+            val featureSourceRoot = kotlinSourceRoot.takeIf(::isSelectiveBuildSourceRoot)
             return renderStructuredKmpCompanionPath(
                 detectedRootPrefix,
                 outputPkgDir,

@@ -84,34 +84,38 @@ class ForeignItemBridgeHonestyTest {
         """.trimIndent()
 
     @Test
-    fun aFileInAnArchitectureSourceSetGetsNativeBindingsBesideItAndNoActualsElsewhere() {
+    fun aFileInAnArchitectureSourceSetIsBoundOnEveryPlatformInThatArchitecturesBuild() {
         for (arch in listOf("aarch64", "x86_64")) {
-            val root = "/proj/src/targets/$arch/${arch}Main/kotlin/$pkgDir"
-            val output = "$root/Kernel.kt"
+            val output = "/proj/src/targets/$arch/${arch}Main/kotlin/$pkgDir/Kernel.kt"
             val rendered = renderSingleKotlinFile(plain, header.copy(kotlinOutputPath = output))
             val companions = rendered.companionFiles.associateBy { it.kind }
 
-            // Only native targets compile this source set: an `expect` here could be met by no JVM, JS or
-            // Wasm actual, and an actual written into those source sets would answer no `expect` they see.
-            assertEquals(
-                setOf(
-                    CompanionInteropKind.CInteropDef,
-                    CompanionInteropKind.CHeader,
-                    CompanionInteropKind.CSource,
-                    CompanionInteropKind.NativeKotlinActuals,
-                ),
-                companions.keys,
-                arch,
+            assertContains(rendered.text, "expect fun ", message = "$arch:\n${rendered.text}")
+            for (
+            (kind, sourceSet) in mapOf(
+                CompanionInteropKind.NativeKotlinActuals to "nativeMain",
+                CompanionInteropKind.JvmKotlinActuals to "jvmMain",
+                CompanionInteropKind.AndroidKotlinActuals to "androidMain",
+                CompanionInteropKind.JsKotlinActuals to "jsMain",
+                CompanionInteropKind.WasmJsKotlinActuals to "wasmJsMain",
+                CompanionInteropKind.WasmWasiKotlinActuals to "wasmWasiMain",
             )
-            assertFalse("expect " in rendered.text, "$arch:\n${rendered.text}")
-            val native = companions.getValue(CompanionInteropKind.NativeKotlinActuals)
-            assertEquals("$root/KernelNativeActuals.kt", resolveCompanionOutputPath(output, native))
-            assertFalse("actual " in native.content, "$arch:\n${native.content}")
-            assertContains(native.content, "cinterop.")
+            ) {
+                val actuals = companions.getValue(kind)
+                assertEquals(
+                    "/proj/src/targets/$arch/ffi/${arch}Main/$sourceSet/kotlin/$pkgDir/${actuals.relativePath}",
+                    resolveCompanionOutputPath(output, actuals),
+                )
+                assertContains(actuals.content, "actual fun ", message = "$arch $sourceSet:\n${actuals.content}")
+            }
 
-            // Two architectures hold the same module, so each one's C files carry its source set in their names.
-            val def = companions.getValue(CompanionInteropKind.CInteropDef)
-            assertContains(def.relativePath, arch.replace("_", ""), ignoreCase = true)
+            // One library holds both architectures' C, so each file compiles for its own alone and carries its name.
+            val condition = "#if ${cArchitectureConditionForSourceRoot("src/targets/$arch/${arch}Main")}\n"
+            for (kind in listOf(CompanionInteropKind.CSource, CompanionInteropKind.JniCSource, CompanionInteropKind.NapiCppSource)) {
+                val source = companions.getValue(kind)
+                assertTrue(source.content.startsWith(condition), "${source.relativePath}:\n${source.content}")
+                assertContains(source.relativePath.replace("_", ""), arch.replace("_", ""), ignoreCase = true)
+            }
         }
     }
 
@@ -125,7 +129,8 @@ class ForeignItemBridgeHonestyTest {
                 .toSet()
         }
 
-        val shared = paths("aarch64") intersect paths("x86_64")
+        // The addon's own files are the crate's, the same whichever module wrote them.
+        val shared = (paths("aarch64") intersect paths("x86_64")).filterNot { "/dist/" in it }
         assertTrue(shared.isEmpty(), "written by both, so the second would replace the first: $shared")
     }
 }
