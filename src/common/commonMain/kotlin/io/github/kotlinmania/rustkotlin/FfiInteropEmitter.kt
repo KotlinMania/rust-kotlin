@@ -1317,6 +1317,7 @@ internal class FfiInteropCollector(
         byValueResult: ByValueResultSpec? = null,
     ) {
         val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
+        rememberCrateNativeGuard(linkName, rawRustName)
         if (byValueResult != null) {
             // The wrapper returns nothing: it is given the address the result is stored at, after the others.
             val slot =
@@ -1384,6 +1385,7 @@ internal class FfiInteropCollector(
         valueLayoutImports: List<String> = emptyList(),
     ) {
         val linkName = linkNameOf(attrs) ?: rawRustName.removePrefix("r#")
+        rememberCrateNativeGuard(linkName, rawRustName)
         val rawBridge = classifyReturnAbiBridge(synType, kotlinType)
         // Rust reaches an atomic static by its address and stores through it; so does the Kotlin side. A static
         // of struct type is read and written at that address through its layout.
@@ -1723,6 +1725,19 @@ internal class FfiInteropCollector(
 
     /** Whether the crate's own C, which the port compiles, defines [symbol]: such a symbol is linked, not looked up. */
     internal fun isCrateNativeSymbol(symbol: String): Boolean = symbol in TranslationSession.crateNativeSymbols
+
+    private val crateNativeGuards = hashMapOf<String, String>()
+
+    private fun rememberCrateNativeGuard(cSymbol: String, rawRustName: String) {
+        if (!isCrateNativeSymbol(cSymbol)) return
+        TranslationSession.crateNativeNameConditions[rawRustName.removePrefix("r#")]?.let { crateNativeGuards[cSymbol] = it }
+    }
+
+    /**
+     * The C condition under which the Rust names [cSymbol], a symbol the crate's own C defines, or null when it
+     * names it everywhere. The C has the symbol where the Rust uses it, so a wrapper calls it there alone.
+     */
+    internal fun crateNativeSymbolGuard(cSymbol: String): String? = crateNativeGuards[cSymbol]
 
     /** The C condition for the one architecture this file's source set is compiled for, or null. */
     internal val cArchitectureCondition: String?
@@ -2954,11 +2969,22 @@ internal fun buildNapiBindingGypContent(
         sources = listOf("../src/${ffiModName}_napi_module.cpp", "../src/${cSymbolPrefix}_bindings.cpp"),
     )
 
+/** [path] as written from [folder]: both are paths under one root, with `/` between their parts. */
+internal fun relativePathFromFolder(folder: String, path: String): String {
+    val from = folder.split('/').filter { it.isNotEmpty() }
+    val to = path.split('/').filter { it.isNotEmpty() }
+    var shared = 0
+    while (shared < from.size && shared < to.size - 1 && from[shared] == to[shared]) shared++
+    return (List(from.size - shared) { ".." } + to.drop(shared)).joinToString("/")
+}
+
 internal fun buildNapiBindingGypContent(
     ffiModName: String,
     sources: List<String>,
+    includeDirs: List<String> = emptyList(),
 ): String {
     val sourcesLines = sources.joinToString(",\n            ") { "\"$it\"" }
+    val includeDirLines = includeDirs.joinToString("") { ",\n                \"$it\"" }
     return """
         {
           "targets": [
@@ -2968,7 +2994,7 @@ internal fun buildNapiBindingGypContent(
                 $sourcesLines
               ],
               "include_dirs": [
-                "<!@(node -p \"require('node-addon-api').include\")"
+                "<!@(node -p \"require('node-addon-api').include\")"$includeDirLines
               ],
               "dependencies": [
                 "<!(node -p \"require('node-addon-api').gyp\")"

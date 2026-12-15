@@ -15,6 +15,13 @@ import io.github.kotlinmania.io.files.Path as KmPath
 /** Where a port's build compiles C from. It gives the compiler this one folder to find headers in. */
 internal const val CRATE_NATIVE_SOURCE_FOLDER = "src/native/interop/cinterop"
 
+/**
+ * Where a port's build compiles the C of its JNI library from: every C file at the top of this folder goes into
+ * the one library, each compiled by itself. The compiler is given [CRATE_NATIVE_SOURCE_FOLDER] to find headers in
+ * too, and the build takes the assembly at the top of that folder itself.
+ */
+internal const val CRATE_NATIVE_JNI_FOLDER = "src/jvm/jvmMain/c"
+
 /** The files Cargo's build of a crate compiles: one object each. */
 private val CRATE_NATIVE_COMPILED_EXTENSIONS = setOf("c", "S", "s")
 
@@ -40,15 +47,25 @@ internal data class CrateNativeUnit(
  * Where a crate's C goes in a port.
  *
  * [destinations] gives each carried file's path under [CRATE_NATIVE_SOURCE_FOLDER], by its path in the crate.
- * [problems] is empty when the layout holds; otherwise nothing is to be written.
+ * [units] are written there too, and [jniUnits] under [CRATE_NATIVE_JNI_FOLDER]: the same C sources, for the JNI
+ * library. [problems] is empty when the layout holds; otherwise nothing is to be written.
  */
 internal data class CrateNativeSourcePlan(
     val includeRoots: List<String>,
     val destinations: Map<String, String>,
     val units: List<CrateNativeUnit>,
     val problems: List<String>,
+    val jniUnits: List<CrateNativeUnit> = emptyList(),
 ) {
     val isEmpty: Boolean get() = destinations.isEmpty()
+
+    /**
+     * What a library made of the crate's C compiles, by path under [CRATE_NATIVE_SOURCE_FOLDER]: each unit, and the
+     * assembly at the top of the folder. The Node addon is built from a list of sources, and this is the list.
+     */
+    val compiledSources: List<String>
+        get() =
+            (units.map { it.fileName } + destinations.values.filter { '/' !in it && (it.endsWith(".S") || it.endsWith(".s")) }).sorted()
 }
 
 internal fun isCrateNativeCarriedPath(path: String): Boolean = path.substringAfterLast('.', "") in CRATE_NATIVE_CARRIED_EXTENSIONS
@@ -75,11 +92,15 @@ internal fun isCrateNativePreprocessedPath(path: String): Boolean =
  * A licence text in a folder below the crate's root is carried with the C that folder holds; the licences at the
  * root are the port's own already.
  *
- * A crate with nothing to compile has no plan. The crate's build script is not read: every C and assembly source
- * the crate ships is compiled, and each is expected to leave itself out where it does not apply, as a published
- * crate's C does.
+ * A crate with nothing to compile has no plan. [sourceArchitectures] is what the crate's build script says of the
+ * sources it compiles for some architectures only (see [readBuildScriptSourceArchitectures]): the unit of such a
+ * source compiles it for those. Every other source the crate ships is compiled for every target, and is expected
+ * to leave itself out where it does not apply, as a published crate's C does.
  */
-internal fun planCrateNativeSources(files: List<CrateNativeFile>): CrateNativeSourcePlan {
+internal fun planCrateNativeSources(
+    files: List<CrateNativeFile>,
+    sourceArchitectures: Map<String, Set<String>> = emptyMap(),
+): CrateNativeSourcePlan {
     val sources = files.filter { isCrateNativeCarriedPath(it.path) }
     if (sources.none { it.path.substringAfterLast('.', "") in CRATE_NATIVE_COMPILED_EXTENSIONS }) {
         return CrateNativeSourcePlan(emptyList(), emptyMap(), emptyList(), emptyList())
@@ -146,6 +167,7 @@ internal fun planCrateNativeSources(files: List<CrateNativeFile>): CrateNativeSo
     }
 
     val units = mutableListOf<CrateNativeUnit>()
+    val jniUnits = mutableListOf<CrateNativeUnit>()
     val unitNames = hashSetOf<String>()
     for ((source, destination) in destinations) {
         val extension = destination.substringAfterLast('.', "")
@@ -161,13 +183,26 @@ internal fun planCrateNativeSources(files: List<CrateNativeFile>): CrateNativeSo
             problems += "the unit for $source would be written over another file, $name"
             continue
         }
-        units +=
-            CrateNativeUnit(
-                fileName = name,
-                content = "/* Compiles $destination by itself, as Cargo's build of the crate does. */\n#include \"$destination\"\n",
-            )
+        val content = crateNativeUnitContent(destination, sourceArchitectures[source])
+        units += CrateNativeUnit(fileName = name, content = content)
+        if (extension == "c") jniUnits += CrateNativeUnit(fileName = "csrc_${crateNativeUnitSlug(destination)}.c", content = content)
     }
-    return CrateNativeSourcePlan(roots.sorted(), destinations, units, problems)
+    return CrateNativeSourcePlan(roots.sorted(), destinations, units, problems, jniUnits)
+}
+
+/** A unit: it compiles the source at [destination], for [architectures] alone when the crate's build says so. */
+private fun crateNativeUnitContent(destination: String, architectures: Set<String>?): String {
+    val condition =
+        architectures
+            .orEmpty()
+            .sorted()
+            .mapNotNull(::cArchitectureExpression)
+            .joinToString(" || ")
+    if (condition.isEmpty()) {
+        return "/* Compiles $destination by itself, as Cargo's build of the crate does. */\n#include \"$destination\"\n"
+    }
+    return "/* Compiles $destination by itself, for the architectures the crate's build script compiles it for. */\n" +
+        "#if $condition\n#include \"$destination\"\n#endif\n"
 }
 
 /** The targets of the `#include` lines in [text], in order. A target a macro gives is not one of them. */
@@ -559,11 +594,40 @@ internal class CrateNativeSources(
     val isWritable: Boolean get() = !plan.isEmpty && plan.problems.isEmpty()
 
     val symbolNames: Set<String> by lazy { if (isWritable) crateNativeSymbolNames(files, plan) else emptySet() }
+
+    /**
+     * The C condition under which the crate's Rust names each identifier it does not name everywhere. A binding to
+     * a function the C defines is compiled as a call under that condition: elsewhere the Rust has no call, and the
+     * C may have no function.
+     */
+    val nameConditions: Map<String, String> by lazy {
+        if (isWritable) rustNameCConditions(readCrateRustSourcesFromDisk(crateRoot)) else emptyMap()
+    }
+}
+
+/** The text of every Rust file of the crate at [crateRoot]. */
+internal fun readCrateRustSourcesFromDisk(crateRoot: KmPath): List<String> {
+    val sources = mutableListOf<String>()
+    val pending = ArrayDeque<KmPath>()
+    pending.addLast(crateRoot)
+    while (pending.isNotEmpty()) {
+        for (entry in SystemFileSystem.list(pending.removeFirst()).sortedBy { it.name }) {
+            val name = entry.name
+            when {
+                isKmDirectory(entry) -> if (!name.startsWith(".") && name != "target") pending.addLast(entry)
+                name.endsWith(".rs") -> sources += readKmFileText(entry)
+            }
+        }
+    }
+    return sources
 }
 
 internal fun readCrateNativeSourcesFromDisk(crateRoot: KmPath): CrateNativeSources {
     val files = readCrateNativeFilesFromDisk(crateRoot)
-    return CrateNativeSources(crateRoot, files, planCrateNativeSources(files))
+    val buildScript = KmPath(crateRoot, "build.rs")
+    val sourceArchitectures =
+        if (isKmRegularFile(buildScript)) readBuildScriptSourceArchitectures(readKmFileText(buildScript)) else emptyMap()
+    return CrateNativeSources(crateRoot, files, planCrateNativeSources(files, sourceArchitectures))
 }
 
 /**
@@ -594,6 +658,11 @@ internal fun writeCrateNativeSourcesToPort(
     }
     for (unit in plan.units) writeForce("$folder/${unit.fileName}", unit.content)
     report("crate C [${plan.destinations.size} files, ${plan.units.size} units] -> $folder")
+    if (plan.jniUnits.isNotEmpty()) {
+        val jniFolder = "${portRoot.replace('\\', '/').trimEnd('/')}/$CRATE_NATIVE_JNI_FOLDER"
+        for (unit in plan.jniUnits) writeForce("$jniFolder/${unit.fileName}", unit.content)
+        report("crate C for JNI [${plan.jniUnits.size} units] -> $jniFolder")
+    }
 
     val properties = portProperties?.let { parsePropertiesMap(it).first }.orEmpty()
     val ffiName = properties["project.ffi.name"]?.trim().orEmpty()

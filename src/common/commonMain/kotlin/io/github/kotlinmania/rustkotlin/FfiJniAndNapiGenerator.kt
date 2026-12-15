@@ -280,7 +280,7 @@ private class JniHostSourceEmitter(
     override fun renderStaticGetter(st: ForeignStaticInteropSpec): String {
         val jniRet = jniCTypeForReturn(st.bridgeKind)
         val sb = beginJniFunction(jniRet, st.getterWrapperSymbolName)
-        val cRet = appendStaticSymbolPtrLookup(sb, st)
+        val cRet = appendStaticSymbolPtr(sb, st)
         if (st.getterReturnsAddress) {
             sb.append("    $cRet km_res = km_sym_ptr;\n")
         } else {
@@ -293,7 +293,7 @@ private class JniHostSourceEmitter(
     override fun renderStaticSetter(st: ForeignStaticInteropSpec): String {
         val jniValType = jniCTypeForParam(st.asSetterParamSpec(), noStringConvEnabled = true)
         val sb = beginJniFunction("void", st.setterWrapperSymbolName, "JNIEnv* km_env, jclass km_clazz, $jniValType value")
-        val cRet = appendStaticSymbolPtrLookup(sb, st)
+        val cRet = appendStaticSymbolPtr(sb, st)
         sb.append("    if (km_sym_ptr != NULL) {\n        *km_sym_ptr = ${jniPointerOrValueCast(st.bridgeKind, "value", cRet)};\n    }\n}\n")
         return sb.toString()
     }
@@ -315,16 +315,21 @@ private class JniHostSourceEmitter(
                 androidReturnBlock = "    return (jint)atexit((void (*)(void))(uintptr_t)$cbName);\n",
             )
         }
-        appendDynamicOrWin32DllDispatch(
-            sb = sb,
-            fn = fn,
-            cRet = fn.cFunctionReturnType,
-            cParamTypes = formatCFunctionParamTypes(fn),
-            callArgs = callArgs,
-            hasReturn = hasReturn,
-            unusedParams = fn.params.filter { it !in stringParams },
-            resultSink = fn.byValueResult?.let { "*(${it.cType}*)(void*)(uintptr_t)$RESULT_SLOT_C_PARAM = " }.orEmpty(),
-        )
+        val resultSink = fn.byValueResult?.let { "*(${it.cType}*)(void*)(uintptr_t)$RESULT_SLOT_C_PARAM = " }.orEmpty()
+        if (callsCrateNative(fn)) {
+            appendCrateNativeCall(sb, fn, callArgs, hasReturn, unusedParams = fn.params.filter { it !in stringParams }, resultSink = resultSink)
+        } else {
+            appendDynamicOrWin32DllDispatch(
+                sb = sb,
+                fn = fn,
+                cRet = fn.cFunctionReturnType,
+                cParamTypes = formatCFunctionParamTypes(fn),
+                callArgs = callArgs,
+                hasReturn = hasReturn,
+                unusedParams = fn.params.filter { it !in stringParams },
+                resultSink = resultSink,
+            )
+        }
         appendJniStringParamReleases(sb, stringParams)
         if (hasReturn) sb.append("    return ${jniReturnCastExpr(fn.returnBridgeKind, jniRet)};\n")
         if (isAtexit) sb.append("#endif\n")
@@ -510,7 +515,7 @@ private class NapiCppHostSourceEmitter(
 
     override fun renderStaticGetter(st: ForeignStaticInteropSpec): String {
         val sb = beginNapiFunction(st.getterWrapperSymbolName)
-        val cRet = appendStaticSymbolPtrLookup(sb, st)
+        val cRet = appendStaticSymbolPtr(sb, st)
         if (st.getterReturnsAddress) {
             sb.append("    $cRet km_res = km_sym_ptr;\n")
         } else {
@@ -524,7 +529,7 @@ private class NapiCppHostSourceEmitter(
         val cRet = cHeaderTypeForBridge(st.bridgeKind)
         val sb = beginNapiFunction(st.setterWrapperSymbolName)
         sb.append(renderNapiValueExtraction(st.bridgeKind, "value", 0, cRet))
-        appendStaticSymbolPtrLookup(sb, st)
+        appendStaticSymbolPtr(sb, st)
         sb.append("    if (km_sym_ptr != nullptr) {\n        *km_sym_ptr = value;\n    }\n")
         sb.append("    return km_env.Undefined();\n}\n")
         return sb.toString()
@@ -555,15 +560,21 @@ private class NapiCppHostSourceEmitter(
                         "    return Napi::Number::New(km_env, static_cast<int32_t>(km_res));\n",
             )
         }
-        appendDynamicOrWin32DllDispatch(
-            sb = sb,
-            fn = fn,
-            cRet = fn.cFunctionReturnType,
-            cParamTypes = formatCFunctionParamTypes(fn),
-            callArgs = fn.cFunctionParams.joinToString(", ") { cFunctionArgForParam(it, it.cName) },
-            hasReturn = hasReturn,
-            resultSink = fn.byValueResult?.let { "*(${it.cType}*)$RESULT_SLOT_C_PARAM = " }.orEmpty(),
-        )
+        val callArgs = fn.cFunctionParams.joinToString(", ") { cFunctionArgForParam(it, it.cName) }
+        val resultSink = fn.byValueResult?.let { "*(${it.cType}*)$RESULT_SLOT_C_PARAM = " }.orEmpty()
+        if (callsCrateNative(fn)) {
+            appendCrateNativeCall(sb, fn, callArgs, hasReturn, resultSink = resultSink)
+        } else {
+            appendDynamicOrWin32DllDispatch(
+                sb = sb,
+                fn = fn,
+                cRet = fn.cFunctionReturnType,
+                cParamTypes = formatCFunctionParamTypes(fn),
+                callArgs = callArgs,
+                hasReturn = hasReturn,
+                resultSink = resultSink,
+            )
+        }
         sb.append(renderNapiReturnStatement(fn.returnBridgeKind))
         if (isAtexit) sb.append("#endif\n")
         sb.append("}\n")

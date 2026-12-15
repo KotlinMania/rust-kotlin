@@ -68,6 +68,20 @@ internal object TranslationSession {
      * build, so its binding calls it; it is not looked up in the running process.
      */
     var crateNativeSymbols: Set<String> = emptySet()
+
+    /**
+     * The C condition under which the Rust being translated names each identifier it does not name everywhere,
+     * read when the crate's own C is written into the port. A call to a function that C defines is compiled under
+     * the condition its Rust name has here.
+     */
+    var crateNativeNameConditions: Map<String, String> = emptyMap()
+
+    /**
+     * What a library made of the crate's own C compiles, by path from the port's root, and the folder it finds
+     * that C's headers in. The Node addon's build is given both.
+     */
+    var crateNativeAddonSources: List<String> = emptyList()
+    var crateNativeAddonIncludeDir: String? = null
     var crateModuleSources: Map<String, String> = emptyMap()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
     var crateOptionFnTypes: Set<String> = emptySet()

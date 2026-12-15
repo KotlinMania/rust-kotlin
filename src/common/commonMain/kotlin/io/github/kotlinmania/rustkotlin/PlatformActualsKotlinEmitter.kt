@@ -322,7 +322,10 @@ internal abstract class NativeHostBridgeSourceEmitter(
     fun emit(): String {
         val sb = StringBuilder()
         emitFileHeader(sb)
-        if (declaresAggregateTypes) sb.append(collector.renderCAggregateTypedefs())
+        if (declaresAggregateTypes) {
+            sb.append(collector.renderCAggregateTypedefs())
+            appendCrateNativeDeclarations(sb)
+        }
         val emitted = linkedSetOf<String>()
         for (st in collector.foreignStatics) {
             if (!collector.isBridgeableStaticInCWrapper(st)) continue
@@ -389,6 +392,71 @@ internal abstract class NativeHostBridgeSourceEmitter(
         sb.append("#ifdef __ANDROID__\n")
         sb.append(androidReturnBlock)
         sb.append("#else\n")
+    }
+
+    /** Whether [fn] is a function the crate's own C defines and this file calls by name. */
+    protected fun callsCrateNative(fn: ForeignFnInteropSpec): Boolean =
+        collector.isCrateNativeSymbol(fn.cSymbolName) && collector.canCallDirectlyInCWrapper(fn)
+
+    /**
+     * Declares what the crate's own C or assembly defines and this file calls. The port compiles that C into the
+     * same library, so the linker joins the two: nothing is looked up when the program runs.
+     */
+    protected fun appendCrateNativeDeclarations(sb: StringBuilder) {
+        val declared = linkedMapOf<String, String>()
+        for (fn in collector.foreignFunctions) {
+            if (!callsCrateNative(fn)) continue
+            declared.getOrPut(fn.cSymbolName) { "extern ${fn.cFunctionReturnType} ${fn.cSymbolName}(${formatCFunctionParamTypes(fn)});" }
+        }
+        for (st in collector.foreignStatics) {
+            if (!collector.isCrateNativeSymbol(st.cSymbolName) || !collector.isBridgeableStaticInCWrapper(st)) continue
+            declared.getOrPut(st.cSymbolName) { "extern ${cHeaderTypeForBridge(st.bridgeKind)} ${st.cSymbolName};" }
+        }
+        if (declared.isEmpty()) return
+        sb.append("/* Defined by the crate's own C or assembly, which this port compiles and links. */\n")
+        if (isCpp) sb.append("extern \"C\" {\n")
+        declared.values.forEach { sb.append(it).append('\n') }
+        if (isCpp) sb.append("}\n")
+        sb.append('\n')
+    }
+
+    /**
+     * Calls [fn], which the crate's own C defines, by name, and leaves what it returns in `km_res`.
+     *
+     * Where the Rust does not name the function the C may have none: the call is compiled where the Rust names it,
+     * and elsewhere the wrapper answers as it does for a function that is not there.
+     */
+    protected fun appendCrateNativeCall(
+        sb: StringBuilder,
+        fn: ForeignFnInteropSpec,
+        callArgs: String,
+        hasReturn: Boolean,
+        unusedParams: List<InteropParamSpec> = fn.params,
+        resultSink: String = "",
+    ) {
+        val guard = collector.crateNativeSymbolGuard(fn.cSymbolName)
+        val cRet = fn.cFunctionReturnType
+        val call = "${fn.cSymbolName}($callArgs)"
+        if (guard != null) sb.append("#if $guard\n")
+        sb.append(if (hasReturn) "    $cRet km_res = $call;\n" else "    $resultSink$call;\n")
+        if (guard != null) {
+            sb.append("#else\n")
+            for (p in unusedParams) sb.append("    (void)${p.cName};\n")
+            sb.append("    errno = ENOSYS;\n")
+            if (hasReturn) sb.append("    $cRet km_res = ${cFailureReturnExpr(fn, isCpp = isCpp)};\n")
+            sb.append("#endif\n")
+        }
+    }
+
+    /** The address of a static in `km_sym_ptr`: the linker's for one the crate's own C defines, otherwise looked up. */
+    protected fun appendStaticSymbolPtr(sb: StringBuilder, st: ForeignStaticInteropSpec): String {
+        if (!collector.isCrateNativeSymbol(st.cSymbolName)) return appendStaticSymbolPtrLookup(sb, st)
+        val cType = cHeaderTypeForBridge(st.bridgeKind)
+        val guard = collector.crateNativeSymbolGuard(st.cSymbolName)
+        if (guard != null) sb.append("#if $guard\n")
+        sb.append("    $cType* km_sym_ptr = &${st.cSymbolName};\n")
+        if (guard != null) sb.append("#else\n    $cType* km_sym_ptr = $nullLit;\n#endif\n")
+        return cType
     }
 
     protected fun appendStaticSymbolPtrLookup(sb: StringBuilder, st: ForeignStaticInteropSpec): String {

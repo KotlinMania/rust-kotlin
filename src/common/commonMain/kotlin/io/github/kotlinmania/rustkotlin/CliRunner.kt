@@ -242,6 +242,9 @@ internal fun runSingleFileCommand(
     val prevRuleRegOverride = TranslationSession.activeRuleRegistryOverride
     val prevCfgProfile = TranslationSession.cfgTargetProfile
     val prevCrateNativeSymbols = TranslationSession.crateNativeSymbols
+    val prevCrateNativeNameConditions = TranslationSession.crateNativeNameConditions
+    val prevCrateNativeAddonSources = TranslationSession.crateNativeAddonSources
+    val prevCrateNativeAddonIncludeDir = TranslationSession.crateNativeAddonIncludeDir
     TranslationSession.splitModuleRoots = true
     TranslationSession.rulesDirOverride = parsed.rulesDirOverride
     TranslationSession.activeRuleRegistryOverride =
@@ -284,6 +287,9 @@ internal fun runSingleFileCommand(
         TranslationSession.activeRuleRegistryOverride = prevRuleRegOverride
         TranslationSession.cfgTargetProfile = prevCfgProfile
         TranslationSession.crateNativeSymbols = prevCrateNativeSymbols
+        TranslationSession.crateNativeNameConditions = prevCrateNativeNameConditions
+        TranslationSession.crateNativeAddonSources = prevCrateNativeAddonSources
+        TranslationSession.crateNativeAddonIncludeDir = prevCrateNativeAddonIncludeDir
     }
 }
 
@@ -1256,12 +1262,7 @@ private class CliArtifactWriter(
                                         moduleEntryRelSource = if (baseDir.isNotEmpty()) "../src/$moduleCppName" else moduleCppName,
                                     )
                                 }
-                            val orderedSources =
-                                buildList {
-                                    add(state.moduleEntryRelSource)
-                                    addAll(napiBindingSourcesByModule[ffiMod].orEmpty().sorted())
-                                }
-                            val updatedGyp = buildNapiBindingGypContent(ffiMod, orderedSources)
+                            val updatedGyp = managedNapiBindingGypContent(companionOutPath, state)
                             if (writtenBatchNapiDistPaths.add(companionOutPath)) {
                                 writeOutputFile(companionOutPath, updatedGyp)
                             } else {
@@ -1288,6 +1289,23 @@ private class CliArtifactWriter(
                 }
             }
         }
+    }
+
+    /** The addon's build description: its entry, the bindings of each file, and the crate's own C that they call. */
+    private fun managedNapiBindingGypContent(bindingGypPath: String, state: ManagedNapiBindingGyp): String {
+        val bindingSources =
+            buildList {
+                add(state.moduleEntryRelSource)
+                addAll(napiBindingSourcesByModule[state.ffiModuleName].orEmpty().sorted())
+            }
+        val gypFolder = bindingGypPath.replace('\\', '/').substringBeforeLast('/')
+        val portRoot = batchOutputRoot.orEmpty()
+        fun fromGyp(portPath: String): String = relativePathFromFolder(gypFolder, "$portRoot/$portPath")
+        return buildNapiBindingGypContent(
+            ffiModName = state.ffiModuleName,
+            sources = bindingSources + TranslationSession.crateNativeAddonSources.map(::fromGyp),
+            includeDirs = listOfNotNull(TranslationSession.crateNativeAddonIncludeDir).map(::fromGyp),
+        )
     }
 
     fun stripCrossFileErasedCallSiteTypeArgs(targetFnNames: Set<String>) {
@@ -1318,12 +1336,7 @@ private class CliArtifactWriter(
                     write(state.moduleEntryPath, entryContent)
                 }
             }
-            val orderedSources =
-                buildList {
-                    add(state.moduleEntryRelSource)
-                    addAll(napiBindingSourcesByModule[state.ffiModuleName].orEmpty().sorted())
-                }
-            writeForce(bindingGypPath, buildNapiBindingGypContent(state.ffiModuleName, orderedSources))
+            writeForce(bindingGypPath, managedNapiBindingGypContent(bindingGypPath, state))
         }
         for ((projRootPrefix, defaultFfiPascal) in ffiEmittingProjectRoots) {
             val propsPath = "${projRootPrefix}gradle.properties"
@@ -1780,6 +1793,16 @@ private fun executeTranslate(
             emptyList()
         }
     TranslationSession.crateNativeSymbols = crateNativeSources.flatMapTo(hashSetOf()) { it.symbolNames }
+    // With the C of more than one crate in hand, a name has no one reading: it is then called wherever it is bound.
+    TranslationSession.crateNativeNameConditions =
+        crateNativeSources.singleOrNull { it.isWritable }?.nameConditions.orEmpty()
+    TranslationSession.crateNativeAddonSources =
+        crateNativeSources
+            .filter { it.isWritable }
+            .flatMap { it.plan.compiledSources }
+            .distinct()
+            .map { "$CRATE_NATIVE_SOURCE_FOLDER/$it" }
+    TranslationSession.crateNativeAddonIncludeDir = CRATE_NATIVE_SOURCE_FOLDER.takeIf { TranslationSession.crateNativeAddonSources.isNotEmpty() }
     val cachedMetadataByKey = mutableMapOf<String, CrateRawAbiMetadata>()
     val cachedPathDependencyAbisByKey = mutableMapOf<String, Lazy<RustPathDependencyAbi>>()
     val cachedExternalAbis = mutableMapOf<Triple<String, Map<String, String>, CfgTargetProfile>, ExternalCrateAbiMetadata>()
