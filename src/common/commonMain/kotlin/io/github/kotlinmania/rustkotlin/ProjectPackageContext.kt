@@ -434,9 +434,17 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
             entries.add(resolvedKey to text)
         }
         if (text.contains("macro_use")) {
-            val baseDir = parentOf(resolvedCandidate) ?: return
-            addMacroUseModuleSources(text, baseDir, visitedPaths, entries)
+            addMacroUseModuleSources(text, directoryOfDeclaredModules(resolvedCandidate) ?: return, visitedPaths, entries)
         }
+    }
+
+    /** The directory of the modules [rustFile] declares: beside `lib.rs` and `mod.rs`, in `name/` for `name.rs`. */
+    private fun directoryOfDeclaredModules(rustFile: Node): Node? {
+        val parent = parentOf(rustFile) ?: return null
+        val fileName = nameOf(rustFile)
+        val declaresModulesBesideItself =
+            fileName in setOf("lib.rs", "main.rs", "mod.rs") || nameOf(parent) in CARGO_TARGET_ROOT_DIRECTORY_NAMES
+        return if (declaresModulesBesideItself) parent else childNamed(parent, fileName.removeSuffix(".rs"))
     }
 
     private fun addMacroUseModuleSources(
@@ -498,12 +506,7 @@ public abstract class CrateFileTreeNavigator<Node : Any> {
         val resolvedFile = canonicalize(rustFile)
         val text = readText(resolvedFile)
         if (!text.contains("macro_use")) return emptyList()
-        val parent = parentOf(resolvedFile) ?: return emptyList()
-        val fileName = nameOf(resolvedFile)
-        val declaresModulesBesideItself =
-            fileName in setOf("lib.rs", "main.rs", "mod.rs") || nameOf(parent) in CARGO_TARGET_ROOT_DIRECTORY_NAMES
-        val moduleDir =
-            if (declaresModulesBesideItself) parent else childNamed(parent, fileName.removeSuffix(".rs")) ?: return emptyList()
+        val moduleDir = directoryOfDeclaredModules(resolvedFile) ?: return emptyList()
         val visitedPaths = linkedSetOf(pathKey(resolvedFile))
         val entries = mutableListOf<Pair<String, String>>()
         addMacroUseModuleSources(text, moduleDir, visitedPaths, entries)

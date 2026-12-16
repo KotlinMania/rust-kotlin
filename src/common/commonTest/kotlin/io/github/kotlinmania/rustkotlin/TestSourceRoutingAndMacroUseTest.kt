@@ -193,4 +193,16 @@ class TestSourceRoutingAndMacroUseTest {
         val module = navigator.discoverMacroSourcesForFile("/crate/src/outer.rs")
         assertEquals(listOf(files.getValue("/crate/src/outer/inner.rs")), module)
     }
+
+    @Test
+    fun aMacroUseModuleInsideAMacroUseModuleIsLookedForInItsOwnDirectory() {
+        val files =
+            mapOf(
+                "/crate/src/lib.rs" to "#[macro_use]\nmod polyfill;",
+                "/crate/src/polyfill.rs" to "#[macro_use]\nmod cold_error;",
+                "/crate/src/polyfill/cold_error.rs" to "macro_rules! cold { (${'$'}n:ident) => ( pub struct ${'$'}n; ); }",
+            )
+        val sources = MapNavigator(files).discoverMacroSourcesForFile("/crate/src/lib.rs")
+        assertTrue(files.getValue("/crate/src/polyfill/cold_error.rs") in sources, sources.joinToString("\n"))
+    }
 }
