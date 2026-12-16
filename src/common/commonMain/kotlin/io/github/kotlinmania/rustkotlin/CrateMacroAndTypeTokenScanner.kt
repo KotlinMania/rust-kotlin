@@ -21,7 +21,7 @@ private fun collectCleanScannerUseLeaves(
     }
 }
 
-private fun shouldSkipCfgTestItemsInSession(): Boolean {
+internal fun shouldSkipCfgTestItemsInSession(): Boolean {
     val profile = TranslationSession.cfgTargetProfile
     return "test" in profile.disabledCfgFlags || "test" !in profile.enabledCfgFlags
 }

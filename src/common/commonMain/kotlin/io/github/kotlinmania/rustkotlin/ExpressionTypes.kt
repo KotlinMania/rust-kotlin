@@ -7,6 +7,7 @@ import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.Signature
@@ -49,6 +50,14 @@ internal class ExpressionTypes(
                 super.visitExpr(e)
             }
 
+            override fun visitMacro(m: Macro) {
+                crate.index.macroArguments
+                    .listOf(m)
+                    ?.listed()
+                    ?.forEach(::visitExpr)
+                super.visitMacro(m)
+            }
+
             override fun visitPat(p: Pat) {
                 if (p is Pat.Lit) body?.let { bodiesOfPatterns[p.lit] = it }
                 super.visitPat(p)
@@ -57,6 +66,12 @@ internal class ExpressionTypes(
     }
 
     fun typeOf(e: Expr): SynType? = find(e) { it.typeOf(e) }
+
+    /** The expressions that [mac] is given, whose types are known here, or null where it does not take expressions. */
+    fun argumentsOf(mac: Macro): List<Expr>? =
+        crate.index.macroArguments
+            .listOf(mac)
+            ?.listed()
 
     /** The item of the crate that the type of [e] is. */
     fun itemOf(e: Expr): CrateItem? = (bodies[e]?.types?.typeOf(e) as? RustType.Named)?.item

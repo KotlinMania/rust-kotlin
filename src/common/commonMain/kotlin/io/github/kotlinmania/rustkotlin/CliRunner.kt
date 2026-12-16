@@ -168,6 +168,21 @@ private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(
     return copy(crossFileTraitImpls = visible, companionExtensionSubpackages = extensionSubpackages)
 }
 
+/** What [translate] makes of a file with what the translator knows of this crate. */
+private fun <T> CrateRawAbiMetadata.inSession(translate: () -> T): T {
+    val previous = Triple(TranslationSession.foreignTraits, TranslationSession.returnDispatchedTraits, TranslationSession.crateInference)
+    TranslationSession.foreignTraits = foreignTraits
+    TranslationSession.returnDispatchedTraits = returnDispatchedTraits
+    TranslationSession.crateInference = crateInference
+    return try {
+        translate()
+    } finally {
+        TranslationSession.foreignTraits = previous.first
+        TranslationSession.returnDispatchedTraits = previous.second
+        TranslationSession.crateInference = previous.third
+    }
+}
+
 /** These with the extensions that the crate's features add to what [common] compiles. */
 private fun CrateRawAbiMetadata.withMembersAddedTo(common: CfgTargetProfile): CrateRawAbiMetadata {
     val added = crateInference.membersAddedTo(common).mapValues { (_, modules) -> modules.map { crateInference.packageOf(it) } }
@@ -1864,6 +1879,7 @@ private fun executeTranslate(
         rawAbi: Boolean,
         finalStructs: Boolean,
         cfgProfile: CfgTargetProfile,
+        added: Map<String, String> = emptyMap(),
     ): CrateRawAbiMetadata {
         val moduleSources = metadataRoot?.let(partitionPlansByRoot::get)?.moduleSourcesForProfile(cfgProfile).orEmpty()
         val entryRel =
@@ -1873,7 +1889,7 @@ private fun executeTranslate(
         val includeDisabledArchTargets =
             metadataRoot != null && isDisabledPointerWidthOrArchRelPath(entryRel, cfgProfile)
         val metaKey =
-            "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets"
+            "${metadataRoot ?: entry.inputPath}|$rawAbi|$finalStructs|$cfgProfile|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets|$added"
         cachedMetadataByKey[metaKey]?.let { return it }
         val prevCfg = TranslationSession.cfgTargetProfile
         val prevRaw = TranslationSession.rawAbiMode
@@ -1883,6 +1899,7 @@ private fun executeTranslate(
         TranslationSession.rawAbiMode = rawAbi
         TranslationSession.finalStructs = finalStructs
         TranslationSession.crateModuleSources = moduleSources
+        TranslationSession.addedCrateSources = added
         val resolved =
             try {
                 val metadata = resolveCrateRawAbiMetadata(entry.inputPath, metadataRoot, rawAbi, true)
@@ -1896,6 +1913,7 @@ private fun executeTranslate(
                 TranslationSession.rawAbiMode = prevRaw
                 TranslationSession.finalStructs = prevFinal
                 TranslationSession.crateModuleSources = prevModuleSources
+                TranslationSession.addedCrateSources = emptyMap()
             }
         if (metadataRoot != null) {
             cachedMetadataByKey[metaKey] = resolved
@@ -2645,6 +2663,7 @@ private fun executeTranslate(
                     } else {
                         renderInlineRustTests(source, inlineHeader) ?: return
                     }
+                inlineTests.diagnostics.forEach { report("SKIP ${entry.inputPath}: $it") }
                 artifactWriter.emitRenderedUnit(
                     targetPath = testPath,
                     text = inlineTests.text,
@@ -3102,22 +3121,22 @@ private fun executeTranslate(
                             disabledCfgFlags = variant.profile.disabledCfgFlags + "test",
                         )
 
-                    fun libraryMetadata(entryPath: String, sourceRoot: String): CrateRawAbiMetadata =
+                    fun libraryMetadata(entryPath: String, sourceRoot: String, test: Map<String, String> = emptyMap()): CrateRawAbiMetadata =
                         obtainCrateMetadata(
                             DiscoveredRustInput(entryPath, "", sourceRoot),
                             sourceRoot,
                             inferred.rawAbiMode,
                             inferred.finalClasses,
                             libraryProfile,
+                            test,
                         )
 
                     fun CrateRawAbiMetadata.symbolPackagesIn(namespace: String): Map<String, List<String>> =
                         symbolSubpackages.mapValues { (_, packages) ->
                             packages.map { path -> if (path.isEmpty()) namespace else "$namespace.$path" }
                         }
-                    val ownLibraryMetadata =
-                        (harness.libraryEntryPath ?: batchInputsByDirectory[harness.librarySourceRoot]?.first()?.inputPath)
-                            ?.let { libraryInput -> libraryMetadata(libraryInput, harness.librarySourceRoot) }
+                    val libraryInput = harness.libraryEntryPath ?: batchInputsByDirectory[harness.librarySourceRoot]?.first()?.inputPath
+                    val ownLibraryMetadata = libraryInput?.let { libraryMetadata(it, harness.librarySourceRoot) }
                     val librarySymbols = libraryNamespace?.let { namespace -> ownLibraryMetadata?.symbolPackagesIn(namespace) }
                     val pathDependencyMetadata =
                         pathDependencyNamespaces.map { (dependency, namespace) ->
@@ -3156,11 +3175,34 @@ private fun executeTranslate(
                                 ownLibraryMetadata?.let { mapOf(harness.libraryCrateAlias to it) }.orEmpty(),
                         )
                     val unit = variant.recognized
+                    val file = expandLocalCrateGlobImports(unit.file, localCrates)
+                    val testModule = listOfNotNull("tests", targetName, variantPackage)
+                    val isModuleOfLibrary =
+                        libraryInput != null && packageName == (listOf(libraryNamespace) + testModule.map(::rustModuleIdentToKotlin)).joinToString(".")
                     val result =
-                        renderCargoIntegrationTestVariant(
-                            variant.copy(recognized = unit.copy(file = expandLocalCrateGlobImports(unit.file, localCrates))),
-                            header,
-                        )
+                        if (isModuleOfLibrary) {
+                            val test = CargoTestOfLibrary(harness.libraryCrateAlias).rewrite(file)
+                            val source = testModule.joinToString("/", postfix = ".rs") to test.toTokenStream().toString()
+                            val metadata = libraryMetadata(libraryInput, harness.librarySourceRoot, mapOf(source))
+                            metadata.inSession {
+                                renderCargoIntegrationTestVariant(
+                                    variant.copy(profile = libraryProfile, recognized = unit.copy(file = test)),
+                                    header
+                                        .withCrateMetadata(metadata)
+                                        .copy(
+                                            projectNamespace = libraryNamespace,
+                                            crateNamespaces = crateNamespaces - libraryAliases,
+                                            crateExportedMacroSources = macroProviderSources[harness.libraryCrateAlias].orEmpty(),
+                                            crateMacroProviderSources = macroProviderSources,
+                                            selfCrateAliases = metadata.selfCrateAliases + libraryAliases,
+                                            currentRelativeSourceDir = testModule.dropLast(1).joinToString("/"),
+                                            isCargoTestOfLibrary = true,
+                                        ),
+                                )
+                            }
+                        } else {
+                            renderCargoIntegrationTestVariant(variant.copy(recognized = unit.copy(file = file)), header)
+                        }
                     artifactWriter.emitRenderedUnit(
                         targetPath = targetPath,
                         text = result.text,

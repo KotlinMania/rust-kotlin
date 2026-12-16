@@ -119,6 +119,9 @@ internal object TranslationSession {
      */
     var crateNativeAddonObjects: List<NapiPrebuiltObjects> = emptyList()
     var crateModuleSources: Map<String, String> = emptyMap()
+
+    /** The modules that the crate is read with and its own files do not have, by path: an integration test of it. */
+    var addedCrateSources: Map<String, String> = emptyMap()
     var crateTypeAliasDefaults: Map<String, String> = emptyMap()
     var crateOptionFnTypes: Set<String> = emptySet()
     var crateStructFieldTypes: Map<String, String> = emptyMap()
@@ -143,6 +146,7 @@ internal object TranslationSession {
         currentRelativeSourceDir = null
         cfgTargetProfile = CfgTargetProfile()
         crateModuleSources = emptyMap()
+        addedCrateSources = emptyMap()
         crateTypeAliasDefaults = emptyMap()
         crateOptionFnTypes = emptySet()
         crateStructFieldTypes = emptyMap()

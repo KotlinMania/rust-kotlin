@@ -255,6 +255,7 @@ class CfgPartitionPlannerTest {
                 "unix/linux_like/linux/musl.rs" to "pub type Dev = u64;",
                 "windows/mod.rs" to "pub type Dev = u32;",
                 "arch_only.rs" to "#![cfg(target_arch = \"x86_64\")] pub type Dev = u32;",
+                "arm_windows.rs" to "#![cfg(all(target_arch = \"aarch64\", target_os = \"windows\"))] pub type Dev = u32;",
             )
         val plan = collectModuleCfgPartitions(sources)
         for ((rustArch, kotlinTarget) in mapOf("x86_64" to "androidNativeX64", "aarch64" to "androidNativeArm64")) {
@@ -272,6 +273,7 @@ class CfgPartitionPlannerTest {
         )
         assertEquals(CfgSourcePartition.UnsupportedTarget, plan.partitionsForRelPath("unix/linux_like/linux/musl.rs").single())
         assertEquals("src/targets/x86_64/x86_64Main", plan.partitionsForRelPath("arch_only.rs").single().mainRoot)
+        assertEquals(CfgSourcePartition.UnsupportedTarget, plan.partitionsForRelPath("arm_windows.rs").single())
         val featureModule = "unix/linux_like/android/b64/stat_extra.rs"
         assertEquals(
             "src/features/stat-extra/androidNativeX64Main",

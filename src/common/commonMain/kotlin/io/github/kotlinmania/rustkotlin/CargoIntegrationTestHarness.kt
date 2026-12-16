@@ -421,6 +421,7 @@ internal fun renderCargoIntegrationTestVariant(
 internal fun KotlinJ2KEmitter.resolveInlineCargoTestModulePath(rawSegments: List<String>): String? {
     if (!headerContext.hasInlineCargoTestModules || rawSegments.size < 2) return null
     val segments = rawSegments.map { it.removePrefix("r#") }
+    if (segments.first() == "crate" && headerContext.isCargoTestOfLibrary) return null
     val scope = currentModPathPrefix
     val superCount = segments.takeWhile { it == "super" }.size
     if (superCount > scope.size) return null

@@ -26,13 +26,15 @@ internal class CrateFile(
 /** The files of a crate as a target profile compiles them, with their macros expanded. */
 internal class ExpandedCrate(
     val sources: List<Pair<String, String>>,
+    /** The paths of the [sources] that no module of the crate declares. */
+    private val added: Set<String> = emptySet(),
 ) {
     private val files = hashMapOf<CfgTargetProfile, List<CrateFile>>()
 
     fun files(profile: CfgTargetProfile): List<CrateFile> =
         files.getOrPut(profile) {
             val disabled = collectCfgDisabledChildModuleRelPrefixes(sources.toMap(), profile, skipCfgTest = "test" !in profile.enabledCfgFlags)
-            val compiled = sources.filterNot { (path, _) -> isRelPathUnderDisabledModulePrefix(path, disabled) }
+            val compiled = sources.filterNot { (path, _) -> path !in added && isRelPathUnderDisabledModulePrefix(path, disabled) }
             val macros = compiled.map { it.second }.filter { "macro_rules" in it || "macro " in it }
             val definitions = collectCrateMacroDefinitions(macros, compiled.map { it.second }.filter { "macro_export" in it })
             compiled.mapNotNull { (path, text) ->
@@ -101,6 +103,9 @@ internal class CrateIndex(
 
     private val modules = hashMapOf<List<String>, Module>()
     private val fileModules = files.map { it.module }.toSet()
+
+    /** What the macros of the crate are given. */
+    val macroArguments = MacroArguments()
     val impls = mutableListOf<CrateImpl>()
 
     /** The implementations of each type, by its path. */

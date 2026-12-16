@@ -178,8 +178,18 @@ private class MacroInvocationContext(
     fun splitArgs(): List<List<TokenTree>> =
         RustTokenCursor.splitMacroArguments(tokens)
 
+    private val arguments: List<Expr> by lazy(LazyThreadSafetyMode.NONE) { emitter.expressionTypes?.argumentsOf(mac).orEmpty() }
+
+    /** The expression that [trees] are, as the one whose type is known where the macro is given it. */
+    fun parse(trees: List<TokenTree>): Expr? {
+        val stream = TokenStream.fromTokenTrees(trees)
+        val source = stream.toString()
+        return arguments.firstOrNull { it.toTokenStream().toString() == source } ?: parse2(ExprParse::parse, stream).getOrNull()
+    }
+
     fun renderTreesAsExpr(trees: List<TokenTree>): String =
-        emitter.parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(trees), indent, selfTypeName)
+        parse(trees)?.let { emitter.renderExpr(it, indent, selfTypeName) }
+            ?: emitter.parseAndRenderTokenStreamAsExpr(TokenStream.fromTokenTrees(trees), indent, selfTypeName)
 
     fun renderStreamAsExpr(stream: TokenStream): String =
         emitter.parseAndRenderTokenStreamAsExpr(stream, indent, selfTypeName)
@@ -534,8 +544,8 @@ private object EqualityAssertMacroRule : BuiltinMacroCallRule("assert_eq", "debu
             else -> {
                 val leftStream = TokenStream.fromTokenTrees(parts[0])
                 val rightStream = TokenStream.fromTokenTrees(parts[1])
-                val left = parse2(ExprParse::parse, leftStream.clone()).getOrNull()
-                val right = parse2(ExprParse::parse, rightStream.clone()).getOrNull()
+                val left = ctx.parse(parts[0])
+                val right = ctx.parse(parts[1])
                 if (left != null && right != null) {
                     "check(${ctx.emitter.renderSourceEquality(left, right, isNotEq, ctx.indent, ctx.selfTypeName)})"
                 } else {
@@ -1197,6 +1207,15 @@ internal fun resolveCompileTimeCargoEnv(
 }
 
 private const val INCLUDE_CONSTANT_POOL_CHUNK_BYTES: Int = 48_000
+
+/** The path of the file that an `include_str!` or `include_bytes!` names, when the crate does not have it. */
+internal fun Macro.missingIncludedFile(sourceFilePath: String?): String? {
+    if (path.lastCleanIdent() !in setOf("include_bytes", "include_str") || sourceFilePath == null) return null
+    val evaluator = CompileTimeMacroStringEvaluator(clonedTokenList(), sourceFilePath, TranslationSession.cfgTargetProfile)
+    val named = evaluator.evaluate()?.takeUnless { evaluator.referencesUnresolvedBuildEnv } ?: return null
+    val file = SystemFileSystem.metadataOrNull(KmPath(resolveIncludeTargetOnDisk(sourceFilePath, named)))
+    return named.takeUnless { file?.isRegularFile == true }
+}
 
 internal fun resolveIncludeTargetPath(
     sourceFilePath: String?,

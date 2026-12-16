@@ -14,6 +14,7 @@ import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.PatType
@@ -190,6 +191,15 @@ internal class InferredCalls(
         if (e is Expr.Call) callees += e.func
         writtenPlace(e)?.let { writtenPlaces += unwrapExprParens(it) }
         return withSlices(e, withInferred(e, super.foldExpr(e)))
+    }
+
+    /** [mac] with what is inferred of the expressions that it is given. */
+    override fun foldMacro(mac: Macro): Macro {
+        val list = if (types == null) null else crate.index.macroArguments.listOf(mac)
+        val folded = list?.let { super.foldExpr(it) }
+        if (folded == null || folded.toTokenStream().toString() == list.toTokenStream().toString()) return super.foldMacro(mac)
+        val tokens = (folded.toTokenStream().toList().single() as TokenTree.Group).value.stream()
+        return mac.copy(tokens = tokens)
     }
 
     private fun withInferred(e: Expr, folded: Expr): Expr {

@@ -1539,6 +1539,8 @@ private fun intersectTargetSourceSets(
     if (base != null && archSuffix != null) {
         return CfgSourcePartition.TargetSourceSet("$base${archSuffix}Main", "$base${archSuffix}Test", cfg)
     }
+    // Windows is built for x86_64 only, so code for Windows on Arm is for no target there is.
+    if (cfg.targetOs == "windows" && cfg.targetArch != null && cfg.targetArch != "x86_64") return null
     if (cfg.targetVendor == "apple" || cfg.targetOs in APPLE_OS_NAMES) {
         // The template's Apple native targets are all Arm64. An Apple x86_64
         // predicate must not fall through to the Linux/Windows architecture source set.

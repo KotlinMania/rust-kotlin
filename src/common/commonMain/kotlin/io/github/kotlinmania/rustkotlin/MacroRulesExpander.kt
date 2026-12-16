@@ -977,6 +977,9 @@ internal class MacroRulesFileExpander(
 ) : Fold() {
     private val activeDefinitions: MutableMap<String, MacroRulesDef> = definitions.toMutableMap()
     private var importedExports: Map<String, MacroRulesDef> = emptyMap()
+
+    /** What each module around this place imports, from the file in, for `use super::*` to find. */
+    private val enclosingExports = mutableListOf<Map<String, MacroRulesDef>>()
     val macroWrapperSpansByTargetOffset: MutableMap<Int, MutableList<Span>> = linkedMapOf()
     private var activeExpansionDepth: Int = 0
 
@@ -1081,9 +1084,21 @@ internal class MacroRulesFileExpander(
         }
     }
 
+    /** How many modules up the glob `super::super::*` is of, or null where this is none. */
+    private fun UseTree.levelsOfGlobAbove(): Int? {
+        var tree: UseTree? = this
+        var levels = 0
+        while (tree is UseTree.Path && tree.ident.toString() == "super") {
+            levels++
+            tree = tree.tree
+        }
+        return levels.takeIf { it > 0 && tree is UseTree.Glob }
+    }
+
     private inline fun <T> withMacroImports(items: List<Item>, inherit: Boolean, block: () -> T): T {
         if (qualifiedExports.isEmpty() && providerExports.isEmpty()) return block()
         val previous = importedExports
+        val around = enclosingExports.size
         val candidates = mutableMapOf<String, MutableList<MacroRulesDef?>>()
         for (item in items) {
             if (item !is Item.Use) continue
@@ -1102,15 +1117,21 @@ internal class MacroRulesFileExpander(
         importedExports =
             buildMap {
                 if (inherit) putAll(previous)
+                for (item in items) {
+                    val levels = (item as? Item.Use)?.tree?.levelsOfGlobAbove() ?: continue
+                    enclosingExports.getOrNull(around - levels)?.let(::putAll)
+                }
                 for ((binding, choices) in candidates) {
                     val target = choices.distinct().singleOrNull()
                     if (target == null) remove(binding) else put(binding, target)
                 }
             }
+        if (!inherit) enclosingExports += importedExports
         return try {
             block()
         } finally {
             importedExports = previous
+            while (enclosingExports.size > around) enclosingExports.removeLast()
         }
     }
 
@@ -2776,7 +2797,7 @@ private class MacroDeclarativeTokenScanner(
             if (identAt(afterVis) == "mod" && trees.getOrNull(afterVis + 1) is TokenTree.Ident) {
                 val modBrace = groupAt(afterVis + 2, Delimiter.Brace)
                 if (modBrace != null) {
-                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+                    if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = shouldSkipCfgTestItemsInSession()) &&
                         (!exportedOnly || pendingAttrs.none(::isCfgAttribute))
                     ) {
                         MacroDeclarativeTokenScanner(modBrace.stream().toList(), exportedOnly).collectMacroRules(out)
@@ -2934,7 +2955,7 @@ private class MacroDeclarativeTokenScanner(
         val isUnconditionalExport =
             pendingAttrs.any { RustTokenCursor(it).identAt(0) == "macro_export" } &&
                 pendingAttrs.none(::isCfgAttribute)
-        if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = true) &&
+        if (!hasSkippedMacroAttrs(pendingAttrs, skipCfgTest = shouldSkipCfgTestItemsInSession()) &&
             (!exportedOnly || isUnconditionalExport) &&
             macroName != "offset_of" &&
             macroName !in out &&

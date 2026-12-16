@@ -599,8 +599,9 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
     val includeUnsupportedTargets = isUnsupportedTargetRustRelPath(inputRel, TranslationSession.cfgTargetProfile)
     val includeDisabledArchTargets = isDisabledPointerWidthOrArchRelPath(inputRel, TranslationSession.cfgTargetProfile)
     val moduleSources = TranslationSession.crateModuleSources
+    val addedSources = TranslationSession.addedCrateSources
     val cacheKey =
-        "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets"
+        "$resolvedRoot|$rawAbiMode|$splitModuleRoots|$finalStructs|${TranslationSession.cfgTargetProfile}|$moduleSources|$includeUnsupportedTargets|$includeDisabledArchTargets|$addedSources"
     return diskCrateRawAbiMetadataCache.getOrPut(cacheKey) {
         val collectedSources = mutableListOf<Pair<String, String>>()
 
@@ -630,6 +631,7 @@ internal fun discoverCrateRawAbiMetadataFromDisk(
                 if (isKmRegularFile(file)) collectedSources += source to readKmFileText(file)
             }
         }
+        collectedSources += addedSources.toList()
 
         val stripCargoContainers =
             normResolvedRoot.substringAfterLast('/').lowercase() !in setOf("src", "tests", "benches", "examples")
@@ -1097,11 +1099,13 @@ private class CrateAbiSessionScanner(
             if (effectiveDisabledPrefixes.isEmpty()) {
                 rawNormalizedSources
             } else {
-                rawNormalizedSources.filterNot { (rel, _) -> isRelPathUnderDisabledModulePrefix(rel, effectiveDisabledPrefixes) }
+                rawNormalizedSources.filterNot { (rel, _) ->
+                    rel !in TranslationSession.addedCrateSources && isRelPathUnderDisabledModulePrefix(rel, effectiveDisabledPrefixes)
+                }
             }
         val byRelPath = normalizedSources.toMap()
         TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources)
-        val expandedCrate = ExpandedCrate(rawNormalizedSources)
+        val expandedCrate = ExpandedCrate(rawNormalizedSources, TranslationSession.addedCrateSources.keys)
         TranslationSession.returnDispatchedTraits = ReturnDispatchedTraits(expandedCrate)
         TranslationSession.crateInference = CrateInference(expandedCrate)
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)

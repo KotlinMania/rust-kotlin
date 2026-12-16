@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.gen.Visit
 
@@ -178,12 +179,14 @@ private fun renderSelectedInlineTests(
     val previousSharedFile = TranslationSession.sharedModuleFile
     val previousProfile = TranslationSession.cfgTargetProfile
     TranslationSession.cfgTargetProfile = testProfile
+    val missing = linkedMapOf<List<String>, String>()
     val emitted =
         try {
-            TranslationSession.sharedModuleFile =
-                expandFileMacroRules(recognized.file, headerContext).file
+            val expanded = expandFileMacroRules(recognized.file, headerContext).file
+            TranslationSession.sharedModuleFile = expanded
+            collectTestsOfMissingFiles(expanded.items, emptyList(), headerContext.sourceFilePath, missing)
             translateRustSourceToKotlinArtifacts(
-                recognized.copy(file = recognized.file.copy(items = items)),
+                recognized.copy(file = recognized.file.copy(items = items.without(missing.keys, emptyList()))),
                 testHeader,
             )
         } finally {
@@ -193,6 +196,35 @@ private fun renderSelectedInlineTests(
     return SingleFileTranslation(
         text = emitted.first,
         summary = "inline Rust test items translated",
+        diagnostics = missing.map { (path, file) -> "test ${path.joinToString("::")}: the crate does not have $file" },
         companionFiles = emitted.second,
     )
 }
+
+/** The tests of [items] that embed a file which the crate, as it is published, does not have. */
+private fun collectTestsOfMissingFiles(items: List<Item>, module: List<String>, sourceFilePath: String?, into: MutableMap<List<String>, String>) {
+    for (item in items) {
+        val inline = (item as? Item.Mod)?.content as? ModContent.Inline
+        if (item is Item.Mod && inline != null) collectTestsOfMissingFiles(inline.items, module + item.ident.cleanIdent(), sourceFilePath, into)
+        if (item !is Item.Fn || item.attrs.none { it.path().lastCleanIdent() == "test" }) continue
+        object : Visit() {
+            override fun visitMacro(m: Macro) {
+                m.missingIncludedFile(sourceFilePath)?.let { into[module + item.sig.cleanFnName()] = it }
+            }
+        }.visitBlock(item.block)
+    }
+}
+
+private fun List<Item>.without(tests: Set<List<String>>, module: List<String>): List<Item> =
+    if (tests.isEmpty()) {
+        this
+    } else {
+        mapNotNull { item ->
+            val inline = (item as? Item.Mod)?.content as? ModContent.Inline
+            when {
+                item is Item.Mod && inline != null -> item.copy(content = inline.copy(items = inline.items.without(tests, module + item.ident.cleanIdent())))
+                item is Item.Fn && module + item.sig.cleanFnName() in tests -> null
+                else -> item
+            }
+        }
+    }

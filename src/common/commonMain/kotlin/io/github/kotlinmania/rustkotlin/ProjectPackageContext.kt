@@ -753,6 +753,8 @@ public data class FileHeaderContext(
     public val crateRustPreludePath: List<String>? = null,
     public val rustStdStaticTraitAbi: (() -> RustPathDependencyAbi)? = null,
     public val hasInlineCargoTestModules: Boolean = false,
+    /** Whether `crate` is the library that the integration test is of, as [CargoTestOfLibrary] writes it. */
+    public val isCargoTestOfLibrary: Boolean = false,
     public val crateMacroProviderSources: Map<String, List<String>> = emptyMap(),
     public val crateTypeAliasTargetOwners: Map<String, String> = emptyMap(),
     public val crateAssocProjectingTypeAliases: Map<String, String> = emptyMap(),

@@ -12,6 +12,7 @@ import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
@@ -597,7 +598,11 @@ internal class TypeInference(
                         val type = expr(stmt.expr)
                         last = if (at == stmts.lastIndex && stmt.semiToken == null && !diverges(stmt.expr)) type else unknown()
                     }
-                    is Stmt.MacroStmt -> last = unknown()
+                    is Stmt.MacroStmt -> {
+                        if (isDocOnlyCfgAttribute(stmt.attrs)) continue
+                        val type = macro(stmt.mac)
+                        last = if (at == stmts.lastIndex && stmt.semiToken == null) type else unknown()
+                    }
                     is Stmt.ItemStmt -> {}
                 }
             }
@@ -740,6 +745,7 @@ internal class TypeInference(
                 typeOf(e.ty, scope)
             }
             is Expr.Binary -> binary(e)
+            is Expr.Macro -> macro(e.mac)
             is Expr.Assign -> {
                 unify(expr(e.left), expr(e.right))
                 named(RustType.TUPLE)
@@ -823,6 +829,30 @@ internal class TypeInference(
             }
             else -> unknown()
         }
+
+    private fun macro(mac: Macro): RustType {
+        val list = crate.macroArguments.listOf(mac) ?: return unknown()
+        val given = list.listed().map(::expr)
+        return when (mac.path.lastCleanIdent()) {
+            "assert", "debug_assert" -> {
+                given.firstOrNull()?.let { unify(named("bool"), it) }
+                named(RustType.TUPLE)
+            }
+            "assert_eq", "assert_ne", "debug_assert_eq", "debug_assert_ne" -> {
+                if (given.size >= 2) unify(given[0], given[1])
+                named(RustType.TUPLE)
+            }
+            "vec" -> {
+                val elem = unknown()
+                for (one in if (list is Expr.Repeat) given.take(1) else given) unify(elem, one)
+                if (list is Expr.Repeat) unify(given[1], named("usize"))
+                named("Vec", elem)
+            }
+            "format" -> named("String")
+            "print", "println", "eprint", "eprintln" -> named(RustType.TUPLE)
+            else -> unknown()
+        }
+    }
 
     /** What `*` gives of [type]: what a smart pointer holds, or for a reference, what it points at. */
     private fun dereferenced(type: RustType): RustType {
