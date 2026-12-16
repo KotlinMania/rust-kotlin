@@ -61,6 +61,13 @@ internal class ExpressionTypes(
     /** The type that the parameter has which [e] is the argument for, or the field that [e] is the value of. */
     fun expectedOf(e: Expr): SynType? = find(e) { it.expectedOf(e) }
 
+    /** Whether [conversion] makes a borrow of an array, whose elements nothing lets it copy: they are of a type parameter. */
+    fun onlyBorrows(conversion: Expr): Boolean {
+        val types = bodies[conversion]?.types ?: return false
+        val array = (types.typeOf(conversion) as? RustType.Named)?.arguments?.firstOrNull()?.let(types::known) as? RustType.Named ?: return false
+        return array.name == RustType.ARRAY && types.isNeverCopied(array.arguments.first())
+    }
+
     /** Whether [e] is given to a parameter that is an array of integers. */
     fun isTakenAsArray(e: Expr): Boolean = bodies[e]?.types?.isTakenAsArray(e) == true
 
@@ -112,6 +119,9 @@ internal class ExpressionTypes(
             ?.params
             ?.toList()
             ?.isEmpty() == true
+
+    /** The block for some architectures only that gives the type [owner] its [method]. */
+    fun architectureImplOf(owner: String, method: String): CrateImpl? = crate.index.architectureImplOf(owner, method)
 
     /** The item of the crate that [name] is in the module that the file is. */
     fun itemNamed(name: String): CrateItem? = crate.index.resolve(listOf(name), module)

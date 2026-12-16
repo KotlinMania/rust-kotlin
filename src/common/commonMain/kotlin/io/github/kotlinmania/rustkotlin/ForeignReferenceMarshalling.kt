@@ -33,11 +33,11 @@ internal fun KotlinJ2KEmitter.foreignObjectReference(
 ): ForeignObjectReference? {
     val reference = unwrapSynType(ty) as? SynType.Reference ?: return null
     if (headerContext.rawAbiMode) return null
-    val clean = renderedType.trim()
-    if (clean.endsWith("?")) return null
+    if (renderedType.trim().endsWith("?")) return null
+    val (element, clean) = withoutStructAlias(reference.elem, renderedType.trim())
     val simple = clean.headKotlinTypePath().substringAfterLast('.')
     if (simple in ADDRESS_CARRYING_RENDERED_TYPES || resolveNumericKind(clean) != null || isOpaqueFfiHandleType(clean)) return null
-    return ForeignObjectReference(objectCopyRecipe(reference.elem, clean, isMut = reference.mutability != null, paramName = paramName))
+    return ForeignObjectReference(objectCopyRecipe(element, clean, isMut = reference.mutability != null, paramName = paramName))
 }
 
 /**
@@ -57,10 +57,21 @@ internal fun KotlinJ2KEmitter.foreignSharedReferenceAsObject(
     if (pointeeSyn !is SynType.Array && pointeeSyn !is SynType.Path) return null
     val pointee = renderType(reference.elem, null).trim()
     if (pointee.endsWith("?")) return null
-    val simple = pointee.headKotlinTypePath().substringAfterLast('.')
-    if (simple in ADDRESS_CARRYING_RENDERED_TYPES || resolveNumericKind(pointee) != null || isOpaqueFfiHandleType(pointee)) return null
-    val recipe = objectCopyRecipe(reference.elem, pointee, isMut = false, paramName = paramName) ?: return null
+    val (element, type) = withoutStructAlias(reference.elem, pointee)
+    val simple = type.headKotlinTypePath().substringAfterLast('.')
+    if (simple in ADDRESS_CARRYING_RENDERED_TYPES || resolveNumericKind(type) != null || isOpaqueFfiHandleType(type)) return null
+    val recipe = objectCopyRecipe(element, type, isMut = false, paramName = paramName) ?: return null
     return pointee to recipe
+}
+
+/** [ty] and its Kotlin form [rendered], or what they are another name for: `type PrivateKey = ops::MaskedScalar`. */
+private fun KotlinJ2KEmitter.withoutStructAlias(
+    ty: SynType,
+    rendered: String,
+): Pair<SynType, String> {
+    if ('<' in rendered) return ty to rendered
+    val target = aliasTarget(rendered)?.takeIf { unwrapSynType(it) is SynType.Path } ?: return ty to rendered
+    return target to renderType(target, null).trim()
 }
 
 /**

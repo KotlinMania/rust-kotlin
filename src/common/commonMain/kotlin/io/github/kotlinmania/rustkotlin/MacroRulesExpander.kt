@@ -476,6 +476,7 @@ private class CfgPredicateTokenEvaluator(
                         return if (allTrue) true else null
                     }
                     "any" -> {
+                        if (!forRuntimeCfgMacro && isForTestsOfEveryArchitecture(clauses)) return true
                         val branches = clauses.map { CfgPredicateTokenEvaluator(it, forRuntimeCfgMacro) }
                         // A source set for `any(feature = "a", feature = "b")` requires one feature named for the
                         // disjunction; a profile that selects or rejects that name decides the predicate.
@@ -525,6 +526,14 @@ private class CfgPredicateTokenEvaluator(
         }
         return resolveUnknownCfgOutcome(profile, forRuntimeCfgMacro)
     }
+
+    /**
+     * Whether `any(...)` of [clauses] is code of some architectures that the tests of every one call. A Kotlin test cannot
+     * add to what it tests, so the code is compiled for every architecture.
+     */
+    private fun isForTestsOfEveryArchitecture(clauses: List<List<TokenTree>>): Boolean =
+        clauses.any { it.size == 1 && CfgPredicateTokenEvaluator(it, false).cleanIdentAt(0) == "test" } &&
+            clauses.any { clause -> clause.any { "target_arch" in it.toString() } }
 
     /** The feature name when this predicate is exactly `feature = "name"`. */
     private fun singleFeatureName(): String? =

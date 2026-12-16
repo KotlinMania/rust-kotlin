@@ -1186,7 +1186,7 @@ internal class CrateSymbolInspector(
             recordTypeDefaultArgs(name, i.generics)
         }
         val enumTypeParams = i.generics.kotlinTypeParamNames()
-        val variantsList = i.variants.toList()
+        val variantsList = i.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
         if (enumTypeParams.isEmpty() && variantsList.isNotEmpty() && variantsList.all { it.fields is Fields.Unit }) {
             val hasScalarOrCRepr =
                 i.attrs.any { attr ->

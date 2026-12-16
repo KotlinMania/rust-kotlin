@@ -1340,12 +1340,42 @@ internal fun KotlinJ2KEmitter.readsRawPointerBorrowAsValue(): Boolean {
     return expected in PRIMITIVE_ARRAY_TYPES || expected in activeTypeParamNames
 }
 
+/** `vec.set(i, value)` where [place] is `vec[i]`, the form in which a `Vec` is written. */
+internal fun KotlinJ2KEmitter.renderVecElementWrite(
+    place: Expr,
+    value: String,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val element = (unwrapParenOrGroupExpr(place) as? Expr.Index)?.takeIf { it.index !is Expr.Range } ?: return null
+    val vec = renderExpr(element.expr, indent, selfTypeName)
+    if (!isMutableVecExpr(element.expr, vec, selfTypeName)) return null
+    val index = renderExpr(element.index, indent, selfTypeName)
+    val kind = inferExprNumericKind(element.index, selfTypeName)
+    val at = if (kind == null || kind == NumericKind.I32) index else normalizeArrayLengthToIntExpr(index, element.index, selfTypeName)
+    return "${atomicRecvExpr(element.expr, vec)}.set($at, $value)"
+}
+
+/**
+ * The type of `&mut text.lines()`, or null where [expr] borrows no iterator that Kotlin has as a list. Whoever takes from a
+ * borrowed iterator leaves the rest to the next one, so it is the list's iterator and not the list.
+ */
+internal fun KotlinJ2KEmitter.borrowedIteratorType(expr: Expr.Reference, selfTypeName: String?): String? {
+    val call = unwrapParenOrGroupExpr(expr.expr) as? Expr.MethodCall ?: return null
+    if (expr.mutability == null || call.method.cleanIdent() !in TEXT_ITERATORS) return null
+    val text = inferExprRenderedType(call.receiver, selfTypeName)
+    return if (text == "String" || isRenderedRustOwnedString(text)) "Iterator<String>" else null
+}
+
+private val TEXT_ITERATORS = setOf("lines", "split", "rsplit", "splitn", "split_whitespace")
+
 internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: String, selfTypeName: String?): String {
     return if (expr.mutability == null || headerContext.rawAbiMode) {
         renderExpr(expr.expr, indent, selfTypeName)
     } else {
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val place = unwrapParenOrGroupExpr(expr.expr)
+        if (borrowedIteratorType(expr, selfTypeName) != null) return "${renderExpr(place, indent, selfTypeName)}.iterator()"
         if (place is Expr.Array || place is Expr.Repeat) {
             val prevTarget = currentExpectedParseTargetType
             val cleanPrev = prevTarget?.removeSuffix("?")?.trim()
@@ -1941,7 +1971,8 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
                 CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.manuallydrop.ManuallyDrop")
                 "$baseAtom.inner = ManuallyDrop.new($baseAtom.deref().copy($tupleProp = $renderedRhs))"
             } else {
-                "$renderedBase = $baseAtom.copy($tupleProp = $renderedRhs)"
+                renderVecElementWrite(targetLeftField.base, "$baseAtom.copy($tupleProp = $renderedRhs)", indent, selfTypeName)
+                    ?: "$renderedBase = $baseAtom.copy($tupleProp = $renderedRhs)"
             }
         }
     }

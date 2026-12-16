@@ -80,7 +80,7 @@ internal class CrateArrayTypes(
                 is Item.Fn -> parameters.add(item.sig.cleanFnName(), module, item.sig.parameterTypes())
                 is Item.Struct -> parameters.add(item.ident.cleanIdent(), module, item.fields.unnamedTypes())
                 is Item.Enum ->
-                    for (variant in item.variants.toList()) {
+                    for (variant in item.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }) {
                         parameters.add("${item.ident.cleanIdent()}::${variant.ident.cleanIdent()}", module, variant.fields.unnamedTypes())
                     }
                 is Item.Impl -> {
@@ -370,7 +370,9 @@ private fun KotlinJ2KEmitter.targetOfSliceConversion(conversion: Expr.MethodCall
     val types = expressionTypes ?: return null
     val source = types.typeOf(conversion.receiver) as? SynType.Reference ?: return null
     val array = types.payloadOf(conversion) as? SynType.Array ?: return null
-    return if (source.elem is SynType.Slice && source.mutability == null) sliceConversionTarget(array, null) else null
+    if (source.elem !is SynType.Slice) return null
+    if (source.mutability == null) return sliceConversionTarget(array, null)
+    return if (types.onlyBorrows(conversion)) sliceConversionTarget(source.copy(elem = array), null) else null
 }
 
 internal fun KotlinJ2KEmitter.sliceConversionResultType(conversion: Expr.MethodCall): String? =

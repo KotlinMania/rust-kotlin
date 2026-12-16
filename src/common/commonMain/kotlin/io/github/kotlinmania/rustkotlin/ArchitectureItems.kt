@@ -33,6 +33,8 @@ internal val architectureTargets: List<ArchitectureTarget> =
 internal class ArchitectureItems(
     private val divided: Set<String>,
     private val declaredTypes: Set<String>,
+    /** Whether some architecture reads native memory or calls C in this file. A type of it has one form for all of them. */
+    val usesRawMemory: Boolean,
 ) {
     fun isDivided(item: Item): Boolean = keyOf(item, declaredTypes) in divided
 
@@ -121,10 +123,13 @@ internal fun findArchitectureItems(
 ): ArchitectureItems? {
     val previous = TranslationSession.cfgTargetProfile
     try {
+        var usesRawMemory = false
         val compiled =
             profiles.map { profile ->
                 TranslationSession.cfgTargetProfile = profile
-                profile to expand(profile).items.filterNot(::itemHasDocOnlyCfg)
+                val file = expand(profile)
+                usesRawMemory = usesRawMemory || SameFileLayoutIndex(file).hasRawMemoryOrFfiUsage
+                profile to file.items.filterNot(::itemHasDocOnlyCfg)
             }
         val declaredTypes = compiled.flatMapTo(hashSetOf()) { (_, items) -> items.mapNotNull(::declaredTypeName) }
         val namesByProfile = compiled.map { (_, items) -> importedPaths(items) }
@@ -143,7 +148,7 @@ internal fun findArchitectureItems(
                 versions.mapTo(hashSetOf()) { items -> items.map { it.toTokenStream().toString() } }.size > 1 ||
                     versions.first().any { item -> item.toTokenStream().mentionsAny(movingNames) || item.differsWithin(profiles) }
             }
-        return if (divided.isEmpty()) null else ArchitectureItems(divided, declaredTypes)
+        return if (divided.isEmpty()) null else ArchitectureItems(divided, declaredTypes, usesRawMemory)
     } finally {
         TranslationSession.cfgTargetProfile = previous
     }
@@ -178,7 +183,8 @@ private fun keyOf(item: Item, declaredTypes: Set<String>): String? =
         else -> declaredTypeName(item)?.let { "type $it" } ?: "item ${item.toTokenStream()}"
     }
 
-private fun Item.Impl.addsMethodsForAnArchitecture(): Boolean =
+/** Whether this block gives a type of every architecture methods on some of them, which are extension functions then. */
+internal fun Item.Impl.addsMethodsForAnArchitecture(): Boolean =
     traitPath == null &&
         attrs.any { it.toTokenStream().mentionsAny(ARCHITECTURE_KEY) } &&
         items.all { it is ImplItem.Fn && it.sig.hasSelfReceiver() }

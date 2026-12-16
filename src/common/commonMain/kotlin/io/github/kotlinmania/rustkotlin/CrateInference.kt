@@ -211,9 +211,12 @@ internal class CompiledCrate(
     /** The module that [file] holds, or holds a part of. */
     fun moduleOf(file: File): List<String>? {
         files.firstOrNull { it.file === file }?.let { return it.module }
-        val declared = file.items.mapNotNullTo(hashSetOf(), ::headOf)
+        val declared = file.items.filterNot(::itemHasDocOnlyCfg).mapNotNullTo(hashSetOf(), ::headOf)
         if (declared.isEmpty()) return null
-        return heads.filter { (_, all) -> all.containsAll(declared) }.minByOrNull { (_, all) -> all.size }?.first
+        heads.filter { (_, all) -> all.containsAll(declared) }.minByOrNull { (_, all) -> all.size }?.let { return it.first }
+        // What was rewritten of the file reads otherwise than in the crate: most of it is still what its module has.
+        val (module, all) = heads.maxByOrNull { (_, all) -> declared.count(all::contains) } ?: return null
+        return module.takeIf { declared.count(all::contains) * 2 > declared.size }
     }
 
     private fun headOf(item: Item): String? =
@@ -240,10 +243,14 @@ internal class CompiledCrate(
                         else -> null
                     }
                 }.toMap()
-        val bare = TypeScope(place.module, parameters, declared = place.declared)
+        val bounds =
+            listOfNotNull(place.impl?.generics, generics).let { all ->
+                parameters.keys.associateWith { name -> all.flatMap { it.boundsOf(name) } }.filterValues { it.isNotEmpty() }
+            }
+        val bare = TypeScope(place.module, parameters, declared = place.declared, bounds = bounds)
         val impl = place.impl ?: return bare
         val self = TypeInference(index, bare, RustType.Unknown()).typeOf(impl.selfType, bare)
-        return TypeScope(place.module, parameters, self, impl.associatedTypes(), place.declared)
+        return TypeScope(place.module, parameters, self, impl.associatedTypes(), place.declared, bounds)
     }
 
     /** The types of [block], the body of the function that [sig] declares at [place]. */
@@ -285,6 +292,9 @@ internal class CompiledCrate(
             known.name == RustType.ARRAY -> "[${arguments[0]}; ${arguments[1].removeSurrounding("{ ", " }")}]"
             known.name == RustType.SLICE -> "&[${arguments[0]}]"
             known.name == RustType.MUT_SLICE -> "&mut [${arguments[0]}]"
+            known.name == RustType.POINTER -> "*const ${arguments[0]}"
+            known.name == RustType.MUT_POINTER -> "*mut ${arguments[0]}"
+            known.name == "Wrapping" -> "core::num::Wrapping$generics"
             known.name == "str" -> "&str"
             known.isParameter || known.name in WRITABLE -> known.name + generics
             known.name in RustType.NON_ZERO -> "core::num::${known.name}"

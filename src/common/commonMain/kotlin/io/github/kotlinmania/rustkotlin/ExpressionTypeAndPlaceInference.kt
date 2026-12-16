@@ -943,6 +943,7 @@ private class ExprTypeInferenceEngine(
         }
 
     private fun inferReferenceType(expr: Expr.Reference): String? {
+        emitter.borrowedIteratorType(expr, selfTypeName)?.let { return it }
         if (expr.mutability != null && !headerContext.rawAbiMode) {
             val place = emitter.unwrapParenOrGroupExpr(expr.expr) as? Expr.Unary
             if (place?.op is UnOp.Deref) {

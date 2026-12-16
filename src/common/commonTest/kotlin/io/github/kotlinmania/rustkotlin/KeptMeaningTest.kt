@@ -59,6 +59,35 @@ class KeptMeaningTest {
     }
 
     @Test
+    fun aPartOfATupleThatALoopWritesIsWrittenInTheSequence() {
+        val cases = translate("tuples", "lib.rs" to "pub mod cases;", "cases.rs" to CASES)("common/commonMain:cases/Cases.kt")
+        assertContains(cases, "for (writtenAt in 0 until this.attributes.len())")
+        assertContains(cases, "this.attributes.set(writtenAt, this.attributes.get(writtenAt).copy(third = true))")
+    }
+
+    @Test
+    fun aBorrowedIteratorGoesOnWhereItWasLeft() {
+        val cases = translate("lines", "lib.rs" to "pub mod cases;", "cases.rs" to CASES)("common/commonMain:cases/Cases.kt")
+        assertContains(cases, "val lines = text.lines().iterator()")
+        assertContains(cases, "line.split(',', limit = 3)")
+    }
+
+    @Test
+    fun aListThatAMethodTakesAsAnArrayIsWrittenBack() {
+        val packet = translate("packet", "lib.rs" to "pub mod packet;", "packet.rs" to PACKET)("common/commonMain:packet/Packet.kt")
+        assertContains(packet, "val subSlice0 = len.toUByteArray()")
+        assertContains(packet, "len[subIdx0] = subSlice0[subIdx0]")
+    }
+
+    @Test
+    fun whatTheTestsOfEveryArchitectureCallIsCommon() {
+        val read = translate("tested", "lib.rs" to "pub mod arch;", "arch.rs" to ARCH)
+        assertContains(read("common/commonMain:arch/Arch.kt"), "public fun words(counter: UIntArray): UIntArray")
+        assertContains(read("common/commonMain:arch/Arch.kt"), "public expect fun width(): UInt")
+        assertContains(read("targets/aarch64/aarch64Main:arch/ArchAarch64.kt"), "public actual fun width(): UInt = 2u")
+    }
+
+    @Test
     fun aFunctionOfAnEnumIsNotTheVariantOfThatName() {
         val failure = translate("variant", "lib.rs" to "pub mod failure;", "failure.rs" to FAILURE)("common/commonMain:failure/Failure.kt")
         assertContains(failure, "public fun make(p: List<UByte>): Failure = Failure.partial(p)")
@@ -173,5 +202,83 @@ pub type TooLong = error::TooLong<u64>;
 
 pub fn bits(bytes: u64) -> Result<u64, TooLong> {
     bytes.checked_mul(8).ok_or_else(|| TooLong::new(bytes))
+}
+"""
+
+private const val CASES = """
+pub struct Case {
+    attributes: Vec<(String, String, bool)>,
+}
+
+impl Case {
+    pub fn consume(&mut self, key: &str) -> Option<String> {
+        for (name, value, consumed) in &mut self.attributes {
+            if key == name {
+                if *consumed {
+                    panic!("twice");
+                }
+                *consumed = true;
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+}
+
+pub fn count(text: &str) -> usize {
+    let lines = &mut text.lines();
+    let mut n = 0;
+    while take(lines) {
+        n += 1;
+    }
+    n
+}
+
+fn take(lines: &mut dyn Iterator<Item = &str>) -> bool {
+    lines.next().is_some()
+}
+
+pub fn fields(line: &str) -> Vec<&str> {
+    line.splitn(3, ',').collect()
+}
+"""
+
+private const val PACKET = """
+pub struct Cipher(u8);
+
+impl Cipher {
+    pub fn encrypt_block<const N: usize>(&self, block: &mut [u8; N]) {
+        for b in block.iter_mut() {
+            *b ^= self.0;
+        }
+    }
+}
+
+pub fn seal(cipher: &Cipher, plaintext: &mut [u8]) {
+    let (len, rest): (&mut [u8; 4], _) = split(plaintext);
+    cipher.encrypt_block(len);
+    rest[0] = 0;
+}
+
+fn split<T, const N: usize>(slice: &mut [T]) -> (&mut [T; N], &mut [T]) {
+    let (head, tail) = slice.split_at_mut(N);
+    (head.try_into().unwrap(), tail)
+}
+"""
+
+private const val ARCH = """
+#[cfg(target_arch = "aarch64")]
+pub fn width() -> u32 {
+    2
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+pub fn width() -> u32 {
+    1
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+pub fn words(counter: [u32; 4]) -> [u32; 4] {
+    counter
 }
 """

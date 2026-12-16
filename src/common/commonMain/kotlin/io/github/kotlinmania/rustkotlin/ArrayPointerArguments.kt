@@ -1,6 +1,8 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.SynType
 
 private const val ARRAY_POINTER_CALL: String = ".asMutPtr()"
 
@@ -17,7 +19,10 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
     if (headerContext.rawAbiMode) return null
     val source = unwrapParenOrGroupExpr(argExpr)
     extractSingleSegmentLocalKotlinName(source)?.let { local ->
+        tryLendWrappedArray(source, local, argIndex, selfTypeName)?.let { return it }
         val pointee = currentArrayPointerLocals[local] ?: return null
+        val reads = (expressionTypes?.expectedOf(source) as? SynType.Ptr)?.mutability is PointerMutability.Const
+        if (reads) return null
         val pointer = "subSlice$argIndex"
         return Triple("val $pointer = $local", pointer, readBack(pointee, pointer, argIndex))
     }
@@ -31,6 +36,33 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
         "val $place = ${array.text}; val $pointer = $place$ARRAY_POINTER_CALL",
         pointer,
         readBack(ArrayPointee(place, array.layout), pointer, argIndex),
+    )
+}
+
+/**
+ * [local], a borrowed array of `Wrapping` integers, for a parameter that is a pointer to the array. The library lends C
+ * the integers themselves, so they are taken out of their wrappers for the call and put back after it.
+ */
+private fun KotlinJ2KEmitter.tryLendWrappedArray(
+    source: Expr,
+    local: String,
+    argIndex: Int,
+    selfTypeName: String?,
+): Triple<String, String, String>? {
+    val parameter = expressionTypes?.expectedOf(source) as? SynType.Ptr ?: return null
+    if (parameter.mutability !is PointerMutability.Mut || unwrapSynType(parameter.elem) !is SynType.Array) return null
+    val wrapped = inferExprRenderedType(source, selfTypeName)?.asKotlinRenderedType()?.singleArgOf("MutableList") ?: return null
+    val integer = wrapped.asKotlinRenderedType()?.singleArgOf("Wrapping") ?: return null
+    val core = CoreIntrinsicLowering.resolveCoreNamespace(this.headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$core.slice.asMutPtr")
+    CoreIntrinsicLowering.registerCoreImport(this, "$core.num.wrapping.Wrapping")
+    val place = "subPlace$argIndex"
+    val pointer = "subSlice$argIndex"
+    val readBack = readBack(ArrayPointee(place, primitiveTypeLayoutExpression(integer)), pointer, argIndex)
+    return Triple(
+        "val $place = $local.map { it.value }.toMutableList(); val $pointer = $place$ARRAY_POINTER_CALL",
+        pointer,
+        "$readBack; for (subAt$argIndex in $place.indices) $local[subAt$argIndex] = Wrapping($place[subAt$argIndex])",
     )
 }
 

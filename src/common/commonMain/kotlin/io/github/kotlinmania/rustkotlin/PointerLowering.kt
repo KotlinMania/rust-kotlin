@@ -427,7 +427,7 @@ internal fun KotlinJ2KEmitter.sourceTransparentField(
     val needsCellOrAssocWrapper =
         runtimeCellField(field.ty) != null || sourceAssociatedParameters(item.generics).isNotEmpty()
     val hasExplicitWrapperRepr = repr.isTransparent || (repr.isReprC && repr.explicitAlign != null)
-    if (!needsCellOrAssocWrapper && !(hasExplicitWrapperRepr && sameFileLayoutIndex().hasRawMemoryOrFfiUsage)) {
+    if (!needsCellOrAssocWrapper && !(hasExplicitWrapperRepr && usesRawMemoryOrFfi())) {
         return null
     }
     // Pointer-valued wrappers already preserve their address as a RustPointer
@@ -786,6 +786,13 @@ internal fun KotlinJ2KEmitter.sameFileLayoutIndex(): SameFileLayoutIndex {
     val root = TranslationSession.sourceLayoutFile ?: file
     return SameFileLayoutIndexCache.get(root)
 }
+
+/** Whether this file reads native memory or calls C, on any of the architectures it is written for. */
+internal fun KotlinJ2KEmitter.usesRawMemoryOrFfi(): Boolean =
+    sameFileLayoutIndex().hasRawMemoryOrFfiUsage ||
+        TranslationSession.architectureEmission
+            ?.items
+            ?.usesRawMemory == true
 
 internal fun KotlinJ2KEmitter.sameFileLayoutItems(): List<Item> =
     sameFileLayoutIndex().items

@@ -17,6 +17,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegmentList
+import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.QSelf
 import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
@@ -56,6 +57,8 @@ internal sealed class RustType {
         const val ARRAY = "[;]"
         const val SLICE = "[]"
         const val MUT_SLICE = "&mut []"
+        const val POINTER = "*const"
+        const val MUT_POINTER = "*mut"
         const val FN = "fn"
         const val ITERATOR = "Iterator"
 
@@ -76,8 +79,14 @@ internal class TypeScope(
     val associated: Map<String, SynType> = emptyMap(),
     /** What the functions around this place declare in their bodies. */
     val declared: Map<String, CrateItem> = emptyMap(),
+    /** The traits that the type parameters of this place implement. */
+    val bounds: Map<String, List<Path>> = emptyMap(),
+    /** The type parameters whose arrays Kotlin has as lists, for it does not know their elements. */
+    val listed: Set<String> = emptySet(),
 ) {
-    fun with(more: Map<String, RustType>) = TypeScope(module, names + more, self, associated, declared)
+    fun with(more: Map<String, RustType>) = TypeScope(module, names + more, self, associated, declared, bounds, listed)
+
+    fun listing(parameters: List<String>) = TypeScope(module, names, self, associated, declared, bounds, parameters.toSet())
 }
 
 /** The generic arguments that one mention of an item is compiled with, by parameter. */
@@ -201,6 +210,12 @@ internal class TypeInference(
 
     fun typeOf(e: Expr): RustType? = types[e]?.let(::known)
 
+    /** Whether [type] is a type parameter of this place that is not `Copy`, so that an array of it is never copied. */
+    fun isNeverCopied(type: RustType): Boolean {
+        val parameter = (known(type) as? RustType.Named)?.takeIf { it.isParameter } ?: return false
+        return scope.bounds[parameter.name].orEmpty().none { it.lastCleanIdent() == "Copy" }
+    }
+
     fun expectedOf(e: Expr): RustType? = expected[e]?.let(::known)
 
     fun comparedWith(lit: Lit): RustType? = compared[lit]?.let(::known)
@@ -244,7 +259,8 @@ internal class TypeInference(
                     left.item?.path != right.item?.path -> {}
                     left.name == right.name && left.arguments.size == right.arguments.size ->
                         left.arguments.zip(right.arguments).forEach { (x, y) -> unify(x, y) }
-                    left.name in SEQUENCES && right.name in SEQUENCES -> unify(left.arguments.first(), right.arguments.first())
+                    left.name in SEQUENCES && right.name in SEQUENCES -> left.arguments.zip(right.arguments).forEach { (x, y) -> unify(x, y) }
+                    left.name in POINTERS && right.name in POINTERS -> unify(left.arguments.first(), right.arguments.first())
                 }
         }
     }
@@ -272,8 +288,11 @@ internal class TypeInference(
     fun typeOf(type: SynType, scope: TypeScope): RustType =
         when (val plain = unwrapSynType(type)) {
             is SynType.Reference -> referenceTo(typeOf(plain.elem, scope), plain.mutability != null)
-            is SynType.Ptr -> named("*", typeOf(plain.elem, scope))
-            is SynType.Array -> named(RustType.ARRAY, typeOf(plain.elem, scope), constant(plain.len, scope))
+            is SynType.Ptr -> named(if (plain.mutability is PointerMutability.Mut) RustType.MUT_POINTER else RustType.POINTER, typeOf(plain.elem, scope))
+            is SynType.Array -> {
+                val element = (plain.elem as? SynType.Path)?.path?.singleSegment()?.cleanIdent()
+                named(if (element in scope.listed) RustType.SLICE else RustType.ARRAY, typeOf(plain.elem, scope), constant(plain.len, scope))
+            }
             is SynType.Slice -> named(RustType.SLICE, typeOf(plain.elem, scope))
             is SynType.Tuple -> RustType.Named(RustType.TUPLE, plain.elems.toList().map { typeOf(it, scope) })
             is SynType.FnPtr -> RustType.Named(RustType.FN, plain.inputs.toList().map { typeOf(it.ty, scope) } + typeOf(plain.output, scope))
@@ -780,7 +799,7 @@ internal class TypeInference(
             scope.names[segments.single()]?.takeIf { it is RustType.Constant }?.let { return named("usize") }
             if (segments.single() == "None") return named("Option", unknown())
         }
-        if (e.qself != null) return unknown()
+        e.qself?.let { return traitFunction(e, it) ?: unknown() }
         constructor(path, e)?.let { return it }
         if (segments.size > 1) associatedFunction(e, emptyList())?.let { return it }
         val item = segments.singleOrNull()?.let(declaredInBlocks::get) ?: crate.resolve(segments, scope.module)
@@ -794,6 +813,24 @@ internal class TypeInference(
         return unknown()
     }
 
+    /** The function that `<T as Trait>::name` names, as the trait declares it. */
+    private fun traitFunction(e: Expr.Path, qself: QSelf): RustType.Named? {
+        val segments = e.path.segments.toList()
+        if (qself.position == 0 || qself.position != segments.size - 1) return null
+        val path = e.path.withoutLast()
+        val trait = crate.resolve(path.cleanIdentStrings(), scope.module) ?: return null
+        val declared = trait.item as? Item.Trait ?: return null
+        val sig =
+            declared.items
+                .filterIsInstance<TraitItem.Fn>()
+                .firstOrNull { it.sig.cleanFnName() == segments.last().cleanIdent() }
+                ?.sig ?: return null
+        val self = typeOf(qself.ty, scope)
+        val ofTrait = instantiate(declared.generics, argumentsOf(path.segments.last()?.arguments), scope, trait.module)
+        val own = instantiate(sig.generics, argumentsOf(segments.last().arguments), scope, trait.module, ofTrait, self)
+        return function(e, sig, own, TypeScope(trait.module, ofTrait, self))
+    }
+
     private fun function(e: Expr, sig: Signature, arguments: Map<String, RustType>, at: TypeScope): RustType.Named {
         instantiations[e] = Instantiation(sig.generics, arguments)
         signatures[e] = sig to at.module
@@ -803,7 +840,7 @@ internal class TypeInference(
                 .filterIsInstance<FnArg.Typed>()
                 .map { askedOf(it.patType.ty, at.module) }
         val within = at.with(arguments)
-        return RustType.Named(RustType.FN, parametersOf(sig, within) + typeOf(sig.output, within))
+        return RustType.Named(RustType.FN, parametersOf(sig, within) + typeOf(sig.output, within.listing(sig.generics.parameterNames())))
     }
 
     private fun parametersOf(sig: Signature, at: TypeScope): List<RustType> =
@@ -828,6 +865,9 @@ internal class TypeInference(
                 noteArrays(callee, e.args.toList())
                 return apply(owned, arguments, e.args.toList())
             }
+        }
+        if (callee is Expr.Path && callee.path.lastCleanIdent() in SIZES && crate.resolve(callee.path.cleanIdentStrings(), scope.module) == null) {
+            return named("usize")
         }
         val result = unknown()
         whenKnown(expr(e.func)) { if (it.name == RustType.FN) unify(result, apply(it, arguments, e.args.toList())) }
@@ -967,7 +1007,7 @@ internal class TypeInference(
         return when {
             to is RustType.Named && from is RustType.Named ->
                 to.item?.path == from.item?.path &&
-                    (to.name == from.name || (to.name in SEQUENCES && from.name in SEQUENCES)) &&
+                    (to.name == from.name || (to.name in SEQUENCES && from.name in SEQUENCES) || (to.name in POINTERS && from.name in POINTERS)) &&
                     (to.name != RustType.TUPLE || to.arguments.size == from.arguments.size) &&
                     to.arguments.zip(from.arguments).all { (x, y) -> accepts(x, y) }
             to is RustType.Constant && from is RustType.Constant -> {
@@ -1122,8 +1162,10 @@ internal class TypeInference(
             if (defaultMethod(e, receiver, arguments, result)) return
             if (name in SAME) unify(result, receiver)
             if (name in ITERATES) associatedOf(item, receiver, "Item")?.let { unify(result, named(RustType.ITERATOR, it)) }
+            if (name in OF_ITERATORS) associatedOf(item, receiver, "Item")?.let { sequence(name, it, receiver, arguments, result) }
             return
         }
+        if (receiver.isParameter && boundMethod(e, receiver, arguments, result)) return
         val shape = crate.shapeTrait(name)?.let { shapeOf(receiver, it) }
         if (shape != null) {
             method(e, nominal(shape.first.struct, shape.second), arguments, result)
@@ -1144,6 +1186,25 @@ internal class TypeInference(
             name.startsWith("overflowing_") -> unify(result, named(RustType.TUPLE, receiver, named("bool")))
             else -> integerFunction(receiver, name)?.takeIf { name.startsWith("to_") }?.let { unify(result, it.arguments.last()) }
         }
+    }
+
+    /** Finds the method that [e] calls where [receiver] is a type parameter, among the traits it is bound to. */
+    private fun boundMethod(e: Expr.MethodCall, receiver: RustType.Named, arguments: List<RustType>, result: RustType): Boolean {
+        for (bound in scope.bounds[receiver.name].orEmpty()) {
+            val trait = crate.resolve(bound.cleanIdentStrings(), scope.module) ?: continue
+            val declared = trait.item as? Item.Trait ?: continue
+            val sig =
+                declared.items
+                    .filterIsInstance<TraitItem.Fn>()
+                    .firstOrNull { it.sig.cleanFnName() == e.method.cleanIdent() && it.sig.hasSelfReceiver() }
+                    ?.sig ?: continue
+            val ofTrait = instantiate(declared.generics, argumentsOf(bound.segments.last()?.arguments), scope, trait.module)
+            val own = instantiate(sig.generics, argumentsOf(e.turbofish), scope, trait.module, ofTrait, receiver)
+            val fn = function(e, sig, own, TypeScope(trait.module, ofTrait, receiver))
+            unify(result, apply(fn, listOf(receiver) + arguments, e.args.toList()))
+            return true
+        }
+        return false
     }
 
     /** Finds the method that [e] calls where a trait that the type of [receiver] implements has the body of it. */
@@ -1271,7 +1332,8 @@ internal class TypeInference(
                 unify(given, named(RustType.FN, elem, named("bool")))
                 unify(result, if (name == "position") named("Option", named("usize")) else named("bool"))
             }
-            "as_ptr", "as_mut_ptr" -> unify(result, named("*", elem))
+            "as_ptr" -> unify(result, named(RustType.POINTER, elem))
+            "as_mut_ptr" -> unify(result, named(RustType.MUT_POINTER, elem))
         }
     }
 
@@ -1282,7 +1344,10 @@ internal class TypeInference(
         val POINTER_OF_FIELD = Regex("""\{\s*self\s*\.\s*(\w+)\s*\.\s*as_mut_ptr\s*\(\s*\)\s*(?:\.\s*cast\s*\(\s*\)\s*)?\}""")
         val SLICES = setOf(RustType.SLICE, RustType.MUT_SLICE)
         val SEQUENCES = SLICES + setOf(RustType.ARRAY, "Vec", "Box")
+        val POINTERS = setOf(RustType.POINTER, RustType.MUT_POINTER)
         val ITERATORS = setOf(RustType.ITERATOR, "Iter", "IterMut")
+        val OF_ITERATORS = setOf("for_each", "map", "enumerate", "zip", "fold", "any", "all", "position")
+        val SIZES = setOf("size_of", "size_of_val", "align_of", "align_of_val")
         val CHUNKS = setOf("Chunks", "ChunksMut", "ChunksExact", "ChunksExactMut", "Windows")
         val CONVERSIONS = mapOf("into" to "from", "try_into" to "try_from")
 

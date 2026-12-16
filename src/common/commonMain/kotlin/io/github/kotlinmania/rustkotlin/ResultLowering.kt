@@ -261,6 +261,7 @@ internal fun KotlinJ2KEmitter.renderSourceResultConstructor(call: Expr.Call, var
             fun preferMoreSpecific(targetTy: String, returnTy: String): String =
                 when {
                     '*' in targetTy && '*' !in returnTy -> returnTy
+                    "<Any?>" in targetTy && "Any?" !in returnTy -> returnTy
                     '<' !in targetTy && '<' in returnTy && targetTy.trim() == returnTy.headKotlinTypePath().trim() -> returnTy
                     else -> targetTy
                 }

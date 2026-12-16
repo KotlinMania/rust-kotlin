@@ -2980,6 +2980,8 @@ private class ExprPathResolutionEmitter(
                     cleanIdent in inspector.declaredConstNames -> inspector.declaredConstNames.getValue(cleanIdent)
                 !isLast && rawIdent in PRIMITIVE_TYPE_NAMES ->
                     if (rawIdent == "f32") emitter.kotlinF32TypeName() else rawTypeKt
+                isSingleSegment && asCallee && cleanIdent in emitter.activeLocalForeignFnRenames ->
+                    emitter.activeLocalForeignFnRenames.getValue(cleanIdent)
                 rawIdent.first().isUpperCase() -> {
                     val ktSym = if (isSingleSegment) (emitter.samePackageUseRenames[rawTypeKt] ?: rawTypeKt) else rawTypeKt
                     if (isSingleSegment && isLast && asCallee && emitter.isKnownFunctionLeafIdent(cleanIdent)) {

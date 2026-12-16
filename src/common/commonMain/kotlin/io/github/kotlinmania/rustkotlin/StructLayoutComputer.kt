@@ -256,7 +256,7 @@ public object StructLayoutComputer {
             (emitter.headerContext.isBatchCrateOutput && hasConcreteScalarTransparentLayout(item)) ||
             emitter.hasReprSimdAttr(item.attrs) ||
             emitter.headerContext.finalClasses ||
-            emitter.sameFileLayoutIndex().hasRawMemoryOrFfiUsage ||
+            emitter.usesRawMemoryOrFfi() ||
             item.generics.params.isEmpty()
     }
 

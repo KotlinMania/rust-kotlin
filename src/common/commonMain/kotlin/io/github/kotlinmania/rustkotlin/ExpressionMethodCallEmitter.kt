@@ -901,6 +901,7 @@ private class MethodCallLoweringContext(
                 ?.trim()
                 ?.headKotlinTypePath()
                 ?.takeIf { it.isNotEmpty() }
+        if (recvOwnerSimple != null) emitter.importArchitectureMethod(recvOwnerSimple, rawMethod)
         if (recvOwnerSimple != null && method.isNotEmpty() && !rawHashZeroArgDerefGuard) {
             var matchedCompanionExt = emitter.registerCompanionExtensionImportIfNeeded("${recvOwnerHead ?: recvOwnerSimple}.$method")
             if (!matchedCompanionExt && recvOwnerSimple in emitter.activeTypeParamNames) {
@@ -1071,6 +1072,15 @@ private class MethodCallLoweringContext(
                             indent = indent,
                             selfTypeName = selfTypeName,
                         )
+                            ?: emitter.tryExtractMutableSliceAsArrayArg(
+                                argExpr = argExpr,
+                                argIndex = argIdx,
+                                parameterType =
+                                    methodTypedInputs?.getOrNull(argIdx)?.patType?.ty
+                                        ?: emitter.expressionTypes?.expectedOf(argExpr),
+                                indent = indent,
+                                selfTypeName = selfTypeName,
+                            )
                             ?: emitter.tryExtractMutableReferenceWritebackArg(
                                 argExpr = argExpr,
                                 argIndex = argIdx,
@@ -1083,7 +1093,14 @@ private class MethodCallLoweringContext(
                         methodSubslicePost += subsliceSpec.third
                         subsliceSpec.second
                     } else {
-                        val atomicArgKind = recvOwnerSimple?.let(::atomicOwnerValueNumericKind)
+                        val atomicOwner =
+                            recvOwnerSimple
+                                ?: if (rawMethod in ATOMIC_SINGLE_VALUE_METHODS || rawMethod.startsWith("compare_exchange")) {
+                                    emitter.inferredRenderedType(expr.receiver, selfTypeName)?.simpleKotlinTypeName()
+                                } else {
+                                    null
+                                }
+                        val atomicArgKind = atomicOwner?.let(::atomicOwnerValueNumericKind)
                         val expectsAtomicArg =
                             atomicArgKind != null &&
                                 (

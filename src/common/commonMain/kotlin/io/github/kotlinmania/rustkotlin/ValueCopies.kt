@@ -110,6 +110,8 @@ private fun KotlinJ2KEmitter.holdsWritableValue(struct: Item.Struct, depth: Int)
 /** The copy of a field a derived `clone()` makes: an array of its own, not the one the original holds. */
 internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String): String {
     val type = expandValueAlias(renderedType)?.trim().orEmpty()
+    // In a class that a function declares, a bare name is the function's own variable before it is the field.
+    if (!name.startsWith("this.") && scopeBuilder.resolveLocalKotlinName(name) != null) return cloneFieldText("this.$name", renderedType)
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"

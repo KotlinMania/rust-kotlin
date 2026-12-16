@@ -629,7 +629,10 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                     }?.typeArgs
             fun renderTupleElem(idx: Int): String {
                 val elemTarget = expectedElemTypes?.get(idx)?.trim()?.takeIf { it.isNotEmpty() }
-                if (elemTarget == null) return renderExpr(elems[idx], indent, selfTypeName)
+                if (elemTarget == null) {
+                    val rendered = renderExpr(elems[idx], indent, selfTypeName)
+                    return if (wholeArrayAsList(elems[idx], selfTypeName) != null && !rendered.endsWith("()")) "$rendered.asList()" else rendered
+                }
                 val elemNumKind = resolveNumericKind(elemTarget.removeSuffix("?"))
                 val savedParseTarget = currentExpectedParseTargetType
                 val savedReturnTarget = currentEnclosingReturnRenderedType
@@ -1931,6 +1934,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 val stmts = body.block.stmts
                 val prevBlockStaticConstTypedLocals = currentBlockStaticConstTypedLocals
                 val prevActiveLocalBlockItems = activeLocalBlockItems
+                val prevFnParamNumericKinds = currentFunctionParamNumericKinds
+                val prevFnParamPointerKinds = currentFunctionParamPointerKinds
                 val savedClosureLocalFnRaws = mutableListOf<String>()
                 val closureLocalBlockItems = mutableListOf<Item>()
                 for (stmt in stmts) {
@@ -1945,6 +1950,7 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                                 inspector.declaredTopLevelFnRawNames += cleanRaw
                             }
                         }
+                        is Item.ForeignMod -> registerForeignParams(stmtItem, selfTypeName)
                         is Item.Static -> {
                             val rawStatic = stmtItem.ident.toString().removePrefix("r#")
                             if (rawStatic != "_") {
@@ -2007,6 +2013,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                     inspector.declaredTopLevelFnRawNames.removeAll(savedClosureLocalFnRaws.toSet())
                     currentBlockStaticConstTypedLocals = prevBlockStaticConstTypedLocals
                     activeLocalBlockItems = prevActiveLocalBlockItems
+                    currentFunctionParamNumericKinds = prevFnParamNumericKinds
+                    currentFunctionParamPointerKinds = prevFnParamPointerKinds
                 }
             } else if (hoistedDestructurings.isEmpty() && unwrapParenOrGroupExpr(body).let { it is Expr.Tuple && it.elems.isEmpty() }) {
                 // `|_| ()` gives the unit value: an empty lambda body. A written `Unit` there is an unused expression to Kotlin.

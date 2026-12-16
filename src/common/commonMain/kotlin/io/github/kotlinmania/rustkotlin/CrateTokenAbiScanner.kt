@@ -575,6 +575,9 @@ internal data class ExternalCrateAbiMetadata(
     val declarations: List<CrateFile> = emptyList(),
 )
 
+/** The Kotlin integers that the library's names for C's are. */
+private val C_NUMBER_TYPES: Map<String, String> = mapOf("SizeT" to "ULong", "SsizeT" to "Long", "CInt" to "Int", "CUint" to "UInt")
+
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
     wordSet(
         "Unit Any Nothing CVoid Boolean Byte UByte Short UShort Int UInt Long ULong Float Double Char String",
@@ -5770,7 +5773,7 @@ internal class ExternalKotlinSymbolWalker(
                 } else {
                     ""
                 }
-            val normalizedTy = rawTy.removePrefix("kotlin.")
+            val normalizedTy = rawTy.removePrefix("kotlin.").let { C_NUMBER_TYPES[it] ?: it }
             val isTrackedSimple =
                 normalizedTy in EXTERNAL_SIMPLE_RETURN_SCALARS ||
                     normalizedTy in setOf("ConstPtr", "MutPtr") ||

@@ -535,6 +535,8 @@ methodCallPatternRules:
   - { receiver: stringSplitRecv, match: "trim_end_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trimEnd({cb0})" }
   - { receiver: stringSplitRecv, match: "trim_matches", arity: 1, noTurbofish: true, argGuard: charPatOrClosureArg0, replace: "{derefStrRecv}.trim({cb0})" }
 
+  - { receiver: stringSplitRecv, match: "splitn", arity: 2, noTurbofish: true, replace: "{derefStrRecv}.split({arg1}, limit = {idx0})" }
+
   - receiver: stringSplitRecv
     match: "split_once"
     arity: 1

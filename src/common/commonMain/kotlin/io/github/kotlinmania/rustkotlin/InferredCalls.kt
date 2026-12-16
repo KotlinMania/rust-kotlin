@@ -108,7 +108,7 @@ internal class InferredCalls(
             place = at.declaring(block)
             action().also { place = at }
         }
-        return if (crate.leavesOut(at, block.toTokenStream())) with(crate.typesIn(at, sig, block), inside) else inside()
+        return if (crate.leavesOut(at, block.toTokenStream()) || WrittenTupleLoop.isIn(block)) with(crate.typesIn(at, sig, block), inside) else inside()
     }
 
     private fun <T> withinValue(type: SynType, value: Expr, action: () -> T): T =
@@ -128,6 +128,11 @@ internal class InferredCalls(
         val folded = super.foldLocal(local)
         val types = types ?: return folded
         val init = local.init?.takeIf { it.diverge == null }?.expr ?: return folded
+        val ascription = folded.pat as? Pat.TypeAscription
+        if (ascription != null) {
+            val type = types.typeOf(init)?.let { listed(ascription.ty, it, types) } ?: return folded
+            return folded.copy(pat = ascription.copy(ty = parseRustTypeOrNull(type) ?: return folded))
+        }
         if ((local.pat as? Pat.Ident)?.subpat != null || local.pat !is Pat.Ident || !crate.needsType(init)) return folded
         val type = types.typeOf(init) as? RustType.Named ?: return folded
         val written = crate.written(type, place.module, types) ?: return folded
@@ -143,6 +148,24 @@ internal class InferredCalls(
         )
     }
 
+    /** [written] with the arrays in it as slices that are lists in [type], or null where there are none. */
+    private fun listed(
+        written: SynType,
+        type: RustType,
+        types: TypeInference,
+    ): String? {
+        val known = types.known(type) as? RustType.Named ?: return null
+        val array = ((written as? SynType.Reference)?.elem ?: written) as? SynType.Array
+        if (array != null) {
+            if (known.name !in setOf(RustType.SLICE, RustType.MUT_SLICE) || known.arguments.size != 2) return null
+            return (if (known.name == RustType.SLICE) "&" else "&mut ") + "[${array.elem.toTokenStream()}]"
+        }
+        val parts = (written as? SynType.Tuple)?.elems?.toList() ?: return null
+        val lists = parts.zip(known.arguments).map { (part, of) -> listed(part, of, types) }
+        if (lists.all { it == null }) return null
+        return parts.zip(lists).joinToString(", ", "(", ")") { (part, list) -> list ?: part.toTokenStream().toString() }
+    }
+
     override fun foldExpr(e: Expr): Expr {
         val types = types ?: return super.foldExpr(e)
         if (e is Expr.Call) callees += e.func
@@ -153,8 +176,17 @@ internal class InferredCalls(
             is Expr.Struct -> own?.let { folded.copy(path = withArguments(named(folded.path), it) ?: return folded) } ?: folded
             is Expr.MethodCall -> arrayCall(e, folded) ?: conversion(e as Expr.MethodCall, folded) ?: withTurbofish(withShapes(e as Expr.MethodCall, folded), own)
             is Expr.Call -> defaultArray(e, folded) ?: withShapes(e as Expr.Call, folded)
+            is Expr.ForLoop -> writtenTuples(e as Expr.ForLoop, folded) ?: folded
             else -> folded
         }
+    }
+
+    private fun writtenTuples(e: Expr.ForLoop, folded: Expr.ForLoop): Expr? {
+        val loop = WrittenTupleLoop.of(e) ?: return null
+        val sequence = types!!.typeOf(loop.sequence) as? RustType.Named ?: return null
+        val element = sequence.arguments.firstOrNull()?.let(types!!::known) as? RustType.Named
+        if (sequence.name !in setOf("Vec", RustType.ARRAY, RustType.MUT_SLICE) || element?.name != RustType.TUPLE) return null
+        return loop.throughIndices(folded.body)
     }
 
     /** `[0; N]` for the `Default::default()` of an array of numbers: the name of the trait alone tells Kotlin no type. */

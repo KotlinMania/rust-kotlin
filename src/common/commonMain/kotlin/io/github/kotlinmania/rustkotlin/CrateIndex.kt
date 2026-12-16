@@ -38,8 +38,15 @@ internal class ExpandedCrate(
             compiled.mapNotNull { (path, text) ->
                 val file = recognizeRustOrNull(text)?.file?.let { expandMacroRulesOnly(it, definitions).file } ?: return@mapNotNull null
                 val segments = path.removeSuffix(".rs").split('/')
-                CrateFile(if (segments.last() in MODULE_ROOTS) segments.dropLast(1) else segments, file)
+                CrateFile(if (segments.last() in MODULE_ROOTS) segments.dropLast(1) else segments, file.copy(items = compiledItems(file.items)))
             }
+        }
+
+    /** The [items] that the profile compiles, and within each inline module the same. */
+    private fun compiledItems(items: List<Item>): List<Item> =
+        items.filterNot(::itemHasDocOnlyCfg).map { item ->
+            val inline = (item as? Item.Mod)?.content as? ModContent.Inline ?: return@map item
+            item.copy(content = inline.copy(items = compiledItems(inline.items)))
         }
 
     private companion object {

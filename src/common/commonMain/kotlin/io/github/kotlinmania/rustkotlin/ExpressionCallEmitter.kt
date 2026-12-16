@@ -1252,6 +1252,7 @@ internal class CallLoweringContext(
                 (selfNsPrefix == null || (resolvedCalleePkg != selfNsPrefix && !resolvedCalleePkg.startsWith("$selfNsPrefix.")))
         val keys =
             buildList {
+                if (isExternalCalleePkg) add("$resolvedCalleePkg.${calleeParts.last()}")
                 for (cand in listOf(callee, plainCalleeBase).distinct()) {
                     add(cand)
                     addAll(emitter.scopedAbiKeysForRenderedType(cand))
@@ -1935,6 +1936,8 @@ internal class CallLoweringContext(
                         null
                     } else {
                         calleeParamPointerKinds?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
+                            ?: (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
+                                ?.let { emitter.dependencyPointerKind(it, argIdx, rawArgs.size) }
                     }
                 val expectedParamSimpleType = calleeParamSimpleTypes?.getOrNull(argIdx)?.takeIf { it.isNotEmpty() }
                 val qselfParamNumericKind =
@@ -2022,7 +2025,8 @@ internal class CallLoweringContext(
                             renderGeneralCallArgument(argIdx, argExpr, rawCallSegs, expectedPointerKind, expectedParamSimpleType, callExpectedResultTy)
                                 .let { renderedArg ->
                                     // Rust coerces `*mut T` to a `*const T` parameter implicitly.
-                                    if (expectedPointerKind == null && expectedSimpleHead == "ConstPtr") {
+                                    val takesConstPtr = (expectedSimpleHead ?: emitter.expectedRenderedType(argExpr)?.headKotlinTypePath()) == "ConstPtr"
+                                    if (expectedPointerKind == null && takesConstPtr) {
                                         coerceMutPtrArgToConstPtr(renderedArg, emitter.inferExprRenderedType(argExpr, selfTypeName))
                                     } else {
                                         renderedArg
@@ -4196,6 +4200,22 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprPointerKind(
         (currentFunctionParamPointerKinds["$k#$arity"] ?: currentFunctionParamPointerKinds[k]?.takeIf { it.size == arity })
             ?.getOrNull(argIdx)
             ?.takeIf { it.isNotEmpty() }
+    } ?: dependencyPointerKind(pathExpr, argIdx, arity)
+}
+
+/** The kind of pointer that a function of a dependency takes at [argIdx], by the dependency's own Kotlin. */
+private fun KotlinJ2KEmitter.dependencyPointerKind(
+    callee: Expr.Path,
+    argIdx: Int,
+    arity: Int,
+): String? {
+    val names = callee.path.cleanIdentStrings()
+    if (names.size < 2 || names[names.size - 2].first().isUpperCase()) return null
+    val function = resolveKotlinImportPath(names) ?: return null
+    return when (headerContext.externalCrateFnParamSimpleTypes["$function#$arity"]?.getOrNull(argIdx)) {
+        "MutPtr" -> "MUT_PTR"
+        "ConstPtr" -> "CONST_PTR"
+        else -> null
     }
 }
 
@@ -4690,6 +4710,10 @@ private object CoreAndPlacePreCallRule : PreCalleeCallRule() {
                     )
             if (isPtrSingleElemFn) {
                 val unwrappedArg0 = emitter.unwrapParenOrGroupExpr(ctx.nonUnitArgs[0])
+                val local = (unwrappedArg0 as? Expr.Reference)?.expr?.let(emitter::extractSingleSegmentLocalKotlinName)
+                emitter.currentAddressableLocals[local]?.let { storage ->
+                    return if (leafFn == "from_mut") "$storage.asMutPtr()" else "$storage.asMutPtr().asConstPtr()"
+                }
                 val isSelfArg = unwrappedArg0 is Expr.Path && unwrappedArg0.qself == null && unwrappedArg0.path.isIdent("self")
                 val ownerName =
                     if (isSelfArg) {
@@ -6353,7 +6377,7 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveFromBytesSpec(expr: Expr.Call): Tr
             qself = funcPath.qself,
             extraAllowedPrefixes = setOf("half"),
             requirePlainQSelfArgs = true,
-        ) ?: return null
+        ) ?: segs.getOrNull(segs.size - 2)?.cleanIdent()?.takeIf { segs.size > 2 && aliasedPrimitiveKind(it) != null } ?: return null
     val primRaw = if (ownerRaw in PRIMITIVE_TYPE_NAMES) ownerRaw else rustPrimitivePathNameToKind(ownerRaw)?.let(::primitiveRawName) ?: ownerRaw
     val ktReturnType =
         when (primRaw) {

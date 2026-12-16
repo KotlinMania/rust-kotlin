@@ -388,29 +388,17 @@ private class BlockEmissionScope(
                         if (retOut != null && foreignGenerics.params.isEmpty()) {
                             recordLocalCallableReturn(cleanRaw, effectiveLocalKt, retOut.ty)
                         }
-                        val prevExtern = emitter.inExternAbiSignature
-                        emitter.inExternAbiSignature = true
-                        try {
-                            emitter.extractSigParamNumericKinds(foreign.sig, selfTypeName)?.let { (_, kinds) ->
-                                for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
-                                    blockFnParamKinds[fnKey] = if (fnKey in blockFnParamKinds) null else kinds
-                                }
+                        emitter.foreignParamNumericKinds(foreign, selfTypeName)?.let { kinds ->
+                            for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
+                                blockFnParamKinds[fnKey] = if (fnKey in blockFnParamKinds) null else kinds
                             }
-                            val ptrKinds =
-                                foreign.sig.inputs.toList().filterIsInstance<FnArg.Typed>().map { arg ->
-                                    when (val ty = unwrapSynType(arg.patType.ty)) {
-                                        is SynType.Ptr -> if (ty.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
-                                        else -> ""
-                                    }
-                                }
-                            if (ptrKinds.any { it.isNotEmpty() }) {
-                                for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
-                                    blockFnParamPointerKinds[fnKey] = ptrKinds
-                                    blockFnParamPointerKinds["$fnKey#${ptrKinds.size}"] = ptrKinds
-                                }
+                        }
+                        val ptrKinds = foreign.paramPointerKinds()
+                        if (ptrKinds.any { it.isNotEmpty() }) {
+                            for (fnKey in setOf(effectiveLocalKt, ktFn, cleanRaw)) {
+                                blockFnParamPointerKinds[fnKey] = ptrKinds
+                                blockFnParamPointerKinds["$fnKey#${ptrKinds.size}"] = ptrKinds
                             }
-                        } finally {
-                            emitter.inExternAbiSignature = prevExtern
                         }
                     }
                 }
@@ -1021,6 +1009,47 @@ private class BlockEmissionScope(
         }
         sb.append(innerIndent).append('}')
         return sb.toString() to nextIdx
+    }
+}
+
+/** The kinds of number that the C function [foreign] takes, by parameter. */
+private fun KotlinJ2KEmitter.foreignParamNumericKinds(
+    foreign: ForeignItem.Fn,
+    selfTypeName: String?,
+): List<NumericKind?>? {
+    val prevExtern = inExternAbiSignature
+    inExternAbiSignature = true
+    return try {
+        extractSigParamNumericKinds(foreign.sig, selfTypeName)?.second
+    } finally {
+        inExternAbiSignature = prevExtern
+    }
+}
+
+private fun ForeignItem.Fn.paramPointerKinds(): List<String> =
+    sig.inputs.toList().filterIsInstance<FnArg.Typed>().map { arg ->
+        when (val ty = unwrapSynType(arg.patType.ty)) {
+            is SynType.Ptr -> if (ty.mutability is PointerMutability.Mut) "MUT_PTR" else "CONST_PTR"
+            else -> ""
+        }
+    }
+
+/** Makes the parameters of the C functions that [declared] has known to the calls that follow it. */
+internal fun KotlinJ2KEmitter.registerForeignParams(
+    declared: Item.ForeignMod,
+    selfTypeName: String?,
+) {
+    for (foreign in declared.items) {
+        if (foreign !is ForeignItem.Fn || foreignItemHasDocOnlyCfg(foreign)) continue
+        val names = setOf(rustFunctionIdentToKotlin(foreign.sig.ident.toString()), foreign.sig.cleanFnName())
+        foreignParamNumericKinds(foreign, selfTypeName)?.let { kinds ->
+            currentFunctionParamNumericKinds = currentFunctionParamNumericKinds + names.associateWith { kinds }
+        }
+        val pointers = foreign.paramPointerKinds()
+        if (pointers.any { it.isNotEmpty() }) {
+            currentFunctionParamPointerKinds =
+                currentFunctionParamPointerKinds + names.associateWith { pointers } + names.associate { "$it#${pointers.size}" to pointers }
+        }
     }
 }
 
@@ -2389,6 +2418,17 @@ private fun isUnsuffixedIntOrIntIfExpr(expr: Expr): Boolean {
     }
 }
 
+/** The kind of `1 << bit`, whose type nothing beside it tells: the first operand is a literal without a suffix. */
+private fun KotlinJ2KEmitter.inferredKindOfLiteralOperation(
+    init: Expr,
+    selfTypeName: String?,
+): NumericKind? {
+    var first = unwrapExprParens(init) as? Expr.Binary ?: return null
+    while (true) first = unwrapExprParens(first.left) as? Expr.Binary ?: break
+    if (!isUnsuffixedIntOrIntIfExpr(first.left)) return null
+    return inferredRenderedType(init, selfTypeName)?.let(::resolveNumericKind)
+}
+
 internal fun KotlinJ2KEmitter.inferUntypedLocalNumericKindFromRemainingStmts(
     pat: Pat,
     initExpr: Expr,
@@ -2637,6 +2677,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val localNumKind =
         explicitLocalAnnotation?.removeSuffix("?")?.let(this::resolveNumericKind)
             ?: inferUntypedLocalNumericKindFromRemainingStmts(pat, initExpr, remainingStmts, selfTypeName)
+            ?: inferredKindOfLiteralOperation(initExpr, selfTypeName)
     val inferredMatchAssignOptionTarget =
         if (explicitLocalAnnotation == null &&
             diverge == null &&
@@ -4505,6 +4546,9 @@ private class AddressableLocalUsageScanner(
     }
 }
 
+private fun KotlinJ2KEmitter.isUsize(expr: Expr): Boolean =
+    (expressionTypes?.typeOf(expr) as? SynType.Path)?.path?.singleSegment()?.cleanIdent() == "usize"
+
 private fun KotlinJ2KEmitter.addressableLocalSourceType(local: Stmt.Local): SynType? =
     (local.pat as? Pat.TypeAscription)?.ty ?: local.init?.expr?.let(::sourceInitializerType)
 
@@ -4609,7 +4653,7 @@ private object AddressableLocalLowering : LocalBindingLowering() {
             val inferredNumericCodec =
                 if (rawAddressTaken) {
                     when {
-                        (usage.usizePtrTaken || usage.scalarPtrCodecHint == "U64") && fallbackRendered == "Int" ->
+                        (usage.usizePtrTaken || usage.scalarPtrCodecHint == "U64" || emitter.isUsize(init)) && fallbackRendered == "Int" ->
                             "PrimitiveLayouts.USIZE${emitter.activeCfgProfile.pointerWidth}"
                         usage.scalarPtrCodecHint == "I64" && fallbackRendered == "Int" ->
                             "PrimitiveLayouts.ISIZE${emitter.activeCfgProfile.pointerWidth}"
