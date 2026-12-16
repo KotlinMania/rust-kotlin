@@ -852,6 +852,15 @@ internal open class CrateTokenScanSink(
         symbolSubpackages.getOrPut(ktIdent) { linkedSetOf() } += subpkg
     }
 
+    /**
+     * Records the default type arguments of the type [ktIdent] declares. One that has none is recorded under its own
+     * module too, so it is not given the defaults of a type of the same name in another module.
+     */
+    fun recordOwnerDefaultTypeArgs(ktIdent: String, subpkg: String, defaults: List<String?>) {
+        if (subpkg.isNotEmpty()) ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktIdent", defaults)
+        if (defaults.any { it != null }) ownerDefaultTypeArgs.putIfMissing(ktIdent, defaults)
+    }
+
     fun registerFnConstParams(
         subpkg: String,
         key: String,
@@ -1955,7 +1964,8 @@ private class CrateAbiSessionScanner(
         val crateMacros = collectCrateMacroDefinitions(crateMacroSrcs, crateExportedMacroSources)
         val expandedFilesForFns = mutableListOf<Triple<String, File, Set<Item.Mod>>>()
         for ((relFile, text) in normalizedSources) {
-            if ("trait" !in text && "struct" !in text && "enum" !in text && "impl" !in text && "fn " !in text && !(anyMacroDefinesItem && "!" in text)) continue
+            val declaresAnItem = listOf("trait", "struct", "enum", "impl", "fn ", "type ").any { it in text }
+            if (!declaresAnItem && !(anyMacroDefinesItem && "!" in text)) continue
             val recognized = recognizeRustOrNull(text) ?: continue
             val expandedFile = expandFileMacroRules(recognized.file, crateMacros).file
             val (subpkg, _) = computeSubpkgAndRecordAncestors(relFile, sharedInlineRelFiles)
@@ -4239,6 +4249,13 @@ private class CrateAbiSessionScanner(
             items.forEach(::visitItem)
         }
 
+        /** Kotlin's `typealias` has no default arguments, so each use writes them out. */
+        private fun recordAliasDefaultTypeArgs(aliasKt: String, generics: Generics) {
+            val typeParams = generics.params.toList().filterIsInstance<GenericParam.TypeParam>()
+            val defaults = typeParams.map { param -> param.default?.type?.let { renderScannerConstOrStaticTypeQuick(it, rawAbiMode) } }
+            recordOwnerDefaultTypeArgs(aliasKt, currentSubpkg, defaults)
+        }
+
         override fun visitItem(i: Item) {
             if (itemHasDocOnlyCfg(i)) return
             if (collectingNamesOnly) {
@@ -4318,6 +4335,7 @@ private class CrateAbiSessionScanner(
                                     .takeIf { i.vis !is Visibility.Inherited }
                             is Item.ItemType -> {
                                 val aliasKt = KotlinNamingPolicy.Default.toTypeIdentifier(i.ident.toString(), allowRawAbi = rawAbiMode)
+                                recordAliasDefaultTypeArgs(aliasKt, i.generics)
                                 val targetOwnerKt = extractUnwrappedNominalOwnerName(i.ty)
                                 if (targetOwnerKt != null && targetOwnerKt != aliasKt) {
                                     typeAliasTargetOwners.putIfMissing(aliasKt, targetOwnerKt)

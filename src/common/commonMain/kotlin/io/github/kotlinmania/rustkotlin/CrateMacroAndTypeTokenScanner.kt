@@ -970,12 +970,7 @@ internal class ModuleTokenTreeScanner(
             val headerParams = cursor.extractHeaderGenericTypeParams(afterIdent, rawAbiMode)
             val genTypeParams = headerParams.paramNames
             val afterGenericsIdx = headerParams.nextIdx
-            if (headerParams.defaultTypeArgs.any { it != null }) {
-                sink.ownerDefaultTypeArgs.putIfMissing(ktType, headerParams.defaultTypeArgs)
-                if (subpkg.isNotEmpty()) {
-                    sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktType", headerParams.defaultTypeArgs)
-                }
-            }
+            sink.recordOwnerDefaultTypeArgs(ktType, subpkg, headerParams.defaultTypeArgs)
             val hasAnyGenerics = afterGenericsIdx > afterIdent
             val bodyGroup = cursor.findStructOrUnionBodyGroup(afterGenericsIdx)
             if (isPublic && !hasAnyGenerics) {
@@ -1823,12 +1818,7 @@ internal class RustItemHeaderTokenScanner(
         val out = sink.enumVariantTypeArity
         val unitEnumVariants = sink.unitEnumVariants
         val headerParams = extractHeaderGenericTypeParams(afterIdentIdx, rawAbiMode)
-        if (headerParams.defaultTypeArgs.any { it != null }) {
-            sink.ownerDefaultTypeArgs.putIfMissing(ktEnum, headerParams.defaultTypeArgs)
-            if (subpkg.isNotEmpty()) {
-                sink.ownerDefaultTypeArgs.putIfMissing("$subpkg.$ktEnum", headerParams.defaultTypeArgs)
-            }
-        }
+        sink.recordOwnerDefaultTypeArgs(ktEnum, subpkg, headerParams.defaultTypeArgs)
         val braceIdx = findEnumBodyBraceIndex(headerParams.nextIdx) ?: return
         val braceGrp = groupAt(braceIdx, Delimiter.Brace) ?: return
         val headerSlice = if (braceIdx > afterIdentIdx) trees.subList(afterIdentIdx, braceIdx) else emptyList()
