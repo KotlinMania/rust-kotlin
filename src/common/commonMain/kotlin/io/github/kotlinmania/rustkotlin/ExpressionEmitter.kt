@@ -126,7 +126,7 @@ private fun KotlinJ2KEmitter.renderRepeatCollectionExpr(
         return elemText
     }
     val tmp = "repeatElem${closureLabelCounter++}"
-    return "run { val $tmp = $elemText; $ctorName($lenText) { $tmp } }"
+    return "run { val $tmp = $elemText; $ctorName($lenText) { ${copyRepeatedValue(repExpr, tmp)} } }"
 }
 
 private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
@@ -264,7 +264,13 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
 private val NON_SEALED_VARIANT_OWNER_BUILTINS: Set<String> =
     setOf("UByte", "UShort", "UInt", "ULong", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "Boolean", "String", "Unit")
 
-internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeName: String?): String =
+internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeName: String?): String {
+    val copied = currentCopiedRead?.takeIf { it.source === expr } ?: return renderExprForm(expr, indent, selfTypeName)
+    currentCopiedRead = null
+    return copyReadValue(expr, renderExprForm(expr, indent, selfTypeName), copied.isWritten, selfTypeName)
+}
+
+private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfTypeName: String?): String =
     when (expr) {
         is Expr.Lit -> renderLit(expr.lit)
         is Expr.Path -> renderExprPath(expr, selfTypeName)
@@ -1345,6 +1351,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
             structFieldArray(expr, fv.member, selfTypeName)?.let { recordSliceConversion(fv.expr, it) }
             val prevFieldParseTarget = currentExpectedParseTargetType
             currentExpectedParseTargetType = renderedFieldTy
+            currentCopiedRead = CopiedRead(fv.expr, isWritten = false)
             var valText =
                 try {
                     if (renderedFieldTy != null && renderedFieldTy in PRIMITIVE_ARRAY_TYPES) {
@@ -1356,6 +1363,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                     }
                 } finally {
                     currentExpectedParseTargetType = prevFieldParseTarget
+                    currentCopiedRead = null
                 }
             if (valText == "ArrayDeque()" && fieldSynTy != null && renderedFieldTy != null) {
                 val parsedFieldTy = renderedFieldTy.asKotlinRenderedType()

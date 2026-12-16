@@ -2477,12 +2477,15 @@ internal fun KotlinJ2KEmitter.runtimeConstTypeArgument(arg: GenericArgument.Type
     if (segments.size != 1 || segments[0].arguments !is PathArguments.None) return null
     val raw = segments[0].ident.toString().removePrefix("r#")
     val typeName = rustTypeIdentToKotlin(raw)
-    if (typeName in activeTypeParamNames || typeName in inspector.declaredTypeNames) return null
+    if (typeName in activeTypeParamNames) return null
+    // `BLOCK_LEN` and `BlockLen` have one Kotlin type name: a constant of the Rust name is the constant.
+    if (typeName in inspector.declaredTypeNames && raw !in inspector.declaredConstNames) return null
     if (raw in activeConstParamNames || rustValueIdentToKotlin(raw) in activeConstParamNames) {
         return rustValueIdentToKotlin(raw)
     }
     scopeBuilder.resolveLocalKotlinName(raw)?.let { return it }
     inspector.declaredConstNames[raw]?.let { return it }
+    if (CrateFnAstRegistry.declaresType(headerContext.crateFnAstRegistryKey, raw)) return null
     if (raw.length >= 2 && isScreamingSnakeIdent(raw)) {
         val constKt = rustConstIdentToKotlin(raw)
         if (constKt !in inspector.declaredTypeNames &&

@@ -2146,6 +2146,7 @@ internal class CallLoweringContext(
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
         emitter.recordSliceConversion(argExpr, paramSynTy, selfTypeName)
         emitter.renderBoundCFunctionArgument(expr.func, paramSynTy, unwrappedArg)?.let { return it }
+        emitter.renderCallbackForOtherFile(expr.func, paramSynTy, unwrappedArg, indent, selfTypeName)?.let { return it }
         if (unwrappedArg is Expr.Path && unwrappedArg.qself == null && unwrappedArg.path.segments.size >= 2) {
             val pathSegs = unwrappedArg.path.segments.toList()
             val ownerRaw = pathSegs[pathSegs.size - 2].cleanIdent()
@@ -7013,5 +7014,26 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
             else -> renderedArg
         }
     }
-    return renderedArg
+    return coercePrimitiveArrayToList(trimmed, cleanArgTy, cleanTarget) ?: renderedArg
 }
+
+/** A primitive array where a list of its elements is expected: the list that shows the array, or one to write in. */
+private fun KotlinJ2KEmitter.coercePrimitiveArrayToList(
+    renderedArg: String,
+    arrayType: String?,
+    targetType: String?,
+): String? {
+    if (arrayType == null || arrayType == "UByteArray" || arrayType !in PRIMITIVE_ARRAY_TYPES) return null
+    val element = PrimitiveArrayTypeCatalog.elemType(arrayType, "Float")
+    if (LIST_VIEW_SUFFIXES.any(renderedArg::endsWith) || LIST_FACTORIES.any(renderedArg::startsWith)) return null
+    val target = targetType?.asKotlinRenderedType() ?: return null
+    if (target.singleTypeArg?.trim()?.let(::aliasedElementType) != element) return null
+    return when (target.simpleName) {
+        "List", "Iterable", "Collection" -> "$renderedArg.asList()"
+        "MutableList" -> "$renderedArg.toMutableList()"
+        else -> null
+    }
+}
+
+private val LIST_VIEW_SUFFIXES = listOf(".asList()", ".toList()", ".toMutableList()", ".intoRemainder()")
+private val LIST_FACTORIES = listOf("List(", "listOf(", "MutableList(", "mutableListOf(", "run ")

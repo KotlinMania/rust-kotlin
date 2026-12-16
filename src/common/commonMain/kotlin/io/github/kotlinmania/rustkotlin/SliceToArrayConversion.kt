@@ -211,7 +211,13 @@ internal fun KotlinJ2KEmitter.sliceConversionTarget(type: SynType, selfTypeName:
 }
 
 /** The array [type] is or borrows, through the aliases this file declares. */
-private fun KotlinJ2KEmitter.declaredArray(type: SynType, depth: Int = 0): SynType.Array? =
+
+/** The array type [type] is, under any alias of this file. Null for a reference to an array. */
+internal fun KotlinJ2KEmitter.declaredValueArray(type: SynType): SynType.Array? =
+    if (unwrapSynType(type) is SynType.Reference) null else declaredArray(type)
+
+/** The array type [type] is or refers to, under any alias of this file. */
+internal fun KotlinJ2KEmitter.declaredArray(type: SynType, depth: Int = 0): SynType.Array? =
     when (val core = unwrapSynType(type)) {
         is SynType.Reference -> declaredArray(core.elem, depth + 1)
         is SynType.Array -> core

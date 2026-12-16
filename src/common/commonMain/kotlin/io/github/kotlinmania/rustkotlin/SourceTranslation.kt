@@ -270,6 +270,11 @@ internal class KotlinJ2KEmitter(
     internal var currentSourceParameterTypes: Map<String, SynType> = emptyMap()
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
+    internal var currentArrayPointerLocals: Map<String, ArrayPointee> = emptyMap()
+    internal var currentCopiedRead: CopiedRead? = null
+
+    /** The statement that stores each local part of an array in the array again, by the Kotlin name of the local. */
+    internal var currentArrayPartWriteBacks: Map<String, String> = emptyMap()
     internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
     internal var currentBlockUsesStackFrame: Boolean = false
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
@@ -1859,13 +1864,31 @@ private class BlanketImplAndOwnerMatcher(
         }
 }
 
+private fun Item.initializedName(): String? =
+    when (this) {
+        is Item.Const -> ident.cleanIdent()
+        is Item.Static -> ident.cleanIdent()
+        else -> null
+    }
+
+private fun Item.initializer(): Expr? =
+    when (this) {
+        is Item.Const -> expr
+        is Item.Static -> expr
+        else -> null
+    }
+
+/**
+ * [items] with the constants and statics in the order their initializers need: Rust lets one name another that is
+ * declared after it, where a Kotlin property would be read before it is set.
+ */
 internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
     val constIndices = mutableListOf<Int>()
-    val constItems = mutableListOf<Item.Const>()
+    val constItems = mutableListOf<Item>()
     val indexByRawName = linkedMapOf<String, Int>()
     for ((idx, item) in items.withIndex()) {
-        if (item is Item.Const) {
-            val raw = item.ident.cleanIdent()
+        val raw = item.initializedName()
+        if (raw != null) {
             if (raw != "_" && raw !in indexByRawName) {
                 val cIdx = constItems.size
                 constIndices += idx
@@ -1907,11 +1930,11 @@ internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
                     super.visitPath(p)
                 }
             }
-        collector.visitExpr(cItem.expr)
+        cItem.initializer()?.let(collector::visitExpr)
     }
 
     val state = IntArray(constItems.size)
-    val orderedConsts = ArrayList<Item.Const>(constItems.size)
+    val orderedConsts = ArrayList<Item>(constItems.size)
     fun dfs(u: Int) {
         state[u] = 1
         for (v in deps[u]) {

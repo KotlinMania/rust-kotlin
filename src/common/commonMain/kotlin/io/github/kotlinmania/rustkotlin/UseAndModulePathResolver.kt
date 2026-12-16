@@ -299,6 +299,37 @@ internal fun KotlinJ2KEmitter.resolveGlobImportedSubpackage(rawName: String, ktN
         .firstOrNull { it in declaring }
 }
 
+/**
+ * The path from the crate's root of the module [rawModule] that a glob import of this file brings in, as `use super::*`
+ * does for every module its parent declares. Null when no glob names a module of the crate with such a child.
+ */
+internal fun KotlinJ2KEmitter.resolveGlobImportedModule(rawModule: String): List<String>? {
+    val rawNames = headerContext.crateSubpackageRawLeafNames
+    if (rawModule !in rawNames.values) return null
+    val childName = rustModuleIdentToKotlin(rawModule)
+    val current = currentSubpackageString().split('.').filter(String::isNotEmpty)
+    val leaves = mutableListOf<UseLeaf>()
+    inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
+    return leaves
+        .asSequence()
+        .filter { it.segments.size > 1 && it.segments.last() == "*" }
+        .mapNotNull { leaf ->
+            val segments = leaf.segments.dropLast(1).map { it.removePrefix("r#") }
+            val supers = segments.count { it == "super" }
+            val base =
+                when {
+                    segments.first() == "crate" -> emptyList()
+                    supers > current.size -> return@mapNotNull null
+                    else -> current.dropLast(supers)
+                }
+            base + segments.dropWhile { it in setOf("crate", "self", "super") }.map(::rustModuleIdentToKotlin)
+        }.firstOrNull { module -> rawNames[(module + childName).joinToString(".")] == rawModule }
+        ?.let { module ->
+            val modules = module + childName
+            listOf("crate") + modules.indices.map { rawNames[modules.take(it + 1).joinToString(".")] ?: modules[it] }
+        }
+}
+
 internal fun KotlinJ2KEmitter.resolveBestSubpackageAmong(candidates: List<String>): String? {
     if (candidates.isEmpty()) return null
     val cur = currentSubpackageString()
@@ -1344,6 +1375,7 @@ private class CrossModulePathTargetResolver(
         val navDecision = evaluateSelfOrRelativeNavBranch(rawSegStrings, firstRaw, nsPrefix, inTypePosition)
         if (navDecision is BranchDecision.Done) return navDecision.target
         if (firstRaw.firstOrNull()?.isLowerCase() == true) {
+            emitter.resolveGlobImportedModule(firstRaw)?.let { return resolve(it + rawSegStrings.drop(1), inTypePosition) }
             return resolveLowercaseExternalCrateTarget(rawSegStrings, firstRaw, inTypePosition)
         }
         return null

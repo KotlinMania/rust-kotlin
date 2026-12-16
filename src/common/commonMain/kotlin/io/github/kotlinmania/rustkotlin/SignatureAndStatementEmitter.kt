@@ -7240,7 +7240,10 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                         currentTypedLocals[ktName]?.let { currentTypedLocals = currentTypedLocals + (shadowKt to it) }
                         if (ktName in currentNullableLocals) currentNullableLocals = currentNullableLocals + shadowKt
                     }
-                    shadows += "${innerIndent}var $shadowKt = $ktName"
+                    val value = if (isWrittenArrayParameter(arg)) arrayParameterCopy(currentTypedLocals[ktName], ktName) else ktName
+                    shadows += "${innerIndent}var $shadowKt = $value"
+                } else if (isWrittenArrayParameter(arg)) {
+                    shadows += writtenArrayParameterShadow(arg, rawParam, innerIndent)
                 } else if (unwrapSynType(arg.patType.ty) is SynType.Array) {
                     val ktName = scopeBuilder.resolveLocalKotlinName(rawParam) ?: rustValueIdentToKotlin(rawParam)
                     val curTy = currentTypedLocals[ktName]?.trim()

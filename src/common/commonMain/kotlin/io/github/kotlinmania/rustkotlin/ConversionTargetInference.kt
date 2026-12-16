@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Stmt
 
 /*
@@ -43,6 +44,34 @@ internal fun KotlinJ2KEmitter.initializerHasTargetTypedConversion(expr: Expr): B
                 else -> return false
             }
     }
+}
+
+/**
+ * Whether [expr] is an associated function called without arguments, as `Elem::zero()` is: the type arguments of what
+ * it makes are read from the use of the value.
+ */
+internal fun KotlinJ2KEmitter.isGenericFactoryCall(expr: Expr): Boolean {
+    val call = unwrapParenOrGroupExpr(expr) as? Expr.Call ?: return false
+    val function = unwrapParenOrGroupExpr(call.func) as? Expr.Path ?: return false
+    if (!call.args.isEmpty() || function.qself != null || function.path.segments.size < 2) return false
+    return function.path.segments
+        .toList()
+        .all { it.arguments is PathArguments.None }
+}
+
+/** [target] as the declared type of a local made by a call that [isGenericFactoryCall], where [target] is that type. */
+internal fun KotlinJ2KEmitter.genericFactoryTarget(initializer: Expr, target: String?): String? {
+    val parsed = target?.trim()?.asKotlinRenderedType()?.takeIf { it.typeArgs.isNotEmpty() && !it.isNullable } ?: return null
+    if (!isGenericFactoryCall(initializer)) return null
+    val path = ((unwrapParenOrGroupExpr(initializer) as Expr.Call).func.let(::unwrapParenOrGroupExpr) as Expr.Path).path
+    val owner =
+        rustTypeIdentToKotlin(
+            path.segments
+                .toList()
+                .let { it[it.size - 2] }
+                .cleanIdent(),
+        )
+    return target.trim().takeIf { owner == parsed.simpleName && owner !in setOf("Vec", "BTreeMap", "HashMap") }
 }
 
 /**
@@ -106,7 +135,7 @@ internal fun KotlinJ2KEmitter.inferConversionLocalTargetFromTail(
     val init = localStmt.init ?: return null
     if (localStmt.pat is Pat.TypeAscription) return null
     val binding = (unwrapTransparentPat(localStmt.pat) as? Pat.Ident)?.takeIf { it.subpat == null } ?: return null
-    if (!initializerHasTargetTypedConversion(init.expr)) return null
+    if (!initializerHasTargetTypedConversion(init.expr) && !isGenericFactoryCall(init.expr)) return null
     val localRaw = binding.ident.cleanIdent()
     if (between.any { it is Stmt.Local && patBindsRawIdent(it.pat, localRaw) }) return null
     val tailExpr = unwrapParenOrGroupExpr((tailStmt as? Stmt.ExprStmt)?.expr ?: return null)

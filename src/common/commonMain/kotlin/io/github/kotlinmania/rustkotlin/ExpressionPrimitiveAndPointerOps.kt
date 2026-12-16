@@ -642,6 +642,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     selfTypeName: String?,
 ): Triple<String, String, String>? {
     if (headerContext.rawAbiMode) return null
+    tryExtractArrayPointerArg(argExpr, argIndex, indent, selfTypeName)?.let { return it }
     tryExtractWholeArrayWriteback(argExpr, argIndex, expectMutableList, indent, selfTypeName)?.let { return it }
     val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
     if (refExpr.mutability == null) return null

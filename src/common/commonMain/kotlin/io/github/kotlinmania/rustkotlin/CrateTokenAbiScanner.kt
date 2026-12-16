@@ -164,6 +164,12 @@ internal data class CrateFnAstSnapshot(
     /** Each struct of the crate that one Kotlin name, scoped or simple, picks out. */
     val structItemsByKtName: Map<String, Item.Struct> = emptyMap(),
     val arrayTypes: CrateArrayTypes? = null,
+    /** Each type alias of the crate that one Kotlin name, scoped or simple, picks out. */
+    val typeAliasesByKtName: Map<String, Item.ItemType> = emptyMap(),
+    /** The Rust names of the crate's structs, enums, unions and type aliases. */
+    val typeNames: Set<String> = emptySet(),
+    /** Each function of the crate's modules that one Rust name, scoped by its Kotlin subpackage or simple, picks out. */
+    val moduleFnsByName: Map<String, Item.Fn> = emptyMap(),
 )
 
 internal object CrateFnAstRegistry {
@@ -185,7 +191,9 @@ internal object CrateFnAstRegistry {
             snapshot.methodResultErrorPaths.isNotEmpty() ||
             snapshot.standaloneStaticTraitMethods.isNotEmpty() ||
             snapshot.inherentStaticMethods.isNotEmpty() ||
-            snapshot.structItemsByKtName.isNotEmpty()
+            snapshot.structItemsByKtName.isNotEmpty() ||
+            snapshot.typeNames.isNotEmpty() ||
+            snapshot.moduleFnsByName.isNotEmpty()
         ) {
             registry.put(key, snapshot)
         }
@@ -196,6 +204,36 @@ internal object CrateFnAstRegistry {
         rawName: String,
     ): Item.Fn? =
         if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    /** A function declared in a module of the crate, by the Rust name [rawName] or the same after its subpackage. */
+    fun lookupModuleFn(
+        key: String?,
+        rawName: String,
+    ): Item.Fn? =
+        if (key == null) null else registry[key]?.moduleFnsByName?.get(rawName)
+
+    fun lookupTypeAlias(
+        key: String?,
+        ktName: String,
+    ): Item.ItemType? =
+        if (key == null) null else registry[key]?.typeAliasesByKtName?.get(ktName)
+
+    /** The subpackage of the module that declares [alias]. */
+    fun lookupTypeAliasSubpackage(
+        key: String?,
+        alias: Item.ItemType,
+    ): String? =
+        (if (key == null) null else registry[key])
+            ?.typeAliasesByKtName
+            ?.entries
+            ?.firstOrNull { it.value === alias && '.' in it.key }
+            ?.key
+            ?.substringBeforeLast('.')
+
+    fun declaresType(
+        key: String?,
+        rawName: String,
+    ): Boolean = key != null && registry[key]?.typeNames?.contains(rawName) == true
 
     fun lookupArrayTypes(key: String?): CrateArrayTypes? = if (key == null) null else registry[key]?.arrayTypes
 
@@ -998,6 +1036,9 @@ private class CrateAbiSessionScanner(
         linkedMapOf<Pair<String, String>, MutableList<Pair<SynType, Triple<Signature, Block, Generics>>>>()
     private val crateStructGenericsCandidates = linkedMapOf<String, MutableList<Generics>>()
     private val crateStructItemCandidates = linkedMapOf<String, MutableList<Item.Struct>>()
+    private val crateTypeAliasCandidates = linkedMapOf<String, MutableList<Item.ItemType>>()
+    private val crateModuleFnCandidates = linkedMapOf<String, MutableList<Item.Fn>>()
+    private val crateTypeNames = linkedSetOf<String>()
     private val crateStructFieldSynTypesCandidates = linkedMapOf<Pair<String, String>, MutableList<SynType>>()
     private val crateWritableByteSliceExtMethodSubpkgs = linkedMapOf<String, String>()
     private val crateTraitImplAstsByOwnerKt = linkedMapOf<String, MutableList<Item.Impl>>()
@@ -1084,8 +1125,10 @@ private class CrateAbiSessionScanner(
         val projectedTypeAliases = projectedTypeAliasCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val pureBlanketTraitConsts = crateBlanketTraitConsts.filter { (_, spec) -> spec.traitKt !in nonBlanketTraitImplNames }
         val uniqueStructItems = crateStructItemCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
+        val uniqueTypeAliases = crateTypeAliasCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
+        val uniqueModuleFns = crateModuleFnCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap()
         val fnAstRegistryKey =
-            if (uniqueStructItems.isNotEmpty() ||
+            if (uniqueStructItems.isNotEmpty() || crateTypeNames.isNotEmpty() || uniqueModuleFns.isNotEmpty() ||
                 uniqueTopFns.isNotEmpty() ||
                 uniqueImplMethods.isNotEmpty() ||
                 pureBlanketTraitConsts.isNotEmpty() ||
@@ -1098,6 +1141,9 @@ private class CrateAbiSessionScanner(
                 val fnKeyNames =
                     (
                         uniqueStructItems.map { (name, item) -> "struct:$name:${item.toTokenStream()}" } +
+                            uniqueTypeAliases.map { (name, item) -> "alias:$name:${item.ty.toTokenStream()}" } +
+                            uniqueModuleFns.map { (name, item) -> "module:$name:${item.sig.toTokenStream()}" } +
+                            crateTypeNames.map { "type:$it" } +
                             uniqueTopFns.keys +
                             uniqueImplMethods.keys.map { "${it.first}.${it.second}" } +
                             pureBlanketTraitConsts.map { "${it.first}:${it.second.helperFnName}" } +
@@ -1137,6 +1183,9 @@ private class CrateAbiSessionScanner(
                         crateWritableByteSliceExtMethodSubpkgs.toMap(),
                         structItemsByKtName = uniqueStructItems,
                         arrayTypes = CrateArrayTypes(normalizedSources),
+                        typeAliasesByKtName = uniqueTypeAliases,
+                        typeNames = crateTypeNames.toSet(),
+                        moduleFnsByName = uniqueModuleFns,
                     ),
                 )
                 key
@@ -2379,6 +2428,7 @@ private class CrateAbiSessionScanner(
                         val isPub = vis is Visibility.Public || vis is Visibility.Restricted
                         val meta = NominalOwnerMeta(fileIdx, curSubpkg, ktName, generics, isPub)
                         val scopedKey = if (curSubpkg.isEmpty()) ktName else "$curSubpkg.$ktName"
+                        crateTypeNames += rawIdent.removePrefix("r#")
                         val previousOwner = ownersByScopedKey.put(scopedKey, meta)
                         if (previousOwner != null) {
                             concreteScalarTransparentLayoutOwners.remove(scopedKey)
@@ -3550,15 +3600,20 @@ private class CrateAbiSessionScanner(
                 if (itemHasDocOnlyCfg(item)) continue
                 when (item) {
                     is Item.ItemType -> {
-                        val spec = item.projectedTypeAliasSpec() ?: continue
                         val name = KotlinNamingPolicy.Default.toTypeIdentifier(item.ident.toString(), allowRawAbi = rawAbiMode)
                         val scopedName = if (curSubpkg.isEmpty()) name else "$curSubpkg.$name"
+                        crateTypeNames += item.ident.cleanIdent()
+                        for (key in setOf(name, scopedName)) crateTypeAliasCandidates.getOrPut(key) { mutableListOf() }.add(item)
+                        val spec = item.projectedTypeAliasSpec() ?: continue
                         projectedTypeAliasCandidates.getOrPut(scopedName) { mutableListOf() }.add(spec)
                     }
                     is Item.Fn -> {
                         val rawIdent = item.sig.ident.toString()
                         val cleanRaw = rawIdent.removePrefix("r#")
                         val ktFn = rustFunctionIdentToKotlin(rawIdent)
+                        for (key in setOf(cleanRaw, if (curSubpkg.isEmpty()) cleanRaw else "$curSubpkg.$cleanRaw")) {
+                            crateModuleFnCandidates.getOrPut(key) { mutableListOf() }.add(item)
+                        }
                         if (!itemHasDocOnlyCfg(item) &&
                             (
                                 item.sig.generics.params

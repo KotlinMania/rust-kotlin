@@ -591,6 +591,8 @@ private class BlockEmissionScope(
     ) {
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
+        val prevArrayPointerLocals = emitter.currentArrayPointerLocals
+        val prevArrayPartWriteBacks = emitter.currentArrayPartWriteBacks
         val prevStackMutRefLocals = emitter.currentStackMutRefLocals
         val prevBlockUsesStackFrame = emitter.currentBlockUsesStackFrame
         val prevTypedLocals = emitter.currentTypedLocals
@@ -670,6 +672,8 @@ private class BlockEmissionScope(
             emitter.currentExpectedParseTargetType = blockEntryExpectedParseTarget
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
+            emitter.currentArrayPointerLocals = prevArrayPointerLocals
+            emitter.currentArrayPartWriteBacks = prevArrayPartWriteBacks
             emitter.currentStackMutRefLocals = prevStackMutRefLocals
             emitter.currentBlockUsesStackFrame = prevBlockUsesStackFrame
             emitter.currentTypedLocals = prevTypedLocals
@@ -740,6 +744,7 @@ private class BlockEmissionScope(
                 } else {
                     null
                 }
+            val partWriteBacks = emitter.arrayPartWriteBacks(stmt)
             val rendered =
                 try {
                     if (isValueTailExpr) {
@@ -781,7 +786,7 @@ private class BlockEmissionScope(
                 ) {
                     lines += ""
                 }
-                lines += rendered
+                lines += linesWithWriteBacks(rendered, partWriteBacks, isValueTailExpr, innerIndent)
             }
             idx++
         }
@@ -2561,6 +2566,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     }
     val diverge = init.diverge
     val initExpr = init.expr
+    val localTarget = currentExpectedParseTargetType
     LocalBindingLowering.tryLowerSpecialStorage(this, local, indent, selfTypeName, remainingStmts)?.let { return it }
     val explicitLocalAnnotation = extractLocalTypeAnnotation(pat, selfTypeName)
     val unwrappedInitExpr = unwrapParenOrGroupExpr(initExpr)
@@ -2860,7 +2866,11 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    val preBindInitType = forcedRangeStructType ?: if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
+    if (diverge == null) rhs = copyReadValue(initExpr, rhs, isMutablePattern(pat), selfTypeName)
+    val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName)
+    val arrayPart = if (diverge == null) mutableArrayPart(initExpr, extractRawParamIdent(pat), indent, selfTypeName) else null
+    if (arrayPart != null) rhs = arrayPart.value
+    val preBindInitType = arrayPart?.type ?: forcedRangeStructType ?: if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val preBindTupleElemSynTypes =
         if (diverge == null && unwrapTransparentPat(pat) is Pat.Tuple) {
             (unwrapParenOrGroupExpr(initExpr) as? Expr.Tuple)
@@ -2872,7 +2882,10 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             emptyList()
         }
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
-    var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget
+    recordArrayPointerLocal(patText, arrayPointee)
+    currentArrayPartWriteBacks = currentArrayPartWriteBacks - patText
+    arrayPart?.writeBack(patText)?.let { currentArrayPartWriteBacks = currentArrayPartWriteBacks + (patText to it) }
+    var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget ?: genericFactoryTarget(initExpr, localTarget)
     if (typeAnnotation == null &&
         localNumKind != null &&
         !patText.startsWith("(") &&

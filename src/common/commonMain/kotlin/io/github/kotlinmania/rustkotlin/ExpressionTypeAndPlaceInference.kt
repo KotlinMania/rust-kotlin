@@ -1144,7 +1144,7 @@ private class ExprTypeInferenceEngine(
         val baseTy =
             (emitter.rustManuallyDropPayload(baseCarrier) ?: baseCarrier)
                 .removeSuffix("?")
-                .trim()
+                .let(emitter::expandAliasedType)
         val rawOwnerKt = baseTy.simpleKotlinTypeName()
         if (rawOwnerKt.isEmpty()) return null
         val aliasedOwnerKt = inspector.typeAliasTargets[rawOwnerKt]?.let { emitter.renderType(it, null).simpleKotlinTypeName() }
@@ -4829,7 +4829,7 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
             ?.sig
             ?.typedParamSynTypeAt(argIdx)
             ?.let { return it }
-        return null
+        return moduleFnParameterType(rawCalleeIdent, argIdx)
     }
     val penultRaw = segs[segs.size - 2].cleanIdent()
     val ownerKt =
@@ -4855,6 +4855,30 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         .lookupTopFn(headerContext.crateFnAstRegistryKey, segs.last().cleanIdent())
         ?.sig
         ?.typedParamSynTypeAt(argIdx)
+        ?: moduleFnParameterType(segs.last().cleanIdent(), argIdx)
+}
+
+/**
+ * The type of parameter [argIdx] of the function this file imports as [rawName], where that is a slice, an array or a
+ * callback: the argument has to be given that form. Null where the crate has more than one function of the name and
+ * the import does not tell them apart.
+ */
+private fun KotlinJ2KEmitter.moduleFnParameterType(rawName: String, argIdx: Int): SynType? {
+    val key = headerContext.crateFnAstRegistryKey
+    val namespace = currentNamespacePrefix()
+    val subpackage =
+        scopeBuilder
+            .resolveModuleBinding(rawName)
+            ?.importedPath
+            ?.substringBeforeLast('.', "")
+            ?.takeIf { namespace != null && it.startsWith("$namespace.") }
+            ?.removePrefix("$namespace.")
+    val function =
+        subpackage?.let { CrateFnAstRegistry.lookupModuleFn(key, "$it.$rawName") }
+            ?: CrateFnAstRegistry.lookupModuleFn(key, rawName)
+    val type = function?.sig?.typedParamSynTypeAt(argIdx) ?: return null
+    val form = unwrapSynType((unwrapSynType(type) as? SynType.Reference)?.elem ?: type)
+    return type.takeIf { form is SynType.Slice || form is SynType.Array || form is SynType.FnPtr }
 }
 
 internal fun KotlinJ2KEmitter.resolveCalleeExprReturnSynType(
@@ -5693,7 +5717,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
             } else {
                 null
             }
-        if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(expectedElem) == cleanCurTy) {
+        if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(aliasedElementType(expectedElem)) == cleanCurTy) {
             if (expectedHead == "MutableList" && isMutableBorrow(sourceExpr)) {
                 renderLiveArrayView(renderedExpr, cleanCurTy)?.let { return it }
             }

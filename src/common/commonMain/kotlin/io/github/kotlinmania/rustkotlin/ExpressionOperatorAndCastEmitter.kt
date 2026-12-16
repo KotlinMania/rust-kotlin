@@ -1658,6 +1658,15 @@ internal fun KotlinJ2KEmitter.renderExprCast(expr: Expr.Cast, indent: String, se
 }
 
 internal fun KotlinJ2KEmitter.renderExprAssign(expr: Expr.Assign, indent: String, selfTypeName: String?): String {
+    currentCopiedRead = CopiedRead(expr.right, isWritten = true)
+    return try {
+        renderAssignment(expr, indent, selfTypeName)
+    } finally {
+        currentCopiedRead = null
+    }
+}
+
+private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String, selfTypeName: String?): String {
     val leftExpr = expr.left
     if (leftExpr is Expr.Infer) {
         return if (isSideEffectFreeExpr(expr.right)) "" else renderExpr(expr.right, indent, selfTypeName)

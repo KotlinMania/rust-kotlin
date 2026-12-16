@@ -1818,7 +1818,8 @@ private class StructDeclarationEmitter(
                     if (liveField != null) {
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
                     } else {
-                        "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $typeName(${fieldNameAndTypes.joinToString(", ") { it.first }})"
+                        "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = " +
+                            "$typeName(${fieldNameAndTypes.joinToString(", ") { cloneFieldText(it.first, it.second) }})"
                     }
             }
             if (!isDataClass && !isOpaqueHandle && liveField == null) {
