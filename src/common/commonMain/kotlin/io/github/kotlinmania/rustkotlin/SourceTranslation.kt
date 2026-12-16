@@ -1025,7 +1025,7 @@ private object ImplAndModItemEmissionRule : RustItemEmissionRule() {
     override fun tryEmit(item: Item, ctx: ItemEmissionContext): String? =
         when (item) {
             is Item.Impl -> ctx.emitter.renderStandaloneItemImpl(item, ctx.indent, ctx.scopeSignatures, isLocalItem = ctx.isLocalItem)
-            is Item.Mod -> ctx.emitter.renderItemMod(item, ctx.indent, ctx.scopeSignatures, isLocalItem = ctx.isLocalItem)
+            is Item.Mod -> ctx.emitter.renderItemMod(item, ctx.indent, ctx.scopeSignatures, ctx.isLocalItem, ctx.localTypeImpls)
             else -> null
         }
 }

@@ -12,10 +12,12 @@ import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FileParse
 import io.github.kotlinmania.syn.ForeignItem
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ItemParse
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -790,10 +792,22 @@ internal object RustNextAstNormalizer : Fold() {
                     )
                 }
             }
-        return super.foldBlock(block.copy(stmts = stmts))
+        return super.foldBlock(withWrittenSliceParts(block.copy(stmts = stmts)))
+    }
+
+    /** `TryFromIntError` for the `<NonZeroU64 as TryFrom<u64>>::Error` of two integers. */
+    private fun integerConversionError(t: SynType): SynType? {
+        val projection = (t as? SynType.Path)?.takeIf { it.qself?.position == it.path.segments.size - 1 } ?: return null
+        val segments = projection.path.segments.toList()
+        val trait = segments.getOrNull(segments.size - 2)?.takeIf { it.cleanIdent() == "TryFrom" } ?: return null
+        val source = (trait.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.singleOrNull() as? GenericArgument.TypeArg ?: return null
+        val integers = listOf(projection.qself!!.ty, source.type).map { (it as? SynType.Path)?.path?.lastCleanIdent() ?: return null }
+        if (segments.last().cleanIdent() != "Error" || integers.any { it !in RustType.INTEGERS && it !in RustType.NON_ZERO }) return null
+        return parseRustTypeOrNull("core::num::TryFromIntError")
     }
 
     override fun foldType(t: SynType): SynType {
+        integerConversionError(t)?.let { return it }
         if (t is SynType.Macro && t.mac.path.segments
                 .last()
                 ?.ident

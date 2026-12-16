@@ -77,11 +77,42 @@ internal fun KotlinJ2KEmitter.isTraitDeclaredOnlyInPrivateInlineMod(traitKt: Str
     return foundInPrivateMod
 }
 
+private fun Item.isDataType(): Boolean = this is Item.Struct || this is Item.Enum || this is Item.Union
+
+/** The items of the inline module of this file at [path]. */
+private fun KotlinJ2KEmitter.itemsInModule(path: List<String>): List<Item> =
+    path.fold(file.items.toList()) { items, name ->
+        items
+            .filterIsInstance<Item.Mod>()
+            .filter { it.ident.cleanIdent() == name }
+            .flatMap { (it.content as? ModContent.Inline)?.items.orEmpty() }
+    }
+
+/**
+ * The implementations that the module around [item] writes for a type that [item] declares: `impl FinishError { … }` beside
+ * `mod finish_error { pub enum FinishError { … } }`. Rust puts them anywhere in the crate. They are members of the type.
+ */
+private fun KotlinJ2KEmitter.implsFromOutside(
+    item: Item.Mod,
+    declared: List<Item>,
+    outer: Map<String, List<Item.Impl>>,
+): Map<String, List<Item.Impl>> {
+    if (outer.isEmpty()) return emptyMap()
+    val ofOuter = itemsInModule(currentModPathPrefix.dropLast(1)).filter { it.isDataType() }.mapNotNullTo(hashSetOf()) { it.valueOrTypeName() }
+    return declared
+        .filter { it.isDataType() }
+        .mapNotNull { it.valueOrTypeName() }
+        .filter { name -> name !in ofOuter && expressionTypes?.itemNamed(name)?.let { it.module.lastOrNull() != item.ident.cleanIdent() } != true }
+        .mapNotNull { name -> outer[rustTypeIdentToKotlin(name)]?.let { rustTypeIdentToKotlin(name) to it } }
+        .toMap()
+}
+
 internal fun KotlinJ2KEmitter.renderItemMod(
     item: Item.Mod,
     indent: String,
     scopeSignatures: MutableMap<String, Int> = topLevelSignatureCounts,
     isLocalItem: Boolean = false,
+    outerTypeImpls: Map<String, List<Item.Impl>> = emptyMap(),
 ): String {
     val content = item.content as? ModContent.Inline ?: return ""
     if (isSealedMarkerInlineMod(item) || isRustCompilerSymbolRegistrationModule(item)) {
@@ -123,6 +154,7 @@ internal fun KotlinJ2KEmitter.renderItemMod(
             }
             standaloneModItems += sub
         }
+        for ((name, impls) in implsFromOutside(item, visibleItems, outerTypeImpls)) modLocalTypeImpls.getOrPut(name) { mutableListOf() } += impls
         for (sub in standaloneModItems) {
             val isTestFn = sub is Item.Fn && hasTestAttribute(sub.attrs)
             val targetSignatures = if (isTestFn) modTestSignatures else scopeSignatures

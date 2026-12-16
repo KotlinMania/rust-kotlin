@@ -466,8 +466,14 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
 
 /** The type that the text beside [expr] tells, or else the one that rustc infers for it. */
 private fun KotlinJ2KEmitter.renderedTypeOf(expr: Expr, selfTypeName: String?): String? =
-    expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
+    expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))?.let(::withoutAliasArguments)
         ?: if (isLiteral(expr)) null else inferredRenderedType(expr, selfTypeName)
+
+/** [type] without type arguments where it is an alias that has them already. */
+private fun KotlinJ2KEmitter.withoutAliasArguments(type: String): String {
+    val name = type.substringBefore('<')
+    return if (name.length < type.length && expressionTypes?.isWholeAlias(name) == true) name else type
+}
 
 private fun isLiteral(expr: Expr): Boolean =
     when (expr) {

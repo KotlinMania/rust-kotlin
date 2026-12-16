@@ -6,12 +6,14 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -21,10 +23,18 @@ import io.github.kotlinmania.syn.gen.Fold
 internal class Place(
     val module: List<String>,
     val impl: Item.Impl? = null,
+    /** What the functions around this place declare in their bodies. */
+    val declared: Map<String, CrateItem> = emptyMap(),
 ) {
     fun inside(module: String) = Place(this.module + module, impl)
 
-    fun of(impl: Item.Impl) = Place(module, impl)
+    fun of(impl: Item.Impl) = Place(module, impl, declared)
+
+    /** The place of a function that the body [block] declares. */
+    fun declaring(block: Block): Place {
+        val items = block.declaredItems(module)
+        return if (items.isEmpty()) this else Place(module, impl, declared + items)
+    }
 }
 
 /** What rustc infers of the bodies of the crate being translated, for each target profile. */
@@ -230,9 +240,10 @@ internal class CompiledCrate(
                         else -> null
                     }
                 }.toMap()
-        val bare = TypeScope(place.module, parameters)
+        val bare = TypeScope(place.module, parameters, declared = place.declared)
         val impl = place.impl ?: return bare
-        return TypeScope(place.module, parameters, TypeInference(index, bare, RustType.Unknown()).typeOf(impl.selfType, bare), impl.associatedTypes())
+        val self = TypeInference(index, bare, RustType.Unknown()).typeOf(impl.selfType, bare)
+        return TypeScope(place.module, parameters, self, impl.associatedTypes(), place.declared)
     }
 
     /** The types of [block], the body of the function that [sig] declares at [place]. */
@@ -251,6 +262,13 @@ internal class CompiledCrate(
     /** [type] as [module] writes it, or null where a part of it is not known. */
     fun written(type: RustType, module: List<String>, types: TypeInference): SynType? = textOf(type, module, types)?.let(::parseRustTypeOrNull)
 
+    /** The name of [type] where [module] has an alias of that name for it, as `type Error = error::Error<u64>;` is. */
+    private fun aliasOf(type: RustType.Named, module: List<String>, types: TypeInference): String? {
+        val alias = index.resolve(listOf(type.name), module) ?: return null
+        val declared = (alias.item as? Item.ItemType)?.takeIf { it.generics.parameterNames().isEmpty() } ?: return null
+        return type.name.takeIf { !types.differ(types.typeOf(declared.ty, TypeScope(alias.module)), type) }
+    }
+
     private fun textOf(type: RustType, module: List<String>, types: TypeInference): String? {
         val known = types.known(type) as? RustType.Named ?: return null
         val arguments =
@@ -262,7 +280,7 @@ internal class CompiledCrate(
             }
         val generics = if (arguments.isEmpty()) "" else arguments.joinToString(", ", "<", ">")
         return when {
-            known.item != null -> pathOf(known.item, module).joinToString("::") + generics
+            known.item != null -> aliasOf(known, module, types) ?: (pathOf(known.item, module).joinToString("::") + generics)
             known.name == RustType.TUPLE -> arguments.joinToString("", "(", ")") { "$it, " }
             known.name == RustType.ARRAY -> "[${arguments[0]}; ${arguments[1].removeSurrounding("{ ", " }")}]"
             known.name == RustType.SLICE -> "&[${arguments[0]}]"
@@ -274,6 +292,29 @@ internal class CompiledCrate(
             else -> null
         }
     }
+
+    /**
+     * The parameters of the type [item] that its functions only ask to be turned into one type, as `impl<A: AsRef<[u8]>> Aad<A>`
+     * does: these functions have an `Aad<List<UByte>>` in Kotlin, whatever `A` is.
+     */
+    fun convertedArguments(item: CrateItem): Set<Int> =
+        index.implsOf(item).flatMapTo(hashSetOf()) { impl ->
+            val arguments =
+                (impl.item.selfType as? SynType.Path)
+                    ?.path
+                    ?.segments
+                    ?.last()
+                    ?.arguments as? PathArguments.AngleBracketed
+            val converted = impl.item.generics.convertedParameters()
+            arguments
+                ?.args
+                ?.toList()
+                .orEmpty()
+                .filter { it !is GenericArgument.LifetimeArg }
+                .withIndex()
+                .filter { (_, argument) -> ((argument as? GenericArgument.TypeArg)?.type as? SynType.Path)?.path?.singleSegment()?.cleanIdent() in converted }
+                .map { it.index }
+        }
 
     /** The names that [module] has for [item]. */
     fun pathOf(item: CrateItem, module: List<String>): List<String> {

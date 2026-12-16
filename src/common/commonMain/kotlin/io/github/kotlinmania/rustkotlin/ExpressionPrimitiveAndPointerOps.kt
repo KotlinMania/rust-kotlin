@@ -948,10 +948,13 @@ internal fun KotlinJ2KEmitter.renderNonZeroConversion(call: Expr.MethodCall, rec
     val value = if (sourceNonZero != null) "$receiver.get()" else receiver
     val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     val function = "tryFromNonZero$type"
+    val nonZero = requireNotNull(nameOf(expressionTypes?.payloadOf(call)))
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$function")
-    if (number == target) return "$function($value)"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$nonZero")
+    val named = "map { $nonZero.newUnchecked(it.get()) }"
+    if (number == target) return "$function($value).$named"
     CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
-    return "$type.tryFrom($value).andThen(::$function)"
+    return "$type.tryFrom($value).andThen(::$function).$named"
 }
 
 internal val PRIMITIVE_TO_BYTES_METHODS: Set<String> = setOf("to_be_bytes", "to_le_bytes", "to_ne_bytes")

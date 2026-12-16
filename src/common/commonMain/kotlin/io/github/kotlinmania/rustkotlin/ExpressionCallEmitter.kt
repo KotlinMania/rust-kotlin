@@ -6243,7 +6243,20 @@ private val CALLEE_DISPATCH_RULES: List<CalleeDispatchRule> =
         ScalarCharConversionCallRule,
     )
 
+/** `ULongArray(4) { i -> .. }` for `array::from_fn(|i| ..)`, whose length its type tells. */
+private fun KotlinJ2KEmitter.renderArrayFromFunction(call: Expr.Call, indent: String, selfTypeName: String?): String? {
+    val path = (unwrapParenOrGroupExpr(call.func) as? Expr.Path)?.takeIf { it.qself == null }?.path?.cleanIdentStrings() ?: return null
+    val element = call.args.toList().singleOrNull()
+    if (path.takeLast(2) != listOf("array", "from_fn") || element == null || headerContext.rawAbiMode) return null
+    val type = expressionTypes?.typeOf(call) as? SynType.Array ?: return null
+    val length = normalizeArrayLengthToIntExpr(renderTypedNumericInitializer(type.len, NumericKind.I32, indent, selfTypeName), type.len, selfTypeName)
+    val constructor = renderType(type, selfTypeName).substringBefore('<')
+    val function = renderExpr(element, indent, selfTypeName)
+    return if (function.startsWith("{")) "$constructor($length) $function" else "$constructor($length, $function)"
+}
+
 internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, selfTypeName: String?): String {
+    renderArrayFromFunction(expr, indent, selfTypeName)?.let { return it }
     val ctx = CallLoweringContext(this, expr, indent, selfTypeName)
     for (rule in PRE_CALLEE_CALL_RULES) {
         rule.tryRender(ctx)?.let { return it }
@@ -7000,6 +7013,7 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
     declaredTargetTy: String?,
 ): String {
     val argInferredTy = expandValueAlias(argumentType)
+    if (argInferredTy in PRIMITIVE_ARRAY_TYPES && expressionTypes?.isTakenAsArray(argExpr) == true) return renderedArg
     val trimmed = renderedArg.trim()
     val targetCollectionTy =
         if (argInferredTy in PRIMITIVE_ARRAY_TYPES && isOfGenericElement(declaredTargetTy)) {

@@ -67,6 +67,7 @@ internal fun KotlinJ2KEmitter.aliasedElementType(elementType: String): String =
 internal fun KotlinJ2KEmitter.aliasTarget(ktName: String): SynType? {
     inspector.typeAliasTargets[ktName]?.let { return it }
     if (ktName in inspector.declaredTypeNames || ktName in activeTypeParamNames) return null
+    if (expressionTypes?.mayBeAlias(ktName) == false) return null
     val key = headerContext.crateFnAstRegistryKey
     return scopedAbiKeysForRenderedType(ktName).firstNotNullOfOrNull { CrateFnAstRegistry.lookupTypeAlias(key, it) }?.ty
 }

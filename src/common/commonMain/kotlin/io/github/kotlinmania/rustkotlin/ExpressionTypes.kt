@@ -8,6 +8,7 @@ import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -60,6 +61,16 @@ internal class ExpressionTypes(
     /** The type that the parameter has which [e] is the argument for, or the field that [e] is the value of. */
     fun expectedOf(e: Expr): SynType? = find(e) { it.expectedOf(e) }
 
+    /** Whether [e] is given to a parameter that is an array of integers. */
+    fun isTakenAsArray(e: Expr): Boolean = bodies[e]?.types?.isTakenAsArray(e) == true
+
+    /** The type arguments of [path] that its Kotlin type has as the list they are turned into. */
+    fun convertedArguments(path: Path): Set<Int> =
+        crate.index
+            .resolve(path.cleanIdentStrings(), module)
+            ?.let(crate::convertedArguments)
+            .orEmpty()
+
     /** The function without a receiver that [e] names or calls, where it is one of an implementation in the crate. */
     fun implementationOf(e: Expr): ImplementedFunction? = bodies[e]?.types?.implementationOf(e)
 
@@ -88,8 +99,43 @@ internal class ExpressionTypes(
         return Pointee(fields, find(e) { element } ?: return null, (types.known(element) as? RustType.Named)?.isParameter == true)
     }
 
+    /**
+     * The alias that [name], the last part of a type's name, can be here: none where the name is another type in this
+     * module, or where the crate has a type of that name that it might be instead.
+     */
+    fun mayBeAlias(name: String): Boolean = itemNamed(name)?.let { it.item is Item.ItemType } ?: !crate.index.declaresType(name)
+
+    /** Whether [name] is an alias here that takes no type arguments, as `type InputTooLongError = error::InputTooLongError<u64>`. */
+    fun isWholeAlias(name: String): Boolean =
+        (itemNamed(name)?.item as? Item.ItemType)
+            ?.generics
+            ?.params
+            ?.toList()
+            ?.isEmpty() == true
+
     /** The item of the crate that [name] is in the module that the file is. */
     fun itemNamed(name: String): CrateItem? = crate.index.resolve(listOf(name), module)
+
+    /** Whether [owner] is an enum of the crate and [name] none of its variants, so that `owner::name` is a function. */
+    fun isFunctionOfEnum(owner: String, name: String): Boolean {
+        val enum = itemNamed(owner)?.item as? Item.Enum ?: return false
+        return enum.variants.toList().none { it.ident.cleanIdent() == name }
+    }
+
+    /** Whether [e] is an `Option` of a slice. */
+    fun isOptionalSlice(e: Expr): Boolean {
+        val types = bodies[e]?.types ?: return false
+        val option = (types.typeOf(e) as? RustType.Named)?.takeIf { it.name == "Option" } ?: return false
+        return (option.arguments.firstOrNull()?.let(types::known) as? RustType.Named)?.name in setOf(RustType.SLICE, RustType.MUT_SLICE)
+    }
+
+    /** The names of the integers that the function [e] takes and gives, where it turns one into another. */
+    fun integerConversionOf(e: Expr): Pair<String, String>? {
+        val types = bodies[e]?.types ?: return null
+        val function = (types.typeOf(e) as? RustType.Named)?.takeIf { it.name == RustType.FN && it.arguments.size == 2 } ?: return null
+        val (from, to) = function.arguments.map { (types.known(it) as? RustType.Named)?.name?.takeIf { name -> name in RustType.INTEGERS } ?: return null }
+        return from to to
+    }
 
     private fun find(e: Expr, part: (TypeInference) -> RustType?): SynType? {
         val body = bodies[e] ?: return null
@@ -128,7 +174,7 @@ internal abstract class BodyVisitor(
 
     private fun visitFn(sig: Signature, block: Block, action: () -> Unit) {
         val at = place
-        visitBody(block.toTokenStream(), { crate.typesIn(at, sig, block) }, action)
+        visitBody(block.toTokenStream(), { crate.typesIn(at, sig, block) }) { within(at.declaring(block), action) }
     }
 
     private fun visitValue(type: SynType, value: Expr, action: () -> Unit) {

@@ -53,7 +53,7 @@ internal class CrateItem(
     val item: Item,
 ) {
     /** What tells this item from every other of the crate: `["polyfill", "slice", "AsChunks"]`. */
-    val path: List<String> = module + item.declaredName()!!
+    val path: List<String> = module + item.valueOrTypeName()!!
 }
 
 /** An implementation of the crate, and the module that it stands in. */
@@ -146,7 +146,7 @@ internal class CrateIndex(
                     (item.content as? ModContent.Inline)?.let { add(at + name, it.items) }
                 }
                 else -> {
-                    item.declaredName()?.let { module.items.getOrPut(it) { CrateItem(at, item) } }
+                    item.valueOrTypeName()?.let { module.items.getOrPut(it) { CrateItem(at, item) } }
                     if (item is Item.Fn) inBodies.visitItem(item)
                 }
             }
@@ -310,6 +310,13 @@ internal class CrateIndex(
         const val MAX_CONSTANTS = 16
     }
 
+    private val typeNames: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        items.filter { it.item is Item.Struct || it.item is Item.Enum || it.item is Item.Union }.mapTo(hashSetOf()) { it.path.last() }
+    }
+
+    /** Whether the crate has a struct, an enum or a union named [name] in any module. */
+    fun declaresType(name: String): Boolean = name in typeNames
+
     fun implsOf(type: CrateItem): List<CrateImpl> = implsOf[type.path].orEmpty()
 
     /** Every method named [name] that a trait of the crate declares. */
@@ -330,7 +337,16 @@ internal class CrateIndex(
 
 internal fun Item.Impl.fns(): List<ImplItem.Fn> = items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg)
 
-private fun Item.declaredName(): String? =
+/** The functions, constants and types that a body in [module] declares among its statements, by their names. */
+internal fun Block.declaredItems(module: List<String>): Map<String, CrateItem> =
+    stmts
+        .toList()
+        .mapNotNull { (it as? Stmt.ItemStmt)?.item }
+        .filterNot(::itemHasDocOnlyCfg)
+        .mapNotNull { item -> item.valueOrTypeName()?.let { it to CrateItem(module, item) } }
+        .toMap()
+
+internal fun Item.valueOrTypeName(): String? =
     when (this) {
         is Item.Fn -> sig.cleanFnName()
         is Item.Struct -> ident.cleanIdent()

@@ -353,13 +353,14 @@ internal fun extractGenericTypeParamsReferencedInSelfType(
  * The type parameters of [sig] that its Kotlin function does not have, because each is only asked to be turned into
  * one type, and that type is written for it: `I` of `fn f<I: Into<Overlapping>>(in_out: I)`.
  */
-internal fun extractConvertedTypeParams(sig: Signature): Set<String> {
-    val parameters = sig.generics.parameterNames()
+internal fun extractConvertedTypeParams(sig: Signature): Set<String> = sig.generics.convertedParameters().mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
+
+internal fun Generics.convertedParameters(): Set<String> {
+    val parameters = parameterNames()
     return parameters
-        .filter { name ->
+        .filterTo(hashSetOf()) { name ->
             val bound =
-                sig.generics
-                    .boundsOf(name)
+                boundsOf(name)
                     .singleOrNull { it.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS }
                     ?.segments
                     ?.last()
@@ -369,7 +370,7 @@ internal fun extractConvertedTypeParams(sig: Signature): Set<String> {
                 ?.type
                 ?.toTokenStream()
                 ?.hasAnyIdent(parameters.toSet()) == false
-        }.mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
+        }
 }
 
 private val CONVERTING_TRAITS = setOf("AsRef", "Into", "Borrow")

@@ -1840,6 +1840,16 @@ private fun KotlinJ2KEmitter.qualifyShadowedEnclosingEnumExprPath(
     return if (!outerPkg.isNullOrEmpty()) "$outerPkg.$rendered" else rendered
 }
 
+/** `u64::from` named as a value: the conversion of the integer that it is given. */
+private fun KotlinJ2KEmitter.renderIntegerConversion(function: Expr.Path): String? {
+    if (function.qself != null || function.path.segments.size < 2 || function.path.lastCleanIdent() != "from") return null
+    val (from, to) = expressionTypes?.integerConversionOf(function) ?: return null
+    val source = rustPrimitivePathNameToKind(from) ?: return null
+    val target = rustPrimitivePathNameToKind(to) ?: return null
+    val type = numericKindToPureTypeName(source)
+    return "{ value: $type -> ${if (source == target) "value" else convertNumericReceiver("value", numericKindToPureTypeName(target), source)} }"
+}
+
 internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: String?): String {
     if (exprPath.qself == null && exprPath.path.segments.size == 1) {
         val rawSingle = exprPath.path.firstCleanIdent()
@@ -1850,6 +1860,7 @@ internal fun KotlinJ2KEmitter.renderExprPath(exprPath: Expr.Path, selfTypeName: 
             }
         }
     }
+    renderIntegerConversion(exprPath)?.let { return it }
     val rendered =
         qualifyShadowedEnclosingEnumExprPath(
             path = exprPath.path,
@@ -3516,6 +3527,7 @@ private class ExprPathResolutionEmitter(
         if (cleanPrev.isEmpty() || cleanLast.isEmpty() || cleanLast == "new" || cleanLast == "default") return false
         val enumKt = selfBaseOrTypeIdent(cleanPrev, stripOwnerQualification = true)
         if (enumKt.isEmpty()) return false
+        if (emitter.expressionTypes?.isFunctionOfEnum(if (cleanPrev == "Self") enumKt else cleanPrev, cleanLast) == true) return false
         if (enumKt == "Feature" &&
             cleanLast != "to_str" &&
             cleanLast != "from_str" &&

@@ -102,8 +102,14 @@ internal class InferredCalls(
 
     override fun foldItemStatic(item: Item.Static): Item.Static = withinValue(item.ty, item.expr) { super.foldItemStatic(item) }
 
-    private fun <T> within(sig: Signature, block: Block, action: () -> T): T =
-        if (crate.leavesOut(place, block.toTokenStream())) with(crate.typesIn(place, sig, block), action) else action()
+    private fun <T> within(sig: Signature, block: Block, action: () -> T): T {
+        val at = place
+        val inside = {
+            place = at.declaring(block)
+            action().also { place = at }
+        }
+        return if (crate.leavesOut(at, block.toTokenStream())) with(crate.typesIn(at, sig, block), inside) else inside()
+    }
 
     private fun <T> withinValue(type: SynType, value: Expr, action: () -> T): T =
         if (crate.leavesOut(place, value.toTokenStream())) with(crate.typesIn(place, type, value), action) else action()
@@ -223,7 +229,7 @@ internal class InferredCalls(
                 folded.path.segments
                     .first()
                     ?.cleanIdent() == "Self"
-            val untold = if (isSelf || !crate.isOfUntoldType(folded.path.lastCleanIdent())) null else owner.item?.let { typesOf(owner) }
+            val untold = if (!crate.isOfUntoldType(folded.path.lastCleanIdent())) null else owner.item?.let { typesOf(owner) }
             if (untold != null) {
                 val named = parseRustExpr((crate.pathOf(owner.item!!, place.module) + folded.path.lastCleanIdent()!!).joinToString("::")) as Expr.Path
                 val function = named.path.withArgumentsAt(named.path.segments.size - 2, untold)

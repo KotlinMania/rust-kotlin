@@ -16,6 +16,7 @@ import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
+import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -1948,7 +1949,7 @@ private object RawPointerMethodCallRule : MethodLoweringRule() {
             if (inferredCastHelperHead != null) {
                 inferredCastHelperHead == "MutPtr"
             } else {
-                isMutRawPointerRenderedType(recvRawPtrRenderedTy)
+                recvRawPtrRenderedTy == "MutPtr" || isMutRawPointerRenderedType(recvRawPtrRenderedTy)
             }
         val ptrSubpkg = if (isMutPtr) "mutptr" else "constptr"
         val ptrMemberPkg = "${ctx.coreNs}.ptr.$ptrSubpkg"
@@ -2713,6 +2714,7 @@ private object NullableOptionAsDerefRule : MethodLoweringRule() {
         ) {
             return null
         }
+        if (ctx.emitter.expressionTypes?.isOptionalSlice(ctx.expr.receiver) == true) return ctx.receiver
         val rawRecvTy = ctx.emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName)?.trim()
         val isNullableRecv =
             rawRecvTy?.endsWith("?") == true ||
@@ -2720,6 +2722,7 @@ private object NullableOptionAsDerefRule : MethodLoweringRule() {
         if (!isNullableRecv || taggedOptionPayloadType(rawRecvTy) != null) return null
         val innerTy = ctx.inferredRecvTy?.trim() ?: return null
         if (innerTy.headKotlinTypePath() == "CString") return null
+        if (isArrayOrListType(innerTy)) return ctx.receiver
         return ctx.emitter.resolveDirectDerefTarget(innerTy)?.let { "${ctx.recvAtom}?.deref()" }
     }
 }
@@ -3735,6 +3738,10 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         if (rawMethod == "map" && ctx.allMethodArgs.size == 1 && args.size == 1) {
             if (emitter.isTransparentWrapperOrIdentityMapArg(ctx.allMethodArgs[0])) return receiver
+            if (noTypeArgs && emitter.expressionTypes?.typeOf(ctx.expr.receiver) is SynType.Array) {
+                val array = (emitter.expressionTypes?.typeOf(ctx.expr) as? SynType.Array)?.let { emitter.renderType(it, ctx.selfTypeName) }
+                if (array in PRIMITIVE_ARRAY_TYPES) return "${ctx.recvAtom}.map(${args[0]}).to$array()"
+            }
             if (noTypeArgs && (receiver.startsWith("ArrayDeque(") || ctx.isDequeIterReceiver)) {
                 return "ArrayDeque(($receiver).map(${emitter.wrapMapCallbackArg(ctx.allMethodArgs[0], args[0])}))"
             }
@@ -4000,6 +4007,15 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (type.startsWith("MutableList<")) return ctx.receiver
             emitter.renderLiveArrayView(ctx.receiver, type)?.let { return it }
         }
+        if (noTypeArgs && rawMethod == "as_ref" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("AsRef")) {
+            if (ctx.inferredRecvTy?.trim() in PRIMITIVE_ARRAY_TYPES) return ctx.receiver
+        }
+        if (noTypeArgs && rawMethod == "extend" && args.size == 1 && ctx.inferredRecvTy in emitter.activeTypeParamNames) {
+            val elements = ctx.allMethodArgs.single()
+            if (isArrayOrListType(emitter.inferExprRenderedType(elements, ctx.selfTypeName))) {
+                return "${emitter.atomicRecvExpr(elements, args.single())}.forEach { ${ctx.receiver}.extendOne(it) }"
+            }
+        }
         if (noTypeArgs && rawMethod == "into" && args.isEmpty()) {
             renderArrayIntoItself(ctx.recvAtom, ctx.inferredRecvTy, ctx.methodEntryParseTarget)?.let { return it }
         }
@@ -4086,6 +4102,9 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             val cleanRecvTy = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
             val isListOrMutList =
                 cleanRecvTy != null && (cleanRecvTy.startsWith("List<") || cleanRecvTy.startsWith("MutableList<"))
+            if (cleanRecvTy in PRIMITIVE_ARRAY_TYPES && emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0]) is Expr.Range) {
+                renderArrayRange(ctx)?.let { return it }
+            }
             if (isListOrMutList) {
                 val arg0 = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0])
                 if (arg0 is Expr.Range) {
@@ -4157,6 +4176,41 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
         }
         return null
     }
+}
+
+/** The primitive [array] as a mutable list over its own elements, for the types that the library has no such view of. */
+private fun renderOwnArrayView(array: String, type: String, indent: String): String {
+    val elem = PrimitiveArrayTypeCatalog.elemType(type, "Float")
+    val fixed = "throw UnsupportedOperationException(\"a slice has a fixed length\")"
+    return """
+        run {
+            val array = $array
+            object : AbstractMutableList<$elem>() {
+                override val size: Int get() = array.size
+                override fun get(index: Int): $elem = array[index]
+                override fun set(index: Int, element: $elem): $elem = array[index].also { array[index] = element }
+                override fun add(index: Int, element: $elem): Unit = $fixed
+                override fun removeAt(index: Int): $elem = $fixed
+            }
+        }
+        """.trimIndent().replace("\n", "\n$indent")
+}
+
+/** `array.get(range)` and `array.get_mut(range)` of a primitive array: the part of it as a list over its own elements. */
+private fun renderArrayRange(ctx: MethodCallLoweringContext): String? {
+    val emitter = ctx.emitter
+    val type = ctx.inferredRecvTy?.removeSuffix("?")?.trim()
+    val range = emitter.unwrapParenOrGroupExpr(ctx.allMethodArgs[0]) as Expr.Range
+    val list =
+        when (ctx.rawMethod) {
+            "get" -> "${ctx.recvAtom}.asList()"
+            else -> emitter.renderLiveArrayView(ctx.receiver, type) ?: renderOwnArrayView(ctx.receiver, type ?: return null, ctx.indent)
+        }
+
+    fun bound(e: Expr): String = emitter.renderTypedNumericInitializer(e, NumericKind.I32, ctx.indent, ctx.selfTypeName)
+    val start = range.start?.let(::bound) ?: "0"
+    val end = range.end?.let(::bound)?.let { if (range.limits is RangeLimits.Closed) "$it + 1" else it } ?: "rRecv.size"
+    return "run { val rRecv = $list; val rStart = $start; val rEnd = $end; if (rStart in 0..rEnd && rEnd <= rRecv.size) rRecv.subList(rStart, rEnd) else null }"
 }
 
 private object UncheckedShiftAndUnconstrainedCmpRule : MethodLoweringRule() {
