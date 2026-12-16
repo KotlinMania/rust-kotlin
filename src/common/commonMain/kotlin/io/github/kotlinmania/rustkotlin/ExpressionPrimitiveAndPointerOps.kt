@@ -933,6 +933,27 @@ internal fun KotlinJ2KEmitter.nonZeroPrimitiveKind(type: String?): NumericKind? 
         ?.takeIf { it in PRIMITIVE_TYPE_NAMES }
         ?.let(::rustPrimitivePathNameToKind)
 
+/**
+ * `n.try_into()` where the result is a `NonZeroU32` or its like: of the integer itself, or of another `NonZero`, whose
+ * integer is converted first, as the standard library does it.
+ */
+internal fun KotlinJ2KEmitter.renderNonZeroConversion(call: Expr.MethodCall, receiver: String): String? {
+    if (call.method.cleanIdent() != "try_into") return null
+    fun nameOf(type: SynType?): String? = type?.unqualifiedPath()?.lastCleanIdent()
+    val source = nameOf(expressionTypes?.typeOf(call.receiver)) ?: return null
+    val target = nonZeroPrimitiveKind(nameOf(expressionTypes?.payloadOf(call))) ?: return null
+    val sourceNonZero = nonZeroPrimitiveKind(source)
+    val number = sourceNonZero ?: rustPrimitivePathNameToKind(source) ?: return null
+    val type = numericKindToPureTypeName(target)
+    val value = if (sourceNonZero != null) "$receiver.get()" else receiver
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val function = "tryFromNonZero$type"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$function")
+    if (number == target) return "$function($value)"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.num.tryFrom")
+    return "$type.tryFrom($value).andThen(::$function)"
+}
+
 internal val PRIMITIVE_TO_BYTES_METHODS: Set<String> = setOf("to_be_bytes", "to_le_bytes", "to_ne_bytes")
 internal val PRIMITIVE_FROM_BYTES_METHODS: Set<String> = setOf("from_be_bytes", "from_le_bytes", "from_ne_bytes")
 

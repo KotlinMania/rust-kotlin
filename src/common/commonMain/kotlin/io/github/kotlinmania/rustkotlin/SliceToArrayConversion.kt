@@ -189,7 +189,7 @@ internal fun KotlinJ2KEmitter.conversionCallOf(expr: Expr): Expr.MethodCall? {
                 is Expr.Try -> unwrapParenOrGroupExpr(current.expr)
                 is Expr.MethodCall -> {
                     val method = current.method.cleanIdent()
-                    if (method == "try_into" && current.args.isEmpty() && current.turbofish == null) return current
+                    if (method == "try_into" && current.args.isEmpty() && (current.turbofish == null || convertedArray(current) != null)) return current
                     if (method !in CONVERSION_RESULT_METHODS) return null
                     unwrapParenOrGroupExpr(current.receiver)
                 }
@@ -197,6 +197,9 @@ internal fun KotlinJ2KEmitter.conversionCallOf(expr: Expr): Expr.MethodCall? {
             }
     }
 }
+
+/** The `[T; N]` of `<[T; N]>::try_from(slice)`, which is read as `slice.try_into::<[T; N]>()`. */
+private fun KotlinJ2KEmitter.convertedArray(conversion: Expr.MethodCall): SynType? = conversion.firstTurbofishTypeArg()?.takeIf { declaredArray(it) != null }
 
 /** What a slice becomes when it is converted to [type], or null where [type] is no array of a known length. */
 internal fun KotlinJ2KEmitter.sliceConversionTarget(type: SynType, selfTypeName: String?): SliceConversionTarget? {
@@ -363,6 +366,7 @@ internal fun KotlinJ2KEmitter.renderUnwrappedSliceConversion(
 private fun KotlinJ2KEmitter.targetOfSliceConversion(conversion: Expr.MethodCall): SliceConversionTarget? {
     sliceConversionTargets[conversion]?.let { return it }
     if (conversion.method.cleanIdent() != "try_into") return null
+    convertedArray(conversion)?.let { return sliceConversionTarget(it, null) }
     val types = expressionTypes ?: return null
     val source = types.typeOf(conversion.receiver) as? SynType.Reference ?: return null
     val array = types.payloadOf(conversion) as? SynType.Array ?: return null
@@ -424,12 +428,22 @@ internal fun KotlinJ2KEmitter.tryExtractMutableSliceAsArrayArg(
     val arrayType = PrimitiveArrayTypeCatalog.arrayTypeForElem(renderType(element, selfTypeName)) ?: return null
     val source = unwrapParenOrGroupExpr(argExpr)
     val place = if (source is Expr.Reference) unwrapParenOrGroupExpr(source.expr) else source
-    if (place !is Expr.Path || inferExprRenderedType(place, selfTypeName)?.startsWith("MutableList<") != true) return null
-    val slice = renderExpr(place, indent, selfTypeName)
+    val conversion = conversionCallOf(place)
+    val isSlice =
+        if (conversion != null) {
+            inferExprRenderedType(conversion.receiver, selfTypeName)?.startsWith("MutableList<") == true
+        } else {
+            place is Expr.Path && inferExprRenderedType(place, selfTypeName)?.startsWith("MutableList<") == true
+        }
+    if (!isSlice) return null
+    recordSliceConversion(place, parameterType, selfTypeName)
+    val rendered = renderExpr(place, indent, selfTypeName)
+    val slice = if (conversion != null) "subList$argIndex" else rendered
     val array = "subSlice$argIndex"
     val index = "subIdx$argIndex"
+    val held = if (conversion != null) "val $slice = $rendered; " else ""
     return Triple(
-        "val $array = $slice.${PrimitiveArrayTypeCatalog.toArrayMethodName(arrayType)}()",
+        "${held}val $array = $slice.${PrimitiveArrayTypeCatalog.toArrayMethodName(arrayType)}()",
         array,
         "for ($index in $array.indices) $slice[$index] = $array[$index]",
     )

@@ -479,8 +479,26 @@ private fun isLiteral(expr: Expr): Boolean =
 internal fun KotlinJ2KEmitter.inferredRenderedType(expr: Expr, selfTypeName: String?): String? =
     expressionTypes?.typeOf(expr)?.let { renderType(it, selfTypeName) }
 
+/** The type of the parameter that [expr] is the argument for, with what its type parameters stand for in this call. */
+internal fun KotlinJ2KEmitter.expectedRenderedType(expr: Expr): String? = expressionTypes?.expectedOf(expr)?.let { renderType(it, null) }
+
+/** The Kotlin function that a trait implementation in the crate has become, where [expr] names or calls it. */
+internal fun KotlinJ2KEmitter.implementedFunction(expr: Expr): String? {
+    val called = expressionTypes?.implementationOf(expr) ?: return null
+    if (called.impl.item.generics.params
+            .toList()
+            .any { it !is GenericParam.LifetimeParam }
+    ) {
+        return null
+    }
+    val subpackage = subpackageOf(called.impl)
+    val name = CrateFnAstRegistry.implementedFunction(headerContext.crateFnAstRegistryKey, implementedFunctionKey(subpackage, called.impl.item, called.name)) ?: return null
+    return listOfNotNull(currentNamespacePrefix(), subpackage.ifEmpty { null }, name).joinToString(".")
+}
+
 internal fun KotlinJ2KEmitter.inferExprNumericKind(expr: Expr, selfTypeName: String?): NumericKind? =
     ExprTypeInferenceEngine(this, selfTypeName).inferNumericKind(expr)
+        ?: expr.takeIf { it is Expr.Path }?.let { expressionTypes?.typeOf(it) }?.let { resolveNumericKind(renderType(it, null)) }
 
 /**
  * Stateful AST expression type, numeric-kind, and erased-`Option` inference engine for a single
@@ -4508,6 +4526,8 @@ internal fun KotlinJ2KEmitter.resolveTypeAliasOwnerName(ownerKt: String): String
             cur = next
         } else {
             if (cur in inspector.declaredTypeNames) break
+            // Another module of the crate may have an alias of this name.
+            if (expressionTypes?.itemNamed(cur)?.let { it.item !is Item.ItemType } == true) break
             val crateTarget = headerContext.crateTypeAliasTargetOwners[cur] ?: break
             if (crateTarget == cur) break
             cur = crateTarget
@@ -6166,7 +6186,7 @@ internal fun KotlinJ2KEmitter.resolveCallArgExpectedCollectionOrArrayType(
                     null
                 }
             }
-    return paramRendered?.takeIf {
+    return expandValueAlias(paramRendered)?.takeIf {
         it.startsWith("List<") || it.startsWith("MutableList<") || it in PRIMITIVE_ARRAY_TYPES
     }
 }
@@ -6227,13 +6247,12 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
                             localStructFields = localTupleStructFields,
                         ) ?: continue
                     // The local is an array; a `&mut [T]` parameter borrows it.
-                    val borrowedElem =
-                        target
-                            .takeIf { it.startsWith("MutableList<") }
-                            ?.asKotlinRenderedType()
-                            ?.typeArgs
-                            ?.singleOrNull()
-                    inferredTarget = PrimitiveArrayTypeCatalog.arrayTypeForElem(borrowedElem) ?: target
+                    // What a generic function borrows is known by what its `T` stands for in this call.
+                    inferredTarget =
+                        listOfNotNull(target, expectedRenderedType(argExpr))
+                            .filter { it.startsWith("MutableList<") }
+                            .firstNotNullOfOrNull { PrimitiveArrayTypeCatalog.arrayTypeForElem(it.asKotlinRenderedType()?.typeArgs?.singleOrNull()) }
+                            ?: target
                     return
                 }
                 super.visitExprCall(e)
@@ -6241,6 +6260,18 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
 
             override fun visitExprMethodCall(e: Expr.MethodCall) {
                 if (inferredTarget != null) return
+                for (argExpr in e.args.toList()) {
+                    val basePlace = unwrapBorrowedSlicePlace(argExpr) as? Expr.Path ?: continue
+                    if (basePlace.qself != null || !basePlace.path.isIdent(raw)) continue
+                    val target = expectedRenderedType(argExpr) ?: continue
+                    inferredTarget =
+                        if (target.startsWith("MutableList<")) {
+                            PrimitiveArrayTypeCatalog.arrayTypeForElem(target.asKotlinRenderedType()?.typeArgs?.singleOrNull())
+                        } else {
+                            target.takeIf { it in PRIMITIVE_ARRAY_TYPES }
+                        } ?: continue
+                    return
+                }
                 if (e.method.toString().removePrefix("r#") == "into" && e.args.isEmpty()) {
                     val basePlace = unwrapBorrowedSlicePlace(e.receiver) as? Expr.Path
                     if (basePlace != null && basePlace.qself == null && basePlace.path.isIdent(raw)) {

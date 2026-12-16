@@ -349,6 +349,31 @@ internal fun extractGenericTypeParamsReferencedInSelfType(
     return declaredTps.filter { it in referencedInSelf }
 }
 
+/**
+ * The type parameters of [sig] that its Kotlin function does not have, because each is only asked to be turned into
+ * one type, and that type is written for it: `I` of `fn f<I: Into<Overlapping>>(in_out: I)`.
+ */
+internal fun extractConvertedTypeParams(sig: Signature): Set<String> {
+    val parameters = sig.generics.parameterNames()
+    return parameters
+        .filter { name ->
+            val bound =
+                sig.generics
+                    .boundsOf(name)
+                    .singleOrNull { it.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS }
+                    ?.segments
+                    ?.last()
+            val targets = (bound?.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>()
+            bound?.cleanIdent() in CONVERTING_TRAITS && targets
+                ?.singleOrNull()
+                ?.type
+                ?.toTokenStream()
+                ?.hasAnyIdent(parameters.toSet()) == false
+        }.mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
+}
+
+private val CONVERTING_TRAITS = setOf("AsRef", "Into", "Borrow")
+
 internal fun extractStrippedOrphanTypeParams(
     sig: Signature,
     block: Block?,
@@ -712,7 +737,8 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
                     val strippedPtrs = extractStrippedPointerParamTypeParams(implItem.sig, ownerTps)
                     val witnessTraitFns = buildWitnessTraitMethodNames(inspector.declaredTraitsByName.values)
                     val strippedOrphans =
-                        extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
+                        extractConvertedTypeParams(implItem.sig) +
+                            extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
                             extractDeadPrunedNonNominalTypeParams(
                                 sig = implItem.sig,
                                 block = implItem.block,
@@ -760,7 +786,8 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
             val strippedPtrs = extractStrippedPointerParamTypeParams(localFn.sig)
             val witnessTraitFns = buildWitnessTraitMethodNames(inspector.declaredTraitsByName.values)
             val strippedOrphans =
-                extractStrippedOrphanTypeParams(localFn.sig, localFn.block) +
+                extractConvertedTypeParams(localFn.sig) +
+                    extractStrippedOrphanTypeParams(localFn.sig, localFn.block) +
                     extractDeadPrunedNonNominalTypeParams(
                         sig = localFn.sig,
                         block = localFn.block,
@@ -781,6 +808,12 @@ internal fun KotlinJ2KEmitter.resolveFnGenericLiftingSpec(
     if (qualifier != null) {
         val rawOwner = qualifier.substringAfterLast('.')
         val ownerSimple = if (rawOwner == "Self") selfTypeName?.headKotlinTypePath() else rawOwner
+        if ('.' in qualifier) {
+            // A whole path tells the type from the others of its name.
+            for (ownerKey in scopedAbiKeysForRenderedType(qualifier)) {
+                headerContext.crateFnGenericLiftingSpecs["$ownerKey.$simple"]?.let { return it }
+            }
+        }
         if (ownerSimple != null) {
             for (ownerKey in scopedAbiKeysForRenderedType(ownerSimple)) {
                 headerContext.crateFnGenericLiftingSpecs["$ownerKey.$simple"]?.let { return it }
@@ -1413,7 +1446,8 @@ internal fun KotlinJ2KEmitter.augmentCalleeGenericTypeArgs(
                 explicitTypeArgs.mapIndexedNotNull { idx, arg ->
                     val nonPrependedIdx = idx + spec.prependedOwnerTypeParams.size
                     val tpName = spec.formalTypeParams.getOrNull(nonPrependedIdx) ?: spec.formalTypeParams.getOrNull(idx)
-                    if (tpName != null && tpName in spec.strippedOrphanTypeParams) {
+                    // What follows the types is the value of a const parameter, which reads as a type when it is a path.
+                    if (tpName == null || tpName in spec.strippedOrphanTypeParams) {
                         null
                     } else {
                         renderType(arg.type, selfTypeName)
@@ -4730,6 +4764,7 @@ internal fun KotlinJ2KEmitter.resolveForwardedWitnessArgsForSignature(
         val resolvedExpr =
             currentTypeParamWitnessCalls[mappedKt to ws.rawMethodName]
                 ?: (if (mappedRaw == "Self") currentTypeParamWitnessCalls["Self" to ws.rawMethodName] else null)
+                ?: arrayTraitFunction(targetArgSyn, ws.rawMethodName, selfTypeName).takeIf { ws.paramName.endsWith("Fn") }
                 ?: run {
                     if (mappedRaw == "Self" && (inTraitDefaultMethodBody || selfTypeName != null)) {
                         val selfPrefix = if (inTraitDefaultMethodBody) "this" else selfTypeName!!.headKotlinTypePath()
@@ -7215,7 +7250,7 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                         if (ktName in currentNullableLocals) currentNullableLocals = currentNullableLocals + shadowKt
                         currentSourceParameterTypes = currentSourceParameterTypes + (shadowKt to arg.patType.ty)
                     }
-                    val value = if (isWrittenArrayParameter(arg)) arrayParameterCopy(currentTypedLocals[ktName], ktName) else ktName
+                    val value = if (isWrittenArrayParameter(arg)) arrayParameterCopy(arg, ktName) else ktName
                     shadows += "${innerIndent}var $shadowKt = $value"
                 } else if (isWrittenArrayParameter(arg)) {
                     shadows += writtenArrayParameterShadow(arg, rawParam, innerIndent)

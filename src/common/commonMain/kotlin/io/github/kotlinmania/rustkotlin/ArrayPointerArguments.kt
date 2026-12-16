@@ -34,10 +34,10 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
     )
 }
 
-/** The Kotlin array or list a native pointer was made from, and the layout of its elements. */
+/** The Kotlin array or list a native pointer was made from, and the layout of its elements where their type tells it. */
 internal class ArrayPointee(
     val text: String,
-    val layout: String,
+    val layout: String?,
 )
 
 /** Keeps what `let p = array.as_mut_ptr()` points to, for the calls [local] is handed to. */
@@ -50,6 +50,13 @@ internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, sel
     if (pointer.method.cleanIdent() != "as_mut_ptr" || !pointer.args.isEmpty()) return null
     val rendered = renderExpr(pointer, indent, selfTypeName)
     if (!rendered.endsWith(ARRAY_POINTER_CALL)) return null
+    expressionTypes?.pointeeOf(pointer.receiver)?.let { pointee ->
+        val layout = primitiveTypeLayoutExpression(renderType(pointee.element, selfTypeName))
+        if (layout == null && !pointee.isOfParameter) return null
+        val elements = pointee.fields.joinToString("") { ".$it" }
+        val place = if (elements.isEmpty()) rendered.removeSuffix(ARRAY_POINTER_CALL) else renderExpr(parseRustExpr("${pointer.receiver.toTokenStream()}$elements"), indent, selfTypeName)
+        return ArrayPointee(place, layout)
+    }
     val arrayType = inferExprRenderedType(pointer.receiver, selfTypeName)?.trim() ?: return null
     val element =
         PrimitiveArrayTypeCatalog.elemType(arrayType, "Float").takeIf { arrayType in PRIMITIVE_ARRAY_TYPES }
@@ -59,10 +66,52 @@ internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, sel
     return ArrayPointee(rendered.removeSuffix(ARRAY_POINTER_CALL), layout)
 }
 
-private fun readBack(array: ArrayPointee, pointer: String, argIndex: Int): String {
+private fun KotlinJ2KEmitter.readBack(array: ArrayPointee, pointer: String, argIndex: Int): String {
+    if (array.layout == null) {
+        readsBackByValue = true
+        return "${array.text}.readBack($pointer)"
+    }
     val index = "subIdx$argIndex"
     return "for ($index in ${array.text}.indices) " +
         "${array.text}[$index] = ${array.layout}.readNative($pointer.rawAddress + $index * ${array.layout}.strideBytes)"
 }
 
 private fun String.isPlainPlace(): Boolean = all { it.isLetterOrDigit() || it == '_' || it == '.' }
+
+/**
+ * Reads back the elements of a list whose element type is a type parameter. The library lends such a list to C by what
+ * its first element is, and so is it read back.
+ */
+internal fun KotlinJ2KEmitter.renderReadBackByValue(): String {
+    val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    listOf("mem.PrimitiveLayouts", "mem.TypeLayout", "ptr.MutPtr").forEach { CoreIntrinsicLowering.registerCoreImport(this, "$core.$it") }
+    val layouts = READ_BACK_LAYOUTS.entries.joinToString("\n") { (type, layout) -> "            is $type -> PrimitiveLayouts.$layout" }
+    return """
+/** Reads what was written through [pointer], which was made of the elements of this list. */
+@Suppress("UNCHECKED_CAST")
+private fun <T> MutableList<T>.readBack(pointer: MutPtr) {
+    val first: Any = this.firstOrNull() ?: return
+    val layout =
+        when (first) {
+$layouts
+            else -> throw UnsupportedOperationException("Cannot read a list of these elements from native memory")
+        } as TypeLayout<T>
+    for (index in this.indices) this[index] = layout.readNative(pointer.rawAddress + index * layout.strideBytes)
+}
+        """.trim()
+}
+
+private val READ_BACK_LAYOUTS: Map<String, String> =
+    linkedMapOf(
+        "Boolean" to "BOOL",
+        "Byte" to "I8",
+        "UByte" to "U8",
+        "Short" to "I16",
+        "UShort" to "U16",
+        "Int" to "I32",
+        "UInt" to "U32",
+        "Long" to "I64",
+        "ULong" to "U64",
+        "Float" to "F32",
+        "Double" to "F64",
+    )

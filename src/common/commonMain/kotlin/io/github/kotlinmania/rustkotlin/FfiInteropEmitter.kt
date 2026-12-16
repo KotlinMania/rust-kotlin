@@ -1820,7 +1820,7 @@ internal class FfiInteropCollector(
         val transSpec = lookupTransparentNewtypeSpec(kotlinReturnType)
         val enumRetSpec = if (transSpec == null && !kotlinReturnType.endsWith("?")) lookupScopedEnumParamSpec(kotlinReturnType) else null
         val wrapScalarIfTransparent: (String) -> String = { expr ->
-            val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
+            val ctorName = kotlinReturnType.removeSuffix("?").trim()
             when {
                 transSpec?.wrapKind == "DIRECT_CTOR" -> "$ctorName($expr)"
                 transSpec?.wrapKind == NON_ZERO_WRAP_KIND -> {
@@ -1840,8 +1840,7 @@ internal class FfiInteropCollector(
             CAbiBridgeKind.VOID -> rawCall
             CAbiBridgeKind.BOOL ->
                 if (transSpec != null && transSpec.wrapKind == "DIRECT_CTOR") {
-                    val ctorName = kotlinReturnType.removeSuffix("?").substringAfterLast('.').trim()
-                    "$ctorName(${profile.boolExpr})"
+                    "${kotlinReturnType.removeSuffix("?").trim()}(${profile.boolExpr})"
                 } else {
                     profile.boolExpr
                 }

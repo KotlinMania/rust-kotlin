@@ -11,6 +11,7 @@ import io.github.kotlinmania.syn.BinOp
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Item
@@ -2027,7 +2028,20 @@ private class ExprPathResolutionEmitter(
         return resolveTypeParamWitnessExpr(ownerKt)?.let { "$it.${rustConstIdentToKotlin(constRaw)}" }
     }
 
+    /** Whether [name], which reads as a type, is a function that the body around it declares: `fn ChaCha20_ctr32_neon`. */
+    private fun isCapitalForeignFunction(name: String): Boolean =
+        name.first().isUpperCase() &&
+            emitter.activeLocalBlockItems.any { item ->
+                item is Item.ForeignMod && item.items.any { it is ForeignItem.Fn && it.sig.cleanFnName() == name }
+            }
+
     fun renderExprPath(exprPath: Expr.Path): String {
+        emitter.implementedFunction(exprPath)?.let { return "::${emitter.bindOrQualifyResolvedCrossSymbol(it)}" }
+        exprPath.path
+            .singleSegment()
+            ?.cleanIdent()
+            ?.takeIf(::isCapitalForeignFunction)
+            ?.let { return "::${rustFunctionIdentToKotlin(it)}" }
         val qself = exprPath.qself ?: return renderPath(exprPath.path, asCallee = false)
         val path = exprPath.path
         val allSegs = path.segments.toList()

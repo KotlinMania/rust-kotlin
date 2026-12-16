@@ -598,7 +598,7 @@ class SingleFileTranslationTest {
         assertFalse(kt.contains("public fun localStep"))
 
         assertContains(kt, "val tailRange = 3 until Int.MAX_VALUE")
-        assertContains(kt, "code.toInt() + (code - 1u.toUByte()).toInt()")
+        assertContains(kt, "code.toInt() + (code - 1u.toUByte()).toUByte().toInt()")
         assertContains(kt, "for (unused in 0 until 4)")
         assertContains(kt, "for (unused1 in 0 until 2)")
         assertContains(kt, "48u.toUByte() -> {\n")

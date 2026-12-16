@@ -15,6 +15,7 @@ import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.PatType
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
@@ -114,6 +115,9 @@ internal class InferredCalls(
     }
 
     /** The local with its type, where Kotlin cannot find it. */
+    override fun foldPatType(patType: PatType): PatType =
+        super.foldPatType(patType.ty.asWrittenSlice()?.let { patType.copy(ty = it) } ?: patType)
+
     override fun foldLocal(local: Stmt.Local): Stmt.Local {
         val folded = super.foldLocal(local)
         val types = types ?: return folded
@@ -141,9 +145,70 @@ internal class InferredCalls(
         return when (folded) {
             is Expr.Path -> path(e, folded, own, types.ownerInstantiations[e])
             is Expr.Struct -> own?.let { folded.copy(path = withArguments(named(folded.path), it) ?: return folded) } ?: folded
-            is Expr.MethodCall -> arrayCall(e, folded) ?: conversion(e as Expr.MethodCall, folded) ?: withTurbofish(folded, own)
+            is Expr.MethodCall -> arrayCall(e, folded) ?: conversion(e as Expr.MethodCall, folded) ?: withTurbofish(withShapes(e as Expr.MethodCall, folded), own)
+            is Expr.Call -> defaultArray(e, folded) ?: withShapes(e as Expr.Call, folded)
             else -> folded
         }
+    }
+
+    /** `[0; N]` for the `Default::default()` of an array of numbers: the name of the trait alone tells Kotlin no type. */
+    private fun defaultArray(e: Expr, folded: Expr.Call): Expr? {
+        if ((folded.func as? Expr.Path)?.path?.cleanIdentStrings()?.takeLast(2) != listOf("Default", "default")) return null
+        val array = (types!!.typeOf(e) as? RustType.Named)?.takeIf { it.name == RustType.ARRAY } ?: return null
+        val type = crate.written(array, place.module, types!!) as? SynType.Array ?: return null
+        val number = (types!!.known(array.arguments.first()) as? RustType.Named)?.takeIf { it.name in NUMBERS } ?: return null
+        val zero = if (number.name.startsWith("f")) "0.0" else "0"
+        return parseRustExpr("[$zero; ${type.len.toTokenStream()}]")
+    }
+
+    private fun withShapes(e: Expr.Call, folded: Expr.Call): Expr.Call = folded.copy(args = withShapes(e.func, e.args.toList(), folded.args))
+
+    private fun withShapes(e: Expr.MethodCall, folded: Expr.MethodCall): Expr.MethodCall {
+        val trait = crate.index.shapeTrait(e.method.cleanIdent())
+        return folded.copy(
+            receiver = trait?.let { shaped(e.receiver, folded.receiver, it) } ?: folded.receiver,
+            args = withShapes(e, e.args.toList(), folded.args),
+        )
+    }
+
+    /** The [arguments] of the function that [called] names or calls, with those that it asks a trait of shapes of as [shaped]. */
+    private fun withShapes(called: Expr, arguments: List<Expr>, folded: ExprList): ExprList {
+        val asked = types!!.asked[called]?.takeIf { traits -> traits.any { it != null } } ?: return folded
+        val written = folded.toList().zip(arguments).zip(asked) { (value, argument), trait -> trait?.let { shaped(argument, value, it) } ?: value }
+        return (callOf(called, written) as Expr.Call).args
+    }
+
+    /** [folded], which is [e], in the struct that implements [trait] for the slice or the tuple that it is. */
+    private fun shaped(e: Expr, folded: Expr, trait: CrateItem): Expr? = shaped(types!!.typeOf(e) ?: return null, folded, trait)
+
+    private fun shaped(type: RustType, value: Expr, trait: CrateItem): Expr? {
+        val (shape, names) = types!!.shapeOf(type, trait) ?: return null
+        val path = crate.pathOf(shape.struct, place.module).joinToString("::")
+        return callOf(parseRustExpr(path), listOf(withShapedParts(shape, names, value)))
+    }
+
+    /** [value], a tuple, with each part in a struct that [shape] asks a trait of shapes of in turn. */
+    private fun withShapedParts(shape: CrateShape, names: Map<String, RustType>, value: Expr): Expr {
+        val held = (shape.held as? SynType.Tuple)?.elems?.toList() ?: return value
+        val generics = (shape.struct.item as Item.Struct).generics
+        val parts =
+            held.map { part ->
+                (part as? SynType.Path)
+                    ?.path
+                    ?.singleSegment()
+                    ?.cleanIdent()
+                    ?.takeIf { it in names }
+            }
+        val traits =
+            parts.map { name ->
+                generics.boundsOf(name ?: return@map null).firstNotNullOfOrNull { crate.index.resolve(it.cleanIdentStrings(), shape.struct.module) }
+            }
+        val written = (types!!.unwrapParen(value) as? Expr.Tuple)?.elems?.toList() ?: held.indices.map { parseRustExpr("part$it") }
+        val shaped = written.withIndex().map { (at, part) -> traits[at]?.let { shaped(names.getValue(parts[at]!!), part, it) } }
+        if (shaped.all { it == null }) return value
+        val tuple = written.zip(shaped) { part, inStruct -> (inStruct ?: part).toTokenStream().toString() }.joinToString(", ", "(", ")")
+        if (types!!.unwrapParen(value) is Expr.Tuple) return parseRustExpr(tuple)
+        return parseRustExpr("{ let (${held.indices.joinToString(", ") { "part$it" }}) = ${value.toTokenStream()}; $tuple }")
     }
 
     private fun withTurbofish(call: Expr.MethodCall, own: Instantiation?): Expr {

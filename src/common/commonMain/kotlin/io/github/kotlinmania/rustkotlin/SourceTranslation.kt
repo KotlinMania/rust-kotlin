@@ -13,6 +13,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PointerMutability
@@ -277,6 +278,9 @@ internal class KotlinJ2KEmitter(
     internal var currentBorrowedPlaceLocals: Set<String> = emptySet()
     internal var currentAddressableLocals: Map<String, String> = emptyMap()
     internal var currentArrayPointerLocals: Map<String, ArrayPointee> = emptyMap()
+
+    /** Whether the file needs [renderReadBackByValue]. */
+    internal var readsBackByValue: Boolean = false
     internal var currentCopiedRead: CopiedRead? = null
 
     /** The statement that stores each local part of an array in the array again, by the Kotlin name of the local. */
@@ -711,6 +715,7 @@ internal class KotlinJ2KEmitter(
                         memberDeclarations = pendingTopLevelTestFns,
                     ).render()
         }
+        if (readsBackByValue) renderedItems += renderReadBackByValue()
         return Triple(renderedItems, indexedTopLevelFnKeys, standaloneItems)
     }
 
@@ -1276,8 +1281,8 @@ private class KotlinFileImportSynthesizer(
             }
         }
         val combinedExtraTypeImports = linkedSetOf<String>()
-        combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
         TranslationSession.architectureEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
+        combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
         for ((method, module) in TranslationSession.returnDispatchedTraits.extensions()) {
             val name = rustFunctionIdentToKotlin(method)
             val declaringPackage = (listOfNotNull(headerContext.projectNamespace) + module.map(::rustModuleIdentToKotlin)).joinToString(".")
@@ -1396,8 +1401,9 @@ private class KotlinFileImportSynthesizer(
         synthesizeSpecialFallbackImports(extraImports, bodyTokens)
 
         val seenImportedSimpleNames = hashSetOf<String>()
+        val primitiveImports = shadowedPrimitivesOf(emitter.file).filter(bodyTokens::hasUnqualifiedIdent).map { "import $activeCoreNs.$it" }
         val importLines =
-            (useImportLines + emitter.hoistedLocalUseImports + extraImports)
+            (primitiveImports + useImportLines + emitter.hoistedLocalUseImports + extraImports)
                 .map(String::trim)
                 .filter(String::isNotEmpty)
                 .distinct()
@@ -1942,15 +1948,19 @@ internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
                 }
 
                 override fun visitPath(p: Path) {
-                    p.lastCleanIdent()?.let { raw ->
-                        val depIdx =
-                            indexByRawName[raw]
-                                ?: indexByRawName[KotlinNamingPolicy.Default.toConstIdentifier(raw)]
-                        if (depIdx != null && depIdx != cIdx) {
-                            deps[cIdx] += depIdx
-                        }
-                    }
+                    p.lastCleanIdent()?.let(::addDependency)
                     super.visitPath(p)
+                }
+
+                /** `assert!(A == B)` reads the constants that its tokens name. */
+                override fun visitMacro(m: Macro) {
+                    indexByRawName.keys.filter { m.tokens.hasAnyIdent(setOf(it)) }.forEach(::addDependency)
+                    super.visitMacro(m)
+                }
+
+                private fun addDependency(raw: String) {
+                    val depIdx = indexByRawName[raw] ?: indexByRawName[KotlinNamingPolicy.Default.toConstIdentifier(raw)]
+                    if (depIdx != null && depIdx != cIdx) deps[cIdx] += depIdx
                 }
             }
         cItem.initializer()?.let(collector::visitExpr)

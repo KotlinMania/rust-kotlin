@@ -1824,7 +1824,7 @@ private class StructDeclarationEmitter(
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
                     } else {
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = " +
-                            "$typeName(${(fieldNameAndTypes.map { cloneFieldText(it.first, it.second) } + constsToPass).joinToString(", ")})"
+                            "$typeName(${(fieldNameAndTypes.map { emitter.cloneFieldText(it.first, it.second) } + constsToPass).joinToString(", ")})"
                     }
             }
             if (!isDataClass && !isOpaqueHandle && liveField == null) {
@@ -2830,6 +2830,7 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
                 appendDiscriminantConversionMethods(sb, indent, attachedMembers, "kmDiscriminant()", intRetType)
             }
         }
+        if (typeParams.isEmpty()) enumCloneText(item, typeName, "$indent    ")?.let { sb.append('\n').append(it).append('\n') }
         if (attachedMembers.isNotEmpty()) sb.append('\n').append(attachedMembers).append('\n')
         sb.append(indent).append("}")
         sb.toString()

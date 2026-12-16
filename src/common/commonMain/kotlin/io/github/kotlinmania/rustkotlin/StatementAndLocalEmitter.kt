@@ -1646,6 +1646,12 @@ private fun KotlinJ2KEmitter.inferLocalClosureParamTypes(
     return inferred to inferredReturnType
 }
 
+/** Whether both are lists: what a function says of the list it returns names its own `T`, which its caller does not have. */
+private fun isSameCollection(type: String, other: String): Boolean =
+    LISTS.any { type.startsWith(it) } && LISTS.any { other.startsWith(it) }
+
+private val LISTS = listOf("List<", "MutableList<")
+
 internal fun KotlinJ2KEmitter.recordLocalInferredType(
     patText: String,
     typeAnnotation: String?,
@@ -1746,7 +1752,8 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 for (idx in 0 until minOf(patElems.size, elemTypes.size)) {
                     val pIdent = extractRawParamIdent(patElems[idx]) ?: continue
                     val ktName = scopeBuilder.resolveLocalKotlinName(pIdent) ?: rustValueIdentToKotlin(pIdent)
-                    val elemTy = elemTypes[idx].trim()
+                    val inferred = if (declaredTypes == null) expressionTypes?.elementOf(initExpr, idx)?.let { renderType(it, selfTypeName).trim() } else null
+                    val elemTy = inferred?.takeIf { isSameCollection(it, elemTypes[idx].trim()) } ?: elemTypes[idx].trim()
                     if (isConcreteTupleElemType(elemTy)) {
                         currentTypedLocals = currentTypedLocals + (ktName to elemTy)
                         if (elemTy.all { it.isLetterOrDigit() || it == '_' }) {
@@ -2583,9 +2590,12 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         explicitLocalAnnotation == null ||
             explicitLocalAnnotation in setOf("List<*>", "MutableList<*>", "List<Any?>", "MutableList<Any?>")
     val inferredArrayTarget =
-        if (explicitLocalAnnotation == null && (unwrappedInitExpr is Expr.Array || unwrappedInitExpr is Expr.Repeat)) {
+        if (explicitLocalAnnotation == null &&
+            unwrappedArrayInit != null &&
+            (unwrappedInitExpr === unwrappedArrayInit || (unwrappedInitExpr as? Expr.Reference)?.mutability != null)
+        ) {
             val allowPartialRangeSlice =
-                unwrappedInitExpr is Expr.Repeat && inferExplicitArrayElementRenderedType(unwrappedInitExpr.expr, selfTypeName) == null
+                unwrappedArrayInit is Expr.Repeat && inferExplicitArrayElementRenderedType(unwrappedArrayInit.expr, selfTypeName) == null
             inferUntypedArrayLocalTargetTypeFromRemainingStmts(
                 pat,
                 remainingStmts,

@@ -28,6 +28,9 @@ import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.parse2
 import io.github.kotlinmania.syn.span
 
+/** How arithmetic on bytes and shorts ends, which Kotlin computes as `Int` or `UInt`. */
+private val NARROWED_SUFFIXES = listOf(").toUByte()", ").toUShort()", ").toByte()", ").toShort()")
+
 internal fun KotlinJ2KEmitter.atomicRecvExpr(
     expr: Expr,
     rendered: String,
@@ -136,7 +139,7 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     indent: String,
     selfTypeName: String?,
 ): String {
-    val targetTy = currentExpectedParseTargetType?.removeSuffix("?")?.trim()
+    val targetTy = expandValueAlias(currentExpectedParseTargetType?.removeSuffix("?")?.trim())
     val effectiveContainerTy =
         targetTy ?: currentEnclosingReturnRenderedType
             ?.takeIf { callArgumentNestingDepth == 0 && !inLocalInitializerPosition }
@@ -289,7 +292,8 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
         is Expr.Paren -> {
             val innerExpr = expr.expr
             val rendered = renderExpr(innerExpr, indent, selfTypeName)
-            if (innerExpr is Expr.Unary && innerExpr.op is UnOp.Deref) {
+            val isNarrowed = innerExpr is Expr.Binary && NARROWED_SUFFIXES.any(rendered::endsWith) && hasNoTopLevelSpacesOrColons(rendered)
+            if (isNarrowed || (innerExpr is Expr.Unary && innerExpr.op is UnOp.Deref)) {
                 rendered
             } else {
                 "($rendered)"
@@ -841,8 +845,10 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         NumericKind.I64, NumericKind.I128 -> "0L"
                         else -> "0"
                     }
+                val openRange = expectedRenderedType(expr).takeIf { end == null }?.headKotlinTypePath()?.takeIf { it.simpleKotlinTypeName() == "RangeFrom" }
                 when {
                     start != null && end != null -> "$start$op$end"
+                    start != null && openRange != null -> "$openRange($start)"
                     start != null -> "$start${op}Int.MAX_VALUE"
                     end != null -> "$zeroForEnd$op$end"
                     else -> "0 until 0"
@@ -1776,7 +1782,8 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
         }
     currentClosureLabel = assignedLabel
     val explicitClosureRet = extractReturnSynType(expr.output)?.let { renderType(it, selfTypeName) }
-    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType
+    val inferredClosureRet = if (hasDirectReturn) expressionTypes?.resultOf(expr)?.let { renderType(it, selfTypeName) } else null
+    val effectiveClosureRet = explicitClosureRet ?: prevClosureExpectedReturnType ?: inferredClosureRet
     val closureRetKind = effectiveClosureRet?.let(this::resolveNumericKind)
     val prevOuterEnclosingRet = outerEnclosingReturnRenderedType
     outerEnclosingReturnRenderedType = prevEnclosingRet ?: prevOuterEnclosingRet
@@ -2223,6 +2230,17 @@ internal fun KotlinJ2KEmitter.renderClosureParam(
             }
         }
         is Pat.Reference -> renderClosureParam(pat.pat, idx, selfTypeName, nestedTuple, hoistedDestructurings, allocateTupleTemp)
+        is Pat.TupleStruct -> {
+            val held = if (nestedTuple) allocateTupleTemp() else "param$idx"
+            val elems = pat.elems.toList()
+            elems.forEachIndexed { at, elem ->
+                val parts = mutableListOf<String>()
+                val name = renderClosureParam(elem, at, selfTypeName, nestedTuple = true, parts, allocateTupleTemp)
+                if (name.isNotEmpty()) hoistedDestructurings += "val $name = $held.${if (elems.size == 1) "value" else "field$at"}"
+                hoistedDestructurings += parts
+            }
+            held
+        }
         else -> "param$idx"
     }
 

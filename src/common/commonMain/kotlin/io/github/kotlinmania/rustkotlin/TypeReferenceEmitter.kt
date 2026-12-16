@@ -727,9 +727,9 @@ internal fun KotlinJ2KEmitter.isAtomicPostfixReceiver(sourceExpr: Expr, rendered
     if (core is Expr.Paren && hasOuterBalancedParens(rendered)) return true
     return when (core) {
         is Expr.Path, is Expr.Field, is Expr.Lit ->
-            rendered.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '\'' || it == '"' } &&
-                !rendered.contains("..")
-        is Expr.MethodCall, is Expr.Index, is Expr.Call, is Expr.Tuple, is Expr.Array ->
+            rendered in activeGuardBindingSubstitutions.values ||
+                (rendered.all { it.isLetterOrDigit() || it == '_' || it == '.' || it == '\'' || it == '"' } && ".." !in rendered)
+        is Expr.MethodCall, is Expr.Index, is Expr.Call, is Expr.Tuple, is Expr.Array, is Expr.Paren ->
             hasNoTopLevelSpacesOrColons(rendered) || (rendered.startsWith("run {") && rendered.endsWith("}"))
         else -> false
     }
@@ -904,6 +904,9 @@ private fun isSliceOrStrSynType(ty: SynType): Boolean {
     return unwrapped is SynType.Path && unwrapped.qself == null && unwrapped.path.isIdent("str")
 }
 
+/** The library types whose arrays exist to be written element by element. */
+private val CELLS_WRITTEN_IN_PLACE = setOf("MaybeUninit", "Wrapping")
+
 private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: String?): String {
     val elemRendered = renderType(ty.elem, selfTypeName)
     if (elemRendered == "Boolean") return "BooleanArray"
@@ -925,7 +928,7 @@ private fun KotlinJ2KEmitter.renderArrayType(ty: SynType.Array, selfTypeName: St
                     isOptionFnTypeAliasRenderedType(elemRendered) -> "${elemRendered}Fn"
                     else -> elemRendered
                 }
-            if (nonNullElem.asKotlinRenderedType()?.simpleName == "MaybeUninit" ||
+            if (nonNullElem.asKotlinRenderedType()?.simpleName in CELLS_WRITTEN_IN_PLACE ||
                 nonNullElem.startsWith("MutableList<MaybeUninit<")
             ) {
                 "MutableList<$nonNullElem>"

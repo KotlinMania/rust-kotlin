@@ -2588,6 +2588,10 @@ internal fun KotlinJ2KEmitter.controlFlowVariantMatchInfo(pat: Pat.TupleStruct):
 }
 
 internal fun KotlinJ2KEmitter.renderMatchLit(lit: Lit, subjectType: String? = null): String {
+    if ((lit as? Lit.Int)?.value?.suffix() == "" && currentExpectedNumericKind == null) {
+        val kind = expressionTypes?.comparedWith(lit)?.let { resolveNumericKind(renderType(it, null)) }
+        if (kind != null) return withExpectedNumericKind(kind) { renderLit(lit) }
+    }
     val cleanSubjectType = subjectType?.removeSuffix("?")?.trim()
     val savedParseTarget = currentExpectedParseTargetType
     val base =

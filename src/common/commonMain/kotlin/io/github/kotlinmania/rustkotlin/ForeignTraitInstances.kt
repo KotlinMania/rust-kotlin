@@ -456,6 +456,9 @@ internal class ForeignTraitModule private constructor(
 internal class ForeignTraitInstances(
     sources: List<Pair<String, String>>,
 ) {
+    val shapes = ShapeImplementations(sources)
+    private val merged = MergedTraits(sources)
+
     private val modules: List<ForeignTraitModule> by lazy(LazyThreadSafetyMode.NONE) {
         sources.mapNotNull { (path, text) ->
             if ("trait " !in text || !FOREIGN_IMPL.containsMatchIn(text)) return@mapNotNull null
@@ -468,7 +471,7 @@ internal class ForeignTraitInstances(
 
     fun rewrite(file: File): File {
         ForeignTraitModule.of(emptyList(), file)?.let { return it.instantiate(file) }
-        return modules.fold(file) { rewritten, module -> module.useInstances(rewritten) }
+        return modules.fold(shapes.rewrite(merged.rewrite(file))) { rewritten, module -> module.useInstances(rewritten) }
     }
 
     private companion object {

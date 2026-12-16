@@ -6,6 +6,7 @@ import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.gen.Fold
+import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.token.As
 
 /** Rust's 128-bit integers, by the Kotlin type they become. */
@@ -54,4 +55,17 @@ internal fun separateShadowedPrimitives(file: File, source: String): File {
             )
         }
     }.foldFile(imported)
+}
+
+/** The primitives whose Kotlin names an import of [file] had before [separateShadowedPrimitives]: here they are Rust's. */
+internal fun shadowedPrimitivesOf(file: File): Set<String> {
+    val names = mutableSetOf<String>()
+    object : Visit() {
+        override fun visitUseTree(u: UseTree) {
+            val name = (u as? UseTree.Name)?.ident?.cleanIdent()
+            if (name in WIDE_INTEGERS && (u as UseTree.Name).rename != null) names += name!!
+            super.visitUseTree(u)
+        }
+    }.visitFile(file)
+    return names
 }

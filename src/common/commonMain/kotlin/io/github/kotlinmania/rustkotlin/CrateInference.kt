@@ -5,13 +5,16 @@ import io.github.kotlinmania.procmacro2.TokenTree
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
+import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.gen.Fold
 
 /** Where a body stands: its module, and the implementation around it. */
@@ -30,9 +33,17 @@ internal class CrateInference(
 ) {
     private val compiled = hashMapOf<CfgTargetProfile, CompiledCrate>()
 
+    /** What the crates declare that this one is compiled with. */
+    var dependencies: List<CrateFile> = emptyList()
+        set(declared) {
+            if (field === declared || declared.isEmpty()) return
+            field = declared
+            compiled.clear()
+        }
+
     private fun current(): CompiledCrate {
         val profile = TranslationSession.cfgTargetProfile
-        return compiled.getOrPut(profile) { CompiledCrate(crate.files(profile)) }
+        return compiled.getOrPut(profile) { CompiledCrate(crate.files(profile), dependencies) }
     }
 
     /** [file] with what rustc infers of its calls written out. */
@@ -47,6 +58,9 @@ internal class CrateInference(
         return ExpressionTypes(of, of.moduleOf(file) ?: return null, file)
     }
 
+    /** The items of the crate, as the target profile that is translated compiles them. */
+    val index: CrateIndex get() = current().index
+
     /** The struct that the crate declares as [name], where it declares one only. */
     fun structNamed(name: String): Item.Struct? = current().structs[name]?.singleOrNull()
 }
@@ -54,8 +68,9 @@ internal class CrateInference(
 /** The files of a crate as one target profile compiles them. */
 internal class CompiledCrate(
     private val files: List<CrateFile>,
+    dependencies: List<CrateFile> = emptyList(),
 ) {
-    val index = CrateIndex(files)
+    val index = CrateIndex(files, dependencies)
 
     val structs: Map<String, List<Item.Struct>> by lazy(LazyThreadSafetyMode.NONE) {
         index.items.mapNotNull { it.item as? Item.Struct }.groupBy { it.ident.cleanIdent() }
@@ -130,7 +145,22 @@ internal class CompiledCrate(
 
     private fun Generics.hasConst(): Boolean = params.toList().any { it is GenericParam.ConstParam }
 
-    private val inferredAnywhere: Set<String> by lazy(LazyThreadSafetyMode.NONE) { inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + "try_into" }
+    /** The methods of the traits of [ShapeImplementations], and the functions that ask those traits of a parameter. */
+    private val ofShapes: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val traits = TranslationSession.foreignTraits.shapes.structs.keys
+        if (traits.isEmpty()) return@lazy emptySet()
+        val functions = index.items.mapNotNull { (it.item as? Item.Fn)?.sig } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig } }
+        val asking =
+            functions.filter { sig ->
+                sig.inputs.toList().any { input -> ((input as? FnArg.Typed)?.patType?.ty as? SynType.ImplTrait)?.toTokenStream()?.hasAnyIdent(traits) == true }
+            }
+        val methods = index.items.filter { it.path.last() in traits }.flatMap { (it.item as? Item.Trait)?.items.orEmpty().filterIsInstance<TraitItem.Fn>() }
+        (asking + methods.map { it.sig }).mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
+    private val inferredAnywhere: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + ofShapes + setOf("try_into", "default")
+    }
 
     /** Whether [tokens], a body at [place], may leave something out that [InferredCalls] writes. */
     fun leavesOut(place: Place, tokens: TokenStream): Boolean {
@@ -239,6 +269,8 @@ internal class CompiledCrate(
             known.name == RustType.MUT_SLICE -> "&mut [${arguments[0]}]"
             known.name == "str" -> "&str"
             known.isParameter || known.name in WRITABLE -> known.name + generics
+            known.name in RustType.NON_ZERO -> "core::num::${known.name}"
+            known.name == "RangeFrom" -> "core::ops::${known.name}$generics"
             else -> null
         }
     }
@@ -246,6 +278,8 @@ internal class CompiledCrate(
     /** The names that [module] has for [item]. */
     fun pathOf(item: CrateItem, module: List<String>): List<String> {
         val name = item.path.last()
+        val dependency = item.path.first()
+        if (dependency.startsWith(DEPENDENCY)) return listOf(dependency.removePrefix(DEPENDENCY)) + item.path.drop(1)
         return if (index.resolve(listOf(name), module)?.path == item.path) listOf(name) else listOf("crate") + item.path
     }
 
@@ -272,25 +306,37 @@ internal class CompiledCrate(
 }
 
 /** A value for each of some expressions. Two that read the same are two expressions. */
-internal class ExprMap<V> {
-    private val found = hashMapOf<String, MutableList<Pair<Expr, V>>>()
-
-    val values: List<V> get() = found.values.flatMap { bucket -> bucket.map { it.second } }
-
-    operator fun get(e: Expr): V? = found[keyOf(e)]?.lastOrNull { it.first === e }?.second
-
-    operator fun set(e: Expr, value: V) {
-        found.getOrPut(keyOf(e)) { mutableListOf() } += e to value
-    }
-
-    /** What is quick to read of [e] and keeps most others apart from it. */
-    private fun keyOf(e: Expr): String =
-        when (e) {
+internal class ExprMap<V> : NodeMap<Expr, V>() {
+    override fun keyOf(node: Expr): String {
+        val e = node
+        return when (e) {
             is Expr.MethodCall -> ".${e.method}"
             is Expr.Call -> "(${e.args.size} ${(e.func as? Expr.Path)?.path?.lastCleanIdent()}"
             is Expr.Path -> e.path.lastCleanIdent().orEmpty()
             else -> e::class.simpleName.orEmpty()
         }
+    }
+}
+
+/** A value for each of some literals of patterns. */
+internal class LitMap<V> : NodeMap<Lit, V>() {
+    override fun keyOf(node: Lit): String = node.toTokenStream().toString()
+}
+
+/** A value for each of some parts of a file, where two that read the same are two. */
+internal abstract class NodeMap<K : Any, V> {
+    private val found = hashMapOf<String, MutableList<Pair<K, V>>>()
+
+    val values: List<V> get() = found.values.flatMap { bucket -> bucket.map { it.second } }
+
+    operator fun get(node: K): V? = found[keyOf(node)]?.lastOrNull { it.first === node }?.second
+
+    operator fun set(node: K, value: V) {
+        found.getOrPut(keyOf(node)) { mutableListOf() } += node to value
+    }
+
+    /** What is quick to read of [node] and keeps most others apart from it. */
+    protected abstract fun keyOf(node: K): String
 }
 
 /** Whether a type of this starts with `<`, as in `<T as Trait>::Output`. */

@@ -25,10 +25,10 @@ class TraitOnForeignIntegersTest {
     @Test
     fun eachFunctionIsWrittenForEachOfTheTypes() {
         val kt = inPackage("sha")
-        assertContains(kt, "fun blockWrappingU32(upperH: List<Wrapping<UInt>>, m: List<Wrapping<UInt>>): List<Wrapping<UInt>>")
-        assertContains(kt, "fun blockWrappingU64(upperH: List<Wrapping<ULong>>, m: List<Wrapping<ULong>>): List<Wrapping<ULong>>")
+        assertContains(kt, "fun blockWrappingU32(upperH: MutableList<Wrapping<UInt>>, m: List<Wrapping<UInt>>): MutableList<Wrapping<UInt>>")
+        assertContains(kt, "fun blockWrappingU64(upperH: MutableList<Wrapping<ULong>>, m: List<Wrapping<ULong>>): MutableList<Wrapping<ULong>>")
         assertContains(kt, "val SHA2_BIG_SIGMA_0_WRAPPING_U32: UInt = 2u")
-        assertContains(kt, "listOf(Wrapping(0x428a2f98d728ae22uL), Wrapping(0x7137449123ef65cduL))")
+        assertContains(kt, "mutableListOf(Wrapping(0x428a2f98d728ae22uL), Wrapping(0x7137449123ef65cduL))")
         assertContains(kt, "fun sha2RotrWrappingU32(value: Wrapping<UInt>, count: UInt): Wrapping<UInt> = Wrapping(value.value.rotateRight(count))")
         assertFalse("interface Sha2" in kt, kt)
     }

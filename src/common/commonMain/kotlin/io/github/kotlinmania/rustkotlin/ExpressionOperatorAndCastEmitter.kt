@@ -139,6 +139,15 @@ private fun narrowWidenAndNarrowMethods(kind: NumericKind?, allowUnsigned: Boole
         else -> null
     }
 
+/** The text of [operand] as the `UByte` or `UShort` that it is in Rust: the arithmetic of both gives `UInt` in Kotlin. */
+private fun KotlinJ2KEmitter.narrowed(text: String, operand: Expr, kind: NumericKind?): String {
+    val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true)?.takeIf { kind == NumericKind.U8 || kind == NumericKind.U16 } ?: return text
+    val op = (unwrapParenOrGroupExpr(operand) as? Expr.Binary)?.op
+    val isArithmetic = op is BinOp.Add || op is BinOp.Sub || op is BinOp.Mul || op is BinOp.Div || op is BinOp.Rem
+    if (!isArithmetic || text.removeSuffix(")").endsWith(").$narrow")) return text
+    return if (text.startsWith("(") && text.endsWith(")")) "$text.$narrow" else "($text).$narrow"
+}
+
 private enum class DerefPlaceKind {
     RAW_POINTER,
     MUTABLE_REFERENCE,
@@ -747,7 +756,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (leftNullableScalarKind != null) {
             unwrapNullableScalarFieldOperand(leftOperand, rawLeftRendered, selfTypeName)?.first ?: rawLeftRendered
         } else {
-            rawLeftRendered
+            narrowed(rawLeftRendered, leftOperand, binarySharedKind.takeIf { isBitwiseOp })
         }
     val prevSmartBeforeRhs = currentSmartCastNonNullLocals
     if (expr.op is BinOp.And) {
@@ -783,7 +792,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         if (rightNullableScalarKind != null) {
             unwrapNullableScalarFieldOperand(rightOperand, rawRightRendered, selfTypeName)?.first ?: rawRightRendered
         } else {
-            rawRightRendered
+            narrowed(rawRightRendered, rightOperand, binarySharedKind.takeIf { isBitwiseOp })
         }
     val isMismatchedExplicitKinds =
         !isShiftOp &&
@@ -994,13 +1003,18 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                 expr.op is BinOp.Mul ||
                 expr.op is BinOp.Div ||
                 expr.op is BinOp.Rem
+        val operandKind =
+            when {
+                isNarrowComparisonLiteralOperand(leftOperand, rightInferredKind ?: NumericKind.I32) -> rightInferredKind
+                isNarrowComparisonLiteralOperand(rightOperand, leftInferredKind ?: NumericKind.I32) -> leftInferredKind
+                else -> leftInferredKind.takeIf { it == rightInferredKind }
+            }
         val narrowCast =
             if (isPlainNarrowArithOp &&
-                leftInferredKind != null &&
-                leftInferredKind == rightInferredKind &&
-                (currentExpectedNumericKind == null || currentExpectedNumericKind == leftInferredKind)
+                operandKind != null &&
+                (currentExpectedNumericKind == null || currentExpectedNumericKind == operandKind)
             ) {
-                when (leftInferredKind) {
+                when (operandKind) {
                     NumericKind.U8 -> "toUByte()"
                     NumericKind.U16 -> "toUShort()"
                     NumericKind.I8 -> "toByte()"

@@ -56,7 +56,7 @@ private fun KotlinJ2KEmitter.readsValue(place: Expr, selfTypeName: String?): Boo
             is Expr.Field -> declaredFieldType(place, selfTypeName)
             is Expr.Index -> declaredElementType(place, selfTypeName)
             else -> null
-        } ?: sourceInitializerType(place)
+        } ?: sourceInitializerType(place) ?: expressionTypes?.typeOf(place)
     return declared != null && unwrapSynType(declared) !is SynType.Reference && unwrapSynType(declared) !is SynType.Ptr
 }
 
@@ -108,8 +108,34 @@ private fun KotlinJ2KEmitter.holdsWritableValue(struct: Item.Struct, depth: Int)
     }
 
 /** The copy of a field a derived `clone()` makes: an array of its own, not the one the original holds. */
-internal fun cloneFieldText(name: String, renderedType: String): String =
-    if (renderedType.trim() in PRIMITIVE_ARRAY_TYPES) "$name.copyOf()" else name
+internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String): String {
+    val type = expandValueAlias(renderedType)?.trim().orEmpty()
+    return when {
+        type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
+        type.startsWith("MutableList<") -> "$name.toMutableList()"
+        else -> name
+    }
+}
+
+/**
+ * The derived `clone()` of an enum whose variants hold arrays: the copy has arrays of its own. Null for an enum that
+ * holds none, where the library's `clone()` gives the value itself.
+ */
+internal fun KotlinJ2KEmitter.enumCloneText(item: Item.Enum, typeName: String, indent: String): String? {
+    if (!hasDeriveTrait(item.attrs, "Clone")) return null
+    val branches =
+        item.variants.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }.map { variant ->
+            val fields = variant.fields.toList()
+            val names =
+                fields.mapIndexed { at, field -> field.ident?.let { rustFieldIdentToKotlin(it.toString()) } ?: tupleFieldPropertyName(at, fields.size) }
+            val copies = fields.zip(names).map { (field, name) -> cloneFieldText("this.$name", renderType(field.ty, typeName)) }
+            val variantName = rustTypeIdentToKotlin(variant.ident.toString())
+            variantName to copies.takeIf { it != names.map { name -> "this.$name" } }
+        }
+    if (branches.all { it.second == null }) return null
+    val lines = branches.joinToString("") { (name, copies) -> "$indent        is $name -> ${copies?.let { "$name(${it.joinToString(", ")})" } ?: "this"}\n" }
+    return "${indent}public open fun clone(): $typeName =\n$indent    when (this) {\n$lines$indent    }"
+}
 
 /** `[value; N]` copies `value` into each element: one Kotlin object in all of them would be written as one. */
 internal fun KotlinJ2KEmitter.copyRepeatedValue(value: Expr, name: String): String {
@@ -125,8 +151,10 @@ internal fun KotlinJ2KEmitter.copyRepeatedValue(value: Expr, name: String): Stri
 internal fun KotlinJ2KEmitter.isWrittenArrayParameter(arg: FnArg.Typed): Boolean =
     (unwrapTransparentPat(arg.patType.pat) as? Pat.Ident)?.mutability != null && declaredValueArray(arg.patType.ty) != null
 
-internal fun arrayParameterCopy(renderedType: String?, name: String): String =
-    if (renderedType?.trim() in PRIMITIVE_ARRAY_TYPES) "$name.copyOf()" else "$name.toMutableList()"
+internal fun KotlinJ2KEmitter.arrayParameterCopy(arg: FnArg.Typed, name: String): String {
+    val type = declaredValueArray(arg.patType.ty)?.let { renderType(it, null).trim() }
+    return if (type in PRIMITIVE_ARRAY_TYPES) "$name.copyOf()" else "$name.toMutableList()"
+}
 
 internal fun KotlinJ2KEmitter.writtenArrayParameterShadow(arg: FnArg.Typed, rawName: String, indent: String): String {
     val parameter = scopeBuilder.resolveLocalKotlinName(rawName) ?: rustValueIdentToKotlin(rawName)
@@ -142,7 +170,7 @@ internal fun KotlinJ2KEmitter.writtenArrayParameterShadow(arg: FnArg.Typed, rawN
         currentTypedLocals = currentTypedLocals + (local to if (isList) "MutableList<${type.substringAfter('<')}" else type)
         if (isList) currentMutableListLocals = currentMutableListLocals + local
     }
-    return "${indent}val $local = ${arrayParameterCopy(type, parameter)}"
+    return "${indent}val $local = ${arrayParameterCopy(arg, parameter)}"
 }
 
 /**
@@ -181,7 +209,8 @@ internal fun KotlinJ2KEmitter.writtenListArrayType(pattern: Pat, initializer: Ex
             ?: (unwrapParenOrGroupExpr(initializer) as? Expr.Call)?.let { resolveCalleeExprReturnSynType(it.func, selfTypeName) }
             ?: return null
     val array = declaredValueArray(declared) ?: return null
-    return renderType(array, selfTypeName).trim().takeIf { it.startsWith("List<") }?.let { "Mutable$it" }
+    val type = renderType(array, selfTypeName).trim()
+    return if (type.startsWith("MutableList<Wrapping<")) type else type.takeIf { it.startsWith("List<") }?.let { "Mutable$it" }
 }
 
 /** [rendered], a list made by [initializer], as a list of its own that can be written. */

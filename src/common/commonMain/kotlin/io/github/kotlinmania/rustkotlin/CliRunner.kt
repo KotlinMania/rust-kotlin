@@ -2379,6 +2379,7 @@ private fun executeTranslate(
                     }
             return baseAbi.copy(symbolPackages = baseAbi.symbolPackages + siblingLibraryAliases.associateWith { librarySymbols })
         }
+        crateMetadata.crateInference.dependencies = externalCrateAbi(entryCfgProfile).declarations
 
         val mergedSubpkgRawLeafNames =
             (metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty()) + crateMetadata.subpackageRawLeafNames

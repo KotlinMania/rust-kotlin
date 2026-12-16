@@ -1552,8 +1552,8 @@ private class MethodCallLoweringContext(
                         emitter.coerceUByteArrayArgToCollection(
                             argExpr,
                             renderedArg = iterAdaptedArg,
-                            argInferredTy = argInferredForRange,
-                            targetCollectionTy = targetCollectionTy,
+                            argumentType = argInferredForRange,
+                            declaredTargetTy = targetCollectionTy,
                         )
                     }
                 }
@@ -3188,6 +3188,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (recvRendered != null && targetTy != null) {
                 emitter.renderKnownIntoConversion(recvRendered, targetTy, receiver, ctx.recvAtom)?.let { return it }
             }
+        }
+        if (rawMethod in setOf("into", "try_into") && args.isEmpty()) {
+            emitter.implementedFunction(expr)?.let { return "${emitter.bindOrQualifyResolvedCrossSymbol(it)}($receiver)" }
+            emitter.renderNonZeroConversion(expr, ctx.recvAtom)?.let { return it }
         }
         if (rawMethod == "take" && args.size == 1) {
             emitter.unwrapRepeatSourceArg(expr.receiver)?.let { repArg ->
@@ -6731,6 +6735,8 @@ private class ZippedForEachLoopEmitter(
         val leafIdents = leaves.mapNotNullTo(linkedSetOf()) { it.rawIdent }
         val mutatesZippedLeaf = derefAssignTargetRaw != null && derefAssignTargetRaw in leafIdents
         if (leaves.size < 3 && !mutatesZippedLeaf) return null
+        // What is only an `Iterable` has no index: such a loop is written by [renderZippedWriteForEach].
+        if (leaves.any { emitter.inferExprRenderedType(it.sliceExpr, selfTypeName)?.startsWith("Iterable<") == true }) return null
 
         val prepLines = mutableListOf<String>()
         val sliceRefs =

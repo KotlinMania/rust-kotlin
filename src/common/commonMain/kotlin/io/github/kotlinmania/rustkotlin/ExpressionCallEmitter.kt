@@ -1630,7 +1630,11 @@ internal class CallLoweringContext(
         val nominalReturnType: String?,
     )
 
-    fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
+    fun resolveStandaloneStaticTraitCall(): ResolvedStaticTraitCall? =
+        declaredStandaloneStaticTraitCall()
+            ?: emitter.implementedFunction(emitter.unwrapParenOrGroupExpr(expr.func))?.let { ResolvedStaticTraitCall(it, nominalReturnType = null) }
+
+    private fun declaredStandaloneStaticTraitCall(): ResolvedStaticTraitCall? {
         val path = emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path ?: return null
         val segments = path.path.segments.toList()
         val hasDisallowedArgs =
@@ -1886,6 +1890,7 @@ internal class CallLoweringContext(
                         expectMutableList = {
                             emitter.calleeExpectsMutableListSliceParam(plainCalleeBase, argIdx) ||
                                 expectedMutRefParamTy?.startsWith("MutableList<") == true ||
+                                emitter.expectedRenderedType(argExpr)?.startsWith("MutableList<") == true ||
                                 emitter
                                     .resolveCallArgExpectedCollectionOrArrayType(expr.func, argIdx, rawArgs.size, selfTypeName)
                                     ?.startsWith("MutableList<") == true
@@ -6991,10 +6996,17 @@ internal fun KotlinJ2KEmitter.inferFixedArrayLengthArgForConstParam(
 internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
     argExpr: Expr,
     renderedArg: String,
-    argInferredTy: String?,
-    targetCollectionTy: String?,
+    argumentType: String?,
+    declaredTargetTy: String?,
 ): String {
+    val argInferredTy = expandValueAlias(argumentType)
     val trimmed = renderedArg.trim()
+    val targetCollectionTy =
+        if (argInferredTy in PRIMITIVE_ARRAY_TYPES && isOfGenericElement(declaredTargetTy)) {
+            listOfArrayElements(declaredTargetTy, requireNotNull(argInferredTy), expectedRenderedType(argExpr))
+        } else {
+            declaredTargetTy
+        }
     val cleanTarget = targetCollectionTy?.removeSuffix("?")?.trim()
     val cleanArgTy = argInferredTy?.removeSuffix("?")?.trim()
     if (cleanTarget != null &&
@@ -7031,6 +7043,26 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
         }
     }
     return coercePrimitiveArrayToList(trimmed, cleanArgTy, cleanTarget) ?: renderedArg
+}
+
+/** Whether [type] is unknown, or a collection of what is no number: of `T`, which a call gives a number for. */
+private fun KotlinJ2KEmitter.isOfGenericElement(type: String?): Boolean {
+    val element =
+        type
+            ?.removeSuffix("?")
+            ?.trim()
+            ?.asKotlinRenderedType()
+            ?.singleTypeArg
+            ?.trim()
+    return type == null || (element != null && resolveNumericKind(element) == null)
+}
+
+/** [declared], a list of `T`, with the element that `T` stands for in a call that gives it an [array]. */
+private fun listOfArrayElements(declared: String?, array: String, expected: String?): String? {
+    if (declared == null || expected == null) return expected ?: declared
+    val element = PrimitiveArrayTypeCatalog.elemType(array, "Float")
+    val isOfElement = expected == array || expected.asKotlinRenderedType()?.singleTypeArg?.trim() == element
+    return if (isOfElement) "${declared.substringBefore('<')}<$element>" else declared
 }
 
 /** A primitive array where a list of its elements is expected: the list that shows the array, or one to write in. */

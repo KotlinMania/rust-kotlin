@@ -306,6 +306,9 @@ internal class ModuleScopeBuilder(
 ) {
     private val moduleUnscopes: MutableList<Unscope> = mutableListOf()
 
+    /** The blocks around each function that is open: what a function binds is not theirs to undo. */
+    private val enclosingUnscopes: MutableList<List<Unscope>> = mutableListOf()
+
     init {
         val (moduleScopeId, _) = scopeData.newScope()
         check(moduleScopeId == ScopeId.module())
@@ -329,11 +332,15 @@ internal class ModuleScopeBuilder(
         val (scopeId, _) = scopeData.newScope()
         check(scopeId != ScopeId.module())
         locals.add(scopeId)
+        enclosingUnscopes.add(unscopes.toList())
+        unscopes.clear()
         return scopeId
     }
 
     fun exitDef(): ScopeNames {
         val scopeId = locals.removeAt(locals.lastIndex)
+        unscopes.clear()
+        unscopes.addAll(enclosingUnscopes.removeAt(enclosingUnscopes.lastIndex))
         return scopeData.mutScope(scopeId)
     }
 

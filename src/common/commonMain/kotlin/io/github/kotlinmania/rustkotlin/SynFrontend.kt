@@ -6,6 +6,7 @@ import io.github.kotlinmania.procmacro2.Punct
 import io.github.kotlinmania.procmacro2.Spacing
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprParse
 import io.github.kotlinmania.syn.File
@@ -765,6 +766,33 @@ internal object SynAstFragmentParser {
  * while preserving outer attributes and source spans.
  */
 internal object RustNextAstNormalizer : Fold() {
+    /** `let whole = e; let pattern = whole;` for `let whole @ pattern = e;`. */
+    override fun foldBlock(block: Block): Block {
+        val stmts =
+            block.stmts.flatMap { stmt ->
+                val local = stmt as? Stmt.Local
+                val whole = local?.pat as? Pat.Ident
+                val parts = whole?.subpat
+                val init = local?.init
+                if (parts == null || init == null || init.diverge != null) {
+                    listOf(stmt)
+                } else {
+                    val name = whole.ident.toString()
+                    val held =
+                        (parts as? Pat.TupleStruct)
+                            ?.elems
+                            ?.toList()
+                            ?.singleOrNull()
+                            ?.takeIf { it !is Pat.Rest }
+                    listOf(
+                        local.copy(pat = whole.copy(atToken = null, subpat = null)),
+                        local.copy(pat = held ?: parts, init = init.copy(expr = parseRustExpr(if (held == null) name else "$name.0"))),
+                    )
+                }
+            }
+        return super.foldBlock(block.copy(stmts = stmts))
+    }
+
     override fun foldType(t: SynType): SynType {
         if (t is SynType.Macro && t.mac.path.segments
                 .last()
@@ -841,7 +869,17 @@ internal object RustNextAstNormalizer : Fold() {
                 }
             }
         }
-        return super.foldExpr(e)
+        return super.foldExpr(arrayConversion(e) ?: e)
+    }
+
+    /** `slice.try_into::<[T; N]>()` for `<[T; N]>::try_from(slice)`, so that a slice becomes an array in one way. */
+    private fun arrayConversion(e: Expr): Expr? {
+        val function = (e as? Expr.Call)?.func as? Expr.Path ?: return null
+        val type = function.qself?.takeIf { it.position == 0 }?.ty ?: return null
+        val array = if (type is SynType.Reference) type.elem else type
+        if (array !is SynType.Array || function.path.segments.size != 1 || function.path.lastCleanIdent() != "try_from") return null
+        val slice = e.args.toList().singleOrNull() ?: return null
+        return (parseRustExpr("slice.try_into::<${type.toTokenStream()}>()") as Expr.MethodCall).copy(receiver = slice)
     }
 
     override fun foldItem(i: Item): Item {

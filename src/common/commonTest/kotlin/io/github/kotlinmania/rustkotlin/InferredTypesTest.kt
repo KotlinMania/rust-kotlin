@@ -90,7 +90,7 @@ class InferredTypesTest {
     @Test
     fun aTypeThatOnlyTheResultTellsIsWritten() {
         val curve = translate("result", "lib.rs" to "pub mod mont;\npub mod curve;", "mont.rs" to MONT, "curve.rs" to CURVE)("common/commonMain:curve/Curve.kt")
-        assertContains(curve, "generate<UByteArray>(n, { UByteArray.zero() })")
+        assertContains(curve, "generate<UByteArray>(n, { constructableZeroUByteArray32() })")
         assertContains(curve, "val zz: Elem<R> = q.elemProduct(z, z)\n    val plain: Elem<Unencoded> = run {")
         assertContains(curve, "val tmp = Elem.zero<R>()")
         assertContains(curve, "val bytes = UByteArray(32) { 0u.toUByte() }")

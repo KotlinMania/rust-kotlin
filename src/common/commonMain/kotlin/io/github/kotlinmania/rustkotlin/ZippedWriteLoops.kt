@@ -5,7 +5,10 @@ import io.github.kotlinmania.rustkotlin.reused.starlark.AssignCount
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.token.Brace
+import io.github.kotlinmania.syn.token.Semi
 
 /** One of the sequences a zipped loop goes through, and the name the loop gives its elements. */
 private class ZippedSequence(
@@ -24,16 +27,17 @@ private class ZippedSequence(
  */
 internal fun KotlinJ2KEmitter.renderZippedWriteLoop(expr: Expr.ForLoop, indent: String, selfTypeName: String?): String? {
     if (expr.label != null) return null
-    return renderZippedWrites(expr.expr, expr.pat, expr.body, indent, selfTypeName)
+    return renderZippedWrites(expr.expr, expr.pat, expr.body, atLeast = 2, indent, selfTypeName)
 }
 
-/** The same loop written `x.iter_mut().zip(y).for_each(|(a, b)| *a = f(b))`. */
+/** The same loop written `x.iter_mut().zip(y).for_each(|(a, b)| *a = f(b))`, or over one sequence, `x.iter_mut().for_each(|a| *a ^= b)`. */
 internal fun KotlinJ2KEmitter.renderZippedWriteForEach(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String? {
     val closure = expr.args.first()?.let(::unwrapParenOrGroupExpr) as? Expr.Closure ?: return null
     val pattern = closure.inputs.toList().singleOrNull() ?: return null
-    val block = (unwrapParenOrGroupExpr(closure.body) as? Expr.BlockExpr)?.takeIf { it.label == null }?.block ?: return null
+    val body = unwrapParenOrGroupExpr(closure.body)
+    val block = (body as? Expr.BlockExpr)?.takeIf { it.label == null }?.block ?: Block(Brace.default(), listOf(Stmt.ExprStmt(body, Semi.default())))
     if (returnsFromClosure(block)) return null
-    return renderZippedWrites(expr.receiver, pattern, block, indent, selfTypeName)
+    return renderZippedWrites(expr.receiver, pattern, block, atLeast = 1, indent, selfTypeName)
 }
 
 private fun returnsFromClosure(block: Block): Boolean {
@@ -54,11 +58,12 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
     chain: Expr,
     pattern: Pat,
     body: Block,
+    atLeast: Int,
     indent: String,
     selfTypeName: String?,
 ): String? {
     val sequences = mutableListOf<ZippedSequence>()
-    if (!collectZippedSequences(chain, pattern, sequences) || sequences.size < 2) return null
+    if (!collectZippedSequences(chain, pattern, sequences) || sequences.size < atLeast) return null
     val written = sequences.filter { sequence -> sequence.rawName?.let { writesThroughReference(it, body) } == true }
     val types = sequences.map { inferExprRenderedType(it.source, selfTypeName)?.removeSuffix("?")?.trim() }
     if (written.isEmpty() || written.any { !isArrayOrListType(types[sequences.indexOf(it)]) }) return null

@@ -1,8 +1,10 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.BinOp
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
+import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
@@ -12,6 +14,8 @@ import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UseTree
 import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.token.Brace
+import io.github.kotlinmania.syn.token.Eq
 
 /** A file of the crate with its macros expanded, and the module that it holds. */
 internal class CrateFile(
@@ -58,9 +62,29 @@ internal class CrateImpl(
     val item: Item.Impl,
 )
 
+/** The [struct] that stands for the slice or tuple which the crate implements [trait] on. */
+internal class CrateShape(
+    val trait: CrateItem,
+    val struct: CrateItem,
+) {
+    val held: SynType =
+        (struct.item as Item.Struct)
+            .fields
+            .toList()
+            .single()
+            .ty
+}
+
+/** The function [name] of [impl]. */
+internal class ImplementedFunction(
+    val impl: CrateImpl,
+    val name: String,
+)
+
 /** The items of a crate as one target profile compiles them, found by the paths that its modules name them by. */
 internal class CrateIndex(
     files: List<CrateFile>,
+    dependencies: List<CrateFile> = emptyList(),
 ) {
     private class Module {
         val items = hashMapOf<String, CrateItem>()
@@ -69,29 +93,49 @@ internal class CrateIndex(
     }
 
     private val modules = hashMapOf<List<String>, Module>()
+    private val fileModules = files.map { it.module }.toSet()
     val impls = mutableListOf<CrateImpl>()
 
     /** The implementations of each type, by its path. */
     private val implsOf = hashMapOf<List<String>, MutableList<CrateImpl>>()
 
+    /** The traits that the crate implements on the types of other crates. */
+    val foreignImpls = mutableListOf<CrateImpl>()
+
     init {
         for (file in files) add(file.module, file.file.items)
-        for (impl in impls) {
+        val own = impls.toList()
+        for (file in dependencies) add(file.module, file.file.items)
+        val all = impls.toList()
+        impls.clear()
+        impls += own
+        for (impl in all) {
             val type = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path?.cleanIdentStrings() ?: continue
-            resolve(type, impl.module)?.let { implsOf.getOrPut(it.path) { mutableListOf() } += impl }
+            val item = resolve(type, impl.module)
+            if (item != null) implsOf.getOrPut(item.path) { mutableListOf() } += impl else foreignImpls += impl
         }
     }
+
+    /** The module whose file [module] is written in: itself, or the one that it is a `mod name { … }` of. */
+    fun fileModule(module: List<String>): List<String> =
+        module.indices
+            .map { module.dropLast(it) }
+            .firstOrNull { it in fileModules }
+            .orEmpty()
 
     private fun add(at: List<String>, items: List<Item>) {
         val module = modules.getOrPut(at) { Module() }
         val inBodies =
             object : Visit() {
                 override fun visitItemUse(i: Item.Use) = addUse(module, i.tree, emptyList(), isInBody = true)
+
+                override fun visitItemForeignMod(i: Item.ForeignMod) = addForeign(at, module, i)
             }
         for (item in items) {
             if (itemHasDocOnlyCfg(item)) continue
             when (item) {
                 is Item.Use -> addUse(module, item.tree, emptyList(), isInBody = false)
+                is Item.ForeignMod -> addForeign(at, module, item)
                 is Item.Impl -> {
                     impls += CrateImpl(at, item)
                     inBodies.visitItem(item)
@@ -105,6 +149,33 @@ internal class CrateIndex(
                     item.declaredName()?.let { module.items.getOrPut(it) { CrateItem(at, item) } }
                     if (item is Item.Fn) inBodies.visitItem(item)
                 }
+            }
+        }
+    }
+
+    /** The functions and statics of an `extern` block, which tell their types as any other does. */
+    private fun addForeign(at: List<String>, module: Module, block: Item.ForeignMod) {
+        for (static in block.items.filterIsInstance<ForeignItem.Static>()) {
+            module.items.getOrPut(static.ident.cleanIdent()) {
+                val item =
+                    Item.Static(
+                        attrs = static.attrs,
+                        vis = static.vis,
+                        staticToken = static.staticToken,
+                        mutability = static.mutability,
+                        ident = static.ident,
+                        colonToken = static.colonToken,
+                        ty = static.ty,
+                        eqToken = Eq.default(),
+                        expr = parseRustExpr("()"),
+                        semiToken = static.semiToken,
+                    )
+                CrateItem(at, item)
+            }
+        }
+        for (fn in block.items.filterIsInstance<ForeignItem.Fn>()) {
+            module.items.getOrPut(fn.sig.cleanFnName()) {
+                CrateItem(at, Item.Fn(attrs = fn.attrs, vis = fn.vis, sig = fn.sig, block = Block(Brace.default(), emptyList())))
             }
         }
     }
@@ -143,13 +214,13 @@ internal class CrateIndex(
     /** The module that [path] names in [from]. */
     private fun modulePath(path: List<String>, from: List<String>, seen: MutableSet<Pair<List<String>, String>>): List<String>? {
         var at = from
-        for (name in path) {
+        for ((index, name) in path.withIndex()) {
             at =
                 when (name) {
                     "crate" -> emptyList()
                     "self" -> at
                     "super" -> if (at.isEmpty()) return null else at.dropLast(1)
-                    else -> childModule(at, name, seen) ?: return null
+                    else -> childModule(at, name, seen) ?: listOf(DEPENDENCY + name).takeIf { index == 0 && it in modules } ?: return null
                 }
         }
         return at
@@ -214,6 +285,27 @@ internal class CrateIndex(
         }
     }
 
+    /** What each trait of [ShapeImplementations] is implemented on. */
+    private val shapes: List<CrateShape> by lazy(LazyThreadSafetyMode.NONE) {
+        val names =
+            TranslationSession.foreignTraits.shapes.structs
+                .flatMap { (trait, structs) -> structs.map { it to trait } }
+                .toMap()
+        items.mapNotNull { item ->
+            val trait = names[item.path.last()] ?: return@mapNotNull null
+            CrateShape(resolve(listOf(trait), item.module) ?: return@mapNotNull null, item)
+        }
+    }
+
+    fun shapesOf(trait: CrateItem): List<CrateShape> = shapes.filter { it.trait.path == trait.path }
+
+    /** The trait implemented on slices or tuples that declares the method [name]. */
+    fun shapeTrait(name: String): CrateItem? =
+        shapes
+            .map { it.trait }
+            .distinctBy { it.path }
+            .singleOrNull { trait -> (trait.item as Item.Trait).items.any { it is TraitItem.Fn && it.sig.cleanFnName() == name } }
+
     private companion object {
         const val MAX_CONSTANTS = 16
     }
@@ -233,7 +325,7 @@ internal class CrateIndex(
             }
         }
 
-    val items: List<CrateItem> get() = modules.values.flatMap { it.items.values }
+    val items: List<CrateItem> get() = modules.filterKeys { it.firstOrNull()?.startsWith(DEPENDENCY) != true }.values.flatMap { it.items.values }
 }
 
 internal fun Item.Impl.fns(): List<ImplItem.Fn> = items.filterIsInstance<ImplItem.Fn>().filterNot(::implItemHasDocOnlyCfg)

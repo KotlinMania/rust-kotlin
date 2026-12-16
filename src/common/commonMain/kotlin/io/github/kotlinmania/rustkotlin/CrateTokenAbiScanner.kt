@@ -170,7 +170,22 @@ internal data class CrateFnAstSnapshot(
     val typeNames: Set<String> = emptySet(),
     /** Each function of the crate's modules that one Rust name, scoped by its Kotlin subpackage or simple, picks out. */
     val moduleFnsByName: Map<String, Item.Fn> = emptyMap(),
+    /** The Kotlin names of the functions without a receiver that trait implementations become, by [implementedFunctionKey]. */
+    val implementedFunctions: Map<String, String> = emptyMap(),
 )
+
+/** Tells the function [name] of [impl], an implementation in the Kotlin package [subpackage], from every other. */
+internal fun implementedFunctionKey(subpackage: String, impl: Item.Impl, name: String): String =
+    listOf(
+        subpackage,
+        impl.traitPath
+            ?.path
+            ?.segments
+            ?.last()
+            ?.toTokenStream(),
+        impl.selfType.toTokenStream(),
+        name,
+    ).joinToString("|")
 
 internal object CrateFnAstRegistry {
     private val registry = BoundedDiskCache<CrateFnAstSnapshot>(maxEntries = 256)
@@ -339,6 +354,8 @@ internal object CrateFnAstRegistry {
 
     fun lookupStandaloneStaticTraitMethods(key: String?, owner: String, method: String): List<CrateStandaloneStaticTraitMethod> =
         if (key == null) emptyList() else registry[key]?.standaloneStaticTraitMethods?.get(owner to method).orEmpty()
+
+    fun implementedFunction(key: String?, implementation: String): String? = key?.let { registry[it]?.implementedFunctions?.get(implementation) }
 
     fun hasInherentStaticMethod(key: String?, owner: String, method: String): Boolean =
         key != null && (owner to method) in registry[key]?.inherentStaticMethods.orEmpty()
@@ -537,6 +554,8 @@ internal data class CrateRawAbiMetadata(
     val ownerDefaultTypeArgs: Map<String, List<String?>> = emptyMap(),
 )
 
+private val STANDARD_CRATES = setOf("core", "alloc", "std")
+
 internal data class ExternalCrateAbiMetadata(
     val symbolPackages: Map<String, Map<String, List<String>>> = emptyMap(),
     val twoFieldResultFns: Set<String> = emptySet(),
@@ -552,6 +571,8 @@ internal data class ExternalCrateAbiMetadata(
     val traitConstTypes: Map<String, String> = emptyMap(),
     val structFieldTypes: Map<String, String> = emptyMap(),
     val classTypeParams: Map<String, List<String>> = emptyMap(),
+    /** What each dependency declares, as Rust. */
+    val declarations: List<CrateFile> = emptyList(),
 )
 
 private val NON_DEREF_SIMPLE_PARAM_TYPES: Set<String> =
@@ -1024,6 +1045,7 @@ private class CrateAbiSessionScanner(
     private val companionFnArities = linkedMapOf<String, MutableSet<Int>>()
     private val crateStandaloneTraitFnCandidates = linkedMapOf<String, MutableList<CrateStandaloneTraitFnSpec>>()
     private val methodResultErrorCandidates = linkedMapOf<Pair<String, String>, MutableList<List<String>>>()
+    private val implementedFunctions = hashMapOf<String, String>()
     private val standaloneStaticTraitMethods = linkedMapOf<Pair<String, String>, MutableList<CrateStandaloneStaticTraitMethod>>()
     private val inherentStaticMethods = linkedSetOf<Pair<String, String>>()
     private val seenStandaloneFromKeys = linkedSetOf<Pair<String, String>>()
@@ -1199,6 +1221,7 @@ private class CrateAbiSessionScanner(
                         typeAliasesByKtName = uniqueTypeAliases,
                         typeNames = crateTypeNames.toSet(),
                         moduleFnsByName = uniqueModuleFns,
+                        implementedFunctions = implementedFunctions.toMap(),
                     ),
                 )
                 key
@@ -2992,6 +3015,7 @@ private class CrateAbiSessionScanner(
                                                     }
                                                 registerSymbol(standaloneKtName, curSubpkg)
                                                 recordStandaloneStaticMethod(item, memberItem, standaloneKtName)
+                                                implementedFunctions[implementedFunctionKey(curSubpkg, item, memberItem.sig.cleanFnName())] = standaloneKtName
                                                 crateStandaloneTraitFnCandidates
                                                     .getOrPut(standaloneKtName) { mutableListOf() }
                                                     .add(
@@ -3342,7 +3366,7 @@ private class CrateAbiSessionScanner(
                                             "f64" -> "DoubleArray"
                                             "bool" -> "BooleanArray"
                                             "char" -> "CharArray"
-                                            else -> null
+                                            else -> if (isMutFromRef) "MutableList" else "List"
                                         }
                                     }
                                     else -> null
@@ -3676,7 +3700,8 @@ private class CrateAbiSessionScanner(
                                 }
                             }
                         val strippedOrphans =
-                            extractStrippedOrphanTypeParams(item.sig, item.block) +
+                            extractConvertedTypeParams(item.sig) +
+                                extractStrippedOrphanTypeParams(item.sig, item.block) +
                                 extractDeadPrunedNonNominalTypeParams(
                                     sig = item.sig,
                                     block = item.block,
@@ -3936,7 +3961,8 @@ private class CrateAbiSessionScanner(
                                         }
                                     }
                                 val strippedOrphans =
-                                    extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
+                                    extractConvertedTypeParams(implItem.sig) +
+                                        extractStrippedOrphanTypeParams(implItem.sig, implItem.block) +
                                         extractDeadPrunedNonNominalTypeParams(
                                             sig = implItem.sig,
                                             block = implItem.block,
@@ -4875,9 +4901,11 @@ internal fun discoverExternalCrateAbiFromDisk(
     val traitConstTypes = linkedMapOf<String, String>()
     val structFieldTypes = linkedMapOf<String, String>()
     val classTypeParams = linkedMapOf<String, List<String>>()
+    val declarations = mutableListOf<CrateFile>()
 
     for (matched in matchedCrates) {
         val pkgMapBySym = linkedMapOf<String, LinkedHashSet<String>>()
+        val memberFunctions = mutableListOf<DependencyFunction>()
         for (ktFile in matched.ktFiles) {
             ExternalKotlinSymbolWalker(
                 sourceText = readKmFileText(ktFile),
@@ -4896,8 +4924,10 @@ internal fun discoverExternalCrateAbiFromDisk(
                 traitConstTypes = traitConstTypes,
                 structFieldTypes = structFieldTypes,
                 classTypeParams = classTypeParams,
+                memberFunctions = memberFunctions,
             ).scan()
         }
+        if (matched.crateKey !in STANDARD_CRATES) dependencyDeclarations(matched.crateKey, memberFunctions)?.let(declarations::add)
         if (pkgMapBySym.isNotEmpty()) {
             symbolPackages[matched.crateKey] =
                 pkgMapBySym.mapValues { (_, pkgs) ->
@@ -4929,6 +4959,7 @@ internal fun discoverExternalCrateAbiFromDisk(
             traitConstTypes = traitConstTypes,
             structFieldTypes = structFieldTypes,
             classTypeParams = classTypeParams,
+            declarations = declarations,
         )
     if (symbolPackages.isNotEmpty()) {
         diskExternalCrateAbiCache.put(cacheKey, metadata)
@@ -5033,6 +5064,7 @@ internal class ExternalKotlinSymbolWalker(
     private val structFieldTypes: MutableMap<String, String> = linkedMapOf(),
     private val classTypeParams: MutableMap<String, List<String>> = linkedMapOf(),
     private val unitStructs: MutableSet<String> = linkedSetOf(),
+    private val memberFunctions: MutableList<DependencyFunction> = mutableListOf(),
 ) : KotlinDeclarationScopeWalker(sourceText) {
     private val twoFieldClasses = linkedSetOf<String>()
     private val candidateTwoFieldFns = mutableListOf<Pair<String, String>>()
@@ -5409,6 +5441,7 @@ internal class ExternalKotlinSymbolWalker(
         }
         if (ownerCls != null) {
             val memberKey = "$ownerCls.$fnName"
+            recordMemberFunction(ownerCls, fnName, nextNonTriviaIndex(funKwIdx + 1, endExclusive), afterChain, closeParen, endExclusive, inCompanion)
             inspectFnParamSimpleTypes(memberKey, packageName, afterChain, closeParen)
             inspectFnReturnType(
                 returnKey = memberKey,
@@ -5432,6 +5465,56 @@ internal class ExternalKotlinSymbolWalker(
         )
     }
 
+    private fun returnTypeTokens(retStart: Int, endExclusive: Int): List<KotlinLexToken> {
+        val retTokens = mutableListOf<KotlinLexToken>()
+        walkTopLevelTokens(retStart, endExclusive) { idx, tok, isAtTopLevel ->
+            if (isAtTopLevel) {
+                if (tok is KotlinLexToken.Newline && startsSiblingDeclaration(nextNonTriviaIndex(idx + 1, endExclusive), endExclusive)) {
+                    return@walkTopLevelTokens false
+                }
+                if (identTextAt(idx) == "where") return@walkTopLevelTokens false
+                val ch = punctAt(idx)
+                if (ch == '=' || ch == '{' || ch == ';') return@walkTopLevelTokens false
+            }
+            if (!isTriviaToken(tok)) {
+                retTokens += tok
+            }
+            true
+        }
+        return retTokens
+    }
+
+    private fun recordMemberFunction(
+        owner: String,
+        name: String,
+        afterFun: Int,
+        openParen: Int,
+        closeParen: Int,
+        endExclusive: Int,
+        inCompanion: Boolean,
+    ) {
+        val typeParameters =
+            if (punctAt(afterFun) == '<') {
+                splitTopLevelCommaList(source.substring(tokens[afterFun].end, tokens[findMatchingTypeAngleToken(afterFun)].start)).map { it.substringBefore(':').trim() }
+            } else {
+                emptyList()
+            }
+        val parameters =
+            splitTopLevelCommaList(source.substring(tokens[openParen].end, tokens[closeParen].start))
+                .filter { it.isNotBlank() && '=' !in it }
+                .map { it.substringAfter(':').trim() }
+        val colon = nextNonTriviaIndex(closeParen + 1, endExclusive)
+        val returns =
+            if (punctAt(colon) == ':') {
+                val tokensOfType = returnTypeTokens(nextNonTriviaIndex(colon + 1, endExclusive), endExclusive)
+                if (tokensOfType.isEmpty()) return
+                source.substring(tokensOfType.first().start, tokensOfType.last().end)
+            } else {
+                "Unit"
+            }
+        memberFunctions += DependencyFunction(owner, classTypeParams[owner].orEmpty(), name, typeParameters, parameters, returns, inCompanion)
+    }
+
     private fun inspectFnReturnType(
         returnKey: String,
         packageName: String,
@@ -5449,21 +5532,7 @@ internal class ExternalKotlinSymbolWalker(
             }
         }
 
-        val retTokens = mutableListOf<KotlinLexToken>()
-        walkTopLevelTokens(retStart, endExclusive) { idx, tok, isAtTopLevel ->
-            if (isAtTopLevel) {
-                if (tok is KotlinLexToken.Newline && startsSiblingDeclaration(nextNonTriviaIndex(idx + 1, endExclusive), endExclusive)) {
-                    return@walkTopLevelTokens false
-                }
-                if (identTextAt(idx) == "where") return@walkTopLevelTokens false
-                val ch = punctAt(idx)
-                if (ch == '=' || ch == '{' || ch == ';') return@walkTopLevelTokens false
-            }
-            if (!isTriviaToken(tok)) {
-                retTokens += tok
-            }
-            true
-        }
+        val retTokens = returnTypeTokens(retStart, endExclusive)
         if (retTokens.isEmpty()) return
         val hasTrailingQuestion =
             retTokens.last().let { it is KotlinLexToken.Punct && it.ch == '?' }
