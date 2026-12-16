@@ -3170,7 +3170,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
         }
         if (rawMethod == "into" && args.isEmpty()) {
-            val expectedType = ctx.methodEntryParseTarget ?: emitter.currentEnclosingReturnRenderedType
+            val expectedType =
+                ctx.methodEntryParseTarget
+                    ?: emitter.inferredRenderedType(expr, ctx.selfTypeName)
+                    ?: emitter.currentEnclosingReturnRenderedType
             val targetTy = expectedType?.removeSuffix("?")?.trim()
             val recvRendered = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
             if (recvRendered?.headKotlinTypePath()?.simpleKotlinTypeName() == "NonZero") return "$receiver.get()"
@@ -6447,10 +6450,15 @@ internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
         else -> {
             tryResolveStandaloneFromIntoCall(recvRendered, targetTy, recvAtom)?.let { return it }
             val matchesBorrowedBuf = targetSimple == "BorrowedBuf" && recvSimple in setOf("MutableList", "BorrowedCursor")
-            if (hasMatchingFromImplInFile(targetSimple, recvSimple) ||
-                (targetSimple to recvSimple) in headerContext.crateFromImplPairs ||
-                matchesBorrowedBuf
-            ) {
+
+            fun hasFrom(source: String): Boolean =
+                hasMatchingFromImplInFile(targetSimple, source) || (targetSimple to source) in headerContext.crateFromImplPairs
+            if (recvSimple in PRIMITIVE_ARRAY_TYPES && !hasFrom(recvSimple)) {
+                // A conversion from any `[T; N]` or `[T]` takes a list: the array is lent to it as one.
+                if (hasFrom("List")) return "${resolveFromOwner()}.from($recvAtom.asList())"
+                if (hasFrom("MutableList")) renderLiveArrayView(recvAtom, recvSimple)?.let { return "${resolveFromOwner()}.from($it)" }
+            }
+            if (hasFrom(recvSimple) || matchesBorrowedBuf) {
                 return "${resolveFromOwner()}.from($recvAtom)"
             }
             externalCrateFromFunction(recvRendered, recvSimple, listOf(targetSimple, qualifiedTargetHead))?.let {
@@ -6572,6 +6580,15 @@ internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
     val fnName = standaloneFromOverloadName(registryName, bestSpec, candidates, ::standaloneFromInputSignature)
     val namespace = currentNamespacePrefix()
     val targetPkg = namespace?.let { if (bestSpec.sourceSubpkg.isEmpty()) it else "$it.${bestSpec.sourceSubpkg}" }
+    val builtin = renderType(bestSpec.implSelfType, selfTypeName = null).trim().removePrefix("kotlin.")
+    if (builtin in COMPANION_CAPABLE_VALUE_TYPES) {
+        // The implementation is written as `Int.Companion.from`, which each module that calls it imports.
+        if (targetPkg != null && targetPkg != headerContext.packageName) {
+            overloadableExtensionImports += "import $targetPkg.from"
+            extraTypePathImports += "import $targetPkg.from"
+        }
+        return "$builtin.from($recvAtom)"
+    }
     val call = targetPkg?.let { bindOrQualifyResolvedCrossSymbol("$it.$fnName") } ?: fnName
     return "$call($recvAtom)"
 }

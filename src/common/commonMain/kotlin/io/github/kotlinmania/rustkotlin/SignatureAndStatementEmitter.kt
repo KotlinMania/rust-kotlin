@@ -7589,7 +7589,7 @@ private fun KotlinJ2KEmitter.constHeldByReceiver(rawConst: String): String? {
     val name = path.lastCleanIdent() ?: return null
     val declared =
         sameFileLayoutItems().filterIsInstance<Item.Struct>().singleOrNull { !itemHasDocOnlyCfg(it) && it.ident.cleanIdent() == name }
-            ?: TranslationSession.constArguments.structNamed(name)
+            ?: TranslationSession.crateInference.structNamed(name)
             ?: return null
     val parameter =
         declared.generics.params

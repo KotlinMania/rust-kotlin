@@ -1,9 +1,13 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.BinOp
+import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
 import io.github.kotlinmania.syn.UseTree
@@ -157,6 +161,61 @@ internal class CrateIndex(
         val module = modules[at] ?: return null
         module.uses[name]?.let { return modulePath(it, at, seen) }
         return module.globs.firstNotNullOfOrNull { glob -> modulePath(glob, at, seen)?.let { childModule(it, name, seen) } }
+    }
+
+    /**
+     * The implementations of each method that arrays of several lengths implement: to Kotlin those are one type, and
+     * the length chooses none of them.
+     */
+    val arrayMethods: Map<String, List<CrateImpl>> by lazy(LazyThreadSafetyMode.NONE) {
+        impls
+            .filter { it.item.selfType is SynType.Array && it.item.traitPath != null }
+            .groupBy { impl ->
+                resolve(
+                    impl.item.traitPath!!
+                        .path
+                        .cleanIdentStrings(),
+                    impl.module,
+                )?.path
+            }.filter { (trait, of) -> trait != null && of.size > 1 }
+            .values
+            .flatten()
+            .flatMap { impl -> impl.item.fns().map { it.sig.cleanFnName() to impl } }
+            .groupBy({ it.first }, { it.second })
+    }
+
+    /** The number that [expr] is in [module], where its literals and the constants of the crate tell it. */
+    fun valueOf(expr: Expr, module: List<String>, depth: Int = 0): Long? {
+        if (depth > MAX_CONSTANTS) return null
+        return when (expr) {
+            is Expr.Paren -> valueOf(expr.expr, module, depth)
+            is Expr.Group -> valueOf(expr.expr, module, depth)
+            is Expr.Cast -> valueOf(expr.expr, module, depth)
+            is Expr.BlockExpr -> (expr.block.stmts.singleOrNull() as? Stmt.ExprStmt)?.let { valueOf(it.expr, module, depth) }
+            is Expr.Lit -> (expr.lit as? Lit.Int)?.value?.base10Digits()?.toLongOrNull()
+            is Expr.Path -> {
+                val item = if (expr.qself == null) resolve(expr.path.cleanIdentStrings(), module) else null
+                (item?.item as? Item.Const)?.let { valueOf(it.expr, item.module, depth + 1) }
+            }
+            is Expr.Binary -> {
+                val left = valueOf(expr.left, module, depth) ?: return null
+                val right = valueOf(expr.right, module, depth) ?: return null
+                when (expr.op) {
+                    is BinOp.Add -> left + right
+                    is BinOp.Sub -> left - right
+                    is BinOp.Mul -> left * right
+                    is BinOp.Div -> if (right == 0L) null else left / right
+                    is BinOp.Rem -> if (right == 0L) null else left % right
+                    is BinOp.Shl -> left shl right.toInt()
+                    else -> null
+                }
+            }
+            else -> null
+        }
+    }
+
+    private companion object {
+        const val MAX_CONSTANTS = 16
     }
 
     fun implsOf(type: CrateItem): List<CrateImpl> = implsOf[type.path].orEmpty()

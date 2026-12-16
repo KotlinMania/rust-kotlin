@@ -445,7 +445,7 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
             expr is Expr.BlockExpr ||
             expr is Expr.If ||
             expr is Expr.Unsafe
-    if (!shouldMemoize) return expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
+    if (!shouldMemoize) return renderedTypeOf(expr, selfTypeName)
     val cacheKey =
         InferExprCacheKey(
             expr = expr,
@@ -459,10 +459,25 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
     if (inferExprRenderedTypeCache.containsKey(cacheKey)) {
         return inferExprRenderedTypeCache[cacheKey]
     }
-    val computed = expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
+    val computed = renderedTypeOf(expr, selfTypeName)
     inferExprRenderedTypeCache[cacheKey] = computed
     return computed
 }
+
+/** The type that the text beside [expr] tells, or else the one that rustc infers for it. */
+private fun KotlinJ2KEmitter.renderedTypeOf(expr: Expr, selfTypeName: String?): String? =
+    expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
+        ?: if (isLiteral(expr)) null else inferredRenderedType(expr, selfTypeName)
+
+private fun isLiteral(expr: Expr): Boolean =
+    when (expr) {
+        is Expr.Reference -> isLiteral(expr.expr)
+        else -> expr is Expr.Lit || expr is Expr.Array || expr is Expr.Repeat
+    }
+
+/** The type that rustc infers for [expr]. */
+internal fun KotlinJ2KEmitter.inferredRenderedType(expr: Expr, selfTypeName: String?): String? =
+    expressionTypes?.typeOf(expr)?.let { renderType(it, selfTypeName) }
 
 internal fun KotlinJ2KEmitter.inferExprNumericKind(expr: Expr, selfTypeName: String?): NumericKind? =
     ExprTypeInferenceEngine(this, selfTypeName).inferNumericKind(expr)
@@ -6360,6 +6375,7 @@ internal fun KotlinJ2KEmitter.inferPrimitiveArrayTypeForArrayLiteral(
         return null
     }
     return renderedTypes.firstNotNullOfOrNull { primitiveArrayTypeForElementRenderedType(it) }
+        ?: inferredRenderedType(expr, selfTypeName)?.takeIf { it in PRIMITIVE_ARRAY_TYPES && sampleElems.isNotEmpty() }
 }
 
 internal fun KotlinJ2KEmitter.isKnownTaggedOptionExpr(

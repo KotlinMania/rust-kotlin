@@ -1119,7 +1119,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "error(\"boom\")")
         assertFalse(result.text.contains("repeatElem4"), "Direct diverging repeat must not allocate a repeatElem temp:\n${result.text}")
         assertContains(result.text, "IntArray(4) { 0 }")
-        assertContains(result.text, "Pair(List(4) { 0 }, List(3) { Vec.new() })")
+        assertContains(result.text, "return Pair(IntArray(4) { 0 }, List(3) { Vec.new() })")
     }
 
     @Test fun optionEagerUnwrapOrAndMapOrEvaluateFallbackBeforeBranchingWhileElseStaysLazy() {

@@ -2190,7 +2190,7 @@ private fun executeTranslate(
         val outputPath = plan.outputPath
         TranslationSession.foreignTraits = crateMetadata.foreignTraits
         TranslationSession.returnDispatchedTraits = crateMetadata.returnDispatchedTraits
-        TranslationSession.constArguments = crateMetadata.constArguments
+        TranslationSession.crateInference = crateMetadata.crateInference
 
         val source = read(entry.inputPath)
         val inferredHeader =

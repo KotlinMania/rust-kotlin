@@ -1,0 +1,309 @@
+package io.github.kotlinmania.rustkotlin
+
+import io.github.kotlinmania.procmacro2.TokenStream
+import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Block
+import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.File
+import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Generics
+import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.gen.Fold
+
+/** Where a body stands: its module, and the implementation around it. */
+internal class Place(
+    val module: List<String>,
+    val impl: Item.Impl? = null,
+) {
+    fun inside(module: String) = Place(this.module + module, impl)
+
+    fun of(impl: Item.Impl) = Place(module, impl)
+}
+
+/** What rustc infers of the bodies of the crate being translated, for each target profile. */
+internal class CrateInference(
+    private val crate: ExpandedCrate,
+) {
+    private val compiled = hashMapOf<CfgTargetProfile, CompiledCrate>()
+
+    private fun current(): CompiledCrate {
+        val profile = TranslationSession.cfgTargetProfile
+        return compiled.getOrPut(profile) { CompiledCrate(crate.files(profile)) }
+    }
+
+    /** [file] with what rustc infers of its calls written out. */
+    fun rewrite(file: File): File {
+        val of = if (crate.sources.isEmpty()) CompiledCrate(listOf(CrateFile(emptyList(), file))) else current()
+        return InferredCalls(of, of.moduleOf(file) ?: return file).foldFile(file)
+    }
+
+    /** The types of the expressions of [file], a file of the crate or a part of one. */
+    fun typesOf(file: File): ExpressionTypes? {
+        val of = if (crate.sources.isEmpty()) CompiledCrate(listOf(CrateFile(emptyList(), file))) else current()
+        return ExpressionTypes(of, of.moduleOf(file) ?: return null, file)
+    }
+
+    /** The struct that the crate declares as [name], where it declares one only. */
+    fun structNamed(name: String): Item.Struct? = current().structs[name]?.singleOrNull()
+}
+
+/** The files of a crate as one target profile compiles them. */
+internal class CompiledCrate(
+    private val files: List<CrateFile>,
+) {
+    val index = CrateIndex(files)
+
+    val structs: Map<String, List<Item.Struct>> by lazy(LazyThreadSafetyMode.NONE) {
+        index.items.mapNotNull { it.item as? Item.Struct }.groupBy { it.ident.cleanIdent() }
+    }
+
+    /** The names whose mention in a body leaves something for rustc to infer that Kotlin does not. */
+    private val inferred: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        buildSet {
+            for (item in index.items) {
+                val generics = (item.item as? Item.Fn)?.sig?.generics ?: (item.item as? Item.Struct)?.generics ?: continue
+                if (generics.hasConst()) add(item.path.last())
+            }
+            for (impl in index.impls) {
+                impl.item
+                    .fns()
+                    .filter { it.sig.generics.hasConst() }
+                    .mapTo(this) { it.sig.cleanFnName() }
+            }
+            val aliases = index.items.mapNotNull { item -> (item.item as? Item.ItemType)?.let { item.path.last() to it.ty.toTokenStream() } }
+            do {
+                val grew = addAll(aliases.filter { (_, of) -> of.hasAnyIdent(this) }.map { it.first })
+            } while (grew)
+        }
+    }
+
+    /** The functions with a type parameter that only their result has: `fn generate<T: Random>(rng: &Rng) -> T`. */
+    private val untold: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val functions = index.items.mapNotNull { (it.item as? Item.Fn)?.sig } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig } }
+        functions.filter { onlyInResult(it, it.generics).isNotEmpty() }.mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
+    /** The functions of types whose parameters only the result tells: `zero` of `impl<E> Elem<E> { fn zero() -> Self }`. */
+    private val ofUntoldTypes: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        index.impls
+            .filter { it.item.traitPath == null }
+            .flatMap { impl ->
+                impl.item
+                    .fns()
+                    .map { it.sig }
+                    .filter { !it.hasSelfReceiver() && onlyInResult(it, impl.item.generics).isNotEmpty() }
+            }.mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
+    private fun onlyInResult(sig: Signature, generics: Generics): List<String> {
+        val output = extractReturnSynType(sig.output)?.toTokenStream() ?: return emptyList()
+        val inputs = sig.inputs.toTokenStream()
+        val bounds = "${sig.generics.toTokenStream()} ${sig.generics.whereClause?.toTokenStream()}"
+        val isOfType = generics !== sig.generics
+        if (isOfType && inputs.hasAnyIdent(setOf("Self"))) return emptyList()
+        return generics.typeParameters().filter { name ->
+            output.hasAnyIdent(if (isOfType) setOf(name, "Self") else setOf(name)) &&
+                !inputs.hasAnyIdent(setOf(name)) &&
+                !Regex("""->[^,{]*\b$name\b""").containsMatchIn(bounds)
+        }
+    }
+
+    private fun Generics.typeParameters(): List<String> = params.toList().mapNotNull { (it as? GenericParam.TypeParam)?.ident?.cleanIdent() }
+
+    fun isUntold(function: String?): Boolean = function in untold
+
+    fun isOfUntoldType(function: String?): Boolean = function in ofUntoldTypes
+
+    /** The functions whose result is a projection: `Elem<<(A, B) as Product>::Output>`. */
+    private val projecting: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        (index.items.mapNotNull { (it.item as? Item.Fn)?.sig } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig } })
+            .filter { sig -> extractReturnSynType(sig.output)?.toTokenStream()?.hasProjection() == true }
+            .mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
+    /** Whether Kotlin needs the type of a local that is [value] written. */
+    fun needsType(value: Expr): Boolean = value.toTokenStream().hasAnyIdent(projecting)
+
+    private fun Generics.hasConst(): Boolean = params.toList().any { it is GenericParam.ConstParam }
+
+    private val inferredAnywhere: Set<String> by lazy(LazyThreadSafetyMode.NONE) { inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + "try_into" }
+
+    /** Whether [tokens], a body at [place], may leave something out that [InferredCalls] writes. */
+    fun leavesOut(place: Place, tokens: TokenStream): Boolean {
+        val impl = place.impl
+        val isInferredType = impl != null && (impl.generics.hasConst() || impl.selfType.toTokenStream().hasAnyIdent(inferred))
+        return tokens.hasAnyIdent(if (isInferredType) inferredAnywhere + "Self" else inferredAnywhere)
+    }
+
+    /** The functions that the crate calls instead of the methods of [CrateIndex.arrayMethods]. */
+    val arrayFunctions: List<ArrayFunction> by lazy(LazyThreadSafetyMode.NONE) {
+        val found = linkedMapOf<String, ArrayFunction>()
+        for (file in files) {
+            object : BodyVisitor(this, file.module) {
+                override fun visitBody(tokens: TokenStream, types: () -> TypeInference, action: () -> Unit) {
+                    if (tokens.hasAnyIdent(index.arrayMethods.keys)) {
+                        val inferred = types()
+                        for (call in inferred.arrayCalls.values) arrayFunctionFor(call, inferred)?.let { found[it.name] = it }
+                    }
+                }
+            }.visitFile(file.file)
+        }
+        found.values.toList()
+    }
+
+    /** What each module declares, for a file to be known by. */
+    private val heads: List<Pair<List<String>, Set<String>>> by lazy(LazyThreadSafetyMode.NONE) {
+        buildList {
+            fun visit(module: List<String>, items: List<Item>) {
+                add(module to items.mapNotNullTo(hashSetOf(), ::headOf))
+                for (item in items) {
+                    if (item is Item.Mod) (item.content as? ModContent.Inline)?.let { visit(module + item.ident.cleanIdent(), it.items) }
+                }
+            }
+            for (file in files) visit(file.module, file.file.items)
+        }
+    }
+
+    /** The module that [file] holds, or holds a part of. */
+    fun moduleOf(file: File): List<String>? {
+        files.firstOrNull { it.file === file }?.let { return it.module }
+        val declared = file.items.mapNotNullTo(hashSetOf(), ::headOf)
+        if (declared.isEmpty()) return null
+        return heads.filter { (_, all) -> all.containsAll(declared) }.minByOrNull { (_, all) -> all.size }?.first
+    }
+
+    private fun headOf(item: Item): String? =
+        when (item) {
+            is Item.Fn -> "fn ${item.sig.toTokenStream()}"
+            is Item.Struct -> "struct ${item.ident} ${item.fields.toTokenStream()}"
+            is Item.Enum -> "enum ${item.ident}"
+            is Item.Trait -> "trait ${item.ident}"
+            is Item.Const -> "const ${item.ident} ${item.ty.toTokenStream()}"
+            is Item.Impl ->
+                "impl ${item.traitPath?.path?.toTokenStream()} for ${item.selfType.toTokenStream()} " +
+                    item.items.filterIsInstance<ImplItem.Fn>().joinToString(" ") { it.sig.ident.toString() }
+            else -> null
+        }
+
+    private fun scopeOf(place: Place, generics: Generics?): TypeScope {
+        val parameters =
+            listOfNotNull(place.impl?.generics, generics)
+                .flatMap { it.params.toList() }
+                .mapNotNull { parameter ->
+                    when (parameter) {
+                        is GenericParam.ConstParam -> parameter.ident.cleanIdent().let { it to RustType.Constant(parseRustExpr(it), null) }
+                        is GenericParam.TypeParam -> parameter.ident.cleanIdent().let { it to RustType.Named(it, emptyList(), isParameter = true) }
+                        else -> null
+                    }
+                }.toMap()
+        val bare = TypeScope(place.module, parameters)
+        val impl = place.impl ?: return bare
+        return TypeScope(place.module, parameters, TypeInference(index, bare, RustType.Unknown()).typeOf(impl.selfType, bare), impl.associatedTypes())
+    }
+
+    /** The types of [block], the body of the function that [sig] declares at [place]. */
+    fun typesIn(place: Place, sig: Signature, block: Block): TypeInference {
+        val scope = scopeOf(place, sig.generics)
+        val returned = TypeInference(index, scope, RustType.Unknown()).typeOf(sig.output, scope)
+        return TypeInference(index, scope, returned).also { it.body(sig.inputs.toList(), block) }
+    }
+
+    /** The types of [value], which a constant of type [type] is at [place]. */
+    fun typesIn(place: Place, type: SynType, value: Expr): TypeInference {
+        val scope = scopeOf(place, null)
+        return TypeInference(index, scope, RustType.Unknown()).also { it.expr(value, it.typeOf(type, scope)) }
+    }
+
+    /** [type] as [module] writes it, or null where a part of it is not known. */
+    fun written(type: RustType, module: List<String>, types: TypeInference): SynType? = textOf(type, module, types)?.let(::parseRustTypeOrNull)
+
+    private fun textOf(type: RustType, module: List<String>, types: TypeInference): String? {
+        val known = types.known(type) as? RustType.Named ?: return null
+        val arguments =
+            known.arguments.map { argument ->
+                when (val one = types.known(argument)) {
+                    is RustType.Constant -> "{ ${here(one, module).toTokenStream()} }"
+                    else -> textOf(one, module, types) ?: return null
+                }
+            }
+        val generics = if (arguments.isEmpty()) "" else arguments.joinToString(", ", "<", ">")
+        return when {
+            known.item != null -> pathOf(known.item, module).joinToString("::") + generics
+            known.name == RustType.TUPLE -> arguments.joinToString("", "(", ")") { "$it, " }
+            known.name == RustType.ARRAY -> "[${arguments[0]}; ${arguments[1].removeSurrounding("{ ", " }")}]"
+            known.name == RustType.SLICE -> "&[${arguments[0]}]"
+            known.name == RustType.MUT_SLICE -> "&mut [${arguments[0]}]"
+            known.name == "str" -> "&str"
+            known.isParameter || known.name in WRITABLE -> known.name + generics
+            else -> null
+        }
+    }
+
+    /** The names that [module] has for [item]. */
+    fun pathOf(item: CrateItem, module: List<String>): List<String> {
+        val name = item.path.last()
+        return if (index.resolve(listOf(name), module)?.path == item.path) listOf(name) else listOf("crate") + item.path
+    }
+
+    /** [value] as [module] names it. */
+    fun here(value: RustType.Constant, module: List<String>): Expr {
+        val from = value.module ?: return value.expr
+        if (from == module) return value.expr
+        return object : Fold() {
+            override fun foldExpr(e: Expr): Expr {
+                val path = (e as? Expr.Path)?.path?.takeIf { e.qself == null } ?: return super.foldExpr(e)
+                val segments = path.cleanIdentStrings()
+                val item = index.resolve(segments, from) ?: return super.foldExpr(e)
+                if (index.resolve(segments, module)?.path == item.path) return e
+                return parseRustExpr((listOf("crate") + item.path).joinToString("::"))
+            }
+        }.foldExpr(value.expr)
+    }
+
+    private companion object {
+        val WRITABLE =
+            setOf("Option", "Result", "Vec", "String", "Box", "bool", "char", "f32", "f64") +
+                listOf("8", "16", "32", "64", "128", "size").flatMap { listOf("u$it", "i$it") }
+    }
+}
+
+/** A value for each of some expressions. Two that read the same are two expressions. */
+internal class ExprMap<V> {
+    private val found = hashMapOf<String, MutableList<Pair<Expr, V>>>()
+
+    val values: List<V> get() = found.values.flatMap { bucket -> bucket.map { it.second } }
+
+    operator fun get(e: Expr): V? = found[keyOf(e)]?.lastOrNull { it.first === e }?.second
+
+    operator fun set(e: Expr, value: V) {
+        found.getOrPut(keyOf(e)) { mutableListOf() } += e to value
+    }
+
+    /** What is quick to read of [e] and keeps most others apart from it. */
+    private fun keyOf(e: Expr): String =
+        when (e) {
+            is Expr.MethodCall -> ".${e.method}"
+            is Expr.Call -> "(${e.args.size} ${(e.func as? Expr.Path)?.path?.lastCleanIdent()}"
+            is Expr.Path -> e.path.lastCleanIdent().orEmpty()
+            else -> e::class.simpleName.orEmpty()
+        }
+}
+
+/** Whether a type of this starts with `<`, as in `<T as Trait>::Output`. */
+private fun TokenStream.hasProjection(): Boolean {
+    val trees = clone().toList()
+    return trees.withIndex().any { (at, tree) ->
+        when (tree) {
+            is TokenTree.Punct -> tree.value.asChar() == '<' && (at == 0 || trees[at - 1] is TokenTree.Punct)
+            is TokenTree.Group -> tree.value.stream().hasProjection()
+            else -> false
+        }
+    }
+}
+
+internal fun parseRustTypeOrNull(source: String): SynType? =
+    (SynAstFragmentParser.parseRawFile(lexTokenStreamOrNull("type T = $source;") ?: return null)?.items?.singleOrNull() as? Item.ItemType)?.ty

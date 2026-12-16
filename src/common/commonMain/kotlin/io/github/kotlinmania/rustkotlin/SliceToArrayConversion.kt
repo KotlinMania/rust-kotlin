@@ -335,7 +335,7 @@ internal fun KotlinJ2KEmitter.structFieldArray(
  * `slice.try_into()` for an array type: the array where the slice has its length, or the error Rust gives where it has not.
  */
 internal fun KotlinJ2KEmitter.renderSliceConversion(conversion: Expr.MethodCall, indent: String, selfTypeName: String?): String? {
-    val target = sliceConversionTargets[conversion] ?: return null
+    val target = targetOfSliceConversion(conversion) ?: return null
     val result = sourceResultName()
     val error = sliceConversionErrorType()
     val types = "<${target.renderedType}, $error>"
@@ -350,14 +350,27 @@ internal fun KotlinJ2KEmitter.renderUnwrappedSliceConversion(
     indent: String,
     selfTypeName: String?,
 ): String? {
-    val target = sliceConversionTargets[conversion] ?: return null
+    val target = targetOfSliceConversion(conversion) ?: return null
     val (slice, value) = renderConvertedSlice(conversion.receiver, target, indent, selfTypeName)
     if (isRangeOfLength(conversion.receiver, target.length, selfTypeName)) return value.replaceFirst("slice", slice)
     return "run { val slice = $slice; check(slice.size == ${target.length}); $value }"
 }
 
+/**
+ * What [conversion] makes: what a place beside it says, or else what rustc infers. The inference does not tell an array
+ * from a borrow of one, so a slice that is borrowed to be written is left to the places.
+ */
+private fun KotlinJ2KEmitter.targetOfSliceConversion(conversion: Expr.MethodCall): SliceConversionTarget? {
+    sliceConversionTargets[conversion]?.let { return it }
+    if (conversion.method.cleanIdent() != "try_into") return null
+    val types = expressionTypes ?: return null
+    val source = types.typeOf(conversion.receiver) as? SynType.Reference ?: return null
+    val array = types.payloadOf(conversion) as? SynType.Array ?: return null
+    return if (source.elem is SynType.Slice && source.mutability == null) sliceConversionTarget(array, null) else null
+}
+
 internal fun KotlinJ2KEmitter.sliceConversionResultType(conversion: Expr.MethodCall): String? =
-    sliceConversionTargets[conversion]?.let { "${sourceResultName()}<${it.renderedType}, ${sliceConversionErrorType()}>" }
+    targetOfSliceConversion(conversion)?.let { "${sourceResultName()}<${it.renderedType}, ${sliceConversionErrorType()}>" }
 
 private fun KotlinJ2KEmitter.sliceConversionErrorType(): String =
     bindOrQualifyResolvedCrossSymbol("${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.array.TryFromSliceError")

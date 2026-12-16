@@ -270,9 +270,17 @@ internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeNam
     return copyReadValue(expr, renderExprForm(expr, indent, selfTypeName), copied.isWritten, selfTypeName)
 }
 
+/** [expr], of the type that rustc infers for it where neither the literal nor its place in the text says one. */
+private fun KotlinJ2KEmitter.renderInferredLit(expr: Expr.Lit): String {
+    val isBare = (expr.lit as? Lit.Int)?.value?.suffix() == ""
+    if (!isBare || currentExpectedNumericKind != null) return renderLit(expr.lit)
+    val kind = expressionTypes?.typeOf(expr)?.let { resolveNumericKind(renderType(it, null)) } ?: return renderLit(expr.lit)
+    return withExpectedNumericKind(kind) { renderLit(expr.lit) }
+}
+
 private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfTypeName: String?): String =
     when (expr) {
-        is Expr.Lit -> renderLit(expr.lit)
+        is Expr.Lit -> renderInferredLit(expr)
         is Expr.Path -> renderExprPath(expr, selfTypeName)
         is Expr.Binary -> renderExprBinary(expr, indent, selfTypeName)
         is Expr.Unary -> renderExprUnary(expr, indent, selfTypeName)

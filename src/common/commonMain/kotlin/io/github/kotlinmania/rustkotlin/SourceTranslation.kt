@@ -129,6 +129,9 @@ internal class KotlinJ2KEmitter(
     internal val allowScopeObjectHoisting: Boolean = true,
     internal val cfgModuleEmission: CfgModuleEmission? = null,
 ) {
+    /** The types that rustc infers in this file. */
+    internal val expressionTypes: ExpressionTypes? by lazy(LazyThreadSafetyMode.NONE) { TranslationSession.crateInference.typesOf(file) }
+
     internal val inspector =
         CrateSymbolInspector(headerContext.selfCrateAliases).also { sym ->
             sym.declaredTypeNames.addAll(headerContext.moduleDeclaredTypeNames)

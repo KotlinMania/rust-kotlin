@@ -3034,7 +3034,7 @@ internal fun collectCrateMacroDefinitions(
 
 internal fun expandFileMacroRules(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules =
     expandMacroRulesOnly(file, crateDefinitions).let {
-        it.copy(file = TranslationSession.returnDispatchedTraits.rewrite(TranslationSession.constArguments.rewrite(it.file)))
+        it.copy(file = TranslationSession.returnDispatchedTraits.rewrite(TranslationSession.crateInference.rewrite(it.file)))
     }
 
 internal fun expandMacroRulesOnly(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules {

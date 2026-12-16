@@ -1526,6 +1526,10 @@ internal class CallLoweringContext(
         if (ktMethod !in setOf("from", "tryFrom", "fromStr", "default")) return null
         val ownerSimple = ownerPart.headKotlinTypePath().simpleKotlinTypeName()
         if (ownerSimple.isEmpty() || ownerSimple.first().isLowerCase()) return null
+        if (ownerSimple in COMPANION_CAPABLE_VALUE_TYPES && ktMethod == "from" && nonUnitArgs.size == 1 && renderedArgList.size == 1) {
+            val given = emitter.inferExprRenderedType(nonUnitArgs[0], selfTypeName)?.removeSuffix("?")?.trim()
+            return given?.let { emitter.tryResolveStandaloneFromIntoCall(it, ownerPart, renderedArgList[0]) }
+        }
         if (ownerSimple in emitter.inspector.declaredTraitsByName ||
             ownerSimple in emitter.headerContext.crateTraitSupertraits ||
             ownerSimple in emitter.activeTypeParamNames ||

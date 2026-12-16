@@ -777,7 +777,7 @@ internal fun KotlinJ2KEmitter.isNumericLiteralOperand(expression: Expr): Boolean
     return false
 }
 
-private inline fun KotlinJ2KEmitter.withExpectedNumericKind(
+internal inline fun KotlinJ2KEmitter.withExpectedNumericKind(
     kind: NumericKind?,
     render: () -> String,
 ): String {
