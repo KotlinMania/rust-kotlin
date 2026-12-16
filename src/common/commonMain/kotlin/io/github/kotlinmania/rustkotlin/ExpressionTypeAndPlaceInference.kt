@@ -499,9 +499,17 @@ internal fun KotlinJ2KEmitter.hasOwnMethod(rendered: String?, name: String): Boo
 /** The Kotlin function that a trait implementation in the crate has become, where [expr] names or calls it. */
 internal fun KotlinJ2KEmitter.implementedFunction(expr: Expr): String? {
     val called = expressionTypes?.implementationOf(expr) ?: return null
+    val inputs =
+        called.impl.item
+            .fns()
+            .firstOrNull { it.sig.cleanFnName() == called.name }
+            ?.sig
+            ?.inputs
+            ?.toTokenStream()
+    val isTold = { parameter: GenericParam -> parameter is GenericParam.TypeParam && inputs?.hasAnyIdent(setOf(parameter.ident.cleanIdent())) == true }
     if (called.impl.item.generics.params
             .toList()
-            .any { it !is GenericParam.LifetimeParam }
+            .any { it !is GenericParam.LifetimeParam && !isTold(it) }
     ) {
         return null
     }
@@ -5805,6 +5813,8 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         }
         hopOwners += curTy.headKotlinTypePath()
         if (matchesExpectedDerefTarget(nextTy)) {
+            // A boxed slice is the list itself in Kotlin, whatever the box is called here.
+            if (hop == 1 && curTy.headKotlinTypePath() == "Box" && nextTy.headKotlinTypePath() == "List") return renderedExpr
             for (owner in hopOwners) {
                 if (owner.isNotEmpty()) registerCompanionExtensionImportIfNeeded("$owner.deref")
             }

@@ -1717,6 +1717,7 @@ internal class RustItemHeaderTokenScanner(
         val clauses = RustTokenCursor(inner).splitByTopLevelPunct(',', unconditionalAngles = true)
         val typeParams = linkedSetOf<String>()
         val defaultTypeArgs = mutableListOf<String?>()
+        val names = mutableListOf<String>()
         var typeArity = 0
         for (clause in clauses) {
             val stripped = RustTypeSliceInspector(clause).stripLeadingScannerAttrs()
@@ -1747,7 +1748,9 @@ internal class RustItemHeaderTokenScanner(
                 } else {
                     null
                 }
-            defaultTypeArgs += defaultMapped
+            // A default that is a parameter before it is kept by its place: the `$0` of `Components<Public, Private = Public>`.
+            defaultTypeArgs += defaultMapped?.let { substituteTypeParamsLexical(it, names.withIndex().associate { (at, name) -> name to "$$at" }) }
+            names += ktParam
         }
         return HeaderGenericTypeParams(typeParams, typeArity, afterCloseIdx, defaultTypeArgs)
     }

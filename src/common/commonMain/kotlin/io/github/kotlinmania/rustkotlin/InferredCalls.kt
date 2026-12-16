@@ -13,12 +13,14 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.Pat
 import io.github.kotlinmania.syn.PatType
 import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.PathSegment
+import io.github.kotlinmania.syn.ReturnType
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
@@ -60,6 +62,11 @@ internal fun constParametersToPass(generics: Generics, types: List<SynType>): Li
  *
  * The type that `try_into` converts to, where it is one of the crate: `Tag::try_from(data)`.
  *
+ * The types of a closure given to a function whose own type parameters they tell, and the arguments of a struct that only
+ * a `PhantomData` in it has.
+ *
+ * The slice that a type of the crate is taken for: `limbs_double(r.limbs.deref_mut())` for `limbs_double(&mut r.limbs)`.
+ *
  * The implementation that a method of an array belongs to, where arrays of several lengths implement its trait: to
  * Kotlin they are one type. Each is written as a function for the types that the crate calls it with.
  */
@@ -70,6 +77,18 @@ internal class InferredCalls(
     private var place = Place(module)
     private var types: TypeInference? = null
     private val callees = mutableListOf<Expr>()
+
+    /** The places around the expression that is folded that are written to or lent to be written to. */
+    private val writtenPlaces = mutableListOf<Expr>()
+
+    private fun writtenPlace(e: Expr): Expr? =
+        when (e) {
+            is Expr.Reference -> e.expr.takeIf { e.mutability != null }
+            is Expr.MethodCall -> e.receiver.takeIf { writesSlice(e.method.cleanIdent()) }
+            is Expr.Assign -> e.left
+            is Expr.Binary -> e.left.takeIf { e.op.assigns() }
+            else -> null
+        }
 
     override fun foldFile(file: File): File {
         val items = withArrayFunctions(file.items)
@@ -108,7 +127,7 @@ internal class InferredCalls(
             place = at.declaring(block)
             action().also { place = at }
         }
-        return if (crate.leavesOut(at, block.toTokenStream()) || WrittenTupleLoop.isIn(block)) with(crate.typesIn(at, sig, block), inside) else inside()
+        return if (crate.leavesOut(at, block.toTokenStream()) || WrittenTupleLoop.isIn(block) || crate.index.hasSlices) with(crate.typesIn(at, sig, block), inside) else inside()
     }
 
     private fun <T> withinValue(type: SynType, value: Expr, action: () -> T): T =
@@ -167,16 +186,129 @@ internal class InferredCalls(
     }
 
     override fun foldExpr(e: Expr): Expr {
-        val types = types ?: return super.foldExpr(e)
+        if (types == null) return super.foldExpr(e)
         if (e is Expr.Call) callees += e.func
-        val folded = super.foldExpr(e)
-        val own = types.instantiations[e]
+        writtenPlace(e)?.let { writtenPlaces += unwrapExprParens(it) }
+        return withSlices(e, withInferred(e, super.foldExpr(e)))
+    }
+
+    private fun withInferred(e: Expr, folded: Expr): Expr {
+        val own = types!!.instantiations[e]
         return when (folded) {
-            is Expr.Path -> path(e, folded, own, types.ownerInstantiations[e])
-            is Expr.Struct -> own?.let { folded.copy(path = withArguments(named(folded.path), it) ?: return folded) } ?: folded
-            is Expr.MethodCall -> arrayCall(e, folded) ?: conversion(e as Expr.MethodCall, folded) ?: withTurbofish(withShapes(e as Expr.MethodCall, folded), own)
-            is Expr.Call -> defaultArray(e, folded) ?: withShapes(e as Expr.Call, folded)
+            is Expr.Path -> path(e, folded, own, types!!.ownerInstantiations[e])
+            is Expr.Struct -> own?.let { folded.copy(path = withPhantoms(folded.path, it) ?: withArguments(named(folded.path), it) ?: return folded) } ?: folded
+            is Expr.MethodCall -> {
+                val call = withClosures(e, (e as Expr.MethodCall).args.toList(), withTypedLiterals(e, folded).args)
+                val typed = folded.copy(args = call)
+                arrayCall(e, typed) ?: conversion(e, typed) ?: collected(e, typed) ?: withTurbofish(withShapes(e, typed), own)
+            }
+            is Expr.Call -> defaultArray(e, folded) ?: withShapes(e as Expr.Call, folded.copy(args = withClosures(e.func, e.args.toList(), folded.args)))
             is Expr.ForLoop -> writtenTuples(e as Expr.ForLoop, folded) ?: folded
+            else -> folded
+        }
+    }
+
+    /** [path], a struct's, with its arguments where Kotlin cannot find one of them: `Elem::<M, RR> { limbs, encoding: PhantomData }`. */
+    private fun withPhantoms(path: Path, of: Instantiation): Path? {
+        val struct = of.item?.item as? Item.Struct ?: return null
+        if (path.isIdent("Self") || !struct.hasPhantomParameter()) return null
+        return typesOf(of)?.let { path.withArgumentsAt(path.segments.size - 1, it) }
+    }
+
+    /**
+     * The closures among [arguments] with their types, where the function that [called] names or calls takes a function of
+     * type parameters of its own: `nested(input, |input: &mut Reader| -> Result<(N, E), Error> { … })`.
+     */
+    private fun withClosures(called: Expr, arguments: List<Expr>, folded: ExprList): ExprList {
+        val taken = types!!.functionsOfOwnTypes(called)
+        if (taken.isEmpty()) return folded
+        var at = 0
+        return folded.copy({ argument ->
+            val index = at++
+            if (index in taken && argument is Expr.Closure) typed(arguments[index], argument) else argument
+        }, { it })
+    }
+
+    private fun typed(e: Expr, closure: Expr.Closure): Expr {
+        val function = (types!!.typeOf(e) as? RustType.Named)?.takeIf { it.name == RustType.FN } ?: return closure
+        val inputs = closure.inputs.toList()
+        if (function.arguments.size != inputs.size + 1) return closure
+        val written = function.arguments.map { crate.written(it, place.module, types!!)?.toTokenStream()?.toString() }
+        // An integer says nothing that the body does not, and may be an alias that Kotlin has as another type: C's `size_t`.
+        val tells = (function.arguments.last().let(types!!::known) as? RustType.Named)?.arguments.orEmpty().isNotEmpty()
+        val output = written.last()?.takeIf { closure.output is ReturnType.Default && tells }
+        val source = written.dropLast(1).withIndex().joinToString(", ", "|", "|") { (at, type) -> "p$at: ${type ?: "_"}" }
+        val template = parseRustExpr("$source -> ${output ?: "()"} { body }") as Expr.Closure
+        val typedInputs = template.inputs.toList()
+        var at = 0
+        val patterns =
+            closure.inputs.copy({ pat ->
+                val index = at++
+                val isTyped = pat is Pat.TypeAscription || pat is Pat.Wild || written[index] == null
+                if (isTyped) pat else (typedInputs[index] as Pat.TypeAscription).copy(pat = pat)
+            }, { it })
+        if (output == null) return closure.copy(inputs = patterns)
+        val block = template.body as Expr.BlockExpr
+        val body = (closure.body as? Expr.BlockExpr)?.takeIf { it.label == null } ?: block.copy(block = block.block.copy(stmts = listOf(Stmt.ExprStmt(closure.body, null))))
+        return closure.copy(inputs = patterns, output = template.output, body = body)
+    }
+
+    /** `B::from_iter(bytes)` for `bytes.collect()` that makes a type parameter `B`: only the caller knows how one is made. */
+    private fun collected(e: Expr.MethodCall, folded: Expr.MethodCall): Expr? {
+        if (e.method.cleanIdent() != "collect" || !e.args.isEmpty()) return null
+        val made = (types!!.typeOf(e) as? RustType.Named)?.takeIf { it.isParameter } ?: return null
+        return callOf(parseRustExpr("${made.name}::from_iter"), listOf(folded.receiver))
+    }
+
+    /** The literals given to [folded], a method of a `dyn Trait`, with their types: `output.write_byte(0u8)`. */
+    private fun withTypedLiterals(e: Expr.MethodCall, folded: Expr.MethodCall): Expr.MethodCall {
+        if ((types!!.typeOf(e.receiver) as? RustType.Named)?.item?.item !is Item.Trait) return folded
+        val arguments = e.args.toList()
+        var at = 0
+        return folded.copy(
+            args =
+                folded.args.copy({ argument ->
+                    val literal = ((arguments[at] as? Expr.Lit)?.lit as? Lit.Int)?.value?.takeIf { it.suffix().isEmpty() }
+                    val type = (types!!.expectedOf(arguments[at++]) as? RustType.Named)?.name?.takeIf { it in RustType.INTEGERS }
+                    if (literal == null || type == null) argument else parseRustExpr("${argument.toTokenStream()}$type")
+                }, { it }),
+        )
+    }
+
+    /** Whether [e] is of a type that Rust takes for the slice it dereferences to. */
+    private fun isSlice(e: Expr): Boolean = (types!!.typeOf(e) as? RustType.Named)?.item?.let(crate.index::isSlice) == true
+
+    /** The slice that [value] is. */
+    private fun sliceOf(value: Expr, isWritten: Boolean): Expr = callOfMethod(value, if (isWritten) "deref_mut" else "deref")
+
+    private fun withReadSlices(arguments: List<Expr>, folded: ExprList): ExprList {
+        var at = 0
+        return folded.copy({ argument -> if (isSlice(arguments[at++])) sliceOf((argument as? Expr.Reference)?.expr ?: argument, false) else argument }, { it })
+    }
+
+    private fun callOfMethod(receiver: Expr, name: String): Expr = (parseRustExpr("x.$name()") as Expr.MethodCall).copy(receiver = receiver)
+
+    /** [folded], which is [e], with the slices written that rustc makes of types that dereference to one. */
+    private fun withSlices(e: Expr, folded: Expr): Expr {
+        if (!crate.index.hasSlices) return folded
+        return when (e) {
+            is Expr.MethodCall -> {
+                if (folded !is Expr.MethodCall) return folded
+                val name = e.method.cleanIdent()
+                val type = (types!!.typeOf(e.receiver) as? RustType.Named)?.item?.takeIf(crate.index::isSlice)
+                val isOwn = type == null || name == "deref" || name == "deref_mut" || name == "clone" || crate.index.hasMethod(type, name)
+                if (!isOwn && (name == "as_ref" || name == "as_mut")) return sliceOf(folded.receiver, name == "as_mut")
+                folded.copy(
+                    receiver = if (isOwn) folded.receiver else sliceOf(folded.receiver, writesSlice(name)),
+                    args = if (name in TAKING_A_SLICE) withReadSlices(e.args.toList(), folded.args) else folded.args,
+                )
+            }
+            is Expr.Index -> if (folded is Expr.Index && isSlice(e.expr)) folded.copy(expr = sliceOf(folded.expr, writtenPlaces.any { it === e })) else folded
+            is Expr.Reference, is Expr.Path, is Expr.Field -> {
+                val expected = types!!.expectedOf(e) as? RustType.Named ?: return folded
+                if (expected.name !in setOf(RustType.SLICE, RustType.MUT_SLICE) || !isSlice(e)) return folded
+                sliceOf((folded as? Expr.Reference)?.expr ?: folded, expected.name == RustType.MUT_SLICE)
+            }
             else -> folded
         }
     }
@@ -412,6 +544,9 @@ internal fun CompiledCrate.arrayFunctionFor(call: ArrayCall, types: TypeInferenc
 }
 
 private const val RECEIVER = "array"
+
+/** The methods of a slice whose argument is a slice as well. */
+private val TAKING_A_SLICE = setOf("copy_from_slice", "clone_from_slice", "extend_from_slice", "starts_with", "ends_with")
 
 private fun shapeOf(type: SynType): String =
     when (val plain = unwrapSynType(type)) {

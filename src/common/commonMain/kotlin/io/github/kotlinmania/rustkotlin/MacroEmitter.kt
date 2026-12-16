@@ -433,7 +433,7 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                     outerListTarget.removePrefix("List<").dropLast(1).trim()
                 else -> null
             }
-        val repeatStreams = splitTopLevelVecRepeatSemicolon(ctx.tokens)
+        val repeatStreams = repeatedParts(ctx.tokens)
         if (repeatStreams != null) {
             val (elemStream, countStream) = repeatStreams
             val elemKind = elemTarget?.let(emitter::resolveNumericKind)
@@ -506,21 +506,22 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
         val listLayoutArg = listElemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
         return "Vec.from(listOf(${args.joinToString(", ")})$listLayoutArg)"
     }
+}
 
-    private fun splitTopLevelVecRepeatSemicolon(tokens: TokenStream): Pair<TokenStream, TokenStream>? {
-        val cursor = RustTokenCursor(tokens.clone().toList())
-        if (cursor.size == 0) return null
-        var semiIndex = -1
-        for (idx in 0 until cursor.size) {
-            if (cursor.punctCharAt(idx) == ';') {
-                if (semiIndex >= 0) return null
-                semiIndex = idx
-            }
+/** The `x` and the `n` of `vec![x; n]`. */
+internal fun repeatedParts(tokens: TokenStream): Pair<TokenStream, TokenStream>? {
+    val cursor = RustTokenCursor(tokens.clone().toList())
+    if (cursor.size == 0) return null
+    var semiIndex = -1
+    for (idx in 0 until cursor.size) {
+        if (cursor.punctCharAt(idx) == ';') {
+            if (semiIndex >= 0) return null
+            semiIndex = idx
         }
-        if (semiIndex <= 0 || semiIndex >= cursor.size - 1) return null
-        return TokenStream.fromTokenTrees(cursor.trees.subList(0, semiIndex)) to
-            TokenStream.fromTokenTrees(cursor.trees.subList(semiIndex + 1, cursor.size))
     }
+    if (semiIndex <= 0 || semiIndex >= cursor.size - 1) return null
+    return TokenStream.fromTokenTrees(cursor.trees.subList(0, semiIndex)) to
+        TokenStream.fromTokenTrees(cursor.trees.subList(semiIndex + 1, cursor.size))
 }
 
 private object EqualityAssertMacroRule : BuiltinMacroCallRule("assert_eq", "debug_assert_eq", "assert_ne", "debug_assert_ne") {
@@ -2965,6 +2966,7 @@ private class ExprPathResolutionEmitter(
                 isSingleSegment && isLast && arguments is PathArguments.None && cleanIdent in emitter.activeGuardBindingSubstitutions ->
                     emitter.activeGuardBindingSubstitutions.getValue(cleanIdent)
                 isSingleSegment && isLast && arguments is PathArguments.None && localKotlinName != null -> localKotlinName
+                isLast && !isSingleSegment && KotlinNamingPolicy.Default.isNumberedConstant(cleanIdent) -> rustConstIdentToKotlin(rawIdent)
                 isLast && emitter.isScreamingSnakeIdent(rawIdent) && !emitter.isKnownScreamingSnakeEnumVariant(rawIdent) ->
                     if (cleanIdent in inspector.declaredTopLevelFnRawNames ||
                         (asCallee && cleanIdent !in inspector.declaredConstNames && cleanIdent !in inspector.declaredTypeNames)

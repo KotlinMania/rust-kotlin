@@ -68,8 +68,40 @@ internal class CrateInference(
         return ExpressionTypes(of, of.moduleOf(file) ?: return null, file)
     }
 
+    /** The package beneath the crate's own that the items of [module] are in. */
+    fun packageOf(module: List<String>): String = index.fileModule(module).joinToString(".", transform = ::rustModuleIdentToKotlin)
+
     /** The items of the crate, as the target profile that is translated compiles them. */
     val index: CrateIndex get() = current().index
+
+    /**
+     * The members that Cargo features give types which [common], the profile of common code, has without them, each with the
+     * module of its block. They are extensions, as [FeatureItems] writes them, which a file of another package has to import.
+     */
+    fun membersAddedTo(common: CfgTargetProfile): Map<String, List<List<String>>> {
+        val feature = TranslationSession.cfgTargetProfile
+        if (crate.sources.isEmpty() || feature.enabledFeatures.orEmpty().isEmpty() || feature.enabledFeatures == common.enabledFeatures) return emptyMap()
+        val index = index
+        TranslationSession.cfgTargetProfile = common
+        val without = this.index
+        TranslationSession.cfgTargetProfile = feature
+        val commonTypes = without.items.mapTo(hashSetOf()) { it.path }
+        return index.impls
+            .filter { it.item.traitPath == null }
+            .flatMap { impl ->
+                val path = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path?.cleanIdentStrings() ?: return@flatMap emptyList()
+                val type = index.resolve(path, impl.module)?.takeIf { it.path in commonTypes } ?: return@flatMap emptyList()
+                impl.item.items
+                    .filter { !implItemHasDocOnlyCfg(it) && featurePartitionOf(impl.item.attrs + it.attributes, emptyMap()) != null }
+                    .mapNotNull { member ->
+                        when (member) {
+                            is ImplItem.Fn -> rustFunctionIdentToKotlin(member.sig.ident.toString())
+                            is ImplItem.Const -> member.ident.cleanIdent()
+                            else -> null
+                        }
+                    }.map { "${rustTypeIdentToKotlin(type.path.last())}.$it" to impl.module }
+            }.groupBy({ it.first }, { it.second })
+    }
 
     /** The struct that the crate declares as [name], where it declares one only. */
     fun structNamed(name: String): Item.Struct? = current().structs[name]?.singleOrNull()
@@ -124,6 +156,37 @@ internal class CompiledCrate(
             }.mapTo(hashSetOf()) { it.cleanFnName() }
     }
 
+    /** The structs with a type parameter that only a `PhantomData` in them has. */
+    private val ofPhantoms: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        index.items
+            .mapNotNull { it.item as? Item.Struct }
+            .filter { it.hasPhantomParameter() }
+            .mapTo(hashSetOf()) { it.ident.cleanIdent() }
+    }
+
+    /** The functions that take a function of type parameters of their own. */
+    private val takingFunctions: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val functions = index.items.mapNotNull { (it.item as? Item.Fn)?.sig } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig } }
+        functions.filter { it.functionsOfOwnTypes().isNotEmpty() }.mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
+    /** `collect`, where the crate has a type parameter that is made by it. */
+    private val ofCollected: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        val generics = index.items.mapNotNull { (it.item as? Item.Fn)?.sig?.generics } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig.generics } + impl.item.generics }
+        val isMade = generics.any { own -> own.parameterNames().any { name -> own.boundsOf(name).any { it.lastCleanIdent() == "FromIterator" } } }
+        if (isMade) setOf("collect") else emptySet()
+    }
+
+    /** The methods of the crate's traits that take integers, which a literal given to one of a `dyn Trait` has to be. */
+    private val ofObjects: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        index.items
+            .flatMap { (it.item as? Item.Trait)?.items.orEmpty() }
+            .filterIsInstance<TraitItem.Fn>()
+            .map { it.sig }
+            .filter { sig -> sig.hasSelfReceiver() && sig.inputs.toList().any { ((it as? FnArg.Typed)?.patType?.ty as? SynType.Path)?.path?.lastCleanIdent() in RustType.INTEGERS } }
+            .mapTo(hashSetOf()) { it.cleanFnName() }
+    }
+
     private fun onlyInResult(sig: Signature, generics: Generics): List<String> {
         val output = extractReturnSynType(sig.output)?.toTokenStream() ?: return emptyList()
         val inputs = sig.inputs.toTokenStream()
@@ -169,7 +232,7 @@ internal class CompiledCrate(
     }
 
     private val inferredAnywhere: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
-        inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + ofShapes + setOf("try_into", "default")
+        inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + ofShapes + ofPhantoms + takingFunctions + ofObjects + ofCollected + setOf("try_into", "default")
     }
 
     /** Whether [tokens], a body at [place], may leave something out that [InferredCalls] writes. */

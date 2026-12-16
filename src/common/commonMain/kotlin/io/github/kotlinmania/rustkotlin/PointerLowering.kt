@@ -433,6 +433,8 @@ internal fun KotlinJ2KEmitter.sourceTransparentField(
     // Pointer-valued wrappers already preserve their address as a RustPointer
     // field. They must not allocate an unrelated pointer-sized storage object.
     if (field.ty is SynType.Ptr || field.ty is SynType.Reference) return null
+    // A `Wrapping` is an object that native memory has no form for. C is given the integer it holds.
+    if ((unwrapSynType(field.ty) as? SynType.Path)?.path?.lastCleanIdent() == "Wrapping") return null
     val name = field.ident?.toString()?.let(::rustFieldIdentToKotlin) ?: tupleFieldPropertyName(0, 1)
     val associated = sourceAssociatedParameters(item.generics)
     val fieldType =
@@ -790,7 +792,7 @@ internal fun KotlinJ2KEmitter.sameFileLayoutIndex(): SameFileLayoutIndex {
 /** Whether this file reads native memory or calls C, on any of the architectures it is written for. */
 internal fun KotlinJ2KEmitter.usesRawMemoryOrFfi(): Boolean =
     sameFileLayoutIndex().hasRawMemoryOrFfiUsage ||
-        TranslationSession.architectureEmission
+        TranslationSession.partialEmission
             ?.items
             ?.usesRawMemory == true
 

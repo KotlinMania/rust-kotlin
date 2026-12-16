@@ -364,6 +364,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
     if (cleanMethod == "collect") tryRenderRepeatedOwnedStringCollect(expr, indent, selfTypeName)?.let { return it }
     tryRenderPreReceiverMethodCall(expr, rawMethod, cleanMethod, indent, selfTypeName)?.let { return it }
     renderIteratorCall(expr, indent, selfTypeName)?.let { return it }
+    renderBoxedSlice(expr, indent, selfTypeName)?.let { return it }
 
     val methodEntryParseTarget = currentExpectedParseTargetType
     val recvExpectedTarget = computeReceiverExpectedParseTarget(cleanMethod, methodEntryParseTarget)
@@ -2172,6 +2173,7 @@ private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
         val dstSimple =
             explicitDst
                 ?: stripStdlibType(rustResultTypeArguments(ctx.methodEntryParseTarget)?.first)
+                ?: stripStdlibType(emitter.expressionTypes?.payloadOf(ctx.expr)?.let { emitter.renderType(it, ctx.selfTypeName) })?.takeIf { it in STDLIB_INT_TYPES }
                 ?: if (emitter.callArgumentNestingDepth == 0) {
                     stripStdlibType(
                         ctx.methodEntryParseTarget?.takeIf { stripStdlibType(it) != srcSimple }
@@ -6506,6 +6508,8 @@ internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
         }
     }
     when {
+        // A `Box<[T]>` made of a lent slice is a copy of it. Kotlin has both as a list.
+        targetSimple == "List" && recvSimple in setOf("List", "MutableList") -> return "$recvAtom.toList()"
         recvRendered == targetTy && qualifiedRecvHead == qualifiedTargetHead ->
             return receiver
         recvSimple == targetSimple && recvSimple in rangeConvNames && qualifiedRecvHead != qualifiedTargetHead -> {
@@ -6596,7 +6600,8 @@ internal fun KotlinJ2KEmitter.tryResolveStandaloneFromIntoCall(
     targetTy: String,
     recvAtom: String,
 ): String? {
-    val candidates = CrateFnAstRegistry.lookupStandaloneFromFns(headerContext.crateFnAstRegistryKey)
+    // Every one of them: two modules may each have a `From` for `usize`, and the types tell which is meant.
+    val candidates = CrateFnAstRegistry.lookupScopedStandaloneFromFns(headerContext.crateFnAstRegistryKey)
     if (candidates.isEmpty()) return null
     fun qualifyHead(head: String): String {
         if ('.' in head) return head

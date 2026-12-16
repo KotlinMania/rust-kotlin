@@ -958,6 +958,25 @@ internal fun KotlinJ2KEmitter.renderNonZeroConversion(call: Expr.MethodCall, rec
     return "$type.tryFrom($value).andThen(::$function).$named"
 }
 
+/** `NonZeroU64::try_from(x)` of an integer of the same kind, as [renderNonZeroConversion] writes it. */
+internal fun KotlinJ2KEmitter.renderNonZeroTryFrom(call: Expr.Call, indent: String, selfTypeName: String?): String? {
+    val (owner, function) =
+        (unwrapExprParens(call.func) as? Expr.Path)
+            ?.takeIf { it.qself == null }
+            ?.path
+            ?.cleanIdentStrings()
+            ?.takeLast(2)
+            ?.takeIf { it.size == 2 } ?: return null
+    val target = nonZeroPrimitiveKind(owner)?.takeIf { function == "try_from" } ?: return null
+    val argument = call.args.toList().singleOrNull() ?: return null
+    if (inferExprNumericKind(argument, selfTypeName) != target) return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    val conversion = "tryFromNonZero${numericKindToPureTypeName(target)}"
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$conversion")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.num.nonzero.$owner")
+    return "$conversion(${renderTypedNumericInitializer(argument, target, indent, selfTypeName)}).map { $owner.newUnchecked(it.get()) }"
+}
+
 internal val PRIMITIVE_TO_BYTES_METHODS: Set<String> = setOf("to_be_bytes", "to_le_bytes", "to_ne_bytes")
 internal val PRIMITIVE_FROM_BYTES_METHODS: Set<String> = setOf("from_be_bytes", "from_le_bytes", "from_ne_bytes")
 
@@ -1095,7 +1114,10 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
     }
     if (spec.methodName in PRIMITIVE_TO_BYTES_METHODS && spec.turbofishType == null && nonUnitArgs.size == 1) {
         val value = nonUnitArgs[0]
-        val rendered = renderTypedNumericInitializer(value, spec.primKind, indent, selfTypeName)
+        val rendered =
+            withExpectedTargetAndKind(numericKindToPureTypeName(spec.primKind), spec.primKind) {
+                renderTypedNumericInitializer(value, spec.primKind, indent, selfTypeName)
+            }
         return renderIntToBytesMethodCall(rendered, value, spec.primKind, spec.methodName, selfTypeName)
     }
     if (spec.methodName == "from_str_radix" && spec.turbofishType == null && nonUnitArgs.size == 2) {

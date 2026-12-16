@@ -169,7 +169,7 @@ internal fun KotlinJ2KEmitter.renderItemMod(
                     sub
                 }
             val write = { renderItem(effectiveSub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures) }
-            val emission = TranslationSession.architectureEmission?.takeIf { it.isInModule && !isLocalItem }
+            val emission = TranslationSession.partialEmission?.takeIf { it.isInModule && !isLocalItem }
             val r = (emission?.render(sub, write) ?: write()).trimEnd()
             if (r.isBlank()) continue
             when {
@@ -485,14 +485,27 @@ internal sealed class ForeignFnEmissionStrategy {
                     .filter { (name, layoutCall) ->
                         ctx.interopParams.any { p -> name in extractIdentifierTokens(p.kotlinType) && p.byReference?.layoutExpr?.contains(layoutCall) == true }
                     }.distinctBy { it.first }
+            // A local newtype over an integer is that integer to C, which the function that stands in its place gives on.
+            val localIntegers =
+                emitter.activeLocalBlockItems
+                    .filterIsInstance<Item.Struct>()
+                    .mapNotNull { struct ->
+                        collector.integerNewtypeSpec(struct)?.let { emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(struct.ident.toString())) to it }
+                    }.toMap()
+            val ownParams =
+                ctx.interopParams.map { p ->
+                    val spec = localIntegers[p.kotlinType]?.takeIf { p.bridgeKind == CAbiBridgeKind.BY_VALUE_OBJECT } ?: return@map p
+                    val type = emitter.numericKindToPureTypeName(spec.carriedKind)
+                    p.copy(kotlinType = type, cType = type, bridgeKind = spec.bridgeKind)
+                }
             val layoutParamNames = localStructs.map { StructLayoutComputer.typeLayoutParamName(it.first) }
             val layoutParams = localStructs.mapIndexed { idx, (name, _) -> "${layoutParamNames[idx]}: TypeLayout<$name>" }
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
             val hoistedParams =
                 if (localStructs.isEmpty()) {
-                    ctx.interopParams
+                    ownParams
                 } else {
-                    ctx.interopParams.map { p ->
+                    ownParams.map { p ->
                         val marshal = p.byReference ?: return@map p
                         var layoutExpr = marshal.layoutExpr
                         for ((idx, local) in localStructs.withIndex()) layoutExpr = layoutExpr.replace(local.second, layoutParamNames[idx])
@@ -519,9 +532,11 @@ internal sealed class ForeignFnEmissionStrategy {
             )
             if (collector.emitsExpectDeclarations) {
                 val typeParamsPart = if (localStructs.isEmpty()) "" else "<${localStructs.joinToString(", ") { it.first }}> "
-                val paramsText = ctx.interopParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
+                val givenText = ctx.interopParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
+                val paramsText = ownParams.joinToString(", ") { "${it.kotlinName}: ${it.kotlinType}" }
                 val hoistedSig =
                     ctx.sig
+                        .replaceFirst("($givenText", "($paramsText")
                         .replaceFirst("expect fun ${ctx.fnName}(", "expect fun $typeParamsPart$hoistedName(")
                         .replaceFirst("> ${ctx.fnName}(", "> $hoistedName(")
                         .let { sig ->
@@ -533,7 +548,11 @@ internal sealed class ForeignFnEmissionStrategy {
             val wrapperSig = ctx.sig.replaceFirst("expect fun ", "fun ")
             val callArgs =
                 buildList {
-                    for (p in ctx.interopParams) add(p.kotlinName)
+                    for ((given, own) in ctx.interopParams.zip(ownParams)) {
+                        val spec = if (given.kotlinType == own.kotlinType) null else localIntegers.getValue(given.kotlinType)
+                        val conversion = if (spec == null || (spec.valueKind ?: spec.carriedKind) == spec.carriedKind) "" else ".${conversionMethodForNumericKind(spec.carriedKind)}()"
+                        add(if (spec == null) given.kotlinName else "${given.kotlinName}.${spec.fieldName}$conversion")
+                    }
                     for (local in localStructs) add(local.second)
                     if (ctx.foreign.sig.variadic != null) add("*variadicArgs")
                 }.joinToString(", ")

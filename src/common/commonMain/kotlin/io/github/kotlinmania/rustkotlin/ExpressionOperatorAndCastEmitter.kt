@@ -376,6 +376,7 @@ private fun isNamedOperator(op: BinOp): Boolean =
     op is BinOp.BitOr || op is BinOp.BitXor || op is BinOp.BitAnd || op is BinOp.Shl || op is BinOp.Shr
 
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
+    importOrderOf(expr)
     tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
     tryRenderWrappingBinary(expr, indent, selfTypeName)?.let { return it }
     if (expr.op is BinOp.AddAssign && isRenderedRustOwnedString(inferExprRenderedType(expr.left, selfTypeName))) {

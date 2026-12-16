@@ -375,6 +375,15 @@ internal fun inlineTestCfgPartitions(
         cargoHarness = false,
     )
 
+/** The source sets of the Cargo feature that [attributes], those of an item and of what it is in, ask for, as those of a `mod` do. */
+internal fun featurePartitionOf(
+    attributes: List<Attribute>,
+    directories: Map<String, Pair<String, String>>,
+): CfgSourcePartition.Feature? {
+    val partition = classifySinglePredicateChain(attributes.mapNotNull(::inlineTestCfgPredicate), linkedSetOf()).singleOrNull()
+    return partition?.let { applyPartitionDirOverrides(it, directories) } as? CfgSourcePartition.Feature
+}
+
 internal fun cargoHarnessTestCfgPartitions(
     attributes: List<Attribute>,
     bodyAttributes: List<Attribute>,
@@ -1855,7 +1864,7 @@ private fun applyPartitionDirOverrides(
     }
 }
 
-private fun partitionSlugToCamelCase(slug: String): String =
+internal fun partitionSlugToCamelCase(slug: String): String =
     slug
         .split('-')
         .filter { it.isNotEmpty() }

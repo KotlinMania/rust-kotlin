@@ -590,6 +590,7 @@ internal fun KotlinJ2KEmitter.bindOrQualifyResolvedCrossSymbol(resolvedFullImpor
             if (isDiffNonEmptyPkg) rawTarget else simpleName
         collidedPkg != null && collidedPkg != resolvedPkg -> rawTarget
         scopedBindingPkg != null && scopedBindingPkg != resolvedPkg -> rawTarget
+        simpleName == "Result" && isDiffNonEmptyPkg && namesStandardResult && !resolvedPkg.endsWith(".core.result") -> rawTarget
         explicitAlias == null &&
             isDiffNonEmptyPkg &&
             !rawTarget.endsWith(".Result.$simpleName") &&
@@ -1884,6 +1885,26 @@ private class KotlinImportPathResolver(
         return resolveExternalCrateUsePath(target, target.first(), mapped, isSelfImport = false)
     }
 
+    /**
+     * The type that is not `pub` which [segments] names, as a module beneath the one that has it can: `crate::rsa::N`. The
+     * crate's table of symbols leaves it out, and would give a public type of that name in another module.
+     */
+    private fun privateType(segments: List<String>): String? {
+        if (segments.size < 2 || segments.first() !in setOf("crate", "super") || segments.last().firstOrNull()?.isUpperCase() != true) return null
+        val module = emitter.expressionTypes?.module ?: return null
+        val found = TranslationSession.crateInference.index.resolve(segments.map { it.removePrefix("r#") }, module) ?: return null
+        val visibility =
+            when (val item = found.item) {
+                is Item.Struct -> item.vis
+                is Item.Enum -> item.vis
+                else -> return null
+            }
+        val name = rustTypeIdentToKotlin(found.path.last())
+        val subpackage = TranslationSession.crateInference.packageOf(found.module)
+        if (visibility !is Visibility.Inherited || subpackage in headerContext.crateSymbolSubpackages[name].orEmpty()) return null
+        return qualifyInCrate(emitter.currentNamespacePrefix() ?: return null, subpackage, name)
+    }
+
     fun resolve(
         rawSegsInput: List<String>,
         boundRawAlias: String? = null,
@@ -1892,6 +1913,7 @@ private class KotlinImportPathResolver(
     ): String? {
         if (!isSelfImport) emitter.resolveInlineCargoTestModulePath(rawSegsInput)?.let { return it }
         if (!isSelfImport) emitter.resolvePlatformDispatcherExport(rawSegsInput)?.let { return it }
+        if (!isSelfImport) privateType(rawSegsInput)?.let { return it }
         val originalSegs = emitter.normalizeNetcLibcSegments(rawSegsInput)
         if (originalSegs.isEmpty()) return null
         if (!isSelfImport) {

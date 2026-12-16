@@ -168,6 +168,15 @@ private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(
     return copy(crossFileTraitImpls = visible, companionExtensionSubpackages = extensionSubpackages)
 }
 
+/** These with the extensions that the crate's features add to what [common] compiles. */
+private fun CrateRawAbiMetadata.withMembersAddedTo(common: CfgTargetProfile): CrateRawAbiMetadata {
+    val added = crateInference.membersAddedTo(common).mapValues { (_, modules) -> modules.map { crateInference.packageOf(it) } }
+    if (added.isEmpty()) return this
+    val extensions = companionExtensionSubpackages.toMutableMap()
+    for ((member, packages) in added) extensions[member] = (extensions[member].orEmpty() + packages).distinct()
+    return copy(companionExtensionSubpackages = extensions)
+}
+
 /** Every `.kt` file under [dir], at any depth; empty when [dir] is not a directory. */
 internal fun listKotlinFilesUnder(dir: String): List<String> {
     val root = KmPath(dir)
@@ -1878,7 +1887,9 @@ private fun executeTranslate(
             try {
                 val metadata = resolveCrateRawAbiMetadata(entry.inputPath, metadataRoot, rawAbi, true)
                 metadataRoot?.let(partitionPlansByRoot::get)?.let { plan ->
-                    metadata.withVisibleCrossFileTraitImpls(plan, cfgProfile)
+                    metadata
+                        .withVisibleCrossFileTraitImpls(plan, cfgProfile)
+                        .withMembersAddedTo(baseCfgProfile.forPartition(CfgSourcePartition.Core, plan.allPartitionedFeatures))
                 } ?: metadata
             } finally {
                 TranslationSession.cfgTargetProfile = prevCfg
@@ -2757,6 +2768,74 @@ private fun executeTranslate(
          * Writes a file whose items Rust compiles in different ways for the targets it is written for: each such item goes
          * to the source sets of the targets that compile it alike.
          */
+        val modulePascalName = if (isModRoot) computeModuleRootPascalName(entry, finalNamespace, isTestRoot = entryDirective == "tests") else null
+
+        /** Renders the part of the source that [emission] writes, whose file [header] names. */
+        fun renderPart(emission: PartialEmission, header: FileHeaderContext): List<ModuleRootChunkTranslation> {
+            TranslationSession.partialEmission = emission
+            try {
+                if (modulePascalName != null) return translateModuleRootIntoFocusedChunks(source, modulePascalName, header)
+                val unit = renderSingleKotlinFile(source, header)
+                unit.diagnostics.forEach(report)
+                val name = requireNotNull(header.kotlinOutputPath).substringAfterLast('/')
+                return listOf(ModuleRootChunkTranslation(name, unit.text, 1, unit.companionFiles))
+            } finally {
+                TranslationSession.partialEmission = null
+            }
+        }
+
+        fun emitPart(chunks: List<ModuleRootChunkTranslation>, directory: String, partition: CfgSourcePartition) {
+            for (chunk in chunks) {
+                // A native target is always compiled for one architecture, so the portable code has none to be bound for.
+                val companionFiles = chunk.companionFiles.filterNot { partition == portableTargetPartition() && it.kind.isNativeOnly }
+                if (!hasEmittedKotlinDeclarations(chunk.text) && companionFiles.isEmpty()) continue
+                val path = "$directory/${chunk.fileName}"
+                artifactWriter.emitRenderedUnit(
+                    targetPath = path,
+                    text = chunk.text,
+                    companionFiles = companionFiles,
+                    defaultFfiNamePascal = defaultFfiPascal,
+                    dryRunSummary = "${entry.inputPath} -> $path; ${chunk.itemCount} items translated",
+                    partition = partition,
+                )
+            }
+        }
+
+        /** The chunks of a module root in files of their own, beside those of the other parts. Other files are named already. */
+        fun List<ModuleRootChunkTranslation>.named(suffix: String): List<ModuleRootChunkTranslation> =
+            if (modulePascalName == null) this else map { it.copy(fileName = it.fileName.removeSuffix(".kt") + suffix + ".kt") }
+
+        fun pathIn(partition: CfgSourcePartition, commonPath: String, suffix: String): String {
+            val stem = modulePascalName ?: commonPath.substringAfterLast('/').removeSuffix(".kt")
+            return "${commonPath.replace(entryPartition.mainRoot, partition.mainRoot).substringBeforeLast('/')}/$stem$suffix.kt"
+        }
+
+        /** Writes what this file of common code has only where a Cargo feature is on to the source set of the feature. */
+        fun emitForFeatures() {
+            val commonPath = outputPath ?: return
+            val features = metadataRoot?.let(partitionPlansByRoot::get)?.allPartitionedFeatures.orEmpty()
+            if (entryPartition != CfgSourcePartition.Core ||
+                entryDirective == "tests" ||
+                entryPartition.mainRoot !in commonPath ||
+                parsed.toStdout ||
+                features.isEmpty() ||
+                "feature" !in source
+            ) {
+                return
+            }
+            val file = recognizeRustOrNull(source)?.file ?: return
+            val directories = probeProps?.partitionDirs.orEmpty()
+            for (partition in featurePartitionsOf(file, directories)) {
+                val profile = baseCfgProfile.forPartition(partition, features)
+                val (items, added) =
+                    FeatureItems.of(partition, entryCfgProfile, profile, directories) { expandFileMacroRules(file, headerContext).file } ?: continue
+                val suffix = partitionSlugToCamelCase(partition.name).replaceFirstChar(Char::uppercase)
+                val path = pathIn(partition, commonPath, suffix)
+                val chunks = renderPart(PartialEmission(items, emptySet(), added), headerFor(profile, path))
+                emitPart(chunks.named(suffix), path.substringBeforeLast('/'), partition)
+            }
+        }
+
         fun emitForArchitectures(): Boolean {
             val commonPath = outputPath
             val target = ArchitectureTarget.all.find(entryPartition)?.takeIf { it.parts.isNotEmpty() }
@@ -2772,51 +2851,16 @@ private fun executeTranslate(
             }
             val file = recognizeRustOrNull(source)?.file ?: return false
             val (items, top) = divideByArchitecture(target, entryCfgProfile) { expandFileMacroRules(file, headerContext).file } ?: return false
-            val modulePascalName = if (isModRoot) computeModuleRootPascalName(entry, finalNamespace, isTestRoot = false) else null
-            val stem = modulePascalName ?: commonPath.substringAfterLast('/').removeSuffix(".kt")
 
-            fun pathIn(partition: CfgSourcePartition, suffix: String): String =
-                "${commonPath.replace(entryPartition.mainRoot, partition.mainRoot).substringBeforeLast('/')}/$stem$suffix.kt"
-
-            fun render(level: ArchitectureDivision, emission: ArchitectureEmission): List<ModuleRootChunkTranslation> {
-                val header =
-                    if (level === top) {
-                        headerFor(level.profile, commonPath)
-                    } else {
-                        headerFor(level.profile, pathIn(level.target.partitions.first(), level.suffix))
-                    }
-                TranslationSession.architectureEmission = emission
-                try {
-                    if (modulePascalName != null) return translateModuleRootIntoFocusedChunks(source, modulePascalName, header)
-                    val unit = renderSingleKotlinFile(source, header)
-                    unit.diagnostics.forEach(report)
-                    val name = requireNotNull(header.kotlinOutputPath).substringAfterLast('/')
-                    return listOf(ModuleRootChunkTranslation(name, unit.text, file.items.size, unit.companionFiles))
-                } finally {
-                    TranslationSession.architectureEmission = null
-                }
-            }
-
-            fun emit(chunks: List<ModuleRootChunkTranslation>, directory: String, partition: CfgSourcePartition) {
-                for (chunk in chunks) {
-                    // A native target is always compiled for one architecture, so the portable code has none to be bound for.
-                    val companionFiles = chunk.companionFiles.filterNot { partition == portableTargetPartition() && it.kind.isNativeOnly }
-                    if (!hasEmittedKotlinDeclarations(chunk.text) && companionFiles.isEmpty()) continue
-                    val path = "$directory/${chunk.fileName}"
-                    artifactWriter.emitRenderedUnit(
-                        targetPath = path,
-                        text = chunk.text,
-                        companionFiles = companionFiles,
-                        defaultFfiNamePascal = defaultFfiPascal,
-                        dryRunSummary = "${entry.inputPath} -> $path; ${chunk.itemCount} items translated",
-                        partition = partition,
-                    )
-                }
-            }
+            fun render(level: ArchitectureDivision, emission: PartialEmission): List<ModuleRootChunkTranslation> =
+                renderPart(
+                    emission,
+                    headerFor(level.profile, if (level === top) commonPath else pathIn(level.target.partitions.first(), commonPath, level.suffix)),
+                )
 
             val surfaces =
                 ArchitectureSurfaces(top) { level, above ->
-                    val emission = ArchitectureEmission(items, level, above)
+                    val emission = PartialEmission(items, level.divided, above.divided)
                     val chunks = render(level, emission)
                     val imports = chunks.flatMapTo(linkedSetOf()) { chunk -> chunk.text.lineSequence().filter { it.startsWith("import ") } }
                     ArchitectureVersion(emission.written, imports)
@@ -2825,17 +2869,15 @@ private fun executeTranslate(
                 val expected = surfaces.expectedAt(level, above)
                 if (level !== top && expected.isEmpty() && surfaces.versionOf(level).isEmpty) continue
                 val emission =
-                    ArchitectureEmission(items, level, above.lastOrNull(), expected, surfaces.above(above), surfaces.importsBeneath(level))
+                    PartialEmission(items, level.divided, above.lastOrNull()?.divided, expected, surfaces.above(above), surfaces.importsBeneath(level))
                 val chunks = render(level, emission)
                 if (level === top) {
-                    emit(chunks, commonPath.substringBeforeLast('/'), entryPartition)
+                    emitPart(chunks, commonPath.substringBeforeLast('/'), entryPartition)
                     continue
                 }
-                val named =
-                    chunks.map { chunk ->
-                        if (modulePascalName == null) chunk else chunk.copy(fileName = chunk.fileName.removeSuffix(".kt") + level.suffix + ".kt")
-                    }
-                for (partition in level.target.partitions) emit(named, pathIn(partition, "").substringBeforeLast('/'), partition)
+                for (partition in level.target.partitions) {
+                    emitPart(chunks.named(level.suffix), pathIn(partition, commonPath, "").substringBeforeLast('/'), partition)
+                }
             }
             return true
         }
@@ -2846,6 +2888,7 @@ private fun executeTranslate(
         TranslationSession.finalStructs = finalStructs
         try {
             emitConstantReexports()
+            emitForFeatures()
             if (emitForArchitectures()) {
                 emitInlineTestsIfPresent()
                 return

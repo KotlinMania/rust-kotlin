@@ -326,9 +326,30 @@ internal class CrateIndex(
 
     fun implsOf(type: CrateItem): List<CrateImpl> = implsOf[type.path].orEmpty()
 
+    /** Whether the crate gives [type] a method [name], of its own or of a trait. */
+    fun hasMethod(type: CrateItem, name: String): Boolean = implsOf(type).any { impl -> impl.item.fns().any { it.sig.cleanFnName() == name } }
+
     /** Whether [type] has a method [name] of its own, which Rust prefers to one of a trait. */
     fun hasOwnMethod(type: CrateItem, name: String): Boolean =
         implsOf(type).any { impl -> impl.item.traitPath == null && impl.item.fns().any { it.sig.cleanFnName() == name && it.sig.hasSelfReceiver() } }
+
+    /** The types of the crate that are a slice to their users, as `impl Deref for BoxedLimbs { type Target = [Limb]; … }` says. */
+    private val slices: Set<List<String>> by lazy(LazyThreadSafetyMode.NONE) {
+        impls
+            .filter {
+                it.item.traitPath
+                    ?.path
+                    ?.lastCleanIdent() == "Deref" && it.item.associatedTypes()["Target"] is SynType.Slice
+            }.mapNotNullTo(hashSetOf()) { impl ->
+                val path = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path ?: return@mapNotNullTo null
+                resolve(path.cleanIdentStrings(), impl.module)?.path
+            }
+    }
+
+    val hasSlices: Boolean get() = slices.isNotEmpty()
+
+    /** Whether Rust takes a value of [type] for the slice that it dereferences to. */
+    fun isSlice(type: CrateItem): Boolean = type.path in slices
 
     /** Every method named [name] that a trait of the crate declares. */
     fun traitMethods(name: String): List<Pair<CrateItem, TraitItem.Fn>> =

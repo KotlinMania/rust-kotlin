@@ -2,6 +2,7 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.SynType
 
 /**
  * `&mut x.0` as an argument, where `x` keeps its array in native memory for C to read. The field gives a copy there,
@@ -33,6 +34,13 @@ private fun KotlinJ2KEmitter.isHeldInNativeMemory(owner: String): Boolean {
             .firstOrNull { !itemHasDocOnlyCfg(it) && rustTypeIdentToKotlin(it.ident.toString()) == owner }
     if (struct != null) return sourceTransparentField(struct, owner) != null
     return scopedAbiKeysForRenderedType(owner).any { it in headerContext.crateTransparentArrayNewtypes }
+}
+
+/** Whether [expr] is a local that Rust has as a `&[u64]` and Kotlin as an array of its own, as `let one = &one[..n]` makes. */
+internal fun KotlinJ2KEmitter.isArrayGivenAsSlice(expr: Expr, selfTypeName: String?): Boolean {
+    val local = unwrapParenOrGroupExpr(expr) as? Expr.Path ?: return false
+    val slice = expressionTypes?.typeOf(local) as? SynType.Reference ?: return false
+    return slice.mutability == null && slice.elem is SynType.Slice && inferExprRenderedType(local, selfTypeName)?.trim() in PRIMITIVE_ARRAY_TYPES
 }
 
 /** `&array[..]`, the whole of an array of integers as the slice that Kotlin has as a list: the type of that list. */

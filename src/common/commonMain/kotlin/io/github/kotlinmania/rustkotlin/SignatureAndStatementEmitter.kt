@@ -3341,6 +3341,17 @@ private class TypeParamWitnessAnalyzer(
                             ?: "Any?"
                     "($singleArgTy) -> $actualTp"
                 }
+                rawMethod == "from_iter" -> {
+                    val item =
+                        boundTraitPathsByTp[actualTp]
+                            .orEmpty()
+                            .firstOrNull { it.lastIdentText() == "FromIterator" }
+                            ?.segments
+                            ?.last()
+                            ?.arguments
+                            ?.firstAngleTypeArg()
+                    "(Iterable<${item?.let { emitter.renderType(it, selfTypeName = actualTp) } ?: "Any?"}>) -> $actualTp"
+                }
                 rawMethod in ZERO_ARG_SELF_PRODUCER_METHODS && sitesForKey.all { it.first.isEmpty() } -> "() -> $actualTp"
                 rawMethod == "from_output" && "Try" in boundsByTp[actualTp].orEmpty() -> {
                     val outTy =

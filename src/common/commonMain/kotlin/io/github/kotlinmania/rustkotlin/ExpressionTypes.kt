@@ -20,7 +20,7 @@ import io.github.kotlinmania.syn.gen.Visit
  */
 internal class ExpressionTypes(
     private val crate: CompiledCrate,
-    private val module: List<String>,
+    val module: List<String>,
     file: File,
 ) {
     private class Body(
@@ -57,6 +57,12 @@ internal class ExpressionTypes(
     }
 
     fun typeOf(e: Expr): SynType? = find(e) { it.typeOf(e) }
+
+    /** The item of the crate that the type of [e] is. */
+    fun itemOf(e: Expr): CrateItem? = (bodies[e]?.types?.typeOf(e) as? RustType.Named)?.item
+
+    /** Whether [e] is one of core's `NonZero` integers. */
+    fun isNonZero(e: Expr): Boolean = (bodies[e]?.types?.typeOf(e) as? RustType.Named)?.name in RustType.NON_ZERO
 
     /** The type that the parameter has which [e] is the argument for, or the field that [e] is the value of. */
     fun expectedOf(e: Expr): SynType? = find(e) { it.expectedOf(e) }

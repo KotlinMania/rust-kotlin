@@ -480,7 +480,7 @@ private class CfgPredicateTokenEvaluator(
                         return if (allTrue) true else null
                     }
                     "any" -> {
-                        if (!forRuntimeCfgMacro && isForTestsOfEveryArchitecture(clauses)) return true
+                        if (!forRuntimeCfgMacro && (isForTestsOfEveryArchitecture(clauses) || isWithoutItsFeature(clauses))) return true
                         val branches = clauses.map { CfgPredicateTokenEvaluator(it, forRuntimeCfgMacro, profile) }
                         // A source set for `any(feature = "a", feature = "b")` requires one feature named for the
                         // disjunction; a profile that selects or rejects that name decides the predicate.
@@ -538,6 +538,16 @@ private class CfgPredicateTokenEvaluator(
     private fun isForTestsOfEveryArchitecture(clauses: List<List<TokenTree>>): Boolean =
         clauses.any { it.size == 1 && CfgPredicateTokenEvaluator(it, false, profile).cleanIdentAt(0) == "test" } &&
             clauses.any { clause -> clause.any { "target_arch" in it.toString() } }
+
+    /**
+     * Whether `any(...)` of [clauses] is code of a feature with source sets of its own that tests or some architecture
+     * have without it. It is common code then, as a module with such a `cfg` is.
+     */
+    private fun isWithoutItsFeature(clauses: List<List<TokenTree>>): Boolean {
+        val (ofFeatures, others) = clauses.map { CfgPredicateTokenEvaluator(it, false, profile) }.partition { it.singleFeatureName() != null }
+        return ofFeatures.any { lookupExplicitKvFlag("feature", it.singleFeatureName().orEmpty(), checkDisabledFirst = true) == false } &&
+            others.any { (it.size == 1 && it.cleanIdentAt(0) in setOf("test", "unix", "windows")) || it.trees.any { tree -> "target_" in tree.toString() } }
+    }
 
     /** The feature name when this predicate is exactly `feature = "name"`. */
     private fun singleFeatureName(): String? =

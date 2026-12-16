@@ -1443,7 +1443,8 @@ internal class TypePathLoweringContext(
             } else if (declaredTypeParams.isNotEmpty() && explicitPositionalArgs.size < declaredTypeParams.size) {
                 for (idx in explicitPositionalArgs.size until declaredTypeParams.size) {
                     val defTy = declaredTypeParams[idx].default?.type ?: break
-                    explicitPositionalArgs += emitter.renderType(defTy, selfTypeName = bounded ?: selfTypeName)
+                    val given = declaredTypeParams.map { rustTypeIdentToKotlin(it.ident.cleanIdent()) }.zip(explicitPositionalArgs).toMap()
+                    explicitPositionalArgs += substituteTypeParamsLexical(emitter.renderType(defTy, selfTypeName = bounded ?: selfTypeName), given)
                 }
             }
             val finalAssocs =

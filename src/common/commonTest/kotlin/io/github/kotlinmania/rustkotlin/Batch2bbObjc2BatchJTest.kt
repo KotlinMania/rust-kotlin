@@ -196,7 +196,7 @@ class Batch2bbObjc2BatchJTest {
         assertContains(testKt, "if (b.asRaw()) 1 else 0")
         assertContains(testKt, "NSObjectProtocol.protocol()!!")
         assertFalse(".unwrap()" in testKt, testKt)
-        assertContains(testKt, "run<ProtocolObject<Foo>> { ProtocolObject.fromRef(barSrc) }")
+        assertContains(testKt, "run<ProtocolObject<Foo>> { ProtocolObject.fromRef<Foo, _>(barSrc) }")
         assertFalse("Into.into" in testKt, testKt)
         assertFalse("ivar.loadPtr<" in testKt, testKt)
         assertContains(testKt, "(PrimitiveLayouts.U32).writeNative(")

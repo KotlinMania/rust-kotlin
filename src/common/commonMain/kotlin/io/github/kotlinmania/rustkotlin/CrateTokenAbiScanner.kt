@@ -335,17 +335,6 @@ internal object CrateFnAstRegistry {
     ): CrateStandaloneTraitFnSpec? =
         if (key == null) null else registry[key]?.standaloneTraitFnsByKtName?.get(ktFnName)
 
-    fun lookupStandaloneFromFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> {
-        val map = if (key == null) return emptyList() else registry[key]?.standaloneTraitFnsByKtName.orEmpty()
-        return map.entries
-            .filter { (_, spec) ->
-                spec.sig.ident
-                    .toString()
-                    .removePrefix("r#") == "from" &&
-                    spec.sig.inputs.size == 1
-            }.map { it.key to it.value }
-    }
-
     fun lookupScopedStandaloneFromFns(key: String?): List<Pair<String, CrateStandaloneTraitFnSpec>> =
         if (key == null) emptyList() else registry[key]?.scopedStandaloneFromFns.orEmpty()
 
@@ -3379,7 +3368,7 @@ private class CrateAbiSessionScanner(
                             }
                             if (fromTy != null) recordNominalCompanionFrom(item, traitPath, fromTy, items, curSubpkg)
                         }
-                        if (traitRawName in IGNORED_TRAIT_BOUNDS) continue
+                        if (traitRawName in IGNORED_TRAIT_BOUNDS || isSealedMarkerPath(traitPath)) continue
                         val traitKt = traitPath.lastKotlinTypeName() ?: continue
                         val traitDecl =
                             declaredTraitAsts["$curSubpkg.$traitKt"]

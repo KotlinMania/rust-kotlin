@@ -77,9 +77,10 @@ internal class WrittenTupleLoop private constructor(
         /** The name in `*name`. */
         private fun Expr.dereferenced(): String? =
             (((this as? Expr.Unary)?.takeIf { it.op is UnOp.Deref }?.expr) as? Expr.Path)?.path?.singleSegment()?.cleanIdent()
-
-        private fun BinOp.assigns(): Boolean =
-            this is BinOp.AddAssign || this is BinOp.SubAssign || this is BinOp.MulAssign || this is BinOp.DivAssign || this is BinOp.RemAssign ||
-                this is BinOp.BitXorAssign || this is BinOp.BitAndAssign || this is BinOp.BitOrAssign || this is BinOp.ShlAssign || this is BinOp.ShrAssign
     }
 }
+
+/** Whether the operator writes to what is on its left, as `+=` does. */
+internal fun BinOp.assigns(): Boolean =
+    this is BinOp.AddAssign || this is BinOp.SubAssign || this is BinOp.MulAssign || this is BinOp.DivAssign || this is BinOp.RemAssign ||
+        this is BinOp.BitXorAssign || this is BinOp.BitAndAssign || this is BinOp.BitOrAssign || this is BinOp.ShlAssign || this is BinOp.ShrAssign

@@ -43,8 +43,8 @@ internal fun translateRustSourceToKotlinArtifacts(
     translateRustSourceToKotlinDetailed(recognized, headerContext).let { it.text to it.companionFiles }
 
 /** [file] in the form that its versions for all architectures are divided in, when it is written for each of them. */
-internal fun preparedForArchitecture(file: File): File =
-    TranslationSession.architectureEmission
+internal fun preparedForEmission(file: File): File =
+    TranslationSession.partialEmission
         ?.items
         ?.prepare(file) ?: file
 
@@ -59,7 +59,7 @@ internal fun translateRustSourceToKotlinDetailed(
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
         val macroExpansion = expandFileMacroRules(recognized.file, headerContext)
-        val flattenedFile = flattenPrivateDefinitionInlineMods(preparedForArchitecture(macroExpansion.file))
+        val flattenedFile = flattenPrivateDefinitionInlineMods(preparedForEmission(macroExpansion.file))
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile
         } else if (TranslationSession.sourceLayoutFile == null) {
@@ -79,7 +79,7 @@ internal fun translateRustSourceToKotlinDetailed(
         val splitModCompanions =
             emitSplitInlineModCompanions(
                 expandedFile =
-                    TranslationSession.architectureEmission?.let { emission ->
+                    TranslationSession.partialEmission?.let { emission ->
                         flattenedFile.copy(items = flattenedFile.items.filter { it !is Item.Mod || emission.mentions(it) })
                     } ?: flattenedFile,
                 source = recognized.source,
@@ -138,6 +138,19 @@ internal class KotlinJ2KEmitter(
 ) {
     /** The types that rustc infers in this file. */
     internal val expressionTypes: ExpressionTypes? by lazy(LazyThreadSafetyMode.NONE) { TranslationSession.crateInference.typesOf(file) }
+
+    /** Whether the file writes `Result<T, E>` for the type that every Rust file knows, so that another `Result` needs its package. */
+    internal val namesStandardResult: Boolean by lazy(LazyThreadSafetyMode.NONE) {
+        var found = false
+        object : Visit() {
+            override fun visitTypePath(t: SynType.Path) {
+                val segment = t.path.singleSegment()?.takeIf { t.qself == null && it.cleanIdent() == "Result" }
+                if ((segment?.arguments as? PathArguments.AngleBracketed)?.args?.size == 2) found = true
+                super.visitTypePath(t)
+            }
+        }.visitFile(file)
+        found
+    }
 
     internal val inspector =
         CrateSymbolInspector(headerContext.selfCrateAliases).also { sym ->
@@ -220,6 +233,9 @@ internal class KotlinJ2KEmitter(
     internal val importedSimpleNameToPkg = linkedMapOf<String, String>()
     internal val extraTypePathImports = linkedSetOf<String>()
     internal val overloadableExtensionImports = linkedSetOf<String>()
+
+    /** The imports of operators, whose names no expression has: `<` is the extension `compareTo`. */
+    internal val operatorImports = linkedSetOf<String>()
     internal val runtimeDeficitReports = linkedSetOf<String>()
     internal val hoistedLocalUseImports = mutableListOf<String>()
     internal val samePackageUseRenames = linkedMapOf<String, String>()
@@ -564,6 +580,7 @@ internal class KotlinJ2KEmitter(
         }
         val (memberDecls, _, _) = child.emitTopLevelBodyDeclarations(emitTestSuite = false)
         extraTypePathImports.addAll(child.extraTypePathImports)
+        operatorImports.addAll(child.operatorImports)
         hoistedLocalUseImports.addAll(child.hoistedLocalUseImports)
         for ((k, v) in child.importedSimpleNameToPkg) {
             if (k !in importedSimpleNameToPkg) importedSimpleNameToPkg[k] = v
@@ -612,7 +629,7 @@ internal class KotlinJ2KEmitter(
                 continue
             }
             if (item is Item.Impl &&
-                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.architectureEmission?.addsMethods(item) == true))
+                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.partialEmission?.addsMethods(item) == true))
             ) {
                 standaloneItems += item
                 continue
@@ -700,7 +717,7 @@ internal class KotlinJ2KEmitter(
             val isTopLevelTestFn = emitTestSuite && item is Item.Fn && hasTestAttribute(item.attrs)
             val targetSignatures = if (isTopLevelTestFn) topLevelTestSignatures else topLevelSignatureCounts
             val write = { renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures) }
-            val rendered = TranslationSession.architectureEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
+            val rendered = TranslationSession.partialEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
             if (rendered.isNotBlank()) {
                 val trimmed = rendered.trimEnd()
                 if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" }) {
@@ -1227,7 +1244,7 @@ private class KotlinFileImportSynthesizer(
         standaloneMacrosExtraImports: Set<String>,
     ): List<String> {
         val loweredDispatcherImports = emitter.loweredDispatcherImports()
-        val writtenUses = TranslationSession.architectureEmission?.usesWithin(emitter.file.items)
+        val writtenUses = TranslationSession.partialEmission?.usesWithin(emitter.file.items)
         val useImportLines =
             inspector.allUseItems
                 .filterNot { it in loweredDispatcherImports || (writtenUses != null && it in inspector.blockLocalUseItems && it !in writtenUses) }
@@ -1287,7 +1304,7 @@ private class KotlinFileImportSynthesizer(
             }
         }
         val combinedExtraTypeImports = linkedSetOf<String>()
-        TranslationSession.architectureEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
+        TranslationSession.partialEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
         combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
         for ((method, module) in TranslationSession.returnDispatchedTraits.extensions()) {
             val name = rustFunctionIdentToKotlin(method)
@@ -1304,6 +1321,7 @@ private class KotlinFileImportSynthesizer(
         val usesExternalCore = !headerContext.isDocExample
         val stdlibOverloadExtImports = hashSetOf<String>()
         stdlibOverloadExtImports.addAll(emitter.overloadableExtensionImports)
+        stdlibOverloadExtImports.addAll(emitter.operatorImports)
         for (imp in combinedExtraTypeImports) {
             if (isCoreOverloadableImport(imp, activeCoreNs)) {
                 stdlibOverloadExtImports += imp
@@ -1401,7 +1419,7 @@ private class KotlinFileImportSynthesizer(
 
         extraImports.addAll(
             combinedExtraTypeImports.filter { imp ->
-                shouldRetainSynthesizedImport(imp, bodyTokens)
+                imp in emitter.operatorImports || shouldRetainSynthesizedImport(imp, bodyTokens)
             },
         )
         synthesizeSpecialFallbackImports(extraImports, bodyTokens)

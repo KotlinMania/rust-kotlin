@@ -14,6 +14,9 @@ import io.github.kotlinmania.syn.UnOp
 
 private val WRAPPING_INFIX_OPERATORS = mapOf("&" to "and", "|" to "or", "^" to "xor", "<<" to "shl", ">>" to "shr")
 
+/** The operations whose result depends on whether the integer has a sign. */
+private val SIGNED_OPERATIONS = setOf("/", "%", ">>")
+
 /** The sign of a Rust operator on integers without its `=`, or null for one that does not compute a value. */
 private fun arithmeticSign(op: BinOp): String? =
     when (op) {
@@ -99,6 +102,17 @@ private fun isAssignment(op: BinOp): Boolean =
         else -> false
     }
 
+/**
+ * Whether [expr] is a `Wrapping<usize>`. Kotlin holds it in an `Int`, which is negative for what `usize` wraps around to
+ * below zero, so what depends on the sign is computed without one.
+ */
+private fun KotlinJ2KEmitter.wrapsUsize(expr: Expr): Boolean {
+    val type = expressionTypes?.typeOf(unwrapParenOrGroupExpr(expr))?.let(::unwrapSynType) as? SynType.Path ?: return false
+    val last = type.path.segments.last() ?: return false
+    val held = last.arguments.firstAngleTypeArg()?.let(::unwrapSynType) as? SynType.Path
+    return last.cleanIdent() == "Wrapping" && held?.path?.isIdent("usize") == true
+}
+
 /** An operation of which one side is a `Wrapping` integer, or null for any other operation. */
 internal fun KotlinJ2KEmitter.tryRenderWrappingBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String? {
     val sign = arithmeticSign(expr.op)
@@ -106,8 +120,9 @@ internal fun KotlinJ2KEmitter.tryRenderWrappingBinary(expr: Expr.Binary, indent:
     if ((sign == null && comparison == null) || !writesWrappingOnIntegers()) return null
     val kind = wrappedKind(expr.left, selfTypeName) ?: return null
     if (comparison != null) {
+        val unsigned = if (comparison != "==" && comparison != "!=" && wrapsUsize(expr.left)) ".toUInt()" else ""
         val left = wrappedInteger(expr.left, kind, indent, selfTypeName)
-        return "$left $comparison ${wrappedInteger(expr.right, kind, indent, selfTypeName)}"
+        return "$left$unsigned $comparison ${wrappedInteger(expr.right, kind, indent, selfTypeName)}$unsigned"
     }
     val result = "Wrapping(${wrappedOperation(expr, requireNotNull(sign), kind, indent, selfTypeName)})"
     registerCoreMemberImport("num.wrapping", "Wrapping")
@@ -157,8 +172,11 @@ private fun KotlinJ2KEmitter.wrappedOperation(
 ): String {
     val type = numericKindToPureTypeName(kind)
     val bits = narrowBits(kind)
+    val unsigned = sign in SIGNED_OPERATIONS && wrapsUsize(expr.left)
     val wide =
-        if (bits == null) {
+        if (unsigned) {
+            ".toUInt()"
+        } else if (bits == null) {
             ""
         } else if (type.startsWith("U")) {
             ".toUInt()"
@@ -177,7 +195,7 @@ private fun KotlinJ2KEmitter.wrappedOperation(
             wrappedInteger(expr.right, kind, indent, selfTypeName) + wide
         }
     val result = "$left ${WRAPPING_INFIX_OPERATORS[sign] ?: sign} $right"
-    return if (bits == null) result else "($result).to$type()"
+    return if (bits == null && !unsigned) result else "($result).to$type()"
 }
 
 private fun KotlinJ2KEmitter.wrappedUnary(expr: Expr.Unary, kind: NumericKind, indent: String, selfTypeName: String?): String {

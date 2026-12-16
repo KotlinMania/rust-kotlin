@@ -27,6 +27,21 @@ internal class ArchitectureDivision(
         listOf(this to above) + parts.flatMap { it.levels(above + this) }
 }
 
+/** Items of one file that are not all written to the same source set. */
+internal interface DividedItems {
+    /** Whether the file reads native memory or calls C in some source set. A type of it has one form for all of them. */
+    val usesRawMemory: Boolean
+
+    /** The name that [item], in the module [path] of the file, has in a division, or null where it is never divided. */
+    fun keyOf(item: Item, path: List<String>): String?
+
+    /** Whether [item] gives a type methods in a source set that has not the type itself. They are written as extensions. */
+    fun addsMethods(item: Item.Impl, path: List<String>): Boolean
+
+    /** [file], expanded for one of the source sets, in the form that its division was found in. */
+    fun prepare(file: File): File
+}
+
 /**
  * The items of one file that Rust compiles differently for the targets it is written for. A type and its impls are one
  * item, since Kotlin writes them as one class. The items of an inline module are divided one by one, as those of the
@@ -35,30 +50,27 @@ internal class ArchitectureDivision(
 internal class ArchitectureItems(
     private val divided: Set<String>,
     private val declaredTypes: Set<String>,
-    /** Whether some architecture reads native memory or calls C in this file. A type of it has one form for all of them. */
-    val usesRawMemory: Boolean,
+    override val usesRawMemory: Boolean,
     private val rewriting: ArchitectureRewriting,
-) {
-    /** The name that [item], in the module [path] of the file, has in a division, or null where it is never divided. */
-    fun keyOf(item: Item, path: List<String>): String? = keyOf(item, declaredTypes)?.let { pathed(path, it) }
+) : DividedItems {
+    override fun keyOf(item: Item, path: List<String>): String? = itemKey(item, declaredTypes)?.let { pathed(path, it) }
 
-    /**
-     * Whether [item] holds methods that some architectures add to a type that is declared apart from them, in common
-     * code or in another module. They are written as extension functions.
-     */
-    fun addsMethods(item: Item.Impl, path: List<String>): Boolean =
+    /** The type is declared apart from the methods, in common code or in another module. */
+    override fun addsMethods(item: Item.Impl, path: List<String>): Boolean =
         keyOf(item, path) in divided &&
             (item.addsMethodsForAnArchitecture() || extractSimpleSelfOwnerTypeName(item.selfType, item.generics) !in declaredTypes)
 
-    /** [file], expanded for one of the targets, in the form that its division was found in. */
-    fun prepare(file: File): File = rewriting.rewrite(file)
+    override fun prepare(file: File): File = rewriting.rewrite(file)
 }
 
-/** What one rendering of a file writes: the items of one level of its [division], which [parent] is the level above of. */
-internal class ArchitectureEmission(
-    val items: ArchitectureItems,
-    private val division: ArchitectureDivision,
-    private val parent: ArchitectureDivision?,
+/**
+ * What one rendering of a file writes of its [items]: those of [own], or all when that is null, but not those that are
+ * [divided] again, which the source sets beneath write.
+ */
+internal class PartialEmission(
+    val items: DividedItems,
+    private val divided: Set<String>,
+    private val own: Set<String>?,
     /** The `expect` declarations of this level, by the module of the file they belong to. */
     private val expected: Map<List<String>, List<String>> = emptyMap(),
     /** What the levels above expect. */
@@ -87,17 +99,17 @@ internal class ArchitectureEmission(
     fun render(item: Item, write: () -> String): String {
         if (item.isDividedWithin()) return within((item as Item.Mod).ident.cleanIdent(), write)
         val key = items.keyOf(item, path)
-        if (key in division.divided) return if (expectationsWritten.add(path)) expected[path].orEmpty().joinToString("\n\n") else ""
+        if (key in divided) return if (expectationsWritten.add(path)) expected[path].orEmpty().joinToString("\n\n") else ""
         if (!isWritten(key)) return ""
         val text = write()
-        if (parent == null || text.isBlank()) return text
+        if (own == null || text.isBlank()) return text
         written.getOrPut(path) { mutableListOf() } += text
         return surfaces[path]?.markActual(text) ?: text
     }
 
     fun addsMethods(item: Item.Impl): Boolean = items.addsMethods(item, path)
 
-    private fun isWritten(key: String?): Boolean = key !in division.divided && (parent == null || key in parent.divided)
+    private fun isWritten(key: String?): Boolean = key !in divided && (own == null || key in own)
 
     /** The imports this rendering needs that nothing it translates asks for. */
     fun imports(): List<String> {
@@ -150,7 +162,7 @@ internal class ArchitectureEmission(
     }
 }
 
-private fun pathed(path: List<String>, key: String): String = path.joinToString("") { "$it::" } + key
+internal fun pathed(path: List<String>, key: String): String = path.joinToString("") { "$it::" } + key
 
 private fun Item.Mod.inlineItems(): List<Item> = (content as? ModContent.Inline)?.items?.filterNot(::itemHasDocOnlyCfg).orEmpty()
 
@@ -181,7 +193,7 @@ private class CompiledVersion(
                 if (item.isDividedWithin()) {
                     add((item as Item.Mod).inlineItems(), path + item.ident.cleanIdent())
                 } else {
-                    val key = pathed(path, keyOf(item, declaredTypes) ?: continue)
+                    val key = pathed(path, itemKey(item, declaredTypes) ?: continue)
                     byKey.getOrPut(key) { mutableListOf() } += item
                     moduleOf[key] = path
                 }
@@ -239,7 +251,7 @@ internal fun divideByArchitecture(
     }
 }
 
-private fun declaredTypeNames(items: List<Item>): List<String> =
+internal fun declaredTypeNames(items: List<Item>): List<String> =
     items.flatMap { item -> if (item.isDividedWithin()) declaredTypeNames((item as Item.Mod).inlineItems()) else listOfNotNull(declaredTypeName(item)) }
 
 private fun divisionOf(
@@ -291,7 +303,8 @@ private fun declaredTypeName(item: Item): String? =
         else -> null
     }?.let { rustTypeIdentToKotlin(it.toString()) }
 
-private fun keyOf(item: Item, declaredTypes: Set<String>): String? =
+/** What [item] is called among the items of its module, of which [declaredTypes] are the types. */
+internal fun itemKey(item: Item, declaredTypes: Set<String>): String? =
     when (item) {
         is Item.Use, is Item.ExternCrate -> null
         is Item.Fn -> "fn ${item.sig.cleanFnName()}"

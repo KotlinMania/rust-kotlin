@@ -1883,6 +1883,16 @@ private class StructDeclarationEmitter(
             appendAutoCloseableDropBridgeIfEligible(effectiveAttachedImpls, liveField, isDataClass, useBodyPropertiesForLargeStruct, superTraits, extraMembers)
             appendAppendableWriteBridgesIfEligible(effectiveAttachedImpls, useFinalAbiLayout, superTraits, extraMembers)
 
+            val hasOwnOrder = effectiveAttachedImpls.any { it.traitPath?.path?.lastIdentText() in setOf("PartialOrd", "Ord") }
+            val derivedOrder =
+                if (!derivesOrder(item) || hasOwnOrder || isLocalItem || isOpaqueHandle || liveField != null) {
+                    null
+                } else {
+                    val isMember = item.generics.parameterNames().isEmpty()
+                    val modifiers = if (isMember && !isDataClass && !useFinalAbiLayout) "${vis}open " else vis
+                    renderDerivedOrder(item, typeName, fieldNameAndTypes, modifiers.replace("private ", "internal "), if (isMember) "$indent    " else indent)
+                }
+            if (derivedOrder != null && typeParamCount == 0) extraMembers += derivedOrder
             val classKeyword =
                 when {
                     isDataClass -> "data class "
@@ -1981,6 +1991,7 @@ private class StructDeclarationEmitter(
                 sb.append(indent).append("}")
             }
             localLayoutFunction?.let { sb.append('\n').append(it) }
+            if (derivedOrder != null && typeParamCount != 0) sb.append("\n\n").append(derivedOrder)
             for (localStatic in localStaticMembers) {
                 sb.append('\n').append(localStatic)
             }

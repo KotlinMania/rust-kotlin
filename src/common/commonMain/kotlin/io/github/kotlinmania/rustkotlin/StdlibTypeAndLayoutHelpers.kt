@@ -222,6 +222,9 @@ internal fun KotlinJ2KEmitter.renderSizedTypePropertyConst(
     }
 }
 
+/** The place of the parameter that a default is. */
+private val PARAMETER_BEFORE = Regex("\\$(\\d+)")
+
 /** Appends omitted trailing default generic type arguments from cross-file crate scan metadata. */
 internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
     simpleBase: String,
@@ -260,6 +263,11 @@ internal fun KotlinJ2KEmitter.resolveCrateOwnerDefaultTypeArgs(
     val resolvedTrailing =
         trailing.map { rawDef ->
             val def = rawDef!!.trim()
+            if ('$' in def) {
+                val places = PARAMETER_BEFORE.findAll(def).map { it.groupValues[1].toInt() }
+                if (places.any { it >= existingArgs.size }) return null
+                return@map PARAMETER_BEFORE.replace(def) { existingArgs[it.groupValues[1].toInt()] }
+            }
             val head = def.simpleKotlinTypeName()
             if (head.length == 1 && head[0] in 'A'..'Z' && head !in activeTypeParamNames && head !in inspector.declaredTypeNames) {
                 return null

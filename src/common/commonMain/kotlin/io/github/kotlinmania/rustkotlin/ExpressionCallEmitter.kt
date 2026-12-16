@@ -1097,7 +1097,9 @@ internal class CallLoweringContext(
                                     addAll(ownerTps)
                                 }
                             }
-                        val hasUninferableTp = formalTps.any { it !in paramIdents && it in retIdents }
+                        // What the path itself says is written below, and is no matter for a guess: `BoxedLimbs::<L>::zero(n)` in an `impl<M>`.
+                        val isTold = plainFuncPath.tellsOwnerTypes(ownerTps.size)
+                        val hasUninferableTp = !isTold && formalTps.any { it !in paramIdents && it in retIdents }
                         val directBindings = linkedMapOf<String, String>()
                         val formalSet = formalTps.toSet()
                         val rawKotlinExpectedRet =
@@ -3950,7 +3952,12 @@ internal class CallLoweringContext(
                                     unifiedPenultRendered
                                         ?: penultTypeArgs.map { emitter.renderType(it.type, selfTypeName).trim() }
                                 if (penultRendered.none { it.isEmpty() || it == "*" || it == "Any?" }) {
-                                    val trailingWildcards = List(liftSpec.formalTypeParams.size - penultRendered.size) { "_" }
+                                    val functions = emitter.functionTypeParams(rustTypeIdentToKotlin(pathSegs[pathSegs.size - 2].cleanIdent()), pathSegs.last().cleanIdent())
+                                    val trailingWildcards =
+                                        liftSpec.formalTypeParams
+                                            .drop(penultRendered.size)
+                                            .filter { it !in functions }
+                                            .map { "_" }
                                     "<${(penultRendered + trailingWildcards).joinToString(", ")}>"
                                 } else {
                                     ""
@@ -6198,9 +6205,9 @@ private object WrappingSaturatingLiteralCallRule : CalleeDispatchRule() {
             emitter.unwrapParenOrGroupExpr(arg0).let { u ->
                 u is Expr.Lit || (u is Expr.Unary && u.op is UnOp.Neg && emitter.unwrapParenOrGroupExpr(u.expr) is Expr.Lit)
             }
-        if (!isLit) return null
+        val argumentKind = if (isLit) null else emitter.inferExprNumericKind(arg0, ctx.selfTypeName) ?: return null
         val parsed =
-            listOfNotNull(emitter.currentExpectedParseTargetType, emitter.currentEnclosingReturnRenderedType)
+            listOfNotNull(emitter.currentExpectedParseTargetType, emitter.currentEnclosingReturnRenderedType.takeIf { isLit })
                 .mapNotNull { emitter.expandValueAlias(it.removeSuffix("?").trim()).asKotlinRenderedType() }
                 .firstOrNull { it.simpleName == base }
                 ?: return null
@@ -6209,6 +6216,11 @@ private object WrappingSaturatingLiteralCallRule : CalleeDispatchRule() {
                 .firstOrNull()
                 ?.trim()
                 ?.let(emitter::resolveNumericKind) ?: return null
+        // `Wrapping(LIMB_BITS - n)` for a `Wrapping<c::size_t>`: a `usize` in Rust, but another integer in Kotlin.
+        if (argumentKind != null) {
+            if (argumentKind == innerKind) return null
+            return "${ctx.callee}(${emitter.convertNumericReceiver("(${emitter.renderExpr(arg0, ctx.indent, ctx.selfTypeName)})", emitter.numericKindToPureTypeName(innerKind), argumentKind)})"
+        }
         val savedKind = emitter.currentExpectedNumericKind
         val renderedArg =
             try {
@@ -6282,6 +6294,8 @@ private fun KotlinJ2KEmitter.renderArrayFromFunction(call: Expr.Call, indent: St
 
 internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, selfTypeName: String?): String {
     renderArrayFromFunction(expr, indent, selfTypeName)?.let { return it }
+    renderLeakedSlice(expr, indent, selfTypeName)?.let { return it }
+    renderNonZeroTryFrom(expr, indent, selfTypeName)?.let { return it }
     val ctx = CallLoweringContext(this, expr, indent, selfTypeName)
     for (rule in PRE_CALLEE_CALL_RULES) {
         rule.tryRender(ctx)?.let { return it }
@@ -6294,6 +6308,28 @@ internal fun KotlinJ2KEmitter.renderExprCall(expr: Expr.Call, indent: String, se
         rule.tryRender(ctx)?.let { return it }
     }
     return ctx.renderStandardCall()
+}
+
+/** The type parameters of [owner]'s function [method] that Kotlin has none for: an `F: Fn(T) -> U` is written `(T) -> U`. */
+private fun KotlinJ2KEmitter.functionTypeParams(owner: String, method: String): Set<String> {
+    val (sig, _, generics) = CrateFnAstRegistry.lookupMethod(headerContext.crateFnAstRegistryKey, owner, method) ?: return emptySet()
+    return listOf(generics, sig.generics)
+        .flatMap { own -> own.parameterNames().filter { name -> own.boundsOf(name).any { it.lastCleanIdent() in FUNCTION_TRAITS } } }
+        .mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
+}
+
+private val FUNCTION_TRAITS = setOf("Fn", "FnMut", "FnOnce")
+
+/** Whether a path gives all [count] types of the type whose function it names, as `BoxedLimbs::<L>::zero` does. */
+private fun Expr.Path.tellsOwnerTypes(count: Int): Boolean {
+    val owner =
+        path.segments
+            .toList()
+            .dropLast(1)
+            .lastOrNull() ?: return false
+    val arguments = (owner.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+    val types = arguments.filterIsInstance<GenericArgument.TypeArg>().map { it.type }
+    return types.size == count && types.none { it is SynType.Infer }
 }
 
 internal fun KotlinJ2KEmitter.renderPlaceOperation(expr: Expr.Call, indent: String, selfTypeName: String?): String? {

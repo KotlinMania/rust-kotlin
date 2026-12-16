@@ -631,7 +631,8 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                 val elemTarget = expectedElemTypes?.get(idx)?.trim()?.takeIf { it.isNotEmpty() }
                 if (elemTarget == null) {
                     val rendered = renderExpr(elems[idx], indent, selfTypeName)
-                    return if (wholeArrayAsList(elems[idx], selfTypeName) != null && !rendered.endsWith("()")) "$rendered.asList()" else rendered
+                    val isWhole = wholeArrayAsList(elems[idx], selfTypeName) != null && !rendered.endsWith("()")
+                    return if (isWhole || isArrayGivenAsSlice(elems[idx], selfTypeName)) "$rendered.asList()" else rendered
                 }
                 val elemNumKind = resolveNumericKind(elemTarget.removeSuffix("?"))
                 val savedParseTarget = currentExpectedParseTargetType
@@ -660,6 +661,8 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         !renderedElem.endsWith(".asConstPtr()")
                     ) {
                         "${atomicRecvExpr(elems[idx], renderedElem)}.asConstPtr()"
+                    } else if (isArrayGivenAsSlice(elems[idx], selfTypeName) && !renderedElem.endsWith("()")) {
+                        "$renderedElem.asList()"
                     } else {
                         renderedElem
                     }
@@ -1509,7 +1512,8 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                 val hasErasedTypeParam =
                     structTypeParams.isNotEmpty() &&
                         structTypeParams.any { tp -> !fieldTypes.any { synTypeReferencesIdentOutsideErased(it, tp) } }
-                if (hasErasedTypeParam) {
+                val isErasedElsewhere = structItem == null && (expressionTypes?.itemOf(expr)?.item as? Item.Struct)?.hasPhantomParameter() == true
+                if (hasErasedTypeParam || isErasedElsewhere) {
                     val explicitAngleArgs =
                         (
                             expr.path.segments
@@ -1541,7 +1545,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                             }.orEmpty()
                     val resolvedArgs =
                         when {
-                            explicitAngleArgs.size == structTypeParams.size -> explicitAngleArgs
+                            isErasedElsewhere || explicitAngleArgs.size == structTypeParams.size -> explicitAngleArgs
                             expectedArgs.size == structTypeParams.size &&
                                 expectedArgs.none { it.isEmpty() || it == "*" || it == "Any?" || it == "CVoid" } -> expectedArgs
                             structTypeParams.all { it in activeTypeParamNames } -> structTypeParams
@@ -2035,7 +2039,11 @@ internal fun KotlinJ2KEmitter.renderExprClosure(expr: Expr.Closure, indent: Stri
                 }
             }
         val labelPrefix = assignedLabel?.let { "$it@" }.orEmpty()
-        if (params.isEmpty()) {
+        // To Kotlin a lambda whose last statement is a loop gives `Unit`. A function that only returns from within may end in one.
+        val toldClosureRet = explicitClosureRet ?: inferredClosureRet
+        if (toldClosureRet != null && endsInEndlessLoop(body) && hoistedDestructurings.isEmpty()) {
+            "${labelPrefix}fun(${params.joinToString(", ")}): $toldClosureRet {$bodyText}"
+        } else if (params.isEmpty()) {
             "$labelPrefix{$bodyText}"
         } else {
             "$labelPrefix{ ${params.joinToString(", ")} ->$bodyText}"
@@ -2079,6 +2087,17 @@ internal fun KotlinJ2KEmitter.exprContainsDirectClosureReturn(body: Expr): Boole
         }
     visitor.visitExpr(body)
     return visitor.matched
+}
+
+/** Whether the last statement of [body] is a `loop` that nothing breaks out of. */
+internal fun endsInEndlessLoop(body: Expr): Boolean {
+    val loop = ((body as? Expr.BlockExpr)?.block?.stmts?.lastOrNull() as? Stmt.ExprStmt)?.expr as? Expr.Loop ?: return false
+    val visitor =
+        object : ScopedPredicateAstVisitor(skipNestedClosures = true) {
+            override fun visitExprBreak(e: Expr.Break) = markMatched()
+        }
+    visitor.visitBlock(loop.body)
+    return !visitor.matched
 }
 
 internal fun loopHasValueBreak(block: Block): Boolean {

@@ -4,6 +4,7 @@ import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.PathArguments
@@ -163,7 +164,14 @@ internal data class TransparentNewtypeAbiSpec(
     val valueKind: NumericKind? = null,
     /** True where only the way in is known: a value of the type is unwrapped for C, and none is built from what C returns. */
     val paramOnly: Boolean = false,
-)
+) {
+    /** The kind of the integer that C is given. */
+    val carriedKind: NumericKind
+        get() =
+            NUMERIC_KIND_TO_BRIDGE_KIND.entries
+                .first { it.value == bridgeKind }
+                .key
+}
 
 /** core's atomics that hold one scalar: each is a view of the address it is given, with a `TYPE_LAYOUT` that makes one. */
 internal val CORE_ATOMIC_TYPES: Set<String> =
@@ -204,7 +212,10 @@ internal fun splitTopLevelCommaList(text: String): List<String> {
 /** The wrap kind of core's NonZero integers: unwrapped with `get()`, built with `newUnchecked`. */
 internal const val NON_ZERO_WRAP_KIND = "NON_ZERO"
 
-private val SCALAR_NEWTYPE_WRAP_KINDS = setOf("DIRECT_CTOR", NON_ZERO_WRAP_KIND)
+/** A newtype over a `Wrapping` integer, which is built from the integer in two steps. */
+private const val WRAPPING_WRAP_KIND = "WRAPPING"
+
+private val SCALAR_NEWTYPE_WRAP_KINDS = setOf("DIRECT_CTOR", NON_ZERO_WRAP_KIND, WRAPPING_WRAP_KIND)
 
 /**
  * core's NonZero integers, each with the kind of the Kotlin value its `get()` yields. In C each is the integer
@@ -890,10 +901,13 @@ internal class FfiInteropCollector(
 
     // Two architectures can hold the same module, and every C file of the port is in one folder and one library.
     private val isArchitectureSourceSet = isArchitectureSourceRoot(kotlinSourceRoot)
+
+    // So can common code and a Cargo feature, where only a part of the module is behind the feature.
+    private val isFeaturePart = TranslationSession.partialEmission != null && kotlinSourceRoot.orEmpty().startsWith("src/features/")
     private val sourceSetSuffix =
         when {
             kotlinPlatform == FfiKotlinPlatform.WasmWasi -> ""
-            kotlinPlatform != null || isSharedTestSourceSet || isArchitectureSourceSet -> "_${sanitizeCSymbolPart(kotlinSourceSet)}"
+            kotlinPlatform != null || isSharedTestSourceSet || isArchitectureSourceSet || isFeaturePart -> "_${sanitizeCSymbolPart(kotlinSourceSet)}"
             else -> ""
         }
 
@@ -1109,12 +1123,7 @@ internal class FfiInteropCollector(
         if (head == clean || !clean.endsWith(">")) return null
         val args = splitTopLevelCommaList(clean.substring(head.length + 1, clean.length - 1))
         val simple = head.trim().substringAfterLast('.')
-        val registryKey = headerContext.crateFnAstRegistryKey
-        val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
-        val decl =
-            listOfNotNull(currentSubpackageKey(), curRel).distinct().firstNotNullOfOrNull { CrateFnAstRegistry.lookupStruct(registryKey, "$it.$simple") }
-                ?: CrateFnAstRegistry.lookupStruct(registryKey, simple)
-                ?: return null
+        val decl = crateStructNamed(simple) ?: return null
         if (!StructLayoutComputer.parseStructRepr(decl.attrs).isTransparent) return null
         val field = sourceSingleField(decl) ?: return null
         val typeParams =
@@ -1143,6 +1152,55 @@ internal class FfiInteropCollector(
         val kind = resolveNumericKind(arg)?.takeIf { it != NumericKind.I32 } ?: return null
         val bridgeKind = NUMERIC_KIND_TO_BRIDGE_KIND[kind] ?: return null
         return TransparentNewtypeAbiSpec(fieldName = fieldName, bridgeKind = bridgeKind, wrapKind = "DIRECT_CTOR", valueKind = kind, paramOnly = true)
+    }
+
+    /**
+     * How C takes the transparent newtype [decl] over a `usize`, an `isize` or a `Wrapping` integer, or null for any other
+     * type. The Kotlin class holds the first two as `Int`, and C has them as wide as a pointer.
+     */
+    internal fun integerNewtypeSpec(decl: Item.Struct): TransparentNewtypeAbiSpec? {
+        if (!StructLayoutComputer.parseStructRepr(decl.attrs).isTransparent) return null
+        val field = sourceSingleField(decl) ?: return null
+        val fieldName = field.ident?.toString()?.let(::rustFieldIdentToKotlin) ?: tupleFieldPropertyName(0, 1)
+        val held = unwrapTypeAliases(field.ty, resolveTypeAliasTarget) as? SynType.Path ?: return null
+        val wrapped =
+            if (held.path.lastCleanIdent() == "Wrapping") {
+                held.path.segments
+                    .last()
+                    ?.arguments
+                    ?.firstAngleTypeArg()
+            } else {
+                null
+            }
+        val integer = (unwrapTypeAliases(wrapped ?: held, resolveTypeAliasTarget) as? SynType.Path)?.path?.lastCleanIdent() ?: return null
+        val widths = TargetCWidthProfile.from(activeCfgProfile)
+        // Kotlin has a `usize` as an `Int`, and C's own name for one, `size_t`, as what C has.
+        val named = ((wrapped ?: field.ty) as? SynType.Path)?.path?.lastCleanIdent().orEmpty()
+        val sizeKind = if (isCPointerWidthUnsignedTypeName(named) || isCPointerWidthSignedTypeName(named)) null else NumericKind.I32
+        val (bridgeKind, valueKind) =
+            when {
+                integer == "usize" || isCPointerWidthUnsignedTypeName(integer) -> widths.ptrUnsigned to sizeKind
+                integer == "isize" || isCPointerWidthSignedTypeName(integer) -> widths.ptrSigned to sizeKind
+                wrapped == null -> return null
+                else -> {
+                    val kind = NumericKind.entries.firstOrNull { it.name == integer.uppercase() } ?: return null
+                    (NUMERIC_KIND_TO_BRIDGE_KIND[kind] ?: return null) to kind
+                }
+            }
+        return TransparentNewtypeAbiSpec(
+            fieldName = if (wrapped == null) fieldName else "$fieldName.value",
+            bridgeKind = bridgeKind,
+            wrapKind = if (wrapped == null) "DIRECT_CTOR" else WRAPPING_WRAP_KIND,
+            valueKind = valueKind,
+        )
+    }
+
+    /** The struct of the crate that [simple], the last part of a Kotlin type's name, is in this file. */
+    private fun crateStructNamed(simple: String): Item.Struct? {
+        val registryKey = headerContext.crateFnAstRegistryKey
+        val curRel = headerContext.currentRelativeSourceDir?.replace('/', '.')?.takeIf { it.isNotEmpty() }
+        return listOfNotNull(currentSubpackageKey(), curRel).distinct().firstNotNullOfOrNull { CrateFnAstRegistry.lookupStruct(registryKey, "$it.$simple") }
+            ?: CrateFnAstRegistry.lookupStruct(registryKey, simple)
     }
 
     internal fun lookupTransparentNewtypeSpec(renderedKotlinType: String): TransparentNewtypeAbiSpec? {
@@ -1179,12 +1237,17 @@ internal class FfiInteropCollector(
         val isNullable = renderedKotlinType.trim().endsWith("?")
         if (rawSpec == null) {
             val declaredHere = simple in localDeclaredTypeNames || !headerContext.crateSymbolSubpackages[simple].isNullOrEmpty()
-            return if (isNullable || declaredHere) null else coreNonZeroAbiSpec(simple)
+            return when {
+                isNullable -> null
+                declaredHere -> crateStructNamed(simple)?.let(::integerNewtypeSpec)
+                else -> coreNonZeroAbiSpec(simple)
+            }
         }
         val parts = rawSpec.split(':')
         if (parts.size != 3) return null
         if (parts[2] == NON_ZERO_WRAP_KIND) return if (isNullable) null else coreNonZeroAbiSpec(parts[1])
         val bridgeKind = CAbiBridgeKind.entries.firstOrNull { it.name == parts[1] } ?: return null
+        if (bridgeKind == CAbiBridgeKind.I32) crateStructNamed(simple)?.let(::integerNewtypeSpec)?.let { return it }
         return TransparentNewtypeAbiSpec(fieldName = parts[0], bridgeKind = bridgeKind, wrapKind = parts[2])
     }
 
@@ -1821,17 +1884,19 @@ internal class FfiInteropCollector(
         val enumRetSpec = if (transSpec == null && !kotlinReturnType.endsWith("?")) lookupScopedEnumParamSpec(kotlinReturnType) else null
         val wrapScalarIfTransparent: (String) -> String = { expr ->
             val ctorName = kotlinReturnType.removeSuffix("?").trim()
+            val held = transSpec?.valueKind
+            val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
             when {
-                transSpec?.wrapKind == "DIRECT_CTOR" -> "$ctorName($expr)"
-                transSpec?.wrapKind == NON_ZERO_WRAP_KIND -> {
-                    val held = transSpec.valueKind
-                    val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
-                    "$ctorName.newUnchecked($heldExpr)"
+                transSpec?.wrapKind == "DIRECT_CTOR" -> "$ctorName($heldExpr)"
+                transSpec?.wrapKind == WRAPPING_WRAP_KIND -> {
+                    importsOut += "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.num.wrapping.Wrapping"
+                    "$ctorName(Wrapping($heldExpr))"
                 }
+                transSpec?.wrapKind == NON_ZERO_WRAP_KIND -> "$ctorName.newUnchecked($heldExpr)"
                 enumRetSpec != null -> {
-                    val held = enumRetSpec.valueNumericKind
-                    val heldExpr = if (held == null || held == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(held)}()"
-                    "$ctorName.fromValue($heldExpr)"
+                    val value = enumRetSpec.valueNumericKind
+                    val valueExpr = if (value == null || value == desc.numericKind) expr else "($expr).${conversionMethodForNumericKind(value)}()"
+                    "$ctorName.fromValue($valueExpr)"
                 }
                 else -> expr
             }

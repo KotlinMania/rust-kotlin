@@ -80,7 +80,7 @@ internal object TranslationSession {
     internal var crateInference: CrateInference = CrateInference(ExpandedCrate(emptyList()))
 
     /** Which items of the file being translated are written, when its items differ by architecture. */
-    internal var architectureEmission: ArchitectureEmission? = null
+    internal var partialEmission: PartialEmission? = null
 
     var timings = false
     var rawAbiMode = false

@@ -6,9 +6,7 @@ import io.github.kotlinmania.syn.SynType
 
 /** The Kotlin package below the one of the crate that [impl] is written in. */
 internal fun subpackageOf(impl: CrateImpl): String =
-    TranslationSession.crateInference.index
-        .fileModule(impl.module)
-        .joinToString(".", transform = ::rustModuleIdentToKotlin)
+    TranslationSession.crateInference.packageOf(impl.module)
 
 /**
  * The function [name] of a trait, as what a generic function is given for a type parameter that is the array [type].

@@ -118,6 +118,9 @@ public class KotlinNamingPolicy {
     private fun sanitizeConstStubWord(ident: String): String =
         activeRules().map("constStubWordReplacements")[ident.uppercase()] ?: ident
 
+    /** Whether [raw], the name of a member of a type, is that of a constant that begins with a number: `_65537`. */
+    internal fun isNumberedConstant(raw: String): Boolean = raw.length > 1 && raw[0] == '_' && raw[1].isDigit() && raw.none { it.isLowerCase() }
+
     internal fun isScreamingSnakeCase(s: String): Boolean {
         var hasUpper = false
         for (ch in s) {
