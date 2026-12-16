@@ -98,6 +98,21 @@ private fun namesOfArchitectures(file: File, headerContext: FileHeaderContext, p
     }
 }
 
+/**
+ * The callback interfaces that tests declare in the source set which those of the others are compiled with too, by their
+ * shape. The others use these and give their own other names.
+ */
+internal class TestCallbacks {
+    val byShape: MutableMap<String, String> = hashMapOf()
+
+    /** Whether the tests that are translated are those of that source set. */
+    var isShared: Boolean = true
+
+    fun declare(shape: String, name: String) {
+        if (isShared) byShape[shape] = name
+    }
+}
+
 internal fun renderInlineRustTestPartition(
     planned: InlineRustTestPartition,
     headerContext: FileHeaderContext,

@@ -1244,7 +1244,9 @@ private class KotlinFileImportSynthesizer(
         standaloneMacrosExtraImports: Set<String>,
     ): List<String> {
         val loweredDispatcherImports = emitter.loweredDispatcherImports()
-        val writtenUses = TranslationSession.partialEmission?.usesWithin(emitter.file.items)
+        val writtenUses =
+            TranslationSession.partialEmission?.usesWithin(emitter.file.items)
+                ?: TranslationSession.sharedModuleFile?.let { emitter.file.items.flatMapTo(hashSetOf(), ::usesIn) }
         val useImportLines =
             inspector.allUseItems
                 .filterNot { it in loweredDispatcherImports || (writtenUses != null && it in inspector.blockLocalUseItems && it !in writtenUses) }

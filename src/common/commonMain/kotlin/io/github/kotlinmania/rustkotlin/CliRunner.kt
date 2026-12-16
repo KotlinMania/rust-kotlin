@@ -2677,13 +2677,12 @@ private fun executeTranslate(
 
             if (enableCfgPartitioning) {
                 val partitionedFeatures = metadataRoot?.let(partitionPlansByRoot::get)?.allPartitionedFeatures.orEmpty()
-                planInlineRustTests(
-                    source,
-                    headerContext,
-                    entryPartition,
-                    partitionedFeatures,
-                    probeProps?.partitionDirs.orEmpty(),
-                ).forEach { planned ->
+                val plans = planInlineRustTests(source, headerContext, entryPartition, partitionedFeatures, probeProps?.partitionDirs.orEmpty())
+                val callbacks = TestCallbacks()
+                TranslationSession.testCallbacks = callbacks
+                // What the other source sets are compiled with comes first: its declarations are theirs too.
+                plans.sortedByDescending { it.partition == entryPartition }.forEach { planned ->
+                    callbacks.isShared = planned.partition == entryPartition
                     if (isBatchOutput) {
                         try {
                             emitSuite(planned)
@@ -2696,6 +2695,7 @@ private fun executeTranslate(
                         emitSuite(planned)
                     }
                 }
+                TranslationSession.testCallbacks = null
             } else if (isBatchOutput) {
                 try {
                     emitSuite()

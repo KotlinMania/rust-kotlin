@@ -26,6 +26,7 @@ import io.github.kotlinmania.syn.WhereClause
 import io.github.kotlinmania.syn.WherePredicate
 import io.github.kotlinmania.syn.WherePredicateList
 import io.github.kotlinmania.syn.gen.Fold
+import io.github.kotlinmania.syn.gen.Visit
 import io.github.kotlinmania.syn.token.Comma
 
 /**
@@ -289,13 +290,7 @@ internal class ForeignTraitModule private constructor(
             collectUseLeaves(item.tree, emptyList(), leaves)
             leaves.filter { isOwnPath(it.segments.dropLast(1)) && it.alias == null }.mapTo(used) { it.segments.last() }
         }
-        val text =
-            WITH_OWN_TOKENS
-                .foldFile(file)
-                .toTokenStream()
-                .toString()
-                .filterNot(Char::isWhitespace)
-        val key = instances.entries.singleOrNull { (_, type) -> type.toTokenStream().toString().filterNot(Char::isWhitespace) in text }?.key ?: return file
+        val key = instanceIn(file) ?: return file
         val aliases =
             file.items
                 .filterIsInstance<Item.ItemType>()
@@ -318,10 +313,7 @@ internal class ForeignTraitModule private constructor(
                             return pathExpr(it, last)
                         }
                     }
-                    if (segments.size > 1 && segments.last() in genericFns && isOwnPath(segments.dropLast(1))) {
-                        return e.copy(path = e.path.withLastIdent("${segments.last()}_$key"))
-                    }
-                    return super.foldExpr(e)
+                    return if (isOwnFunction(e)) e.copy(path = e.path.withLastIdent("${segments.last()}_$key")) else super.foldExpr(e)
                 }
             }.foldFile(file)
         return rewritten.copy(
@@ -330,6 +322,42 @@ internal class ForeignTraitModule private constructor(
                     if (item is Item.Use) item.copy(tree = foldUse(item.tree, emptyList(), key, needed) ?: UseTree.Group(item.emptyBraces(), UseTreeList())) else item
                 },
         )
+    }
+
+    /** The implementing type that [file] works with, or null where it is none or more than one. */
+    private fun instanceIn(file: File): String? {
+        val text =
+            WITH_OWN_TOKENS
+                .foldFile(file)
+                .toTokenStream()
+                .toString()
+                .filterNot(Char::isWhitespace)
+        return instances.entries.singleOrNull { (_, type) -> type.toTokenStream().toString().filterNot(Char::isWhitespace) in text }?.key
+    }
+
+    /** Whether [e] names one of the generic functions by its module, as `fallback::block_data_order` does. */
+    private fun isOwnFunction(e: Expr): Boolean {
+        val segments = (e as? Expr.Path)?.takeIf { it.qself == null }?.path?.cleanIdentStrings() ?: return false
+        return segments.size > 1 && segments.last() in genericFns && isOwnPath(segments.dropLast(1))
+    }
+
+    /** [file] with the calls of the generic functions that its macros wrote, which [useInstances] could not see. */
+    fun nameCalls(file: File): File {
+        var isUsed = false
+        object : Visit() {
+            override fun visitExpr(e: Expr) {
+                isUsed = isUsed || isOwnFunction(e)
+                super.visitExpr(e)
+            }
+        }.visitFile(file)
+        val key = (if (isUsed) instanceIn(file) else null) ?: return file
+        return object : Fold() {
+            override fun foldExpr(e: Expr): Expr {
+                if (!isOwnFunction(e)) return super.foldExpr(e)
+                val path = (e as Expr.Path).path
+                return e.copy(path = path.withLastIdent("${path.lastCleanIdent()}_$key"))
+            }
+        }.foldFile(file)
     }
 
     private fun Item.Use.emptyBraces() = ((parseItem("use {};") as Item.Use).tree as UseTree.Group).braceToken
@@ -482,6 +510,9 @@ internal class ForeignTraitInstances(
         ForeignTraitModule.of(emptyList(), file)?.let { return it.instantiate(file) }
         return modules.fold(shapes.rewrite(merged.rewrite(held.rewrite(passed.rewrite(file))))) { rewritten, module -> module.useInstances(rewritten) }
     }
+
+    /** [file], whose macros are expanded, with the calls that they wrote. */
+    fun rewriteExpanded(file: File): File = modules.fold(file) { rewritten, module -> module.nameCalls(rewritten) }
 
     private companion object {
         val FOREIGN_IMPL = Regex("""\bimpl\s+\w+\s+for\s+\w+<\w+>""")

@@ -1878,7 +1878,8 @@ internal fun partitionSlugToCamelCase(slug: String): String =
 internal fun sanitizePartitionSlug(raw: String): String =
     raw.trim().lowercase().replace('_', '-')
 
-private val retainedPartitionArchitectures = setOf("x86_64", "aarch64", "wasm32")
+/** The architectures of the targets that Kotlin is written for. No other `target_arch` is ever compiled. */
+internal val retainedPartitionArchitectures = setOf("x86_64", "aarch64", "wasm32")
 private val unconfiguredNativeEnvironments = setOf("musl", "msvc")
 private val APPLE_OS_NAMES = setOf("macos", "ios", "tvos", "watchos", "visionos")
 private val cargoHarnessRoots = setOf("tests", "benches", "examples")

@@ -14,7 +14,7 @@ class TraitOnForeignIntegersTest {
         "/crate/src".let { root ->
             runSplitCrateCommand(
                 args = arrayOf("-r", "--force", "-p", NAMESPACE, "-o", "/crate/out", root),
-                sources = mapOf("$root/lib.rs" to "pub mod sha;\npub mod rounds;\n", "$root/sha.rs" to SHA, "$root/rounds.rs" to ROUNDS),
+                sources = mapOf("$root/lib.rs" to "pub mod sha;\npub mod rounds;\npub mod chosen;\n", "$root/sha.rs" to SHA, "$root/rounds.rs" to ROUNDS, "$root/chosen.rs" to CHOSEN),
                 dirRoot = root,
                 metadataStripPrefix = "$root/",
             )
@@ -58,6 +58,14 @@ class TraitOnForeignIntegersTest {
         assertContains(kt, "rotl(Wrapping(a1.value + a1.value), 5u)")
         assertContains(kt, "fun rotl(x: W32, n: UInt): W32 = Wrapping(x.value.rotateLeft(n))")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.rotateLeft")
+    }
+
+    /** The call is seen only when the macro around it is expanded. */
+    @Test
+    fun aCallThatAMacroWroteCallsTheCopyOfItsOwnTypeToo() {
+        val kt = inPackage("chosen")
+        assertContains(kt, "import $NAMESPACE.sha.blockWrappingU32")
+        assertContains(kt, "val newValue = blockWrappingU32(state1, m)")
     }
 
     private companion object {
@@ -113,6 +121,18 @@ class TraitOnForeignIntegersTest {
                 fn zero_w() -> Self::W { [Self(0); Self::ROUNDS] }
                 const K: &'static Self::W = &[Self(0x428a2f98d728ae22), Self(0x7137449123ef65cd)];
                 fn rotr(self, count: u32) -> Self { Self(self.0.rotate_right(count)) }
+            }
+            """.trimIndent()
+
+        val CHOSEN =
+            """
+            use super::sha::CHAINING_WORDS;
+            use core::num::Wrapping;
+            pub type State = [Wrapping<u32>; CHAINING_WORDS];
+            pub fn update(state: &mut State, m: &[Wrapping<u32>]) {
+                cfg_if::cfg_if! {
+                    if #[cfg(target_arch = "riscv64")] { state[0] = m[0]; } else { *state = super::sha::block(*state, m); }
+                }
             }
             """.trimIndent()
 

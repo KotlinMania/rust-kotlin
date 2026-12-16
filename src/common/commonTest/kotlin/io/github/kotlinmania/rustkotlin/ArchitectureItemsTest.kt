@@ -8,6 +8,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFalse
 import io.github.kotlinmania.io.files.Path as KmPath
 
@@ -229,7 +230,92 @@ class ArchitectureItemsTest {
         assertContains(file("common/commonMain:rand/Rand.kt"), "public fun fill(): UByte = 1u.toUByte()")
     }
 
+    /** The JVM names a class for each file: one module's bindings in common code and for an architecture are two. */
+    @Test
+    fun theBindingsOfAnArchitecturesPartHaveFilesOfTheirOwn() {
+        val file = translate("bindings", "lib.rs" to "pub mod limb;", "limb.rs" to LIMB)
+        assertContains(file("jvm/jvmMain:limb/LimbJvmActuals.kt"), "actual fun limbsAdd(a: UInt): UInt")
+        assertContains(file("targets/aarch64/ffi/aarch64Main/jvmMain:limb/LimbAarch64JvmActuals.kt"), "actual fun limbsMul(a: UInt): UInt")
+        assertFails { file("targets/aarch64/ffi/aarch64Main/wasmJsMain:limb/LimbAarch64WasmJsActuals.kt") }
+        assertContains(file("targets/x86_64/ffi/x86_64Main/jvmMain:limb/LimbX8664JvmActuals.kt"), "actual fun limbsMul(a: UInt): UInt")
+    }
+
+    /**
+     * Tests that both take a plain `fn` pointer are in one package, whichever source set each is in: the interface for
+     * it is declared once. What a test of one architecture imports within its body is not imported by the others.
+     */
+    @Test
+    fun testsOfAnArchitectureShareWhatTheCommonOnesDeclare() {
+        val file = translate("shared-tests", "lib.rs" to "pub mod mont;\npub mod cpu;", "cpu.rs" to "#[cfg(target_arch = \"aarch64\")]\npub mod arm;", "cpu/arm.rs" to "pub struct Neon;", "mont.rs" to MONT)
+        val common = file("common/commonTest:mont/MontInlineTests.kt")
+        val arm = file("apple/macos/macosArm64Test:mont/MontMacosArm64InlineTests.kt")
+        assertContains(common, "fun interface CheckFCallback")
+        assertFalse("Neon" in common, common)
+        assertFalse("fun interface" in arm, arm)
+        assertContains(arm, "fun checkNeon(f: CheckFCallback, a: UInt)")
+        assertContains(arm, "import io.github.kotlinmania.demo.cpu.arm.Neon")
+    }
+
+    /** Where the crate has no assembly of a function, it exports the same symbol from Rust, and the call is to that. */
+    @Test
+    fun aSymbolThatTheModuleExportsFromRustIsCalledAsTheKotlinFunction() {
+        val file = translate("exported", "lib.rs" to "pub mod mont;", "mont.rs" to EXPORTED)
+        val portable = file("targets/portable/portableMain:mont/MontPortable.kt")
+        assertContains(portable, "fun mulMont(a1: UInt): UInt = io.github.kotlinmania.demo.mont.mulMont(a1)")
+        assertFalse("expect fun" in portable, portable)
+        assertContains(file("targets/aarch64/aarch64Main:mont/MontAarch64.kt"), "internal expect fun mulExternMulMont(a1: UInt): UInt")
+    }
+
     private companion object {
+        val EXPORTED =
+            """
+            pub fn mul(a: u32) -> u32 {
+                extern "C" {
+                    #[link_name = concat!("demo_core_", stringify!(mul_mont))]
+                    fn mul_mont(a: u32) -> u32;
+                }
+                unsafe { mul_mont(a) }
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            #[export_name = concat!("demo_core_", stringify!(mul_mont))]
+            unsafe extern "C" fn mul_mont(a: u32) -> u32 { a * 2 }
+            """.trimIndent()
+
+        val LIMB =
+            """
+            extern "C" { fn limbs_add(a: u32) -> u32; }
+            pub fn add(a: u32) -> u32 { unsafe { limbs_add(a) } }
+            cfg_if::cfg_if! {
+                if #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))] {
+                    extern "C" { fn limbs_mul(a: u32) -> u32; }
+                    pub fn mul(a: u32) -> u32 { unsafe { limbs_mul(a) } }
+                } else {
+                    pub fn mul(a: u32) -> u32 { a * 2 }
+                }
+            }
+            """.trimIndent()
+
+        val MONT =
+            """
+            pub fn one(a: u32) -> u32 { a + 1 }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                fn check(f: unsafe fn(u32) -> u32, a: u32) { assert_eq!(unsafe { f(a) }, a + 1); }
+                #[test]
+                fn everywhere() { check(one, 1); }
+                #[cfg(target_arch = "aarch64")]
+                fn check_neon(f: unsafe fn(u32) -> u32, a: u32) { assert_eq!(unsafe { f(a) }, a + 1); }
+                #[cfg(target_arch = "aarch64")]
+                #[test]
+                fn on_arm() {
+                    use crate::cpu::arm::Neon;
+                    let _cpu = Neon;
+                    check_neon(one, 2);
+                }
+            }
+            """.trimIndent()
+
         val DETECTION =
             """
             cfg_if::cfg_if! {

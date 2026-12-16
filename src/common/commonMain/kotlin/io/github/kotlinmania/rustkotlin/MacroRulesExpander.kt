@@ -565,6 +565,7 @@ private class CfgPredicateTokenEvaluator(
                 when {
                     profile.targetArch != null -> litText == profile.targetArch
                     dirContainsSegment(relDir, litText) -> true
+                    litText !in retainedPartitionArchitectures -> false
                     profile.pointerWidth == 64 && litText in ARCHS_16_OR_32_BIT -> false
                     profile.pointerWidth in POINTER_WIDTHS_16_OR_32 && litText in ARCHS_64_BIT -> false
                     else -> resolveUnknownCfgOutcome(profile, forRuntimeCfgMacro)
@@ -3091,7 +3092,7 @@ internal fun expandMacroRulesOnly(file: File, crateDefinitions: CrateMacroDefini
     fileCollector.visitFile(file)
     mergedDefs.putAll(fileCollector.definitions)
     val expander = MacroRulesFileExpander(mergedDefs, crateDefinitions.qualifiedExports, crateDefinitions.providerExports)
-    val expandedFile = flattenAnonymousConstBlocks(expander.foldFile(file))
+    val expandedFile = TranslationSession.foreignTraits.rewriteExpanded(flattenAnonymousConstBlocks(expander.foldFile(file)))
     return ExpandedFileMacroRules(
         file = expandedFile,
         definitions = mergedDefs,

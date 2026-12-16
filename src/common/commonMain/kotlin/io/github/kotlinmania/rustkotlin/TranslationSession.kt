@@ -85,6 +85,9 @@ internal object TranslationSession {
     /** Which items of the file being translated are written, when its items differ by architecture. */
     internal var partialEmission: PartialEmission? = null
 
+    /** The callback interfaces of the translated file's tests, where those are in more than one source set. */
+    internal var testCallbacks: TestCallbacks? = null
+
     var timings = false
     var rawAbiMode = false
     var finalStructs = false
@@ -139,6 +142,7 @@ internal object TranslationSession {
     fun clear() {
         sourceLayoutFile = null
         translatedPath = null
+        testCallbacks = null
         allowStdlibDestructors = false
         timings = false
         rawAbiMode = false

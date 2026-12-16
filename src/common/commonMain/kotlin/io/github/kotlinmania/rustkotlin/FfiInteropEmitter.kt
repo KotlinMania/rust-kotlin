@@ -778,6 +778,8 @@ internal fun buildNodeNapiLoaderJsBody(
         )
         append("if (!req) $failAndCache ")
         append("try { ${storeLoaded("pkg", "req('$pkgSpec')")} } catch (_) {} ")
+        // Beneath a library that uses this one, npm's copy of the package has the files in the folder the library has them in.
+        append("try { ${storeLoaded("nested", "req('$pkgSpec/node-$ffiModName/index.js')")} } catch (_) {} ")
         append(
             "var fs = req('fs'); var path = req('path'); var dir = process.cwd ? process.cwd() : '.'; var rels = $relsJs; " +
                 "for (var d = 0; d < 8; d++) { for (var i = 0; i < rels.length; i++) { var c = path.resolve(dir, rels[i]); ",
@@ -1704,12 +1706,19 @@ internal class FfiInteropCollector(
     fun emitCompanionFiles(): List<CompanionInteropFile> {
         if (!hasInteropContent()) return emptyList()
 
+        // WebAssembly is an architecture of its own, which has no part in the code of another.
+        val hasWasm = cArchitectureConditionForSourceRoot(kotlinSourceRoot) == null
         val localStemSnake = computeStemSnake(headerContext)
-        // The JVM gives each file a class named for it: a test file's actuals must not take the name the
-        // module's own actuals have in the main compilation.
+        // The JVM gives each file a class named for it: the actuals of a test file, of an architecture's part of a module
+        // or of a feature's must not take the name that the module's own actuals have.
         val localStemPascal =
             KotlinNamingPolicy.Default.toTypeIdentifier(localStemSnake, allowRawAbi = false) +
-                if (isSharedTestSourceSet) kotlinSourceSet.replaceFirstChar(Char::uppercaseChar) else ""
+                when {
+                    isSharedTestSourceSet -> kotlinSourceSet.replaceFirstChar(Char::uppercaseChar)
+                    isArchitectureSourceSet || isFeaturePart ->
+                        KotlinNamingPolicy.Default.toTypeIdentifier(kotlinSourceSet.removeSuffix("Main"), allowRawAbi = false)
+                    else -> ""
+                }
         val cinteropStemSnake = computeCInteropStemSnake(headerContext) + sourceSetSuffix
         val cinteropStemPascal = KotlinNamingPolicy.Default.toTypeIdentifier(cinteropStemSnake, allowRawAbi = false)
         val ffiModName = computeFfiModuleNameLower(headerContext)
@@ -1791,9 +1800,17 @@ internal class FfiInteropCollector(
                 add(file("package.json", CompanionInteropKind.NapiDistFile, buildNapiPackageJsonContent(ffiModName)))
                 add(file("binding.gyp", CompanionInteropKind.NapiDistFile, buildNapiBindingGypContent(ffiModName, cSymbolPrefix)))
                 add(file("index.js", CompanionInteropKind.NapiDistFile, buildNapiIndexJsContent(ffiModName)))
-                add(file("${localStemPascal}WasmJsActuals.kt", CompanionInteropKind.WasmJsKotlinActuals, buildWasmJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName)))
+                if (hasWasm) {
+                    add(
+                        file(
+                            "${localStemPascal}WasmJsActuals.kt",
+                            CompanionInteropKind.WasmJsKotlinActuals,
+                            buildWasmJsActualsKotlinContent(pkgName, cinteropStemPascal, ffiModName),
+                        ),
+                    )
+                }
             }
-            if (kotlinPlatform == null || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
+            if ((kotlinPlatform == null && hasWasm) || kotlinPlatform == FfiKotlinPlatform.WasmWasi) {
                 add(file("${localStemPascal}WasmWasiActuals.kt", CompanionInteropKind.WasmWasiKotlinActuals, buildWasmWasiActualsKotlinContent(pkgName)))
             }
         }
@@ -2430,11 +2447,22 @@ internal class FfiInteropCollector(
      * The C symbol a foreign item's `link_name` gives it. rustc takes a string literal there, so a crate that computes
      * the name writes it through a macro: ring's is `concat!(env!("RING_CORE_PREFIX"), stringify!(name))`.
      */
-    private fun linkNameOf(attrs: List<Attribute>): String? {
-        extractLinkNameAttribute(attrs)?.let { return it }
+    private fun linkNameOf(attrs: List<Attribute>): String? = symbolNameOf(attrs, "link_name")
+
+    /** The C symbol that a Rust function is exported as, by its `export_name` or `no_mangle`, or null where it has none. */
+    internal fun exportedSymbolOf(fn: Item.Fn): String? =
+        symbolNameOf(fn.attrs, "export_name")
+            ?: fn.sig.ident.toString().removePrefix("r#").takeIf {
+                fn.attrs.any { attr ->
+                    attr.path().isIdent("no_mangle") || (attr.meta as? Meta.List)?.let { it.path.isIdent("unsafe") && it.tokens.toString().trim() == "no_mangle" } == true
+                }
+            }
+
+    private fun symbolNameOf(attrs: List<Attribute>, attribute: String): String? {
+        extractStringMetaAttribute(attrs, attribute)?.let { return it }
         val value =
             attrs.firstNotNullOfOrNull { attr ->
-                (attr.meta as? Meta.NameValue)?.takeIf { it.path.isIdent("link_name") }?.value
+                (attr.meta as? Meta.NameValue)?.takeIf { it.path.isIdent(attribute) }?.value
             } ?: return null
         return evaluateCompileTimeString(
             value.toTokenStream().toList(),

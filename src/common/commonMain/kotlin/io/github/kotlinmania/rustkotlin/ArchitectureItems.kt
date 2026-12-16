@@ -3,9 +3,12 @@ package io.github.kotlinmania.rustkotlin
 import io.github.kotlinmania.procmacro2.Delimiter
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.File
+import io.github.kotlinmania.syn.ForeignItem
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.gen.Visit
 
@@ -121,12 +124,6 @@ internal class PartialEmission(
     /** The `use` lines inside those of [items] that this rendering writes. */
     fun usesWithin(items: List<Item>): Set<Item.Use> {
         val uses = hashSetOf<Item.Use>()
-        val visitor =
-            object : Visit() {
-                override fun visitItemUse(i: Item.Use) {
-                    uses += i
-                }
-            }
 
         fun collect(level: List<Item>) {
             for (item in level) {
@@ -137,7 +134,7 @@ internal class PartialEmission(
                         uses += inner.filterIsInstance<Item.Use>()
                         within(item.ident.cleanIdent()) { collect(inner) }
                     }
-                    else -> visitor.visitItem(item)
+                    else -> uses += usesIn(item)
                 }
             }
         }
@@ -160,6 +157,17 @@ internal class PartialEmission(
     private companion object {
         val NAME = Regex("""\w+""")
     }
+}
+
+/** The `use` lines of [item] and inside it. */
+internal fun usesIn(item: Item): Set<Item.Use> {
+    val uses = hashSetOf<Item.Use>()
+    object : Visit() {
+        override fun visitItemUse(i: Item.Use) {
+            uses += i
+        }
+    }.visitItem(item)
+    return uses
 }
 
 internal fun pathed(path: List<String>, key: String): String = path.joinToString("") { "$it::" } + key
@@ -185,6 +193,9 @@ private class CompiledVersion(
 
     /** What each name that a `use` or a `mod` brings into a module stands for. */
     val imports = hashMapOf<List<String>, Map<String, Set<String>>>()
+
+    /** The C symbols that this version defines in Rust. */
+    val exported: Set<String> = items.filterIsInstance<Item.Fn>().mapNotNullTo(hashSetOf()) { symbolOf(it.attrs, "export_name", it.sig.ident.toString()) }
 
     init {
         fun add(level: List<Item>, path: List<String>) {
@@ -278,6 +289,8 @@ private fun divisionOf(
 private fun dividedKeys(profiles: List<CfgTargetProfile>, versions: List<CompiledVersion>): Set<String> {
     if (versions.size < 2) return emptySet()
     val movingNames = hashMapOf<List<String>, Set<String>>()
+    // What calls one of these calls C on some of the targets and Rust on the others.
+    val movingSymbols = versions.flatMapTo(hashSetOf()) { it.exported }.filterTo(hashSetOf()) { symbol -> versions.any { symbol !in it.exported } }
 
     fun movingNames(module: List<String>): Set<String> =
         movingNames.getOrPut(module) {
@@ -289,8 +302,30 @@ private fun dividedKeys(profiles: List<CfgTargetProfile>, versions: List<Compile
         val items = versions.map { it.byKey[key].orEmpty() }
         val moving = movingNames(versions.firstNotNullOf { it.moduleOf[key] })
         items.mapTo(hashSetOf()) { version -> version.map { it.toTokenStream().toString() } }.size > 1 ||
-            items.first().any { item -> item.toTokenStream().mentionsAny(moving) || item.differsWithin(profiles) }
+            items.first().any { item -> item.toTokenStream().mentionsAny(moving) || item.differsWithin(profiles) || item.declaresAny(movingSymbols) }
     }
+}
+
+/**
+ * What says which C symbol a function is, its attribute [named] or its [ident], as it is written. A name that is computed
+ * is computed alike where it is declared and where it is defined.
+ */
+private fun symbolOf(attrs: List<Attribute>, named: String, ident: String): String? {
+    val value = attrs.firstNotNullOfOrNull { attr -> (attr.meta as? Meta.NameValue)?.takeIf { it.path.isIdent(named) }?.value }
+    val isByIdent = named == "link_name" || attrs.any { it.path().isIdent("no_mangle") }
+    return value?.toTokenStream()?.toString()?.filterNot(Char::isWhitespace) ?: "\"${ident.removePrefix("r#")}\"".takeIf { isByIdent }
+}
+
+/** Whether an `extern` block inside a function declares one of [symbols]. */
+private fun Item.declaresAny(symbols: Set<String>): Boolean {
+    if (symbols.isEmpty() || this is Item.ForeignMod) return false
+    var isFound = false
+    object : Visit() {
+        override fun visitItemForeignMod(i: Item.ForeignMod) {
+            isFound = isFound || i.items.any { it is ForeignItem.Fn && symbolOf(it.attrs, "link_name", it.sig.ident.toString()) in symbols }
+        }
+    }.visitItem(this)
+    return isFound
 }
 
 private fun declaredTypeName(item: Item): String? =

@@ -2403,7 +2403,7 @@ internal fun synchronizeProjectArchitectureSettings(existingProps: String, archi
                         add("mainDir" to "$folder/${arch}Main")
                         add("testDir" to "$folder/${arch}Test")
                     }
-                    add("targets" to if (arch == "aarch64") "jvm,android,js,wasmJs,wasmWasi" else "jvm,js,wasmJs,wasmWasi")
+                    add("targets" to HOSTS.joinToString(","))
                 }.map { (key, value) -> "project.feature.$arch.$key" to value }
             }.filter { (key, _) -> indexOfKey(key) < 0 }
     lines.addAll(featuresLine + 1, missing.map { (key, value) -> "$key=$value" })

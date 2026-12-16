@@ -464,6 +464,25 @@ internal sealed class ForeignFnEmissionStrategy {
         }
     }
 
+    /**
+     * A symbol that the module itself defines in Rust, for the targets that have no C of it: ring's `bn_mul_mont`. The
+     * Kotlin function is called, for no C library has the symbol there.
+     */
+    object RustDefined : ForeignFnEmissionStrategy() {
+        override fun tryRender(ctx: ForeignFnRenderContext): String? {
+            if (!ctx.isLocalItem || ctx.dllName != null || ctx.foreign.sig.variadic != null) return null
+            val collector = ctx.emitter.ffiCollector
+            val symbol = collector.foreignLinkName(ctx.attrs, ctx.rawFnName)
+            val definition =
+                ctx.emitter.file.items
+                    .filterIsInstance<Item.Fn>()
+                    .firstOrNull { collector.exportedSymbolOf(it) == symbol && !itemHasDocOnlyCfg(it) } ?: return null
+            val name = listOfNotNull(ctx.emitter.headerContext.packageName, rustValueIdentToKotlin(definition.sig.ident.toString())).joinToString(".")
+            val args = ctx.interopParams.joinToString(", ") { it.kotlinName }
+            return "${ctx.fnTrivia}${ctx.doc}${ctx.indent}${ctx.sig.replaceFirst("expect fun ", "fun ")} = $name($args)"
+        }
+    }
+
     object HoistedExtern : ForeignFnEmissionStrategy() {
         override fun tryRender(ctx: ForeignFnRenderContext): String? {
             val emitter = ctx.emitter
@@ -585,7 +604,7 @@ internal sealed class ForeignFnEmissionStrategy {
 
     companion object {
         private val STRATEGIES: List<ForeignFnEmissionStrategy> =
-            listOf(RustAllocShim, HoistedExtern, CollectedExtern)
+            listOf(RustAllocShim, RustDefined, HoistedExtern, CollectedExtern)
 
         fun emit(ctx: ForeignFnRenderContext): String =
             STRATEGIES.firstNotNullOf { it.tryRender(ctx) }

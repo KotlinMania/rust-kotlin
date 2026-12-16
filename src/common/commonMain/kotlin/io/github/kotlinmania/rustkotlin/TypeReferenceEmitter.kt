@@ -3617,6 +3617,8 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
     }
     val shapeKey = "(${inputTypes.joinToString(", ")})->$outType"
     synthesizedSamNamesByShape[shapeKey]?.let { return it }
+    val testCallbacks = TranslationSession.testCallbacks
+    testCallbacks?.byShape?.get(shapeKey)?.let { return it }
 
     val defaultSamBase =
         if (currentSamNameHint == null) {
@@ -3640,12 +3642,13 @@ internal fun KotlinJ2KEmitter.synthesizeOrReuseBareFnSam(ty: SynType.FnPtr, self
     val rawCandidate = rustTypeIdentToKotlin(defaultSamBase)
     var candidate = rawCandidate
     var suffixIdx = 1
-    while (candidate in inspector.declaredTypeNames || candidate in synthesizedSamDeclarations) {
+    while (candidate in inspector.declaredTypeNames || candidate in synthesizedSamDeclarations || testCallbacks?.byShape?.containsValue(candidate) == true) {
         candidate = "$rawCandidate$suffixIdx"
         suffixIdx++
     }
     inspector.declaredTypeNames += candidate
     synthesizedSamNamesByShape[shapeKey] = candidate
+    testCallbacks?.declare(shapeKey, candidate)
     synthesizedSamDeclarations[candidate] = renderBareFnSamInterface("public ", candidate, ty, "")
     return candidate
 }

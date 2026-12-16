@@ -140,11 +140,11 @@ class FeatureSettingsTest {
 
     private val architectureLines =
         "project.feature.aarch64.dir=src/targets/aarch64\n" +
-            "project.feature.aarch64.targets=jvm,android,js,wasmJs,wasmWasi\n" +
+            "project.feature.aarch64.targets=jvm,android,js\n" +
             "project.feature.x86_64.dir=src/targets/x86_64\n" +
             "project.feature.x86_64.mainDir=src/targets/x86_64/x86_64Main\n" +
             "project.feature.x86_64.testDir=src/targets/x86_64/x86_64Test\n" +
-            "project.feature.x86_64.targets=jvm,js,wasmJs,wasmWasi\n"
+            "project.feature.x86_64.targets=jvm,android,js\n"
 
     @Test
     fun anArchitecturesCodeIsABuildOfItsOwnOnThePlatformsThatRunOnBoth() {

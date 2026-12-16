@@ -62,8 +62,8 @@ private fun targets(name: String, sourceRoot: String, hints: CfgTargetProfile, v
 private fun sourceSet(root: String, hints: CfgTargetProfile) = CfgSourcePartition.TargetSourceSet("${root}Main", "${root}Test", hints)
 
 /**
- * The platforms whose one artifact for [arch] runs on each of [systems]: the JVM, Android, JavaScript and WebAssembly. It
- * has what all of the systems have.
+ * The platforms whose one artifact for [arch] runs on each of [systems], with the machine's own native library: the JVM,
+ * Android and JavaScript. It has what all of the systems have.
  */
 private fun hosts(arch: String, systems: List<CfgTargetProfile>): ArchitectureTarget =
     ArchitectureTarget(
@@ -71,7 +71,8 @@ private fun hosts(arch: String, systems: List<CfgTargetProfile>): ArchitectureTa
         HOSTS.map { host -> sourceSet("src/targets/$arch/ffi/${arch}Main/$host", CfgTargetProfile(targetArch = arch)) },
     ) { it.copy(targetArch = arch, systems = systems) }
 
-private val HOSTS = listOf("jvm", "android", "js", "wasmJs", "wasmWasi")
+/** WebAssembly is not among them: to Rust it is an architecture itself, `wasm32`. */
+internal val HOSTS: List<String> = listOf("jvm", "android", "js")
 
 private const val APPLE_SIMULATOR = "aes crc dpb fcma fp16 jsconv lor lse neon paca pacg pan pmuv3 ras rcpc rdm sha2 vh"
 private const val APPLE_DEVICE = "aes neon pmuv3 sha2"

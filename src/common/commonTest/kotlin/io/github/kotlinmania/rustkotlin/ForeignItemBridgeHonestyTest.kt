@@ -84,7 +84,7 @@ class ForeignItemBridgeHonestyTest {
         """.trimIndent()
 
     @Test
-    fun aFileInAnArchitectureSourceSetIsBoundOnEveryPlatformInThatArchitecturesBuild() {
+    fun aFileInAnArchitectureSourceSetIsBoundOnEveryPlatformThatHasTheArchitecture() {
         for (arch in listOf("aarch64", "x86_64")) {
             val output = "/proj/src/targets/$arch/${arch}Main/kotlin/$pkgDir/Kernel.kt"
             val rendered = renderSingleKotlinFile(plain, header.copy(kotlinOutputPath = output))
@@ -97,8 +97,6 @@ class ForeignItemBridgeHonestyTest {
                 CompanionInteropKind.JvmKotlinActuals to "jvmMain",
                 CompanionInteropKind.AndroidKotlinActuals to "androidMain",
                 CompanionInteropKind.JsKotlinActuals to "jsMain",
-                CompanionInteropKind.WasmJsKotlinActuals to "wasmJsMain",
-                CompanionInteropKind.WasmWasiKotlinActuals to "wasmWasiMain",
             )
             ) {
                 val actuals = companions.getValue(kind)
@@ -108,6 +106,9 @@ class ForeignItemBridgeHonestyTest {
                 )
                 assertContains(actuals.content, "actual fun ", message = "$arch $sourceSet:\n${actuals.content}")
             }
+
+            // To Rust, WebAssembly is another architecture: what is compiled for this one is not compiled for it.
+            assertTrue(companions.keys.none { it in setOf(CompanionInteropKind.WasmJsKotlinActuals, CompanionInteropKind.WasmWasiKotlinActuals) })
 
             // One library holds both architectures' C, so each file compiles for its own alone and carries its name.
             val condition = "#if ${cArchitectureConditionForSourceRoot("src/targets/$arch/${arch}Main")}\n"
