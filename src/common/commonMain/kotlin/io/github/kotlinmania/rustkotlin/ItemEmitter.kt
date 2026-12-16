@@ -1338,6 +1338,7 @@ internal data class SwiftSafeFieldSpec(
     val docPrefix: String,
     val isConcreteGenericForSwift: Boolean,
     val jvmAccessorAnnotations: String = "",
+    val keyword: String = "var",
 ) {
     val ctorParamKey: String
         get() = if (vis == "public " && isConcreteGenericForSwift) "${name}CtorArg" else name
@@ -1493,7 +1494,7 @@ private fun KotlinJ2KEmitter.populateSwiftSafeCtorAndDataMethods(
                 "${spec.leadingHeader}$indent    ${jvmAnnotPrefix}public var ${spec.name}: ${spec.renderedType} = ${spec.name}CtorArg\n$indent        internal set"
         } else {
             val jvmAnnot = spec.jvmAccessorAnnotations
-            ctorParams += "${spec.docPrefix}$jvmAnnot${spec.vis}var ${spec.name}: ${spec.renderedType}"
+            ctorParams += "${spec.docPrefix}$jvmAnnot${spec.vis}${spec.keyword} ${spec.name}: ${spec.renderedType}"
         }
     }
     if (specs.isNotEmpty() && specs.all { it.defaultExpr != null }) {
@@ -1712,6 +1713,8 @@ private class StructDeclarationEmitter(
             val swiftSafeBodyProps = mutableListOf<String>()
             val useBodyPropertiesForLargeStruct =
                 !isOpaqueHandle && liveField == null && useFinalAbiLayout && ctorParams.size > 64 && fieldSpecs.all { it.defaultExpr != null }
+            val constSpecs = if (isOpaqueHandle || liveField != null || useBodyPropertiesForLargeStruct) emptyList() else constParameterSpecs()
+            val constsToPass = constSpecs.filter { it.defaultExpr == null }.map { it.name }
 
             if (isOpaqueHandle) {
                 val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)
@@ -1747,6 +1750,7 @@ private class StructDeclarationEmitter(
                             emitter = emitter,
                             localFunctionName = if (isLocalItem) item.localTypeLayoutName() else null,
                             whereClause = if (isLocalItem) whereClause else "",
+                            constructorConsts = constsToPass,
                         )
                     if (isLocalItem) localLayoutFunction = layoutFunction else extraCompanionMembers += layoutFunction
                 }
@@ -1778,10 +1782,11 @@ private class StructDeclarationEmitter(
                     extraMembers.isEmpty() &&
                     typeParams.isEmpty()
 
+            constSpecs.mapTo(ctorParams) { spec -> "${spec.vis}${spec.keyword} ${spec.name}: ${spec.renderedType}${spec.defaultExpr?.let { " = $it" }.orEmpty()}" }
             if (needsSwiftSafeStructCtor) {
                 forceInternalPrimaryCtor = true
                 emitter.populateSwiftSafeCtorAndDataMethods(
-                    specs = fieldSpecs,
+                    specs = fieldSpecs + constSpecs,
                     ctorParams = ctorParams,
                     swiftSafePropsOut = swiftSafeBodyProps,
                     extraMembersOut = extraMembers,
@@ -1819,7 +1824,7 @@ private class StructDeclarationEmitter(
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
                     } else {
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = " +
-                            "$typeName(${fieldNameAndTypes.joinToString(", ") { cloneFieldText(it.first, it.second) }})"
+                            "$typeName(${(fieldNameAndTypes.map { cloneFieldText(it.first, it.second) } + constsToPass).joinToString(", ")})"
                     }
             }
             if (!isDataClass && !isOpaqueHandle && liveField == null) {
@@ -1892,7 +1897,7 @@ private class StructDeclarationEmitter(
             }
             sb.append(whereClause)
 
-            val constGenericProps = collectConstGenericProperties()
+            val constGenericProps = if (constSpecs.isEmpty()) collectConstGenericProperties() else emptyList()
             val tupleAliases = if (isOpaqueHandle) emptyList() else emitter.buildTupleStructAliasProperties(item.fields, selfTypeWithGenerics, "$indent    ")
             val extraProps =
                 when {
@@ -1933,7 +1938,9 @@ private class StructDeclarationEmitter(
                         }
                         is Fields.Unit -> ""
                     }
-                extraCompanionMembers += "$indent        public fun default(): $typeName = $typeName($defaultArgs)"
+                val constParams = constSpecs.filter { it.defaultExpr == null }.joinToString(", ") { "${it.name}: ${it.renderedType}" }
+                val arguments = (listOf(defaultArgs).filter(String::isNotEmpty) + constsToPass).joinToString(", ")
+                extraCompanionMembers += "$indent        public fun default($constParams): $typeName = $typeName($arguments)"
             }
             val localStaticMembers = mutableListOf<String>()
             val memberLines =
@@ -2271,6 +2278,26 @@ private class StructDeclarationEmitter(
         ) {
             superTraits += "AutoCloseable"
             extraMembers += "$indent    override fun close() {\n$indent        this.drop()\n$indent    }"
+        }
+    }
+
+    /** The const parameters as values that the constructor is given, or that the length of an array tells: Kotlin's types have none. */
+    private fun constParameterSpecs(): List<SwiftSafeFieldSpec> {
+        if (isLocalItem) return emptyList()
+        val seen = fieldNameAndTypes.mapTo(hashSetOf()) { it.first }
+        val fields = item.fields.toList().filterNot { isDocOnlyCfgAttribute(it.attrs) }
+        return item.generics.params.toList().filterIsInstance<GenericParam.ConstParam>().mapNotNull { parameter ->
+            val raw = parameter.ident.cleanIdent()
+            val name = rustValueIdentToKotlin(raw)
+            if (!seen.add(name)) return@mapNotNull null
+            val type = emitter.renderType(parameter.ty, selfTypeWithGenerics)
+            val default =
+                parameter.default?.expr?.let { emitter.renderExpr(it, "", selfTypeWithGenerics) }
+                    ?: fields.withIndex().firstNotNullOfOrNull { (at, field) ->
+                        if (extractDirectArrayLengthIdentFromSynType(field.ty, emitter.inspector.typeAliasTargets) != raw) return@firstNotNullOfOrNull null
+                        fieldNameAndTypes.getOrNull(at)?.let { (array, arrayType) -> renderSizedParamLengthExpr(array, arrayType, type) }
+                    }
+            SwiftSafeFieldSpec(name, type, "public ", default, leadingHeader = "", docPrefix = "", isConcreteGenericForSwift = false, keyword = "val")
         }
     }
 

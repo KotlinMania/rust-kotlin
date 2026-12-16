@@ -1,0 +1,945 @@
+package io.github.kotlinmania.rustkotlin
+
+import io.github.kotlinmania.syn.BinOp
+import io.github.kotlinmania.syn.Block
+import io.github.kotlinmania.syn.Expr
+import io.github.kotlinmania.syn.Field
+import io.github.kotlinmania.syn.Fields
+import io.github.kotlinmania.syn.FnArg
+import io.github.kotlinmania.syn.GenericArgument
+import io.github.kotlinmania.syn.GenericParam
+import io.github.kotlinmania.syn.Generics
+import io.github.kotlinmania.syn.ImplItem
+import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Lit
+import io.github.kotlinmania.syn.Member
+import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Path
+import io.github.kotlinmania.syn.PathArguments
+import io.github.kotlinmania.syn.PathSegmentList
+import io.github.kotlinmania.syn.ReturnType
+import io.github.kotlinmania.syn.Signature
+import io.github.kotlinmania.syn.Stmt
+import io.github.kotlinmania.syn.SynType
+import io.github.kotlinmania.syn.TypeParamBound
+import io.github.kotlinmania.syn.WherePredicate
+import io.github.kotlinmania.syn.token.PathSep
+
+/** A type as inference sees it: a reference is what it points at, and the length of an array is a type of its own. */
+internal sealed class RustType {
+    /** A type that nothing has told yet. */
+    class Unknown : RustType() {
+        var known: RustType? = null
+        val waiting = mutableListOf<(RustType) -> Unit>()
+    }
+
+    /** A named type with its arguments. Tuples, arrays, slices and functions have the names below. */
+    class Named(
+        val name: String,
+        val arguments: List<RustType>,
+        val item: CrateItem? = null,
+    ) : RustType()
+
+    /** The value of a const argument, as [module] writes it, or a generic parameter of the function itself. */
+    class Constant(
+        val expr: Expr,
+        val module: List<String>?,
+    ) : RustType()
+
+    companion object {
+        const val TUPLE = "()"
+        const val ARRAY = "[;]"
+        const val SLICE = "[]"
+        const val FN = "fn"
+        const val ITERATOR = "Iterator"
+    }
+}
+
+/** What the names of a signature or a body stand for where it is read. */
+internal class TypeScope(
+    val module: List<String>,
+    val names: Map<String, RustType> = emptyMap(),
+    val self: RustType? = null,
+    val associated: Map<String, SynType> = emptyMap(),
+) {
+    fun with(more: Map<String, RustType>) = TypeScope(module, names + more, self, associated)
+}
+
+/** The generic arguments that one mention of an item is compiled with, by parameter. */
+internal class Instantiation(
+    val generics: Generics,
+    val arguments: Map<String, RustType>,
+)
+
+/**
+ * Finds the types of the expressions of one body as rustc does, by unifying what each place says of them.
+ *
+ * The crate's own items tell their types. Of the standard library only the methods that pass an element or a length on
+ * are known; what the others give stays unknown, and so does all that nothing else tells.
+ */
+internal class TypeInference(
+    private val crate: CrateIndex,
+    private val scope: TypeScope,
+    private val returned: RustType,
+) {
+    /** The generic arguments of each path, method call and struct expression that names an item of the crate. */
+    val instantiations = mutableListOf<Pair<Expr, Instantiation>>()
+
+    /** The instantiations of the types that own the function a path names: `PartialBlock` of `PartialBlock::new`. */
+    val ownerInstantiations = mutableListOf<Pair<Expr, Instantiation>>()
+    private val types = mutableListOf<Pair<Expr, RustType>>()
+    private var locals: Map<String, RustType> = emptyMap()
+
+    fun typeOf(e: Expr): RustType? = types.firstOrNull { it.first === e }?.second?.let(::known)
+
+    fun known(type: RustType): RustType {
+        var at = type
+        while (at is RustType.Unknown) at = at.known ?: return at
+        return at
+    }
+
+    private fun named(name: String, vararg arguments: RustType) = RustType.Named(name, arguments.toList())
+
+    private fun unknown() = RustType.Unknown()
+
+    /** Runs [action] with the type that [type] turns out to be. */
+    private fun whenKnown(type: RustType, action: (RustType.Named) -> Unit) {
+        when (val now = known(type)) {
+            is RustType.Unknown -> now.waiting += { if (it is RustType.Named) action(it) }
+            is RustType.Named -> action(now)
+            is RustType.Constant -> {}
+        }
+    }
+
+    fun unify(a: RustType, b: RustType) {
+        val left = known(a)
+        val right = known(b)
+        if (left === right) return
+        when {
+            left is RustType.Unknown -> bind(left, right)
+            right is RustType.Unknown -> bind(right, left)
+            left is RustType.Named && right is RustType.Named ->
+                when {
+                    left.item?.path != right.item?.path -> {}
+                    left.name == right.name && left.arguments.size == right.arguments.size ->
+                        left.arguments.zip(right.arguments).forEach { (x, y) -> unify(x, y) }
+                    left.name in SEQUENCES && right.name in SEQUENCES -> unify(left.arguments.first(), right.arguments.first())
+                }
+        }
+    }
+
+    private fun bind(unknown: RustType.Unknown, to: RustType) {
+        if (contains(to, unknown)) return
+        unknown.known = to
+        val waiting = unknown.waiting.toList()
+        unknown.waiting.clear()
+        when (to) {
+            is RustType.Unknown -> to.waiting += waiting
+            else -> waiting.forEach { it(to) }
+        }
+    }
+
+    private fun contains(type: RustType, unknown: RustType.Unknown): Boolean =
+        when (val now = known(type)) {
+            is RustType.Unknown -> now === unknown
+            is RustType.Named -> now.arguments.any { contains(it, unknown) }
+            is RustType.Constant -> false
+        }
+
+    // Types as they are written.
+
+    fun typeOf(type: SynType, scope: TypeScope): RustType =
+        when (val plain = unwrapSynType(type)) {
+            is SynType.Reference -> typeOf(plain.elem, scope)
+            is SynType.Ptr -> named("*", typeOf(plain.elem, scope))
+            is SynType.Array -> named(RustType.ARRAY, typeOf(plain.elem, scope), constant(plain.len, scope))
+            is SynType.Slice -> named(RustType.SLICE, typeOf(plain.elem, scope))
+            is SynType.Tuple -> RustType.Named(RustType.TUPLE, plain.elems.toList().map { typeOf(it, scope) })
+            is SynType.FnPtr -> RustType.Named(RustType.FN, plain.inputs.toList().map { typeOf(it.ty, scope) } + typeOf(plain.output, scope))
+            is SynType.ImplTrait -> fnBound(plain.bounds.toList(), scope) ?: unknown()
+            is SynType.TraitObject -> fnBound(plain.bounds.toList(), scope) ?: unknown()
+            is SynType.Path -> if (plain.qself == null) typeAt(plain.path, scope) else unknown()
+            else -> unknown()
+        }
+
+    private fun typeOf(output: ReturnType, scope: TypeScope): RustType =
+        extractReturnSynType(output)?.let { typeOf(it, scope) } ?: named(RustType.TUPLE)
+
+    private fun fnBound(bounds: List<TypeParamBound>, scope: TypeScope): RustType? {
+        for (bound in bounds) {
+            val segment = (bound as? TypeParamBound.Trait)?.path?.segments?.last() ?: continue
+            val arguments = segment.arguments as? PathArguments.Parenthesized ?: continue
+            return RustType.Named(RustType.FN, arguments.inputs.toList().map { typeOf(it.ty, scope) } + typeOf(arguments.output, scope))
+        }
+        return null
+    }
+
+    private fun constant(expr: Expr, scope: TypeScope): RustType {
+        val plain =
+            (expr as? Expr.BlockExpr)
+                ?.block
+                ?.stmts
+                ?.singleOrNull()
+                ?.let { (it as? Stmt.ExprStmt)?.expr } ?: expr
+        val name = (plain as? Expr.Path)?.path?.singleSegment()?.cleanIdent()
+        return scope.names[name] ?: if (plain is Expr.Infer) unknown() else RustType.Constant(plain, scope.module)
+    }
+
+    private fun typeAt(path: Path, scope: TypeScope): RustType {
+        val segments = path.cleanIdentStrings()
+        val first = segments.first()
+        if (segments.size == 1) scope.names[first]?.let { return it }
+        if (first == "Self") {
+            if (segments.size == 1) return scope.self ?: unknown()
+            return scope.associated[segments[1]]?.takeIf { segments.size == 2 }?.let { typeOf(it, scope) } ?: unknown()
+        }
+        if (first in scope.names) return unknown()
+        val written = argumentsOf(path.segments.last()?.arguments)
+        val item = crate.resolve(segments, scope.module)
+        return when (val declared = item?.item) {
+            is Item.ItemType -> {
+                val arguments = instantiate(declared.generics, written, scope, item.module)
+                typeOf(declared.ty, TypeScope(item.module, arguments))
+            }
+            is Item.Struct -> nominal(item, instantiate(declared.generics, written, scope, item.module))
+            is Item.Enum -> nominal(item, instantiate(declared.generics, written, scope, item.module))
+            is Item.Union -> nominal(item, instantiate(declared.generics, written, scope, item.module))
+            is Item.Trait -> unknown()
+            else ->
+                RustType.Named(
+                    segments.last(),
+                    written.mapNotNull { argument ->
+                        when (argument) {
+                            is GenericArgument.TypeArg -> typeOf(argument.type, scope)
+                            is GenericArgument.ConstArg -> constant(argument.expr, scope)
+                            else -> null
+                        }
+                    },
+                )
+        }
+    }
+
+    private fun nominal(item: CrateItem, arguments: Map<String, RustType>) = RustType.Named(item.path.last(), arguments.values.toList(), item)
+
+    private fun argumentsOf(arguments: PathArguments?): List<GenericArgument> =
+        (arguments as? PathArguments.AngleBracketed)
+            ?.args
+            ?.toList()
+            .orEmpty()
+            .filter { it !is GenericArgument.LifetimeArg }
+
+    /** A type for each parameter of [generics]: what [written] says in [scope], or else what is still to be found. */
+    private fun instantiate(
+        generics: Generics,
+        written: List<GenericArgument>,
+        scope: TypeScope,
+        module: List<String>,
+        outer: Map<String, RustType> = emptyMap(),
+        self: RustType? = null,
+    ): Map<String, RustType> {
+        val arguments = linkedMapOf<String, RustType>()
+        for ((at, parameter) in generics.params
+            .toList()
+            .filter { it !is GenericParam.LifetimeParam }
+            .withIndex()) {
+            val given = written.getOrNull(at)
+            when (parameter) {
+                is GenericParam.ConstParam ->
+                    arguments[parameter.ident.cleanIdent()] =
+                        when (given) {
+                            is GenericArgument.ConstArg -> constant(given.expr, scope)
+                            is GenericArgument.TypeArg -> constantNamed(given.type, scope)
+                            else -> unknown()
+                        }
+                is GenericParam.TypeParam -> arguments[parameter.ident.cleanIdent()] = (given as? GenericArgument.TypeArg)?.let { typeOf(it.type, scope) } ?: unknown()
+                else -> {}
+            }
+        }
+        val within = TypeScope(module, outer + arguments, self)
+        for (parameter in generics.params.toList()) {
+            if (parameter !is GenericParam.TypeParam) continue
+            fnBound(parameter.bounds.toList(), within)?.let { unify(arguments.getValue(parameter.ident.cleanIdent()), it) }
+        }
+        for (predicate in generics.whereClause
+            ?.predicates
+            ?.toList()
+            .orEmpty()) {
+            if (predicate !is WherePredicate.TypePredicate) continue
+            val name = (predicate.boundedTy as? SynType.Path)?.path?.singleSegment()?.cleanIdent()
+            val bounded = within.names[name] ?: continue
+            fnBound(predicate.bounds.toList(), within)?.let { unify(bounded, it) }
+        }
+        return arguments
+    }
+
+    /** `BLOCK_LEN` of `AsChunks<u8, BLOCK_LEN>`, which is read as a type until its parameter is known. */
+    private fun constantNamed(type: SynType, scope: TypeScope): RustType {
+        val path = (type as? SynType.Path)?.path ?: return unknown()
+        return scope.names[path.singleSegment()?.cleanIdent()]
+            ?: RustType.Constant(Expr.Path(attrs = mutableListOf(), qself = null, path = path), scope.module)
+    }
+
+    // Statements and patterns.
+
+    /** Finds the types of [block], the body of a function whose parameters [inputs] have the types of the signature. */
+    fun body(inputs: List<FnArg>, block: Block) {
+        for (input in inputs) {
+            when (input) {
+                is FnArg.Typed -> bind(input.patType.pat, typeOf(input.patType.ty, scope))
+                is FnArg.Receiver -> scope.self?.let { locals = locals + ("self" to it) }
+            }
+        }
+        unify(returned, block(block))
+    }
+
+    private fun <T> scoped(action: () -> T): T {
+        val outer = locals
+        return action().also { locals = outer }
+    }
+
+    private fun block(block: Block): RustType =
+        scoped {
+            var last: RustType = named(RustType.TUPLE)
+            val stmts = block.stmts.toList()
+            for ((at, stmt) in stmts.withIndex()) {
+                last = named(RustType.TUPLE)
+                when (stmt) {
+                    is Stmt.Local -> {
+                        if (isDocOnlyCfgAttribute(stmt.attrs)) continue
+                        val type = unknown()
+                        (stmt.pat as? Pat.TypeAscription)?.let { unify(type, typeOf(it.ty, scope)) }
+                        stmt.init?.let { init ->
+                            unify(type, expr(init.expr))
+                            init.diverge?.let { expr(it.expr) }
+                        }
+                        bind(stmt.pat, type)
+                    }
+                    is Stmt.ExprStmt -> {
+                        if ((stmt.expr as? Expr.BlockExpr)?.attrs?.let(::isDocOnlyCfgAttribute) == true) continue
+                        val type = expr(stmt.expr)
+                        last = if (at == stmts.lastIndex && stmt.semiToken == null && !diverges(stmt.expr)) type else unknown()
+                    }
+                    is Stmt.MacroStmt -> last = unknown()
+                    is Stmt.ItemStmt -> {}
+                }
+            }
+            last
+        }
+
+    private fun diverges(e: Expr): Boolean = e is Expr.Return || e is Expr.Break || e is Expr.Continue
+
+    private fun bind(pat: Pat, type: RustType) {
+        when (pat) {
+            is Pat.Ident -> {
+                if (pat.ident
+                        .cleanIdent()
+                        .first()
+                        .isUpperCase() && pat.subpat == null
+                ) {
+                    return
+                }
+                locals = locals + (pat.ident.cleanIdent() to type)
+                pat.subpat?.let { bind(it, type) }
+            }
+            is Pat.TypeAscription -> {
+                unify(type, typeOf(pat.ty, scope))
+                bind(pat.pat, type)
+            }
+            is Pat.Reference -> bind(pat.pat, type)
+            is Pat.PatParen -> bind(pat.pat, type)
+            is Pat.Guard -> bind(pat.pat, type)
+            is Pat.Or -> pat.cases.toList().forEach { bind(it, type) }
+            is Pat.Tuple -> {
+                val elems = pat.elems.toList()
+                val parts = elems.map { unknown() }
+                if (elems.none { it is Pat.Rest }) unify(type, RustType.Named(RustType.TUPLE, parts))
+                elems.zip(parts).forEach { (elem, part) -> bind(elem, part) }
+            }
+            is Pat.Slice -> {
+                val elem = unknown()
+                unify(type, named(RustType.SLICE, elem))
+                for (part in pat.elems.toList()) {
+                    if ((part as? Pat.Ident)?.subpat is Pat.Rest) bind(part, named(RustType.SLICE, elem)) else bind(part, elem)
+                }
+            }
+            is Pat.TupleStruct -> {
+                val parts = constructor(pat.path, null)
+                val elems = pat.elems.toList()
+                if (parts == null || parts.arguments.size != elems.size + 1) {
+                    elems.forEach { bind(it, unknown()) }
+                } else {
+                    unify(type, parts.arguments.last())
+                    elems.zip(parts.arguments).forEach { (elem, part) -> bind(elem, part) }
+                }
+            }
+            is Pat.Struct -> {
+                val (own, fields) = structure(pat.path, null) ?: (unknown() to emptyMap())
+                unify(type, own)
+                for (field in pat.fields.toList()) bind(field.pat, fields[nameOf(field.member)] ?: unknown())
+            }
+            else -> {}
+        }
+    }
+
+    private fun nameOf(member: Member): String =
+        when (member) {
+            is Member.Named -> member.ident.cleanIdent()
+            is Member.Unnamed -> member.index.index.toString()
+        }
+
+    // Expressions.
+
+    fun expr(e: Expr, expected: RustType): RustType = expr(e).also { unify(expected, it) }
+
+    private fun expr(e: Expr): RustType {
+        val type = find(e)
+        types += e to type
+        return type
+    }
+
+    private fun find(e: Expr): RustType =
+        when (e) {
+            is Expr.Paren -> expr(e.expr)
+            is Expr.Group -> expr(e.expr)
+            is Expr.Reference -> expr(e.expr)
+            is Expr.Unsafe -> block(e.block)
+            is Expr.BlockExpr -> block(e.block)
+            is Expr.Const -> block(e.block)
+            is Expr.Lit -> literal(e.lit)
+            is Expr.Tuple -> RustType.Named(RustType.TUPLE, e.elems.toList().map(::expr))
+            is Expr.Array -> {
+                val elem = unknown()
+                e.elems.toList().forEach { unify(elem, expr(it)) }
+                named(RustType.ARRAY, elem, RustType.Constant(integer(e.elems.size), null))
+            }
+            is Expr.Repeat -> named(RustType.ARRAY, expr(e.expr), constant(e.len, scope))
+            is Expr.Path -> path(e)
+            is Expr.Call -> call(e)
+            is Expr.MethodCall -> {
+                val receiver = expr(e.receiver)
+                val arguments = e.args.toList().map(::expr)
+                val result = unknown()
+                whenKnown(receiver) { method(e, it, arguments, result) }
+                result
+            }
+            is Expr.Field -> {
+                val base = expr(e.base)
+                val result = unknown()
+                whenKnown(base) { type -> field(type, nameOf(e.member))?.let { unify(result, it) } }
+                result
+            }
+            is Expr.Struct -> {
+                val (own, fields) = structure(e.path, e) ?: (unknown() to emptyMap())
+                for (field in e.fields.toList()) {
+                    val value = expr(field.expr)
+                    fields[nameOf(field.member)]?.let { unify(it, value) }
+                }
+                e.rest?.let { unify(own, expr(it)) }
+                own
+            }
+            is Expr.Index -> {
+                val base = expr(e.expr)
+                val result = unknown()
+                expr(e.index)
+                val isRange = unwrapParen(e.index) is Expr.Range
+                whenKnown(base) { type ->
+                    val elem = type.arguments.firstOrNull()
+                    if (type.name in SEQUENCES && elem != null) unify(result, if (isRange) named(RustType.SLICE, elem) else elem)
+                    type.item?.let { item -> associatedOf(item, type, "Output")?.let { unify(result, it) } }
+                }
+                result
+            }
+            is Expr.Unary -> expr(e.expr)
+            is Expr.Cast -> {
+                expr(e.expr)
+                typeOf(e.ty, scope)
+            }
+            is Expr.Binary -> binary(e)
+            is Expr.Assign -> {
+                unify(expr(e.left), expr(e.right))
+                named(RustType.TUPLE)
+            }
+            is Expr.Let -> {
+                bind(e.pat, expr(e.expr))
+                named("bool")
+            }
+            is Expr.If -> {
+                val then =
+                    scoped {
+                        expr(e.cond)
+                        block(e.thenBranch)
+                    }
+                e.elseBranch?.let { unify(then, expr(it.expr)) }
+                then
+            }
+            is Expr.Match -> {
+                val value = expr(e.expr)
+                val result = unknown()
+                for (arm in e.arms) {
+                    if (isDocOnlyCfgAttribute(arm.attrs)) continue
+                    scoped {
+                        bind(arm.pat, value)
+                        (arm.pat as? Pat.Guard)?.let { expr(it.guard) }
+                        val body = expr(arm.body)
+                        if (!diverges(arm.body)) unify(result, body)
+                    }
+                }
+                result
+            }
+            is Expr.Closure ->
+                scoped {
+                    val inputs = e.inputs.toList().map { input -> unknown().also { bind(input, it) } }
+                    val output = extractReturnSynType(e.output)?.let { typeOf(it, scope) } ?: unknown()
+                    unify(output, expr(e.body))
+                    RustType.Named(RustType.FN, inputs + output)
+                }
+            is Expr.Return -> {
+                e.expr?.let { unify(returned, expr(it)) }
+                unknown()
+            }
+            is Expr.Break -> {
+                e.expr?.let(::expr)
+                unknown()
+            }
+            is Expr.Try -> {
+                val of = expr(e.expr)
+                val result = unknown()
+                whenKnown(of) { type -> if (type.name in FALLIBLE) type.arguments.firstOrNull()?.let { unify(result, it) } }
+                result
+            }
+            is Expr.ForLoop -> {
+                val over = expr(e.expr)
+                val elem = unknown()
+                whenKnown(over) { type -> elementOf(type)?.let { unify(elem, it) } }
+                scoped {
+                    bind(e.pat, elem)
+                    block(e.body)
+                }
+                named(RustType.TUPLE)
+            }
+            is Expr.While ->
+                scoped {
+                    expr(e.cond)
+                    block(e.body)
+                    named(RustType.TUPLE)
+                }
+            is Expr.Loop -> {
+                block(e.body)
+                unknown()
+            }
+            is Expr.Range -> {
+                val bound = unknown()
+                e.start?.let { unify(bound, expr(it)) }
+                e.end?.let { unify(bound, expr(it)) }
+                named("Range", bound)
+            }
+            else -> unknown()
+        }
+
+    private fun unwrapParen(e: Expr): Expr =
+        when (e) {
+            is Expr.Paren -> unwrapParen(e.expr)
+            is Expr.Group -> unwrapParen(e.expr)
+            else -> e
+        }
+
+    private fun literal(lit: Lit): RustType =
+        when (lit) {
+            is Lit.Int -> lit.suffix().takeIf { it.isNotEmpty() }?.let { named(it) } ?: unknown()
+            is Lit.Bool -> named("bool")
+            is Lit.Str -> named("str")
+            is Lit.Byte -> named("u8")
+            is Lit.ByteStr -> named(RustType.ARRAY, named("u8"), RustType.Constant(integer(lit.value.value().size), null))
+            else -> unknown()
+        }
+
+    private fun binary(e: Expr.Binary): RustType {
+        val left = expr(e.left)
+        val right = expr(e.right)
+        return when (e.op) {
+            is BinOp.Eq, is BinOp.Ne, is BinOp.Lt, is BinOp.Le, is BinOp.Gt, is BinOp.Ge -> {
+                unify(left, right)
+                named("bool")
+            }
+            is BinOp.And, is BinOp.Or -> named("bool")
+            is BinOp.Shl, is BinOp.Shr -> left
+            is BinOp.ShlAssign, is BinOp.ShrAssign -> named(RustType.TUPLE)
+            is BinOp.Add, is BinOp.Sub, is BinOp.Mul, is BinOp.Div, is BinOp.Rem, is BinOp.BitXor, is BinOp.BitAnd, is BinOp.BitOr -> {
+                unify(left, right)
+                left
+            }
+            else -> {
+                unify(left, right)
+                named(RustType.TUPLE)
+            }
+        }
+    }
+
+    // Names of the crate.
+
+    private fun path(e: Expr.Path): RustType {
+        val path = e.path
+        val segments = path.cleanIdentStrings()
+        if (segments.size == 1) {
+            locals[segments.single()]?.let { return it }
+            scope.names[segments.single()]?.takeIf { it is RustType.Constant }?.let { return named("usize") }
+            if (segments.single() == "None") return named("Option", unknown())
+        }
+        if (e.qself != null) return unknown()
+        constructor(path, e)?.let { return it }
+        if (segments.size > 1) associatedFunction(e, emptyList())?.let { return it }
+        val item = crate.resolve(segments, scope.module)
+        when (val declared = item?.item) {
+            is Item.Fn -> return function(e, declared.sig, instantiate(declared.sig.generics, argumentsOf(path.segments.last()?.arguments), scope, item.module), TypeScope(item.module))
+            is Item.Const -> return typeOf(declared.ty, TypeScope(item.module))
+            is Item.Static -> return typeOf(declared.ty, TypeScope(item.module))
+            is Item.Struct -> return nominal(item, instantiate(declared.generics, emptyList(), scope, item.module))
+            else -> {}
+        }
+        return unknown()
+    }
+
+    private fun function(e: Expr, sig: Signature, arguments: Map<String, RustType>, at: TypeScope): RustType.Named {
+        instantiations += e to Instantiation(sig.generics, arguments)
+        val within = at.with(arguments)
+        return RustType.Named(RustType.FN, parametersOf(sig, within) + typeOf(sig.output, within))
+    }
+
+    private fun parametersOf(sig: Signature, at: TypeScope): List<RustType> =
+        sig.inputs.toList().map { input ->
+            when (input) {
+                is FnArg.Typed -> typeOf(input.patType.ty, at)
+                is FnArg.Receiver -> at.self ?: unknown()
+            }
+        }
+
+    private fun call(e: Expr.Call): RustType {
+        val arguments = e.args.toList().map(::expr)
+        val callee = unwrapParen(e.func)
+        if (callee is Expr.Path && callee.qself == null && callee.path.segments.size > 1) {
+            val owned = associatedFunction(callee, arguments)
+            if (owned != null) return apply(owned, arguments)
+        }
+        val result = unknown()
+        whenKnown(expr(e.func)) { if (it.name == RustType.FN) unify(result, apply(it, arguments)) }
+        return result
+    }
+
+    private fun apply(fn: RustType.Named, arguments: List<RustType>): RustType {
+        fn.arguments
+            .dropLast(1)
+            .zip(arguments)
+            .forEach { (parameter, argument) -> unify(parameter, argument) }
+        return fn.arguments.last()
+    }
+
+    /** The function that `AsChunks::from` names, of the implementation that takes [given]. */
+    private fun associatedFunction(e: Expr.Path, given: List<RustType>): RustType.Named? {
+        val segments = e.path.segments.toList()
+        val owner = e.path.withoutLast()
+        val type = typeAt(owner, scope) as? RustType.Named ?: return null
+        val name = segments.last().cleanIdent()
+        val item = type.item ?: return integerFunction(type, name)
+        val written = argumentsOf(segments.last().arguments)
+        val candidates =
+            crate.implsOf(item).flatMap { impl ->
+                impl.item
+                    .fns()
+                    .filter { it.sig.cleanFnName() == name }
+                    .map { impl to it.sig }
+            }
+        val (impl, sig) =
+            candidates.singleOrNull()
+                ?: candidates.firstOrNull { (impl, sig) ->
+                    val (self, names) = selfOf(impl)
+                    val within = implScope(impl, self, names).with(instantiate(sig.generics, emptyList(), scope, impl.module, names, self))
+                    accepts(self, type) && parametersOf(sig, within).zip(given).all { (parameter, argument) -> accepts(parameter, argument) }
+                }
+                ?: return null
+        val (self, names) = selfOf(impl)
+        unify(self, type)
+        (type.item.item as? Item.Struct)?.let { declared ->
+            ownerInstantiations += e to
+                Instantiation(
+                    declared.generics,
+                    declared.generics
+                        .names()
+                        .zip(type.arguments)
+                        .toMap(),
+                )
+        }
+        return function(e, sig, instantiate(sig.generics, written, scope, impl.module, names, self), implScope(impl, self, names))
+    }
+
+    /** `u64::to_be_bytes` and the functions of its kind, whose arrays are as long as the integer. */
+    private fun integerFunction(type: RustType.Named, name: String): RustType.Named? {
+        val bytes = INTEGER_BYTES[type.name] ?: return null
+        val array = named(RustType.ARRAY, named("u8"), RustType.Constant(integer(bytes), null))
+        return when (name) {
+            "to_be_bytes", "to_le_bytes", "to_ne_bytes" -> named(RustType.FN, type, array)
+            "from_be_bytes", "from_le_bytes", "from_ne_bytes" -> named(RustType.FN, array, type)
+            else -> null
+        }
+    }
+
+    /** Whether a value of type [given] can be where [wanted] is. */
+    private fun accepts(wanted: RustType, given: RustType): Boolean {
+        val to = known(wanted)
+        val from = known(given)
+        return when {
+            to is RustType.Named && from is RustType.Named ->
+                to.item?.path == from.item?.path &&
+                    (to.name == from.name || (to.name in SEQUENCES && from.name in SEQUENCES)) &&
+                    to.arguments.zip(from.arguments).all { (x, y) -> accepts(x, y) }
+            to is RustType.Constant && from is RustType.Constant -> to.expr.toTokenStream().toString() == from.expr.toTokenStream().toString()
+            else -> true
+        }
+    }
+
+    private fun selfOf(impl: CrateImpl): Pair<RustType, Map<String, RustType>> {
+        val names = instantiate(impl.item.generics, emptyList(), scope, impl.module)
+        return typeOf(impl.item.selfType, TypeScope(impl.module, names)) to names
+    }
+
+    private fun implScope(impl: CrateImpl, self: RustType, names: Map<String, RustType>) = TypeScope(impl.module, names, self, impl.item.associatedTypes())
+
+    /** The tuple struct or enum variant that [path] names, as the function that makes it. */
+    private fun constructor(path: Path, e: Expr?): RustType.Named? {
+        val segments = path.cleanIdentStrings()
+        when (segments.last()) {
+            "Some" -> return unknown().let { named(RustType.FN, it, named("Option", it)) }
+            "Ok" -> return unknown().let { named(RustType.FN, it, named("Result", it, unknown())) }
+            "Err" -> return unknown().let { named(RustType.FN, it, named("Result", unknown(), it)) }
+        }
+        val (own, fields) = declaredFields(path, e) ?: return null
+        val unnamed = fields.first as? Fields.Unnamed ?: return null
+        return RustType.Named(RustType.FN, unnamed.toList().map { typeOf(it.ty, fields.second) } + own)
+    }
+
+    /** The struct or variant with named fields that [path] names, with the type of each field. */
+    private fun structure(path: Path, e: Expr?): Pair<RustType, Map<String, RustType>>? {
+        val (own, fields) = declaredFields(path, e) ?: return null
+        return own to
+            fields.first
+                .toList()
+                .withIndex()
+                .associate { (at, field) -> field.nameAt(at) to typeOf(field.ty, fields.second) }
+    }
+
+    private fun declaredFields(path: Path, e: Expr?): Pair<RustType.Named, Pair<Fields, TypeScope>>? {
+        val segments = path.segments.toList()
+        val own = known(if (path.isIdent("Self")) scope.self ?: return null else structAt(path) ?: return variantOf(path)) as? RustType.Named ?: return null
+        val declared = own.item?.item as? Item.Struct ?: return null
+        val arguments =
+            declared.generics
+                .names()
+                .zip(own.arguments)
+                .toMap()
+        if (e != null && segments.isNotEmpty()) instantiations += e to Instantiation(declared.generics, arguments)
+        return own to (declared.fields to TypeScope(own.item.module, arguments, own))
+    }
+
+    private fun structAt(path: Path): RustType.Named? {
+        val item = crate.resolve(path.cleanIdentStrings(), scope.module) ?: return null
+        val type = if (item.item is Item.Struct || item.item is Item.ItemType) typeAt(path, scope) else return null
+        return (known(type) as? RustType.Named)?.takeIf { it.item?.item is Item.Struct }
+    }
+
+    private fun variantOf(path: Path): Pair<RustType.Named, Pair<Fields, TypeScope>>? {
+        val size = path.segments.size
+        if (size < 2) return null
+        val own = known(typeAt(path.withoutLast(), scope)) as? RustType.Named ?: return null
+        val declared = own.item?.item as? Item.Enum ?: return null
+        val variant = declared.variants.toList().firstOrNull { it.ident.cleanIdent() == path.lastCleanIdent() } ?: return null
+        return own to (
+            variant.fields to
+                TypeScope(
+                    own.item.module,
+                    declared.generics
+                        .names()
+                        .zip(own.arguments)
+                        .toMap(),
+                    own,
+                )
+        )
+    }
+
+    private fun field(type: RustType.Named, name: String): RustType? {
+        if (type.name == RustType.TUPLE) return name.toIntOrNull()?.let(type.arguments::getOrNull)
+        val declared = type.item?.item as? Item.Struct ?: return null
+        val at =
+            TypeScope(
+                type.item.module,
+                declared.generics
+                    .names()
+                    .zip(type.arguments)
+                    .toMap(),
+                type,
+            )
+        return declared.fields
+            .toList()
+            .withIndex()
+            .firstOrNull { (index, field) -> field.nameAt(index) == name }
+            ?.let { typeOf(it.value.ty, at) }
+    }
+
+    private fun associatedOf(item: CrateItem, type: RustType, name: String): RustType? {
+        for (impl in crate.implsOf(item)) {
+            val associated = impl.item.associatedTypes()[name] ?: continue
+            val (self, names) = selfOf(impl)
+            unify(self, type)
+            return typeOf(associated, implScope(impl, self, names))
+        }
+        return null
+    }
+
+    private fun elementOf(type: RustType.Named): RustType? =
+        when {
+            type.item != null -> associatedOf(type.item, type, "Item")
+            type.name in CHUNKS -> type.arguments.firstOrNull()?.let { named(RustType.SLICE, it) }
+            type.name in SEQUENCES || type.name in ITERATORS || type.name == "Range" || type.name == "Option" -> type.arguments.firstOrNull()
+            else -> null
+        }
+
+    // Methods.
+
+    private fun method(e: Expr.MethodCall, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
+        val name = e.method.cleanIdent()
+        val item = receiver.item
+        if (item != null) {
+            val candidates =
+                crate.implsOf(item).flatMap { impl ->
+                    impl.item
+                        .fns()
+                        .filter { it.sig.cleanFnName() == name && it.sig.hasSelfReceiver() }
+                        .map { impl to it.sig }
+                }
+            val chosen =
+                candidates.singleOrNull()
+                    ?: candidates.firstOrNull { (impl, _) -> accepts(selfOf(impl).first, receiver) }
+            if (chosen != null) {
+                val (impl, sig) = chosen
+                val (self, names) = selfOf(impl)
+                unify(self, receiver)
+                val own = instantiate(sig.generics, argumentsOf(e.turbofish), scope, impl.module, names, self)
+                val fn = function(e, sig, own, implScope(impl, self, names))
+                unify(result, apply(fn, listOf(receiver) + arguments))
+                return
+            }
+            if (name in SAME) unify(result, receiver)
+            if (name in ITERATES) associatedOf(item, receiver, "Item")?.let { unify(result, named(RustType.ITERATOR, it)) }
+            return
+        }
+        val elem = elementOf(receiver)
+        when {
+            name in SAME -> unify(result, receiver)
+            name == "len" -> unify(result, named("usize"))
+            receiver.name in FALLIBLE -> fallible(name, receiver, arguments, result)
+            elem != null -> sequence(name, elem, receiver, arguments, result)
+            name in SAME_INTEGER || INTEGER_PREFIXES.any(name::startsWith) -> unify(result, receiver)
+            else -> integerFunction(receiver, name)?.takeIf { name.startsWith("to_") }?.let { unify(result, it.arguments.last()) }
+        }
+    }
+
+    private fun fallible(name: String, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
+        val value = receiver.arguments.firstOrNull() ?: return
+        val error = receiver.arguments.getOrNull(1) ?: unknown()
+        val given = arguments.firstOrNull() ?: unknown()
+
+        fun ofClosure(from: RustType): RustType = unknown().also { unify(given, named(RustType.FN, from, it)) }
+        when (name) {
+            "unwrap", "expect", "unwrap_or_default", "unwrap_unchecked" -> unify(result, value)
+            "unwrap_or" -> {
+                unify(value, given)
+                unify(result, value)
+            }
+            "unwrap_or_else" -> {
+                unify(result, value)
+                whenKnown(given) { if (it.name == RustType.FN) unify(value, it.arguments.last()) }
+            }
+            "ok" -> unify(result, named("Option", value))
+            "err" -> unify(result, named("Option", error))
+            "ok_or" -> unify(result, named("Result", value, given))
+            "ok_or_else" -> whenKnown(given) { if (it.name == RustType.FN) unify(result, named("Result", value, it.arguments.last())) }
+            "map" -> unify(result, if (receiver.name == "Option") named("Option", ofClosure(value)) else named("Result", ofClosure(value), error))
+            "map_err" -> unify(result, named("Result", value, ofClosure(error)))
+            "and_then" -> unify(result, ofClosure(value))
+            "filter", "or", "or_else" -> unify(result, receiver)
+            "iter", "iter_mut", "into_iter" -> unify(result, named(RustType.ITERATOR, value))
+        }
+    }
+
+    private fun sequence(name: String, elem: RustType, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
+        val given = arguments.firstOrNull() ?: unknown()
+        val slice = named(RustType.SLICE, elem)
+        when (name) {
+            "iter", "iter_mut", "into_iter", "rev", "skip", "take", "step_by", "by_ref", "copied", "cloned", "chain", "peekable", "fuse", "filter" ->
+                unify(result, named(RustType.ITERATOR, elem))
+            "enumerate" -> unify(result, named(RustType.ITERATOR, named(RustType.TUPLE, named("usize"), elem)))
+            "zip" -> {
+                val other = unknown()
+                whenKnown(given) { type -> elementOf(type)?.let { unify(other, it) } }
+                unify(result, named(RustType.ITERATOR, named(RustType.TUPLE, elem, other)))
+            }
+            "map" -> {
+                val to = unknown()
+                if (receiver.name == RustType.ARRAY) {
+                    unify(result, named(RustType.ARRAY, to, receiver.arguments[1]))
+                } else {
+                    unify(result, named(RustType.ITERATOR, to))
+                }
+                unify(given, named(RustType.FN, elem, to))
+            }
+            "for_each" -> unify(given, named(RustType.FN, elem, unknown()))
+            "fold" -> {
+                unify(result, given)
+                arguments.getOrNull(1)?.let { unify(it, named(RustType.FN, given, elem, given)) }
+            }
+            "next", "last", "nth", "next_back", "first", "first_mut", "last_mut" -> unify(result, named("Option", elem))
+            "get", "get_mut" ->
+                whenKnown(given) { unify(result, named("Option", if (it.name.startsWith("Range")) slice else elem)) }
+            "chunks", "chunks_mut", "chunks_exact", "chunks_exact_mut", "rchunks", "windows" -> unify(result, named(RustType.ITERATOR, slice))
+            "split_at", "split_at_mut" -> unify(result, named(RustType.TUPLE, slice, slice))
+            "split_first", "split_first_mut", "split_last" -> unify(result, named("Option", named(RustType.TUPLE, elem, slice)))
+            "as_slice", "as_mut_slice", "as_ref", "as_mut" -> unify(result, slice)
+            "to_vec" -> unify(result, named("Vec", elem))
+            "as_ptr", "as_mut_ptr" -> unify(result, named("*", elem))
+        }
+    }
+
+    private fun Field.nameAt(index: Int): String = ident?.cleanIdent() ?: index.toString()
+
+    private fun Generics.names(): List<String> =
+        params.toList().mapNotNull { parameter ->
+            (parameter as? GenericParam.TypeParam)?.ident?.cleanIdent() ?: (parameter as? GenericParam.ConstParam)?.ident?.cleanIdent()
+        }
+
+    private companion object {
+        val SEQUENCES = setOf(RustType.ARRAY, RustType.SLICE, "Vec", "Box")
+        val ITERATORS = setOf(RustType.ITERATOR, "Iter", "IterMut")
+        val CHUNKS = setOf("Chunks", "ChunksMut", "ChunksExact", "ChunksExactMut", "Windows")
+        val INTEGER_BYTES = mapOf("u8" to 1, "i8" to 1, "u16" to 2, "i16" to 2, "u32" to 4, "i32" to 4, "u64" to 8, "i64" to 8, "u128" to 16, "i128" to 16)
+        val FALLIBLE = setOf("Option", "Result")
+        val SAME = setOf("clone", "to_owned", "borrow", "borrow_mut", "deref", "deref_mut")
+        val ITERATES = setOf("iter", "iter_mut", "into_iter", "by_ref", "rev", "skip", "take")
+        val SAME_INTEGER = setOf("pow", "swap_bytes", "to_be", "to_le", "reverse_bits", "min", "max", "abs_diff", "next_multiple_of")
+        val INTEGER_PREFIXES = listOf("wrapping_", "rotate_", "saturating_")
+    }
+}
+
+internal fun Item.Impl.associatedTypes(): Map<String, SynType> =
+    items.filterIsInstance<ImplItem.AssocType>().associate { it.ident.cleanIdent() to it.ty }
+
+private fun Path.withoutLast(): Path {
+    val segments = PathSegmentList()
+    this.segments
+        .toList()
+        .dropLast(1)
+        .forEach { segments.push(it) { PathSep.default() } }
+    return Path(leadingColon, segments)
+}
+
+private fun integer(value: Int): Expr = parseRustExpr(value.toString())
+
+internal fun parseRustExpr(source: String): Expr =
+    (SynAstFragmentParser.parseRawFile(lexTokenStreamOrNull("const C: () = $source;")!!)!!.items.single() as Item.Const).expr

@@ -431,7 +431,7 @@ internal class CallLoweringContext(
         val forwardedWitnesses = resolveForwardedSynWitnesses(renderedArgList, plainCalleeBase)
         val funcLastSeg = plainFuncPath?.path?.segments?.last()
         val explicitGenericArgs = (funcLastSeg?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
-        val constValueArgs = resolveConstGenericValueArgs(plainCalleeBase, explicitGenericArgs)
+        val constValueArgs = resolveConstGenericValueArgs(plainCalleeBase, plainFuncPath?.path?.ownerConstArguments().orEmpty() + explicitGenericArgs)
         val layoutArgs = resolveTransparentFieldLayoutArgs(plainCalleeBase)
         val positionalExplicitArgs =
             listOf(args).filter(String::isNotEmpty) +
@@ -3746,6 +3746,17 @@ internal class CallLoweringContext(
                 if (needed <= 0 || needed > shape.second.size) return@firstNotNullOfOrNull null
                 shape.second.takeLast(needed).takeIf { it.all { c -> c in emitter.activeConstParamNames } }
             }.orEmpty()
+    }
+
+    /** `N` of `Chunks::<_, N>::new`: what the type is given, the functions of its companion are given. */
+    private fun Path.ownerConstArguments(): List<GenericArgument> {
+        val owner =
+            segments
+                .toList()
+                .dropLast(1)
+                .lastOrNull()
+                ?.arguments as? PathArguments.AngleBracketed ?: return emptyList()
+        return owner.args.toList().filter { it is GenericArgument.ConstArg || (it is GenericArgument.TypeArg && emitter.runtimeConstTypeArgument(it) != null) }
     }
 
     private fun resolveTransparentFieldLayoutArgs(plainCalleeBase: String): List<String> {

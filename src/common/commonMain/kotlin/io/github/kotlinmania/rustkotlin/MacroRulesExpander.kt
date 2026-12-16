@@ -2980,7 +2980,9 @@ internal fun collectCrateMacroDefinitions(
     )
 
 internal fun expandFileMacroRules(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules =
-    expandMacroRulesOnly(file, crateDefinitions).let { it.copy(file = TranslationSession.returnDispatchedTraits.rewrite(it.file)) }
+    expandMacroRulesOnly(file, crateDefinitions).let {
+        it.copy(file = TranslationSession.returnDispatchedTraits.rewrite(TranslationSession.constArguments.rewrite(it.file)))
+    }
 
 internal fun expandMacroRulesOnly(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules {
     val mergedDefs = crateDefinitions.inScope.toMutableMap()

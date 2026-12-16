@@ -1228,6 +1228,20 @@ internal fun KotlinJ2KEmitter.tupleAccessMemberName(baseExpr: Expr, index: Int, 
     }
 }
 
+/** `blockLen = BLOCK_LEN` for `PartialBlock::<_, BLOCK_LEN> { .. }`: the class holds its const parameters as values. */
+private fun KotlinJ2KEmitter.constArgumentsOf(path: Path, ctorBase: String, indent: String, selfTypeName: String?): List<String> {
+    val given = (path.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+    val values = given.filterIsInstance<GenericArgument.ConstArg>()
+    if (values.isEmpty()) return emptyList()
+    val declared = sameFileLayoutIndex().structsByKtName[ctorBase]?.singleOrNull() ?: return emptyList()
+    val names =
+        declared.generics.params
+            .toList()
+            .filterIsInstance<GenericParam.ConstParam>()
+            .map { rustValueIdentToKotlin(it.ident.cleanIdent()) }
+    return names.zip(values).map { (name, value) -> "$name = ${renderExpr(value.expr, indent, selfTypeName)}" }
+}
+
 internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String, selfTypeName: String?): String {
     val pathSegs = expr.path.segments
     val allSegStrings = pathSegs.toList().map { it.ident.toString() }
@@ -1432,7 +1446,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
         } else {
             emptyList()
         }
-    val constructorArgs = fieldArgs + layoutArgs
+    val constructorArgs = fieldArgs + layoutArgs + constArgumentsOf(expr.path, ctorBase, indent, selfTypeName)
     val restExpr = expr.rest
     return if (restExpr != null) {
         val baseText = renderExpr(restExpr, indent, selfTypeName)

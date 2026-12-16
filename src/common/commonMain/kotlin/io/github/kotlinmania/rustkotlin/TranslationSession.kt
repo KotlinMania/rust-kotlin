@@ -56,7 +56,10 @@ internal object TranslationSession {
     internal var foreignTraits: ForeignTraitInstances = ForeignTraitInstances(emptyList())
 
     /** The traits of the crate being translated whose implementation the result of a call chooses. */
-    internal var returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(emptyList())
+    internal var returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(ExpandedCrate(emptyList()))
+
+    /** The const arguments that the crate being translated leaves for rustc to infer. */
+    internal var constArguments: ConstArguments = ConstArguments(ExpandedCrate(emptyList()))
 
     /** Which items of the file being translated are written, when its items differ by architecture. */
     internal var architectureEmission: ArchitectureEmission? = null

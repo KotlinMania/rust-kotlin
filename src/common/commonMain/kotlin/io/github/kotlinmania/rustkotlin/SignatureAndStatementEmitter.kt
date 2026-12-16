@@ -5260,23 +5260,6 @@ private fun KotlinJ2KEmitter.blockCallsSameAritySelfMethod(
     return visitor.matched
 }
 
-private fun genericsMentionIdent(generics: Generics?, rawIdent: String): Boolean {
-    if (generics == null) return false
-    for (gp in generics.params.toList()) {
-        if (gp is GenericParam.TypeParam) {
-            if (synNodeMentionsRawIdent(rawIdent) { v -> gp.bounds.toList().forEach(v::visitTypeParamBound) }) return true
-            if (gp.default?.type?.let { synTypeReferencesIdent(it, rawIdent) } == true) return true
-        }
-    }
-    for (pred in generics.wherePredicatesList()) {
-        if (pred is WherePredicate.TypePredicate) {
-            if (synTypeReferencesIdent(pred.boundedTy, rawIdent)) return true
-            if (synNodeMentionsRawIdent(rawIdent) { v -> pred.bounds.toList().forEach(v::visitTypeParamBound) }) return true
-        }
-    }
-    return false
-}
-
 internal data class RenderedFunctionSignature(
     val header: String,
     val effectiveFnName: String,
@@ -5830,7 +5813,6 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
         }
     }
 
-    val rawReturnSynType = extractReturnSynType(sig.output)
     if (!includeOwner && ownerGenerics != null) {
         for (gp in ownerGenerics.params.toList()) {
             if (gp is GenericParam.ConstParam) {
@@ -5851,7 +5833,11 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
             val rawConst = gp.ident.toString().removePrefix("r#")
             val cName = rustValueIdentToKotlin(rawConst)
             val cType = renderType(gp.ty, selfTypeName)
-            if (params.none { it.startsWith("$cName:") }) {
+            val held = if (hasReceiver && gp !in sig.generics.params.toList()) constHeldByReceiver(rawConst) else null
+            if (held != null) {
+                scopeBuilder.bindLocal(rawConst, held, gp.ident.span())
+                currentTypedLocals = currentTypedLocals + (held to cType)
+            } else if (params.none { it.startsWith("$cName:") }) {
                 scopeBuilder.bindLocal(rawConst, cName, gp.ident.span())
                 currentTypedLocals = currentTypedLocals + (cName to cType)
                 val defaultExpr = gp.default?.expr
@@ -5874,20 +5860,8 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 val defaultSuffix =
                     if (defaultExpr != null) {
                         " = ${renderExpr(defaultExpr, "", selfTypeName)}"
-                    } else if (arrayParamDefault != null) {
-                        " = $arrayParamDefault"
-                    } else if (canEmitDefault &&
-                        (
-                            inputs.any { it is FnArg.Typed && synTypeReferencesIdent(it.patType.ty, rawConst) } ||
-                                synTypeReferencesIdent(rawReturnSynType, rawConst) ||
-                                synTypeReferencesIdent(currentStandaloneImplSelfSynType, rawConst) ||
-                                synTypeReferencesIdent(currentAttachedImplSelfSynType, rawConst) ||
-                                genericsMentionIdent(ownerGenerics ?: implGenerics, rawConst)
-                        )
-                    ) {
-                        " = ${defaultInitializerForType(cType)}"
                     } else {
-                        ""
+                        arrayParamDefault?.let { " = $it" }.orEmpty()
                     }
                 params += "$cName: $cType$defaultSuffix"
                 paramTypeSignatureKeys += eraseTypeForSignatureKey(cType)
@@ -7606,7 +7580,26 @@ private fun isSizedCollectionOrArrayKotlinType(renderedType: String): Boolean {
         clean.startsWith("Array<")
 }
 
-private fun renderSizedParamLengthExpr(
+/** The property of the receiver that holds the const parameter [rawConst] of `impl<const N: usize> Chunks<N>`. */
+private fun KotlinJ2KEmitter.constHeldByReceiver(rawConst: String): String? {
+    val path = (currentStandaloneImplSelfSynType?.let(::unwrapSynType) as? SynType.Path)?.path ?: return null
+    val given = (path.segments.last()?.arguments as? PathArguments.AngleBracketed)?.args?.toList().orEmpty()
+    val at = given.filter { it !is GenericArgument.LifetimeArg }.indexOfFirst { it.toTokenStream().toString().trim('{', '}', ' ') == rawConst }
+    if (at < 0) return null
+    val name = path.lastCleanIdent() ?: return null
+    val declared =
+        sameFileLayoutItems().filterIsInstance<Item.Struct>().singleOrNull { !itemHasDocOnlyCfg(it) && it.ident.cleanIdent() == name }
+            ?: TranslationSession.constArguments.structNamed(name)
+            ?: return null
+    val parameter =
+        declared.generics.params
+            .toList()
+            .filter { it !is GenericParam.LifetimeParam }
+            .getOrNull(at)
+    return (parameter as? GenericParam.ConstParam)?.let { rustValueIdentToKotlin(it.ident.cleanIdent()) }
+}
+
+internal fun renderSizedParamLengthExpr(
     paramName: String,
     paramRenderedType: String,
     targetConstType: String,

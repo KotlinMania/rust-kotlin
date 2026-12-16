@@ -731,7 +731,8 @@ class CoreIntrinsicLoweringTest {
                     rawAbiMode = false,
                 ),
             ).text
-        assertContains(kt, ": Int = 0")
+        assertContains(kt, "public val n: Int = data.size,")
+        assertContains(kt, "fun typeLayout(n: Int): StructTypeLayout<Buf>")
         assertContains(kt, ".subList(")
     }
 

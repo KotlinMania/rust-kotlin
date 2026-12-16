@@ -566,12 +566,13 @@ public object StructLayoutComputer {
                         layoutWalkers.any { w ->
                             w.containsNonMemberIdentifier(raw) || w.containsNonMemberIdentifier(ktParam)
                         }
-                    if (referenced) {
+                    val isPassed = raw in constParametersToPass(item.generics, item.fields.toList().map { it.ty })
+                    if (referenced || isPassed) {
                         if (raw != ktParam) {
                             replacements[raw] = ktParam
                         }
                         if (existingParamNames.add(ktParam)) {
-                            constLayoutParams += TypeLayoutParamSpec(ktParam, "Int = 0")
+                            constLayoutParams += TypeLayoutParamSpec(ktParam, "Int")
                         }
                     }
                 }
@@ -1251,6 +1252,7 @@ public object StructLayoutComputer {
         emitter: KotlinJ2KEmitter? = null,
         localFunctionName: String? = null,
         whereClause: String = "",
+        constructorConsts: List<String> = emptyList(),
     ): String {
         val memPkg = "$coreNamespace.mem"
         fun memSym(symbol: String): String =
@@ -1326,7 +1328,7 @@ public object StructLayoutComputer {
             val bodyIndent = "$lambdaIndent    "
             sb.append("$lambdaIndent{ addr ->\n")
             if (layout.fields.isEmpty()) {
-                sb.append("${bodyIndent}${layout.structKotlinName}()\n")
+                sb.append("${bodyIndent}${layout.structKotlinName}(${constructorConsts.joinToString(", ")})\n")
             } else if (useBodyPropertiesCtor) {
                 sb.append("${bodyIndent}${layout.structKotlinName}().apply {\n")
                 for (field in layout.fields) {
@@ -1344,6 +1346,7 @@ public object StructLayoutComputer {
                     val readExpr = adaptReadExprForFieldType("(${field.layoutExpr}).readNative($addrExpr)", effectiveType, field.layoutExpr)
                     sb.append("$bodyIndent    $readExpr,\n")
                 }
+                for (const in constructorConsts) sb.append("$bodyIndent    $const,\n")
                 sb.append("$bodyIndent)\n")
             }
             sb.append("$lambdaIndent}")

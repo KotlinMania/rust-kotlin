@@ -3260,7 +3260,7 @@ class BTreeBatchTranslationTest {
 
         val iterKt = renderCore(6, "array.iter")
         assertContains(iterKt, "this.inner.deref().len()")
-        assertContains(iterKt, "n: Int = 0")
+        assertContains(iterKt, "public val n: Int,")
         assertFalse("read(elemRef)" in iterKt, iterKt)
     }
 

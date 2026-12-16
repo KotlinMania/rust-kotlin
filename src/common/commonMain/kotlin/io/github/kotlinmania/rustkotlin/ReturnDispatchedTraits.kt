@@ -114,17 +114,17 @@ internal class ReturnDispatchedTrait(
 
 /** The [ReturnDispatchedTrait]s of the crate that [sources] holds, and what its files are without them. */
 internal class ReturnDispatchedTraits(
-    private val sources: List<Pair<String, String>>,
+    private val crate: ExpandedCrate,
 ) {
-    private val mayHaveAny: Boolean by lazy(LazyThreadSafetyMode.NONE) { sources.any { (_, text) -> GENERIC_TRAIT.containsMatchIn(text) } }
+    private val mayHaveAny: Boolean by lazy(LazyThreadSafetyMode.NONE) { crate.sources.any { (_, text) -> GENERIC_TRAIT.containsMatchIn(text) } }
     private val crates = hashMapOf<CfgTargetProfile, Crate?>()
 
     /** [file], with its macros expanded, as it is written without the traits. */
     fun rewrite(file: File): File {
         if (!mayHaveAny) return file
         val profile = TranslationSession.cfgTargetProfile
-        val crate = crates.getOrPut(profile) { Crate.of(sources, profile) } ?: return file
-        return crate.rewrite(file)
+        val of = crates.getOrPut(profile) { Crate.of(crate, profile) } ?: return file
+        return of.rewrite(file)
     }
 
     /** The methods that the implementations are written as, each with the modules that declare it. */
@@ -346,9 +346,9 @@ internal class ReturnDispatchedTraits(
         }
 
         companion object {
-            fun of(sources: List<Pair<String, String>>, profile: CfgTargetProfile): Crate? {
+            fun of(crate: ExpandedCrate, profile: CfgTargetProfile): Crate? {
                 val traits =
-                    sources.filter { (_, text) -> GENERIC_TRAIT.containsMatchIn(text) }.flatMap { (_, text) ->
+                    crate.sources.filter { (_, text) -> GENERIC_TRAIT.containsMatchIn(text) }.flatMap { (_, text) ->
                         recognizeRustOrNull(text)
                             ?.file
                             ?.items
@@ -356,20 +356,9 @@ internal class ReturnDispatchedTraits(
                             .orEmpty()
                     }
                 if (traits.isEmpty()) return null
-                val disabled =
-                    collectCfgDisabledChildModuleRelPrefixes(sources.toMap(), profile, skipCfgTest = "test" !in profile.enabledCfgFlags)
-                val compiled = sources.filterNot { (path, _) -> isRelPathUnderDisabledModulePrefix(path, disabled) }
-                val macros = compiled.map { it.second }.filter { "macro_rules" in it || "macro " in it }
-                val definitions = collectCrateMacroDefinitions(macros, compiled.map { it.second }.filter { "macro_export" in it })
                 val types = CrateTypes()
-                val files =
-                    compiled.mapNotNull { (path, text) ->
-                        val file = recognizeRustOrNull(text)?.file?.let { expandMacroRulesOnly(it, definitions).file } ?: return@mapNotNull null
-                        val segments = path.removeSuffix(".rs").split('/')
-                        val module = if (segments.last() in MODULE_ROOTS) segments.dropLast(1) else segments
-                        types.add(module, file.items)
-                        module to file
-                    }
+                val files = crate.files(profile).map { it.module to it.file }
+                for ((module, file) in files) types.add(module, file.items)
                 val implementing = hashMapOf<String, Int>()
                 for ((module, file) in files) {
                     file.forEachImpl(module) { _, impl ->
@@ -384,7 +373,6 @@ internal class ReturnDispatchedTraits(
 
     private companion object {
         val GENERIC_TRAIT = Regex("""\btrait\s+\w+\s*<\s*\w+\s*>""")
-        val MODULE_ROOTS = setOf("lib", "main", "mod")
     }
 }
 

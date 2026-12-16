@@ -479,7 +479,8 @@ internal data class CrateRawAbiMetadata(
     val subpackageRawLeafNames: Map<String, String> = emptyMap(),
     val flattenedInlineModules: Map<String, String> = emptyMap(),
     val foreignTraits: ForeignTraitInstances = ForeignTraitInstances(emptyList()),
-    val returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(emptyList()),
+    val returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(ExpandedCrate(emptyList())),
+    val constArguments: ConstArguments = ConstArguments(ExpandedCrate(emptyList())),
     val moduleUseAliases: Map<String, Map<String, List<String>>> = emptyMap(),
     val valueParamPackTemplates: Map<String, String> = emptyMap(),
     val valueReturnUnpackTemplates: Map<String, String> = emptyMap(),
@@ -790,6 +791,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
     val prevRelDir = TranslationSession.currentRelativeSourceDir
     val prevForeignTraits = TranslationSession.foreignTraits
     val prevReturnDispatchedTraits = TranslationSession.returnDispatchedTraits
+    val prevConstArguments = TranslationSession.constArguments
     TranslationSession.rawAbiMode = rawAbiMode
     TranslationSession.finalStructs = finalStructs
     return try {
@@ -807,6 +809,7 @@ internal fun buildCrateRawAbiMetadataFromSources(
         TranslationSession.currentRelativeSourceDir = prevRelDir
         TranslationSession.foreignTraits = prevForeignTraits
         TranslationSession.returnDispatchedTraits = prevReturnDispatchedTraits
+        TranslationSession.constArguments = prevConstArguments
     }
 }
 
@@ -1084,7 +1087,9 @@ private class CrateAbiSessionScanner(
             }
         val byRelPath = normalizedSources.toMap()
         TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources)
-        TranslationSession.returnDispatchedTraits = ReturnDispatchedTraits(rawNormalizedSources)
+        val expandedCrate = ExpandedCrate(rawNormalizedSources)
+        TranslationSession.returnDispatchedTraits = ReturnDispatchedTraits(expandedCrate)
+        TranslationSession.constArguments = ConstArguments(expandedCrate)
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)
         val rootFile = (byRelPath["lib.rs"] ?: byRelPath["main.rs"])?.let(::recognizeRustOrNull)?.file
 
@@ -1304,6 +1309,7 @@ private class CrateAbiSessionScanner(
             flattenedInlineModules = flattenedInlineModules,
             foreignTraits = TranslationSession.foreignTraits,
             returnDispatchedTraits = TranslationSession.returnDispatchedTraits,
+            constArguments = TranslationSession.constArguments,
             moduleUseAliases = moduleUseAliases,
             valueParamPackTemplates = valueParamPackTemplates,
             valueReturnUnpackTemplates = valueReturnUnpackTemplates,
