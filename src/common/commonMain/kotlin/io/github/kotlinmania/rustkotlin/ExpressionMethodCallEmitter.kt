@@ -499,6 +499,12 @@ private fun KotlinJ2KEmitter.tryRenderPreReceiverMethodCall(
         tryRenderManagedSlicePointerDistance(expr.receiver, expr.args.toList().first(), cleanMethod, indent, selfTypeName)
             ?.let { return it }
     }
+    conversionCallOf(expr)?.let { conversion ->
+        if (conversion === expr) return renderSliceConversion(conversion, indent, selfTypeName)
+        if (cleanMethod == "unwrap" && unwrapParenOrGroupExpr(expr.receiver) === conversion) {
+            renderUnwrappedSliceConversion(conversion, indent, selfTypeName)?.let { return it }
+        }
+    }
     unwrapTryIntoUnwrapExpr(expr)?.let { innerTryRecv ->
         val tryIntoTargetTy = (prevRecvParseTarget ?: currentEnclosingReturnRenderedType)?.removeSuffix("?")?.trim()
         if (tryIntoTargetTy != null && tryIntoTargetTy in PRIMITIVE_ARRAY_TYPES) {
@@ -3167,6 +3173,10 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             val targetTy = expectedType?.removeSuffix("?")?.trim()
             val recvRendered = ctx.localOrInferredRecvTy?.removeSuffix("?")?.trim()
             if (recvRendered?.headKotlinTypePath()?.simpleKotlinTypeName() == "NonZero") return "$receiver.get()"
+            val nonZeroKind = emitter.nonZeroPrimitiveKind(recvRendered?.simpleKotlinTypeName())
+            if (nonZeroKind != null && targetTy != null && emitter.resolveNumericKind(targetTy) != null) {
+                return emitter.convertNumericReceiver("${ctx.recvAtom}.get()", targetTy, nonZeroKind)
+            }
             if (emitter.isRenderedRustOwnedString(recvRendered) && emitter.isRenderedRustOwnedString(targetTy)) return receiver
             if (expectedType != null) {
                 emitter.tryResolveRustPathDependencyFromIntoCall(expr.receiver, expectedType, ctx.recvAtom, ctx.selfTypeName)?.let { return it }
@@ -4795,6 +4805,13 @@ private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
         NullAccumulatorFoldMethodRule,
     )
 
+/** The slice methods the library has for a list and not for a primitive array. */
+private val LIST_ONLY_SLICE_METHODS: Set<String> =
+    wordSet(
+        "binarySearch binarySearchBy binarySearchByKey partitionPoint splitAt splitAtMut splitAtChecked splitAtMutChecked " +
+            "splitAtUnchecked splitAtMutUnchecked rotateLeft rotateRight swapWithSlice",
+    )
+
 private val CORE_SLICE_OR_PTR_METHODS: Set<String>
     get() = activeRules().words("coreSliceOrPtrMethods")
 private val NON_SLICE_CORE_OWNER_TYPES: Set<String>
@@ -5371,8 +5388,12 @@ private fun MethodCallLoweringContext.renderStandardMethodCall(): String {
                         recvOwnerSimple?.endsWith("Slice") == true
                 )
         if (!isStorageOrMaybeUninit && !hasUserMethod && recvOwnerSimple !in NON_SLICE_CORE_OWNER_TYPES && (recvType == null || isKnownSliceOrArrayType)) {
-            val importPkg = if (isPrimitiveArrayReceiver) "mem" else "slice"
-            registerCoreSubpkgImport(importPkg, method)
+            val isPointer = method == "asPtr" || method == "asMutPtr"
+            registerCoreSubpkgImport(if (isPrimitiveArrayReceiver && isPointer) "mem" else "slice", method)
+            if (isPrimitiveArrayReceiver && method in LIST_ONLY_SLICE_METHODS) {
+                val list = emitter.renderLiveArrayView(receiver, recvType) ?: "$receiver.toList()".takeIf { "Mut" !in method }
+                if (list != null) return "$list.$method($args)"
+            }
         }
     }
     if ((rawMethod == "then" || rawMethod == "then_some") &&
@@ -6396,6 +6417,11 @@ internal fun KotlinJ2KEmitter.renderKnownIntoConversion(
             return "$recvAtom.asCStr()"
         recvSimple == "RustChar" && targetSimple == "UInt" ->
             return "$recvAtom.value"
+        recvSimple == "Boolean" && resolveNumericKind(targetSimple)?.isIntegerNumericKind() == true -> {
+            val integer = numericKindToPureTypeName(requireNotNull(resolveNumericKind(targetSimple)))
+            val one = convertNumericReceiver("1", integer, NumericKind.I32)
+            return "(if ($receiver) $one else ${convertNumericReceiver("0", integer, NumericKind.I32)})"
+        }
         resolveNumericKind(recvSimple) != null && resolveNumericKind(targetSimple) != null ->
             return convertNumericReceiver(recvAtom, targetSimple, resolveNumericKind(recvSimple))
         else -> {

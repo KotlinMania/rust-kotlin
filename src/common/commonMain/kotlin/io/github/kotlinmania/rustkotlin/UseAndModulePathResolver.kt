@@ -2380,6 +2380,7 @@ private class KotlinImportPathResolver(
                 ?.takeIf { it.isNotEmpty() }
         val tail =
             when {
+                mappedTail.dropLast(1).joinToString(".") in headerContext.crateSubpackageRawLeafNames -> mappedTail.joinToString(".")
                 segs.size >= 3 && segs[1] in headerContext.crateFlatFileModules -> leafSym
                 includedPrefix != null -> "$includedPrefix.${mappedTail.joinToString(".")}"
                 else -> mappedTail.joinToString(".")

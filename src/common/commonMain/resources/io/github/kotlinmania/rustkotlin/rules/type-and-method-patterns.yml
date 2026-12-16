@@ -905,7 +905,7 @@ indexedSliceBases: "List MutableList Array ArrayDeque"
 
 nonOptionMethodNames: "ok_or ok_or_else is_ok is_err is_some is_none map_err to_lowercase to_uppercase"
 optionChainPreservingMethods: "map and_then flatten or or_else as_ref as_mut cloned copied filter"
-nullableNewWrapperOwners: "NonNull NonZero Alignment"
+nullableNewWrapperOwners: "NonNull NonZero Alignment NonZeroU8 NonZeroU16 NonZeroU32 NonZeroU64 NonZeroU128 NonZeroUsize NonZeroI8 NonZeroI16 NonZeroI32 NonZeroI64 NonZeroI128 NonZeroIsize"
 layoutQueryFnIdents: "size_of size_of_val align_of align_of_val"
 mutPtrContainerBases: "NonNull Unique BoxRaw"
 endianIntMethods: "to_be from_be swap_bytes to_le from_le"

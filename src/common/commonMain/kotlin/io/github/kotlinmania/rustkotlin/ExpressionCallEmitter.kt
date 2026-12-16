@@ -1889,6 +1889,13 @@ internal class CallLoweringContext(
                         indent = indent,
                         selfTypeName = selfTypeName,
                     )
+                        ?: emitter.tryExtractMutableSliceAsArrayArg(
+                            argExpr = argExpr,
+                            argIndex = argIdx,
+                            parameterType = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName),
+                            indent = indent,
+                            selfTypeName = selfTypeName,
+                        )
                         ?: emitter.tryExtractMutableReferenceWritebackArg(
                             argExpr = argExpr,
                             argIndex = argIdx,
@@ -2137,6 +2144,7 @@ internal class CallLoweringContext(
         emitter.currentExpectedNumericKind = null
         val paramSynTy = emitter.resolveCalleeExprParamSynType(expr.func, argIdx, selfTypeName)
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
+        emitter.recordSliceConversion(argExpr, paramSynTy, selfTypeName)
         emitter.renderBoundCFunctionArgument(expr.func, paramSynTy, unwrappedArg)?.let { return it }
         if (unwrappedArg is Expr.Path && unwrappedArg.qself == null && unwrappedArg.path.segments.size >= 2) {
             val pathSegs = unwrappedArg.path.segments.toList()
@@ -2560,7 +2568,7 @@ internal class CallLoweringContext(
             !finalCoerced.startsWith("MutableList(") &&
             (
                 finalCoerced.trim() in emitter.currentAddressableLocals ||
-                    (argInferredTy?.startsWith("List<") == true && !argInferredTy.startsWith("MutableList<"))
+                    (argInferredTy?.startsWith("List<") == true && !emitter.isMutableBorrow(argExpr))
             )
         ) {
             return "${emitter.atomicRecvExpr(argExpr, finalCoerced)}.toMutableList()"
@@ -5866,6 +5874,13 @@ private object StdlibCollectionFactoryCallRule : CalleeDispatchRule() {
 }
 
 private object ScalarCharConversionCallRule : CalleeDispatchRule() {
+    /** The integer type behind the owner of `Limb::from`, where `Limb` is another name for it. */
+    private fun aliasedIntegerOwner(emitter: KotlinJ2KEmitter, callee: String): String? {
+        val owner = callee.removeSuffix(".from").takeIf { it != callee && '.' !in it } ?: return null
+        val kind = emitter.aliasedPrimitiveKind(owner)?.takeIf { it.isIntegerNumericKind() } ?: return null
+        return emitter.numericKindToPureTypeName(kind)
+    }
+
     override fun tryRender(ctx: CallLoweringContext): String? {
         val emitter = ctx.emitter
         if (ctx.nonUnitArgs.size != 1) return null
@@ -5884,7 +5899,7 @@ private object ScalarCharConversionCallRule : CalleeDispatchRule() {
                 "ULong.from" -> "ULong"
                 "Float.from" -> "Float"
                 "Double.from" -> "Double"
-                else -> null
+                else -> aliasedIntegerOwner(emitter, cb)
             }
         if (primitiveFromTarget != null) {
             val argKind = emitter.inferExprNumericKind(arg0, ctx.selfTypeName) ?: argRenderedTy?.let(emitter::resolveNumericKind)
@@ -6297,13 +6312,14 @@ internal fun KotlinJ2KEmitter.resolvePrimitiveFromBytesSpec(expr: Expr.Call): Tr
             "from_ne_bytes" -> activeCfgProfile.targetEndian == "big"
             else -> return null
         }
-    val primRaw =
+    val ownerRaw =
         PrimitiveNumericOpCatalog.extractPrimitiveOwnerRawName(
             path = funcPath.path,
             qself = funcPath.qself,
             extraAllowedPrefixes = setOf("half"),
             requirePlainQSelfArgs = true,
         ) ?: return null
+    val primRaw = if (ownerRaw in PRIMITIVE_TYPE_NAMES) ownerRaw else rustPrimitivePathNameToKind(ownerRaw)?.let(::primitiveRawName) ?: ownerRaw
     val ktReturnType =
         when (primRaw) {
             "u8" -> "UByte"
@@ -6434,46 +6450,36 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
             "(($tmp[3].toInt() shl 24) or ($tmp[2].toInt() shl 16) or ($tmp[1].toInt() shl 8) or $tmp[0].toInt())",
         )
     }
-    return when (effectivePrim) {
-        "u16", "i16" -> {
-            val hi = if (isBigEndian) 0 else 1
-            val lo = if (isBigEndian) 1 else 0
-            val conv = if (effectivePrim == "u16") "toUShort" else "toShort"
-            runBytesBlock(
-                "val $tmp = $bytesRendered",
-                "(($tmp[$hi].toInt() shl 8) or $tmp[$lo].toInt()).$conv()",
-            )
-        }
-        "u32" -> {
-            val idx = if (isBigEndian) listOf(0, 1, 2, 3) else listOf(3, 2, 1, 0)
-            runBytesBlock(
-                "val $tmp = $bytesRendered",
-                "(($tmp[${idx[0]}].toUInt() shl 24) or ($tmp[${idx[1]}].toUInt() shl 16) or ($tmp[${idx[2]}].toUInt() shl 8) or $tmp[${idx[3]}].toUInt())",
-            )
-        }
-        "i32", "f32" -> {
-            val idx = if (isBigEndian) listOf(0, 1, 2, 3) else listOf(3, 2, 1, 0)
-            val bits = "(($tmp[${idx[0]}].toInt() shl 24) or ($tmp[${idx[1]}].toInt() shl 16) or ($tmp[${idx[2]}].toInt() shl 8) or $tmp[${idx[3]}].toInt())"
-            if (effectivePrim == "f32") {
-                runBytesBlock("val $tmp = $bytesRendered", "${kotlinF32TypeName()}.fromBits($bits)")
-            } else {
-                runBytesBlock("val $tmp = $bytesRendered", bits)
-            }
-        }
-        "u64", "i64", "f64" -> {
-            val idx = if (isBigEndian) (0..7).toList() else (7 downTo 0).toList()
-            val shifts = listOf(56, 48, 40, 32, 24, 16, 8, 0)
-            val conv = if (effectivePrim == "u64") "toULong()" else "toLong()"
-            val terms =
-                idx.zip(shifts).joinToString(" or ") { (i, s) ->
-                    if (s == 0) "$tmp[$i].$conv" else "($tmp[$i].$conv shl $s)"
-                }
-            if (effectivePrim == "f64") {
-                runBytesBlock("val $tmp = $bytesRendered", "Double.fromBits($terms)")
-            } else {
-                runBytesBlock("val $tmp = $bytesRendered", "($terms)")
-            }
-        }
+    val value = primitiveFromBytesText(effectivePrim, isBigEndian, tmp) ?: return null
+    return runBytesBlock("val $tmp = $bytesRendered", value)
+}
+
+private fun primitiveRawName(kind: NumericKind): String = kind.name.lowercase()
+
+/**
+ * The value of the primitive [prim] held in the array named [bytes], or `null` where [prim] is not one of fixed width.
+ */
+internal fun KotlinJ2KEmitter.primitiveFromBytesText(prim: String, isBigEndian: Boolean, bytes: String): String? {
+    val width = prim.drop(1).toIntOrNull()?.div(8) ?: return null
+    val order = if (isBigEndian) (0 until width).toList() else (width - 1 downTo 0).toList()
+
+    fun bits(conversion: String): String =
+        order
+            .mapIndexed { position, index ->
+                val shift = (width - 1 - position) * 8
+                if (shift == 0) "$bytes[$index].$conversion()" else "($bytes[$index].$conversion() shl $shift)"
+            }.joinToString(" or ", "(", ")")
+    return when (prim) {
+        "u8" -> "$bytes[0]"
+        "i8" -> "$bytes[0].toByte()"
+        "u16" -> "${bits("toInt")}.toUShort()"
+        "i16" -> "${bits("toInt")}.toShort()"
+        "u32" -> bits("toUInt")
+        "i32" -> bits("toInt")
+        "f32" -> "${kotlinF32TypeName()}.fromBits(${bits("toInt")})"
+        "u64" -> bits("toULong")
+        "i64" -> bits("toLong")
+        "f64" -> "Double.fromBits${bits("toLong")}"
         else -> null
     }
 }

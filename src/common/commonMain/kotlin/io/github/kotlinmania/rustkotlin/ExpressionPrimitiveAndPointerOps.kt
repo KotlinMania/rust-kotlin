@@ -923,13 +923,57 @@ private fun KotlinJ2KEmitter.renderFloatFromBitsArg(
     return "$targetOwner.fromBits($bitsExpr)"
 }
 
+/** The integer a `NonZeroU32` holds, for each of the library's `NonZero` integer types. */
+internal fun KotlinJ2KEmitter.nonZeroPrimitiveKind(type: String?): NumericKind? =
+    type
+        ?.takeIf { it.startsWith("NonZero") && it != "NonZero" }
+        ?.removePrefix("NonZero")
+        ?.lowercase()
+        ?.takeIf { it in PRIMITIVE_TYPE_NAMES }
+        ?.let(::rustPrimitivePathNameToKind)
+
+internal val PRIMITIVE_TO_BYTES_METHODS: Set<String> = setOf("to_be_bytes", "to_le_bytes", "to_ne_bytes")
+internal val PRIMITIVE_FROM_BYTES_METHODS: Set<String> = setOf("from_be_bytes", "from_le_bytes", "from_ne_bytes")
+
+/**
+ * `u32::to_be_bytes` or `Limb::from_le_bytes` named as a value: the function Kotlin's primitive does not have.
+ */
+internal fun KotlinJ2KEmitter.renderPrimitiveBytesFunction(ownerRaw: String, method: String): String? {
+    val kind = rustPrimitivePathNameToKind(ownerRaw)?.takeIf { it.isIntegerNumericKind() } ?: return null
+    if (kind == NumericKind.U128 || kind == NumericKind.I128) return null
+    val type = numericKindToPureTypeName(kind)
+    val isBigEndian = method.endsWith("_be_bytes") || (method.endsWith("_ne_bytes") && activeCfgProfile.targetEndian == "big")
+    if (method.startsWith("from_")) {
+        val value = primitiveFromBytesText(kind.name.lowercase(), isBigEndian, "bytes") ?: return null
+        return "{ bytes: UByteArray -> $value }"
+    }
+    val width = kind.name.drop(1).toInt() / 8
+    val shifts = (0 until width).map { it * 8 }.let { if (isBigEndian) it.reversed() else it }
+    val bits = if (width == 8) "toULong" else "toUInt"
+    val value = if (type == "UInt" || type == "ULong") "value" else "value.$bits()"
+    val elements = shifts.joinToString(", ") { if (it == 0) "$value.toUByte()" else "($value shr $it).toUByte()" }
+    return "{ value: $type -> ubyteArrayOf($elements) }"
+}
+
 internal data class StaticPrimitiveCallSpec(
     val primKind: NumericKind,
     val methodName: String,
     val turbofishType: SynType?,
 )
 
-internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericKind? {
+internal fun KotlinJ2KEmitter.rustPrimitivePathNameToKind(raw: String): NumericKind? =
+    directPrimitivePathNameToKind(raw) ?: aliasedPrimitiveKind(raw)
+
+/** The primitive an alias of an alias, or an alias of another module, stands for (`Limb` for `u64`). */
+
+/** The primitive type that [raw] is another name for, or null where it is a type of its own. */
+internal fun KotlinJ2KEmitter.aliasedPrimitiveKind(raw: String): NumericKind? {
+    val alias = rustTypeIdentToKotlin(raw.removePrefix("r#"))
+    val isAlias = alias in inspector.typeAliasTargets || alias in headerContext.crateTypeAliasTargetOwners
+    return if (isAlias && alias !in inspector.declaredTypeNames - inspector.typeAliasTargets.keys) resolveNumericKind(alias) else null
+}
+
+private fun KotlinJ2KEmitter.directPrimitivePathNameToKind(raw: String): NumericKind? {
     var cur = raw.removePrefix("r#")
     val visited = hashSetOf<String>()
     val fixedKinds = activeRules().numericKindValMap("rustFixedScalarKinds")
@@ -1022,6 +1066,11 @@ internal fun KotlinJ2KEmitter.renderStaticPrimitiveCall(
             val owner = if (fb.owner == "{f32Type}") kotlinF32TypeName() else fb.owner
             return renderFloatFromBitsArg(nonUnitArgs[0], fb.renderExpectKind, fb.castKind, owner, indent, selfTypeName)
         }
+    }
+    if (spec.methodName in PRIMITIVE_TO_BYTES_METHODS && spec.turbofishType == null && nonUnitArgs.size == 1) {
+        val value = nonUnitArgs[0]
+        val rendered = renderTypedNumericInitializer(value, spec.primKind, indent, selfTypeName)
+        return renderIntToBytesMethodCall(rendered, value, spec.primKind, spec.methodName, selfTypeName)
     }
     if (spec.methodName == "from_str_radix" && spec.turbofishType == null && nonUnitArgs.size == 2) {
         if (PrimitiveNumericOpCatalog.isFloatKind(spec.primKind)) return null

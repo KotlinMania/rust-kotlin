@@ -2508,6 +2508,12 @@ private class ExprPathResolutionEmitter(
                 "BITS" -> return if (firstRaw == "f16") "16u" else "128u"
             }
         }
+        if (!asCallee &&
+            secondSeg.arguments is PathArguments.None &&
+            (cleanSecond in PRIMITIVE_TO_BYTES_METHODS || cleanSecond in PRIMITIVE_FROM_BYTES_METHODS)
+        ) {
+            emitter.renderPrimitiveBytesFunction(firstRaw, cleanSecond)?.let { return it }
+        }
         val firstWitnessKey = if (firstRaw == "Self" && selfBase != null) selfBase else firstKtType
         emitter.currentTypeParamWitnessCalls[firstWitnessKey to cleanSecond]?.let { return it }
         if (!asCallee &&

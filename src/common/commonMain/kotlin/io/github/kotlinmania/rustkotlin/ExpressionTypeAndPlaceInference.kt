@@ -435,6 +435,7 @@ internal fun KotlinJ2KEmitter.resolveLocalDeriveDefaultStructCall(
 }
 
 internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: String?): String? {
+    if (expr is Expr.MethodCall) sliceConversionResultType(expr)?.let { return it }
     val shouldMemoize =
         expr is Expr.MethodCall ||
             expr is Expr.Call ||
@@ -1502,6 +1503,11 @@ private class ExprTypeInferenceEngine(
                         CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.alignment.Alignment")
                         return if (method == "new") "Alignment?" else "Alignment"
                     }
+                    resolvedOwner != null &&
+                        emitter.nonZeroPrimitiveKind(resolvedOwner) != null &&
+                        resolvedOwner !in inspector.declaredTypeNames &&
+                        (method == "new" || method == "new_unchecked") ->
+                        return if (method == "new") "$resolvedOwner?" else resolvedOwner
                     resolvedOwner == "NonZero" && (method == "new" || method == "new_unchecked") -> {
                         val kotlinMethod = if (method == "new") "new" else "newUnchecked"
                         val resolvedArgs = emitter.resolveNonZeroNewExplicitTypeArgs("NonZero.$kotlinMethod", expr.args.toList(), selfTypeName)

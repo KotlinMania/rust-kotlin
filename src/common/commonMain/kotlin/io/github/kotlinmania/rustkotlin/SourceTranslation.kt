@@ -323,6 +323,9 @@ internal class KotlinJ2KEmitter(
     internal var inSignatureInspectionDefScope: Boolean = false
     internal var activeConstParamNames: Set<String> = emptySet()
 
+    /** The array type each `try_into()` of a slice makes, where that has been found. */
+    internal val sliceConversionTargets: SliceConversionTargets = SliceConversionTargets()
+
     internal val rustPreludePath by lazy(LazyThreadSafetyMode.NONE) {
         originalFile.rustPreludePath(headerContext.crateRustPreludePath)
     }

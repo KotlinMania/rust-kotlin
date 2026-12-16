@@ -354,6 +354,7 @@ private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
 
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
     tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
+    tryRenderWrappingBinary(expr, indent, selfTypeName)?.let { return it }
     if (expr.op is BinOp.AddAssign && isRenderedRustOwnedString(inferExprRenderedType(expr.left, selfTypeName))) {
         val receiver = atomicRecvExpr(expr.left, renderExpr(expr.left, indent, selfTypeName))
         val rhs = renderExpr(expr.right, indent, selfTypeName)
@@ -1000,6 +1001,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
 }
 
 internal fun KotlinJ2KEmitter.renderExprUnary(expr: Expr.Unary, indent: String, selfTypeName: String?): String {
+    tryRenderWrappingUnary(expr, indent, selfTypeName)?.let { return it }
     return when (expr.op) {
         is UnOp.NotOp -> {
             val innerRenderedTy = inferExprRenderedType(expr.expr, selfTypeName)?.removeSuffix("?")?.trim()

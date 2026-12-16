@@ -1823,6 +1823,13 @@ internal fun KotlinJ2KEmitter.renderExprIf(expr: Expr.If, indent: String, selfTy
     if (cond is Expr.Let) {
         tryRenderMutableSliceGetMutIfLet(expr, cond, indent, selfTypeName)?.let { return it }
         val pattern = unwrapTransparentPat(cond.pat)
+        val bound =
+            (pattern as? Pat.TupleStruct)
+                ?.elems
+                ?.toList()
+                ?.singleOrNull()
+                ?.let(::unwrapTransparentPat) as? Pat.Ident
+        recordSliceConversionFromUse(cond.expr, bound?.ident?.cleanIdent(), expr.thenBranch.stmts, selfTypeName)
         val refutableTuple = pattern is Pat.Tuple && patRequiresBooleanCondition(pattern)
         if ((refutableTuple || !isSideEffectFreeExpr(cond.expr) || unwrapTransparentCastExpr(cond.expr) is Expr.Field) &&
             armReferencesSubject(pattern)

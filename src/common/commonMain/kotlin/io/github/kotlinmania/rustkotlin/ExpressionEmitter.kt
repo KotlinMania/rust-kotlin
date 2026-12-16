@@ -1342,6 +1342,7 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                 rawRenderedFieldTy?.let { ty ->
                     expectedStructTypeArgs[ty.trim()] ?: ty
                 }
+            structFieldArray(expr, fv.member, selfTypeName)?.let { recordSliceConversion(fv.expr, it) }
             val prevFieldParseTarget = currentExpectedParseTargetType
             currentExpectedParseTargetType = renderedFieldTy
             var valText =

@@ -163,6 +163,7 @@ internal data class CrateFnAstSnapshot(
     val writableByteSliceExtMethodSubpkgs: Map<String, String> = emptyMap(),
     /** Each struct of the crate that one Kotlin name, scoped or simple, picks out. */
     val structItemsByKtName: Map<String, Item.Struct> = emptyMap(),
+    val arrayTypes: CrateArrayTypes? = null,
 )
 
 internal object CrateFnAstRegistry {
@@ -195,6 +196,8 @@ internal object CrateFnAstRegistry {
         rawName: String,
     ): Item.Fn? =
         if (key == null) null else registry[key]?.topFnsByRawName?.get(rawName)
+
+    fun lookupArrayTypes(key: String?): CrateArrayTypes? = if (key == null) null else registry[key]?.arrayTypes
 
     fun lookupStruct(
         key: String?,
@@ -1133,6 +1136,7 @@ private class CrateAbiSessionScanner(
                         crateStructFieldSynTypesCandidates.mapNotNull { (k, v) -> v.singleOrNull()?.let { k to it } }.toMap(),
                         crateWritableByteSliceExtMethodSubpkgs.toMap(),
                         structItemsByKtName = uniqueStructItems,
+                        arrayTypes = CrateArrayTypes(normalizedSources),
                     ),
                 )
                 key

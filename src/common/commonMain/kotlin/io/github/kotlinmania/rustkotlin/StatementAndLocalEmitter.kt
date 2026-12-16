@@ -1412,6 +1412,7 @@ internal fun KotlinJ2KEmitter.renderTailReturnExpr(expr: Expr, indent: String, s
     val savedDirectTailExpr = currentDirectTailReturnExpr
     currentTailExpectsUnitResultOk = (rustResultOkPayloadType(currentEnclosingReturnRenderedType) == "Unit")
     currentDirectTailReturnExpr = unwrapParenOrGroupExpr(expr)
+    recordReturnedSliceConversion(expr, selfTypeName)
     if (currentExpectedParseTargetType == null &&
         shouldPropagateEnclosingReturnAsParseTarget(expr, currentEnclosingReturnRenderedType)
     ) {
@@ -2601,6 +2602,13 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         } else {
             null
         }
+    val declaredLocalType = (pat as? Pat.TypeAscription)?.ty?.takeUnless { it is SynType.Infer }
+    if (declaredLocalType != null) {
+        recordSliceConversion(initExpr, declaredLocalType, selfTypeName)
+    } else {
+        val rawLocal = (unwrapTransparentPat(pat) as? Pat.Ident)?.ident?.cleanIdent()
+        recordSliceConversionFromUse(initExpr, rawLocal, remainingStmts, selfTypeName)
+    }
     val inferredTryIntoTarget =
         if (explicitLocalAnnotation == null) {
             inferTryIntoScalarTargetFromRemainingStmts(pat, unwrappedInitExpr, remainingStmts, selfTypeName)
