@@ -1213,7 +1213,6 @@ internal class TypePathLoweringContext(
             (!isPrimitivePrefix && twoSegModulePrefix == null) ||
             ktBaseIdent in emitter.inspector.declaredTypeNames ||
             ktBaseIdent in emitter.activeTypeParamNames ||
-            (ktBaseIdent.length == 1 && ktBaseIdent[0] in 'A'..'Z') ||
             ktBaseIdent in emitter.inspector.enumVariantSimpleNames ||
             ktBaseIdent in emitter.inspector.importedEnumVariantSimpleNames ||
             (ktBaseIdent in KOTLIN_STDLIB_SHADOWED_IMPORTS && rawName != "Float" && !(ktBaseIdent == "Iterator" && emitter.hasCrateDeclaredTrait("Iterator"))) ||
@@ -1222,6 +1221,9 @@ internal class TypePathLoweringContext(
             return
         }
         val nsPrefix = emitter.currentNamespacePrefix() ?: return
+        val globBoundSubpkg = if (rawSegments.size == 1) emitter.resolveGlobImportedSubpackage(rawName, ktBaseIdent) else null
+        // A lone capital that no import brings in is a type parameter, not whichever crate type shares its name.
+        if (globBoundSubpkg == null && ktBaseIdent.length == 1 && ktBaseIdent[0] in 'A'..'Z') return
         val explicitBoundPkg =
             if (rawSegments.size == 1) {
                 emitter.scopeBuilder
@@ -1252,7 +1254,7 @@ internal class TypePathLoweringContext(
                             cands.filter { it == twoSegModulePrefix || it.startsWith("$twoSegModulePrefix.") },
                         ) ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
                     } else {
-                        emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
+                        globBoundSubpkg ?: emitter.resolveBestSubpackageForSymbol(ktBaseIdent)
                     } ?: return
                 if (bestSubpkg.isEmpty()) nsPrefix else "$nsPrefix.$bestSubpkg"
             }
@@ -1336,7 +1338,7 @@ internal class TypePathLoweringContext(
                         ktBaseIdent !in emitter.activeTypeParamNames &&
                         !emitter.hasCrateDeclaredTrait(ktBaseIdent)
                     ) {
-                        emitter.resolveCrateOwnerDefaultTypeArgs(ktBaseIdent, emptyList()).orEmpty()
+                        emitter.resolveCrateOwnerDefaultTypeArgs(externalQualifiedOverride ?: ktBaseIdent, emptyList()).orEmpty()
                     } else {
                         emptyList()
                     }
@@ -2850,7 +2852,7 @@ internal class TypeParameterClauseEmitter(
         val last = lastSeg.ident.toString()
         val ktTrait = rustTypeIdentToKotlin(last)
         val boundedTp = emitter.currentBoundedTypeName
-        val isPrivateSealedBound = segs.size >= 2 && segs[segs.size - 2].ident.toString() in setOf("private", "sealed") && last == "Sealed"
+        val isPrivateSealedBound = isSealedMarkerPath(bound.path)
         val isHasherMappedToCore =
             last == "Hasher" &&
                 "core" in emitter.headerContext.crateNamespaces &&

@@ -5,6 +5,7 @@ import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UseTree
@@ -112,6 +113,12 @@ internal sealed class ModuleRootChunkBucket(
 
     private fun chunkFileName(modulePascalName: String, idx: Int): String =
         if (idx == 0) "$modulePascalName$stem.kt" else "$modulePascalName$stem${idx + 1}.kt"
+}
+
+/** `sealed::Sealed`, the marker [isSealedMarkerInlineMod] leaves out: neither a bound nor an impl of it is written. */
+internal fun isSealedMarkerPath(path: Path): Boolean {
+    val segments = path.segments.toList().map { it.ident.toString() }
+    return segments.size >= 2 && segments.last() == "Sealed" && segments[segments.size - 2] in setOf("private", "sealed")
 }
 
 internal fun isSealedMarkerInlineMod(item: Item.Mod): Boolean {

@@ -498,7 +498,7 @@ internal fun KotlinJ2KEmitter.renderDistinctSuperTraits(
         if (isDocOnlyCfgAttribute(impl.attrs)) continue
         val path = impl.traitPath?.path ?: continue
         val rawTrait = path.lastIdentText() ?: continue
-        if (rawTrait in IGNORED_TRAIT_BOUNDS || isImplicitStdlibSupertraitPath(path)) continue
+        if (rawTrait in IGNORED_TRAIT_BOUNDS || isImplicitStdlibSupertraitPath(path) || isSealedMarkerPath(path)) continue
         if (rawTrait == "Extend" && !hasCrateDeclaredTrait("Extend")) continue
         val hasInherentReturnCollision =
             impl.items.filterIsInstance<ImplItem.Fn>().any { fn ->

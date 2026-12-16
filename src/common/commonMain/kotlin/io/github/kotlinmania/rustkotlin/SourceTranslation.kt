@@ -1570,7 +1570,8 @@ private class KotlinFileImportSynthesizer(
         val rawSimple = impPath.substringAfterLast('.')
         val boundSimple = if (" as " in afterImport) afterImport.substringAfter(" as ").trim() else rawSimple
         val targetPkg = impPath.substringBeforeLast('.', missingDelimiterValue = "")
-        val isSingleUpperTypeParam = boundSimple.length == 1 && boundSimple[0] in 'A'..'Z'
+        val isSingleUpperTypeParam =
+            boundSimple.length == 1 && boundSimple[0] in 'A'..'Z' && emitter.importedSimpleNameToPkg[boundSimple] != targetPkg
         val isEnumVariantShadowed =
             (boundSimple in inspector.enumVariantSimpleNames || boundSimple in inspector.importedEnumVariantSimpleNames) &&
                 !impPath.endsWith(".Result.$rawSimple") &&

@@ -279,6 +279,26 @@ internal fun KotlinJ2KEmitter.resolveBestSubpackageForSymbol(ktSymbol: String): 
     return resolveBestSubpackageAmong(candidates)
 }
 
+/**
+ * The subpackage an unqualified [rawName] reaches through this file's `use module::*` imports, as Rust resolves it:
+ * the module named by the glob declares the name or re-exports it. Null when no glob brings the name in.
+ */
+internal fun KotlinJ2KEmitter.resolveGlobImportedSubpackage(rawName: String, ktName: String): String? {
+    val declaring = headerContext.crateSymbolSubpackages[ktName].orEmpty()
+    if (declaring.isEmpty()) return null
+    val nsPrefix = currentNamespacePrefix() ?: return null
+    val leaves = mutableListOf<UseLeaf>()
+    inspector.allUseItems.forEach { collectUseLeaves(it.tree, emptyList(), leaves) }
+    return leaves
+        .asSequence()
+        .filter { it.segments.size > 1 && it.segments.last() == "*" }
+        .mapNotNull { resolveKotlinImportPath(it.segments.dropLast(1) + rawName, null, false) }
+        .filter { it.substringAfterLast('.') == ktName }
+        .map { it.substringBeforeLast('.', missingDelimiterValue = "") }
+        .mapNotNull { pkg -> if (pkg == nsPrefix) "" else pkg.removePrefix("$nsPrefix.").takeIf { it != pkg } }
+        .firstOrNull { it in declaring }
+}
+
 internal fun KotlinJ2KEmitter.resolveBestSubpackageAmong(candidates: List<String>): String? {
     if (candidates.isEmpty()) return null
     val cur = currentSubpackageString()
@@ -2800,6 +2820,15 @@ private class UseItemImportEmitter(
         }
     }
 
+    /** A const generic argument (`AsChunks<u8, BLOCK_LEN>`) parses as a type path, though it names a constant. */
+    private fun isCrateConstant(rawName: String): Boolean {
+        val bare = rawName.trim('_')
+        return !headerContext.rawAbiMode &&
+            bare.length >= 2 &&
+            KotlinNamingPolicy.Default.isScreamingSnakeCase(bare) &&
+            rustConstIdentToKotlin(rawName) in headerContext.crateSymbolSubpackages
+    }
+
     fun isImportedTypeLeaf(lastSeg: String, boundRawAlias: String?, isSelfImport: Boolean): Boolean {
         if (isSelfImport || lastSeg == "*") return false
         val cleanLast = lastSeg.removePrefix("r#").trim()
@@ -2818,7 +2847,7 @@ private class UseItemImportEmitter(
         ) {
             return false
         }
-        if (effectiveBound in inspector.referencedUnqualifiedTypeIdents) return true
+        if (effectiveBound in inspector.referencedUnqualifiedTypeIdents && !isCrateConstant(effectiveBound)) return true
         if (isUnaliasedLower &&
             (
                 effectiveBoundModKt in headerContext.crateSubpackageRawLeafNames ||
@@ -2879,8 +2908,8 @@ private class UseItemImportEmitter(
         val cleaned = lastSeg.removePrefix("r#").trim()
         if (cleaned in FILE_OR_DIR_NAMES || isKnownFunctionLeafIdent(lastSeg)) return false
         val effectiveBound = (boundRawAlias ?: lastSeg).removePrefix("r#").trim()
-        if (effectiveBound in inspector.referencedUnqualifiedTypeIdents ||
-            effectiveBound in inspector.referencedPathPrefixTypeIdents
+        if (!isCrateConstant(effectiveBound) &&
+            (effectiveBound in inspector.referencedUnqualifiedTypeIdents || effectiveBound in inspector.referencedPathPrefixTypeIdents)
         ) {
             return false
         }
@@ -3071,6 +3100,8 @@ private class UseItemImportEmitter(
                 continue
             }
             val root = leaf.segments.firstOrNull()
+            // Every `cfg_if!` is settled where it stands, so nothing is left that calls the macro.
+            if (leaf.segments == listOf("cfg_if", "cfg_if")) continue
             val isStdOrSelf = isStdOrSelfStdCrate(root)
             val isMappedOrSelf =
                 root in STDLIB_CRATE_ROOTS || (root == "crate" && inRustLangPkg)
