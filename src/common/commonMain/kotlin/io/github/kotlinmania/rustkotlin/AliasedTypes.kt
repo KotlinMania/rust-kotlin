@@ -62,3 +62,23 @@ private fun substituteAliasArguments(expanded: String, alias: Item.ItemType?, ty
 /** The Kotlin type of the integer [elementType] names, as `ULong` for `Limb`, or [elementType] itself. */
 internal fun KotlinJ2KEmitter.aliasedElementType(elementType: String): String =
     resolveNumericKind(elementType)?.let(::numericKindToPureTypeName) ?: elementType
+
+/** The type the alias [ktName] names, where this file or another module of the crate declares it. */
+internal fun KotlinJ2KEmitter.aliasTarget(ktName: String): SynType? {
+    inspector.typeAliasTargets[ktName]?.let { return it }
+    if (ktName in inspector.declaredTypeNames || ktName in activeTypeParamNames) return null
+    val key = headerContext.crateFnAstRegistryKey
+    return scopedAbiKeysForRenderedType(ktName).firstNotNullOfOrNull { CrateFnAstRegistry.lookupTypeAlias(key, it) }?.ty
+}
+
+/**
+ * The Kotlin type that [renderedType] is, where it is the alias of a Rust array or of a `Wrapping` integer: `State` is
+ * `UIntArray` and `W32` is `Wrapping<UInt>`.
+ */
+internal fun KotlinJ2KEmitter.expandValueAlias(renderedType: String?): String? {
+    val type = renderedType?.trim().orEmpty()
+    if (type.isEmpty() || !type.first().isUpperCase() || !type.all { it.isLetterOrDigit() } || type in PRIMITIVE_ARRAY_TYPES) return renderedType
+    val target = aliasTarget(type) ?: return renderedType
+    if (unwrapSynType(target).unqualifiedPath()?.lastCleanIdent() == "Wrapping") return renderType(target, null).trim()
+    return declaredValueArray(target)?.let { renderType(it, null).trim() } ?: renderedType
+}

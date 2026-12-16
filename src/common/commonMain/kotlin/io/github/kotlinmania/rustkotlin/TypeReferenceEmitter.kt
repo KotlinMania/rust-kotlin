@@ -861,7 +861,13 @@ private fun renderVerbatimTypeTokens(stream: TokenStream): String {
 
 private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfTypeName: String?): String {
     val unwrappedElem = unwrapSynType(ty.elem)
-    val mutElem = if (ty.mutability != null) unwrappedElem else null
+    val mutElem =
+        when {
+            ty.mutability == null -> null
+            // `&mut State` with `type State = [Word; 8]`: the alias names the list that is only read.
+            unwrappedElem is SynType.Path -> declaredValueArray(unwrappedElem) ?: unwrappedElem
+            else -> unwrappedElem
+        }
     return when {
         mutElem is SynType.Slice -> "MutableList<${renderType(mutElem.elem, selfTypeName)}>"
         mutElem is SynType.Array && renderType(mutElem, selfTypeName).startsWith("List<") ->

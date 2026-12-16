@@ -107,6 +107,70 @@ class ArrayWritesTest {
         assertContains(kt, "fun leak(a: Elem, n: Int): List<Limb> = ((a.limbs).sliceArray(0 until n)).asList()")
     }
 
+    @Test
+    fun aLoopOverTwoSequencesWritesTheElementsOfTheFirst() {
+        val kt =
+            translate(
+                """
+                pub fn negate(r: &mut [u64], a: &[u64]) { r.iter_mut().zip(a.iter()).for_each(|(r, &a)| { *r = !a; }); }
+                pub fn fill(out: &mut [u8], bytes: impl Iterator<Item = u8>) {
+                    out.iter_mut().zip(bytes).for_each(|(o, i)| { *o = i; });
+                }
+                pub fn add(x: &mut [u32; 16], input: &[u32; 16]) {
+                    for (x, input) in x.iter_mut().zip(input.iter()) { *x = x.wrapping_add(*input); }
+                }
+                """,
+            )
+        assertContains(kt, "r1[i] = a1.inv()")
+        assertContains(kt, "if (!zipIter1.hasNext()) break")
+        assertContains(kt, "out[zipIdx] = i")
+        assertContains(kt, "for (i in 0 until minOf(x1.size, input.size)) {")
+        assertContains(kt, "x1[i] = x1[i].wrappingAdd(input1)")
+    }
+
+    @Test
+    fun aValueStoredThroughAReferenceReachesTheCallersArray() {
+        val kt =
+            translate(
+                """
+                type State = [u32; 16];
+                pub fn set(state: &mut State, v: [u32; 16]) { *state = v; }
+                pub fn started(input: &State) -> State { let mut x = *input; x[0] = 1; x }
+                pub fn pad(block: &mut [u8], n: usize) -> usize {
+                    match block.get_mut(n..) {
+                        Some([separator, padding @ ..]) => { *separator = 0x80; padding.len() }
+                        _ => 0,
+                    }
+                }
+                """,
+            )
+        assertContains(kt, "(v).copyInto(state1)")
+        assertContains(kt, "val x = input.copyOf()")
+        assertContains(kt, "matchVal[0] = separator")
+    }
+
+    @Test
+    fun aTypeNamedLikeA128BitIntegerIsImportedUnderAnotherName() {
+        val sourceRoot = "/crate/src"
+        val kt =
+            runSplitCrateCommand(
+                args = arrayOf("-r", "--force", "-p", NAMESPACE, "-o", "/crate/out", sourceRoot),
+                sources =
+                    mapOf(
+                        "$sourceRoot/lib.rs" to "pub mod ffi;\npub mod fallback;\n",
+                        "$sourceRoot/ffi.rs" to "pub struct U128 { pub hi: u64, pub lo: u64 }\n",
+                        "$sourceRoot/fallback.rs" to
+                            "use super::ffi::U128;\npub struct Key { h: U128 }\n" +
+                            "pub fn mul(a: u64, b: u64) -> u128 { u128::from(a) * u128::from(b) }\n",
+                    ),
+                dirRoot = sourceRoot,
+                metadataStripPrefix = "$sourceRoot/",
+            ).values.joinToString("\n")
+        assertContains(kt, "import $NAMESPACE.ffi.U128 as FfiU128")
+        assertContains(kt, "h: FfiU128")
+        assertContains(kt, "fun mul(a: ULong, b: ULong): U128")
+    }
+
     private companion object {
         const val NAMESPACE = "io.github.kotlinmania.arrays"
     }

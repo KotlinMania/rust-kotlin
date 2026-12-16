@@ -1077,6 +1077,7 @@ private class CrateAbiSessionScanner(
                 rawNormalizedSources.filterNot { (rel, _) -> isRelPathUnderDisabledModulePrefix(rel, effectiveDisabledPrefixes) }
             }
         val byRelPath = normalizedSources.toMap()
+        TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources)
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)
         val rootFile = (byRelPath["lib.rs"] ?: byRelPath["main.rs"])?.let(::recognizeRustOrNull)?.file
 

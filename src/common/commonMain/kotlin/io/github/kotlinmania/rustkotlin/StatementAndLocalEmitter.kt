@@ -1735,11 +1735,13 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
                 }
             }
         } else {
+            val declaredTypes = ((pat as? Pat.TypeAscription)?.ty?.let(::unwrapSynType) as? SynType.Tuple)?.elems?.toList()
             val elemTypes =
-                (preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName))
-                    .asKotlinRenderedType()
-                    ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
-                    ?.typeArgs
+                declaredTypes?.map { renderType(it, selfTypeName) }
+                    ?: (preInferredInitType ?: inferExprRenderedType(initExpr, selfTypeName))
+                        .asKotlinRenderedType()
+                        ?.takeIf { it.headPath == "Pair" || it.headPath == "Triple" }
+                        ?.typeArgs
             if (elemTypes != null) {
                 for (idx in 0 until minOf(patElems.size, elemTypes.size)) {
                     val pIdent = extractRawParamIdent(patElems[idx]) ?: continue
@@ -2568,7 +2570,8 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     val initExpr = init.expr
     val localTarget = currentExpectedParseTargetType
     LocalBindingLowering.tryLowerSpecialStorage(this, local, indent, selfTypeName, remainingStmts)?.let { return it }
-    val explicitLocalAnnotation = extractLocalTypeAnnotation(pat, selfTypeName)
+    val writtenArrayType = writtenListArrayType(pat, initExpr, selfTypeName)
+    val explicitLocalAnnotation = extractLocalTypeAnnotation(pat, selfTypeName)?.let { writtenArrayType ?: it }
     val unwrappedInitExpr = unwrapParenOrGroupExpr(initExpr)
     val unwrappedArrayInit =
         when (unwrappedInitExpr) {
@@ -2737,6 +2740,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
             rhs = "mutableListOf(" + rhs.removePrefix("listOf(")
         }
     }
+    if (writtenArrayType != null) rhs = asMutableListValue(unwrappedInitExpr, rhs)
     var forcedRangeStructType: String? = null
     if (localClosureRawName != null &&
         unwrappedInitExpr is Expr.Range &&
@@ -2796,6 +2800,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                             (crateMethod?.first?.output as? ReturnType.TypeReturn)?.ty?.let(::unwrapSynType) as? SynType.Tuple
                         outTuple
                     }
+                    ?: (unwrappedInitExpr as? Expr.Call)?.let { resolveCalleeExprReturnSynType(it.func, selfTypeName) }
             val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
             val rhsTrimmed = rhs.trim()
             val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
@@ -2885,7 +2890,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     recordArrayPointerLocal(patText, arrayPointee)
     currentArrayPartWriteBacks = currentArrayPartWriteBacks - patText
     arrayPart?.writeBack(patText)?.let { currentArrayPartWriteBacks = currentArrayPartWriteBacks + (patText to it) }
-    var typeAnnotation = rawTypeAnnotation ?: inferredTaggedOptionTarget ?: genericFactoryTarget(initExpr, localTarget)
+    var typeAnnotation = rawTypeAnnotation?.let { writtenArrayType ?: it } ?: inferredTaggedOptionTarget ?: genericFactoryTarget(initExpr, localTarget)
     if (typeAnnotation == null &&
         localNumKind != null &&
         !patText.startsWith("(") &&
@@ -3166,6 +3171,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
     currentStackMutRefLocals = currentStackMutRefLocals - patText
     currentAddressableArrayElementTypes = currentAddressableArrayElementTypes - patText
     recordLocalInferredType(patText, typeAnnotation, initExpr, rhs, selfTypeName, localNumKind, pat = pat, preInferredInitType = if (writeBuilderTarget) "StringBuilder" else inferredMapInitType ?: preBindInitType, preBindTupleElemSynTypes = preBindTupleElemSynTypes)
+    if (writtenArrayType != null) currentTypedLocals = currentTypedLocals + (patText to writtenArrayType)
     recordLocalClosureParamSynTypes(patText, initExpr)
     if (!patText.startsWith("(")) {
         val isStdVecRhs =

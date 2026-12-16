@@ -1908,6 +1908,7 @@ internal class CallLoweringContext(
                     subslicePostStmts += subsliceSpec.third
                     return@mapIndexed subsliceSpec.second
                 }
+                emitter.renderArgumentOfKnownForm(expr.func, argIdx, argExpr, indent, selfTypeName)?.let { return@mapIndexed it }
                 val knownNonPointerAstParam =
                     calleeTypedInputs?.getOrNull(argIdx)?.patType?.ty?.let { paramTy ->
                         val unwrappedParam = unwrapSynType(paramTy)
@@ -6155,7 +6156,7 @@ private object WrappingSaturatingLiteralCallRule : CalleeDispatchRule() {
         if (!isLit) return null
         val parsed =
             listOfNotNull(emitter.currentExpectedParseTargetType, emitter.currentEnclosingReturnRenderedType)
-                .mapNotNull { it.removeSuffix("?").trim().asKotlinRenderedType() }
+                .mapNotNull { emitter.expandValueAlias(it.removeSuffix("?").trim()).asKotlinRenderedType() }
                 .firstOrNull { it.simpleName == base }
                 ?: return null
         val innerKind =

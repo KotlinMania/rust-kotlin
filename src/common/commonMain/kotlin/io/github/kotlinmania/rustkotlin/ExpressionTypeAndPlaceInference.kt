@@ -374,6 +374,7 @@ internal fun KotlinJ2KEmitter.extractIndexedElementRenderedType(containerTy: Str
                         ?.removeSuffix("?")
                         ?.trim()
                         ?.takeIf { it.isNotEmpty() }
+                        ?: crateIterableElementType(nominal, selfTypeName)
                 }
     }
 
@@ -436,6 +437,7 @@ internal fun KotlinJ2KEmitter.resolveLocalDeriveDefaultStructCall(
 
 internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: String?): String? {
     if (expr is Expr.MethodCall) sliceConversionResultType(expr)?.let { return it }
+    if (expr is Expr.Binary || expr is Expr.Unary) wrappedArithmeticType(expr, selfTypeName)?.let { return it }
     val shouldMemoize =
         expr is Expr.MethodCall ||
             expr is Expr.Call ||
@@ -443,7 +445,7 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
             expr is Expr.BlockExpr ||
             expr is Expr.If ||
             expr is Expr.Unsafe
-    if (!shouldMemoize) return ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr)
+    if (!shouldMemoize) return expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
     val cacheKey =
         InferExprCacheKey(
             expr = expr,
@@ -457,7 +459,7 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
     if (inferExprRenderedTypeCache.containsKey(cacheKey)) {
         return inferExprRenderedTypeCache[cacheKey]
     }
-    val computed = ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr)
+    val computed = expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))
     inferExprRenderedTypeCache[cacheKey] = computed
     return computed
 }
@@ -1252,6 +1254,9 @@ private class ExprTypeInferenceEngine(
                 if (ownerKt == "Pair" || ownerKt == "Triple") {
                     val tupleArgs = baseTy.asKotlinRenderedType()?.typeArgs
                     tupleArgs?.getOrNull(idx)?.let { return it }
+                }
+                if (idx == 0 && ownerKt in setOf("Wrapping", "Saturating") && ownerKt !in inspector.declaredTypeNames) {
+                    baseTy.asKotlinRenderedType()?.singleTypeArg?.let { return it.trim() }
                 }
                 fun substituteUnnamedTupleFieldArgs(rawRendered: String): String {
                     val actualArgs = baseTy.asKotlinRenderedType()?.typeArgs.orEmpty()
@@ -3093,6 +3098,9 @@ private class ExprTypeInferenceEngine(
                         ?.singleArgOf("BorrowedCursor") ?: "UByte"
                 "MutableList<MaybeUninit<$elem>>"
             }
+            rawMethod == "as_ref" && expr.args.isEmpty() && isArrayOrListType(lazyRecvType) -> lazyRecvType
+            rawMethod == "as_mut" && expr.args.isEmpty() && lazyRecvType?.startsWith("MutableList<") == true -> lazyRecvType
+            rawMethod == "as_mut" && expr.args.isEmpty() && liveArrayViewType(lazyRecvType?.trim()) != null -> liveArrayViewType(lazyRecvType?.trim())
             (rawMethod == "as_ref" || rawMethod == "as_mut") && expr.args.isEmpty() -> {
                 val pointee = rawPointerPointeeType(lazyRecvType)
                 if (pointee != null) {
@@ -4856,6 +4864,13 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
         ?.sig
         ?.typedParamSynTypeAt(argIdx)
         ?: moduleFnParameterType(segs.last().cleanIdent(), argIdx)
+}
+
+/** The function of the crate that [importedPath] brings into this file as [rawName]. */
+internal fun KotlinJ2KEmitter.importedCrateFunction(rawName: String, importedPath: String): Item.Fn? {
+    val namespace = currentNamespacePrefix() ?: return null
+    val subpackage = importedPath.substringBeforeLast('.', "").takeIf { it.startsWith("$namespace.") }?.removePrefix("$namespace.") ?: return null
+    return CrateFnAstRegistry.lookupModuleFn(headerContext.crateFnAstRegistryKey, "$subpackage.$rawName")
 }
 
 /**

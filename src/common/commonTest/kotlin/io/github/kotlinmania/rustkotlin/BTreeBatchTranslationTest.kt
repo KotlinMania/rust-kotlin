@@ -8917,7 +8917,7 @@ class BTreeBatchTranslationTest {
         val cursorKt = renderSingleKotlinFile(cursorSrc, mkCtx("io.cursor")).text
         assertContains(cursorKt, "this.split().second")
         assertFalse("field1" in cursorKt, cursorKt)
-        assertContains(cursorKt, "this.getRef().len().toULong()")
+        assertContains(cursorKt, "this.getRef().size.toULong()")
         assertFalse("getRef().asRef()" in cursorKt, cursorKt)
         assertContains(cursorKt, "MaybeUninit.new(0u.toUByte(), PrimitiveLayouts.U8)")
         assertContains(cursorKt, "b.deref().size")

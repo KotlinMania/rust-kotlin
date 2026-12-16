@@ -52,6 +52,9 @@ internal object TranslationSession {
     internal var sourceLayoutFile: io.github.kotlinmania.syn.File? = null
     internal var allowStdlibDestructors: Boolean = false
 
+    /** The traits of the crate being translated that only another crate's generic type implements. */
+    internal var foreignTraits: ForeignTraitInstances = ForeignTraitInstances(emptyList())
+
     var timings = false
     var rawAbiMode = false
     var finalStructs = false

@@ -46,8 +46,14 @@ internal fun recognizeRust(source: String): RecognizedRust {
                 }
             throw IllegalArgumentException("Syn parser at ${position.line}:${position.column + 1}: $diagnostic")
         }
-    val file = RustNextAstNormalizer.foldFile(rawFile)
+    val file = normalizeCrateFile(rawFile, normalizedSource)
     return RecognizedRust(tokens, file, normalizedSource)
+}
+
+/** The file with what Kotlin cannot express as Rust writes it already written in another way. */
+private fun normalizeCrateFile(file: File, source: String): File {
+    val normalized = separateShadowedPrimitives(RustNextAstNormalizer.foldFile(file), source)
+    return TranslationSession.foreignTraits.rewrite(separateCaseOnlyNames(normalized))
 }
 
 internal fun lexTokenStreamOrNull(source: String): TokenStream? {
@@ -67,7 +73,7 @@ internal fun recognizePreLexedRustOrNull(
 ): RecognizedRust? {
     val parseStream = normalizeLetOrPatternsForSyn(tokens.clone())
     val rawFile = parse2(FileParse::parse, parseStream).getOrElse { return null }
-    val file = RustNextAstNormalizer.foldFile(rawFile)
+    val file = normalizeCrateFile(rawFile, normalizedSource)
     return RecognizedRust(tokens, file, normalizedSource)
 }
 

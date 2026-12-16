@@ -77,7 +77,7 @@ private val DEREF_FORWARDED_SLICE_METHODS: Set<String> =
         "as_mut_ptr",
     )
 
-private fun unwrapTrailingIterReceiver(expr: Expr): Expr {
+internal fun unwrapTrailingIterReceiver(expr: Expr): Expr {
     val mc = expr as? Expr.MethodCall ?: return expr
     val rawName = mc.method.toString().removePrefix("r#")
     return if (mc.args.isEmpty() && mc.turbofish == null && rawName in ITER_RECEIVER_METHODS) mc.receiver else expr
@@ -375,6 +375,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
         withExpectedTargetAndKind(recvExpectedTarget, currentExpectedNumericKind) {
             if (cleanMethod == "for_each" && expr.turbofish == null && expr.args.len() == 1) {
                 ZippedForEachLoopEmitter(this, indent, selfTypeName).tryRender(expr)?.let { return it }
+                renderZippedWriteForEach(expr, indent, selfTypeName)?.let { return it }
             }
             if ((cleanMethod == "as_ptr" || cleanMethod == "as_mut_ptr") && expr.args.isEmpty()) {
                 sourceArrayLocal(expr.receiver)?.let { (storage, _) ->
@@ -3985,6 +3986,25 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             if (rangeElem == "Int") {
                 val rTmp = "rngLen${emitter.closureLabelCounter++}"
                 return "run { val $rTmp = ${ctx.recvAtom}; ($rTmp.end - $rTmp.start).coerceAtLeast(0) }"
+            }
+        }
+        if (noTypeArgs && rawMethod == "as_mut" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("AsMut")) {
+            val type = ctx.inferredRecvTy?.trim().orEmpty()
+            if (type.startsWith("MutableList<")) return ctx.receiver
+            emitter.renderLiveArrayView(ctx.receiver, type)?.let { return it }
+        }
+        if (noTypeArgs && rawMethod == "into" && args.isEmpty()) {
+            renderArrayIntoItself(ctx.recvAtom, ctx.inferredRecvTy, ctx.methodEntryParseTarget)?.let { return it }
+        }
+        if (noTypeArgs && rawMethod == "step_by" && args.size == 1 && emitter.unwrapParenOrGroupExpr(ctx.expr.receiver) is Expr.Range) {
+            when (
+                ctx.inferredRecvTy
+                    ?.removeSuffix("?")
+                    ?.trim()
+                    ?.headKotlinTypePath()
+            ) {
+                "IntRange", "UIntRange" -> return "${ctx.recvAtom}.step(${args[0]})"
+                "LongRange", "ULongRange" -> return "${ctx.recvAtom}.step((${args[0]}).toLong())"
             }
         }
         if (noTypeArgs && rawMethod == "rev" && args.isEmpty() && !emitter.hasCrateDeclaredTrait("Iterator")) {

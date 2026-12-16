@@ -7239,6 +7239,7 @@ internal fun KotlinJ2KEmitter.computeReassignedParamShadows(
                     if (shadowKt != ktName) {
                         currentTypedLocals[ktName]?.let { currentTypedLocals = currentTypedLocals + (shadowKt to it) }
                         if (ktName in currentNullableLocals) currentNullableLocals = currentNullableLocals + shadowKt
+                        currentSourceParameterTypes = currentSourceParameterTypes + (shadowKt to arg.patType.ty)
                     }
                     val value = if (isWrittenArrayParameter(arg)) arrayParameterCopy(currentTypedLocals[ktName], ktName) else ktName
                     shadows += "${innerIndent}var $shadowKt = $value"

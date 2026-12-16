@@ -82,6 +82,15 @@ internal fun KotlinJ2KEmitter.wrappedKind(expr: Expr, selfTypeName: String?): Nu
     return wrappedKindOfType(inferExprRenderedType(value, selfTypeName))
 }
 
+/** The type of an operation on `Wrapping` integers, which is the type of its operands, or null for any other value. */
+internal fun KotlinJ2KEmitter.wrappedArithmeticType(expr: Expr, selfTypeName: String?): String? {
+    val isOperation =
+        (expr is Expr.Binary && arithmeticSign(expr.op) != null && !isAssignment(expr.op)) ||
+            (expr is Expr.Unary && expr.op !is UnOp.Deref)
+    if (!isOperation || !writesWrappingOnIntegers()) return null
+    return wrappedKind(expr, selfTypeName)?.let { "Wrapping<${numericKindToPureTypeName(it)}>" }
+}
+
 private fun isAssignment(op: BinOp): Boolean =
     when (op) {
         is BinOp.AddAssign, is BinOp.SubAssign, is BinOp.MulAssign, is BinOp.DivAssign, is BinOp.RemAssign,

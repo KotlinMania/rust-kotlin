@@ -144,3 +144,91 @@ internal fun KotlinJ2KEmitter.writtenArrayParameterShadow(arg: FnArg.Typed, rawN
     }
     return "${indent}val $local = ${arrayParameterCopy(type, parameter)}"
 }
+
+/**
+ * `*state = value` for a `state: &mut [T; N]`: every element of the array [reference] refers to gets the new value.
+ * Assigning to the Kotlin name would make the name refer to another array and leave the caller's as it was.
+ */
+internal fun KotlinJ2KEmitter.renderArrayWrite(reference: Expr, value: Expr, indent: String, selfTypeName: String?): String? {
+    val place = unwrapParenOrGroupExpr(reference) as? Expr.Path ?: return null
+    val local = extractSingleSegmentLocalKotlinName(place) ?: return null
+    if (place.path.lastCleanIdent() in activeGuardBindingSubstitutions) return null
+    val type = inferExprRenderedType(place, selfTypeName)?.trim() ?: return null
+    // Only a reference is dereferenced, so the name of an array here is always the caller's array.
+    val isArray = type in PRIMITIVE_ARRAY_TYPES || (type.startsWith("MutableList<") && sourceInitializerType(place)?.let(::declaredArray) != null)
+    if (!isArray) return null
+    val previousTarget = currentExpectedParseTargetType
+    currentExpectedParseTargetType = type
+    val rendered =
+        try {
+            renderExpr(value, "$indent    ", selfTypeName)
+        } finally {
+            currentExpectedParseTargetType = previousTarget
+        }
+    if (type in PRIMITIVE_ARRAY_TYPES) return "(${rendered.removeSuffix(".copyOf()")}).copyInto($local)"
+    return "run {\n$indent    val newValue = $rendered\n$indent    for (i in newValue.indices) $local[i] = newValue[i]\n$indent}"
+}
+
+/**
+ * The type of the local of `let mut x = array`, where Kotlin holds the array in a list: a list that can be written.
+ *
+ * A type alias of the array is spelled out, since the alias names the read-only list. Null for any other local.
+ */
+internal fun KotlinJ2KEmitter.writtenListArrayType(pattern: Pat, initializer: Expr, selfTypeName: String?): String? {
+    if (!isMutablePattern(pattern) || unwrapTransparentPat(pattern) !is Pat.Ident) return null
+    val declared =
+        (pattern as? Pat.TypeAscription)?.ty
+            ?: (unwrapParenOrGroupExpr(initializer) as? Expr.Call)?.let { resolveCalleeExprReturnSynType(it.func, selfTypeName) }
+            ?: return null
+    val array = declaredValueArray(declared) ?: return null
+    return renderType(array, selfTypeName).trim().takeIf { it.startsWith("List<") }?.let { "Mutable$it" }
+}
+
+/** [rendered], a list made by [initializer], as a list of its own that can be written. */
+internal fun KotlinJ2KEmitter.asMutableListValue(initializer: Expr, rendered: String): String =
+    when {
+        rendered.startsWith("Mutable") || rendered.startsWith("mutable") || rendered.endsWith(".toMutableList()") -> rendered
+        initializer is Expr.Repeat && (rendered.startsWith("List(") || rendered.startsWith("List<")) -> "Mutable$rendered"
+        initializer is Expr.Repeat && rendered.startsWith("run { val repeatElem") -> rendered.replaceFirst("; List", "; MutableList")
+        initializer is Expr.Array && rendered.startsWith("listOf(") -> "mutable" + rendered.replaceFirstChar { 'L' }
+        else -> "${atomicRecvExpr(initializer, rendered)}.toMutableList()"
+    }
+
+/** `array.into()` where the target is the array type itself: the array, in the form [targetType] has in Kotlin. */
+internal fun renderArrayIntoItself(rendered: String, type: String?, targetType: String?): String? {
+    val source = type?.trim() ?: return null
+    val target = targetType?.trim() ?: return null
+    val element = PrimitiveArrayTypeCatalog.elemType(target, "Float")
+    return when {
+        element != null && source == target -> rendered
+        element != null && source in setOf("List<$element>", "MutableList<$element>") -> "$rendered.to$target()"
+        source.startsWith("List<") && source == target -> rendered
+        else -> null
+    }
+}
+
+/**
+ * An argument whose form follows from the type of its parameter alone: a list given to a `&[u8; N]` that Kotlin holds in
+ * a primitive array, and the literal of a `Wrapping` integer. Null for any other argument.
+ */
+internal fun KotlinJ2KEmitter.renderArgumentOfKnownForm(callee: Expr, argIdx: Int, argument: Expr, indent: String, selfTypeName: String?): String? {
+    val parameter = resolveCalleeExprParamSynType(callee, argIdx, selfTypeName) ?: return null
+    val type = expandValueAlias(renderType(parameter, selfTypeName).trim()) ?: return null
+    val value = unwrapParenOrGroupExpr(argument)
+    if (type in PRIMITIVE_ARRAY_TYPES) {
+        if ((unwrapSynType(parameter) as? SynType.Reference)?.mutability != null) return null
+        val source = inferExprRenderedType(value, selfTypeName)?.trim() ?: return null
+        if (!source.startsWith("List<") && !source.startsWith("MutableList<")) return null
+        return renderArrayIntoItself(atomicRecvExpr(value, renderExpr(value, indent, selfTypeName)), source, type)
+    }
+    val kind = type.asKotlinRenderedType()?.singleArgOf("Wrapping")?.let(::resolveNumericKind) ?: return null
+    val literal =
+        (value as? Expr.Call)
+            ?.takeIf { (it.func as? Expr.Path)?.path?.isIdent("Wrapping") == true }
+            ?.args
+            ?.toList()
+            ?.singleOrNull() ?: return null
+    if (unwrapParenOrGroupExpr(literal) !is Expr.Lit) return null
+    registerCoreMemberImport("num.wrapping", "Wrapping")
+    return "Wrapping(${renderTypedNumericInitializer(literal, kind, indent, selfTypeName)})"
+}

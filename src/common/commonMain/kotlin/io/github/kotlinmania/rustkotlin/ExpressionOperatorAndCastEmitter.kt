@@ -1814,6 +1814,9 @@ private fun KotlinJ2KEmitter.renderAssignment(expr: Expr.Assign, indent: String,
         val right = renderExpr(expr.right, indent, selfTypeName)
         return "$borrowedPlace = $right"
     }
+    if (leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref) {
+        renderArrayWrite(leftExpr.expr, expr.right, indent, selfTypeName)?.let { return it }
+    }
     val isDerefAssign = leftExpr is Expr.Unary && leftExpr.op is UnOp.Deref
     val targetLeftExpr =
         if (isDerefAssign) {

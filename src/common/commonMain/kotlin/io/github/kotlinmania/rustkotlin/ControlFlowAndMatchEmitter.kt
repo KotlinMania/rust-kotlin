@@ -1349,7 +1349,20 @@ internal class MatchArmBindingExtractor(
                         lines += extract(restIdent, access, indent, subjectAlreadySmartCast = false, knownSubjectType = restTy)
                     },
                     onElem = { sub, access ->
-                        lines += extract(sub, access, indent, subjectAlreadySmartCast = false, knownSubjectType = elemTy)
+                        val elemLines = extract(sub, access, indent, subjectAlreadySmartCast = false, knownSubjectType = elemTy)
+                        lines += elemLines
+                        // `[first, ..] => *first = 1` writes the element, and the Kotlin name holds a copy of it.
+                        val written = (unwrapTransparent(sub) as? Pat.Ident)?.ident?.cleanIdent()
+                        val local =
+                            elemLines
+                                .singleOrNull()
+                                ?.trim()
+                                ?.takeIf { it.startsWith("var ") }
+                                ?.removePrefix("var ")
+                                ?.substringBefore(" = ")
+                        if (written != null && local != null && armBody != null && emitter.armBodyMutatesBinding(armBody, written)) {
+                            finallyWritebackLinesOut?.add("$indent$access = $local")
+                        }
                     },
                 )
                 lines
@@ -2630,14 +2643,21 @@ internal fun KotlinJ2KEmitter.isDiscriminatingOptionInnerPattern(pat: Pat): Bool
 
 internal fun KotlinJ2KEmitter.inferForLoopElementRenderedType(iter: Expr, selfTypeName: String?): String? {
     val range = unwrapParenOrGroupExpr(iter) as? Expr.Range
-    if (range == null) return inferExprRenderedType(iter, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+    if (range == null) {
+        return inferExprRenderedType(iter, selfTypeName)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+            ?: zippedElementType(iter, selfTypeName)
+    }
     val endpoints = listOfNotNull(range.start, range.end)
     return endpoints.firstNotNullOfOrNull { inferExprNumericKind(it, selfTypeName)?.let(::numericKindToPureTypeName) }
         ?: endpoints.firstNotNullOfOrNull { inferExprRenderedType(it, selfTypeName) }
         ?: "Int".takeIf { endpoints.any { ep -> (unwrapParenOrGroupExpr(ep) as? Expr.Lit)?.lit is Lit.Int } }
 }
 
+/** Whether [body] assigns to `*rawName`, the place a loop variable refers to. */
+internal fun KotlinJ2KEmitter.writesThroughReference(rawName: String, body: Block): Boolean = DerefedIdentMutationVisitor(this, rawName).check(body)
+
 internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: String, selfTypeName: String?): String {
+    renderZippedWriteLoop(expr, indent, selfTypeName)?.let { return it }
     val loopIterExpr = expr.expr
     val loopPat = unwrapTransparentPat(expr.pat)
     val singleStmt = expr.body.stmts.singleOrNull() as? Stmt.ExprStmt
