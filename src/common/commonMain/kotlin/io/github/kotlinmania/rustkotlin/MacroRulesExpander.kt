@@ -116,6 +116,8 @@ internal data class MacroMatchEnv(
     val repetitions: MutableList<MacroMatchEnv> = mutableListOf(),
     val repetitionGroups: MutableList<RepetitionGroup> = mutableListOf(),
     val matchedKeywordSpans: MutableMap<String, Span> = linkedMapOf(),
+    /** The names of those [singles] that the macro takes as an `expr`. */
+    val expressions: MutableSet<String> = linkedSetOf(),
 )
 
 /**
@@ -1903,6 +1905,7 @@ private class MacroFragmentTokenCursor(
                 val stopPats = collectLeadingStopPats(pats, patIdx + 1, trailingStopPats)
                 val spanLen = consumeFragmentLength(pat.fragSpec, inIdx, stopPats) ?: return null
                 env.singles[pat.name] = trees.subList(inIdx, inIdx + spanLen)
+                if (pat.fragSpec == "expr") env.expressions += pat.name
                 matchSequence(pats, patIdx + 1, inIdx + spanLen, env, trailingStopPats)
             }
             is MacroPat.Repetition -> {
@@ -1999,7 +2002,7 @@ private class MacroFragmentTokenCursor(
         if (startIdx >= size) return null
         return when (fragSpec) {
             "ident" -> if (trees[startIdx] is TokenTree.Ident) 1 else null
-            "tt" -> 1
+            "tt" -> lengthOfToken(startIdx)
             "lifetime" -> if (punctCharAt(startIdx) == '\'' && trees.getOrNull(startIdx + 1) is TokenTree.Ident) 2 else null
             "literal" ->
                 when {
@@ -2013,6 +2016,17 @@ private class MacroFragmentTokenCursor(
             "item" -> consumeSingleItemLength(startIdx)
             else -> consumeDelimitedOrExprFragmentLength(fragSpec, startIdx, stopPats)
         }
+    }
+
+    /** One token tree as rustc reads it: an operator is one token however many signs it has, and a lifetime is one too. */
+    private fun lengthOfToken(startIdx: Int): Int {
+        if (punctCharAt(startIdx) == '\'' && trees.getOrNull(startIdx + 1) is TokenTree.Ident) return 2
+        var signs = ""
+        while (signs.length < 3 && punctCharAt(startIdx + signs.length) != null) {
+            signs += punctCharAt(startIdx + signs.length)
+            if (punctSpacingAt(startIdx + signs.length - 1) != Spacing.Joint) break
+        }
+        return (signs.length downTo 2).firstOrNull { signs.take(it) in OPERATORS_OF_SEVERAL_SIGNS } ?: 1
     }
 
     private fun consumeDelimitedOrExprFragmentLength(
@@ -2320,6 +2334,34 @@ private class MacroFragmentTokenCursor(
     }
 }
 
+private val OPERATORS_OF_SEVERAL_SIGNS =
+    setOf(
+        "<<=",
+        ">>=",
+        "...",
+        "..=",
+        "&&",
+        "||",
+        "<<",
+        ">>",
+        "+=",
+        "-=",
+        "*=",
+        "/=",
+        "%=",
+        "^=",
+        "&=",
+        "|=",
+        "==",
+        "!=",
+        ">=",
+        "<=",
+        "..",
+        "::",
+        "->",
+        "=>",
+    )
+
 /**
  * [RustTokenCursor] subclass performing `macro_rules!` template metavar collection,
  * RFC 3086 `${ignore(...)}` / `${index(...)}` / `${len(...)}` / `${count(...)}` evaluation,
@@ -2329,10 +2371,13 @@ private class MacroTemplateTokenCursor(
     trees: List<TokenTree>,
     private val definingCrate: String? = null,
 ) : RustTokenCursor(trees) {
+    /** The body for what [env] holds, where [before] and [after] are beside it: those of a repetition are its neighbours'. */
     fun substituteWithEnv(
         env: MacroMatchEnv,
         repIndexStack: List<Int> = emptyList(),
         repLenStack: List<Int> = emptyList(),
+        before: List<TokenTree> = emptyList(),
+        after: List<TokenTree> = emptyList(),
     ): TokenStream {
         val out = mutableListOf<TokenTree>()
         var i = 0
@@ -2362,7 +2407,8 @@ private class MacroTemplateTokenCursor(
                         if (isClosureExpr && groupAt(i + 2, Delimiter.Parenthesis) != null) {
                             out += TokenTree.Group(Group(Delimiter.Parenthesis, TokenStream.fromTokenTrees(replacement)))
                         } else {
-                            out.addAll(replacement)
+                            val isExpression = varName in env.expressions
+                            out.addAll(if (isExpression) macroArgumentInPlace(replacement, before + out, templateAfter(i + 2, env).ifEmpty { after }) else replacement)
                         }
                         i += 2
                         continue
@@ -2418,6 +2464,8 @@ private class MacroTemplateTokenCursor(
                                 mergedEnv,
                                 repIndexStack = repIndexStack + repIdx,
                                 repLenStack = nextLenStack,
+                                before = before + out,
+                                after = if (repIdx < targetIterations.lastIndex) sepTokens else templateAfter(i + adv, env).ifEmpty { after },
                             )
                         out.addAll(innerSub.toList())
                     }
@@ -2442,6 +2490,10 @@ private class MacroTemplateTokenCursor(
         }
         return TokenStream.fromTokenTrees(out)
     }
+
+    /** The body from [idx] on, where a metavariable that comes first is what the macro was given for it. */
+    private fun templateAfter(idx: Int, env: MacroMatchEnv): List<TokenTree> =
+        (if (punctCharAt(idx) == '$') identAt(idx + 1)?.let { env.singles[it] } else null) ?: trees.drop(idx)
 
     fun collectTemplateMetavars(includeRepetitions: Boolean): Set<String> {
         val vars = linkedSetOf<String>()
@@ -2580,6 +2632,7 @@ private class MacroTemplateTokenCursor(
                 repetitions = childEnv.repetitions,
                 repetitionGroups = mergedGroups,
                 matchedKeywordSpans = mergedKeywords,
+                expressions = (env.expressions + childEnv.expressions).toMutableSet(),
             )
         }
     }
