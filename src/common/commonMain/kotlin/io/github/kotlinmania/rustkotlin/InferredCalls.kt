@@ -79,17 +79,11 @@ internal class InferredCalls(
     private var types: TypeInference? = null
     private val callees = mutableListOf<Expr>()
 
+    /** Whether what is folded is a `const _: () = assert!(…)`, which rustc computes for the memory of the target. */
+    private var isChecked = false
+
     /** The places around the expression that is folded that are written to or lent to be written to. */
     private val writtenPlaces = mutableListOf<Expr>()
-
-    private fun writtenPlace(e: Expr): Expr? =
-        when (e) {
-            is Expr.Reference -> e.expr.takeIf { e.mutability != null }
-            is Expr.MethodCall -> e.receiver.takeIf { writesSlice(e.method.cleanIdent()) }
-            is Expr.Assign -> e.left
-            is Expr.Binary -> e.left.takeIf { e.op.assigns() }
-            else -> null
-        }
 
     override fun foldFile(file: File): File {
         val items = withArrayFunctions(file.items)
@@ -118,7 +112,11 @@ internal class InferredCalls(
 
     override fun foldImplItemFn(item: ImplItem.Fn): ImplItem.Fn = within(item.sig, item.block) { super.foldImplItemFn(item) }
 
-    override fun foldItemConst(item: Item.Const): Item.Const = withinValue(item.ty, item.expr) { super.foldItemConst(item) }
+    override fun foldItemConst(item: Item.Const): Item.Const {
+        val outer = isChecked
+        isChecked = (item.ty as? SynType.Tuple)?.elems?.isEmpty() == true
+        return withinValue(item.ty, item.expr) { super.foldItemConst(item) }.also { isChecked = outer }
+    }
 
     override fun foldItemStatic(item: Item.Static): Item.Static = withinValue(item.ty, item.expr) { super.foldItemStatic(item) }
 
@@ -128,7 +126,7 @@ internal class InferredCalls(
             place = at.declaring(block)
             action().also { place = at }
         }
-        return if (crate.leavesOut(at, block.toTokenStream()) || WrittenTupleLoop.isIn(block) || crate.index.hasSlices) with(crate.typesIn(at, sig, block), inside) else inside()
+        return if (crate.leavesOut(at.declaring(block), block.toTokenStream()) || WrittenTupleLoop.isIn(block) || holdsOpenRange(sig, block) || crate.index.hasSlices) with(crate.typesIn(at, sig, block), inside) else inside()
     }
 
     private fun <T> withinValue(type: SynType, value: Expr, action: () -> T): T =
@@ -150,10 +148,21 @@ internal class InferredCalls(
         val init = local.init?.takeIf { it.diverge == null }?.expr ?: return folded
         val ascription = folded.pat as? Pat.TypeAscription
         if (ascription != null) {
-            val type = types.typeOf(init)?.let { listed(ascription.ty, it, types) } ?: return folded
+            val known = types.typeOf(init) ?: return folded
+            if (ascription.ty.leavesOutArguments() && (known as? RustType.Named)?.item != null) {
+                val whole = crate.written(known, place.module, types)
+                return if (whole != null) {
+                    folded.copy(pat = ascription.copy(ty = whole))
+                } else if (ascription.pat is Pat.Wild) {
+                    folded.copy(pat = ascription.pat)
+                } else {
+                    folded
+                }
+            }
+            val type = listed(ascription.ty, known, types) ?: return folded
             return folded.copy(pat = ascription.copy(ty = parseRustTypeOrNull(type) ?: return folded))
         }
-        if ((local.pat as? Pat.Ident)?.subpat != null || local.pat !is Pat.Ident || !crate.needsType(init)) return folded
+        if ((local.pat as? Pat.Ident)?.subpat != null || local.pat !is Pat.Ident || !(crate.needsType(init) || isOpenRange(init))) return folded
         val type = types.typeOf(init) as? RustType.Named ?: return folded
         val written = crate.written(type, place.module, types) ?: return folded
         val ascribed = "fn f() { let ${folded.pat.toTokenStream()}: ${written.toTokenStream()}; }"
@@ -205,17 +214,46 @@ internal class InferredCalls(
     private fun withInferred(e: Expr, folded: Expr): Expr {
         val own = types!!.instantiations[e]
         return when (folded) {
-            is Expr.Path -> path(e, folded, own, types!!.ownerInstantiations[e])
+            is Expr.Path -> integerFrom(e) ?: path(e, folded, own, types!!.ownerInstantiations[e])
             is Expr.Struct -> own?.let { folded.copy(path = withPhantoms(folded.path, it) ?: withArguments(named(folded.path), it) ?: return folded) } ?: folded
             is Expr.MethodCall -> {
                 val call = withClosures(e, (e as Expr.MethodCall).args.toList(), withTypedLiterals(e, folded).args)
                 val typed = folded.copy(args = call)
                 arrayCall(e, typed) ?: conversion(e, typed) ?: collected(e, typed) ?: withTurbofish(withShapes(e, typed), own)
             }
-            is Expr.Call -> defaultArray(e, folded) ?: withShapes(e as Expr.Call, folded.copy(args = withClosures(e.func, e.args.toList(), folded.args)))
+            is Expr.Call ->
+                defaultArray(e, folded)
+                    ?: measured(e as Expr.Call, folded)
+                    ?: collecting(e as Expr.Call, folded)
+                    ?: withShapes(e as Expr.Call, folded.copy(args = withClosures(e.func, e.args.toList(), folded.args)))
             is Expr.ForLoop -> writtenTuples(e as Expr.ForLoop, folded) ?: folded
+            is Expr.Index -> fromStart(e as Expr.Index, folded)
             else -> folded
         }
+    }
+
+    /** An index by `start..` for an index by a `RangeFrom` that is held in a value: to Kotlin that is an object, and no index. */
+    private fun fromStart(e: Expr.Index, folded: Expr.Index): Expr.Index {
+        if (unwrapExprParens(e.index) is Expr.Range || (types!!.typeOf(e.index) as? RustType.Named)?.name != "RangeFrom") return folded
+        val copied = (folded.index as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "clone" }?.receiver
+        return folded.copy(index = parseRustExpr("${(copied ?: folded.index).toTokenStream()}.start.."))
+    }
+
+    /** `|value: u32| u64::from(value)` for a `From::<u32>::from` that makes an integer: Kotlin has no trait to find the implementation by. */
+    private fun integerFrom(e: Expr): Expr? {
+        if ((e as? Expr.Path)?.path?.cleanIdentStrings() != listOf("From", "from")) return null
+        val function = types!!.typeOf(e) as? RustType.Named ?: return null
+        val (given, made) = listOf(function.arguments.first(), function.arguments.last()).map { (types!!.known(it) as? RustType.Named)?.name?.takeIf { name -> name in RustType.INTEGERS } }
+        if (made == null) return null
+        return parseRustExpr(
+            if (given == null) {
+                "$made::from"
+            } else if (given == made) {
+                "|value: $given| value"
+            } else {
+                "|value: $given| $made::from(value)"
+            },
+        )
     }
 
     /** [path], a struct's, with its arguments where Kotlin cannot find one of them: `Elem::<M, RR> { limbs, encoding: PhantomData }`. */
@@ -268,6 +306,44 @@ internal class InferredCalls(
         if (e.method.cleanIdent() != "collect" || !e.args.isEmpty()) return null
         val made = (types!!.typeOf(e) as? RustType.Named)?.takeIf { it.isParameter } ?: return null
         return callOf(parseRustExpr("${made.name}::from_iter"), listOf(folded.receiver))
+    }
+
+    /** `PublicKeyComponents::<Vec<u8>>::from(key, |items| items.collect::<Vec<u8>>())` for a function that collects into what its caller says. */
+    private fun collecting(e: Expr.Call, folded: Expr.Call): Expr? {
+        val called = types!!.unwrapParen(e.func)
+        val made = types!!.collected[called]?.map { crate.written(it, place.module, types!!) ?: return null } ?: return null
+        val function = types!!.unwrapParen(folded.func) as? Expr.Path ?: return null
+        val owner = types!!.ownerInstantiations[called]?.let(::typesOf) ?: return null
+        val path = function.copy(path = function.path.withArgumentsAt(function.path.segments.size - 2, owner, areWritten = true))
+        return callOf(path, folded.args.toList() + made.map { parseRustExpr("|items| items.collect::<${it.toTokenStream()}>()") })
+    }
+
+    /**
+     * `size_of::<u32>()` for `size_of::<Wrapping<u32>>()`, whose value is an object to Kotlin. In what rustc checks, the size of
+     * a `usize` or a reference is the target's: elsewhere in the crate a `usize` is the 32 bits that Kotlin counts with.
+     */
+    private fun measured(e: Expr.Call, folded: Expr.Call): Expr? {
+        val function = types!!.unwrapParen(e.func) as? Expr.Path ?: return null
+        val type = types!!.measured[function] ?: return null
+        val written =
+            function.path.segments
+                .last()
+                ?.arguments
+                ?.firstAngleTypeArg() ?: return null
+        val isSizedReference =
+            written is SynType.Reference && written.elem !is SynType.Slice && written.elem !is SynType.TraitObject &&
+                !written.elem.toTokenStream().hasAnyIdent(setOf("str"))
+        val isPointer = written is SynType.Ptr || isSizedReference
+        val integer = types!!.integerInMemory(type)
+        if (isChecked && (isPointer || integer == "usize" || integer == "isize")) return parseRustExpr("${TranslationSession.cfgTargetProfile.pointerWidth / 8}usize")
+        val held = types!!.heldInteger(type).takeUnless { isPointer } ?: return null
+        val asked = parseRustExpr("f::<$held>") as Expr.Path
+        val path = folded.func as? Expr.Path ?: return null
+        val arguments =
+            asked.path.segments
+                .last()
+                ?.arguments
+        return folded.copy(func = path.copy(path = path.path.withArgumentsAt(path.path.segments.size - 1, arguments, areWritten = true)))
     }
 
     /** The literals given to [folded], a method of a `dyn Trait`, with their types: `output.write_byte(0u8)`. */
@@ -413,7 +489,7 @@ internal class InferredCalls(
             return folded.copy(path = own?.let { withArguments(withOwner, it) } ?: withOwner)
         }
         if (own == null) return folded
-        if (crate.isUntold(folded.path.lastCleanIdent())) {
+        if (crate.isUntold(folded.path.lastCleanIdent(), place)) {
             typesOf(own)?.let { return folded.copy(path = folded.path.withArgumentsAt(folded.path.segments.size - 1, it)) }
         }
         val isConstructor =
@@ -501,11 +577,24 @@ internal class InferredCalls(
     }
 }
 
+/** Whether this leaves an argument to be found: `Elem<_>`. */
+private fun SynType.leavesOutArguments(): Boolean =
+    (
+        (this as? SynType.Path)
+            ?.path
+            ?.segments
+            ?.last()
+            ?.arguments as? PathArguments.AngleBracketed
+    )?.args
+        ?.toList()
+        .orEmpty()
+        .any { (it as? GenericArgument.TypeArg)?.type is SynType.Infer }
+
 private fun Path.bare(): Path = Path(leadingColon, segments.copy({ it.copy(arguments = PathArguments.None) }, { it }))
 
-private fun Path.withArgumentsAt(index: Int, arguments: PathArguments?): Path {
+private fun Path.withArgumentsAt(index: Int, arguments: PathArguments?, areWritten: Boolean = false): Path {
     val segment: PathSegment = segments.toList()[index]
-    if (arguments == null || segment.arguments !is PathArguments.None) return this
+    if (arguments == null || (!areWritten && segment.arguments !is PathArguments.None)) return this
     return Path(leadingColon, segments.copy({ if (it === segment) it.copy(arguments = arguments) else it }, { it }))
 }
 
@@ -578,3 +667,26 @@ internal fun TokenStream.hasAnyIdent(names: Set<String>): Boolean =
             else -> false
         }
     }
+
+/** Whether [e] is `start..`. */
+private fun isOpenRange(e: Expr): Boolean = (unwrapExprParens(e) as? Expr.Range)?.let { it.start != null && it.end == null } == true
+
+/** Whether a function may hold a `start..` in a value: one that it is given, or a local. */
+private fun holdsOpenRange(sig: Signature, block: Block): Boolean =
+    sig.inputs.toList().any {
+        (it as? FnArg.Typed)
+            ?.patType
+            ?.ty
+            ?.toTokenStream()
+            ?.hasAnyIdent(setOf("RangeFrom")) == true
+    } || block.toTokenStream().hasOpenRange()
+
+private fun TokenStream.hasOpenRange(): Boolean {
+    val trees = clone().toList()
+    return trees.indices.any { at ->
+        val tree = trees[at]
+        (tree is TokenTree.Group && tree.value.stream().hasOpenRange()) || "..;".indices.all { trees.getOrNull(at + it)?.isPunct("..;"[it]) == true }
+    }
+}
+
+private fun TokenTree.isPunct(char: Char): Boolean = this is TokenTree.Punct && value.asChar() == char

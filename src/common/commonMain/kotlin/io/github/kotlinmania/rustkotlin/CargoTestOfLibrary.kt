@@ -10,7 +10,7 @@ import io.github.kotlinmania.syn.File
  * An integration test written as a module of the [library] that it tests, for all that is known of the library's code to be
  * known in the test: `ring::aead` is `crate::aead` there. A path from the test's own root goes there from the module that it
  * stands in. Cargo compiles the test with `cfg(test)` and the library without, so that predicate is true wherever the test has it,
- * and `#[test]`, which leaves a function out where that is false, is written by the path that names the attribute itself.
+ * and so is `debug_assertions`, as `cargo test` makes a debug build; `#[test]`, which leaves a function out where that is false, is written by the path that names the attribute itself.
  */
 internal class CargoTestOfLibrary(
     private val library: String,
@@ -63,17 +63,8 @@ internal class CargoTestOfLibrary(
         val attribute = trees.identAt(0)?.takeIf { at == 1 && trees.size == 2 }
         if (!isMacro && attribute !in setOf("cfg", "cfg_attr")) return null
         val end = inside.indices.firstOrNull { attribute == "cfg_attr" && inside.punctAt(it) == ',' } ?: inside.size
-        return testOn(inside.take(end)) + inside.drop(end)
+        return inside.take(end).withTrue(TEST_FLAGS) + inside.drop(end)
     }
-
-    private fun testOn(predicate: List<TokenTree>): List<TokenTree> =
-        predicate.flatMapIndexed { at, tree ->
-            when {
-                tree is TokenTree.Group -> listOf(tree.holding(testOn(tree.value.stream().toList())))
-                predicate.identAt(at) == "test" -> listOf(RustTokenCursor.identTree("all", tree.span()), RustTokenCursor.groupTree(Delimiter.Parenthesis))
-                else -> listOf(tree)
-            }
-        }
 
     private fun List<TokenTree>.identAt(at: Int): String? = (getOrNull(at) as? TokenTree.Ident)?.value?.cleanIdent()
 
@@ -82,4 +73,8 @@ internal class CargoTestOfLibrary(
     private fun List<TokenTree>.isPathSeparator(at: Int): Boolean = punctAt(at) == ':' && punctAt(at + 1) == ':'
 
     private fun TokenTree.Group.holding(trees: List<TokenTree>): TokenTree = RustTokenCursor.groupTree(value.delimiter(), trees, value.span())
+
+    private companion object {
+        val TEST_FLAGS = setOf("test", DEBUG_ASSERTIONS)
+    }
 }

@@ -22,6 +22,7 @@ internal fun renderRustFormatStringToKotlin(
     positionalExprs: List<String>,
     namedExprs: List<FormatNamedArg> = emptyList(),
     identFallbackTransform: (String) -> String = ::rustIdentToKotlin,
+    withSpec: (selector: String, spec: String) -> String? = { _, _ -> null },
 ): String {
     val parser = FormatParser(rawFormatContent)
     val pieces = mutableListOf<FormatTemplatePiece>()
@@ -45,8 +46,14 @@ internal fun renderRustFormatStringToKotlin(
             }
             is FormatToken.Capture -> {
                 val selector = token.capture.substringBefore(':').trim()
+                val spec = token.capture.substringAfter(':', "").trim()
+                val written = withSpec(selector.ifEmpty { nextAutoIndex.toString() }, spec)
                 val resolvedExpr =
                     when {
+                        written != null -> {
+                            if (selector.isEmpty()) nextAutoIndex++
+                            written
+                        }
                         selector.isEmpty() -> {
                             val idx = nextAutoIndex++
                             positionalExprs.getOrNull(idx) ?: "arg$idx"
@@ -209,10 +216,12 @@ internal fun renderRustFormatAsKotlinTemplate(
     positionalExprs: List<String>,
     namedExprs: Map<String, String> = emptyMap(),
     identFallbackTransform: (String) -> String = ::rustIdentToKotlin,
+    withSpec: (selector: String, spec: String) -> String? = { _, _ -> null },
 ): String =
     renderRustFormatStringToKotlin(
         rawFormatContent = rawFormatContent,
         positionalExprs = positionalExprs,
         namedExprs = namedExprs.map { (k, v) -> FormatNamedArg(k, v) },
         identFallbackTransform = identFallbackTransform,
+        withSpec = withSpec,
     )

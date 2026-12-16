@@ -1,10 +1,12 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.FnArg
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Member
 import io.github.kotlinmania.syn.Pat
+import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
 import io.github.kotlinmania.syn.span
@@ -46,6 +48,47 @@ internal fun KotlinJ2KEmitter.copyReadValue(
         isWritten && place is Expr.Unary && type.startsWith("List<") && isArrayPlace(place) -> "$atom.toMutableList()"
         isClonedCopyType(type) -> "$atom.clone()"
         else -> rendered
+    }
+}
+
+/**
+ * [rendered], what `let x = source` binds, as a value of its own. The name that [source] gives can be written as well:
+ * `let before = block; block[0] = 1;`. It is where it is bound with `mut` and the [remaining] statements still use it.
+ */
+internal fun KotlinJ2KEmitter.copyBoundValue(
+    source: Expr,
+    rendered: String,
+    isWritten: Boolean,
+    remaining: List<Stmt>,
+    selfTypeName: String?,
+): String {
+    val given = namesGiven(source)
+    val isShared =
+        isWritten ||
+            given.any { name ->
+                val raw = name.path.singleSegment()?.cleanIdent()
+                raw != null && scopeBuilder.isWrittenLocal(raw) == true && isRawIdentReferencedInStmts(raw, remaining)
+            }
+    if (given.isEmpty() || unwrapParenOrGroupExpr(source) is Expr.Path) return copyReadValue(source, rendered, isShared, selfTypeName)
+    val type = given.firstOrNull { readsValue(it, selfTypeName) }?.let { inferExprRenderedType(it, selfTypeName)?.trim() }
+    return when {
+        !isShared || type == null -> rendered
+        type in PRIMITIVE_ARRAY_TYPES -> "($rendered).copyOf()"
+        isClonedCopyType(type) -> "($rendered).clone()"
+        else -> rendered
+    }
+}
+
+/** The names that [source] gives the value of: of a block its last, and of an `if` or a `match` those of its branches. */
+private fun KotlinJ2KEmitter.namesGiven(source: Expr): List<Expr.Path> {
+    fun last(block: Block): List<Expr.Path> =
+        (block.stmts.toList().lastOrNull() as? Stmt.ExprStmt)?.takeIf { it.semiToken == null }?.let { namesGiven(it.expr) }.orEmpty()
+    return when (val place = unwrapParenOrGroupExpr(source)) {
+        is Expr.Path -> listOf(place).filter { it.qself == null }
+        is Expr.BlockExpr -> last(place.block)
+        is Expr.If -> last(place.thenBranch) + place.elseBranch?.let { namesGiven(it.expr) }.orEmpty()
+        is Expr.Match -> place.arms.flatMap { namesGiven(it.body) }
+        else -> emptyList()
     }
 }
 
@@ -107,19 +150,33 @@ private fun KotlinJ2KEmitter.holdsWritableValue(struct: Item.Struct, depth: Int)
             )
     }
 
-/** The copy of a field a derived `clone()` makes: an array of its own, not the one the original holds. */
-internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String): String {
+/**
+ * The copy of a field a derived `clone()` makes: an array, a vector or a struct of its own, not the one the original
+ * holds. [declared] is the type of the field in Rust.
+ */
+internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String, declared: SynType?): String {
     val type = expandValueAlias(renderedType)?.trim().orEmpty()
     // In a class that a function declares, a bare name is the function's own variable before it is the field.
-    if (!name.startsWith("this.") && scopeBuilder.resolveLocalKotlinName(name) != null) return cloneFieldText("this.$name", renderedType)
+    if (!name.startsWith("this.") && scopeBuilder.resolveLocalKotlinName(name) != null) return cloneFieldText("this.$name", renderedType, declared)
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"
         // An iterator has no copy. What is left of it is read, and the original and the copy both go through that.
         type.startsWith("Iterator<") && !hasCrateDeclaredTrait("Iterator") -> "$name.asSequence().toList().also { $name = it.iterator() }.iterator()"
+        isClonedOnItsOwn(type, declared) -> if (type.endsWith("?")) "$name?.clone()" else "$name.clone()"
         else -> name
     }
 }
+
+/** Whether a value of this type has a `clone()` that the clone of what holds it needs, for the two to be apart. */
+private fun KotlinJ2KEmitter.isClonedOnItsOwn(type: String, declared: SynType?): Boolean {
+    if (headerContext.rawAbiMode || headerContext.finalClasses || declared == null || unwrapSynType(declared) is SynType.Reference) return false
+    val head = type.removeSuffix("?").asKotlinRenderedType()?.simpleName
+    if (head in OWNED_BUFFERS && head !in inspector.declaredTypeNames) return true
+    return expressionTypes?.hasOwnClone(declared) == true
+}
+
+private val OWNED_BUFFERS = setOf("Vec", "RustAllocString")
 
 /**
  * The derived `clone()` of an enum whose variants hold arrays: the copy has arrays of its own. Null for an enum that
@@ -132,7 +189,7 @@ internal fun KotlinJ2KEmitter.enumCloneText(item: Item.Enum, typeName: String, i
             val fields = variant.fields.toList()
             val names =
                 fields.mapIndexed { at, field -> field.ident?.let { rustFieldIdentToKotlin(it.toString()) } ?: tupleFieldPropertyName(at, fields.size) }
-            val copies = fields.zip(names).map { (field, name) -> cloneFieldText("this.$name", renderType(field.ty, typeName)) }
+            val copies = fields.zip(names).map { (field, name) -> cloneFieldText("this.$name", renderType(field.ty, typeName), field.ty) }
             val variantName = rustTypeIdentToKotlin(variant.ident.toString())
             variantName to copies.takeIf { it != names.map { name -> "this.$name" } }
         }
@@ -186,6 +243,7 @@ internal fun KotlinJ2KEmitter.renderArrayWrite(reference: Expr, value: Expr, ind
     val local = extractSingleSegmentLocalKotlinName(place) ?: return null
     if (place.path.lastCleanIdent() in activeGuardBindingSubstitutions) return null
     val type = inferExprRenderedType(place, selfTypeName)?.trim() ?: return null
+    if (isOwnedBuffer(type)) return "$local.cloneFrom(${renderExpr(value, indent, selfTypeName)})"
     // Only a reference is dereferenced, so the name of an array here is always the caller's array.
     val isArray = type in PRIMITIVE_ARRAY_TYPES || (type.startsWith("MutableList<") && sourceInitializerType(place)?.let(::declaredArray) != null)
     if (!isArray) return null
@@ -199,6 +257,21 @@ internal fun KotlinJ2KEmitter.renderArrayWrite(reference: Expr, value: Expr, ind
         }
     if (type in PRIMITIVE_ARRAY_TYPES) return "(${rendered.removeSuffix(".copyOf()")}).copyInto($local)"
     return "run {\n$indent    val newValue = $rendered\n$indent    for (i in newValue.indices) $local[i] = newValue[i]\n$indent}"
+}
+
+/** Whether [type] is a vector or a string of the library, which is written anew in its place. */
+private fun KotlinJ2KEmitter.isOwnedBuffer(type: String): Boolean =
+    type
+        .asKotlinRenderedType()
+        ?.takeIf { !it.isNullable }
+        ?.simpleName
+        ?.let { it in OWNED_BUFFERS && it !in inspector.declaredTypeNames } == true
+
+/** Whether [target] is `*name` for a vector or a string that `name` borrows: the caller's is written, and `name` stays. */
+internal fun KotlinJ2KEmitter.writesBorrowedBuffer(target: Expr): Boolean {
+    val place = (unwrapParenOrGroupExpr(target) as? Expr.Unary)?.takeIf { it.op is UnOp.Deref } ?: return false
+    val local = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(place.expr)) ?: return false
+    return currentTypedLocals[local]?.trim()?.let(::isOwnedBuffer) == true
 }
 
 /**

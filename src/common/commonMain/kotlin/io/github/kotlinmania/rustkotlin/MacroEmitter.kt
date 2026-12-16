@@ -162,10 +162,12 @@ internal fun KotlinJ2KEmitter.renderMacroInvocationAsStmtOrExpr(
             selfTypeName = selfTypeName,
         )
     ctx.tryRenderOwnedStringWrite()?.let { return it }
-    ctx.tryRenderDeclarativeMacroRules()?.let { return it }
+    ctx.tryRenderDeclarativeMacroRules()?.let { return ctx.withExpectedPanicText(it) }
     val rule = BUILTIN_MACRO_CALL_RULES_BY_NAME[macroName]
     return if (rule != null) rule.render(ctx) else ctx.renderUserOrCrateMacroCall()
 }
+
+private val WHITESPACE = Regex("\\s+")
 
 private class MacroInvocationContext(
     val emitter: KotlinJ2KEmitter,
@@ -178,13 +180,33 @@ private class MacroInvocationContext(
     fun splitArgs(): List<List<TokenTree>> =
         RustTokenCursor.splitMacroArguments(tokens)
 
+    /** [check], which an assertion without a message of its own is, with what Rust says where it fails, if a test of the crate looks for it. */
+    fun withExpectedPanicText(check: String): String {
+        if (macroName !in setOf("assert", "debug_assert") || !check.startsWith("check(") || !check.endsWith(")")) return check
+        val condition = splitArgs().singleOrNull { it.isNotEmpty() } ?: return check
+        val written =
+            condition
+                .first()
+                .span()
+                .join(condition.last().span())
+                ?.sourceText() ?: return check
+        val message = "assertion failed: ${written.replace(WHITESPACE, " ")}"
+        if (TranslationSession.crateInference.expectedPanics.none { it in message }) return check
+        return "$check { ${renderKotlinDoubleQuotedString(message)} }"
+    }
+
     private val arguments: List<Expr> by lazy(LazyThreadSafetyMode.NONE) { emitter.expressionTypes?.argumentsOf(mac).orEmpty() }
+
+    /** The type of the elements of `vec![a, b]` and of `vec![x; n]`, as the place that the vector is used in tells it. */
+    val inferredElement: String?
+        get() = arguments.firstOrNull()?.let { emitter.inferredRenderedType(it, selfTypeName) }
 
     /** The expression that [trees] are, as the one whose type is known where the macro is given it. */
     fun parse(trees: List<TokenTree>): Expr? {
         val stream = TokenStream.fromTokenTrees(trees)
-        val source = stream.toString()
-        return arguments.firstOrNull { it.toTokenStream().toString() == source } ?: parse2(ExprParse::parse, stream).getOrNull()
+        // A token written by the parser and the one in the source can have other spaces around them.
+        val source = stream.toString().filterNot(Char::isWhitespace)
+        return arguments.firstOrNull { argument -> argument.toTokenStream().toString().filterNot(Char::isWhitespace) == source } ?: parse2(ExprParse::parse, stream).getOrNull()
     }
 
     fun renderTreesAsExpr(trees: List<TokenTree>): String =
@@ -247,6 +269,7 @@ private class MacroInvocationContext(
         if (rawFormatBody != null) {
             val positional = mutableListOf<String>()
             val named = linkedMapOf<String, String>()
+            val values = mutableMapOf<String, List<TokenTree>>()
             for (i in 1 until parts.size) {
                 val argTrees = parts[i]
                 val argCursor = RustTokenCursor(argTrees)
@@ -255,8 +278,11 @@ private class MacroInvocationContext(
                     val renderedVal = renderTreesAsExpr(argTrees.drop(2))
                     named[key] = renderedVal
                     positional += renderedVal
+                    values[key] = argTrees.drop(2)
+                    values[(i - 1).toString()] = argTrees.drop(2)
                 } else {
                     positional += renderTreesAsExpr(argTrees)
+                    values[(i - 1).toString()] = argTrees
                 }
             }
             return renderRustFormatAsKotlinTemplate(
@@ -264,6 +290,15 @@ private class MacroInvocationContext(
                 positionalExprs = positional,
                 namedExprs = named,
                 identFallbackTransform = { raw -> emitter.scopeBuilder.resolveLocalKotlinName(raw) ?: rustIdentToKotlin(raw) },
+                withSpec = { selector, spec ->
+                    IntegerFormat.of(spec)?.let { format ->
+                        (values[selector]?.let(::parse) ?: parseRustExpr(selector).takeIf { selector.toIntOrNull() == null })?.let { value ->
+                            emitter.inferExprRenderedType(value, selfTypeName)?.let { type ->
+                                format.textOf(emitter.atomicRecvExpr(value, emitter.renderExpr(value, indent, selfTypeName)), type)
+                            }
+                        }
+                    }
+                },
             )
         }
         return parts.joinToString(" + ", transform = ::renderTreesAsExpr)
@@ -441,7 +476,7 @@ private object VecMacroRule : BuiltinMacroCallRule("vec") {
                     outerListTarget.removePrefix("MutableList<").dropLast(1).trim()
                 outerListTarget != null && outerListTarget.startsWith("List<") && outerListTarget.endsWith(">") ->
                     outerListTarget.removePrefix("List<").dropLast(1).trim()
-                else -> null
+                else -> ctx.inferredElement
             }
         val repeatStreams = repeatedParts(ctx.tokens)
         if (repeatStreams != null) {
@@ -1551,12 +1586,13 @@ internal open class RustLiteralKotlinEmitter(
     }
 
     open fun emitByteStrLiteral(lit: Lit.ByteStr): String {
-        val text =
-            lit.value
-                .value()
-                .map { it.toInt().toChar() }
-                .joinToString("")
-        val encoded = "${renderKotlinDoubleQuotedString(text)}.encodeToByteArray()"
+        val bytes = lit.value.value()
+        val encoded =
+            if (bytes.any { it > Byte.MAX_VALUE.toUByte() }) {
+                "byteArrayOf(${bytes.joinToString(", ") { it.toByte().toString() }})"
+            } else {
+                "${renderKotlinDoubleQuotedString(bytes.joinToString("") { it.toInt().toChar().toString() })}.encodeToByteArray()"
+            }
         val expectedTarget =
             emitter.currentExpectedParseTargetType
                 ?: if (emitter.callArgumentNestingDepth == 0) emitter.currentEnclosingReturnRenderedType else null

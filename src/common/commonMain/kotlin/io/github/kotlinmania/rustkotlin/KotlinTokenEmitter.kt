@@ -574,6 +574,7 @@ internal open class KotlinDeclarationEmitter(
         initializerExpr: String,
         multilineBatchIndent: Boolean = false,
         useComputedGetter: Boolean = false,
+        isLazy: Boolean = false,
     ): KotlinDeclarationEmitter =
         apply {
             emitLeadingPreformatted(leadingHeader)
@@ -599,6 +600,12 @@ internal open class KotlinDeclarationEmitter(
                         raw("get() = $initializerExpr")
                     }
                 }
+            } else if (isLazy) {
+                raw("by lazy {")
+                newline()
+                indented { raw(if (multilineBatchIndent) KotlinTokenIndenter(initializerExpr, indentUnit).rewrite().removePrefix(indentUnit) else initializerExpr) }
+                newline()
+                raw("}")
             } else {
                 operator("=")
                 if (multilineBatchIndent && '\n' in initializerExpr) {

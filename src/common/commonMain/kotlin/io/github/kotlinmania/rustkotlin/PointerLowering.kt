@@ -521,6 +521,22 @@ internal fun KotlinJ2KEmitter.resolveEscapingUnsafeCellSpecForInnerSyn(
 internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForStruct(ownerKt: String): Map<String, EscapingUnsafeCellSpec> {
     val cleanOwner = ownerKt.headKotlinTypePath().substringAfterLast('.')
     val structDecl = sameFileLayoutIndex().structsByKtName[cleanOwner]?.singleOrNull() ?: return emptyMap()
+    return escapingUnsafeCellFieldsOf(structDecl, sameFileLayoutItems(), cleanOwner)
+}
+
+/** The cell fields of the struct that [literal] makes, which any file of the crate may declare. */
+internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForLiteral(literal: Expr.Struct): Map<String, EscapingUnsafeCellSpec> {
+    if (literal.fields.toList().none { unwrapUnsafeCellNewCallExpr(it.expr, this) != null }) return emptyMap()
+    val owner = expressionTypes?.itemOf(literal) ?: return emptyMap()
+    val struct = owner.item as? Item.Struct ?: return emptyMap()
+    return escapingUnsafeCellFieldsOf(struct, expressionTypes!!.implementationsOf(owner), rustTypeIdentToKotlin(struct.ident.cleanIdent()))
+}
+
+private fun KotlinJ2KEmitter.escapingUnsafeCellFieldsOf(
+    structDecl: Item.Struct,
+    users: List<Item>,
+    cleanOwner: String,
+): Map<String, EscapingUnsafeCellSpec> {
     val isTransparent = StructLayoutComputer.parseStructRepr(structDecl.attrs).isTransparent
     if (isOpaqueFfiHandleStruct(structDecl)) {
         return emptyMap()
@@ -565,7 +581,7 @@ internal fun KotlinJ2KEmitter.escapingUnsafeCellFieldsForStruct(ownerKt: String)
                     super.visitExprMethodCall(e)
                 }
             }
-        sameFileLayoutItems().forEach(getScanner::visitItem)
+        users.forEach(getScanner::visitItem)
         if (!isBox && !dotGetFound) continue
         resolveEscapingUnsafeCellSpecForInnerSyn(innerSyn, cleanOwner, isBoxWrapped = isBox)?.let { spec ->
             out[fieldName] = spec

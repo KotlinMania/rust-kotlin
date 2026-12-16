@@ -5,10 +5,12 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.ForeignItem
+import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
+import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Stmt
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -30,19 +32,26 @@ internal class ExpandedCrate(
     private val added: Set<String> = emptySet(),
 ) {
     private val files = hashMapOf<CfgTargetProfile, List<CrateFile>>()
+    private val parsed = hashMapOf<String, File?>()
 
-    fun files(profile: CfgTargetProfile): List<CrateFile> =
-        files.getOrPut(profile) {
-            val disabled = collectCfgDisabledChildModuleRelPrefixes(sources.toMap(), profile, skipCfgTest = "test" !in profile.enabledCfgFlags)
-            val compiled = sources.filterNot { (path, _) -> path !in added && isRelPathUnderDisabledModulePrefix(path, disabled) }
-            val macros = compiled.map { it.second }.filter { "macro_rules" in it || "macro " in it }
-            val definitions = collectCrateMacroDefinitions(macros, compiled.map { it.second }.filter { "macro_export" in it })
-            compiled.mapNotNull { (path, text) ->
-                val file = recognizeRustOrNull(text)?.file?.let { expandMacroRulesOnly(it, definitions).file } ?: return@mapNotNull null
-                val segments = path.removeSuffix(".rs").split('/')
-                CrateFile(if (segments.last() in MODULE_ROOTS) segments.dropLast(1) else segments, file.copy(items = compiledItems(file.items)))
-            }
+    /** Whether the crate is translated for tests that Cargo compiles on their own, which are beside its files. */
+    val isOfIntegrationTest: Boolean get() = added.isNotEmpty()
+
+    fun files(profile: CfgTargetProfile): List<CrateFile> = files.getOrPut(profile) { compile(profile) }
+
+    /** What [files] gives for a [profile] that is asked for once. */
+    fun compile(profile: CfgTargetProfile): List<CrateFile> {
+        val disabled = collectCfgDisabledChildModuleRelPrefixes(sources.toMap(), profile, skipCfgTest = "test" !in profile.enabledCfgFlags)
+        val compiled = sources.filterNot { (path, _) -> path !in added && isRelPathUnderDisabledModulePrefix(path, disabled) }
+        val macros = compiled.map { it.second }.filter { "macro_rules" in it || "macro " in it }
+        val definitions = collectCrateMacroDefinitions(macros, compiled.map { it.second }.filter { "macro_export" in it })
+        return compiled.mapNotNull { (path, text) ->
+            val source = parsed.getOrPut(path) { recognizeRustOrNull(text)?.file } ?: return@mapNotNull null
+            val file = expandMacroRulesOnly(source, definitions).file
+            val segments = path.removeSuffix(".rs").split('/')
+            CrateFile(if (segments.last() in MODULE_ROOTS) segments.dropLast(1) else segments, file.copy(items = compiledItems(file.items)))
         }
+    }
 
     /** The [items] that the profile compiles, and within each inline module the same. */
     private fun compiledItems(items: List<Item>): List<Item> =
@@ -51,7 +60,8 @@ internal class ExpandedCrate(
             item.copy(content = inline.copy(items = compiledItems(inline.items)))
         }
 
-    private companion object {
+    companion object {
+        /** The files that are named for what they are and not for their module. */
         val MODULE_ROOTS = setOf("lib", "main", "mod")
     }
 }
@@ -84,6 +94,12 @@ internal class CrateShape(
             .ty
 }
 
+/** The implementation that a method call means, and which of those that the type has of the same trait it is. */
+internal class ChosenMethod(
+    val impl: CrateImpl,
+    val index: Int,
+)
+
 /** The function [name] of [impl]. */
 internal class ImplementedFunction(
     val impl: CrateImpl,
@@ -114,6 +130,22 @@ internal class CrateIndex(
     /** The traits that the crate implements on the types of other crates. */
     val foreignImpls = mutableListOf<CrateImpl>()
 
+    /** The methods of traits that are implemented for every type that has some other trait, `impl<T: Sealed> Random for T`. */
+    val blanketMethods: Map<String, List<CrateImpl>> by lazy(LazyThreadSafetyMode.NONE) {
+        val blanket =
+            impls.filter { impl ->
+                val self = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path?.singleSegment()?.cleanIdent()
+                impl.item.traitPath != null && self in impl.item.generics.parameterNames()
+            }
+        blanket
+            .flatMap { impl ->
+                impl.item
+                    .fns()
+                    .filter { it.sig.hasSelfReceiver() }
+                    .map { it.sig.cleanFnName() to impl }
+            }.groupBy({ it.first }, { it.second })
+    }
+
     init {
         for (file in files) add(file.module, file.file.items)
         val own = impls.toList()
@@ -122,10 +154,20 @@ internal class CrateIndex(
         impls.clear()
         impls += own
         for (impl in all) {
-            val type = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path?.cleanIdentStrings() ?: continue
-            val item = resolve(type, impl.module)
+            val type = unwrapSynType(impl.item.selfType) as? SynType.Path ?: continue
+            val item = resolve(type.path.cleanIdentStrings(), impl.module)?.let(::behindAliases)
             if (item != null) implsOf.getOrPut(item.path) { mutableListOf() } += impl else foreignImpls += impl
         }
+    }
+
+    /** The type that [item] names, where it is a `type` with another name for one. */
+    private fun behindAliases(item: CrateItem): CrateItem {
+        var at = item
+        repeat(MAX_ALIASES) {
+            val named = (at.item as? Item.ItemType)?.ty?.let(::unwrapSynType) as? SynType.Path ?: return at
+            at = resolve(named.path.cleanIdentStrings(), at.module) ?: return at
+        }
+        return at
     }
 
     /** The module whose file [module] is written in: itself, or the one that it is a `mod name { … }` of. */
@@ -320,6 +362,7 @@ internal class CrateIndex(
 
     private companion object {
         const val MAX_CONSTANTS = 16
+        const val MAX_ALIASES = 8
     }
 
     private val typeNames: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
@@ -331,12 +374,79 @@ internal class CrateIndex(
 
     fun implsOf(type: CrateItem): List<CrateImpl> = implsOf[type.path].orEmpty()
 
+    private val conversions = hashMapOf<List<String>, Map<Int, Pair<SynType, List<String>>>>()
+
+    /**
+     * The parameters of [type] that its functions only ask to be turned into one type, as `impl<A: AsRef<[u8]>> Aad<A>` does,
+     * with that type and the module that names it: these functions have an `Aad<List<UByte>>` in Kotlin, whatever `A` is.
+     */
+    fun convertedArguments(type: CrateItem): Map<Int, Pair<SynType, List<String>>> =
+        conversions.getOrPut(type.path) {
+            implsOf(type)
+                .flatMap { impl ->
+                    val arguments =
+                        (impl.item.selfType as? SynType.Path)
+                            ?.path
+                            ?.segments
+                            ?.last()
+                            ?.arguments as? PathArguments.AngleBracketed
+                    arguments
+                        ?.args
+                        ?.toList()
+                        .orEmpty()
+                        .filter { it !is GenericArgument.LifetimeArg }
+                        .mapIndexedNotNull { at, argument ->
+                            val name = ((argument as? GenericArgument.TypeArg)?.type as? SynType.Path)?.path?.singleSegment()?.cleanIdent()
+                            name?.let(impl.item.generics::conversionOf)?.let { at to (it to impl.module) }
+                        }
+                }.toMap()
+        }
+
     /** Whether the crate gives [type] a method [name], of its own or of a trait. */
     fun hasMethod(type: CrateItem, name: String): Boolean = implsOf(type).any { impl -> impl.item.fns().any { it.sig.cleanFnName() == name } }
 
     /** Whether [type] has a method [name] of its own, which Rust prefers to one of a trait. */
     fun hasOwnMethod(type: CrateItem, name: String): Boolean =
         implsOf(type).any { impl -> impl.item.traitPath == null && impl.item.fns().any { it.sig.cleanFnName() == name && it.sig.hasSelfReceiver() } }
+
+    /**
+     * Whether [type], as [module] names it, has a `clone()` in Kotlin: a struct of the crate has one where it is `Clone`,
+     * and an enum where a variant holds what has to be copied.
+     */
+    fun hasOwnClone(type: SynType, module: List<String>): Boolean {
+        val path = (unwrapSynType(type) as? SynType.Path)?.takeIf { it.qself == null }?.path ?: return false
+        val found =
+            resolve(path.cleanIdentStrings(), module)
+                ?: return path.lastCleanIdent() == "Option" && path.lastAngleTypeArgs().singleOrNull()?.let { hasOwnClone(it, module) } == true
+        return when (val item = found.item) {
+            is Item.ItemType -> hasOwnClone(item.ty, found.module)
+            is Item.Struct -> hasDeriveTrait(item.attrs, "Clone") || implementsClone(found)
+            is Item.Enum ->
+                implementsClone(found) ||
+                    (
+                        hasDeriveTrait(item.attrs, "Clone") &&
+                            item.generics.typeParamIdentNames().isEmpty() &&
+                            item.variants.toList().any { variant -> variant.fields.toList().any { isCopiedByClone(it.ty, found.module) } }
+                    )
+            else -> false
+        }
+    }
+
+    private fun implementsClone(type: CrateItem): Boolean =
+        implsOf(type).any {
+            it.item.traitPath
+                ?.path
+                ?.lastCleanIdent() == "Clone"
+        }
+
+    private fun isCopiedByClone(type: SynType, module: List<String>): Boolean {
+        val held = unwrapSynType(type)
+        if (held is SynType.Array) return true
+        val path = (held as? SynType.Path)?.takeIf { it.qself == null }?.path ?: return false
+        val found = resolve(path.cleanIdentStrings(), module) ?: return path.lastCleanIdent() in setOf("Vec", "String") || hasOwnClone(type, module)
+        val alias = found.item as? Item.ItemType ?: return hasOwnClone(type, module)
+        return isCopiedByClone(alias.ty, found.module)
+    }
 
     /** The types of the crate that are a slice to their users, as `impl Deref for BoxedLimbs { type Target = [Limb]; … }` says. */
     private val slices: Set<List<String>> by lazy(LazyThreadSafetyMode.NONE) {

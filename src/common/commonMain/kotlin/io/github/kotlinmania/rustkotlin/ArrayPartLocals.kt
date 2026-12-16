@@ -1,96 +1,112 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Expr
-import io.github.kotlinmania.syn.Path
 import io.github.kotlinmania.syn.RangeLimits
-import io.github.kotlinmania.syn.Stmt
-import io.github.kotlinmania.syn.gen.Visit
+import io.github.kotlinmania.syn.token.And
+import io.github.kotlinmania.syn.token.Mut
 
 /**
- * `let part = &mut array[range];`, for an array the library has no live view of: the local is a list of those elements,
- * and [writeBack] stores them in the array again. It is null where the local takes the name of the array itself, which
- * nothing can read after that.
+ * `let part = &mut array[range];`, for an array the library has no live view of: [value] is a list over those elements
+ * of the array itself.
  */
 internal class ArrayPart(
     val value: String,
     val type: String,
-    private val array: String,
-    private val start: String?,
-    private val isArrayHidden: Boolean,
-) {
-    fun writeBack(local: String): String? {
-        if (isArrayHidden) return null
-        val index = if (start == null || start == "0") "partIdx" else "($start) + partIdx"
-        return "for (partIdx in $local.indices) $array[$index] = $local[partIdx]"
-    }
-}
+)
 
 internal fun KotlinJ2KEmitter.mutableArrayPart(
     initializer: Expr,
-    localRaw: String?,
     indent: String,
     selfTypeName: String?,
 ): ArrayPart? {
-    if (headerContext.rawAbiMode || localRaw == null) return null
     val borrow = (unwrapParenOrGroupExpr(initializer) as? Expr.Reference)?.takeIf { it.mutability != null } ?: return null
-    val place = unwrapParenOrGroupExpr(borrow.expr) as? Expr.Index ?: return null
-    val range = unwrapParenOrGroupExpr(place.index) as? Expr.Range ?: return null
-    val source = unwrapParenOrGroupExpr(place.expr)
-    if (source !is Expr.Path && source !is Expr.Field) return null
-    val arrayType = inferExprRenderedType(source, selfTypeName)?.trim() ?: return null
-    if (arrayType !in PRIMITIVE_ARRAY_TYPES || liveArrayViewType(arrayType) != null) return null
-    val array = renderExpr(source, indent, selfTypeName)
-    val start = range.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-    val end = range.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
-    val endExclusive =
-        when {
-            end == null -> "$array.size"
-            range.limits is RangeLimits.Closed -> "($end) + 1"
-            else -> end
-        }
-    return ArrayPart(
-        value = "$array.asList().subList(${start ?: "0"}, $endExclusive).toMutableList()",
-        type = "MutableList<${PrimitiveArrayTypeCatalog.elemType(arrayType, "Float")}>",
-        array = array,
-        start = start,
-        isArrayHidden = (source as? Expr.Path)?.path?.singleSegment()?.cleanIdent() == localRaw,
-    )
-}
-
-/** What stores the array parts that [stmt] can write in their arrays again. */
-internal fun KotlinJ2KEmitter.arrayPartWriteBacks(stmt: Stmt): List<String> {
-    if (currentArrayPartWriteBacks.isEmpty()) return emptyList()
-    val named = linkedSetOf<String>()
-    object : Visit() {
-        override fun visitPath(p: Path) {
-            p
-                .singleSegment()
-                ?.cleanIdent()
-                ?.let(scopeBuilder::resolveLocalKotlinName)
-                ?.let(named::add)
-            super.visitPath(p)
-        }
-    }.visitStmt(stmt)
-    return named.mapNotNull(currentArrayPartWriteBacks::get)
+    val part = arrayRange(borrow.expr, indent, selfTypeName) ?: return null
+    if (part.type !in PRIMITIVE_ARRAY_TYPES || liveArrayViewType(part.type) != null) return null
+    return ArrayPart(part.ownView(indent), "MutableList<${PrimitiveArrayTypeCatalog.elemType(part.type, "Float")}>")
 }
 
 /**
- * The lines of a statement that is followed by [writeBacks]. A value the statement returns or ends the block with is
- * computed first, since computing it may write the parts.
+ * `array[range]` where [array] is an array of primitives or a `Vec`, as the place it is in Rust: the elements from [start]
+ * up to [end] of the array itself, where Kotlin's `sliceArray` would give a copy of them.
  */
-internal fun linesWithWriteBacks(
-    rendered: String,
-    writeBacks: List<String>,
-    isBlockValue: Boolean,
-    indent: String,
-): List<String> {
-    val after = writeBacks.map { "$indent$it" }
-    val statement = rendered.trimStart()
-    return when {
-        after.isEmpty() || rendered.isBlank() -> listOf(rendered)
-        statement.startsWith("return ") ->
-            listOf("${indent}val partsValue = ${statement.removePrefix("return ")}") + after + "${indent}return partsValue"
-        isBlockValue -> listOf("${indent}val partsValue = $statement") + after + "${indent}partsValue"
-        else -> listOf(rendered) + after
-    }
+internal class ArrayRange(
+    val base: Expr,
+    val array: String,
+    val type: String,
+    val start: String,
+    val end: String,
+) {
+    fun ownView(indent: String): String = "${renderOwnArrayView(array, type, indent)}.subList($start, $end)"
 }
+
+internal fun KotlinJ2KEmitter.arrayRange(
+    expr: Expr,
+    indent: String,
+    selfTypeName: String?,
+): ArrayRange? {
+    if (headerContext.rawAbiMode) return null
+    val place = unwrapParenOrGroupExpr(expr) as? Expr.Index ?: return null
+    val range = unwrapParenOrGroupExpr(place.index) as? Expr.Range ?: return null
+    val source = unwrapParenOrGroupExpr(place.expr)
+    if (!source.canBeReadAgain()) return null
+    val type = expandValueAlias(inferExprRenderedType(source, selfTypeName))?.trim() ?: return null
+    val isVec = type.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
+    if (type !in PRIMITIVE_ARRAY_TYPES && !isVec) return null
+    val array = renderExpr(source, indent, selfTypeName)
+    val end = range.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+    return ArrayRange(
+        base = source,
+        array = array,
+        type = type,
+        start = range.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) } ?: "0",
+        end =
+            when {
+                end == null -> if (isVec) "$array.len()" else "$array.size"
+                range.limits is RangeLimits.Closed -> "($end) + 1"
+                else -> end
+            },
+    )
+}
+
+/** Whether naming this place twice means the same place both times and does nothing else. */
+private fun Expr.canBeReadAgain(): Boolean =
+    when (this) {
+        is Expr.Path -> true
+        is Expr.Field -> base.canBeReadAgain()
+        is Expr.Paren -> expr.canBeReadAgain()
+        is Expr.Index -> expr.canBeReadAgain() && (index is Expr.Path || index is Expr.Lit)
+        else -> false
+    }
+
+/** `array[range]` whose elements are written to: a list over the elements of the array or the `Vec` itself. */
+internal fun KotlinJ2KEmitter.renderWrittenPart(
+    expr: Expr,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    val part = unwrapParenOrGroupExpr(expr) as? Expr.Index ?: return null
+    if (unwrapParenOrGroupExpr(part.index) !is Expr.Range) return null
+    val borrow = Expr.Reference(emptyList(), And.default(), Mut.default(), part)
+    mutableArrayPart(borrow, indent, selfTypeName)?.let { return it.value }
+    val type = expandValueAlias(inferExprRenderedType(part.expr, selfTypeName))?.trim() ?: return null
+    val isVec = type.asKotlinRenderedType()?.simpleName == "Vec" && "Vec" !in inspector.declaredTypeNames
+    return if (isVec || liveArrayViewType(type) != null) renderExpr(borrow, indent, selfTypeName) else null
+}
+
+/** `array[range].fill(x)`: Kotlin's own function for a range of an array. */
+internal fun KotlinJ2KEmitter.renderRangedArrayMethod(
+    call: Expr.MethodCall,
+    indent: String,
+    selfTypeName: String?,
+): String? {
+    if (call.method.cleanIdent() !in RANGED_ARRAY_METHODS) return null
+    val part = arrayRange(call.receiver, indent, selfTypeName)?.takeIf { it.type in PRIMITIVE_ARRAY_TYPES } ?: return null
+    val onWhole = renderExpr(call.copy(receiver = part.base), indent, selfTypeName).trim()
+    val range = (unwrapParenOrGroupExpr(call.receiver) as Expr.Index).index.let(::unwrapParenOrGroupExpr) as Expr.Range
+    if (range.start == null && range.end == null) return onWhole
+    if (!onWhole.endsWith(")")) return null
+    val opened = onWhole.removeSuffix(")")
+    return "$opened${if (opened.endsWith("(")) "" else ", "}${part.start}, ${part.end})"
+}
+
+private val RANGED_ARRAY_METHODS = setOf("fill", "reverse", "sort", "sort_unstable")

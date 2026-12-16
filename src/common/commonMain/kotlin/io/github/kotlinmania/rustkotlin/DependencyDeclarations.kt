@@ -20,7 +20,7 @@ internal fun dependencyDeclarations(crate: String, functions: List<DependencyFun
     val declared =
         functions
             .groupBy { Triple(it.owner, it.name, it.isOfCompanion) }
-            .mapNotNull { (_, overloads) -> overloads.singleOrNull() }
+            .flatMap { (_, overloads) -> overloads.filter { overloads.size == 1 || it.isOfCompanion } }
             .filter { it.name !in KOTLIN_ONLY }
             .groupBy { it.owner }
     val structs = declared.map { (owner, of) -> "pub struct $owner${of.first().ownerTypeParameters.bracketed()};" }

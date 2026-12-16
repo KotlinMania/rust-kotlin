@@ -74,7 +74,9 @@ private fun KotlinJ2KEmitter.renderZippedWrites(
     val iterators = mutableListOf<String>()
     val references =
         sequences.mapIndexed { position, sequence ->
-            val rendered = renderExpr(sequence.source, indent, selfTypeName)
+            val rendered =
+                (if (sequence in written) renderWrittenPart(sequence.source, indent, selfTypeName) else null)
+                    ?: renderExpr(sequence.source, indent, selfTypeName)
             val isName = (sequence.source as? Expr.Path)?.let { it.qself == null && it.path.segments.len() == 1 } == true
             when {
                 !isArrayOrListType(types[position]) -> {

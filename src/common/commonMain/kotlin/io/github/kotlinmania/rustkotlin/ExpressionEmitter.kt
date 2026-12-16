@@ -165,6 +165,9 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
         (targetTy ?: effectiveContainerTy)?.let { extractIndexedElementRenderedType(it, selfTypeName) }
             ?: elems?.let { inferTaggedOptionSiblingElementType(it, selfTypeName) }
             ?: elems?.let { inferUnifiedResultSiblingElementType(it, selfTypeName) }
+            ?: (expectedRenderedType(containerExpr) ?: inferredRenderedType(containerExpr, selfTypeName))
+                ?.let { extractIndexedElementRenderedType(it, selfTypeName) }
+                ?.takeIf { it.startsWith("List<") && it != "List<*>" }
     val elemKind = targetTy?.let(::primitiveArrayElementNumericKind) ?: elemParseTarget?.let(this::resolveNumericKind)
     val prevParseTarget = currentExpectedParseTargetType
     currentExpectedParseTargetType = elemParseTarget
@@ -206,6 +209,8 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
                     ) {
                         val atom = if (isAtomicPostfixReceiver(elem, rendered)) rendered else "($rendered)"
                         "$atom.toMutableList()"
+                    } else if (elemParseTarget?.startsWith("List<") == true) {
+                        coerceExprViaDerefIfNeeded(elem, rendered, elemParseTarget, selfTypeName)
                     } else {
                         rendered
                     }
@@ -264,13 +269,65 @@ private fun KotlinJ2KEmitter.renderArrayOrRepeatExpr(
     }
 }
 
+/** [base], of which a part is taken: where that is an array literal, what is expected of the part tells nothing of its form. */
+private fun KotlinJ2KEmitter.renderIndexedBase(base: Expr, indent: String, selfTypeName: String?): String {
+    val literal = unwrapParenOrGroupExpr(base)
+    if (literal !is Expr.Array && literal !is Expr.Repeat) return renderExpr(base, indent, selfTypeName)
+    val target = currentExpectedParseTargetType
+    currentExpectedParseTargetType = null
+    return try {
+        renderExpr(base, indent, selfTypeName)
+    } finally {
+        currentExpectedParseTargetType = target
+    }
+}
+
+/** `UnsafeCell::new(value)` for a field whose cell gives its address away, or null where [expr] is something else. */
+private fun KotlinJ2KEmitter.renderAddressableCell(expr: Expr, cell: EscapingUnsafeCellSpec, indent: String, selfTypeName: String?): String? {
+    val (value, _) = unwrapUnsafeCellNewCallExpr(expr, this) ?: return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.AddressableLocal")
+    if ("PrimitiveLayouts." in cell.layoutExpr) CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.mem.PrimitiveLayouts")
+    val target = currentExpectedParseTargetType
+    currentExpectedParseTargetType = cell.innerRenderedType
+    val held =
+        try {
+            renderTypedNumericInitializer(value, resolveNumericKind(cell.innerRenderedType), indent, selfTypeName)
+        } finally {
+            currentExpectedParseTargetType = target
+        }
+    return "AddressableLocal<${cell.innerRenderedType}>($held, ${cell.layoutExpr})"
+}
+
+/**
+ * A `Vec` that is lent as a `T: AsMut<[u8]> + Extend<&u8>`: the two interfaces over it, since the library's `Vec` gives itself
+ * and no list to write to. Null for anything else, which has the interfaces if it is taken at all.
+ */
+private fun KotlinJ2KEmitter.renderGrowingVec(expr: Expr, indent: String, selfTypeName: String?): String? {
+    val lent = (unwrapParenOrGroupExpr(expr) as? Expr.Reference)?.expr ?: expr
+    val elem = inferredVecElement(lent, selfTypeName) ?: return null
+    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.convert.AsMut")
+    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.iter.traits.collect.Extend")
+    val iterators = "$coreNs.iter.traits"
+    val members =
+        listOf(
+            "override fun asMut(): MutableList<$elem> = ${renderVecView("grownVec", elem)}",
+            "override fun <IntoIter, I : $iterators.collect.IntoIterator<$elem, IntoIter>> extend(iter: I) where IntoIter : $iterators.iterator.Iterator<IntoIter, $elem> " +
+                "{ val items = iter.intoIter(); while (true) grownVec.push(items.next() ?: break) }",
+        )
+    return "run { val grownVec = ${renderExprForm(lent, indent, selfTypeName)}; object : AsMut<MutableList<$elem>>, Extend<$elem> { ${members.joinToString("; ")} } }"
+}
+
 private val NON_SEALED_VARIANT_OWNER_BUILTINS: Set<String> =
     setOf("UByte", "UShort", "UInt", "ULong", "Byte", "Short", "Int", "Long", "Float", "Double", "Char", "Boolean", "String", "Unit")
 
 internal fun KotlinJ2KEmitter.renderExpr(expr: Expr, indent: String, selfTypeName: String?): String {
-    val copied = currentCopiedRead?.takeIf { it.source === expr } ?: return renderExprForm(expr, indent, selfTypeName)
-    currentCopiedRead = null
-    return copyReadValue(expr, renderExprForm(expr, indent, selfTypeName), copied.isWritten, selfTypeName)
+    if (expressionTypes?.isLentToGrow(expr) == true) renderGrowingVec(expr, indent, selfTypeName)?.let { return it }
+    val copied = currentCopiedRead?.takeIf { it.source === expr }
+    if (copied != null) currentCopiedRead = null
+    val rendered = withUsizeFloor(expr, renderExprForm(expr, indent, selfTypeName), selfTypeName)
+    return if (copied == null) rendered else copyReadValue(expr, rendered, copied.isWritten, selfTypeName)
 }
 
 /** [expr], of the type that rustc infers for it where neither the literal nor its place in the text says one. */
@@ -385,10 +442,11 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
             }
         }
         is Expr.Await -> renderExpr(expr.base, indent, selfTypeName)
-        is Expr.Cast -> renderExprCast(expr, indent, selfTypeName)
-        is Expr.Call -> renderExprCall(expr, indent, selfTypeName)
+        is Expr.Cast -> renderWidestUsize(expr) ?: renderExprCast(expr, indent, selfTypeName)
+        is Expr.Call -> renderWidestUsize(expr) ?: renderExprCall(expr, indent, selfTypeName)
         is Expr.MethodCall -> renderExprMethodCall(expr, indent, selfTypeName)
         is Expr.Field -> {
+            if (currentHeldArrays.isNotEmpty()) currentHeldArrays[keyOf(expr)]?.let { return it }
             val savedKind = currentExpectedNumericKind
             currentExpectedNumericKind = null
             val base =
@@ -453,7 +511,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
             val savedKind = currentExpectedNumericKind
             currentExpectedNumericKind = null
             try {
-                val rawBase = renderExpr(expr.expr, indent, selfTypeName)
+                val rawBase = renderIndexedBase(expr.expr, indent, selfTypeName)
                 val rawBaseTy = (currentTypedLocals[rawBase] ?: inferExprRenderedType(expr.expr, selfTypeName))?.removeSuffix("?")?.trim()
                 val rawBaseParsed = rawBaseTy?.asKotlinRenderedType()
                 val asRefInnerBaseTy =
@@ -663,6 +721,9 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         "${atomicRecvExpr(elems[idx], renderedElem)}.asConstPtr()"
                     } else if (isArrayGivenAsSlice(elems[idx], selfTypeName) && !renderedElem.endsWith("()")) {
                         "$renderedElem.asList()"
+                    } else if (elemTarget in synthesizedSamFnPtrByName && inferExprRenderedType(elems[idx], selfTypeName) != elemTarget) {
+                        // Kotlin makes a function the interface that is asked for only where it is an argument itself.
+                        "$elemTarget($renderedElem)"
                     } else {
                         renderedElem
                     }
@@ -851,7 +912,7 @@ private fun KotlinJ2KEmitter.renderExprForm(expr: Expr, indent: String, selfType
                         NumericKind.I64, NumericKind.I128 -> "0L"
                         else -> "0"
                     }
-                val openRange = expectedRenderedType(expr).takeIf { end == null }?.headKotlinTypePath()?.takeIf { it.simpleKotlinTypeName() == "RangeFrom" }
+                val openRange = (expectedRenderedType(expr) ?: currentExpectedParseTargetType).takeIf { end == null }?.headKotlinTypePath()?.takeIf { it.simpleKotlinTypeName() == "RangeFrom" }
                 when {
                     start != null && end != null -> "$start$op$end"
                     start != null && openRange != null -> "$openRange($start)"
@@ -1262,6 +1323,13 @@ private fun KotlinJ2KEmitter.constArgumentsOf(path: Path, ctorBase: String, inde
     return names.zip(values).map { (name, value) -> "$name = ${renderExpr(value.expr, indent, selfTypeName)}" }
 }
 
+/** The list that [value] becomes in a field of the type parameter [parameter] of [literal], which its functions only convert to a slice. */
+private fun KotlinJ2KEmitter.convertedFieldType(literal: Expr.Struct, parameter: String, value: Expr): String? {
+    if (parameter in activeTypeParamNames) return null
+    val generics = (expressionTypes?.itemOf(literal)?.item as? Item.Struct)?.generics ?: return null
+    return if (parameter in generics.kotlinTypeParamNames()) expectedRenderedType(value)?.takeIf { it.startsWith("List<") } else null
+}
+
 internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String, selfTypeName: String?): String {
     val pathSegs = expr.path.segments
     val allSegStrings = pathSegs.toList().map { it.ident.toString() }
@@ -1371,16 +1439,21 @@ internal fun KotlinJ2KEmitter.renderExprStruct(expr: Expr.Struct, indent: String
                     ?: return@run emptyMap()
             structTps.zip(candidateExpected.typeArgs.map { it.trim() }).toMap()
         }
+    val cellFields = escapingUnsafeCellFieldsForLiteral(expr)
     val fieldArgs =
         activeFields.mapNotNull { (fieldName, fv) ->
+            cellFields[fieldName]?.let { cell ->
+                renderAddressableCell(fv.expr, cell, indent, selfTypeName)?.let { return@mapNotNull "$fieldName = $it" }
+            }
             val fieldSynTy = inspector.structFieldSynTypesByType[ctorBase]?.get(fieldName)
             val rawRenderedFieldTy =
                 fieldSynTy?.let { renderType(it, selfTypeName) }
                     ?: scopedAbiKeysForRenderedType(ctorPath).firstNotNullOfOrNull { headerContext.crateStructFieldTypes["$it.$fieldName"] }
                     ?: headerContext.crateStructFieldTypes["$ctorBase.$fieldName"]
+                    ?: expectedRenderedType(fv.expr)
             val renderedFieldTy =
                 rawRenderedFieldTy?.let { ty ->
-                    expectedStructTypeArgs[ty.trim()] ?: ty
+                    expectedStructTypeArgs[ty.trim()] ?: convertedFieldType(expr, ty.trim(), fv.expr) ?: ty
                 }
             structFieldArray(expr, fv.member, selfTypeName)?.let { recordSliceConversion(fv.expr, it) }
             val prevFieldParseTarget = currentExpectedParseTargetType

@@ -975,10 +975,10 @@ class SingleFileTranslationTest {
         assertContains(result.text, "val handle: Handle = transmuteWithLayouts<RawBits, Handle>(raw")
         assertContains(result.text, "return transmuteWithLayouts<RawBits, Handle>(raw")
         val tailReturnCount = Regex("""transmuteWithLayouts<RawBits, Handle>\(""").findAll(result.text).count()
-        assertEquals(3, tailReturnCount, "Expected typed local, return, and tail return to resolve Handle:\n${result.text}")
+        assertEquals(4, tailReturnCount, "Expected typed local, return, tail return, and closure return to resolve Handle:\n${result.text}")
         assertContains(
             result.text,
-            "transmuteWithLayouts<Any?, Handle>(r, NativeHandleTypeLayout<Any?>(), Handle.typeLayout())",
+            "transmuteWithLayouts<RawBits, Handle>(r, RawBits.TYPE_LAYOUT, Handle.typeLayout())",
         )
     }
 
@@ -1119,7 +1119,7 @@ class SingleFileTranslationTest {
         assertContains(result.text, "error(\"boom\")")
         assertFalse(result.text.contains("repeatElem4"), "Direct diverging repeat must not allocate a repeatElem temp:\n${result.text}")
         assertContains(result.text, "IntArray(4) { 0 }")
-        assertContains(result.text, "return Pair(IntArray(4) { 0 }, List(3) { Vec.new() })")
+        assertContains(result.text, "return Pair(IntArray(4) { 0 }, List(3) { Vec.new<Int>(PrimitiveLayouts.I32) })")
     }
 
     @Test fun optionEagerUnwrapOrAndMapOrEvaluateFallbackBeforeBranchingWhileElseStaysLazy() {

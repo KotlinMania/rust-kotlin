@@ -31,6 +31,9 @@ internal class ExpressionTypes(
         val types: TypeInference by lazy(LazyThreadSafetyMode.NONE, find)
     }
 
+    /** Whether the constant [name] of the file is in one of those that need each other while they are initialized. */
+    fun isInInitializationCycle(name: String): Boolean = TranslationSession.crateInference.isInInitializationCycle(module, name)
+
     private val bodies = ExprMap<Body>()
     private val bodiesOfPatterns = LitMap<Body>()
 
@@ -76,6 +79,23 @@ internal class ExpressionTypes(
     /** The item of the crate that the type of [e] is. */
     fun itemOf(e: Expr): CrateItem? = (bodies[e]?.types?.typeOf(e) as? RustType.Named)?.item
 
+    /** What the crate implements for the type [item]. */
+    fun implementationsOf(item: CrateItem): List<Item> = crate.index.implsOf(item).map { it.item }
+
+    /** The type of the value that [e], a `MaybeUninit`, is the memory for. */
+    fun uninitializedOf(e: Expr): SynType? =
+        find(e) { types ->
+            types
+                .typeOf(e)
+                ?.let { types.known(it) as? RustType.Named }
+                ?.takeIf { it.name == "MaybeUninit" }
+                ?.arguments
+                ?.firstOrNull()
+        }
+
+    /** Whether the crate gives values of [type] a `clone()` that makes something apart of the original. */
+    fun hasOwnClone(type: SynType): Boolean = crate.index.hasOwnClone(type, module)
+
     /** Whether [e] is one of core's `NonZero` integers. */
     fun isNonZero(e: Expr): Boolean = (bodies[e]?.types?.typeOf(e) as? RustType.Named)?.name in RustType.NON_ZERO
 
@@ -101,6 +121,9 @@ internal class ExpressionTypes(
                 (impl.item.selfType as? SynType.Path)?.path?.lastKotlinTypeName() == name
         }
 
+    /** Whether [e] is lent to a function that writes to it and makes it grow. */
+    fun isLentToGrow(e: Expr): Boolean = bodies[e]?.types?.isLentToGrow(e) == true
+
     /** Whether [e] is given to a parameter that is an array of integers. */
     fun isTakenAsArray(e: Expr): Boolean = bodies[e]?.types?.isTakenAsArray(e) == true
 
@@ -108,11 +131,14 @@ internal class ExpressionTypes(
     fun convertedArguments(path: Path): Set<Int> =
         crate.index
             .resolve(path.cleanIdentStrings(), module)
-            ?.let(crate::convertedArguments)
+            ?.let(crate.index::convertedArguments)
+            ?.keys
             .orEmpty()
 
     /** The function without a receiver that [e] names or calls, where it is one of an implementation in the crate. */
     fun implementationOf(e: Expr): ImplementedFunction? = bodies[e]?.types?.implementationOf(e)
+
+    fun chosenMethodOf(e: Expr): ChosenMethod? = bodies[e]?.types?.chosenMethodOf(e)
 
     /** The `T` of an expression that is an `Option<T>` or a `Result<T, E>`. */
     fun payloadOf(e: Expr): SynType? =
@@ -164,6 +190,9 @@ internal class ExpressionTypes(
      * and of [parameters], the constant parameters of this place in Kotlin, which as a length can be nothing else.
      */
     fun isUsizeConstant(e: Expr, parameters: Set<String>): Boolean =
+        (typeOf(e) as? SynType.Path)?.path?.isIdent("usize") == true || isUsizeConstantOfTheFile(e, parameters)
+
+    private fun isUsizeConstantOfTheFile(e: Expr, parameters: Set<String>): Boolean =
         when (e) {
             is Expr.Paren -> isUsizeConstant(e.expr, parameters)
             is Expr.Group -> isUsizeConstant(e.expr, parameters)
@@ -199,6 +228,9 @@ internal class ExpressionTypes(
     /** The item of the crate that [name] is in the module that the file is. */
     fun itemNamed(name: String): CrateItem? = crate.index.resolve(listOf(name), module)
 
+    /** The item of the crate that [path] names here. */
+    fun itemAt(path: Path): CrateItem? = crate.index.resolve(path.cleanIdentStrings(), module)
+
     /** Whether [owner] is an enum of the crate and [name] none of its variants, so that `owner::name` is a function. */
     fun isFunctionOfEnum(owner: String, name: String): Boolean {
         val enum = itemNamed(owner)?.item as? Item.Enum ?: return false
@@ -206,10 +238,16 @@ internal class ExpressionTypes(
     }
 
     /** Whether [e] is an `Option` of a slice. */
-    fun isOptionalSlice(e: Expr): Boolean {
-        val types = bodies[e]?.types ?: return false
-        val option = (types.typeOf(e) as? RustType.Named)?.takeIf { it.name == "Option" } ?: return false
-        return (option.arguments.firstOrNull()?.let(types::known) as? RustType.Named)?.name in setOf(RustType.SLICE, RustType.MUT_SLICE)
+    fun isOptionalSlice(e: Expr): Boolean = optionalHead(e) in setOf(RustType.SLICE, RustType.MUT_SLICE)
+
+    /** Whether [e] is an `Option` of a vector. */
+    fun isOptionalVec(e: Expr): Boolean = optionalHead(e) == "Vec"
+
+    /** The name of the type that [e] is an `Option` of. */
+    private fun optionalHead(e: Expr): String? {
+        val types = bodies[e]?.types ?: return null
+        val option = (types.typeOf(e) as? RustType.Named)?.takeIf { it.name == "Option" } ?: return null
+        return (option.arguments.firstOrNull()?.let(types::known) as? RustType.Named)?.name
     }
 
     /** The names of the integers that the function [e] takes and gives, where it turns one into another. */
@@ -219,6 +257,10 @@ internal class ExpressionTypes(
         val (from, to) = function.arguments.map { (types.known(it) as? RustType.Named)?.name?.takeIf { name -> name in RustType.INTEGERS } ?: return null }
         return from to to
     }
+
+    /** The type of what [e], an iterator of the standard library, gives, or null where it is something else. */
+    fun itemOfIterator(e: Expr): SynType? =
+        find(e) { types -> (types.typeOf(e) as? RustType.Named)?.takeIf { it.name == RustType.ITERATOR }?.arguments?.first() }
 
     private fun find(e: Expr, part: (TypeInference) -> RustType?): SynType? {
         val body = bodies[e] ?: return null

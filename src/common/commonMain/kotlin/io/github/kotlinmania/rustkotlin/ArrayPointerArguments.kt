@@ -20,7 +20,7 @@ internal fun KotlinJ2KEmitter.tryExtractArrayPointerArg(
     val source = unwrapParenOrGroupExpr(argExpr)
     extractSingleSegmentLocalKotlinName(source)?.let { local ->
         tryLendWrappedArray(source, local, argIndex, selfTypeName)?.let { return it }
-        val pointee = currentArrayPointerLocals[local] ?: return null
+        val pointee = currentArrayPointerLocals[local]?.takeUnless { it.isOnlyRead } ?: return null
         val reads = (expressionTypes?.expectedOf(source) as? SynType.Ptr)?.mutability is PointerMutability.Const
         if (reads) return null
         val pointer = "subSlice$argIndex"
@@ -70,11 +70,32 @@ private fun KotlinJ2KEmitter.tryLendWrappedArray(
 internal class ArrayPointee(
     val text: String,
     val layout: String?,
+    val isOnlyRead: Boolean = false,
 )
 
 /** Keeps what `let p = array.as_mut_ptr()` points to, for the calls [local] is handed to. */
 internal fun KotlinJ2KEmitter.recordArrayPointerLocal(local: String, pointee: ArrayPointee?) {
     currentArrayPointerLocals = if (pointee == null) currentArrayPointerLocals - local else currentArrayPointerLocals + (local to pointee)
+}
+
+/** What `let q: *const T = p` points to, where the local `p` points to an array. */
+internal fun KotlinJ2KEmitter.arrayBehindPointerLocal(expr: Expr): ArrayPointee? {
+    val source = unwrapTransparentCastExpr(expr)
+    val pointer = (source as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "cast_const" && it.args.isEmpty() }?.receiver ?: source
+    val pointee = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(pointer))?.let { currentArrayPointerLocals[it] } ?: return null
+    return ArrayPointee(pointee.text, pointee.layout, isOnlyRead = true)
+}
+
+/**
+ * The layout of the elements that [pointer] steps over, where they are of the type parameter [element]: the library
+ * lends such a list to C by what its first element is.
+ */
+internal fun KotlinJ2KEmitter.elementLayoutBehindPointer(pointer: Expr, element: String): String? {
+    if (element !in activeTypeParamNames) return null
+    val local = extractSingleSegmentLocalKotlinName(unwrapParenOrGroupExpr(pointer)) ?: return null
+    val array = currentArrayPointerLocals[local]?.takeIf { it.layout == null } ?: return null
+    readsBackByValue = true
+    return "${array.text}.elementLayout()"
 }
 
 internal fun KotlinJ2KEmitter.arrayBehindPointer(expr: Expr, indent: String, selfTypeName: String?): ArrayPointee? {
@@ -111,23 +132,29 @@ private fun KotlinJ2KEmitter.readBack(array: ArrayPointee, pointer: String, argI
 private fun String.isPlainPlace(): Boolean = all { it.isLetterOrDigit() || it == '_' || it == '.' }
 
 /**
- * Reads back the elements of a list whose element type is a type parameter. The library lends such a list to C by what
- * its first element is, and so is it read back.
+ * How the elements of a list are in native memory whose type is a type parameter. The library lends such a list to C by
+ * what its first element is, and so is it read back.
  */
 internal fun KotlinJ2KEmitter.renderReadBackByValue(): String {
     val core = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
     listOf("mem.PrimitiveLayouts", "mem.TypeLayout", "ptr.MutPtr").forEach { CoreIntrinsicLowering.registerCoreImport(this, "$core.$it") }
     val layouts = READ_BACK_LAYOUTS.entries.joinToString("\n") { (type, layout) -> "            is $type -> PrimitiveLayouts.$layout" }
     return """
-/** Reads what was written through [pointer], which was made of the elements of this list. */
+/** How the elements of this list are in native memory. A list without elements has none to tell it by, and none to read. */
 @Suppress("UNCHECKED_CAST")
-private fun <T> MutableList<T>.readBack(pointer: MutPtr) {
-    val first: Any = this.firstOrNull() ?: return
+private fun <T> List<T>.elementLayout(): TypeLayout<T> {
+    val first: Any = this.firstOrNull() ?: return PrimitiveLayouts.U8 as TypeLayout<T>
     val layout =
         when (first) {
 $layouts
             else -> throw UnsupportedOperationException("Cannot read a list of these elements from native memory")
-        } as TypeLayout<T>
+        }
+    return layout as TypeLayout<T>
+}
+
+/** Reads what was written through [pointer], which was made of the elements of this list. */
+private fun <T> MutableList<T>.readBack(pointer: MutPtr) {
+    val layout = this.elementLayout()
     for (index in this.indices) this[index] = layout.readNative(pointer.rawAddress + index * layout.strideBytes)
 }
         """.trim()

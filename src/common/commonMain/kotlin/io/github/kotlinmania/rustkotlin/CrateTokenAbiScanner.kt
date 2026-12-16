@@ -1104,7 +1104,7 @@ private class CrateAbiSessionScanner(
                 }
             }
         val byRelPath = normalizedSources.toMap()
-        TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources)
+        TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources, rawNormalizedSources)
         val expandedCrate = ExpandedCrate(rawNormalizedSources, TranslationSession.addedCrateSources.keys)
         TranslationSession.returnDispatchedTraits = ReturnDispatchedTraits(expandedCrate)
         TranslationSession.crateInference = CrateInference(expandedCrate)

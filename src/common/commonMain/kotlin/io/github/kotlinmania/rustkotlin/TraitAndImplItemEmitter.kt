@@ -156,7 +156,8 @@ internal fun KotlinJ2KEmitter.extractFnTraitSubstitutions(
     }
     val convertibleTraits = setOf("Into", "AsRef", "Borrow").filterTo(hashSetOf()) { it !in inspector.declaredTypeNames }
     if (convertibleTraits.isNotEmpty()) {
-        for ((tpName, traitBounds) in allBoundsByTp) {
+        for ((tpName, allBounds) in allBoundsByTp) {
+            val traitBounds = allBounds.filter { allBounds.size == 1 || it.path.lastCleanIdent() !in FMT_TRAIT_NAMES }
             if (tpName in result || traitBounds.size != 1) continue
             val lastSeg = traitBounds[0].path.segments.last() ?: continue
             if (lastSeg.ident.toString() !in convertibleTraits) continue
@@ -1362,25 +1363,30 @@ private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
         }
     }
     if (!hasSelfPartialEq && crossRhsTypes.isEmpty()) return
+    // Rust compares two values of one type, so the other one has the type arguments of this one too.
+    val arguments = typeName.asKotlinRenderedType()?.typeArgs.orEmpty()
+    val suppression = if (hasSelfPartialEq && arguments.isNotEmpty()) "$indent@Suppress(\"UNCHECKED_CAST\")\n" else ""
+    val selfBranch =
+        when {
+            !hasSelfPartialEq -> null
+            arguments.isEmpty() -> "$indent        is $typeName -> this.eq(other)"
+            else -> "$indent        is ${typeName.substringBefore('<')}<${arguments.joinToString(", ") { "*" }}> -> this.eq(other as $typeName)"
+        }
     if (isSealedClass) {
         if (!isSimpleSealedEnum && !hasSelfPartialEq) return
         if (!reserveUniqueSignature(instanceSignatures, "equals(Any?)")) return
-        val branches = mutableListOf<String>()
-        if (hasSelfPartialEq && '<' !in typeName) {
-            branches += "$indent        is $typeName -> this.eq(other)"
-        }
+        val branches = listOfNotNull(selfBranch).toMutableList()
         for (rhs in crossRhsTypes) {
             branches += "$indent        is $rhs -> this.eq(other)"
         }
         if (branches.isEmpty()) return
-        val elseExpr = if (hasSelfPartialEq && '<' !in typeName) "false" else "super.equals(other)"
-        branches += "$indent        else -> $elseExpr"
+        branches += "$indent        else -> ${if (hasSelfPartialEq) "false" else "super.equals(other)"}"
         instanceMembers +=
-            "${indent}final override fun equals(other: Any?): Boolean =\n" +
+            "$suppression${indent}final override fun equals(other: Any?): Boolean =\n" +
             "$indent    when (other) {\n" +
             branches.joinToString("\n") +
             "\n$indent    }"
-    } else if (crossRhsTypes.isNotEmpty() || (hasSelfPartialEq && '<' !in typeName)) {
+    } else {
         val existingIdx = instanceMembers.indexOfFirst { it.trimStart().startsWith("override fun equals(other: Any?): Boolean") }
         if (existingIdx >= 0) {
             if (crossRhsTypes.isNotEmpty()) {
@@ -1392,22 +1398,16 @@ private fun KotlinJ2KEmitter.appendDisplayAndPartialEqBridgesIfEligible(
                 }
             }
         } else if (reserveUniqueSignature(instanceSignatures, "equals(Any?)")) {
-            val branches = mutableListOf<String>()
-            if (hasSelfPartialEq && '<' !in typeName) {
-                branches += "$indent        is $typeName -> this.eq(other)"
-            }
+            val branches = listOfNotNull(selfBranch).toMutableList()
             for (rhs in crossRhsTypes) {
                 branches += "$indent        is $rhs -> this.eq(other)"
             }
-            if (branches.isNotEmpty()) {
-                val elseExpr = if (hasSelfPartialEq && '<' !in typeName) "false" else "super.equals(other)"
-                branches += "$indent        else -> $elseExpr"
-                instanceMembers +=
-                    "${indent}override fun equals(other: Any?): Boolean =\n" +
-                    "$indent    when (other) {\n" +
-                    branches.joinToString("\n") +
-                    "\n$indent    }"
-            }
+            branches += "$indent        else -> ${if (hasSelfPartialEq) "false" else "super.equals(other)"}"
+            instanceMembers +=
+                "$suppression${indent}override fun equals(other: Any?): Boolean =\n" +
+                "$indent    when (other) {\n" +
+                branches.joinToString("\n") +
+                "\n$indent    }"
         }
     }
 }
@@ -5202,11 +5202,13 @@ internal fun KotlinJ2KEmitter.renderImplItemConst(
     val ty = renderType(item.ty, selfTypeName)
     val expr = renderTypedNumericInitializer(item.expr, resolveNumericKind(ty), indent, selfTypeName)
     val effectiveVis = if (isOverride) "${vis}override " else vis
-    return if (!isLocalItem && shouldEmitConstAsComputedGetter(ty)) {
-        sb.append("${indent}${effectiveVis}val $name: $ty\n$indent    get() = $expr").toString()
-    } else {
-        sb.append("${indent}${effectiveVis}val $name: $ty = $expr").toString()
-    }
+    val assigned =
+        when {
+            !isLocalItem && shouldEmitConstAsComputedGetter(ty) -> "\n$indent    get() = $expr"
+            !isLocalItem && isInInitializationCycle(item.ident.cleanIdent(), item.expr) -> " by lazy { $expr }"
+            else -> " = $expr"
+        }
+    return sb.append("${indent}${effectiveVis}val $name: $ty$assigned").toString()
 }
 
 private fun KotlinJ2KEmitter.tryRenderSliceIndexOverloads(
@@ -5830,15 +5832,17 @@ private fun KotlinJ2KEmitter.renderImplMethodBlockWithDropCascade(
         } else {
             emptyList()
         }
-    val rendered =
+    val heldParts = writtenHeldParts(item.sig, selfTypeName)
+    val block =
         renderBlock(
             item.block,
             bodyIndent,
             selfTypeName = selfTypeName,
             returnType = retType,
             leadingInjectedLines = shadows,
-            allowExpressionBody = panicExpectation == null && dropCascadeLines.isEmpty(),
+            allowExpressionBody = panicExpectation == null && dropCascadeLines.isEmpty() && heldParts.isEmpty(),
         )
+    val rendered = putBackHeldParts(block, shadows, heldParts, item.block, bodyIndent)
     if (dropCascadeLines.isEmpty()) return rendered
     val cascadeSuffix = dropCascadeLines.joinToString("\n")
     val closeBrace = "\n$bodyIndent}"

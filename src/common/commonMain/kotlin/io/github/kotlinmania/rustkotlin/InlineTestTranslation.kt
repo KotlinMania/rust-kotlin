@@ -1,6 +1,7 @@
 package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.syn.Attribute
+import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Macro
 import io.github.kotlinmania.syn.ModContent
@@ -34,6 +35,7 @@ internal fun planInlineRustTests(
         items: List<Item>,
         scopeAttributes: List<Attribute>,
         scopeIsTestOnly: Boolean,
+        moving: Set<String>,
     ): Map<CfgSourcePartition, List<Item>> {
         val byPartition = linkedMapOf<CfgSourcePartition, MutableList<Item>>()
         fun record(partition: CfgSourcePartition, item: Item) {
@@ -48,17 +50,22 @@ internal fun planInlineRustTests(
             val testOnly = scopeIsTestOnly || excludedInlineTestCfg(item.attributes, productProfile)
             val inline = (item as? Item.Mod)?.content as? ModContent.Inline
             if (item is Item.Mod && inline != null) {
-                for ((partition, children) in collect(inline.items, attributes, testOnly)) {
+                for ((partition, children) in collect(inline.items, attributes, testOnly, moving - importedPaths(inline.items).keys)) {
                     record(partition, item.copy(content = inline.copy(items = children)))
                 }
+            } else if (!testOnly && item is Item.Impl && item.traitPath == null) {
+                for (member in item.items) {
+                    val ofMember = attributes + member.attributes
+                    if (excludedInlineTestCfg(ofMember, testProfile) || !excludedInlineTestCfg(ofMember, productProfile)) continue
+                    for (partition in inlineTestCfgPartitions(ofMember, emptyList(), sourcePartition, testProfile, partitionDirOverrides)) {
+                        if (!excludedInlineTestCfg(ofMember, profileFor(partition))) record(partition, item.copy(items = listOf(member)))
+                    }
+                }
             } else if (testOnly && item !is Item.Mod) {
-                for (partition in inlineTestCfgPartitions(
-                    attributes,
-                    item.inlineTestBodyCfgAttributes(),
-                    sourcePartition,
-                    testProfile,
-                    partitionDirOverrides,
-                )) {
+                val partitions =
+                    inlineTestCfgPartitions(attributes, item.inlineTestBodyCfgAttributes(), sourcePartition, testProfile, partitionDirOverrides)
+                val ofArchitectures = partitions == listOf(CfgSourcePartition.Core) && item.toTokenStream().mentionsAny(moving)
+                for (partition in if (ofArchitectures) ArchitectureTarget.all.parts.flatMap { it.partitions } else partitions) {
                     if (!excludedInlineTestCfg(attributes, profileFor(partition))) record(partition, item)
                 }
             }
@@ -70,8 +77,24 @@ internal fun planInlineRustTests(
 
     val file = recognized.file
     if (excludedInlineTestCfg(file.attrs, testProfile)) return emptyList()
-    return collect(file.items, file.attrs, excludedInlineTestCfg(file.attrs, productProfile)).map { (partition, items) ->
+    val moving = if (sourcePartition == CfgSourcePartition.Core && "target_arch" in source) namesOfArchitectures(file, headerContext, testProfile) else emptySet()
+    return collect(file.items, file.attrs, excludedInlineTestCfg(file.attrs, productProfile), moving).map { (partition, items) ->
         InlineRustTestPartition(partition, profileFor(partition), recognized, items)
+    }
+}
+
+/** The names that the imports of [file] give to another item on another architecture, so that a test with one of them is written for each. */
+private fun namesOfArchitectures(file: File, headerContext: FileHeaderContext, profile: CfgTargetProfile): Set<String> {
+    val previous = TranslationSession.cfgTargetProfile
+    try {
+        val imports =
+            ArchitectureTarget.all.parts.map { architecture ->
+                TranslationSession.cfgTargetProfile = architecture.profiles(profile).first()
+                importedPaths(expandFileMacroRules(file, headerContext).file.items.filterNot(::itemHasDocOnlyCfg))
+            }
+        return imports.flatMapTo(hashSetOf()) { it.keys }.filterTo(hashSetOf()) { name -> imports.mapTo(hashSetOf()) { it[name] }.size > 1 }
+    } finally {
+        TranslationSession.cfgTargetProfile = previous
     }
 }
 
@@ -127,6 +150,10 @@ internal fun renderInlineRustTests(
                 when {
                     excludedInlineTestCfg(item.attributes, testProfile) -> null
                     excludedInlineTestCfg(item.attributes, productProfile) -> item
+                    item is Item.Impl && item.traitPath == null -> {
+                        val ofTests = item.items.filter { !excludedInlineTestCfg(it.attributes, testProfile) && excludedInlineTestCfg(it.attributes, productProfile) }
+                        if (ofTests.isEmpty()) null else item.copy(items = ofTests)
+                    }
                     item is Item.Mod -> {
                         val content = item.content as? ModContent.Inline
                         if (content == null) {

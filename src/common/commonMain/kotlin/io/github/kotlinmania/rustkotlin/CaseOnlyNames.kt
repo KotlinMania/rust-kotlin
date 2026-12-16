@@ -23,10 +23,10 @@ import io.github.kotlinmania.syn.gen.Visit
  *
  * Rust has `SIGMA_0` beside `sigma_0`, and `let T = h + e`. Kotlin writes both functions `sigma0`, and reads a
  * capital as a type or a constant. The capital of such a pair gets `upper_` in front, and any other capital local is
- * written small.
+ * written small. A private `agree_` beside an `agree`, whose underscore Kotlin has no place for, is `agree_inner`.
  */
 internal fun separateCaseOnlyNames(file: File): File {
-    val functions = file.items.filterIsInstance<Item.Fn>()
+    val functions = file.functions()
     val small = functions.map { it.sig.cleanFnName() }.filterTo(hashSetOf()) { it == it.lowercase() }
     val capitals =
         functions
@@ -34,9 +34,28 @@ internal fun separateCaseOnlyNames(file: File): File {
             .map { it.sig.cleanFnName() }
             .filter { name -> name != name.lowercase() && name.lowercase() in small }
             .associateWith { "upper_${it.lowercase()}" }
-    val separated = if (capitals.isEmpty()) file else FunctionRenamer(capitals).foldFile(file)
+    val names = functions.mapTo(hashSetOf()) { it.sig.cleanFnName() }
+    val underscored =
+        functions
+            .filter { it.vis is Visibility.Inherited }
+            .map { it.sig.cleanFnName() }
+            .filter { it.endsWith("_") && it.trimEnd('_') in names }
+            .associateWith { name -> generateSequence("${name}inner") { "${it}_inner" }.first { it !in names } }
+    val separated = if (capitals.isEmpty() && underscored.isEmpty()) file else FunctionRenamer(capitals + underscored).foldFile(file)
     val declared = separated.declaredNames()
     return LocalRenamer(declared).foldFile(separated)
+}
+
+/** The functions of this file that are no methods, those of its inline modules too. */
+private fun File.functions(): List<Item.Fn> {
+    val functions = mutableListOf<Item.Fn>()
+    object : Visit() {
+        override fun visitItem(i: Item) {
+            if (i is Item.Fn) functions += i
+            if (i is Item.Mod) super.visitItem(i)
+        }
+    }.visitFile(this)
+    return functions
 }
 
 private class FunctionRenamer(
@@ -48,6 +67,8 @@ private class FunctionRenamer(
     }
 
     override fun foldExpr(e: Expr): Expr = renamedPath(e, names) ?: super.foldExpr(e)
+
+    override fun foldTokenStream(tokens: TokenStream): TokenStream = tokens.renamed(names)
 }
 
 /** Gives every capital local of a function the small name it would have in Kotlin anyway. */

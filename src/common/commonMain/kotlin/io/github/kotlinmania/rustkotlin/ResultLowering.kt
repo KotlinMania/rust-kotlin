@@ -625,7 +625,7 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
             rawRewrittenRhs.startsWith("emptyList<") ||
             rawRewrittenRhs == "emptyList()"
     val lhs =
-        if (leftIsStdVec && rightIsListLike) {
+        if (leftIsStdVec && rightIsListLike && !rawRewrittenLhs.endsWith(".asSlice()")) {
             val atom =
                 if (rawRewrittenLhs.endsWith(".deref()") || isAtomicPostfixReceiver(left, rawRewrittenLhs)) {
                     rawRewrittenLhs
@@ -637,7 +637,7 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
             rawRewrittenLhs
         }
     val rhs =
-        if (rightIsStdVec && leftIsListLike) {
+        if (rightIsStdVec && leftIsListLike && !rawRewrittenRhs.endsWith(".asSlice()")) {
             val atom =
                 if (rawRewrittenRhs.endsWith(".deref()") || isAtomicPostfixReceiver(right, rawRewrittenRhs)) {
                     rawRewrittenRhs
@@ -648,19 +648,85 @@ internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, nega
         } else {
             rawRewrittenRhs
         }
-    if (cleanLeftType != null && cleanLeftType == cleanRightType && cleanLeftType in PRIMITIVE_ARRAY_TYPES) {
-        val eq = "($lhs).contentEquals($rhs)"
-        return if (negate) "!$eq" else eq
-    }
+    renderSequenceEquality(left to lhs, comparedType(left, lhs, selfType), right to rhs, comparedType(right, rhs, selfType), negate)?.let { return it }
     renderNullLiteralEqualityFold(lhs, rhs, negate)?.let { return it }
     renderOwnedStringToStrEquality(left, lhs, leftType, right, rhs, rightType, negate)?.let { return it }
-    fun needsEqParens(e: Expr): Boolean {
-        val bin = unwrapParenOrGroupExpr(e) as? Expr.Binary ?: return false
-        return bin.op is BinOp.Eq || bin.op is BinOp.Ne
-    }
-    val l = if (needsEqParens(left)) "($lhs)" else lhs
-    val r = if (needsEqParens(right)) "($rhs)" else rhs
+    fun needsEqParens(e: Expr, rendered: String): Boolean =
+        when (val compared = unwrapParenOrGroupExpr(e)) {
+            // `assert_eq!(x, a && b)` compares with the whole of `a && b`.
+            is Expr.Binary ->
+                (compared.op is BinOp.Eq || compared.op is BinOp.Ne || compared.op is BinOp.And || compared.op is BinOp.Or) &&
+                    !KotlinTokenWalker.hasOuterBalancedParens(rendered)
+            // `if (a) b else c == d` compares only `c`.
+            is Expr.If -> e === left && !KotlinTokenWalker.hasOuterBalancedParens(rendered)
+            // `x.is_none()` is `x == null`.
+            is Expr.MethodCall -> rendered.endsWith(" == null") || rendered.endsWith(" != null")
+            else -> false
+        }
+    val l = if (needsEqParens(left, lhs)) "($lhs)" else lhs
+    val r = if (needsEqParens(right, rhs)) "($rhs)" else rhs
     return "$l ${if (negate) "!=" else "=="} $r"
+}
+
+/**
+ * Rust compares arrays, slices and vectors with each other by their elements. Two Kotlin arrays have a function for it, and
+ * anything else is compared as lists. Null where one side is none of these, or where both are lists.
+ */
+internal fun KotlinJ2KEmitter.renderSequenceEquality(
+    left: Pair<Expr, String>,
+    leftType: String?,
+    right: Pair<Expr, String>,
+    rightType: String?,
+    negate: Boolean,
+): String? {
+    val (leftForm, rightForm) =
+        listOf(left to leftType, right to rightType).map { (side, type) ->
+            val form = type?.let(::sequenceFormOf) ?: return null
+            if (side.second.startsWith("listOf(") && KotlinTokenWalker.hasOuterBalancedParens(side.second.removePrefix("listOf"))) SequenceForm.LIST else form
+        }
+
+    fun atom(side: Pair<Expr, String>): String = if (isAtomicPostfixReceiver(side.first, side.second)) side.second else "(${side.second})"
+    if (leftForm == SequenceForm.ARRAY && rightForm == SequenceForm.ARRAY) {
+        val equality = "(${left.second}).contentEquals(${right.second})"
+        return if (negate) "!$equality" else equality
+    }
+    if (leftForm == rightForm) return null
+
+    fun asList(side: Pair<Expr, String>, form: SequenceForm): String =
+        when {
+            form == SequenceForm.ARRAY && !side.second.endsWith(".asList()") -> "${atom(side)}.asList()"
+            form == SequenceForm.VEC && !side.second.endsWith(".asSlice()") -> "${atom(side)}.asSlice()"
+            else -> side.second
+        }
+    return "${asList(left, leftForm)} ${if (negate) "!=" else "=="} ${asList(right, rightForm)}"
+}
+
+/** The Kotlin type of [expr], which is written as [rendered]: what makes an array or a `Vec` of it tells one that is not known otherwise. */
+internal fun KotlinJ2KEmitter.comparedType(expr: Expr, rendered: String, selfTypeName: String?): String? {
+    madeArrayType(rendered)?.let { return it }
+    // The library's `asRef()` of a `Vec` is that `Vec`, where Rust has a slice.
+    val borrowed = (unwrapTransparentCastExpr(unwrapParenOrGroupExpr(expr)) as? Expr.MethodCall)?.takeIf { it.method.cleanIdent() == "as_ref" && rendered.endsWith(".asRef()") }?.receiver
+    borrowed?.let { comparedType(it, "", selfTypeName) }?.takeIf { it.asKotlinRenderedType()?.simpleName == "Vec" }?.let { return it }
+    inferExprRenderedType(expr, selfTypeName)?.let { return it }
+    return expressionTypes?.typeOf(expr)?.let { renderType(it, selfTypeName) }?.takeIf { it.asKotlinRenderedType()?.simpleName == "Vec" }
+}
+
+/** The array that [rendered] makes, where all of it is a `ubyteArrayOf(…)` or another such call. */
+internal fun madeArrayType(rendered: String): String? {
+    val made = rendered.substringBefore('(').takeIf { it.endsWith("ArrayOf") && KotlinTokenWalker.hasOuterBalancedParens(rendered.removePrefix(it)) }?.removeSuffix("Of")
+    return PRIMITIVE_ARRAY_TYPES.firstOrNull { it.equals(made, ignoreCase = true) }
+}
+
+private enum class SequenceForm { ARRAY, VEC, LIST }
+
+private fun KotlinJ2KEmitter.sequenceFormOf(type: String): SequenceForm? {
+    if (type.trim().endsWith("?")) return null
+    if (isPrimitiveArrayRenderedType(type)) return SequenceForm.ARRAY
+    return when (type.asKotlinRenderedType()?.simpleName) {
+        "Vec" -> SequenceForm.VEC.takeIf { "Vec" !in inspector.declaredTypeNames }
+        "List", "MutableList" -> SequenceForm.LIST
+        else -> null
+    }
 }
 
 /**

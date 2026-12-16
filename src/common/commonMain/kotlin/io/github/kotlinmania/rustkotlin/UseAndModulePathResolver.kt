@@ -867,9 +867,12 @@ internal fun KotlinJ2KEmitter.rewriteCrateRootAliasAndReexportSegments(segs: Lis
             (
                 firstRaw in inspector.localInlineModuleNames ||
                     firstRaw in inspector.localExternalModuleNames ||
-                    headerContext.crateSubpackageRawLeafNames[
-                        (curSubParts + rustModuleIdentToKotlin(firstRaw.replace('-', '_'))).joinToString("."),
-                    ] == firstRaw
+                    (
+                        !scopeBuilder.isImportedModuleInScope(firstRaw) &&
+                            headerContext.crateSubpackageRawLeafNames[
+                                (curSubParts + rustModuleIdentToKotlin(firstRaw.replace('-', '_'))).joinToString("."),
+                            ] == firstRaw
+                    )
             )
         ) {
             tryRewriteFromBaseParts(curSubParts, cur, startIdx = 0)?.let {
@@ -992,6 +995,15 @@ private fun KotlinJ2KEmitter.leavingInlineModules(path: List<String>): List<Stri
     if (rest.size < 2 || rest.first().removePrefix("r#") !in inspector.localExternalModuleNames) return path
     val left = parents - currentModPathPrefix.size
     return if (left > 0) List(left) { "super" } + rest else listOf("self") + rest
+}
+
+/**
+ * [path] as the module of the file reads it, where it leads from the inline modules around it out of the file:
+ * `super::super::overlapping::IndexError` in the `mod tests` of a file is the file's `super::overlapping::IndexError`.
+ */
+internal fun KotlinJ2KEmitter.leavingTheFile(path: List<String>, modules: Int = currentModPathPrefix.size): List<String> {
+    val parents = path.takeWhile { it == "super" }.size
+    return if (parents > modules) path.drop(modules) else path
 }
 
 internal fun KotlinJ2KEmitter.resolveStdOsTypeTarget(segments: List<String>): Pair<String, List<String>>? {
@@ -2989,7 +3001,8 @@ private class UseItemImportEmitter(
     fun registerInScope(item: Item.Use) {
         val leaves = mutableListOf<UseLeaf>()
         collectUseLeaves(item.tree, emptyList(), leaves)
-        for (leaf in leaves) {
+        for (written in leaves) {
+            val leaf = written.copy(segments = emitter.leavingTheFile(written.segments))
             if (leaf.segments.lastOrNull() == "*") {
                 registerParentGlobModules(leaf, item.vis)
             } else {
@@ -3157,8 +3170,10 @@ private class UseItemImportEmitter(
         indent: String,
         bodyTokensForPubUseFilter: KotlinCodeTokenIndex?,
     ): String {
-        val rawLeaves = mutableListOf<UseLeaf>()
-        collectUseLeaves(item.tree, emptyList(), rawLeaves)
+        val writtenLeaves = mutableListOf<UseLeaf>()
+        collectUseLeaves(item.tree, emptyList(), writtenLeaves)
+        val modules = inspector.inlineModulesAround(item) ?: emitter.currentModPathPrefix.size
+        val rawLeaves = writtenLeaves.map { it.copy(segments = emitter.leavingTheFile(it.segments, modules)) }
         val inRustLangPkg = headerContext.packageName?.startsWith("io.github.kotlinmania.rustlang.") == true
         val lines = mutableListOf<String>()
         for (leaf in expandStdOsUseLeaves(rawLeaves)) {

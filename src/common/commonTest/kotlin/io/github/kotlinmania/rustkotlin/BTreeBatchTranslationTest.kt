@@ -777,7 +777,7 @@ class BTreeBatchTranslationTest {
                 guardAndFactoryRs,
                 header.copy(crateNamespaces = mapOf("core" to coreNs)),
             ).text
-        assertContains(gfKt, "NodeRef.new<K, V, A>(alloc)")
+        assertContains(gfKt, "NodeRef.new<K, V, _>(alloc)")
         assertContains(gfKt, "kmCompareValues(")
         assertContains(gfKt, "as? Included")
     }
@@ -889,7 +889,7 @@ class BTreeBatchTranslationTest {
                 header.copy(crateNamespaces = mapOf("core" to coreNs)),
             ).text
         assertFalse(btreeWave6Kt.contains("manuallydrop.deref"), btreeWave6Kt)
-        assertContains(btreeWave6Kt, "NodeRef.newLeaf<K, V, A>(a)")
+        assertContains(btreeWave6Kt, "NodeRef.newLeaf<K, V, _>(a)")
         assertContains(btreeWave6Kt, "lateinit var openNode: NodeRef<K, V>")
     }
 
@@ -7770,7 +7770,8 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "lines((this as T))")
         assertContains(allocKt, "Result.Ok<Vec<UByte, Global>, WriterPanicked>(buf)")
         assertContains(allocKt, "Result.Err<Vec<UByte, Global>, WriterPanicked>(WriterPanicked(buf = buf))")
-        assertContains(allocKt, "this.buf.asSlice().copyWithin(")
+        assertContains(allocKt, "run { val lentVec = this.buf; object : AbstractMutableList<UByte>()")
+        assertContains(allocKt, "}.copyWithin(")
         assertContains(allocKt, "this.getMut().get().write(buf.deref())")
         assertContains(allocKt, "Vec.tryWithCapacity<UByte>(64)")
         assertFalse("when (val matchVal = run { var " in allocKt, allocKt)

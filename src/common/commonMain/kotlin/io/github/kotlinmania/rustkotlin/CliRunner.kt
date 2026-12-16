@@ -168,9 +168,11 @@ private fun CrateRawAbiMetadata.withVisibleCrossFileTraitImpls(
     return copy(crossFileTraitImpls = visible, companionExtensionSubpackages = extensionSubpackages)
 }
 
-/** What [translate] makes of a file with what the translator knows of this crate. */
-private fun <T> CrateRawAbiMetadata.inSession(translate: () -> T): T {
+/** What [translate] makes of a file, the one at [path] where it is one of the crate's, with what the translator knows of this crate. */
+private fun <T> CrateRawAbiMetadata.inSession(path: String? = null, translate: () -> T): T {
     val previous = Triple(TranslationSession.foreignTraits, TranslationSession.returnDispatchedTraits, TranslationSession.crateInference)
+    val previousPath = TranslationSession.translatedPath
+    TranslationSession.translatedPath = path
     TranslationSession.foreignTraits = foreignTraits
     TranslationSession.returnDispatchedTraits = returnDispatchedTraits
     TranslationSession.crateInference = crateInference
@@ -180,6 +182,7 @@ private fun <T> CrateRawAbiMetadata.inSession(translate: () -> T): T {
         TranslationSession.foreignTraits = previous.first
         TranslationSession.returnDispatchedTraits = previous.second
         TranslationSession.crateInference = previous.third
+        TranslationSession.translatedPath = previousPath
     }
 }
 
@@ -2202,7 +2205,7 @@ private fun executeTranslate(
         }
     }
 
-    fun translateDiscoveredEntry(plan: PlannedEntryOutput) {
+    fun translateEntryInSession(plan: PlannedEntryOutput) {
         val entry = plan.entry
         val rustFileName = entry.moduleFileName
         val isModRoot = isRustModuleRootFileName(rustFileName)
@@ -2217,9 +2220,6 @@ private fun executeTranslate(
         val sharedInlineFiles = plan.sharedInlineFiles
         val modRootOutDir = plan.modRootOutDir
         val outputPath = plan.outputPath
-        TranslationSession.foreignTraits = crateMetadata.foreignTraits
-        TranslationSession.returnDispatchedTraits = crateMetadata.returnDispatchedTraits
-        TranslationSession.crateInference = crateMetadata.crateInference
 
         val source = read(entry.inputPath)
         val inferredHeader =
@@ -3005,6 +3005,8 @@ private fun executeTranslate(
             TranslationSession.finalStructs = prevFinalStructs
         }
     }
+
+    fun translateDiscoveredEntry(plan: PlannedEntryOutput) = plan.crateMetadata.inSession(plan.entry.inputPath) { translateEntryInSession(plan) }
 
     val trackBatchPhantomFns = isBatchOutput && !parsed.dryRun && !parsed.toStdout
     val prevCollectBatchPhantom = TranslationSession.collectBatchPhantomFnStats

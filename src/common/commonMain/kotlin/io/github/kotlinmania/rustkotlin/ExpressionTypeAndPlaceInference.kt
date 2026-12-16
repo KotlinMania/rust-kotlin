@@ -465,9 +465,33 @@ internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: St
 }
 
 /** The type that the text beside [expr] tells, or else the one that rustc infers for it. */
-private fun KotlinJ2KEmitter.renderedTypeOf(expr: Expr, selfTypeName: String?): String? =
-    expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))?.let(::withoutAliasArguments)
-        ?: if (isLiteral(expr)) null else inferredRenderedType(expr, selfTypeName)
+private fun KotlinJ2KEmitter.renderedTypeOf(expr: Expr, selfTypeName: String?): String? {
+    val told = expandValueAlias(ExprTypeInferenceEngine(this, selfTypeName).inferRenderedType(expr))?.let(::withoutAliasArguments)
+    return when {
+        told == null -> if (isLiteral(expr)) null else inferredRenderedType(expr, selfTypeName)
+        // The text does not tell a `String` of another file from a `str`.
+        "String" in told -> expressionTypes?.typeOf(expr)?.takeIf { it.hasOwnedString() }?.let { renderType(it, selfTypeName) } ?: told
+        // The result of a generic function, as that function writes it.
+        namesForeignParameter(told) -> inferredRenderedType(expr, selfTypeName)?.let { placeOf(told, it) } ?: told
+        else -> told
+    }
+}
+
+/** The type of a place that holds a [value], where [told] is that of the place with a type parameter in it: Rust's `&mut T`. */
+private fun placeOf(told: String, value: String): String =
+    if ((mutablePlaceValueType(told) ?: mutableReferencePointeeType(told)) == null || (mutablePlaceValueType(value) ?: mutableReferencePointeeType(value)) != null) {
+        value
+    } else {
+        "${told.substringBefore('<')}<$value>"
+    }
+
+/** Whether [type] may have a type parameter that is none of this place, such as the `R` of a function that is called here. */
+private fun KotlinJ2KEmitter.namesForeignParameter(type: String): Boolean =
+    PARAMETER_NAME.findAll(type).map { it.value }.any { it !in activeTypeParamNames }
+
+private val PARAMETER_NAME = Regex("""(?<![\w.])[A-Z](?![\w.])""")
+
+private fun SynType.hasOwnedString(): Boolean = toTokenStream().hasAnyIdent(setOf("String"))
 
 /** [type] without type arguments where it is an alias that has them already. */
 private fun KotlinJ2KEmitter.withoutAliasArguments(type: String): String {
@@ -484,6 +508,19 @@ private fun isLiteral(expr: Expr): Boolean =
 /** The type that rustc infers for [expr]. */
 internal fun KotlinJ2KEmitter.inferredRenderedType(expr: Expr, selfTypeName: String?): String? =
     expressionTypes?.typeOf(expr)?.let { renderType(it, selfTypeName) }
+
+/** The type of the elements of the `Vec` that [expr] makes, or null where rustc's inference does not tell it. */
+internal fun KotlinJ2KEmitter.inferredVecElement(expr: Expr, selfTypeName: String?): String? {
+    val vec = unwrapSynType(expressionTypes?.typeOf(expr) ?: return null) as? SynType.Path ?: return null
+    val element =
+        vec.path
+            .takeIf { it.lastCleanIdent() == "Vec" }
+            ?.segments
+            ?.last()
+            ?.arguments
+            ?.firstAngleTypeArg() ?: return null
+    return renderType(element, selfTypeName)
+}
 
 /** The type of the parameter that [expr] is the argument for, with what its type parameters stand for in this call. */
 internal fun KotlinJ2KEmitter.expectedRenderedType(expr: Expr): String? = expressionTypes?.expectedOf(expr)?.let { renderType(it, null) }
@@ -846,7 +883,16 @@ private class ExprTypeInferenceEngine(
                 when (val lastSeg = expr.path.lastIdentText()) {
                     null -> null
                     "Self" -> selfTypeName?.headKotlinTypePath()
-                    else -> rustTypeIdentToKotlin(lastSeg)
+                    // `signature::RsaPublicKeyComponents { … }` is a `PublicKeyComponents` where the module imports it by another name.
+                    else ->
+                        expr.path
+                            .cleanIdentStrings()
+                            .takeIf { it.size > 1 }
+                            ?.let { emitter.resolveCrossModulePathTarget(it, inTypePosition = true) }
+                            ?.takeIf { it.second.isEmpty() }
+                            ?.first
+                            ?.simpleKotlinTypeName()
+                            ?: rustTypeIdentToKotlin(lastSeg)
                 }
             is Expr.Path -> inferPathType(expr)
             is Expr.Unary -> inferUnaryType(expr)
@@ -4812,6 +4858,9 @@ internal fun KotlinJ2KEmitter.resolveCalleeExprParamSynType(
 ): SynType? {
     val pathExpr = unwrapParenOrGroupExpr(calleeExpr) as? Expr.Path ?: return null
     if (pathExpr.qself != null) return null
+    // A closure that a parameter of type `F` holds, and not a function of its name.
+    val held = pathExpr.path.singleSegment()?.let { currentSourceParameterTypes[rustValueIdentToKotlin(it.cleanIdent())] }
+    if (held is SynType.Path) return null
     val segs = pathExpr.path.segments.toList()
     if (segs.isEmpty()) return null
     val methodKt = rustFunctionIdentToKotlin(segs.last().cleanIdent())
@@ -5703,6 +5752,7 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
     val initialCurTy =
         (
             currentTypedLocals[trimmedExpr]
+                ?: madeArrayType(trimmedExpr)
                 ?: inferExprRenderedType(sourceExpr, selfTypeName)
                 ?: if (trimmedExpr == "this") selfTypeName else null
         )?.removeSuffix("?")?.trim()
@@ -5768,7 +5818,11 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
         val parsedExpForVec = cleanExpected.asKotlinRenderedType()
         when (parsedExpForVec?.simpleName) {
             "List" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asSlice()"
-            "MutableList" -> return "${atomicRecvExpr(sourceExpr, renderedExpr)}.asMutSlice()"
+            "MutableList" -> {
+                val expectedElem = parsedExpForVec.typeArgs.first()
+                val elem = expectedElem.takeIf { resolveNumericKind(it) != null } ?: inferredVecElement(sourceExpr, selfTypeName) ?: parsedCurForVec.typeArgs.first()
+                return renderVecView(renderedExpr, if (elem == "*") expectedElem else elem)
+            }
         }
     }
     val alreadyRenderedAsList =
@@ -5791,8 +5845,8 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 null
             }
         if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(aliasedElementType(expectedElem)) == cleanCurTy) {
-            if (expectedHead == "MutableList" && isMutableBorrow(sourceExpr)) {
-                renderLiveArrayView(renderedExpr, cleanCurTy)?.let { return it }
+            if (expectedHead == "MutableList" && isLentForWriting(sourceExpr, null)) {
+                return renderLiveArrayView(renderedExpr, cleanCurTy) ?: renderOwnArrayView(renderedExpr, cleanCurTy, "")
             }
             val suffix = if (expectedHead == "MutableList") ".toMutableList()" else ".asList()"
             return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr$suffix" else "($renderedExpr)$suffix"

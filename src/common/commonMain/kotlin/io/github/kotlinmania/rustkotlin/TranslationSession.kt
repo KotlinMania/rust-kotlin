@@ -79,6 +79,9 @@ internal object TranslationSession {
     /** What rustc infers of the crate being translated. */
     internal var crateInference: CrateInference = CrateInference(ExpandedCrate(emptyList()))
 
+    /** The path of the file of the crate that is being translated. */
+    internal var translatedPath: String? = null
+
     /** Which items of the file being translated are written, when its items differ by architecture. */
     internal var partialEmission: PartialEmission? = null
 
@@ -135,6 +138,7 @@ internal object TranslationSession {
 
     fun clear() {
         sourceLayoutFile = null
+        translatedPath = null
         allowStdlibDestructors = false
         timings = false
         rawAbiMode = false

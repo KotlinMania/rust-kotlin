@@ -355,22 +355,18 @@ internal fun extractGenericTypeParamsReferencedInSelfType(
  */
 internal fun extractConvertedTypeParams(sig: Signature): Set<String> = sig.generics.convertedParameters().mapTo(hashSetOf(), ::rustTypeIdentToKotlin)
 
-internal fun Generics.convertedParameters(): Set<String> {
-    val parameters = parameterNames()
-    return parameters
-        .filterTo(hashSetOf()) { name ->
-            val bound =
-                boundsOf(name)
-                    .singleOrNull { it.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS }
-                    ?.segments
-                    ?.last()
-            val targets = (bound?.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>()
-            bound?.cleanIdent() in CONVERTING_TRAITS && targets
-                ?.singleOrNull()
-                ?.type
-                ?.toTokenStream()
-                ?.hasAnyIdent(parameters.toSet()) == false
-        }
+internal fun Generics.convertedParameters(): Set<String> = parameterNames().filterTo(hashSetOf()) { conversionOf(it) != null }
+
+/** The one type that the type parameter [name] is only asked to be turned into, or to be shown: `[u8]` for `A: AsRef<[u8]> + Debug`. */
+internal fun Generics.conversionOf(name: String): SynType? {
+    val bound =
+        boundsOf(name)
+            .singleOrNull { it.lastCleanIdent() !in IGNORED_TRAIT_BOUNDS && it.lastCleanIdent() !in FMT_TRAIT_NAMES }
+            ?.segments
+            ?.last() ?: return null
+    if (bound.cleanIdent() !in CONVERTING_TRAITS) return null
+    val targets = (bound.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>()
+    return targets?.singleOrNull()?.type?.takeIf { !it.toTokenStream().hasAnyIdent(parameterNames().toSet()) }
 }
 
 private val CONVERTING_TRAITS = setOf("AsRef", "Into", "Borrow")
@@ -5844,7 +5840,10 @@ private fun KotlinJ2KEmitter.renderDesugaredFunctionSignatureParts(
                 "fieldLayout",
                 "TypeLayout<$fieldType>",
                 importTypeLayout = true,
-                defaultValue = primitiveTypeLayoutExpression(fieldType) ?: "NativeHandleTypeLayout()",
+                defaultValue =
+                    primitiveTypeLayoutExpression(fieldType)
+                        ?: selfTypeName?.let(::transparentDeclaration)?.let { StructLayoutComputer.nativeWrapperFieldLayoutExpr(it, this) }
+                        ?: "NativeHandleTypeLayout()",
             )
         }
         if (isCompanionMember &&
@@ -7087,7 +7086,7 @@ private class IdentReassignmentScanner(
     private val targetRawIdent: String,
 ) : ScopedMutationAstScanner(emitter) {
     override fun matchesLhs(lhs: Expr): Boolean =
-        targetRawIdent in emitter.extractAssignedRootIdents(lhs)
+        targetRawIdent in emitter.extractAssignedRootIdents(lhs) && !emitter.writesBorrowedBuffer(lhs)
 
     override fun visitExprMethodCall(e: Expr.MethodCall) {
         if (matched) return

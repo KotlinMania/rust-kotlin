@@ -1001,6 +1001,17 @@ public object StructLayoutComputer {
         item: Item.Struct,
         emitter: KotlinJ2KEmitter,
     ): String? {
+        val field = nativeWrapperFieldLayoutExpr(item, emitter) ?: return null
+        val align = sourceStorageAlignment(item) ?: return field
+        val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
+        return "${qualOrImportMemSymbol("AlignedTypeLayout", memPkg, emitter)}($field, ${align}L)"
+    }
+
+    /** The layout of the field of a one-field wrapper that keeps it in native memory, as the field's type alone gives it. */
+    internal fun nativeWrapperFieldLayoutExpr(
+        item: Item.Struct,
+        emitter: KotlinJ2KEmitter,
+    ): String? {
         if (!item.generics.params.isEmpty()) return null
         val field = sourceSingleField(item) ?: return null
         val structKtName = emitter.effectiveStructKotlinName(rustTypeIdentToKotlin(item.ident.toString()))
@@ -1015,9 +1026,7 @@ public object StructLayoutComputer {
                 emitter = emitter,
                 visiting = setOf(structKtName),
             ) ?: return null
-        val align = sourceStorageAlignment(item) ?: return fieldSpec.layoutExpr
-        val memPkg = "${CoreIntrinsicLowering.resolveCoreNamespace(emitter.headerContext)}.mem"
-        return "${qualOrImportMemSymbol("AlignedTypeLayout", memPkg, emitter)}(${fieldSpec.layoutExpr}, ${align}L)"
+        return fieldSpec.layoutExpr
     }
 
     /**

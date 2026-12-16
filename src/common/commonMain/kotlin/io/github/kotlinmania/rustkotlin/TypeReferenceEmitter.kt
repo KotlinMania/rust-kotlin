@@ -177,6 +177,8 @@ internal class CastExpressionLowering(
             return "(($typedInner as Any?) as $targetType)"
         }
         if (targetType == inner) return inner
+        // Only `withWidenedImplementations` casts to a struct, and Kotlin cannot check the arguments of one.
+        if (inner == "this" && '<' in targetType) return "(@Suppress(\"UNCHECKED_CAST\") (this as $targetType))"
         return "(($inner as Any?) as $targetType)"
     }
 
@@ -2289,11 +2291,22 @@ private fun KotlinJ2KEmitter.withListArguments(path: Path): Path? {
     val written = (last.arguments as? PathArguments.AngleBracketed)?.args?.toList()?.filterIsInstance<GenericArgument.TypeArg>() ?: return null
     val lists =
         when {
-            written.none { it.type is SynType.Slice || it.type is SynType.Array } -> return null
+            written.isEmpty() || (last.cleanIdent() == "AsMut" && written.none { it.type is SynType.Slice }) -> return null
             last.cleanIdent() == "AsMut" -> written.map { argument -> (argument.type as? SynType.Slice)?.let { "&mut [${it.elem.toTokenStream()}]" } }
             else -> {
                 val converted = expressionTypes?.convertedArguments(path).orEmpty()
-                written.mapIndexed { at, argument -> (argument.type as? SynType.Array)?.takeIf { at in converted }?.let { "&[${it.elem.toTokenStream()}]" } }
+                written.mapIndexed { at, argument ->
+                    val array = argument.type as? SynType.Array
+                    val vec =
+                        (argument.type as? SynType.Path)
+                            ?.path
+                            ?.segments
+                            ?.last()
+                            ?.takeIf { it.cleanIdent() == "Vec" }
+                            ?.arguments
+                            ?.firstAngleTypeArg()
+                    (array?.elem ?: vec)?.takeIf { at in converted }?.let { "&[${it.toTokenStream()}]" }
+                }
             }
         }
     if (lists.all { it == null }) return null

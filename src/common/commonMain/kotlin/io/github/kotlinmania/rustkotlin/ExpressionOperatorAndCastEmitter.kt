@@ -148,6 +148,13 @@ private fun KotlinJ2KEmitter.narrowed(text: String, operand: Expr, kind: Numeric
     return if (text.startsWith("(") && text.endsWith(")")) "$text.$narrow" else "($text).$narrow"
 }
 
+/** `bytes[0] = (bytes[0] - 1u.toUByte()).toUByte()` for `bytes[0] -= 1`: Kotlin's arithmetic makes an `Int` or a `UInt` of what is narrower. */
+private fun KotlinJ2KEmitter.narrowedAssignment(op: BinOp, place: Expr, left: String, right: String, kind: NumericKind?): String? {
+    val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true) ?: return null
+    if (!isCompoundAssignOp(op) || compoundBitwiseKotlinOp(op) != null || unwrapParenOrGroupExpr(place) !is Expr.Index) return null
+    return "$left = ($left ${renderBinOp(op).removeSuffix("=")} $right).$narrow"
+}
+
 private enum class DerefPlaceKind {
     RAW_POINTER,
     MUTABLE_REFERENCE,
@@ -303,6 +310,22 @@ private fun KotlinJ2KEmitter.isUsizeMaxExpr(expr: Expr): Boolean {
     return false
 }
 
+/**
+ * Whether `usize::MAX / divisor` is how many values of a size there can be, which is a number of them, and not a mask of
+ * bits as `usize::MAX / 255` is.
+ */
+private fun isCountDivisor(divisor: Expr): Boolean =
+    when (divisor) {
+        is Expr.Call -> (divisor.func as? Expr.Path)?.path?.lastCleanIdent() in setOf("size_of", "size_of_val")
+        is Expr.Lit ->
+            (divisor.lit as? Lit.Int)
+                ?.value
+                ?.base10Digits()
+                ?.toIntOrNull()
+                ?.let { it > 1 && it.countOneBits() == 1 } == true
+        else -> false
+    }
+
 private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
     expr: Expr.Binary,
     indent: String,
@@ -318,6 +341,7 @@ private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
         }
     val rightCore = unwrapParenOrGroupExpr(expr.right)
     if (rightCore is Expr.Unary && rightCore.op is UnOp.Neg) return null
+    if (expr.op is BinOp.Div && isCountDivisor(rightCore)) return null
     val rightInferredKind = inferExprNumericKind(expr.right, selfTypeName)
     if (rightInferredKind != null && !rightInferredKind.isIntegerNumericKind()) return null
     val savedKind = currentExpectedNumericKind
@@ -896,12 +920,15 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
         "($lAtom.${narrowShiftOrBitwise.first} $op $rExpr).${narrowShiftOrBitwise.second}"
     } else if (isEqOp &&
         (
-            inferExprRenderedType(leftOperand, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true ||
-                inferExprRenderedType(rightOperand, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true
+            comparedType(leftOperand, left, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true ||
+                comparedType(rightOperand, right, selfTypeName)?.let { isPrimitiveArrayRenderedType(it) } == true
         )
     ) {
         val lAtom = if (isAtomicPostfixReceiver(leftOperand, left)) left else "($left)"
-        if (expr.op is BinOp.Eq) "$lAtom.contentEquals($right)" else "!$lAtom.contentEquals($right)"
+        val types = comparedType(leftOperand, left, selfTypeName) to comparedType(rightOperand, right, selfTypeName)
+        val isMixed = listOf(types.first, types.second).any { it?.let(::isPrimitiveArrayRenderedType) != true }
+        renderSequenceEquality(leftOperand to left, types.first, rightOperand to right, types.second, expr.op is BinOp.Ne).takeIf { isMixed }
+            ?: if (expr.op is BinOp.Eq) "$lAtom.contentEquals($right)" else "!$lAtom.contentEquals($right)"
     } else if (inTraitDefaultMethodBody &&
         (expr.op is BinOp.Lt || expr.op is BinOp.Le || expr.op is BinOp.Gt || expr.op is BinOp.Ge) &&
         currentTraitMethodExtraAssocBounds.isNotEmpty() &&
@@ -983,7 +1010,9 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                     } else {
                         eqRightRaw
                     }
-                renderNullLiteralEqualityFold(eqLeft, eqRight, negate = expr.op is BinOp.Ne)
+                val types = comparedType(leftOperand, eqLeft, selfTypeName) to comparedType(rightOperand, eqRight, selfTypeName)
+                renderSequenceEquality(leftOperand to eqLeft, types.first, rightOperand to eqRight, types.second, expr.op is BinOp.Ne)
+                    ?: renderNullLiteralEqualityFold(eqLeft, eqRight, negate = expr.op is BinOp.Ne)
                     ?: if (headerContext.isBatchCrateOutput && eqRight.contains('\n')) {
                         "$eqLeft $op\n$indent    ${eqRight.replace("\n", "\n    ")}"
                     } else {
@@ -996,7 +1025,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
                     "$left $op\n$indent    ${right.replace("\n", "\n    ")}"
                 }
             } else {
-                "$left $op $right"
+                narrowedAssignment(expr.op, leftOperand, left, right, leftInferredKind) ?: "$left $op $right"
             }
         val isPlainNarrowArithOp =
             expr.op is BinOp.Add ||
@@ -1406,8 +1435,15 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                     val start = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
                     val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
                     val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    val elem =
+                        baseTy
+                            ?.asKotlinRenderedType()
+                            ?.takeIf { it.simpleName == "Vec" }
+                            ?.typeArgs
+                            ?.firstOrNull() ?: inferredVecElement(place.expr, selfTypeName)
+                    val whole = elem?.let { renderVecView(base, it) } ?: "$baseAtom.asSlice()"
                     if (start == null && end == null) {
-                        return "$baseAtom.asSlice()"
+                        return whole
                     }
                     val fromIdx = start ?: "0"
                     val toIdx =
@@ -1416,7 +1452,7 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                             rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
                             else -> end
                         }
-                    return "$baseAtom.asSlice().subList($fromIdx, $toIdx)"
+                    return "$whole.subList($fromIdx, $toIdx)"
                 }
                 val arrayView = renderLiveArrayView(base, baseTy)
                 if (arrayView != null) {

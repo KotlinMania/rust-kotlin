@@ -59,7 +59,7 @@ class ArrayWritesTest {
     }
 
     @Test
-    fun aPartOfAnArrayHeldInALocalIsStoredAfterEachUse() {
+    fun aPartOfAnArrayHeldInALocalIsThePlaceInTheArray() {
         val kt =
             translate(
                 """
@@ -77,18 +77,9 @@ class ArrayWritesTest {
                 }
                 """,
             )
-        assertContains(kt, "val part = limbs.asList().subList(2, n).toMutableList()")
-        assertContains(
-            kt,
-            """
-            |    parse(bytes, part)
-            |    for (partIdx in part.indices) limbs[(2) + partIdx] = part[partIdx]
-            |    part[1] = 7uL
-            |    for (partIdx in part.indices) limbs[(2) + partIdx] = part[partIdx]
-            |    return n
-            """.trimMargin(),
-        )
-        assertContains(kt, "val partsValue = part[0]")
+        assertContains(kt, "override fun set(index: Int, element: ULong): ULong = array[index].also { array[index] = element }")
+        assertContains(kt, "}.subList(2, n)\n    parse(bytes, part)\n    part[1] = 7uL\n    return n\n")
+        assertContains(kt, "}.subList(0, 3)\n    parse(bytes, part)\n    return part[0]\n")
     }
 
     @Test

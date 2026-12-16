@@ -1649,7 +1649,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "setupDealloc<T>(ivarsOffsetTFn)")
         assertContains(kt, "public fun <T> Allocated<T>.setIvars() where T : Defined")
         assertContains(kt, "public fun <T> new(raw: Int)")
-        assertContains(kt, "ArrayDeque((s).deref().toList())")
+        assertContains(kt, "Vec.from(s.deref().map({ it -> it.code() }).toList(), PrimitiveLayouts.I32)")
     }
 
     @Test
@@ -2985,7 +2985,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "val t = array[0]")
         assertContains(kt, "fmt: StringBuilder")
         assertContains(kt, "SeekFrom.Start(0uL)")
-        assertContains(kt, "Hasher.newWithKeys(0uL, 0uL)")
+        assertContains(kt, "Hasher.newWithKeys<S>(0uL, 0uL)")
     }
 
     @Test
@@ -3992,7 +3992,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "Pair(MutRef(allocateNativeCell(this.pos, PrimitiveLayouts.U64).rawAddress, PrimitiveLayouts.U64), this.inner)")
         assertContains(kt, "constPtrFromRustCast(OsFunctions.DEFAULT)")
         assertContains(kt, "rustDerefPtr<OsFunctions>(")
-        assertContains(kt, "rustDerefPtr<Custom>(c)")
+        assertContains(kt, "(Custom.TYPE_LAYOUT).readNative((c).rawAddress)")
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.mem.manuallydrop.ManuallyDrop")
         assertContains(kt, "val thisRef = ManuallyDrop.new(this)")
         assertContains(kt, "(thisRef).deref().field0")

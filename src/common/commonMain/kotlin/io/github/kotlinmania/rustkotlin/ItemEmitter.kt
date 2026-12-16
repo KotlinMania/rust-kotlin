@@ -485,6 +485,12 @@ internal inline fun <R> KotlinJ2KEmitter.withFunctionRenderScope(
     }
 }
 
+/** Whether the constant or static [rawName] is in one of the files that need each other while they are initialized. */
+internal fun KotlinJ2KEmitter.isInInitializationCycle(
+    rawName: String,
+    value: Expr,
+): Boolean = value !is Expr.Lit && expressionTypes?.isInInitializationCycle(rawName) == true
+
 internal fun KotlinJ2KEmitter.shouldEmitConstAsComputedGetter(renderedType: String): Boolean {
     val head =
         renderedType
@@ -550,7 +556,9 @@ private fun KotlinJ2KEmitter.renderConstOrStaticItem(
             typeText = renderedTy,
             initializerExpr = initExpr,
             multilineBatchIndent = headerContext.isBatchCrateOutput,
-            useComputedGetter = isConstItem && !isLocalItem && shouldEmitConstAsComputedGetter(renderedTy),
+            // A constant that is another module's one of the same name is read there, where it is read.
+            useComputedGetter = isConstItem && !isLocalItem && ((expr as? Expr.Path)?.path?.lastCleanIdent() == cleanRaw || shouldEmitConstAsComputedGetter(renderedTy)),
+            isLazy = declKeyword == "val " && !isLocalItem && renderedTy != "Unit" && isInInitializationCycle(cleanRaw, expr),
         ).render()
 }
 
@@ -772,12 +780,13 @@ internal fun KotlinJ2KEmitter.renderItemFn(
         sb.append(renderLeadingTrivia(item, indent))
         sb.append(renderKDocFromAttributes(item.attrs, indent))
         if (isTest) sb.append(indent).append("@kotlin.test.Test\n")
-        sb.append(indent).append(sigHeader)
+        val returnedByTest = currentEnclosingReturnRenderedType.takeIf { isTest && usesTaggedCoreResult() && it !in setOf(null, "Unit", "Nothing") }
+        if (returnedByTest == null) sb.append(indent).append(sigHeader)
         if (platform is CfgModuleEmission.Common) return@withFunctionRenderScope sb.toString()
         val fnBlock = item.block
         val retType = extractReturnSynType(item.sig.output)
         val panicExpectation = if (isTest) extractRustPanicExpectation(item.attrs) else null
-        val bodyIndent = if (panicExpectation == null) indent else "$indent    "
+        val bodyIndent = if (panicExpectation == null && returnedByTest == null) indent else "$indent    "
         val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
         val rawFnIdent = item.sig.cleanFnName()
         val canHoistScopeObject =
@@ -882,16 +891,37 @@ internal fun KotlinJ2KEmitter.renderItemFn(
                     externBody
                 } else {
                     val shadows = computeReassignedParamShadows(item.sig, fnBlock, "$bodyIndent    ", selfTypeName = null)
-                    renderBlock(
-                        fnBlock,
-                        bodyIndent,
-                        selfTypeName = null,
-                        returnType = retType,
-                        leadingInjectedLines = shadows,
-                        allowExpressionBody = panicExpectation == null,
-                    )
+                    val heldParts = writtenHeldParts(item.sig, null)
+                    val rendered =
+                        renderBlock(
+                            fnBlock,
+                            bodyIndent,
+                            selfTypeName = null,
+                            returnType = retType,
+                            leadingInjectedLines = shadows,
+                            allowExpressionBody = panicExpectation == null && heldParts.isEmpty(),
+                        )
+                    putBackHeldParts(rendered, shadows, heldParts, fnBlock, bodyIndent)
                 }
             }
+        if (returnedByTest != null) {
+            // Kotlin's test functions return nothing: a Rust test fails with the `Err` that it returns.
+            val name = sigHeader.substringBefore('(').substringAfterLast(' ')
+            sb.append(indent).append(sigHeader.substringBefore('(')).append("() {\n")
+            sb
+                .append(bodyIndent)
+                .append(sigHeader.removePrefix(vis))
+                .append(' ')
+                .append(body)
+            sb
+                .append("\n")
+                .append(bodyIndent)
+                .append(name)
+                .append("().unwrap()\n")
+                .append(indent)
+                .append('}')
+            return@withFunctionRenderScope sb.toString()
+        }
         sb.append(" ")
         sb.append(if (panicExpectation == null) body else wrapRustPanicTestBody(body, indent, panicExpectation))
         sb.toString()
@@ -1834,8 +1864,9 @@ private class StructDeclarationEmitter(
                     if (liveField != null) {
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = $selfTypeWithGenerics(${liveField.first}, fieldLayout)"
                     } else {
+                        val declared = item.fieldsByKotlinName()
                         "$indent    public ${cloneMod}fun clone(): $selfTypeWithGenerics = " +
-                            "$typeName(${(fieldNameAndTypes.map { emitter.cloneFieldText(it.first, it.second) } + constsToPass).joinToString(", ")})"
+                            "$typeName(${(fieldNameAndTypes.map { (name, type) -> emitter.cloneFieldText(name, type, declared[name]?.ty) } + constsToPass).joinToString(", ")})"
                     }
             }
             if (!isDataClass && !isOpaqueHandle && liveField == null) {
@@ -1876,8 +1907,10 @@ private class StructDeclarationEmitter(
                     extraMembers.none { it.trimStart().startsWith("override fun toString(") } &&
                     !attachedImplDefinesInstanceMethod(effectiveAttachedImpls, "toString")
                 ) {
-                    val fieldParts = fieldNameAndTypes.joinToString(", ") { (fName, _) -> "$fName=\$$fName" }
-                    extraMembers += "$indent    override fun toString(): String = \"$typeName($fieldParts)\""
+                    extraMembers += "$indent    override fun toString(): String = \"${emitter.renderDerivedDebugText(item, fieldNameAndTypes)}\""
+                }
+                if (!isLocalItem && typeParamCount > 0 && extraMembers.none { "override fun toString(" in it }) {
+                    emitter.renderTextOfInstance(item, effectiveAttachedImpls, "$indent    ")?.let { extraMembers += it }
                 }
             }
             appendAutoCloseableDropBridgeIfEligible(effectiveAttachedImpls, liveField, isDataClass, useBodyPropertiesForLargeStruct, superTraits, extraMembers)
@@ -2157,6 +2190,7 @@ private class StructDeclarationEmitter(
                 } else {
                     null
                 }
+                ?: StructLayoutComputer.nativeWrapperFieldLayoutExpr(item, emitter)
                 ?: run {
                     CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.NativeHandleTypeLayout")
                     "NativeHandleTypeLayout()"
@@ -2855,6 +2889,11 @@ internal fun KotlinJ2KEmitter.renderItemEnum(
             }
         }
         if (typeParams.isEmpty()) enumCloneText(item, typeName, "$indent    ")?.let { sb.append('\n').append(it).append('\n') }
+        if (hasDeriveTrait(item.attrs, "Debug") && !useFinalAbiLayout && "fun toString(" !in attachedMembers) {
+            withGenericParamScope(item.generics, extraTypeParams = enumParamRenames.values + enumAssocTypeParamNames) {
+                renderDerivedDebug(item, selfTypeWithGenerics, "$indent    ")
+            }?.let { sb.append('\n').append(it).append('\n') }
+        }
         if (attachedMembers.isNotEmpty()) sb.append('\n').append(attachedMembers).append('\n')
         sb.append(indent).append("}")
         sb.toString()

@@ -289,7 +289,12 @@ internal class ForeignTraitModule private constructor(
             collectUseLeaves(item.tree, emptyList(), leaves)
             leaves.filter { isOwnPath(it.segments.dropLast(1)) && it.alias == null }.mapTo(used) { it.segments.last() }
         }
-        val text = file.toTokenStream().toString().filterNot(Char::isWhitespace)
+        val text =
+            WITH_OWN_TOKENS
+                .foldFile(file)
+                .toTokenStream()
+                .toString()
+                .filterNot(Char::isWhitespace)
         val key = instances.entries.singleOrNull { (_, type) -> type.toTokenStream().toString().filterNot(Char::isWhitespace) in text }?.key ?: return file
         val aliases =
             file.items
@@ -455,10 +460,13 @@ internal class ForeignTraitModule private constructor(
 /** Every [ForeignTraitModule] of the crate being translated. */
 internal class ForeignTraitInstances(
     sources: List<Pair<String, String>>,
+    /** Those and the files that only tests have. */
+    sourcesWithTests: List<Pair<String, String>> = sources,
 ) {
     val shapes = ShapeImplementations(sources)
     private val merged = MergedTraits(sources)
     private val held = HeldIterators(sources)
+    private val passed = PassedFunctions(sourcesWithTests)
 
     private val modules: List<ForeignTraitModule> by lazy(LazyThreadSafetyMode.NONE) {
         sources.mapNotNull { (path, text) ->
@@ -472,7 +480,7 @@ internal class ForeignTraitInstances(
 
     fun rewrite(file: File): File {
         ForeignTraitModule.of(emptyList(), file)?.let { return it.instantiate(file) }
-        return modules.fold(shapes.rewrite(merged.rewrite(held.rewrite(file)))) { rewritten, module -> module.useInstances(rewritten) }
+        return modules.fold(shapes.rewrite(merged.rewrite(held.rewrite(passed.rewrite(file))))) { rewritten, module -> module.useInstances(rewritten) }
     }
 
     private companion object {
@@ -514,3 +522,11 @@ private fun Item.declaredTypeName(): String? =
     }
 
 internal fun String.camelToSnake(): String = replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), "_").lowercase()
+
+/** Copies the tokens of what `syn` keeps unread, such as a `macro` item, which writing it as a token stream would take out of the file. */
+private val WITH_OWN_TOKENS =
+    object : Fold() {
+        override fun foldItem(i: Item): Item = if (i is Item.Verbatim) Item.Verbatim(i.tokens.clone()) else super.foldItem(i)
+
+        override fun foldImplItem(item: ImplItem): ImplItem = if (item is ImplItem.Verbatim) ImplItem.Verbatim(item.tokens.clone()) else super.foldImplItem(item)
+    }

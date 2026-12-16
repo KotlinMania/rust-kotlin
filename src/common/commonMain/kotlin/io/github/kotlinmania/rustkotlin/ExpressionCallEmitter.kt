@@ -636,7 +636,8 @@ internal class CallLoweringContext(
                                 )
                         )
                 val adaptedArg0 = if (arg0IsKotlinIter) "Iterable { ${renderedArgList[0]} }" else renderedArgList[0]
-                return "$fnRef($adaptedArg0)"
+                val layout = emitter.inferredVecElement(expr, selfTypeName)?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
+                return "$fnRef($adaptedArg0$layout)"
             }
         }
         if (plainCalleeBase == "FromIterator.fromIter" || plainCalleeBase.endsWith(".FromIterator.fromIter")) {
@@ -2493,14 +2494,19 @@ internal class CallLoweringContext(
                         }
                     }?.getOrNull(argIdx)
                     ?.takeIf { it.isNotEmpty() }
+                    ?: emitter.expectedRenderedType(argExpr).takeIf { paramSynTy == null && emitter.extractSingleSegmentLocalKotlinName(expr.func) == calleeBase }
             } else {
                 null
             }
-        val rawDerefTargetTy =
+        val toldDerefTargetTy =
             paramSynTy?.let { emitter.renderType(it, calleeOwnerSelf).trim() }
                 ?: expectedParamSimpleType
                 ?: stdlibCollectionParamFallback
                 ?: localFnParamFallback
+        // `Aad::from(aad: A)`, where the functions of `Aad<A>` only turn an `A` into a slice, takes the slice in Kotlin.
+        val inferredListTy =
+            emitter.expectedRenderedType(argExpr)?.takeIf { toldDerefTargetTy != null && '<' !in toldDerefTargetTy && toldDerefTargetTy !in PRIMITIVE_ARRAY_TYPES && it.startsWith("List<") }
+        val rawDerefTargetTy = inferredListTy ?: toldDerefTargetTy
         val explicitCallTypeArgs =
             (
                 (emitter.unwrapParenOrGroupExpr(expr.func) as? Expr.Path)
@@ -2586,7 +2592,7 @@ internal class CallLoweringContext(
             !finalCoerced.startsWith("MutableList(") &&
             (
                 finalCoerced.trim() in emitter.currentAddressableLocals ||
-                    (argInferredTy?.startsWith("List<") == true && !emitter.isMutableBorrow(argExpr))
+                    (argInferredTy?.startsWith("List<") == true && !emitter.isLentForWriting(argExpr, paramSynTy))
             )
         ) {
             return "${emitter.atomicRecvExpr(argExpr, finalCoerced)}.toMutableList()"
@@ -2639,7 +2645,7 @@ internal class CallLoweringContext(
                 return "{ fnArg0 -> $atom.callMut(fnArg0) }"
             }
         }
-        return emitter.coerceUByteArrayArgToCollection(argExpr, finalCoerced, effectiveArgTy, derefTargetTy)
+        return emitter.coerceUByteArrayArgToCollection(argExpr, finalCoerced, effectiveArgTy, derefTargetTy, paramSynTy)
     }
 
     private fun stdEnvExpectsOsStr(rawPath: List<String>, argIdx: Int): Boolean {
@@ -4371,7 +4377,8 @@ internal fun KotlinJ2KEmitter.registerCompanionExtensionImportIfNeeded(
         if (effectiveSubpkg != null && effectiveSubpkg != curSub) {
             val fq = if (effectiveSubpkg.isEmpty()) "$nsPrefix.$methodPart" else "$nsPrefix.$effectiveSubpkg.$methodPart"
             CoreIntrinsicLowering.registerCoreImport(this, fq)
-            if (overloadable) {
+            // Methods of one name on two types, each written in a file of its own: Kotlin tells them apart by the receiver.
+            if (overloadable || "$effectiveOwnerSimple.$methodPart" in headerContext.crateInstanceMethodKeys) {
                 overloadableExtensionImports += "import $fq"
             }
         }
@@ -5543,7 +5550,7 @@ private object KernelContainerFactoryCallRule : CalleeDispatchRule() {
                 null
             }
         val elemTy =
-            (explicitElem ?: expectedContainerElem ?: arg0Elem)
+            (explicitElem ?: (if (owner == "Vec") emitter.inferredVecElement(ctx.expr, ctx.selfTypeName) else null) ?: expectedContainerElem ?: arg0Elem)
                 ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
                 ?: return null
         val elemLayout = emitter.resolveRenderedTypeLayoutExpr(elemTy)
@@ -5739,9 +5746,10 @@ private fun tryRenderDeclarativeCalleeRules(
                     "arg1I32" -> emitter.coerceNumericArgIfNeeded(ctx.nonUnitArgs[1], arg(1), NumericKind.I32, ctx.selfTypeName)
                     "arg0PointeeLayout" -> emitter.resolveRawPointerPointeeLayout(ctx.nonUnitArgs[0], ctx.selfTypeName)
                     "maybeUninitCallLayout" ->
-                        emitter.resolveRenderedTypeLayoutExpr(
-                            emitter.resolveMaybeUninitElementRenderedType(ctx.expr, callee, ctx.selfTypeName),
-                        )
+                        emitter.uninitArrayLayout(ctx.expr, ctx.selfTypeName)
+                            ?: emitter.resolveRenderedTypeLayoutExpr(
+                                emitter.resolveMaybeUninitElementRenderedType(ctx.expr, callee, ctx.selfTypeName),
+                            )
                     "maybeUninitArg0Layout" -> {
                         val elemTy =
                             emitter.inferExprRenderedType(ctx.nonUnitArgs[0], ctx.selfTypeName)?.takeIf { it.isNotEmpty() && it != "Any?" }
@@ -6487,17 +6495,10 @@ internal fun KotlinJ2KEmitter.renderPrimitiveFromBytesCall(
             when (primRaw) {
                 "u128", "U128" -> "U128"
                 "i128", "I128" -> "I128"
-                "f128", "F128" -> {
-                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.F128")
-                    "F128"
-                }
-                else -> {
-                    val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)
-                    CoreIntrinsicLowering.registerCoreImport(this, "$coreNs.F16")
-                    "F16"
-                }
+                "f128", "F128" -> "F128"
+                else -> "F16"
             }
+        CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.$owner")
         return "$owner.$fn($argRendered)"
     }
     val effectiveArg = unwrapTryIntoUnwrapExpr(argExpr) ?: argExpr
@@ -7072,6 +7073,7 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
     renderedArg: String,
     argumentType: String?,
     declaredTargetTy: String?,
+    parameter: SynType? = null,
 ): String {
     val argInferredTy = expandValueAlias(argumentType)
     if (argInferredTy in PRIMITIVE_ARRAY_TYPES && expressionTypes?.isTakenAsArray(argExpr) == true) return renderedArg
@@ -7113,11 +7115,11 @@ internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
         return when (targetCollectionTy) {
             "List<UByte>", "Iterable<UByte>", "Collection<UByte>" -> "$renderedArg.toList()"
             "MutableList<UByte>" ->
-                renderLiveArrayView(renderedArg, argInferredTy).takeIf { isMutableBorrow(argExpr) } ?: "$renderedArg.toMutableList()"
+                renderLiveArrayView(renderedArg, argInferredTy).takeIf { isLentForWriting(argExpr, parameter) } ?: "$renderedArg.toMutableList()"
             else -> renderedArg
         }
     }
-    return coercePrimitiveArrayToList(trimmed, cleanArgTy, cleanTarget) ?: renderedArg
+    return coercePrimitiveArrayToList(trimmed, cleanArgTy, cleanTarget, isLentForWriting(argExpr, parameter)) ?: renderedArg
 }
 
 /** Whether [type] is unknown, or a collection of what is no number: of `T`, which a call gives a number for. */
@@ -7145,6 +7147,7 @@ private fun KotlinJ2KEmitter.coercePrimitiveArrayToList(
     renderedArg: String,
     arrayType: String?,
     targetType: String?,
+    isLentForWriting: Boolean,
 ): String? {
     if (arrayType == null || arrayType == "UByteArray" || arrayType !in PRIMITIVE_ARRAY_TYPES) return null
     val element = PrimitiveArrayTypeCatalog.elemType(arrayType, "Float")
@@ -7153,7 +7156,12 @@ private fun KotlinJ2KEmitter.coercePrimitiveArrayToList(
     if (target.singleTypeArg?.trim()?.let(::aliasedElementType) != element) return null
     return when (target.simpleName) {
         "List", "Iterable", "Collection" -> "$renderedArg.asList()"
-        "MutableList" -> "$renderedArg.toMutableList()"
+        "MutableList" ->
+            if (isLentForWriting) {
+                renderLiveArrayView(renderedArg, arrayType) ?: renderOwnArrayView(renderedArg, arrayType, "")
+            } else {
+                "$renderedArg.toMutableList()"
+            }
         else -> null
     }
 }

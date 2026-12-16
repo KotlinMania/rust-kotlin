@@ -501,6 +501,15 @@ internal class ModuleScopeBuilder(
         return null
     }
 
+    /** Whether the local that [rawName] names is one that is written, or null where it names none. */
+    fun isWrittenLocal(rawName: String): Boolean? {
+        for (i in (1 until locals.size).reversed()) {
+            val (_, bindingId) = scopeAtLevel(i).getName(rawName) ?: continue
+            return scopeData.getBinding(bindingId).assignCount == AssignCount.Any
+        }
+        return null
+    }
+
     fun isSmartCastableLocalKotlinName(kotlinName: String): Boolean {
         for (i in (1 until locals.size).reversed()) {
             for ((_, pair) in scopeAtLevel(i).mp) {

@@ -450,6 +450,7 @@ internal fun KotlinJ2KEmitter.transparentTransmuteField(type: String, selfTypeNa
 
 internal fun KotlinJ2KEmitter.resolveRawPointerPointeeLayout(ptrExpr: Expr, selfTypeName: String?): String {
     (sourceInitializerType(ptrExpr) as? SynType.Ptr)?.elem?.let { pointeeSyn ->
+        elementLayoutBehindPointer(ptrExpr, renderType(pointeeSyn, selfTypeName))?.let { return it }
         return CoreIntrinsicLowering.resolveTypeLayoutExpression(pointeeSyn, selfTypeName, this)
     }
     val pointeeKt =
@@ -457,7 +458,7 @@ internal fun KotlinJ2KEmitter.resolveRawPointerPointeeLayout(ptrExpr: Expr, self
             ?.trim()
             ?.takeIf { it.isNotEmpty() && it != "*" }
     if (pointeeKt != null) {
-        return resolveRenderedTypeLayoutExpr(pointeeKt)
+        return elementLayoutBehindPointer(ptrExpr, pointeeKt) ?: resolveRenderedTypeLayoutExpr(pointeeKt)
     }
     val methodTurbofishType =
         (unwrapParenOrGroupExpr(ptrExpr) as? Expr.MethodCall)
@@ -632,6 +633,19 @@ internal fun KotlinJ2KEmitter.isMutableBorrow(expr: Expr): Boolean {
     val source = unwrapParenOrGroupExpr(expr)
     if (source is Expr.Reference) return source.mutability != null
     return (sourceInitializerType(source)?.let(::unwrapSynType) as? SynType.Reference)?.mutability != null
+}
+
+/** Whether [argument] is lent to be written to, as a `&mut` or for a parameter of the type [parameter], which is one. */
+internal fun KotlinJ2KEmitter.isLentForWriting(argument: Expr, parameter: SynType?): Boolean {
+    if (isMutableBorrow(argument)) return true
+    val declared = parameter ?: expressionTypes?.expectedOf(argument) ?: return false
+    return (unwrapSynType(declared) as? SynType.Reference)?.mutability != null
+}
+
+/** The layout of the array that `MaybeUninit::uninit()` is the memory for, where the type of [call] tells its length. */
+internal fun KotlinJ2KEmitter.uninitArrayLayout(call: Expr, selfTypeName: String?): String? {
+    val array = expressionTypes?.uninitializedOf(call)?.let(::unwrapSynType) as? SynType.Array ?: return null
+    return sourcePointerLayout(array, selfTypeName)
 }
 
 internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(

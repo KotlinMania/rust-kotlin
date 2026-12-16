@@ -285,6 +285,9 @@ internal class KotlinJ2KEmitter(
     internal var currentExpectedParseTargetType: String? = null
     internal var currentMutableListLocals: Set<String> = emptySet()
     internal var currentVecLocals: Set<String> = emptySet()
+
+    /** The local that stands for the array of a newtype in native memory, while a statement writes to parts of it. */
+    internal var currentHeldArrays: Map<String, String> = emptyMap()
     internal var currentDequeLocals: Set<String> = emptySet()
     internal var currentIterableLocals: Set<String> = emptySet()
     internal var currentTypedLocals: Map<String, String> = emptyMap()
@@ -304,9 +307,6 @@ internal class KotlinJ2KEmitter(
     /** Whether the file needs [renderReadBackByValue]. */
     internal var readsBackByValue: Boolean = false
     internal var currentCopiedRead: CopiedRead? = null
-
-    /** The statement that stores each local part of an array in the array again, by the Kotlin name of the local. */
-    internal var currentArrayPartWriteBacks: Map<String, String> = emptyMap()
     internal var currentStackMutRefLocals: Map<String, String> = emptyMap()
     internal var currentBlockUsesStackFrame: Boolean = false
     internal var currentAddressableArrayElementTypes: Map<String, SynType> = emptyMap()
@@ -1931,6 +1931,8 @@ private fun Item.initializer(): Expr? =
         else -> null
     }
 
+private fun Item.isCheck(): Boolean = this is Item.Const && (ty as? SynType.Tuple)?.elems?.isEmpty() == true
+
 /**
  * [items] with the constants and statics in the order their initializers need: Rust lets one name another that is
  * declared after it, where a Kotlin property would be read before it is set.
@@ -2006,6 +2008,8 @@ internal fun topologicallySortConstItems(items: List<Item>): List<Item> {
     for (i in constItems.indices) {
         if (state[i] == 0) dfs(i)
     }
+    // What a check reads can be in a file that reads the constants of this one.
+    orderedConsts.sortBy { it.isCheck() }
 
     val result = items.toMutableList()
     for ((slotIdx, targetPos) in constIndices.withIndex()) {

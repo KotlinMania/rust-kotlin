@@ -2,18 +2,17 @@ package io.github.kotlinmania.rustkotlin
 
 import io.github.kotlinmania.procmacro2.TokenStream
 import io.github.kotlinmania.procmacro2.TokenTree
+import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.File
 import io.github.kotlinmania.syn.FnArg
-import io.github.kotlinmania.syn.GenericArgument
 import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.Lit
 import io.github.kotlinmania.syn.ModContent
-import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Signature
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.TraitItem
@@ -37,11 +36,22 @@ internal class Place(
     }
 }
 
+private val EXPECTED_PANIC = Regex("should_panic\\s*\\(\\s*expected\\s*=\\s*\"([^\"\\\\]+)\"")
+
 /** What rustc infers of the bodies of the crate being translated, for each target profile. */
 internal class CrateInference(
     private val crate: ExpandedCrate,
 ) {
     private val compiled = hashMapOf<CfgTargetProfile, CompiledCrate>()
+    private val cycles = hashMapOf<List<CfgTargetProfile>, Set<Pair<List<String>, String>>>()
+    private val differsByTarget: Boolean by lazy(LazyThreadSafetyMode.NONE) {
+        !crate.isOfIntegrationTest && crate.sources.any { (_, text) -> "target_arch" in text || SYSTEM_PREDICATES.any { it in text } }
+    }
+
+    /** What the tests of the crate look for in the message of a panic: `#[should_panic(expected = "…")]`. */
+    val expectedPanics: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
+        crate.sources.flatMapTo(linkedSetOf()) { (_, text) -> EXPECTED_PANIC.findAll(text).map { it.groupValues[1] } }
+    }
 
     /** What the crates declare that this one is compiled with. */
     var dependencies: List<CrateFile> = emptyList()
@@ -49,11 +59,32 @@ internal class CrateInference(
             if (field === declared || declared.isEmpty()) return
             field = declared
             compiled.clear()
+            cycles.clear()
         }
 
     private fun current(): CompiledCrate {
         val profile = TranslationSession.cfgTargetProfile
         return compiled.getOrPut(profile) { CompiledCrate(crate.files(profile), dependencies) }
+    }
+
+    /**
+     * Whether the constant [name] of [module] is in one of those files that need each other while they are initialized, on any
+     * target: which files a file needs can depend on the target, where the Kotlin for several of them is written once.
+     */
+    fun isInInitializationCycle(module: List<String>, name: String): Boolean {
+        val profile = TranslationSession.cfgTargetProfile
+        val constant = index.fileModule(module) to name
+        if (constant in cycles.getOrPut(listOf(profile)) { InitializationCycles(index).constants }) return true
+        if (!differsByTarget) return false
+        val product = profile.copy(enabledCfgFlags = profile.enabledCfgFlags - "test", disabledCfgFlags = profile.disabledCfgFlags + "test")
+        val targets = ArchitectureTarget.all.profiles(product).distinctBy { Triple(it.targetArch, it.targetOs, it.systems.isNotEmpty()) }
+        return constant in
+            cycles.getOrPut(targets) {
+                targets.flatMapTo(hashSetOf()) { target ->
+                    TranslationSession.cfgTargetProfile = target
+                    InitializationCycles(CrateIndex(crate.compile(target))).constants.also { TranslationSession.cfgTargetProfile = profile }
+                }
+            }
     }
 
     /** [file] with what rustc infers of its calls written out. */
@@ -75,12 +106,23 @@ internal class CrateInference(
     val index: CrateIndex get() = current().index
 
     /**
-     * The members that Cargo features give types which [common], the profile of common code, has without them, each with the
-     * module of its block. They are extensions, as [FeatureItems] writes them, which a file of another package has to import.
+     * The members that Cargo features and `cfg(test)` give types which [common], the profile of common code, has without them,
+     * each with the module of its block. They are extensions, as [FeatureItems] and the files of tests write them, which a file
+     * of another package has to import.
      */
     fun membersAddedTo(common: CfgTargetProfile): Map<String, List<List<String>>> {
         val feature = TranslationSession.cfgTargetProfile
-        if (crate.sources.isEmpty() || feature.enabledFeatures.orEmpty().isEmpty() || feature.enabledFeatures == common.enabledFeatures) return emptyMap()
+        val hasFeatures = feature.enabledFeatures.orEmpty().isNotEmpty() && feature.enabledFeatures != common.enabledFeatures
+        val hasTests = "test" in feature.enabledCfgFlags && "test" !in common.enabledCfgFlags
+        if (crate.sources.isEmpty() || !(hasFeatures || hasTests)) return emptyMap()
+        val product = feature.copy(enabledCfgFlags = feature.enabledCfgFlags - "test", disabledCfgFlags = feature.disabledCfgFlags + "test")
+
+        fun isAdded(attributes: List<Attribute>): Boolean {
+            if (hasFeatures && featurePartitionOf(attributes, emptyMap()) != null) return true
+            if (!hasTests) return false
+            TranslationSession.cfgTargetProfile = product
+            return isDocOnlyCfgAttribute(attributes).also { TranslationSession.cfgTargetProfile = feature }
+        }
         val index = index
         TranslationSession.cfgTargetProfile = common
         val without = this.index
@@ -92,7 +134,7 @@ internal class CrateInference(
                 val path = (unwrapSynType(impl.item.selfType) as? SynType.Path)?.path?.cleanIdentStrings() ?: return@flatMap emptyList()
                 val type = index.resolve(path, impl.module)?.takeIf { it.path in commonTypes } ?: return@flatMap emptyList()
                 impl.item.items
-                    .filter { !implItemHasDocOnlyCfg(it) && featurePartitionOf(impl.item.attrs + it.attributes, emptyMap()) != null }
+                    .filter { !implItemHasDocOnlyCfg(it) && isAdded(impl.item.attrs + it.attributes) }
                     .mapNotNull { member ->
                         when (member) {
                             is ImplItem.Fn -> rustFunctionIdentToKotlin(member.sig.ident.toString())
@@ -170,11 +212,12 @@ internal class CompiledCrate(
         functions.filter { it.functionsOfOwnTypes().isNotEmpty() }.mapTo(hashSetOf()) { it.cleanFnName() }
     }
 
-    /** `collect`, where the crate has a type parameter that is made by it. */
+    /** `collect`, where the crate has a type parameter that is made by it, and the functions whose caller says what is made. */
     private val ofCollected: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
         val generics = index.items.mapNotNull { (it.item as? Item.Fn)?.sig?.generics } + index.impls.flatMap { impl -> impl.item.fns().map { it.sig.generics } + impl.item.generics }
         val isMade = generics.any { own -> own.parameterNames().any { name -> own.boundsOf(name).any { it.lastCleanIdent() == "FromIterator" } } }
-        if (isMade) setOf("collect") else emptySet()
+        if (!isMade) return@lazy emptySet()
+        index.impls.flatMap { impl -> impl.item.fns().filter { impl.item.collectedParameters(it.sig).isNotEmpty() } }.mapTo(hashSetOf("collect")) { it.sig.cleanFnName() }
     }
 
     /** The methods of the crate's traits that take integers, which a literal given to one of a `dyn Trait` has to be. */
@@ -202,7 +245,11 @@ internal class CompiledCrate(
 
     private fun Generics.typeParameters(): List<String> = params.toList().mapNotNull { (it as? GenericParam.TypeParam)?.ident?.cleanIdent() }
 
-    fun isUntold(function: String?): Boolean = function in untold
+    fun isUntold(function: String?, place: Place): Boolean = function in untold || function in untoldIn(place)
+
+    /** Those of the functions that the bodies around [place] declare. */
+    private fun untoldIn(place: Place): Set<String> =
+        place.declared.filterValues { declared -> (declared.item as? Item.Fn)?.sig?.let { onlyInResult(it, it.generics).isNotEmpty() } == true }.keys
 
     fun isOfUntoldType(function: String?): Boolean = function in ofUntoldTypes
 
@@ -232,14 +279,14 @@ internal class CompiledCrate(
     }
 
     private val inferredAnywhere: Set<String> by lazy(LazyThreadSafetyMode.NONE) {
-        inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + ofShapes + ofPhantoms + takingFunctions + ofObjects + ofCollected + setOf("try_into", "default")
+        inferred + index.arrayMethods.keys + untold + ofUntoldTypes + projecting + ofShapes + ofPhantoms + takingFunctions + ofObjects + ofCollected + setOf("try_into", "default", "From", "size_of", "align_of")
     }
 
     /** Whether [tokens], a body at [place], may leave something out that [InferredCalls] writes. */
     fun leavesOut(place: Place, tokens: TokenStream): Boolean {
         val impl = place.impl
         val isInferredType = impl != null && (impl.generics.hasConst() || impl.selfType.toTokenStream().hasAnyIdent(inferred))
-        return tokens.hasAnyIdent(if (isInferredType) inferredAnywhere + "Self" else inferredAnywhere)
+        return tokens.hasAnyIdent(if (isInferredType) inferredAnywhere + "Self" else inferredAnywhere) || tokens.hasAnyIdent(untoldIn(place))
     }
 
     /** The functions that the crate calls instead of the methods of [CrateIndex.arrayMethods]. */
@@ -262,7 +309,7 @@ internal class CompiledCrate(
     private val heads: List<Pair<List<String>, Set<String>>> by lazy(LazyThreadSafetyMode.NONE) {
         buildList {
             fun visit(module: List<String>, items: List<Item>) {
-                add(module to items.mapNotNullTo(hashSetOf(), ::headOf))
+                add(module to headsOf(items))
                 for (item in items) {
                     if (item is Item.Mod) (item.content as? ModContent.Inline)?.let { visit(module + item.ident.cleanIdent(), it.items) }
                 }
@@ -274,16 +321,44 @@ internal class CompiledCrate(
     /** The module that [file] holds, or holds a part of. */
     fun moduleOf(file: File): List<String>? {
         files.firstOrNull { it.file === file }?.let { return it.module }
-        val declared = file.items.filterNot(::itemHasDocOnlyCfg).mapNotNullTo(hashSetOf(), ::headOf)
+        val declared = headsOf(file.items.filterNot(::itemHasDocOnlyCfg))
         if (declared.isEmpty()) return null
-        heads.filter { (_, all) -> all.containsAll(declared) }.minByOrNull { (_, all) -> all.size }?.let { return it.first }
-        // What was rewritten of the file reads otherwise than in the crate: most of it is still what its module has.
-        val (module, all) = heads.maxByOrNull { (_, all) -> declared.count(all::contains) } ?: return null
-        return module.takeIf { declared.count(all::contains) * 2 > declared.size }
+        val possible = heads.filter { (_, all) -> all.containsAll(declared) }
+        // The tests of two modules can read the same: those are meant that are in the file being translated.
+        val translated = translatedModule()
+        val own = possible.filter { (module, _) -> index.fileModule(module) == translated }
+        own.ifEmpty { possible }.minByOrNull { (_, all) -> all.size }?.let { return it.first }
+        // What was rewritten of the file reads otherwise than in the crate: it is the module that alone has the most of what is left.
+        val alone =
+            declared.mapNotNull { head ->
+                heads
+                    .filter { (_, all) -> head in all }
+                    .map { it.first }
+                    .distinct()
+                    .singleOrNull()
+            }
+        val counts = alone.groupingBy { it }.eachCount()
+        val most = counts.values.maxOrNull() ?: return null
+        return counts.filterValues { it == most }.keys.singleOrNull()
     }
+
+    /** The module whose file is being translated, or null where none is. */
+    private fun translatedModule(): List<String>? {
+        val path = TranslationSession.translatedPath?.removeSuffix(".rs")?.split('/') ?: return null
+        val place = if (path.last() in ExpandedCrate.MODULE_ROOTS) path.dropLast(1) else path
+        return files.map { it.module }.filter { place.takeLast(it.size) == it }.maxByOrNull { it.size }
+    }
+
+    /** What [items] declare and use, with the same of each module inside them: all that a file of inline tests has. */
+    private fun headsOf(items: List<Item>): Set<String> =
+        items.flatMapTo(hashSetOf()) { item ->
+            val inline = (item as? Item.Mod)?.content as? ModContent.Inline
+            if (inline == null) listOfNotNull(headOf(item)) else headsOf(inline.items).map { "${item.ident.cleanIdent()}::$it" }
+        }
 
     private fun headOf(item: Item): String? =
         when (item) {
+            is Item.Use -> "use ${item.tree.toTokenStream()}"
             is Item.Fn -> "fn ${item.sig.toTokenStream()}"
             is Item.Struct -> "struct ${item.ident} ${item.fields.toTokenStream()}"
             is Item.Enum -> "enum ${item.ident}"
@@ -359,35 +434,13 @@ internal class CompiledCrate(
             known.name == RustType.MUT_POINTER -> "*mut ${arguments[0]}"
             known.name == "Wrapping" -> "core::num::Wrapping$generics"
             known.name == "str" -> "&str"
+            known.name == "String" -> "alloc::string::String"
             known.isParameter || known.name in WRITABLE -> known.name + generics
             known.name in RustType.NON_ZERO -> "core::num::${known.name}"
             known.name == "RangeFrom" -> "core::ops::${known.name}$generics"
             else -> null
         }
     }
-
-    /**
-     * The parameters of the type [item] that its functions only ask to be turned into one type, as `impl<A: AsRef<[u8]>> Aad<A>`
-     * does: these functions have an `Aad<List<UByte>>` in Kotlin, whatever `A` is.
-     */
-    fun convertedArguments(item: CrateItem): Set<Int> =
-        index.implsOf(item).flatMapTo(hashSetOf()) { impl ->
-            val arguments =
-                (impl.item.selfType as? SynType.Path)
-                    ?.path
-                    ?.segments
-                    ?.last()
-                    ?.arguments as? PathArguments.AngleBracketed
-            val converted = impl.item.generics.convertedParameters()
-            arguments
-                ?.args
-                ?.toList()
-                .orEmpty()
-                .filter { it !is GenericArgument.LifetimeArg }
-                .withIndex()
-                .filter { (_, argument) -> ((argument as? GenericArgument.TypeArg)?.type as? SynType.Path)?.path?.singleSegment()?.cleanIdent() in converted }
-                .map { it.index }
-        }
 
     /** The names that [module] has for [item]. */
     fun pathOf(item: CrateItem, module: List<String>): List<String> {

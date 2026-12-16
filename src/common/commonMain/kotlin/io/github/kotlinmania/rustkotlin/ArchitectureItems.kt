@@ -330,7 +330,7 @@ internal fun Item.Impl.addsMethodsForAnArchitecture(): Boolean =
         items.all { it is ImplItem.Fn && it.sig.hasSelfReceiver() }
 
 /** What each name that a `use` or a `mod` of [items] brings in stands for. */
-private fun importedPaths(items: List<Item>): Map<String, Set<String>> {
+internal fun importedPaths(items: List<Item>): Map<String, Set<String>> {
     val paths = hashMapOf<String, MutableSet<String>>()
     for (item in items) {
         when (item) {
@@ -346,7 +346,7 @@ private fun importedPaths(items: List<Item>): Map<String, Set<String>> {
     return paths
 }
 
-private fun TokenStream.mentionsAny(names: Set<String>): Boolean {
+internal fun TokenStream.mentionsAny(names: Set<String>): Boolean {
     var afterDot = false
     for (tree in clone().toList()) {
         when (tree) {

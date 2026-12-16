@@ -592,6 +592,10 @@ internal class CrateSymbolInspector(
     val ffiReferencedTypeNames: MutableSet<String> = linkedSetOf()
     val allUseItems: MutableList<Item.Use> = mutableListOf()
     val blockLocalUseItems: MutableSet<Item.Use> = linkedSetOf()
+    private val inlineModulesOfUses = mutableListOf<Pair<Item.Use, Int>>()
+
+    /** How many inline modules of the file are around [use], or null where it was not read with the file. */
+    fun inlineModulesAround(use: Item.Use): Int? = inlineModulesOfUses.firstOrNull { it.first === use }?.second
     val enumVariantSimpleNames: MutableSet<String> = linkedSetOf()
     val enumVariantsByOwner: MutableMap<String, MutableSet<String>> = linkedMapOf()
     val fieldlessEnumWithoutDiscriminantsByName: MutableSet<String> = linkedSetOf()
@@ -628,6 +632,7 @@ internal class CrateSymbolInspector(
         localExternalModulePathOverrides.putAll(other.localExternalModulePathOverrides)
         allUseItems.addAll(other.allUseItems)
         blockLocalUseItems.addAll(other.blockLocalUseItems)
+        inlineModulesOfUses.addAll(other.inlineModulesOfUses)
         enumTypeNames.addAll(other.enumTypeNames)
         enumVariantSimpleNames.addAll(other.enumVariantSimpleNames)
         for ((owner, variants) in other.enumVariantsByOwner) {
@@ -734,6 +739,13 @@ internal class CrateSymbolInspector(
         super.visitExprPath(e)
     }
 
+    private val hiddenModules = mutableListOf<Item.Mod>()
+
+    /** Whether `test::run` in [file] can only be what [module] imports by its own name: `mod test { use crate::testutil as test; … }`. */
+    private fun isHiddenByItsOwnImport(module: Item.Mod, name: String, file: File): Boolean =
+        (module.content as ModContent.Inline).items.any { use -> use is Item.Use && moduleUseLeaves(use).any { it.alias == name } } &&
+            file.items.none { it !== module && Regex("\\b$name ::").containsMatchIn(it.toTokenStream().toString()) }
+
     internal val attachableGenericsByName: MutableMap<String, Generics> = linkedMapOf()
     private val pendingImplChecks: MutableList<Pair<Item.Impl, QuadImplConstSpec>> = mutableListOf()
 
@@ -748,7 +760,7 @@ internal class CrateSymbolInspector(
                     is Item.Mod -> {
                         val modRaw = item.ident.toString().removePrefix("r#")
                         if (item.content is ModContent.Inline) {
-                            localInlineModuleNames += modRaw
+                            if (isHiddenByItsOwnImport(item, modRaw, f)) hiddenModules += item else localInlineModuleNames += modRaw
                         } else if (item.content == null) {
                             localExternalModuleNames += modRaw
                             extractActiveModulePathOverrideStem(item.attrs)?.takeIf { it != modRaw }?.let { stem ->
@@ -984,6 +996,7 @@ internal class CrateSymbolInspector(
 
     override fun visitItemUse(i: Item.Use) {
         allUseItems += i
+        inlineModulesOfUses += i to inlineModStack.size
         if (blockDepth > 0) {
             blockLocalUseItems += i
         }
@@ -1305,7 +1318,7 @@ internal class CrateSymbolInspector(
         val rawMod = i.ident.toString().removePrefix("r#")
         if (blockDepth == 0) {
             if (i.content is ModContent.Inline) {
-                localInlineModuleNames += rawMod
+                if (hiddenModules.none { it === i }) localInlineModuleNames += rawMod
             } else {
                 localExternalModuleNames += rawMod
                 extractActiveModulePathOverrideStem(i.attrs)?.takeIf { it != rawMod }?.let { stem ->

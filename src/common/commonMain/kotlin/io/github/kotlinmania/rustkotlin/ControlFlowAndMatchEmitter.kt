@@ -855,7 +855,11 @@ internal class PatternBooleanConditionEmitter(
     ): String =
         when (val u = unwrapTransparent(pat)) {
             is Pat.Wild, is Pat.Rest -> "true"
-            is Pat.Lit -> "$subjectExpr == ${emitter.renderMatchLit(u.lit, emitter.currentTypedLocals[subjectExpr])}"
+            is Pat.Lit -> {
+                val type = emitter.currentTypedLocals[subjectExpr]
+                val text = if (u.lit is Lit.Str && type != null && emitter.isRenderedRustOwnedString(type.removeSuffix("?"))) ".asStr()" else ""
+                "$subjectExpr$text == ${emitter.renderMatchLit(u.lit, type)}"
+            }
             is Pat.Range -> renderRangeCondition(u, subjectExpr, indent)
             is Pat.Path -> renderPathMatchCondition(u.path, subjectExpr, includeSubjectReceiver = true, asCallee = false)
             is Pat.Ident -> renderIdentCondition(u, subjectExpr, indent, allowSmartCast)
@@ -2719,6 +2723,7 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 ?: inferArrayElementNumericKind(mutEnumTargetExpr, selfTypeName)?.let(::numericKindToPureTypeName)
         val safeIter = if (isAtomicPostfixReceiver(mutEnumTargetExpr, iterText)) iterText else "($iterText)"
         val bodyIter = safeIter.replace("!!.", ".")
+        val part = arrayRange(mutEnumTargetExpr, indent, selfTypeName)
         val prevSubs = activeGuardBindingSubstitutions
         return withComprehensionTypedScope {
             try {
@@ -2729,7 +2734,8 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                             rustValueIdentToKotlin(rawEnumIdxIdent),
                             mutEnumIdxPat.ident.span(),
                         ).kotlinName
-                val slotAccess = "$bodyIter[$idxVar]"
+                val at = if (part == null) idxVar else scopeBuilder.bindLocal("_at", "at", mutEnumValPat.ident.span()).kotlinName
+                val slotAccess = "${part?.array ?: bodyIter}[$at]"
                 activeGuardBindingSubstitutions = prevSubs + (rawEnumValIdent to slotAccess)
                 currentTypedLocals = currentTypedLocals + (idxVar to "Int")
                 currentNullableLocals = currentNullableLocals - idxVar
@@ -2738,7 +2744,8 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     currentTypedLocals = currentTypedLocals + (ktPatLocal to elemRenderedTy) + (slotAccess to elemRenderedTy)
                 }
                 val bodyText = renderBlock(expr.body, indent, selfTypeName)
-                "for ($idxVar in $safeIter.indices) $bodyText"
+                val head = if (part == null) "$idxVar in $safeIter.indices" else "($idxVar, $at) in (${part.start} until ${part.end}).withIndex()"
+                "for ($head) $bodyText"
             } finally {
                 activeGuardBindingSubstitutions = prevSubs
             }
@@ -2753,11 +2760,13 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                 ?: elemKind?.let(::numericKindToPureTypeName)
         val safeIter = if (isAtomicPostfixReceiver(mutIterTargetExpr, iterText)) iterText else "($iterText)"
         val bodyIter = safeIter.replace("!!.", ".")
+        val part = arrayRange(mutIterTargetExpr, indent, selfTypeName)
+        val indices = if (part == null) "$safeIter.indices" else "${part.start} until ${part.end}"
         val prevSubs = activeGuardBindingSubstitutions
         return withComprehensionTypedScope {
             try {
                 val idxVar = scopeBuilder.bindLocal("_idx", "idx", loopPat.ident.span()).kotlinName
-                val slotAccess = "$bodyIter[$idxVar]"
+                val slotAccess = "${part?.array ?: bodyIter}[$idxVar]"
                 activeGuardBindingSubstitutions = prevSubs + (rawPatIdent to slotAccess)
                 if (elemRenderedTy != null) {
                     val ktPatLocal = rustValueIdentToKotlin(rawPatIdent)
@@ -2769,10 +2778,10 @@ internal fun KotlinJ2KEmitter.renderExprForLoop(expr: Expr.ForLoop, indent: Stri
                     isDerefedSingleIdent((singleAssign.left as Expr.Unary).expr, rawPatIdent)
                 ) {
                     val valRendered = renderTypedNumericInitializer(singleAssign.right, elemKind, "$indent    ", selfTypeName)
-                    "for ($idxVar in $safeIter.indices) {\n$indent    $slotAccess = $valRendered\n$indent}"
+                    "for ($idxVar in $indices) {\n$indent    $slotAccess = $valRendered\n$indent}"
                 } else {
                     val bodyText = renderBlock(expr.body, indent, selfTypeName)
-                    "for ($idxVar in $safeIter.indices) $bodyText"
+                    "for ($idxVar in $indices) $bodyText"
                 }
             } finally {
                 activeGuardBindingSubstitutions = prevSubs
@@ -3770,7 +3779,9 @@ internal fun KotlinJ2KEmitter.isPlainIrrefutableSomePat(pat: Pat): Boolean {
     val u = unwrapTransparentPat(pat)
     if (u !is Pat.TupleStruct || !isOptionSomeTupleStructPat(u)) return false
     val sub = u.elems.toList().firstOrNull() ?: return true
-    return !isDiscriminatingSubpattern(sub) && !patRequiresBooleanCondition(sub)
+    val struct = unwrapTransparentPat(sub) as? Pat.Struct
+    val isStruct = struct?.path?.singleSegment()?.let { isPlainStructPattern(struct, rustTypeIdentToKotlin(it.cleanIdent())) } == true
+    return (isStruct || !isDiscriminatingSubpattern(sub)) && !patRequiresBooleanCondition(sub)
 }
 
 internal fun KotlinJ2KEmitter.isOptionNonePat(pat: Pat): Boolean {

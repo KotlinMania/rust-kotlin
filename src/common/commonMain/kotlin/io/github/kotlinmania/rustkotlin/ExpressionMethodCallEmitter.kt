@@ -358,6 +358,31 @@ private fun KotlinJ2KEmitter.countMethodCallChainDepth(expr: Expr): Int {
     return depth
 }
 
+/** The methods of a slice that write to it, or lend it to be written to. */
+private val WRITING_SLICE_METHODS =
+    setOf(
+        "split_at_mut",
+        "split_at_mut_checked",
+        "split_first_mut",
+        "split_last_mut",
+        "first_mut",
+        "last_mut",
+        "iter_mut",
+        "chunks_mut",
+        "chunks_exact_mut",
+        "fill",
+        "swap",
+        "reverse",
+        "rotate_left",
+        "rotate_right",
+        "sort",
+        "sort_by",
+        "sort_by_key",
+        "sort_unstable",
+        "sort_unstable_by",
+        "sort_unstable_by_key",
+    )
+
 private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, indent: String, selfTypeName: String?): String {
     val rawMethod = expr.method.toString()
     val cleanMethod = rawMethod.removePrefix("r#")
@@ -365,6 +390,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
     tryRenderPreReceiverMethodCall(expr, rawMethod, cleanMethod, indent, selfTypeName)?.let { return it }
     renderIteratorCall(expr, indent, selfTypeName)?.let { return it }
     renderBoxedSlice(expr, indent, selfTypeName)?.let { return it }
+    renderRangedArrayMethod(expr, indent, selfTypeName)?.let { return it }
 
     val methodEntryParseTarget = currentExpectedParseTargetType
     val recvExpectedTarget = computeReceiverExpectedParseTarget(cleanMethod, methodEntryParseTarget)
@@ -385,7 +411,8 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
                     return if (cleanMethod == "as_mut_ptr") "$storage.asMutPtr()" else "$storage.asPtr()"
                 }
             }
-            val value = renderExpr(effectiveReceiverExpr, indent, selfTypeName)
+            val writtenPart = if (cleanMethod in WRITING_SLICE_METHODS) renderWrittenPart(effectiveReceiverExpr, indent, selfTypeName) else null
+            val value = writtenPart ?: renderExpr(effectiveReceiverExpr, indent, selfTypeName)
             val unwrappedRecv = unwrapParenOrGroupExpr(effectiveReceiverExpr)
             val isUnionNullableFieldRecv =
                 unwrappedRecv is Expr.Field &&
@@ -2150,6 +2177,27 @@ private object DisambiguatedTraitArgMethodCallRule : MethodLoweringRule() {
     }
 }
 
+/** `x.convert(q)` where the type has a `convert` of `Convert<A>` and one of `Convert<B>`, and the result tells which is meant. */
+private object MethodChosenByResultRule : MethodLoweringRule() {
+    override fun tryRender(ctx: MethodCallLoweringContext): String? {
+        val emitter = ctx.emitter
+        val chosen = emitter.expressionTypes?.chosenMethodOf(ctx.expr)?.takeIf { it.index > 0 } ?: return null
+        val trait =
+            chosen.impl.item.traitPath
+                ?.path ?: return null
+        val self = chosen.impl.item.selfType
+        val owner = emitter.renderType(self, null)
+        val base = rustMethodIdentToKotlin(ctx.rawMethod)
+        val name =
+            if (owner.simpleKotlinTypeName() in emitter.inspector.attachableTypeNames) {
+                emitter.disambiguateTraitArgCollisionFnName(base, trait)
+            } else {
+                emitter.disambiguateReceiverTraitImplFnName(trait, base, self, owner)
+            }
+        return "${ctx.recvAtom}.$name(${ctx.renderedValueArgs.joinToString(", ")})"
+    }
+}
+
 private object TryIntoStdlibIntegerMethodRule : MethodLoweringRule() {
     private val STDLIB_INT_TYPES: Set<String> get() = activeRules().words("stdlibIntTypes")
     private val FROM_ONLY_TARGETS_BY_SRC: Map<String, Set<String>>
@@ -2735,6 +2783,9 @@ private object NullableOptionAsDerefRule : MethodLoweringRule() {
             return null
         }
         if (ctx.emitter.expressionTypes?.isOptionalSlice(ctx.expr.receiver) == true) return ctx.receiver
+        if (ctx.cleanMethod == "as_deref" && "Vec" !in ctx.emitter.inspector.declaredTypeNames && ctx.emitter.expressionTypes?.isOptionalVec(ctx.expr.receiver) == true) {
+            return "${ctx.recvAtom}?.asSlice()"
+        }
         val rawRecvTy = ctx.emitter.inferExprRenderedType(ctx.expr.receiver, ctx.selfTypeName)?.trim()
         val isNullableRecv =
             rawRecvTy?.endsWith("?") == true ||
@@ -3209,6 +3260,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             if (expectedType != null) {
                 emitter.tryResolveRustPathDependencyFromIntoCall(expr.receiver, expectedType, ctx.recvAtom, ctx.selfTypeName)?.let { return it }
             }
+            emitter.implementedFunction(expr)?.let { return "${emitter.bindOrQualifyResolvedCrossSymbol(it)}($receiver)" }
             if (recvRendered != null && targetTy != null) {
                 emitter.renderKnownIntoConversion(recvRendered, targetTy, receiver, ctx.recvAtom)?.let { return it }
             }
@@ -3322,7 +3374,8 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
             }
         }
         if (rawMethod == "as_mut_slice" && args.isEmpty() && ctx.typeArgs.isEmpty() && ctx.isVecReceiver && "Vec" !in emitter.inspector.declaredTypeNames) {
-            return "${ctx.recvAtom}.asSlice()"
+            val elem = emitter.inferredVecElement(ctx.expr.receiver, ctx.selfTypeName) ?: return "${ctx.recvAtom}.asSlice()"
+            return renderVecView(ctx.receiver, elem)
         }
         if (rawMethod in setOf("as_mut_slice", "as_slice") &&
             args.isEmpty() &&
@@ -3567,8 +3620,11 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                         ?.let { emitter.extractIndexedElementRenderedType(it, ctx.selfTypeName) }
                         ?.takeIf { it.isNotEmpty() && it !in setOf("Any", "Any?", "Nothing", "*") && !emitter.hasOutOfScopeTypeNames(it) }
             val layoutSuffix = collectVecElemTy?.let { ", ${emitter.resolveRenderedTypeLayoutExpr(it)}" }.orEmpty()
+            val narrowed = narrowedRangeItem(emitter, ctx.expr.receiver, collectVecElemTy)
             return if (recvIsKotlinIter) {
                 "Vec.from($recvAtom.asSequence().toList()$layoutSuffix)"
+            } else if (narrowed != null) {
+                "Vec.from($recvAtom.map { $narrowed }$layoutSuffix)"
             } else {
                 "Vec.from($recvAtom.toList()$layoutSuffix)"
             }
@@ -4199,8 +4255,25 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
     }
 }
 
+/**
+ * [vec] as a mutable list over its own elements: what `&mut vec` is as a `&mut [T]`. The `Vec` of the library lends its
+ * elements to be read only as a copy of them.
+ */
+internal fun renderVecView(vec: String, elem: String): String {
+    val fixed = "throw UnsupportedOperationException(\"a slice has a fixed length\")"
+    val members =
+        listOf(
+            "override val size: Int get() = lentVec.len()",
+            "override fun get(index: Int): $elem = lentVec[index]",
+            "override fun set(index: Int, element: $elem): $elem = lentVec.set(index, element)",
+            "override fun add(index: Int, element: $elem): Unit = $fixed",
+            "override fun removeAt(index: Int): $elem = $fixed",
+        )
+    return "run { val lentVec = $vec; object : AbstractMutableList<$elem>() { ${members.joinToString("; ")} } }"
+}
+
 /** The primitive [array] as a mutable list over its own elements, for the types that the library has no such view of. */
-private fun renderOwnArrayView(array: String, type: String, indent: String): String {
+internal fun renderOwnArrayView(array: String, type: String, indent: String): String {
     val elem = PrimitiveArrayTypeCatalog.elemType(type, "Float")
     val fixed = "throw UnsupportedOperationException(\"a slice has a fixed length\")"
     return """
@@ -4890,6 +4963,7 @@ private object TypeParamWitnessMethodDispatchRule : MethodLoweringRule() {
 
 private val POST_ARG_METHOD_RULES: List<MethodLoweringRule> =
     listOf(
+        MethodChosenByResultRule,
         WriteMacroUnwrapMethodRule,
         MutexGuardUnwrapMethodRule,
         ThreadLocalKeyMethodRule,
@@ -6821,7 +6895,10 @@ private class ZippedForEachLoopEmitter(
         val sliceRefs =
             leaves.mapIndexed { idx, leaf ->
                 val sliceNode = leaf.sliceExpr
-                val rendered = emitter.renderExpr(sliceNode, indent, selfTypeName)
+                val isWritten = mutatesZippedLeaf && leaf.rawIdent == derefAssignTargetRaw
+                val rendered =
+                    (if (isWritten) emitter.renderWrittenPart(sliceNode, indent, selfTypeName) else null)
+                        ?: emitter.renderExpr(sliceNode, indent, selfTypeName)
                 val isReusablePath = sliceNode is Expr.Path && sliceNode.qself == null && sliceNode.path.segments.len() == 1
                 if (isReusablePath) {
                     rendered
@@ -7005,7 +7082,10 @@ private fun KotlinJ2KEmitter.renderCopyFromSliceCall(
         inferExprRenderedType(srcExpr, selfTypeName)?.removeSuffix("?")?.trim()
             ?: if (dstIsPrimArray && unwrapParenOrGroupExpr(srcExpr).let { it is Expr.Array || it is Expr.Repeat }) dstTy else null
     val srcIsPrimArray = srcTy in PRIMITIVE_ARRAY_TYPES
-    val srcAtom = if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)"
+    val isVec =
+        "Vec" !in inspector.declaredTypeNames &&
+            (if (srcTy == null) inferredVecElement(srcExpr, selfTypeName) != null else srcTy.asKotlinRenderedType()?.simpleName == "Vec")
+    val srcAtom = (if (isAtomicPostfixReceiver(srcExpr, srcRendered)) srcRendered else "($srcRendered)") + if (isVec) ".asSlice()" else ""
     val startOffset = rangeExpr?.let { it.start?.let { s -> renderTypedNumericInitializer(s, NumericKind.I32, indent, selfTypeName) } ?: "0" }
     if (dstIsPrimArray && srcIsPrimArray) {
         return if (startOffset != null) "$srcAtom.copyInto($dstAtom, destinationOffset = $startOffset)" else "$srcAtom.copyInto($dstAtom)"

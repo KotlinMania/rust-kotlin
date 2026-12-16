@@ -301,9 +301,11 @@ internal fun KotlinJ2KEmitter.deduplicateComplementaryCfgStmts(rawStmts: List<St
 
 private class BlockEmissionScope(
     val emitter: KotlinJ2KEmitter,
-    val stmts: List<Stmt>,
+    source: List<Stmt>,
     val selfTypeName: String?,
 ) {
+    val heldArrays = HeldArrayWrites(emitter, selfTypeName)
+    val stmts: List<Stmt> = source.flatMap(heldArrays::withValueFirst)
     val lastExecutableIdx: Int = stmts.indexOfLast { it !is Stmt.ItemStmt }
     val localScopeItems: List<Item> = stmts.mapNotNull { (it as? Stmt.ItemStmt)?.item }
     val localAttachableNames: Set<String> =
@@ -580,7 +582,6 @@ private class BlockEmissionScope(
         val prevBorrowedPlaceLocals = emitter.currentBorrowedPlaceLocals
         val prevAddressableLocals = emitter.currentAddressableLocals
         val prevArrayPointerLocals = emitter.currentArrayPointerLocals
-        val prevArrayPartWriteBacks = emitter.currentArrayPartWriteBacks
         val prevStackMutRefLocals = emitter.currentStackMutRefLocals
         val prevBlockUsesStackFrame = emitter.currentBlockUsesStackFrame
         val prevTypedLocals = emitter.currentTypedLocals
@@ -661,7 +662,6 @@ private class BlockEmissionScope(
             emitter.currentBorrowedPlaceLocals = prevBorrowedPlaceLocals
             emitter.currentAddressableLocals = prevAddressableLocals
             emitter.currentArrayPointerLocals = prevArrayPointerLocals
-            emitter.currentArrayPartWriteBacks = prevArrayPartWriteBacks
             emitter.currentStackMutRefLocals = prevStackMutRefLocals
             emitter.currentBlockUsesStackFrame = prevBlockUsesStackFrame
             emitter.currentTypedLocals = prevTypedLocals
@@ -732,9 +732,12 @@ private class BlockEmissionScope(
                 } else {
                     null
                 }
-            val partWriteBacks = emitter.arrayPartWriteBacks(stmt)
+            val held = heldArrays.around(stmt)
+            val outerHeldArrays = emitter.currentHeldArrays
+            lines += held.before.map { "$innerIndent$it" }
             val rendered =
                 try {
+                    emitter.currentHeldArrays = outerHeldArrays + held.places
                     if (isValueTailExpr) {
                         emitter.currentExpectedNumericKind = blockEntryExpectedKind
                         emitter.currentTailExpectsUnitResultOk = blockEntryTailExpectsUnitResultOk
@@ -755,10 +758,21 @@ private class BlockEmissionScope(
                         remainingStmts = if (idx + 1 < endIdx) stmts.subList(idx + 1, endIdx) else emptyList(),
                     )
                 } finally {
+                    emitter.currentHeldArrays = outerHeldArrays
                     emitter.currentExpectedNumericKind = null
                     emitter.currentTailExpectsUnitResultOk = false
                     emitter.currentExpectedParseTargetType = null
                 }
+            val putBack = held.after()
+            if (putBack.isNotEmpty() && (isTail || isValueTailExpr)) {
+                lines += "${innerIndent}try {"
+                lines += rendered.prependIndent("    ")
+                lines += "$innerIndent} finally {"
+                lines += putBack.map { "$innerIndent    $it" }
+                lines += "$innerIndent}"
+                idx++
+                continue
+            }
             if (rendered.isNotBlank()) {
                 val trimmedRendered = rendered.trimStart()
                 if (lines.isNotEmpty() && trimmedRendered.startsWith("{")) {
@@ -774,8 +788,9 @@ private class BlockEmissionScope(
                 ) {
                     lines += ""
                 }
-                lines += linesWithWriteBacks(rendered, partWriteBacks, isValueTailExpr, innerIndent)
+                lines += rendered
             }
+            lines += putBack.map { "$innerIndent$it" }
             idx++
         }
     }
@@ -1358,7 +1373,6 @@ internal fun KotlinJ2KEmitter.renderStmt(
                         }
                     when {
                         rendered.isBlank() || rendered.trim() == "Unit" || rendered.trim() == "this" -> ""
-                        !headerContext.isBatchCrateOutput && isLastExecutableStmt && !hasSemi && rendered.startsWith("error(") -> "${indent}return $rendered"
                         else -> "$indent$rendered"
                     }
                 }
@@ -1397,7 +1411,7 @@ internal fun KotlinJ2KEmitter.renderStmt(
                     }
                 when {
                     rendered.isBlank() -> ""
-                    stmt.semiToken == null && !headerContext.isBatchCrateOutput && (isTailReturn || (isLastExecutableStmt && rendered.startsWith("error("))) ->
+                    stmt.semiToken == null && !headerContext.isBatchCrateOutput && isTailReturn ->
                         "${indent}return $rendered"
                     stmt.semiToken == null && isTailReturn && !rendered.startsWith("error(") -> "${indent}return $rendered"
                     else -> "$indent$rendered"
@@ -1904,6 +1918,9 @@ private fun KotlinJ2KEmitter.inferVecRhsRenderedType(
                 return "Vec<$elemTy, Global>"
             }
         }
+    }
+    if (trimmed.startsWith("Vec.fromElem(") || trimmed.startsWith("Vec.from(listOf(")) {
+        inferredVecElement(initExpr, selfTypeName)?.takeIf { it != "*" }?.let { return "Vec<$it, Global>" }
     }
     if (trimmed.startsWith("Vec.fromElem(")) {
         val mac = unwrapParenOrGroupExpr(initExpr) as? Expr.Macro
@@ -2852,7 +2869,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                         outTuple
                     }
                     ?: (unwrappedInitExpr as? Expr.Call)?.let { resolveCalleeExprReturnSynType(it.func, selfTypeName) }
-            val elemSynTys = resolveTupleElementSynTypes(tupleSynTy)
+            val elemSynTys = resolveTupleElementSynTypes(tupleSynTy) ?: resolveTupleElementSynTypes(expressionTypes?.typeOf(initExpr))
             val rhsTrimmed = rhs.trim()
             val isSimpleRhs = KotlinTokenWalker(rhsTrimmed).isSingleSimpleIdentifierOrThis()
             val lines = mutableListOf<String>()
@@ -2922,9 +2939,9 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                 renderExpr(divergeExpr, indent, selfTypeName)
             }
         }
-    if (diverge == null) rhs = copyReadValue(initExpr, rhs, isMutablePattern(pat), selfTypeName)
-    val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName)
-    val arrayPart = if (diverge == null) mutableArrayPart(initExpr, extractRawParamIdent(pat), indent, selfTypeName) else null
+    if (diverge == null) rhs = copyBoundValue(initExpr, rhs, isMutablePattern(pat), remainingStmts, selfTypeName)
+    val arrayPointee = arrayBehindPointer(initExpr, indent, selfTypeName) ?: arrayBehindPointerLocal(initExpr)
+    val arrayPart = if (diverge == null) mutableArrayPart(initExpr, indent, selfTypeName) else null
     if (arrayPart != null) rhs = arrayPart.value
     val preBindInitType = arrayPart?.type ?: forcedRangeStructType ?: if (diverge == null) (inferExprRenderedType(initExpr, selfTypeName) ?: inferredArrayTarget) else null
     val preBindTupleElemSynTypes =
@@ -2939,8 +2956,6 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
         }
     val (patText, rawTypeAnnotation) = renderLocalPattern(pat, selfTypeName, includeCtorInTupleStruct = false, bindToScope = true, allowUpperCaseIdentBinding = true)
     recordArrayPointerLocal(patText, arrayPointee)
-    currentArrayPartWriteBacks = currentArrayPartWriteBacks - patText
-    arrayPart?.writeBack(patText)?.let { currentArrayPartWriteBacks = currentArrayPartWriteBacks + (patText to it) }
     var typeAnnotation = rawTypeAnnotation?.let { writtenArrayType ?: it } ?: inferredTaggedOptionTarget ?: genericFactoryTarget(initExpr, localTarget)
     if (typeAnnotation == null &&
         localNumKind != null &&
@@ -3943,7 +3958,7 @@ private fun KotlinJ2KEmitter.isUnusedUnderscoreIdentLocalPat(
     return !isRawIdentReferencedInStmts(raw, remainingStmts)
 }
 
-private fun isRawIdentReferencedInStmts(
+internal fun isRawIdentReferencedInStmts(
     rawIdent: String,
     stmts: List<Stmt>,
 ): Boolean {
@@ -4415,6 +4430,16 @@ private class AddressableLocalUsageScanner(
 
     private fun isSelfIdentPath(expr: Expr?): Boolean = emitter.singlePlainPathCleanIdent(expr) == raw
 
+    /** Reads [stmts] up to the place where another local takes the name. */
+    fun scan(stmts: List<Stmt>) {
+        for (stmt in stmts) {
+            visitStmt(stmt)
+            if (stmt is Stmt.Local && patBindsRawIdent(stmt.pat, raw)) return
+        }
+    }
+
+    override fun visitBlock(b: Block) = scan(b.stmts.toList())
+
     private fun tokenStreamContainsSelfIdent(stream: TokenStream): Boolean =
         RustTokenCursor.containsAnyIdentRecursive(stream, setOf(raw))
 
@@ -4549,8 +4574,14 @@ private class AddressableLocalUsageScanner(
 private fun KotlinJ2KEmitter.isUsize(expr: Expr): Boolean =
     (expressionTypes?.typeOf(expr) as? SynType.Path)?.path?.singleSegment()?.cleanIdent() == "usize"
 
-private fun KotlinJ2KEmitter.addressableLocalSourceType(local: Stmt.Local): SynType? =
-    (local.pat as? Pat.TypeAscription)?.ty ?: local.init?.expr?.let(::sourceInitializerType)
+private fun KotlinJ2KEmitter.addressableLocalSourceType(local: Stmt.Local): SynType? {
+    (local.pat as? Pat.TypeAscription)?.let { return it.ty }
+    val init = local.init?.expr ?: return null
+    val inferred = expressionTypes?.typeOf(init)
+    // `{ let r = &mut r[..n]; r }` is a part of an array that has its own place already.
+    if (((inferred as? SynType.Reference)?.elem ?: inferred) is SynType.Slice) return null
+    return sourceInitializerType(init)
+}
 
 /** Address-taken locals share one allocation for direct accesses and escaping borrows. */
 private object AddressableLocalLowering : LocalBindingLowering() {
@@ -4567,7 +4598,7 @@ private object AddressableLocalLowering : LocalBindingLowering() {
         if (emitter.headerContext.rawAbiMode || local.init?.diverge != null) return null
         val binding = emitter.unwrapTransparentPat(local.pat) as? Pat.Ident ?: return null
         val raw = binding.ident.toString().removePrefix("r#")
-        val usage = AddressableLocalUsageScanner(emitter, raw, selfTypeName).also { remainingStmts.forEach(it::visitStmt) }
+        val usage = AddressableLocalUsageScanner(emitter, raw, selfTypeName).also { it.scan(remainingStmts) }
         if (!usage.rawAddressTaken && !usage.mutRefTaken && !usage.asPtrMethodCalled) return null
 
         val boundVarUsed = usage.mentionedInMacro || usage.totalPathMentions > usage.storageOnlyMentions
@@ -4670,7 +4701,7 @@ private object AddressableLocalLowering : LocalBindingLowering() {
                     CoreIntrinsicLowering.registerCoreImport(emitter, "$coreNs.mem.PrimitiveLayouts")
                     inferredNumericCodec
                 } else {
-                    unresolvedLayout(fallbackRendered)
+                    emitter.resolveRenderedTypeLayoutExpr(fallbackRendered)
                 }
         }
         val previousTarget = emitter.currentExpectedParseTargetType
