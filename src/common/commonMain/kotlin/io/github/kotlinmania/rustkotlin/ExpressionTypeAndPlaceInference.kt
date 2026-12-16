@@ -436,7 +436,7 @@ internal fun KotlinJ2KEmitter.resolveLocalDeriveDefaultStructCall(
 }
 
 internal fun KotlinJ2KEmitter.inferExprRenderedType(expr: Expr, selfTypeName: String?): String? {
-    if (expr is Expr.MethodCall) sliceConversionResultType(expr)?.let { return it }
+    if (expr is Expr.MethodCall) (sliceConversionResultType(expr) ?: iteratorCallType(expr, selfTypeName))?.let { return it }
     if (expr is Expr.Binary || expr is Expr.Unary) wrappedArithmeticType(expr, selfTypeName)?.let { return it }
     val shouldMemoize =
         expr is Expr.MethodCall ||

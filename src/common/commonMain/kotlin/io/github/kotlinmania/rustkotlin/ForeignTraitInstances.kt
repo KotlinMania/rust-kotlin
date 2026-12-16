@@ -458,6 +458,7 @@ internal class ForeignTraitInstances(
 ) {
     val shapes = ShapeImplementations(sources)
     private val merged = MergedTraits(sources)
+    private val held = HeldIterators(sources)
 
     private val modules: List<ForeignTraitModule> by lazy(LazyThreadSafetyMode.NONE) {
         sources.mapNotNull { (path, text) ->
@@ -471,7 +472,7 @@ internal class ForeignTraitInstances(
 
     fun rewrite(file: File): File {
         ForeignTraitModule.of(emptyList(), file)?.let { return it.instantiate(file) }
-        return modules.fold(shapes.rewrite(merged.rewrite(file))) { rewritten, module -> module.useInstances(rewritten) }
+        return modules.fold(shapes.rewrite(merged.rewrite(held.rewrite(file)))) { rewritten, module -> module.useInstances(rewritten) }
     }
 
     private companion object {

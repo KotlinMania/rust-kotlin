@@ -1991,8 +1991,10 @@ private class StructDeclarationEmitter(
             }
         val iterableElem = iterElemTy ?: intoIterElemTy ?: return
         if (superTraits.any { it.headKotlinTypePath() == "Iterable" }) return
-        superTraits += "Iterable<$iterableElem>"
         val mIndent = "$indent    "
+        val sized = iterElemTy?.let { emitter.exactSizeSupertype(effectiveAttachedImpls, it, mIndent) }
+        superTraits += sized?.first ?: "Iterable<$iterableElem>"
+        if (sized != null) extraMembers += sized.second
         val kotlinIteratorTy = emitter.stdlibIteratorTypeName()
         extraMembers +=
             if (iterElemTy != null) {

@@ -2994,7 +2994,7 @@ internal class TypeParameterClauseEmitter(
                             (boundedTp != null && boundedTp != "IntoIter" && boundedTp !in emitter.currentTraitAssocParamNames)
                     )
                 ) {
-                    "Iterator"
+                    if (last == "ExactSizeIterator" && itemTy != null) "Collection" else "Iterator"
                 } else {
                     "Iterable"
                 }

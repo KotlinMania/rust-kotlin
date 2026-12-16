@@ -132,10 +132,38 @@ internal class TypeInference(
     /** Whether [e] is the argument for a parameter that is an array of integers, and not of what a type parameter stands for. */
     fun isTakenAsArray(e: Expr): Boolean = takenAsArray[e] == true
 
+    private val takenForArrays = ExprMap<Boolean>()
+
+    /**
+     * Whether [e] is a function that gives an array of integers, for a parameter whose function gives arrays of
+     * what a type parameter stands for.
+     */
+    fun givesArrayForList(e: Expr): Boolean {
+        if (takenForArrays[e] != true) return false
+        val given =
+            (typeOf(e) as? RustType.Named)
+                ?.takeIf { it.name == RustType.FN }
+                ?.arguments
+                ?.last()
+                ?.let(::known) as? RustType.Named
+        return given?.name == RustType.ARRAY && (known(given.arguments.first()) as? RustType.Named)?.name in RustType.INTEGERS
+    }
+
+    /** What an array has that the functions give which [sig] takes as a [type], a type parameter. */
+    private fun givenElement(type: SynType, sig: Signature): SynType? {
+        val name = (type as? SynType.Path)?.path?.singleSegment()?.cleanIdent() ?: return null
+        val function =
+            sig.generics.boundsOf(name).firstNotNullOfOrNull { it.segments.last()?.arguments as? PathArguments.Parenthesized }
+        return ((function?.output as? ReturnType.TypeReturn)?.ty as? SynType.Array)?.elem
+    }
+
     private fun noteArrays(called: Expr, arguments: List<Expr>) {
         val (sig, module) = signatures[called] ?: return
         val parameters = sig.inputs.toList().filterIsInstance<FnArg.Typed>()
         for ((parameter, argument) in parameters.zip(arguments.takeLast(parameters.size))) {
+            givenElement(parameter.patType.ty, sig)?.let { element ->
+                takenForArrays[argument] = (known(typeOf(element, TypeScope(module))) as? RustType.Named)?.name !in RustType.INTEGERS
+            }
             val array = (known(typeOf(parameter.patType.ty, TypeScope(module))) as? RustType.Named)?.takeIf { it.name == RustType.ARRAY } ?: continue
             if ((known(array.arguments.first()) as? RustType.Named)?.name in RustType.INTEGERS) takenAsArray[argument] = true
         }

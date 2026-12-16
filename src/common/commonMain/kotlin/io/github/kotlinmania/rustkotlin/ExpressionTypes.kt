@@ -68,6 +68,18 @@ internal class ExpressionTypes(
         return array.name == RustType.ARRAY && types.isNeverCopied(array.arguments.first())
     }
 
+    /** Whether [e] is a function whose arrays of integers are to be given as lists. */
+    fun givesArrayForList(e: Expr): Boolean = bodies[e]?.types?.givesArrayForList(e) == true
+
+    /** Whether the crate implements `ExactSizeIterator` for its type [name]. */
+    fun hasExactSize(name: String): Boolean =
+        crate.index.impls.any { impl ->
+            impl.item.traitPath
+                ?.path
+                ?.lastCleanIdent() == "ExactSizeIterator" &&
+                (impl.item.selfType as? SynType.Path)?.path?.lastKotlinTypeName() == name
+        }
+
     /** Whether [e] is given to a parameter that is an array of integers. */
     fun isTakenAsArray(e: Expr): Boolean = bodies[e]?.types?.isTakenAsArray(e) == true
 

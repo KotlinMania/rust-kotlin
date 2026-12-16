@@ -115,6 +115,8 @@ internal fun KotlinJ2KEmitter.cloneFieldText(name: String, renderedType: String)
     return when {
         type in PRIMITIVE_ARRAY_TYPES -> "$name.copyOf()"
         type.startsWith("MutableList<") -> "$name.toMutableList()"
+        // An iterator has no copy. What is left of it is read, and the original and the copy both go through that.
+        type.startsWith("Iterator<") && !hasCrateDeclaredTrait("Iterator") -> "$name.asSequence().toList().also { $name = it.iterator() }.iterator()"
         else -> name
     }
 }

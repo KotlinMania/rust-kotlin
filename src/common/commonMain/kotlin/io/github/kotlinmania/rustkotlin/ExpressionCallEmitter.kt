@@ -2160,6 +2160,7 @@ internal class CallLoweringContext(
         val unwrappedArg = emitter.unwrapParenOrGroupExpr(argExpr)
         emitter.recordSliceConversion(argExpr, paramSynTy, selfTypeName)
         emitter.renderBoundCFunctionArgument(expr.func, paramSynTy, unwrappedArg)?.let { return it }
+        emitter.renderFunctionGivingLists(unwrappedArg, indent, selfTypeName)?.let { return it }
         emitter.renderCallbackForOtherFile(expr.func, paramSynTy, unwrappedArg, indent, selfTypeName)?.let { return it }
         if (unwrappedArg is Expr.Path && unwrappedArg.qself == null && unwrappedArg.path.segments.size >= 2) {
             val pathSegs = unwrappedArg.path.segments.toList()

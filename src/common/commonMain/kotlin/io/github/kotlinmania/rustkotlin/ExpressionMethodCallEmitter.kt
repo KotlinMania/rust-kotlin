@@ -101,7 +101,7 @@ private fun KotlinJ2KEmitter.unwrapIndexedCollectionIterReceiver(
     return if (isIndexed) unwrapped else expr
 }
 
-private fun KotlinJ2KEmitter.unwrapRepeatSourceArg(expr: Expr): Expr? {
+internal fun KotlinJ2KEmitter.unwrapRepeatSourceArg(expr: Expr): Expr? {
     val call = unwrapParenOrGroupExpr(expr) as? Expr.Call ?: return null
     val callee = unwrapParenOrGroupExpr(call.func).unqualifiedPath()?.cleanIdentStrings() ?: return null
     val first = callee.firstOrNull() ?: return null
@@ -363,6 +363,7 @@ private fun KotlinJ2KEmitter.renderExprMethodCallImpl(expr: Expr.MethodCall, ind
     val cleanMethod = rawMethod.removePrefix("r#")
     if (cleanMethod == "collect") tryRenderRepeatedOwnedStringCollect(expr, indent, selfTypeName)?.let { return it }
     tryRenderPreReceiverMethodCall(expr, rawMethod, cleanMethod, indent, selfTypeName)?.let { return it }
+    renderIteratorCall(expr, indent, selfTypeName)?.let { return it }
 
     val methodEntryParseTarget = currentExpectedParseTargetType
     val recvExpectedTarget = computeReceiverExpectedParseTarget(cleanMethod, methodEntryParseTarget)
@@ -6806,8 +6807,9 @@ private class ZippedForEachLoopEmitter(
         val leafIdents = leaves.mapNotNullTo(linkedSetOf()) { it.rawIdent }
         val mutatesZippedLeaf = derefAssignTargetRaw != null && derefAssignTargetRaw in leafIdents
         if (leaves.size < 3 && !mutatesZippedLeaf) return null
-        // What is only an `Iterable` has no index: such a loop is written by [renderZippedWriteForEach].
-        if (leaves.any { emitter.inferExprRenderedType(it.sliceExpr, selfTypeName)?.startsWith("Iterable<") == true }) return null
+        // What is only an `Iterable` or a `Sequence` has no index: such a loop is written by [renderZippedWriteForEach].
+        val types = leaves.map { emitter.inferExprRenderedType(it.sliceExpr, selfTypeName).orEmpty() }
+        if (types.any { it.startsWith("Iterable<") || it.startsWith("Sequence<") }) return null
 
         val prepLines = mutableListOf<String>()
         val sliceRefs =
