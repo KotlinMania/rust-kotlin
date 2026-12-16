@@ -864,6 +864,8 @@ private fun KotlinJ2KEmitter.renderReferenceType(ty: SynType.Reference, selfType
     val mutElem = if (ty.mutability != null) unwrappedElem else null
     return when {
         mutElem is SynType.Slice -> "MutableList<${renderType(mutElem.elem, selfTypeName)}>"
+        mutElem is SynType.Array && renderType(mutElem, selfTypeName).startsWith("List<") ->
+            "MutableList<${renderType(mutElem, selfTypeName).removePrefix("List<")}"
         ty.mutability == null && unwrappedElem is SynType.Slice -> "List<${renderType(unwrappedElem.elem, selfTypeName)}>"
         ty.mutability != null && shouldUseAddressBackedMutableReference(ty.elem, selfTypeName) -> {
             val coreNs = CoreIntrinsicLowering.resolveCoreNamespace(headerContext)

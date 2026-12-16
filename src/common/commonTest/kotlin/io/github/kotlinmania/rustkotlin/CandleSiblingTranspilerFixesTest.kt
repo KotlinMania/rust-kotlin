@@ -269,7 +269,7 @@ class CandleSiblingTranspilerFixesTest {
                 recognizeRust(rust),
                 FileHeaderContext(finalClasses = true),
             )
-        assertContains(kt, "var utmp = UIntArray(4) { 0u }")
+        assertContains(kt, "val utmp = UIntArray(4) { 0u }")
         assertContains(kt, "utmp.slice(1 until 3).toMutableList()")
         assertContains(kt, "utmp[(1) + subIdx0] = subSlice0[subIdx0]")
         assertContains(kt, "v.asSlice().subList(1, 3).toMutableList()")
@@ -572,7 +572,7 @@ class CandleSiblingTranspilerFixesTest {
             )
         assertTrue(inlineTranslation != null, "Expected inline tests to be emitted")
         val inlineKt = inlineTranslation.text
-        assertContains(inlineKt, "MutableList(32) { 0u.toUByte() }")
+        assertContains(inlineKt, "UByteArray(32) { 0u.toUByte() }")
         assertContains(inlineKt, "listOf(I128(0x0L, 0x0uL), I128(0x0L, 0x1uL))")
         assertContains(inlineKt, "listOf(1u.toUByte(), 2u.toUByte())")
         assertContains(inlineKt, "0x0201u.toUShort()")

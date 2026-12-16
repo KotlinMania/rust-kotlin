@@ -922,6 +922,12 @@ private class ExprTypeInferenceEngine(
                 }
             }
         }
+        if (expr.mutability != null && !headerContext.rawAbiMode) {
+            val slice = emitter.unwrapParenOrGroupExpr(expr.expr) as? Expr.Index
+            if (slice != null && emitter.unwrapParenOrGroupExpr(slice.index) is Expr.Range) {
+                liveArrayViewType(emitter.inferExprRenderedType(slice.expr, selfTypeName)?.trim())?.let { return it }
+            }
+        }
         val innerSynType = emitter.sourceInitializerType(expr.expr)
         val innerRendered =
             emitter.inferExprRenderedType(expr.expr, selfTypeName) ?: innerSynType?.let { emitter.renderType(it, selfTypeName) }
@@ -5682,6 +5688,9 @@ internal fun KotlinJ2KEmitter.coerceExprViaDerefIfNeeded(
                 null
             }
         if (expectedElem != null && PrimitiveArrayTypeCatalog.arrayTypeForElem(expectedElem) == cleanCurTy) {
+            if (expectedHead == "MutableList" && isMutableBorrow(sourceExpr)) {
+                renderLiveArrayView(renderedExpr, cleanCurTy)?.let { return it }
+            }
             val suffix = if (expectedHead == "MutableList") ".toMutableList()" else ".asList()"
             return if (isAtomicPostfixReceiver(sourceExpr, renderedExpr)) "$renderedExpr$suffix" else "($renderedExpr)$suffix"
         }
@@ -6157,7 +6166,14 @@ internal fun KotlinJ2KEmitter.inferUntypedArrayLocalTargetTypeFromRemainingStmts
                             selfTypeName = selfTypeName,
                             localStructFields = localTupleStructFields,
                         ) ?: continue
-                    inferredTarget = target
+                    // The local is an array; a `&mut [T]` parameter borrows it.
+                    val borrowedElem =
+                        target
+                            .takeIf { it.startsWith("MutableList<") }
+                            ?.asKotlinRenderedType()
+                            ?.typeArgs
+                            ?.singleOrNull()
+                    inferredTarget = PrimitiveArrayTypeCatalog.arrayTypeForElem(borrowedElem) ?: target
                     return
                 }
                 super.visitExprCall(e)

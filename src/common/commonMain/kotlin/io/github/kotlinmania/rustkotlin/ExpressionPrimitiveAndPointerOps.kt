@@ -594,6 +594,46 @@ internal fun KotlinJ2KEmitter.primitiveTypeLayoutExpression(renderedType: String
     return "PrimitiveLayouts.$layout"
 }
 
+/**
+ * Primitive arrays the library shows as a live `MutableList`: writes to the list reach the array.
+ */
+private val LIVE_VIEW_ARRAY_TYPES: Set<String> = setOf("UByteArray", "UIntArray", "ByteArray", "IntArray")
+private const val LIVE_VIEW_CALL: String = ".intoRemainder()"
+
+/**
+ * The whole of the primitive array [renderedArray] as the `&mut [T]` that borrows it, or `null` where the library
+ * has no such view for [arrayType]. The remainder of exact chunks one longer than the array is all of it, at any length.
+ */
+internal fun KotlinJ2KEmitter.renderLiveArrayView(renderedArray: String, arrayType: String?): String? {
+    if (arrayType !in LIVE_VIEW_ARRAY_TYPES || headerContext.rawAbiMode) return null
+    CoreIntrinsicLowering.registerCoreImport(this, "${CoreIntrinsicLowering.resolveCoreNamespace(headerContext)}.slice.chunksExactMut")
+    val array = renderedArray.trim()
+    if (LIVE_VIEW_CALL in array) return array
+    return if (array.all { it.isLetterOrDigit() || it == '_' || it == '.' }) {
+        "$array.chunksExactMut($array.size + 1)$LIVE_VIEW_CALL"
+    } else {
+        "($array).let { array -> array.chunksExactMut(array.size + 1)$LIVE_VIEW_CALL }"
+    }
+}
+
+/**
+ * The type of `&mut array[range]`: a list over the array's own elements, where [arrayType] has a live view.
+ */
+internal fun liveArrayViewType(arrayType: String?): String? =
+    arrayType
+        ?.takeIf { it in LIVE_VIEW_ARRAY_TYPES }
+        ?.let { PrimitiveArrayTypeCatalog.elemType(it, "Float") }
+        ?.let { "MutableList<$it>" }
+
+/**
+ * Whether [expr] is a `&mut` borrow, so that what is written through it must reach the place it borrows.
+ */
+internal fun KotlinJ2KEmitter.isMutableBorrow(expr: Expr): Boolean {
+    val source = unwrapParenOrGroupExpr(expr)
+    if (source is Expr.Reference) return source.mutability != null
+    return (sourceInitializerType(source)?.let(::unwrapSynType) as? SynType.Reference)?.mutability != null
+}
+
 internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     argExpr: Expr,
     argIndex: Int,
@@ -602,6 +642,7 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
     selfTypeName: String?,
 ): Triple<String, String, String>? {
     if (headerContext.rawAbiMode) return null
+    tryExtractWholeArrayWriteback(argExpr, argIndex, expectMutableList, indent, selfTypeName)?.let { return it }
     val refExpr = unwrapParenOrGroupExpr(argExpr) as? Expr.Reference ?: return null
     if (refExpr.mutability == null) return null
     val place = unwrapParenOrGroupExpr(refExpr.expr) as? Expr.Index ?: return null
@@ -658,6 +699,37 @@ internal fun KotlinJ2KEmitter.tryExtractMutableArraySubsliceArg(
             "$subVar.copyInto($baseAtom, destinationOffset = $startOffset)",
         )
     }
+}
+
+/**
+ * A whole primitive array borrowed as `&mut [T]`, for the element types [renderLiveArrayView] has no view of: the
+ * callee writes a list, and the list is written back.
+ */
+private fun KotlinJ2KEmitter.tryExtractWholeArrayWriteback(
+    argExpr: Expr,
+    argIndex: Int,
+    expectMutableList: () -> Boolean,
+    indent: String,
+    selfTypeName: String?,
+): Triple<String, String, String>? {
+    val source = unwrapParenOrGroupExpr(argExpr)
+    val borrowed = if (source is Expr.Reference) unwrapParenOrGroupExpr(source.expr) else source
+    val index = borrowed as? Expr.Index
+    val wholeRange =
+        index != null && (unwrapParenOrGroupExpr(index.index) as? Expr.Range)?.let { it.start == null && it.end == null } == true
+    val place = if (index != null && wholeRange) unwrapParenOrGroupExpr(index.expr) else borrowed
+    if (place !is Expr.Path && place !is Expr.Field) return null
+    val arrayTy = inferExprRenderedType(place, selfTypeName)?.trim() ?: return null
+    if (arrayTy !in PRIMITIVE_ARRAY_TYPES || liveArrayViewType(arrayTy) != null) return null
+    if (!isMutableBorrow(argExpr) || !expectMutableList()) return null
+    val array = renderExpr(place, indent, selfTypeName)
+    val listVar = "subSlice$argIndex"
+    val idxVar = "subIdx$argIndex"
+    return Triple(
+        "val $listVar = $array.toMutableList()",
+        listVar,
+        "for ($idxVar in $listVar.indices) $array[$idxVar] = $listVar[$idxVar]",
+    )
 }
 
 internal fun KotlinJ2KEmitter.tryExtractMutableReferenceWritebackArg(

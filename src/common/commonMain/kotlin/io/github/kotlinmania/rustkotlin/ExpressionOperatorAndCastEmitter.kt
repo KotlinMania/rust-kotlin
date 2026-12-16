@@ -1357,6 +1357,20 @@ internal fun KotlinJ2KEmitter.renderExprReference(expr: Expr.Reference, indent: 
                         }
                     return "$baseAtom.asSlice().subList($fromIdx, $toIdx)"
                 }
+                val arrayView = renderLiveArrayView(base, baseTy)
+                if (arrayView != null) {
+                    if (rangeExpr.start == null && rangeExpr.end == null) return arrayView
+                    val fromIdx = rangeExpr.start?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) } ?: "0"
+                    val end = rangeExpr.end?.let { renderTypedNumericInitializer(it, NumericKind.I32, indent, selfTypeName) }
+                    val baseAtom = if (isAtomicPostfixReceiver(place.expr, base)) base else "($base)"
+                    val toIdx =
+                        when {
+                            end == null -> "$baseAtom.size"
+                            rangeExpr.limits is RangeLimits.Closed -> "($end + 1)"
+                            else -> end
+                        }
+                    return "$arrayView.subList($fromIdx, $toIdx)"
+                }
                 if (base in currentMutableListLocals ||
                     baseTy?.startsWith("MutableList<") == true ||
                     baseTy?.startsWith("ArrayList<") == true

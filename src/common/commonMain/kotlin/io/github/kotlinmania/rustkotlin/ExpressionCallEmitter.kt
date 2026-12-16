@@ -1879,7 +1879,13 @@ internal class CallLoweringContext(
                     emitter.tryExtractMutableArraySubsliceArg(
                         argExpr = argExpr,
                         argIndex = argIdx,
-                        expectMutableList = { emitter.calleeExpectsMutableListSliceParam(plainCalleeBase, argIdx) },
+                        expectMutableList = {
+                            emitter.calleeExpectsMutableListSliceParam(plainCalleeBase, argIdx) ||
+                                expectedMutRefParamTy?.startsWith("MutableList<") == true ||
+                                emitter
+                                    .resolveCallArgExpectedCollectionOrArrayType(expr.func, argIdx, rawArgs.size, selfTypeName)
+                                    ?.startsWith("MutableList<") == true
+                        },
                         indent = indent,
                         selfTypeName = selfTypeName,
                     )
@@ -2607,7 +2613,7 @@ internal class CallLoweringContext(
                 return "{ fnArg0 -> $atom.callMut(fnArg0) }"
             }
         }
-        return coerceUByteArrayArgToCollection(finalCoerced, effectiveArgTy, derefTargetTy)
+        return emitter.coerceUByteArrayArgToCollection(argExpr, finalCoerced, effectiveArgTy, derefTargetTy)
     }
 
     private fun stdEnvExpectsOsStr(rawPath: List<String>, argIdx: Int): Boolean {
@@ -6959,7 +6965,8 @@ internal fun KotlinJ2KEmitter.inferFixedArrayLengthArgForConstParam(
     return renderTypedNumericInitializer(lenExpr, targetNumKind, indent, selfTypeName)
 }
 
-internal fun coerceUByteArrayArgToCollection(
+internal fun KotlinJ2KEmitter.coerceUByteArrayArgToCollection(
+    argExpr: Expr,
     renderedArg: String,
     argInferredTy: String?,
     targetCollectionTy: String?,
@@ -6995,7 +7002,8 @@ internal fun coerceUByteArrayArgToCollection(
     ) {
         return when (targetCollectionTy) {
             "List<UByte>", "Iterable<UByte>", "Collection<UByte>" -> "$renderedArg.toList()"
-            "MutableList<UByte>" -> "$renderedArg.toMutableList()"
+            "MutableList<UByte>" ->
+                renderLiveArrayView(renderedArg, argInferredTy).takeIf { isMutableBorrow(argExpr) } ?: "$renderedArg.toMutableList()"
             else -> renderedArg
         }
     }

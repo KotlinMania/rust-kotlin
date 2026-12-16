@@ -3542,7 +3542,7 @@ class Round2AndWitnessLoweringTest {
             )
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.cmp.cmp")
         assertContains(kt, "public fun Cursor<List<UByte>>.splitLen()")
-        assertContains(kt, "takeMutSlice(buf.toMutableList())")
+        assertContains(kt, "takeMutSlice(buf.chunksExactMut(buf.size + 1).intoRemainder())")
         assertContains(kt, "bytes.asAscii()!!")
         assertFalse(kt.contains(".asAscii().unwrap()"))
         assertContains(kt, "UShortArray(8)")
@@ -3650,7 +3650,7 @@ class Round2AndWitnessLoweringTest {
                         mapOf("Hasher.finish" to listOf("hash.sip")),
                 ),
             )
-        assertContains(kt, "sliceWrite(arr.toMutableList())")
+        assertContains(kt, "sliceWrite(arr.chunksExactMut(arr.size + 1).intoRemainder())")
         assertContains(kt, "listOf<UByte>()")
         assertContains(kt, "b.deref()")
         assertContains(kt, "kmCompareValues(startBound0.value, item)")
@@ -4199,9 +4199,9 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "MutableList(4) { 0u.toUByte() }")
         assertContains(kt, "UByte.tryFrom(wArg0)")
         assertContains(kt, "Ipv4Addr.from(groups.toUByteArray())")
-        assertContains(kt, "MutableList(7) { 0u.toUShort() }")
+        assertContains(kt, "UShortArray(7) { 0u.toUShort() }")
         assertContains(kt, "UShort.tryFrom(wArg0)")
-        assertContains(kt, "Ipv6Addr.from(head.toUShortArray())")
+        assertContains(kt, "Ipv6Addr.from(head)")
         assertContains(kt, "UShort.ZERO")
     }
 
@@ -4388,7 +4388,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "public inline fun <reified T : TryAsDynCompatible> traitInfoOf(")
         assertContains(kt, "public inline fun <reified T> of(): TypeId")
         assertContains(kt, "return typeId<T>()")
-        assertContains(kt, "MutableList(16) { 0u.toUByte() }")
+        assertContains(kt, "UByteArray(16) { 0u.toUByte() }")
         assertContains(kt, "ArrayDeque(this.data).mapIndexed")
         assertContains(kt, "is TypeKind.DynTrait -> true")
         assertContains(kt, "TraitImpl(vtable = vtable)")
@@ -4396,7 +4396,7 @@ class Round2AndWitnessLoweringTest {
         assertContains(kt, "rustDerefPtr<U>(pointer)")
         assertContains(kt, "state = 31 * state + (this.bytes).hashCode()")
         assertContains(kt, "matchVal.first != null && matchVal.second != null && matchVal.first!! >= 0xA0u.toUByte()")
-        assertContains(kt, "MutableList(2) { 0u.toUShort() }")
+        assertContains(kt, "UShortArray(2) { 0u.toUShort() }")
         assertTrue("<dyn Any>" !in kt && "Any.downcastUncheckedRef<T>(this)" !in kt)
     }
 
@@ -4794,7 +4794,7 @@ class Round2AndWitnessLoweringTest {
         assertFalse(kt.contains("cfContinueValueVal"), "ControlFlow::Continue(()) must not emit unused cfContinueValueVal:\n$kt")
         assertFalse(kt.contains("val k = v"), "Guard-only binding must not emit unused val k = v:\n$kt")
         assertFalse(kt.contains("val matchVal = "), "Simple type-check match must not emit unused val matchVal:\n$kt")
-        assertContains(kt, "val groups = MutableList(4)", message = "MutableList local with only element writes must emit val:\n$kt")
+        assertContains(kt, "val groups = UByteArray(4)", message = "Array local with only element writes must emit val:\n$kt")
         assertFalse(kt.contains("import kotlin.experimental.and"), "UInt & with C-enum toByte must not import experimental.and:\n$kt")
         assertFalse(kt.contains("import kotlin.experimental.or"), "UInt | with C-enum toByte must not import experimental.or:\n$kt")
         assertFalse(kt.contains("import io.github.kotlinmania.rustlang.core.ptr.writeBytes"), "StructLayout writeBytes must not import core.ptr.writeBytes:\n$kt")

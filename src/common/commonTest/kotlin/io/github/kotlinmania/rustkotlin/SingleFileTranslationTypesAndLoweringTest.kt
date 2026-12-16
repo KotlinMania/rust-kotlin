@@ -849,7 +849,7 @@ class SingleFileTranslationTypesAndLoweringTest {
         assertContains(kt, "import io.github.kotlinmania.rustlang.core.num.f64.f64FromBeBytes")
         assertContains(kt, "f32FromLeBytes(")
         assertContains(kt, "f64FromBeBytes(")
-        assertContains(kt, "var vendorId = UByteArray(12) { 0u.toUByte() }")
+        assertContains(kt, "val vendorId = UByteArray(12) { 0u.toUByte() }")
         assertContains(kt, ".copyInto(vendorId, destinationOffset = 0)")
         assertContains(kt, "stackFrame.allocSlice(PrimitiveLayouts.U8, initSlice.size)")
         assertFalse(kt.contains("FixedArray<"), "Expected unboxed UByteArray instead of FixedArray in:\n$kt")

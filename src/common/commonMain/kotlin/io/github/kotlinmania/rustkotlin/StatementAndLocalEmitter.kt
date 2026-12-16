@@ -3254,6 +3254,7 @@ internal fun KotlinJ2KEmitter.renderStmtLocal(
                     rhs.startsWith("fromVecUByte(") ||
                     rhs.startsWith("mutableListOf") ||
                     rhs.startsWith("MutableList(") ||
+                    rhs.substringBefore('(') in PRIMITIVE_ARRAY_TYPES ||
                     (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
             ) &&
             !stmtsReassignIdent(remainingStmts, localClosureRawName)

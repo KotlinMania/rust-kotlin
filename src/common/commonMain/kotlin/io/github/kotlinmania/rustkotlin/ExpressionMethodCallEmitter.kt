@@ -1056,7 +1056,10 @@ private class MethodCallLoweringContext(
                         emitter.tryExtractMutableArraySubsliceArg(
                             argExpr = argExpr,
                             argIndex = argIdx,
-                            expectMutableList = { emitter.methodExpectsMutableListSliceParam(recvOwnerSimple, method, argIdx) },
+                            expectMutableList = {
+                                emitter.methodExpectsMutableListSliceParam(recvOwnerSimple, method, argIdx) ||
+                                    expectedMutRefParamTy?.startsWith("MutableList<") == true
+                            },
                             indent = indent,
                             selfTypeName = selfTypeName,
                         )
@@ -1539,7 +1542,8 @@ private class MethodCallLoweringContext(
                             } else {
                                 rangeBoundsAdaptedArg
                             }
-                        coerceUByteArrayArgToCollection(
+                        emitter.coerceUByteArrayArgToCollection(
+                            argExpr,
                             renderedArg = iterAdaptedArg,
                             argInferredTy = argInferredForRange,
                             targetCollectionTy = targetCollectionTy,
@@ -2069,6 +2073,9 @@ private object EarlyPrimitiveAndBitsMethodRule : MethodLoweringRule() {
             ctx.typeArgs.isEmpty() &&
             ctx.localOrInferredRecvTy?.let { emitter.primitiveArrayElementNumericKind(it) } != null
         ) {
+            if (rawMethod == "as_mut_slice") {
+                emitter.renderLiveArrayView(receiver, ctx.localOrInferredRecvTy)?.let { return it }
+            }
             val suffix = if (rawMethod == "as_mut_slice") ".toMutableList()" else ".asList()"
             return "${ctx.recvAtom}$suffix"
         }
@@ -3862,7 +3869,10 @@ private object DefaultWitnessAndDequeMapMethodRule : MethodLoweringRule() {
             }
             return "${ctx.recvAtom}.asReversed().fold(${args[0]}, ${args[1]})"
         }
-        if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_mut_slice", "into_slice") && args.isEmpty()) {
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "as_mut_slice" && args.isEmpty()) {
+            return ctx.receiver
+        }
+        if (isArrayDequeRecv && noTypeArgs && rawMethod == "into_slice" && args.isEmpty()) {
             return "${ctx.recvAtom}.toMutableList()"
         }
         if (isArrayDequeRecv && noTypeArgs && rawMethod in setOf("as_ref", "as_slice") && args.isEmpty()) {

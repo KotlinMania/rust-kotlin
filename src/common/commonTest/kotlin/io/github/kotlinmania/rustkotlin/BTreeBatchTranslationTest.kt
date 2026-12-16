@@ -7784,7 +7784,7 @@ class BTreeBatchTranslationTest {
         assertContains(allocKt, "dropInPlace(dropFront)")
         assertContains(allocKt, "rawArr.map { it.assumeInit() }")
         assertFalse("import $allocNs.collections.btree.map.Range" in allocKt, allocKt)
-        assertContains(allocKt, "this.i1.toMutableList()")
+        assertContains(allocKt, "asMutSliceRef(): MutableList<T> = this.i1\n")
         assertContains(allocKt, "this.i1.asReversed().fold(init, f)")
         assertContains(allocKt, "this.i1.removeLast()")
     }
