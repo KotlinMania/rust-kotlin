@@ -36,7 +36,11 @@ pluginManagement {
     settings.extra["mavenLocalValidation"] = localMavenValidation
 
     repositories {
-        if (localMaven) mavenLocal()
+        if (localMaven) {
+            mavenLocal {
+                content { includeGroupByRegex("io\\.github\\.kotlinmania(\\..*)?") }
+            }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -67,7 +71,9 @@ dependencyResolutionManagement {
                 filter { includeGroup("io.github.kotlinmania") }
             }
         } else if (localMavenEnabled) {
-            mavenLocal()
+            mavenLocal {
+                content { includeGroupByRegex("io\\.github\\.kotlinmania(\\..*)?") }
+            }
         }
         google()
         mavenCentral()
@@ -97,13 +103,21 @@ dependencyResolutionManagement {
 gradle.beforeProject {
     if (!localMavenValidation) {
         repositories {
-            if (localMavenEnabled) mavenLocal()
+            if (localMavenEnabled) {
+                mavenLocal {
+                    content { includeGroupByRegex("io\\.github\\.kotlinmania(\\..*)?") }
+                }
+            }
             google()
             mavenCentral()
         }
     }
     buildscript.repositories {
-        if (localMavenEnabled) mavenLocal()
+        if (localMavenEnabled) {
+            mavenLocal {
+                content { includeGroupByRegex("io\\.github\\.kotlinmania(\\..*)?") }
+            }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()
