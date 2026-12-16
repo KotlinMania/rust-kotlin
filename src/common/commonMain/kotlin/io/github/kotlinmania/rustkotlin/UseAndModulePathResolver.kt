@@ -1576,7 +1576,8 @@ private class CrossModulePathTargetResolver(
             val module = rustModuleIdentToKotlin(segClean.replace('-', '_'))
             val nextRustSub = listOf(rustSubpkg, module).filter(String::isNotEmpty).joinToString(".")
             val nextSub = listOf(modSubpkg, module).filter(String::isNotEmpty).joinToString(".")
-            modSubpkg = headerContext.crateFlattenedInlineModules[nextRustSub]
+            // `mod features { struct Features }`: the type in a path is not the module of its name.
+            modSubpkg = headerContext.crateFlattenedInlineModules[nextRustSub]?.takeUnless { segClean.first().isUpperCase() }
                 ?: nextSub.takeIf { subpkgLeafMap[it] == segClean || subpkgLeafMap.keys.any { key -> key.startsWith("$it.") } }
                 ?: break
             rustSubpkg = nextRustSub
