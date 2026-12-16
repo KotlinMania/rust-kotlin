@@ -10,6 +10,7 @@ import io.github.kotlinmania.syn.PointerMutability
 import io.github.kotlinmania.syn.RangeLimits
 import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.UnOp
+import io.github.kotlinmania.syn.token.Paren
 
 private data class AddressBackedFieldPlace(
     val receiver: Expr,
@@ -352,6 +353,19 @@ private fun KotlinJ2KEmitter.tryRenderUsizeMaxSwarBinary(
     }
 }
 
+/**
+ * The right operand of [expr], in parentheses where only Rust computes it first: `a | b & c` is `a | (b & c)`, but Kotlin's
+ * `or`, `xor`, `and`, `shl` and `shr` have one precedence, so `a or b and c` is `(a or b) and c`.
+ */
+private fun rightOperandInItsOwnOrder(expr: Expr.Binary): Expr {
+    val right = expr.right
+    val isComputedFirst = right is Expr.Binary && isNamedOperator(expr.op) && isNamedOperator(right.op)
+    return if (isComputedFirst) Expr.Paren(emptyList(), Paren.default(), right) else right
+}
+
+private fun isNamedOperator(op: BinOp): Boolean =
+    op is BinOp.BitOr || op is BinOp.BitXor || op is BinOp.BitAnd || op is BinOp.Shl || op is BinOp.Shr
+
 internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String, selfTypeName: String?): String {
     tryRenderUsizeMaxSwarBinary(expr, indent, selfTypeName)?.let { return it }
     tryRenderWrappingBinary(expr, indent, selfTypeName)?.let { return it }
@@ -655,7 +669,7 @@ internal fun KotlinJ2KEmitter.renderExprBinary(expr: Expr.Binary, indent: String
             }
         }
     }
-    val rightOperand = expr.right
+    val rightOperand = rightOperandInItsOwnOrder(expr)
     val savedKind = currentExpectedNumericKind
     fun inferAliasedExprNumericKind(operand: Expr): NumericKind? {
         inferExprNumericKind(operand, selfTypeName)?.let { return it }
