@@ -45,7 +45,25 @@ public data class CfgTargetProfile(
     public val disabledCfgFlags: Set<String> = setOf("doc", "docsrs", "miri", "kani", "debug_assertions"),
     public val unknownPolicy: UnknownCfgPolicy = UnknownCfgPolicy.OPEN_WORLD_NULL,
     public val useRelativeDirPlatformHints: Boolean = false,
-)
+    /** What rustc gives `target_feature` for the target, or null where that is not known. */
+    public val targetFeatures: Set<String>? = null,
+    /**
+     * The targets that one artifact runs on, where it runs on several. A predicate holds for it where it holds for each
+     * of them.
+     */
+    public val systems: List<CfgTargetProfile> = emptyList(),
+) {
+    /** This configuration on [system], one of the targets its artifact runs on. */
+    internal fun on(system: CfgTargetProfile): CfgTargetProfile =
+        copy(
+            targetOs = system.targetOs,
+            targetEnv = system.targetEnv,
+            targetVendor = system.targetVendor,
+            targetFamilies = system.targetFamilies,
+            targetFeatures = system.targetFeatures,
+            systems = emptyList(),
+        )
+}
 
 /** Process-local timing and active translation context for a single invocation. */
 internal object TranslationSession {

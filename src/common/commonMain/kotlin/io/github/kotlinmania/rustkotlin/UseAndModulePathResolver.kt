@@ -978,7 +978,20 @@ internal fun KotlinJ2KEmitter.resolveCrossModulePathTarget(
     rawInputSegStrings: List<String>,
     inTypePosition: Boolean = false,
 ): Pair<String, List<String>>? =
-    CrossModulePathTargetResolver(this).resolve(rawInputSegStrings, inTypePosition)
+    CrossModulePathTargetResolver(this).resolve(leavingInlineModules(rawInputSegStrings), inTypePosition)
+
+/**
+ * [path] as it reads outside the inline modules around it, whose items are written in the package of the file: their
+ * `super` is the module of the file, or one of these inline modules, which is the same package.
+ */
+private fun KotlinJ2KEmitter.leavingInlineModules(path: List<String>): List<String> {
+    val parents = path.takeWhile { it == "super" }.size
+    if (parents == 0 || currentModPathPrefix.isEmpty()) return path
+    val rest = path.drop(parents)
+    if (rest.size < 2 || rest.first().removePrefix("r#") !in inspector.localExternalModuleNames) return path
+    val left = parents - currentModPathPrefix.size
+    return if (left > 0) List(left) { "super" } + rest else listOf("self") + rest
+}
 
 internal fun KotlinJ2KEmitter.resolveStdOsTypeTarget(segments: List<String>): Pair<String, List<String>>? {
     if (headerContext.rawAbiMode || segments.getOrNull(1)?.removePrefix("r#") != "ffi") return null

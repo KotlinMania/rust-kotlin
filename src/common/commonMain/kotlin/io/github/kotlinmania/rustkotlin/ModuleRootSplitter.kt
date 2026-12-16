@@ -447,7 +447,7 @@ internal fun emitSplitInlineModCompanions(
                     macroWrapperSpansByTargetOffset = macroWrapperSpansByTargetOffset,
                     headerContext = childHeader,
                 )
-            val childText = childEmitter.emitFile()
+            val childText = TranslationSession.architectureEmission?.within(rawMod) { childEmitter.emitFile() } ?: childEmitter.emitFile()
             if (hasEmittedKotlinDeclarations(childText)) {
                 out +=
                     CompanionInteropFile(
@@ -551,7 +551,7 @@ internal fun translateModuleRootIntoFocusedChunks(
                 null -> recognized.file
             }
         val macroExpansion = expandFileMacroRules(module, headerContext)
-        val expandedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
+        val expandedFile = flattenPrivateDefinitionInlineMods(preparedForArchitecture(macroExpansion.file))
         if (TranslationSession.sourceLayoutFile == null) TranslationSession.sourceLayoutFile = expandedFile
 
         val substantiveItems =

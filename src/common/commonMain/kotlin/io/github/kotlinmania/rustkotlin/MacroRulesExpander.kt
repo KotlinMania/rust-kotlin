@@ -447,14 +447,18 @@ private fun resolveUnknownCfgOutcome(profile: CfgTargetProfile, forRuntimeCfgMac
         UnknownCfgPolicy.PERMISSIVE_TRUE -> true
     }
 
-internal fun evalCfgTriState(tokens: List<TokenTree>, forRuntimeCfgMacro: Boolean): Boolean? =
-    CfgPredicateTokenEvaluator(tokens, forRuntimeCfgMacro).eval()
+internal fun evalCfgTriState(tokens: List<TokenTree>, forRuntimeCfgMacro: Boolean): Boolean? {
+    val profile = TranslationSession.cfgTargetProfile
+    if (profile.systems.isEmpty()) return CfgPredicateTokenEvaluator(tokens, forRuntimeCfgMacro, profile).eval()
+    val outcomes = profile.systems.map { CfgPredicateTokenEvaluator(tokens, forRuntimeCfgMacro, profile.on(it)).eval() }
+    return if (false in outcomes) false else true.takeIf { null !in outcomes }
+}
 
 private class CfgPredicateTokenEvaluator(
     trees: List<TokenTree>,
     private val forRuntimeCfgMacro: Boolean,
+    private val profile: CfgTargetProfile,
 ) : RustTokenCursor(trees) {
-    private val profile: CfgTargetProfile = TranslationSession.cfgTargetProfile
     private val relDir: String? =
         if (profile.useRelativeDirPlatformHints) TranslationSession.currentRelativeSourceDir else null
 
@@ -469,7 +473,7 @@ private class CfgPredicateTokenEvaluator(
                     "all" -> {
                         var allTrue = true
                         for (clause in clauses) {
-                            val sub = CfgPredicateTokenEvaluator(clause, forRuntimeCfgMacro).eval()
+                            val sub = CfgPredicateTokenEvaluator(clause, forRuntimeCfgMacro, profile).eval()
                             if (sub == false) return false
                             if (sub != true) allTrue = false
                         }
@@ -477,7 +481,7 @@ private class CfgPredicateTokenEvaluator(
                     }
                     "any" -> {
                         if (!forRuntimeCfgMacro && isForTestsOfEveryArchitecture(clauses)) return true
-                        val branches = clauses.map { CfgPredicateTokenEvaluator(it, forRuntimeCfgMacro) }
+                        val branches = clauses.map { CfgPredicateTokenEvaluator(it, forRuntimeCfgMacro, profile) }
                         // A source set for `any(feature = "a", feature = "b")` requires one feature named for the
                         // disjunction; a profile that selects or rejects that name decides the predicate.
                         val branchFeatures = branches.mapNotNull { it.singleFeatureName() }
@@ -499,7 +503,7 @@ private class CfgPredicateTokenEvaluator(
                     }
                     "not" -> {
                         if (clauses.size == 1) {
-                            return CfgPredicateTokenEvaluator(clauses[0], forRuntimeCfgMacro).eval()?.not()
+                            return CfgPredicateTokenEvaluator(clauses[0], forRuntimeCfgMacro, profile).eval()?.not()
                         }
                     }
                 }
@@ -532,7 +536,7 @@ private class CfgPredicateTokenEvaluator(
      * add to what it tests, so the code is compiled for every architecture.
      */
     private fun isForTestsOfEveryArchitecture(clauses: List<List<TokenTree>>): Boolean =
-        clauses.any { it.size == 1 && CfgPredicateTokenEvaluator(it, false).cleanIdentAt(0) == "test" } &&
+        clauses.any { it.size == 1 && CfgPredicateTokenEvaluator(it, false, profile).cleanIdentAt(0) == "test" } &&
             clauses.any { clause -> clause.any { "target_arch" in it.toString() } }
 
     /** The feature name when this predicate is exactly `feature = "name"`. */
@@ -585,6 +589,10 @@ private class CfgPredicateTokenEvaluator(
                     }
                 appleVendorFromTarget ?: evalTargetProperty(profile.targetVendor, UNSUPPORTED_RUST_TARGET_VENDOR, litText)
             }
+            "target_feature" ->
+                lookupExplicitKvFlag(key, litText, checkDisabledFirst = false)
+                    ?: profile.targetFeatures?.let { litText in it }
+                    ?: resolveUnknownCfgOutcome(profile, forRuntimeCfgMacro)
             "target_family" ->
                 profile.targetFamilies?.let { litText in it }
                     ?: if (dirContainsSegment(relDir, litText)) {

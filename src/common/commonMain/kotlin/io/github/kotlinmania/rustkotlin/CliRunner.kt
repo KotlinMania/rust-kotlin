@@ -2753,29 +2753,38 @@ private fun executeTranslate(
                 )
         }
 
-        /** Writes a common file whose items differ by architecture: each such item goes to each architecture's own source set. */
+        /**
+         * Writes a file whose items Rust compiles in different ways for the targets it is written for: each such item goes
+         * to the source sets of the targets that compile it alike.
+         */
         fun emitForArchitectures(): Boolean {
-            val mainRoot = CfgSourcePartition.Core.mainRoot
             val commonPath = outputPath
-            if (entryPartition != CfgSourcePartition.Core ||
+            val target = ArchitectureTarget.all.find(entryPartition)?.takeIf { it.parts.isNotEmpty() }
+            if (target == null ||
                 entryDirective == "tests" ||
                 plan.cfgDispatcher != null ||
                 commonPath == null ||
-                mainRoot !in commonPath ||
+                entryPartition.mainRoot !in commonPath ||
                 parsed.toStdout ||
-                "target_arch" !in source
+                (if (entryPartition == CfgSourcePartition.Core) "target_arch" !in source else SYSTEM_PREDICATES.none { it in source })
             ) {
                 return false
             }
-            val profiles =
-                architectureTargets.map { target ->
-                    entryCfgProfile.copy(targetArch = target.partition.cfgHints.targetArch)
-                }
             val file = recognizeRustOrNull(source)?.file ?: return false
-            val items = findArchitectureItems(profiles) { expandFileMacroRules(file, headerContext).file } ?: return false
+            val (items, top) = divideByArchitecture(target, entryCfgProfile) { expandFileMacroRules(file, headerContext).file } ?: return false
             val modulePascalName = if (isModRoot) computeModuleRootPascalName(entry, finalNamespace, isTestRoot = false) else null
+            val stem = modulePascalName ?: commonPath.substringAfterLast('/').removeSuffix(".kt")
 
-            fun render(header: FileHeaderContext, emission: ArchitectureEmission): List<ModuleRootChunkTranslation> {
+            fun pathIn(partition: CfgSourcePartition, suffix: String): String =
+                "${commonPath.replace(entryPartition.mainRoot, partition.mainRoot).substringBeforeLast('/')}/$stem$suffix.kt"
+
+            fun render(level: ArchitectureDivision, emission: ArchitectureEmission): List<ModuleRootChunkTranslation> {
+                val header =
+                    if (level === top) {
+                        headerFor(level.profile, commonPath)
+                    } else {
+                        headerFor(level.profile, pathIn(level.target.partitions.first(), level.suffix))
+                    }
                 TranslationSession.architectureEmission = emission
                 try {
                     if (modulePascalName != null) return translateModuleRootIntoFocusedChunks(source, modulePascalName, header)
@@ -2787,23 +2796,6 @@ private fun executeTranslate(
                     TranslationSession.architectureEmission = null
                 }
             }
-
-            val headers =
-                architectureTargets.zip(profiles) { target, profile ->
-                    val directory = commonPath.replace(mainRoot, target.partition.mainRoot).substringBeforeLast('/')
-                    val stem = modulePascalName ?: commonPath.substringAfterLast('/').removeSuffix(".kt")
-                    headerFor(profile, "$directory/$stem${target.suffix}.kt")
-                }
-            val versions =
-                headers.map { header ->
-                    val emission = ArchitectureEmission.Divided(items, surface = null)
-                    emission to render(header, emission)
-                }
-            val surface = ArchitectureSurface.of(versions.map { (emission, _) -> emission.written })
-            val imports =
-                versions.map { (_, chunks) ->
-                    chunks.flatMapTo(linkedSetOf()) { chunk -> chunk.text.lineSequence().filter { it.startsWith("import ") } }
-                }
 
             fun emit(chunks: List<ModuleRootChunkTranslation>, directory: String, partition: CfgSourcePartition) {
                 for (chunk in chunks) {
@@ -2821,15 +2813,30 @@ private fun executeTranslate(
                     )
                 }
             }
-            for ((target, header) in architectureTargets.zip(headers)) {
-                val chunks =
-                    render(header, ArchitectureEmission.Divided(items, surface)).map { chunk ->
-                        if (modulePascalName == null) chunk else chunk.copy(fileName = chunk.fileName.removeSuffix(".kt") + target.suffix + ".kt")
+
+            val surfaces =
+                ArchitectureSurfaces(top) { level, above ->
+                    val emission = ArchitectureEmission(items, level, above)
+                    val chunks = render(level, emission)
+                    val imports = chunks.flatMapTo(linkedSetOf()) { chunk -> chunk.text.lineSequence().filter { it.startsWith("import ") } }
+                    ArchitectureVersion(emission.written, imports)
+                }
+            for ((level, above) in top.levels()) {
+                val expected = surfaces.expectedAt(level, above)
+                if (level !== top && expected.isEmpty() && surfaces.versionOf(level).isEmpty) continue
+                val emission =
+                    ArchitectureEmission(items, level, above.lastOrNull(), expected, surfaces.above(above), surfaces.importsBeneath(level))
+                val chunks = render(level, emission)
+                if (level === top) {
+                    emit(chunks, commonPath.substringBeforeLast('/'), entryPartition)
+                    continue
+                }
+                val named =
+                    chunks.map { chunk ->
+                        if (modulePascalName == null) chunk else chunk.copy(fileName = chunk.fileName.removeSuffix(".kt") + level.suffix + ".kt")
                     }
-                emit(chunks, requireNotNull(header.kotlinOutputPath).substringBeforeLast('/'), target.partition)
+                for (partition in level.target.partitions) emit(named, pathIn(partition, "").substringBeforeLast('/'), partition)
             }
-            val common = headerFor(profiles.last(), commonPath)
-            emit(render(common, ArchitectureEmission.Shared(items, surface.expected(), imports)), commonPath.substringBeforeLast('/'), entryPartition)
             return true
         }
 

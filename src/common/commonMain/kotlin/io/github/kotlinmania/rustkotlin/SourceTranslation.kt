@@ -42,6 +42,12 @@ internal fun translateRustSourceToKotlinArtifacts(
 ): Pair<String, List<CompanionInteropFile>> =
     translateRustSourceToKotlinDetailed(recognized, headerContext).let { it.text to it.companionFiles }
 
+/** [file] in the form that its versions for all architectures are divided in, when it is written for each of them. */
+internal fun preparedForArchitecture(file: File): File =
+    TranslationSession.architectureEmission
+        ?.items
+        ?.prepare(file) ?: file
+
 internal fun translateRustSourceToKotlinDetailed(
     recognized: RecognizedRust,
     headerContext: FileHeaderContext = FileHeaderContext(),
@@ -53,7 +59,7 @@ internal fun translateRustSourceToKotlinDetailed(
         validateSupportedRustSemantics(recognized.file, allowStdlibDestructors = allowStdlibDestructors)
         val trivia = SourceTrivia.collect(recognized.source, recognized.tokens)
         val macroExpansion = expandFileMacroRules(recognized.file, headerContext)
-        val flattenedFile = flattenPrivateDefinitionInlineMods(macroExpansion.file)
+        val flattenedFile = flattenPrivateDefinitionInlineMods(preparedForArchitecture(macroExpansion.file))
         if (headerContext.isDocExample) {
             TranslationSession.sourceLayoutFile = flattenedFile
         } else if (TranslationSession.sourceLayoutFile == null) {
@@ -74,7 +80,7 @@ internal fun translateRustSourceToKotlinDetailed(
             emitSplitInlineModCompanions(
                 expandedFile =
                     TranslationSession.architectureEmission?.let { emission ->
-                        flattenedFile.copy(items = flattenedFile.items.filter { it !is Item.Mod || emission.writes(it) })
+                        flattenedFile.copy(items = flattenedFile.items.filter { it !is Item.Mod || emission.mentions(it) })
                     } ?: flattenedFile,
                 source = recognized.source,
                 trivia = trivia,
@@ -606,7 +612,7 @@ internal class KotlinJ2KEmitter(
                 continue
             }
             if (item is Item.Impl &&
-                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.architectureEmission?.items?.addsMethods(item) == true))
+                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.architectureEmission?.addsMethods(item) == true))
             ) {
                 standaloneItems += item
                 continue

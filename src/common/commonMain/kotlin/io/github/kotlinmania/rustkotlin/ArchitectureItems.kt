@@ -9,88 +9,102 @@ import io.github.kotlinmania.syn.Item
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.gen.Visit
 
-/** One of the values `target_arch` has where a common file is compiled, and the source set that compiles for it. */
-internal data class ArchitectureTarget(
-    val suffix: String,
-    val partition: CfgSourcePartition.TargetSourceSet,
-)
-
 /**
- * The architectures a file of the crate's common code is compiled for. `Portable` is every other one: each
- * `target_arch` predicate is false there, so it has what Rust compiles for an architecture the crate has no code for.
+ * Where a file is written whose items Rust compiles in different ways. An item is written at the highest level whose
+ * targets all compile it alike; the level above, where they do not, has an `expect` for it.
  */
-internal val architectureTargets: List<ArchitectureTarget> =
-    listOf(
-        ArchitectureTarget("Aarch64", aarch64TargetPartition()),
-        ArchitectureTarget("X8664", x8664TargetPartition()),
-        ArchitectureTarget("Portable", portableTargetPartition()),
-    )
+internal class ArchitectureDivision(
+    val target: ArchitectureTarget,
+    /** What the names of the files of this level end in. */
+    val suffix: String,
+    val profile: CfgTargetProfile,
+    /** The items that the targets of this level compile in different ways. */
+    val divided: Set<String>,
+    val parts: List<ArchitectureDivision>,
+) {
+    /** The levels from this one down, each with those above it, the highest first. */
+    fun levels(above: List<ArchitectureDivision> = emptyList()): List<Pair<ArchitectureDivision, List<ArchitectureDivision>>> =
+        listOf(this to above) + parts.flatMap { it.levels(above + this) }
+}
 
 /**
- * The items of one file that Rust compiles differently for each architecture. A type and its impls are one item,
- * since Kotlin writes them as one class.
+ * The items of one file that Rust compiles differently for the targets it is written for. A type and its impls are one
+ * item, since Kotlin writes them as one class. The items of an inline module are divided one by one, as those of the
+ * file are.
  */
 internal class ArchitectureItems(
     private val divided: Set<String>,
     private val declaredTypes: Set<String>,
     /** Whether some architecture reads native memory or calls C in this file. A type of it has one form for all of them. */
     val usesRawMemory: Boolean,
+    private val rewriting: ArchitectureRewriting,
 ) {
-    fun isDivided(item: Item): Boolean = keyOf(item, declaredTypes) in divided
+    /** The name that [item], in the module [path] of the file, has in a division, or null where it is never divided. */
+    fun keyOf(item: Item, path: List<String>): String? = keyOf(item, declaredTypes)?.let { pathed(path, it) }
 
     /**
      * Whether [item] holds methods that some architectures add to a type that is declared apart from them, in common
      * code or in another module. They are written as extension functions.
      */
-    fun addsMethods(item: Item.Impl): Boolean =
-        isDivided(item) && (item.addsMethodsForAnArchitecture() || extractSimpleSelfOwnerTypeName(item.selfType, item.generics) !in declaredTypes)
+    fun addsMethods(item: Item.Impl, path: List<String>): Boolean =
+        keyOf(item, path) in divided &&
+            (item.addsMethodsForAnArchitecture() || extractSimpleSelfOwnerTypeName(item.selfType, item.generics) !in declaredTypes)
+
+    /** [file], expanded for one of the targets, in the form that its division was found in. */
+    fun prepare(file: File): File = rewriting.rewrite(file)
 }
 
-/** Which of a file's items a rendering writes. */
-internal sealed class ArchitectureEmission {
-    abstract val items: ArchitectureItems
+/** What one rendering of a file writes: the items of one level of its [division], which [parent] is the level above of. */
+internal class ArchitectureEmission(
+    val items: ArchitectureItems,
+    private val division: ArchitectureDivision,
+    private val parent: ArchitectureDivision?,
+    /** The `expect` declarations of this level, by the module of the file they belong to. */
+    private val expected: Map<List<String>, List<String>> = emptyMap(),
+    /** What the levels above expect. */
+    private val surfaces: Map<List<String>, ArchitectureSurface> = emptyMap(),
+    /** The imports that each target of this level has where its versions are written. */
+    private val partImports: List<Set<String>> = emptyList(),
+) {
+    /** The Kotlin of the items that this level writes and those above do not, by module. */
+    val written: MutableMap<List<String>, MutableList<String>> = linkedMapOf()
+    private val expectationsWritten = hashSetOf<List<String>>()
+    private var path = emptyList<String>()
 
-    /** The common file: what every architecture compiles alike, and an `expect` for what each has in its own way. */
-    class Shared(
-        override val items: ArchitectureItems,
-        private val expected: List<String>,
-        private val architectureImports: List<Set<String>>,
-    ) : ArchitectureEmission() {
-        private var written = false
+    val isInModule: Boolean get() = path.isNotEmpty()
 
-        override fun imports(): List<String> {
-            val names = expected.flatMapTo(hashSetOf()) { text -> NAME.findAll(text).map { it.value } }
-            return architectureImports.reduce(Set<String>::intersect).filter { it.substringAfterLast(' ').substringAfterLast('.') in names }
-        }
-
-        override fun render(item: Item, write: () -> String): String {
-            if (!items.isDivided(item)) return write()
-            if (written) return ""
-            written = true
-            return expected.joinToString("\n\n")
-        }
-    }
-
-    /** One architecture's file: what differs. [surface] is what the common file expects of it, null while that is being found. */
-    class Divided(
-        override val items: ArchitectureItems,
-        private val surface: ArchitectureSurface?,
-    ) : ArchitectureEmission() {
-        val written: MutableList<String> = mutableListOf()
-
-        override fun render(item: Item, write: () -> String): String {
-            if (!items.isDivided(item)) return ""
-            val text = write()
-            if (text.isBlank()) return text
-            written += text
-            return surface?.markActual(text) ?: text
+    /** Writes the items of the inline module [name] with [write]. */
+    fun <T> within(name: String, write: () -> T): T {
+        val outer = path
+        path = outer + name
+        try {
+            return write()
+        } finally {
+            path = outer
         }
     }
 
-    abstract fun render(item: Item, write: () -> String): String
+    fun render(item: Item, write: () -> String): String {
+        if (item.isDividedWithin()) return within((item as Item.Mod).ident.cleanIdent(), write)
+        val key = items.keyOf(item, path)
+        if (key in division.divided) return if (expectationsWritten.add(path)) expected[path].orEmpty().joinToString("\n\n") else ""
+        if (!isWritten(key)) return ""
+        val text = write()
+        if (parent == null || text.isBlank()) return text
+        written.getOrPut(path) { mutableListOf() } += text
+        return surfaces[path]?.markActual(text) ?: text
+    }
+
+    fun addsMethods(item: Item.Impl): Boolean = items.addsMethods(item, path)
+
+    private fun isWritten(key: String?): Boolean = key !in division.divided && (parent == null || key in parent.divided)
 
     /** The imports this rendering needs that nothing it translates asks for. */
-    open fun imports(): List<String> = emptyList()
+    fun imports(): List<String> {
+        if (partImports.isEmpty()) return emptyList()
+        val names = expected.values.flatten().flatMapTo(hashSetOf()) { text -> NAME.findAll(text).map { it.value } }
+        return partImports.reduce(Set<String>::intersect).filter { it.substringAfterLast(' ').substringAfterLast('.') in names }
+    }
 
     /** The `use` lines inside those of [items] that this rendering writes. */
     fun usesWithin(items: List<Item>): Set<Item.Use> {
@@ -101,56 +115,169 @@ internal sealed class ArchitectureEmission {
                     uses += i
                 }
             }
-        items.filter(::writes).forEach(visitor::visitItem)
+
+        fun collect(level: List<Item>) {
+            for (item in level) {
+                when {
+                    !writes(item) -> {}
+                    item.isDividedWithin() -> {
+                        val inner = (item as Item.Mod).inlineItems()
+                        uses += inner.filterIsInstance<Item.Use>()
+                        within(item.ident.cleanIdent()) { collect(inner) }
+                    }
+                    else -> visitor.visitItem(item)
+                }
+            }
+        }
+        collect(items)
         return uses
     }
 
-    /** Whether the source of [item] is written by this rendering, not only what is expected of it. */
-    fun writes(item: Item): Boolean = items.isDivided(item) == this is Divided
+    /** Whether some of the source of [item] is written by this rendering, not only what is expected of it. */
+    fun writes(item: Item): Boolean =
+        if (item.isDividedWithin()) {
+            within((item as Item.Mod).ident.cleanIdent()) { item.inlineItems().any { it !is Item.Use && writes(it) } }
+        } else {
+            isWritten(items.keyOf(item, path))
+        }
+
+    /** Whether this rendering writes anything of the inline module [item]. */
+    fun mentions(item: Item.Mod): Boolean =
+        writes(item) || (item.isDividedWithin() && expected.keys.any { it.take(path.size + 1) == path + item.ident.cleanIdent() })
 
     private companion object {
         val NAME = Regex("""\w+""")
     }
 }
 
+private fun pathed(path: List<String>, key: String): String = path.joinToString("") { "$it::" } + key
+
+private fun Item.Mod.inlineItems(): List<Item> = (content as? ModContent.Inline)?.items?.filterNot(::itemHasDocOnlyCfg).orEmpty()
+
+/** Whether this is an inline module whose items are divided one by one. Tests are written apart from what they test. */
+private fun Item.isDividedWithin(): Boolean =
+    this is Item.Mod && content is ModContent.Inline && attrs.none { it.toTokenStream().mentionsAny(TEST_FLAG) }
+
+private val TEST_FLAG = setOf("test")
+
+/** A file as one target compiles it. */
+private class CompiledVersion(
+    items: List<Item>,
+    declaredTypes: Set<String>,
+) {
+    /** The items of each key. */
+    val byKey = linkedMapOf<String, MutableList<Item>>()
+
+    /** The module that each key is of. */
+    val moduleOf = hashMapOf<String, List<String>>()
+
+    /** What each name that a `use` or a `mod` brings into a module stands for. */
+    val imports = hashMapOf<List<String>, Map<String, Set<String>>>()
+
+    init {
+        fun add(level: List<Item>, path: List<String>) {
+            imports[path] = importedPaths(level)
+            for (item in level) {
+                if (item.isDividedWithin()) {
+                    add((item as Item.Mod).inlineItems(), path + item.ident.cleanIdent())
+                } else {
+                    val key = pathed(path, keyOf(item, declaredTypes) ?: continue)
+                    byKey.getOrPut(key) { mutableListOf() } += item
+                    moduleOf[key] = path
+                }
+            }
+        }
+        add(items, emptyList())
+    }
+}
+
 /**
- * Finds the items of a file that differ by architecture, or null when there are none. [expand] gives the file as a
+ * Finds how the targets of [target] divide a file, or null when they all compile it alike. [expand] gives the file as a
  * profile compiles it, with its macros expanded.
  */
-internal fun findArchitectureItems(
-    profiles: List<CfgTargetProfile>,
+internal fun divideByArchitecture(
+    target: ArchitectureTarget,
+    base: CfgTargetProfile,
     expand: (CfgTargetProfile) -> File,
-): ArchitectureItems? {
+): Pair<ArchitectureItems, ArchitectureDivision>? {
     val previous = TranslationSession.cfgTargetProfile
     try {
+        val profiles = target.profiles(base)
         var usesRawMemory = false
-        val compiled =
-            profiles.map { profile ->
+        val files =
+            profiles.associateWith { profile ->
                 TranslationSession.cfgTargetProfile = profile
-                val file = expand(profile)
-                usesRawMemory = usesRawMemory || SameFileLayoutIndex(file).hasRawMemoryOrFfiUsage
-                profile to file.items.filterNot(::itemHasDocOnlyCfg)
+                expand(profile).also { usesRawMemory = usesRawMemory || SameFileLayoutIndex(it).hasRawMemoryOrFfiUsage }
             }
-        val declaredTypes = compiled.flatMapTo(hashSetOf()) { (_, items) -> items.mapNotNull(::declaredTypeName) }
-        val namesByProfile = compiled.map { (_, items) -> importedPaths(items) }
-        val movingNames =
-            namesByProfile
-                .flatMapTo(hashSetOf()) { it.keys }
-                .filterTo(hashSetOf()) { name -> namesByProfile.mapTo(hashSetOf()) { it[name] }.size > 1 }
 
-        val itemsByProfile =
-            compiled.map { (_, items) ->
-                items.mapNotNull { item -> keyOf(item, declaredTypes)?.let { it to item } }.groupBy({ it.first }, { it.second })
+        fun rewritten(rewriting: ArchitectureRewriting): Map<CfgTargetProfile, File> =
+            files.mapValues { (profile, file) ->
+                TranslationSession.cfgTargetProfile = profile
+                rewriting.rewrite(file).let { it.copy(items = it.items.filterNot(::itemHasDocOnlyCfg)) }
             }
-        val divided =
-            itemsByProfile.flatMapTo(linkedSetOf()) { it.keys }.filterTo(linkedSetOf()) { key ->
-                val versions = itemsByProfile.map { it[key].orEmpty() }
-                versions.mapTo(hashSetOf()) { items -> items.map { it.toTokenStream().toString() } }.size > 1 ||
-                    versions.first().any { item -> item.toTokenStream().mentionsAny(movingNames) || item.differsWithin(profiles) }
-            }
-        return if (divided.isEmpty()) null else ArchitectureItems(divided, declaredTypes, usesRawMemory)
+
+        fun divide(rewriting: ArchitectureRewriting): Pair<Set<String>, ArchitectureDivision> {
+            val compiled = rewritten(rewriting).mapValues { (_, file) -> file.items }
+            val declaredTypes = compiled.values.flatMapTo(hashSetOf()) { items -> declaredTypeNames(items) }
+            return declaredTypes to divisionOf(target, base, "", "", compiled.mapValues { CompiledVersion(it.value, declaredTypes) })
+        }
+
+        val modules = selectedModules(files.values)
+        val (_, found) = divide(ArchitectureRewriting(modules, emptySet()))
+        if (found.divided.isEmpty()) return null
+        // What is compiled for some systems of an architecture is written where the C it calls cannot be declared.
+        val bySystem =
+            found
+                .levels()
+                .filter { (level, _) -> level.target.partitions != listOf(CfgSourcePartition.Core) }
+                .flatMapTo(hashSetOf()) { (level, _) -> level.divided }
+        val rewriting = ArchitectureRewriting(modules, bySystem, CDeclarations.of(rewritten(ArchitectureRewriting(modules, bySystem))))
+        val (declaredTypes, division) = divide(rewriting)
+        return ArchitectureItems(division.divided, declaredTypes, usesRawMemory, rewriting) to division
     } finally {
         TranslationSession.cfgTargetProfile = previous
+    }
+}
+
+private fun declaredTypeNames(items: List<Item>): List<String> =
+    items.flatMap { item -> if (item.isDividedWithin()) declaredTypeNames((item as Item.Mod).inlineItems()) else listOfNotNull(declaredTypeName(item)) }
+
+private fun divisionOf(
+    target: ArchitectureTarget,
+    base: CfgTargetProfile,
+    /** What the names of an architecture's files end in, which those of its systems' files have before the system. */
+    architecture: String,
+    suffix: String,
+    versions: Map<CfgTargetProfile, CompiledVersion>,
+): ArchitectureDivision {
+    val profiles = target.profiles(base)
+    val divided = dividedKeys(profiles, profiles.map(versions::getValue))
+    val parts =
+        if (divided.isEmpty()) {
+            emptyList()
+        } else {
+            val within = if (target.isArchitecture) suffix else architecture
+            target.parts.map { part -> divisionOf(part, base, within, within + part.name, versions) }
+        }
+    return ArchitectureDivision(target, suffix, profiles.last(), divided, parts)
+}
+
+/** The items that [versions], what [profiles] compile, do not have alike. */
+private fun dividedKeys(profiles: List<CfgTargetProfile>, versions: List<CompiledVersion>): Set<String> {
+    if (versions.size < 2) return emptySet()
+    val movingNames = hashMapOf<List<String>, Set<String>>()
+
+    fun movingNames(module: List<String>): Set<String> =
+        movingNames.getOrPut(module) {
+            val paths = versions.map { it.imports[module].orEmpty() }
+            val own = paths.flatMapTo(hashSetOf()) { it.keys }.filterTo(hashSetOf()) { name -> paths.mapTo(hashSetOf()) { it[name] }.size > 1 }
+            if (module.isEmpty()) own else own + movingNames(module.dropLast(1))
+        }
+    return versions.flatMapTo(linkedSetOf()) { it.byKey.keys }.filterTo(linkedSetOf()) { key ->
+        val items = versions.map { it.byKey[key].orEmpty() }
+        val moving = movingNames(versions.firstNotNullOf { it.moduleOf[key] })
+        items.mapTo(hashSetOf()) { version -> version.map { it.toTokenStream().toString() } }.size > 1 ||
+            items.first().any { item -> item.toTokenStream().mentionsAny(moving) || item.differsWithin(profiles) }
     }
 }
 
@@ -170,7 +297,7 @@ private fun keyOf(item: Item, declaredTypes: Set<String>): String? =
         is Item.Fn -> "fn ${item.sig.cleanFnName()}"
         is Item.Const -> "const ${item.ident.cleanIdent()}"
         is Item.Static -> "const ${item.ident.cleanIdent()}"
-        is Item.Mod -> if (item.content is ModContent.Inline) "mod ${item.ident.cleanIdent()}" else null
+        is Item.Mod -> null
         is Item.Impl -> {
             val owner = extractSimpleSelfOwnerTypeName(item.selfType, item.generics)
             if (owner != null && owner in declaredTypes && !item.addsMethodsForAnArchitecture()) {
@@ -199,7 +326,7 @@ private fun importedPaths(items: List<Item>): Map<String, Set<String>> {
                     val name = (leaf.alias ?: leaf.segments.last()).removePrefix("r#")
                     if (name != "_" && name != "*") paths.getOrPut(name) { hashSetOf() } += leaf.segments.joinToString("::")
                 }
-            is Item.Mod -> paths.getOrPut(item.ident.cleanIdent()) { hashSetOf() } += item.toTokenStream().toString()
+            is Item.Mod -> if (item.content == null) paths.getOrPut(item.ident.cleanIdent()) { hashSetOf() } += item.ident.cleanIdent()
             else -> {}
         }
     }
@@ -254,12 +381,17 @@ private fun TokenStream.collectCfgPredicates(out: MutableList<List<TokenTree>>) 
 
 private val ARCHITECTURE_KEY = setOf("target_arch")
 
-/** What every architecture's version of a file's divided items declares alike. */
+/** What every target's version of a file's divided items declares alike. */
 internal class ArchitectureSurface(
     private val declarations: Map<String, KotlinExpectation>,
 ) {
-    /** The `expect` declarations, in the order the first architecture has them. */
-    fun expected(): List<String> = declarations.values.map { it.render("") }
+    /** The `expect` declarations, in the order the first architecture has them, without those that [above] has. */
+    fun expected(above: ArchitectureSurface?): List<String> =
+        declarations.filterKeys { above == null || it !in above.declarations }.values.map { it.render("") }
+
+    /** What is expected here or by [above], whose declaration is the one an `actual` is for. */
+    fun beneath(above: ArchitectureSurface?): ArchitectureSurface =
+        if (above == null) this else ArchitectureSurface(declarations + above.declarations)
 
     /** [text] with `actual` on what the common file expects. */
     fun markActual(text: String): String {
@@ -273,9 +405,66 @@ internal class ArchitectureSurface(
     }
 
     companion object {
-        /** [versions] holds the Kotlin that each architecture has for the divided items. */
+        /** [versions] holds the Kotlin that each target has for the divided items. */
         fun of(versions: List<List<String>>): ArchitectureSurface =
             ArchitectureSurface(commonExpectations(versions.map { texts -> texts.flatMap { KotlinDeclarationReader(it).declarations() } }))
+    }
+}
+
+/** What the files of one level of a division say: the Kotlin of its items, by the module they are of, and the imports. */
+internal class ArchitectureVersion(
+    val declarations: Map<List<String>, List<String>>,
+    val imports: Set<String>,
+) {
+    val isEmpty: Boolean get() = declarations.isEmpty()
+}
+
+/** What each level of the division [top] expects of those beneath it. [write] gives what a level itself writes. */
+internal class ArchitectureSurfaces(
+    top: ArchitectureDivision,
+    write: (ArchitectureDivision, ArchitectureDivision) -> ArchitectureVersion,
+) {
+    private val versions =
+        top.levels().associate { (level, above) ->
+            level to (above.lastOrNull()?.takeIf { it.divided.any { key -> key !in level.divided } }?.let { write(level, it) } ?: NOTHING)
+        }
+
+    /** What each target beneath a level has for the items that it divides, by module. */
+    private val surfaces =
+        top.levels().filter { (level, _) -> level.parts.isNotEmpty() }.associate { (level, _) ->
+            val targets = targetsBeneath(level)
+            val modules = targets.flatMapTo(linkedSetOf()) { path -> path.flatMap { versionOf(it).declarations.keys } }
+            level to
+                modules.associateWith { module ->
+                    ArchitectureSurface.of(targets.map { path -> path.flatMap { versionOf(it).declarations[module].orEmpty() } })
+                }
+        }
+
+    fun versionOf(level: ArchitectureDivision): ArchitectureVersion = versions.getValue(level)
+
+    /** For each target that is not divided further, the levels from beneath [level] down to it. */
+    private fun targetsBeneath(level: ArchitectureDivision): List<List<ArchitectureDivision>> =
+        level.parts.flatMap { part -> if (part.parts.isEmpty()) listOf(listOf(part)) else targetsBeneath(part).map { listOf(part) + it } }
+
+    /** What the levels [above] one expect of it, by module. */
+    fun above(above: List<ArchitectureDivision>): Map<List<String>, ArchitectureSurface> {
+        val merged = linkedMapOf<List<String>, ArchitectureSurface>()
+        for (level in above) {
+            for ((module, surface) in surfaces[level].orEmpty()) merged[module] = surface.beneath(merged[module])
+        }
+        return merged
+    }
+
+    fun expectedAt(level: ArchitectureDivision, above: List<ArchitectureDivision>): Map<List<String>, List<String>> {
+        val known = above(above)
+        return surfaces[level].orEmpty().mapValues { (module, surface) -> surface.expected(known[module]) }.filterValues { it.isNotEmpty() }
+    }
+
+    fun importsBeneath(level: ArchitectureDivision): List<Set<String>> =
+        if (level.parts.isEmpty()) emptyList() else targetsBeneath(level).map { path -> path.flatMapTo(hashSetOf()) { versionOf(it).imports } }
+
+    private companion object {
+        val NOTHING = ArchitectureVersion(emptyMap(), emptySet())
     }
 }
 

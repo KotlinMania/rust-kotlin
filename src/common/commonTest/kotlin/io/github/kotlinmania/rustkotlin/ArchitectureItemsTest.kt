@@ -77,15 +77,16 @@ class ArchitectureItemsTest {
     fun aModuleChosenByArchitectureIsWrittenForEach() {
         val file = translate("modules", "lib.rs" to "pub mod cpu;", "cpu.rs" to FLAGS)
         val common = file("common/commonMain:cpu/Cpu.kt")
-        assertContains(common, "public expect fun features(): UInt")
+        assertContains(common, "public expect fun getOrInit(): UInt")
+        assertContains(common, "public fun features(): UInt = getOrInit()")
         assertContains(common, "public fun same(a: UInt): UInt = a + CAPS")
         for ((path, value) in listOf(
             "targets/aarch64/aarch64Main:cpu/CpuAarch64.kt" to 8,
             "targets/x86_64/x86_64Main:cpu/CpuX8664.kt" to 9,
             "targets/portable/portableMain:cpu/CpuPortable.kt" to 0,
         )) {
-            assertContains(file(path), "fun getOrInit(): UInt = ${value}u")
-            assertContains(file(path), "public actual fun features(): UInt = getOrInit()")
+            assertContains(file(path), "public actual fun getOrInit(): UInt = ${value}u")
+            assertFalse("fun features" in file(path), file(path))
         }
     }
 
@@ -181,7 +182,74 @@ class ArchitectureItemsTest {
         assertContains(file("targets/portable/portableMain:chacha/ChachaPortable.kt"), "single(a)")
     }
 
+    /** Beneath an architecture, what differs by `target_os` or `target_feature` is written once for the targets it is alike on. */
+    @Test
+    fun whatDiffersBySystemIsWrittenBeneathItsArchitecture() {
+        val file =
+            translate(
+                "systems",
+                "lib.rs" to "#[cfg(target_arch = \"aarch64\")]\npub mod arm;",
+                "arm.rs" to DETECTION,
+                "arm/darwin.rs" to "pub const FORCE: u32 = 3;\npub fn detect_features() -> u32 { 5 }",
+                "arm/linux.rs" to "pub const FORCE: u32 = 4;\npub fn detect_features() -> u32 { 6 }",
+            )
+        val arm = file("targets/aarch64/aarch64Main:arm/Arm.kt")
+        assertContains(arm, "public expect fun detectFeatures(): UInt")
+        assertContains(arm, "public expect val AES: UInt")
+        assertContains(arm, "public fun get(): UInt = AES or detectFeatures()")
+
+        val apple = file("apple/appleMain:arm/ArmApple.kt")
+        assertContains(apple, "import io.github.kotlinmania.demo.arm.darwin.FORCE")
+        assertContains(apple, "public actual fun detectFeatures(): UInt = io.github.kotlinmania.demo.arm.darwin.detectFeatures()")
+        assertContains(apple, "if (true) {")
+
+        val linux = file("native/linux/linuxArm64Main:arm/ArmLinux.kt")
+        assertContains(linux, "public actual fun detectFeatures(): UInt = io.github.kotlinmania.demo.arm.linux.detectFeatures()")
+        assertContains(linux, "if (false) {")
+
+        // One artifact serves every system there, so it holds only what they all have.
+        val host = file("targets/aarch64/ffi/aarch64Main/jvmMain:arm/ArmHost.kt")
+        assertContains(host, "public actual val FORCE: UInt = 0u")
+        assertContains(host, "if (false) {")
+    }
+
+    /** An item that every target of the architectures compiles alike stays in common code, whatever its `cfg` names. */
+    @Test
+    fun anItemForEverySystemIsNotDivided() {
+        val file =
+            translate(
+                "everywhere",
+                "lib.rs" to "pub mod rand;",
+                "rand.rs" to
+                    """
+                    #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "linux", target_os = "windows"))]
+                    pub fn fill() -> u8 { 1 }
+                    """.trimIndent(),
+            )
+        assertContains(file("common/commonMain:rand/Rand.kt"), "public fun fill(): UByte = 1u.toUByte()")
+    }
+
     private companion object {
+        val DETECTION =
+            """
+            cfg_if::cfg_if! {
+                if #[cfg(any(target_os = "ios", target_os = "macos", target_os = "tvos", target_os = "watchos"))] {
+                    mod darwin;
+                    use darwin as detect;
+                } else if #[cfg(any(target_os = "android", target_os = "linux"))] {
+                    mod linux;
+                    use linux as detect;
+                } else {
+                    mod detect { pub const FORCE: u32 = 0; pub fn detect_features() -> u32 { 0 } }
+                }
+            }
+            pub mod flags {
+                pub const AES: u32 = if cfg!(target_feature = "aes") { 1 } else { 0 };
+                pub fn get() -> u32 { AES | super::detect::detect_features() }
+                pub fn force() -> u32 { super::detect::FORCE }
+            }
+            """.trimIndent()
+
         val FLAGS =
             """
             cfg_if::cfg_if! {

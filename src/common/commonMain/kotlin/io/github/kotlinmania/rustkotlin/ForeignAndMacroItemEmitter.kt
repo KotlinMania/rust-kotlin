@@ -168,7 +168,9 @@ internal fun KotlinJ2KEmitter.renderItemMod(
                 } else {
                     sub
                 }
-            val r = renderItem(effectiveSub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures).trimEnd()
+            val write = { renderItem(effectiveSub, indent, modLocalTypeImpls, isLocalItem = isLocalItem, scopeSignatures = targetSignatures) }
+            val emission = TranslationSession.architectureEmission?.takeIf { it.isInModule && !isLocalItem }
+            val r = (emission?.render(sub, write) ?: write()).trimEnd()
             if (r.isBlank()) continue
             when {
                 sub is Item.Mod -> nestedModOutputs += r
