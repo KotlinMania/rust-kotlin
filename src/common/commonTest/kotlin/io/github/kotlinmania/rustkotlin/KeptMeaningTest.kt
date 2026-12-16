@@ -7,6 +7,7 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertFalse
 import io.github.kotlinmania.io.files.Path as KmPath
 
 /** Rust whose Kotlin could compile and do something else: a write that is lost, a function that is skipped or left out. */
@@ -48,6 +49,28 @@ class KeptMeaningTest {
         for ((path, text) in sources) writeFile(KmPath(repo, "tmp/demo/src/$path"), text + "\n")
         runSingleFileCommand(args = arrayOf("-r", "--force", KmPath(repo, "tmp/demo/src").toString(), "-o", repo.toString()), report = {})
         return { path -> readKmFileText(KmPath(repo, "src/${path.substringBefore(':')}/kotlin/io/github/kotlinmania/demo/${path.substringAfter(':')}")) }
+    }
+
+    @Test
+    fun aMethodOfItsOwnNamedIntoIsNoConversion() {
+        val der = translate("into", "lib.rs" to "pub mod der;", "der.rs" to DER)("common/commonMain:der/Der.kt")
+        assertContains(der, "fun Int.Companion.from(tag: Tag): Int = tag.into().toInt()")
+        assertContains(der, "fun UByte.Companion.from(tag: Tag): UByte = tag.into()")
+        assertContains(der, "&& tag.into() == actual && UByte.from(tag) == actual")
+    }
+
+    @Test
+    fun whatIsKnownIsNotWrittenAgain() {
+        val read = translate("known", "lib.rs" to "pub mod der;\npub mod sha;", "der.rs" to DER, "sha.rs" to SHA)
+        val der = read("common/commonMain:der/Der.kt")
+        assertContains(der, "matchVal == null -> ")
+        assertFalse("!= null &&" in der, der)
+        val sha = read("common/commonMain:sha/Sha.kt")
+        assertContains(sha, "UByteArray(TWICE + 1)")
+        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(3 * Limbs.MAX)")
+        assertContains(sha, "PrimitiveArrayLayouts.uLongArray(n)")
+        assertContains(sha, "(hi * 0x10u.toUByte()).toUByte() or lo")
+        assertContains(sha, "@Suppress(\"UNCHECKED_CAST\")\n    val a1 = tupleVal1[0] as W32")
     }
 
     @Test
@@ -280,5 +303,71 @@ pub fn width() -> u32 {
 #[cfg(any(test, not(target_arch = "aarch64")))]
 pub fn words(counter: [u32; 4]) -> [u32; 4] {
     counter
+}
+"""
+
+private const val DER = """
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+pub enum Tag { Boolean = 0x01, Integer = 0x02 }
+impl From<Tag> for usize { fn from(tag: Tag) -> Self { Self::from(Tag::into(tag)) } }
+impl From<Tag> for u8 { fn from(tag: Tag) -> Self { Tag::into(tag) } }
+impl Tag { pub const fn into(self) -> u8 { self as u8 } }
+pub fn check(tag: Tag, actual: u8) -> bool { usize::from(tag) != usize::from(actual) && tag.into() == actual && u8::from(tag) == actual }
+pub fn first(rest: &[u8]) -> Result<u8, ()> {
+    match rest.first() {
+        None => Ok(0),
+        Some(x) if x & 0x80 == 0x80 => Ok(1),
+        Some(_) => Err(()),
+    }
+}
+pub fn lines(lines: &mut dyn Iterator<Item = &str>) -> bool {
+    loop {
+        let line = lines.next();
+        match line {
+            None => return false,
+            Some(text) if text.is_empty() => return true,
+            Some(text) if text.starts_with('#') => {}
+            Some(text) => return text.len() > 3,
+        }
+    }
+}
+"""
+
+private const val SHA = """
+use core::num::Wrapping;
+type W32 = Wrapping<u32>;
+pub const MAX: usize = 8;
+pub const TWICE: usize = MAX * 2;
+pub struct Limbs; impl Limbs { pub const MAX: usize = 6; }
+fn step3(mut a: W32, b: W32, c: W32, d: W32, e: W32, f: fn(W32) -> W32) -> (W32, W32, W32, W32, W32) {
+    a = f(a) + b;
+    (a, b, c, d, e)
+}
+fn mixed(a: u32) -> (u32, u8, u32, u32) { (a, 1, a, a) }
+pub fn run(h: &mut [W32; 5], f: fn(W32) -> W32) -> u32 {
+    let (a, b, c, d, e) = (h[0], h[1], h[2], h[3], h[4]);
+    let (a, b, c, d, e) = step3(a, b, c, d, e, f);
+    h[0] = a + b + c + d + e;
+    let (p, q, r, _) = mixed(3);
+    p + q as u32 + r
+}
+pub fn bufs() -> usize {
+    let a = [0u8; MAX];
+    let b = [0u8; TWICE + 1];
+    let c = [0u64; 3 * Limbs::MAX];
+    a.len() + b.len() + c.len()
+}
+
+#[repr(C)]
+pub struct Point {
+    xyz: [u64; 3 * Limbs::MAX],
+}
+
+#[repr(C, align(64))]
+pub struct Aligned<const N: usize>([u64; N]);
+
+pub fn hex(hi: u8, lo: u8) -> u8 {
+    (hi * 0x10) | lo
 }
 """

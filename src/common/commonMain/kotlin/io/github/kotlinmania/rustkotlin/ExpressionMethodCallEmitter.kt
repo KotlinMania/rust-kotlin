@@ -3190,7 +3190,8 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 }
             }
         }
-        if (rawMethod == "into" && args.isEmpty()) {
+        val isOwnInto = rawMethod == "into" && emitter.hasOwnMethod(ctx.localOrInferredRecvTy, rawMethod)
+        if (rawMethod == "into" && args.isEmpty() && !isOwnInto) {
             val expectedType =
                 ctx.methodEntryParseTarget
                     ?: emitter.inferredRenderedType(expr, ctx.selfTypeName)
@@ -3210,7 +3211,7 @@ private object FmtAndCollectionTransformRule : MethodLoweringRule() {
                 emitter.renderKnownIntoConversion(recvRendered, targetTy, receiver, ctx.recvAtom)?.let { return it }
             }
         }
-        if (rawMethod in setOf("into", "try_into") && args.isEmpty()) {
+        if (rawMethod in setOf("into", "try_into") && args.isEmpty() && !isOwnInto) {
             emitter.implementedFunction(expr)?.let { return "${emitter.bindOrQualifyResolvedCrossSymbol(it)}($receiver)" }
             emitter.renderNonZeroConversion(expr, ctx.recvAtom)?.let { return it }
         }

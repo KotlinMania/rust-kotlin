@@ -488,6 +488,14 @@ internal fun KotlinJ2KEmitter.inferredRenderedType(expr: Expr, selfTypeName: Str
 /** The type of the parameter that [expr] is the argument for, with what its type parameters stand for in this call. */
 internal fun KotlinJ2KEmitter.expectedRenderedType(expr: Expr): String? = expressionTypes?.expectedOf(expr)?.let { renderType(it, null) }
 
+/** Whether the crate's type [rendered] has a method [name] of its own. */
+internal fun KotlinJ2KEmitter.hasOwnMethod(rendered: String?, name: String): Boolean =
+    rendered
+        ?.removeSuffix("?")
+        ?.headKotlinTypePath()
+        ?.simpleKotlinTypeName()
+        ?.let { expressionTypes?.hasOwnMethod(it, name) } == true
+
 /** The Kotlin function that a trait implementation in the crate has become, where [expr] names or calls it. */
 internal fun KotlinJ2KEmitter.implementedFunction(expr: Expr): String? {
     val called = expressionTypes?.implementationOf(expr) ?: return null

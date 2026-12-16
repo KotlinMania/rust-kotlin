@@ -326,6 +326,10 @@ internal class CrateIndex(
 
     fun implsOf(type: CrateItem): List<CrateImpl> = implsOf[type.path].orEmpty()
 
+    /** Whether [type] has a method [name] of its own, which Rust prefers to one of a trait. */
+    fun hasOwnMethod(type: CrateItem, name: String): Boolean =
+        implsOf(type).any { impl -> impl.item.traitPath == null && impl.item.fns().any { it.sig.cleanFnName() == name && it.sig.hasSelfReceiver() } }
+
     /** Every method named [name] that a trait of the crate declares. */
     fun traitMethods(name: String): List<Pair<CrateItem, TraitItem.Fn>> =
         modules.values.flatMap { module ->

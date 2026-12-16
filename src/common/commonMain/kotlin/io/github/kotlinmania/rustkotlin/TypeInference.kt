@@ -1159,7 +1159,7 @@ internal class TypeInference(
     private fun method(e: Expr.MethodCall, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
         val name = e.method.cleanIdent()
         val item = receiver.item
-        if (name == "into") conversion(e, receiver, result)
+        if (name == "into" && (item == null || !crate.hasOwnMethod(item, name))) conversion(e, receiver, result)
         if (name == "try_into") {
             val converted = unknown()
             e.firstTurbofishTypeArg()?.let { unify(converted, typeOf(it, scope)) }

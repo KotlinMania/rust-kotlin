@@ -233,6 +233,17 @@ internal inline fun <R> KotlinJ2KEmitter.withOwnerSupertraitScope(
     }
 }
 
+/** Runs [block] where the constant parameters of [generics] are in scope. */
+internal inline fun <R> KotlinJ2KEmitter.withConstParamScope(generics: Generics, block: () -> R): R {
+    val outer = activeConstParamNames
+    activeConstParamNames = outer + collectGenericConstParamNames(generics)
+    return try {
+        block()
+    } finally {
+        activeConstParamNames = outer
+    }
+}
+
 internal inline fun <R> KotlinJ2KEmitter.withGenericParamScope(
     generics: Generics,
     extraTypeParams: Collection<String> = emptySet(),
@@ -1184,7 +1195,7 @@ internal fun KotlinJ2KEmitter.normalizeArrayLengthToIntExpr(
     if (isDecimalOrHexLiteralDigits(trimmed)) return trimmed
     if (trimmed.endsWith(".toInt()") ||
         isAlreadyRenderedAsNumericKind(trimmed, NumericKind.I32) ||
-        (lenExpr != null && inferExprNumericKind(lenExpr, selfTypeName) == NumericKind.I32)
+        (lenExpr != null && (inferExprNumericKind(lenExpr, selfTypeName) == NumericKind.I32 || expressionTypes?.isUsizeConstant(lenExpr, activeConstParamNames) == true))
     ) {
         return trimmed
     }
@@ -1734,7 +1745,7 @@ private class StructDeclarationEmitter(
             } else if (ruleSuperSpec == null && !emitter.headerContext.rawAbiMode &&
                 (!isLocalItem || StructLayoutComputer.parseStructRepr(item.attrs).isReprC)
             ) {
-                StructLayoutComputer.computeStructLayout(item, emitter)?.let { computedStructLayout ->
+                emitter.withConstParamScope(item.generics) { StructLayoutComputer.computeStructLayout(item, emitter) }?.let { computedStructLayout ->
                     if (!isLocalItem) {
                         emitter.ffiCollector.recordReprCStruct(computedStructLayout, emitter)
                     }

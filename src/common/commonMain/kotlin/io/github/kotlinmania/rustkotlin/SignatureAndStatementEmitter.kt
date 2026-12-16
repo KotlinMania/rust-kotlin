@@ -6917,7 +6917,9 @@ internal fun KotlinJ2KEmitter.appendLargeTupleIndexedBindings(
             elemSynTy
                 ?.let { renderType(it, selfTypeName) }
                 ?.takeIf { it.isNotEmpty() && it != "Any?" && it != "Any" && it != "_" }
-        val needsSuppress = elemTy != null && (elemTy in activeTypeParamNames || '<' in elemTy)
+        val needsSuppress =
+            elemTy != null &&
+                (elemTy in activeTypeParamNames || walkLocalAliasChain(elemTy, selfTypeName, includeCrateDefaults = true) { type -> type.typeArgs.isNotEmpty().takeIf { it } } == true)
         val accessExpr = "$receiverExpr[$idx]${if (elemTy != null) " as $elemTy" else ""}"
         if (inner is Pat.Ident && inner.subpat == null) {
             val raw = inner.ident.toString().removePrefix("r#")

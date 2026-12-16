@@ -144,7 +144,7 @@ private fun KotlinJ2KEmitter.narrowed(text: String, operand: Expr, kind: Numeric
     val (_, narrow) = narrowWidenAndNarrowMethods(kind, allowUnsigned = true)?.takeIf { kind == NumericKind.U8 || kind == NumericKind.U16 } ?: return text
     val op = (unwrapParenOrGroupExpr(operand) as? Expr.Binary)?.op
     val isArithmetic = op is BinOp.Add || op is BinOp.Sub || op is BinOp.Mul || op is BinOp.Div || op is BinOp.Rem
-    if (!isArithmetic || text.removeSuffix(")").endsWith(").$narrow")) return text
+    if (!isArithmetic || text.endsWith(").$narrow") || text.removeSuffix(")").endsWith(").$narrow")) return text
     return if (text.startsWith("(") && text.endsWith(")")) "$text.$narrow" else "($text).$narrow"
 }
 

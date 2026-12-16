@@ -135,6 +135,46 @@ internal class ExpressionTypes(
     /** The block for some architectures only that gives the type [owner] its [method]. */
     fun architectureImplOf(owner: String, method: String): CrateImpl? = crate.index.architectureImplOf(owner, method)
 
+    /** Whether the type [owner] has a method [name] of its own, so that `owner.name()` is no trait's. */
+    fun hasOwnMethod(owner: String, name: String): Boolean = itemNamed(owner)?.let { crate.index.hasOwnMethod(it, name) } == true
+
+    /**
+     * Whether the length or index [e] is made of constants and literals that are `usize`, which Kotlin has as `Int`,
+     * and of [parameters], the constant parameters of this place in Kotlin, which as a length can be nothing else.
+     */
+    fun isUsizeConstant(e: Expr, parameters: Set<String>): Boolean =
+        when (e) {
+            is Expr.Paren -> isUsizeConstant(e.expr, parameters)
+            is Expr.Group -> isUsizeConstant(e.expr, parameters)
+            is Expr.Lit -> (e.lit as? Lit.Int)?.value?.suffix() in setOf("", "usize")
+            is Expr.Binary -> isUsizeConstant(e.left, parameters) && isUsizeConstant(e.right, parameters)
+            is Expr.Path ->
+                e.qself == null &&
+                    (
+                        e.path
+                            .singleSegment()
+                            ?.cleanIdent()
+                            ?.let(::rustValueIdentToKotlin) in parameters || constantType(e.path.cleanIdentStrings())?.toTokenStream()?.toString() == "usize"
+                    )
+            else -> false
+        }
+
+    /** The type of the constant that [path] names, one of a module or of a type. */
+    private fun constantType(path: List<String>): SynType? {
+        when (val item = crate.index.resolve(path, module)?.item) {
+            is Item.Const -> return item.ty
+            null -> {}
+            else -> return null
+        }
+        val owner = path.dropLast(1).ifEmpty { return null }.let { crate.index.resolve(it, module) } ?: return null
+        return crate.index.implsOf(owner).firstNotNullOfOrNull { impl ->
+            impl.item.items
+                .filterIsInstance<ImplItem.Const>()
+                .firstOrNull { it.ident.cleanIdent() == path.last() }
+                ?.ty
+        }
+    }
+
     /** The item of the crate that [name] is in the module that the file is. */
     fun itemNamed(name: String): CrateItem? = crate.index.resolve(listOf(name), module)
 

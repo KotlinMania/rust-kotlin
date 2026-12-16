@@ -3849,6 +3849,7 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
         val scrutineeNumericKind = inferScrutineeNumericKind(expr.expr, selfTypeName)
         var hasElseArm = false
         var seenCatchAllNotNull = false
+        var seenNull = false
         for ((idx, arm) in arms.withIndex()) {
             val armResult =
                 renderBooleanMatchArm(
@@ -3859,7 +3860,9 @@ internal fun KotlinJ2KEmitter.renderBooleanExprMatch(
                     isLastArm = idx == arms.lastIndex,
                     scrutineeNumericKind = scrutineeNumericKind,
                     seenCatchAllNotNull = seenCatchAllNotNull,
+                    seenNull = seenNull,
                 )
+            seenNull = seenNull || armResult.isNull
             if (armResult.isElse) {
                 hasElseArm = true
             }
@@ -4103,6 +4106,8 @@ internal data class RenderedBooleanMatchArm(
     val text: String,
     val isElse: Boolean,
     val isCatchAllNotNull: Boolean,
+    /** Whether the arm is for null, with no guard: the subject is known not to be null in those after it. */
+    val isNull: Boolean,
 )
 
 internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
@@ -4113,6 +4118,7 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
     isLastArm: Boolean,
     scrutineeNumericKind: NumericKind? = null,
     seenCatchAllNotNull: Boolean = false,
+    seenNull: Boolean = false,
 ): RenderedBooleanMatchArm {
     val triviaPrefix = renderLeadingTriviaForSpan(arm.span(), indent)
     val basePat = armPattern(arm)
@@ -4196,9 +4202,10 @@ internal fun KotlinJ2KEmitter.renderBooleanMatchArm(
             }
 
         RenderedBooleanMatchArm(
-            text = "$triviaPrefix$indent$fullCond -> $renderedBody",
+            text = "$triviaPrefix$indent${if (seenNull) fullCond.removePrefix("$subjectText != null && ") else fullCond} -> $renderedBody",
             isElse = fullCond == "else",
             isCatchAllNotNull = guardText == null && patCond == "$subjectText != null",
+            isNull = guardText == null && patCond == "$subjectText == null",
         )
     }
 }

@@ -761,13 +761,7 @@ public object StructLayoutComputer {
                     null
                 }
             val staticArrSize = if (staticLen != null && elemStaticStride != null) staticLen * elemStaticStride else null
-            val lenIntArg =
-                when {
-                    staticLen != null -> staticLen.toString()
-                    emitter.inferExprNumericKind(resolved.len, selfTypeName) == NumericKind.I32 ||
-                        emitter.isAlreadyRenderedAsNumericKind(lenExpr, NumericKind.I32) -> lenExpr
-                    else -> "($lenExpr).toInt()"
-                }
+            val lenIntArg = staticLen?.toString() ?: emitter.normalizeArrayLengthToIntExpr(lenExpr, resolved.len, selfTypeName)
             val primitiveFactory =
                 emitter.primitiveArrayLayoutFactory(
                     elemSynType = resolved.elem,
