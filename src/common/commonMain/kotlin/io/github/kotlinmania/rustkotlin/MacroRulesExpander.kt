@@ -2739,9 +2739,20 @@ private class MacroDeclarativeTokenScanner(
                     }
                 }
             }
+            for (chosen in chosenCfgBodiesAt(i)) names += MacroDeclarativeTokenScanner(chosen).extractMacroUseModules()
             i++
         }
         return names.distinct()
+    }
+
+    /** What the `cfg_if!` or `cfg_select!` at [idx] leaves for the target being translated. */
+    private fun chosenCfgBodiesAt(idx: Int): List<List<TokenTree>> {
+        val body = if (punctCharAt(idx + 1) == '!') groupAt(idx + 2)?.stream()?.toList() else null
+        return when (identAt(idx).takeIf { body != null }) {
+            "cfg_if" -> selectActiveCfgIfBodies(body!!).orEmpty()
+            "cfg_select" -> listOfNotNull(chooseSingleActiveCfgSelectBody(body!!))
+            else -> emptyList()
+        }
     }
 
     fun extractOrdinaryExternalModules(): List<String> {
@@ -2968,7 +2979,10 @@ internal fun collectCrateMacroDefinitions(
             },
     )
 
-internal fun expandFileMacroRules(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules {
+internal fun expandFileMacroRules(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules =
+    expandMacroRulesOnly(file, crateDefinitions).let { it.copy(file = TranslationSession.returnDispatchedTraits.rewrite(it.file)) }
+
+internal fun expandMacroRulesOnly(file: File, crateDefinitions: CrateMacroDefinitions): ExpandedFileMacroRules {
     val mergedDefs = crateDefinitions.inScope.toMutableMap()
     val fileCollector = MacroRulesCollector(skipCfgTestModules = false, skipBlockLocals = true)
     fileCollector.visitFile(file)

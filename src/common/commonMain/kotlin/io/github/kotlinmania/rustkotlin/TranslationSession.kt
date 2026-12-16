@@ -55,6 +55,12 @@ internal object TranslationSession {
     /** The traits of the crate being translated that only another crate's generic type implements. */
     internal var foreignTraits: ForeignTraitInstances = ForeignTraitInstances(emptyList())
 
+    /** The traits of the crate being translated whose implementation the result of a call chooses. */
+    internal var returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(emptyList())
+
+    /** Which items of the file being translated are written, when its items differ by architecture. */
+    internal var architectureEmission: ArchitectureEmission? = null
+
     var timings = false
     var rawAbiMode = false
     var finalStructs = false

@@ -509,4 +509,4 @@ private fun Item.declaredTypeName(): String? =
         else -> null
     }
 
-private fun String.camelToSnake(): String = replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), "_").lowercase()
+internal fun String.camelToSnake(): String = replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), "_").lowercase()

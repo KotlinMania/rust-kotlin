@@ -978,6 +978,10 @@ internal class CrateSymbolInspector(
         super.visitStmt(s)
     }
 
+    override fun visitImplItem(i: ImplItem) {
+        if (!implItemHasDocOnlyCfg(i)) super.visitImplItem(i)
+    }
+
     override fun visitItemUse(i: Item.Use) {
         allUseItems += i
         if (blockDepth > 0) {

@@ -71,7 +71,10 @@ internal fun translateRustSourceToKotlinDetailed(
         val parentText = emitter.emitFile()
         val splitModCompanions =
             emitSplitInlineModCompanions(
-                expandedFile = flattenedFile,
+                expandedFile =
+                    TranslationSession.architectureEmission?.let { emission ->
+                        flattenedFile.copy(items = flattenedFile.items.filter { it !is Item.Mod || emission.writes(it) })
+                    } ?: flattenedFile,
                 source = recognized.source,
                 trivia = trivia,
                 macroDefs = macroExpansion.definitions,
@@ -595,6 +598,12 @@ internal class KotlinJ2KEmitter(
                 }
                 continue
             }
+            if (item is Item.Impl &&
+                (item.isReturnDispatchedInstance() || (emitTestSuite && TranslationSession.architectureEmission?.items?.addsMethods(item) == true))
+            ) {
+                standaloneItems += item
+                continue
+            }
             if (item is Item.Impl) {
                 val ownerType = extractAttachableDirectOwnerTypeName(item)
                 if (ownerType != null && ownerType in inspector.attachableTypeNames) {
@@ -677,7 +686,8 @@ internal class KotlinJ2KEmitter(
         for (item in standaloneItems) {
             val isTopLevelTestFn = emitTestSuite && item is Item.Fn && hasTestAttribute(item.attrs)
             val targetSignatures = if (isTopLevelTestFn) topLevelTestSignatures else topLevelSignatureCounts
-            val rendered = renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures)
+            val write = { renderItem(item, indent = "", localTypeImpls = localTypeImpls, scopeSignatures = targetSignatures) }
+            val rendered = TranslationSession.architectureEmission?.takeIf { emitTestSuite }?.render(item, write) ?: write()
             if (rendered.isNotBlank()) {
                 val trimmed = rendered.trimEnd()
                 if (isTopLevelTestFn && trimmed.lines().any { it.trimStart() == "@kotlin.test.Test" }) {
@@ -1203,9 +1213,10 @@ private class KotlinFileImportSynthesizer(
         standaloneMacrosExtraImports: Set<String>,
     ): List<String> {
         val loweredDispatcherImports = emitter.loweredDispatcherImports()
+        val writtenUses = TranslationSession.architectureEmission?.usesWithin(emitter.file.items)
         val useImportLines =
             inspector.allUseItems
-                .filterNot { it in loweredDispatcherImports }
+                .filterNot { it in loweredDispatcherImports || (writtenUses != null && it in inspector.blockLocalUseItems && it !in writtenUses) }
                 .flatMap { useItem ->
                     val renderedLines = emitter.renderItemUse(useItem, indent = "", bodyTokensForPubUseFilter = bodyTokens).lines()
                     if (useItem in inspector.blockLocalUseItems) {
@@ -1263,6 +1274,15 @@ private class KotlinFileImportSynthesizer(
         }
         val combinedExtraTypeImports = linkedSetOf<String>()
         combinedExtraTypeImports.addAll(emitter.extraTypePathImports)
+        TranslationSession.architectureEmission?.let { combinedExtraTypeImports.addAll(it.imports()) }
+        for ((method, module) in TranslationSession.returnDispatchedTraits.extensions()) {
+            val name = rustFunctionIdentToKotlin(method)
+            val declaringPackage = (listOfNotNull(headerContext.projectNamespace) + module.map(::rustModuleIdentToKotlin)).joinToString(".")
+            if (declaringPackage != headerContext.packageName && bodyTokens.hasMemberCall(name)) {
+                emitter.overloadableExtensionImports += "import $declaringPackage.$name"
+                combinedExtraTypeImports += "import $declaringPackage.$name"
+            }
+        }
         for (macroImp in standaloneMacrosExtraImports) {
             combinedExtraTypeImports += if (macroImp.startsWith("import ")) macroImp else "import $macroImp"
         }

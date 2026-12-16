@@ -448,10 +448,14 @@ class CrateNativeConditionsTest {
             assertTrue("    uint64_t km_res = demo_0_1_0_mul(" in jni, jni)
             assertFalse("\"demo_0_1_0_mul\"" in jni, jni)
             assertTrue("dlsym(RTLD_DEFAULT, \"getpid\")" in jni, jni)
-            // The function the Rust names for one architecture is called there, and is absent elsewhere.
-            assertTrue("#if $guard\n    uint64_t km_res = demo_0_1_0_mul_adx(" in jni, jni)
-            assertTrue("#else\n    (void)a;\n    (void)b;\n    errno = ENOSYS;\n    uint64_t km_res = " in jni, jni)
-            assertFalse("\"demo_0_1_0_mul_adx\"" in jni, jni)
+            // The function the Rust names for one architecture is called from that architecture's bindings alone, and is
+            // absent on the system the Rust leaves out.
+            assertFalse("mul_adx" in jni, jni)
+            val x64Jni = onlyFileWith(jniFolder, "_jni.c", "demo_0_1_0_mul_adx(")
+            assertTrue(x64Jni.startsWith("#if ${x64.removeSurrounding("(", ")")}\n"), x64Jni)
+            assertTrue("#if $guard\n    uint64_t km_res = demo_0_1_0_mul_adx(" in x64Jni, x64Jni)
+            assertTrue("#else\n    (void)a;\n    (void)b;\n    errno = ENOSYS;\n    uint64_t km_res = " in x64Jni, x64Jni)
+            assertFalse("\"demo_0_1_0_mul_adx\"" in x64Jni, x64Jni)
 
             // So does the native wrapper.
             val native = onlyFileWith(nativeFolder, "_wrapper.c", "demo_0_1_0_mul_adx(")
@@ -463,8 +467,11 @@ class CrateNativeConditionsTest {
             val napi = onlyFileWith(KmPath(addonFolder, "src"), "_bindings.cpp", "demo_0_1_0_mul(")
             assertTrue("extern \"C\" {\nextern uint64_t demo_0_1_0_mul(uint64_t, uint64_t);" in napi, napi)
             assertTrue("    uint64_t km_res = demo_0_1_0_mul(" in napi, napi)
-            assertTrue("#if $guard\n    uint64_t km_res = demo_0_1_0_mul_adx(" in napi, napi)
             assertFalse("\"demo_0_1_0_mul" in napi, napi)
+            assertFalse("mul_adx" in napi, napi)
+            val x64Napi = onlyFileWith(KmPath(addonFolder, "src"), "_bindings.cpp", "demo_0_1_0_mul_adx(")
+            assertTrue("#if $guard\n    uint64_t km_res = demo_0_1_0_mul_adx(" in x64Napi, x64Napi)
+            assertFalse("\"demo_0_1_0_mul" in x64Napi, x64Napi)
             val gyp = readKmFileText(KmPath(addonFolder, "dist/binding.gyp"))
             assertTrue("\"../../../native/interop/cinterop/csrc_crypto_mul_wrapper.c\"" in gyp, gyp)
             assertTrue("\"../../../native/interop/cinterop/csrc_crypto_mul_adx_wrapper.c\"" in gyp, gyp)

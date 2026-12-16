@@ -1782,18 +1782,28 @@ private fun isNotWasmPredicate(node: CfgNode): Boolean {
     }
 }
 
-private fun x8664TargetPartition() =
+internal fun x8664TargetPartition() =
     CfgSourcePartition.TargetSourceSet(
         mainRoot = "src/targets/x86_64/x86_64Main",
         testRoot = "src/targets/x86_64/x86_64Test",
         cfgHints = CfgTargetProfile(targetArch = "x86_64"),
     )
 
-private fun aarch64TargetPartition() =
+internal fun aarch64TargetPartition() =
     CfgSourcePartition.TargetSourceSet(
         mainRoot = "src/targets/aarch64/aarch64Main",
         testRoot = "src/targets/aarch64/aarch64Test",
         cfgHints = CfgTargetProfile(targetArch = "aarch64"),
+    )
+
+internal const val PORTABLE_SOURCE_DIR = "src/targets/portable"
+
+/** What Rust compiles where no architecture the crate has code for is the target: an artifact that runs on every one. */
+internal fun portableTargetPartition() =
+    CfgSourcePartition.TargetSourceSet(
+        mainRoot = "$PORTABLE_SOURCE_DIR/portableMain",
+        testRoot = "$PORTABLE_SOURCE_DIR/portableTest",
+        cfgHints = CfgTargetProfile(targetArch = "portable"),
     )
 
 private fun wasmTargetPartition() =

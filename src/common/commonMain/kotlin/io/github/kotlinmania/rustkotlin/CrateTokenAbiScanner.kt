@@ -478,6 +478,8 @@ internal data class CrateRawAbiMetadata(
     val symbolSubpackages: Map<String, List<String>> = emptyMap(),
     val subpackageRawLeafNames: Map<String, String> = emptyMap(),
     val flattenedInlineModules: Map<String, String> = emptyMap(),
+    val foreignTraits: ForeignTraitInstances = ForeignTraitInstances(emptyList()),
+    val returnDispatchedTraits: ReturnDispatchedTraits = ReturnDispatchedTraits(emptyList()),
     val moduleUseAliases: Map<String, Map<String, List<String>>> = emptyMap(),
     val valueParamPackTemplates: Map<String, String> = emptyMap(),
     val valueReturnUnpackTemplates: Map<String, String> = emptyMap(),
@@ -786,6 +788,8 @@ internal fun buildCrateRawAbiMetadataFromSources(
     val prevRawAbi = TranslationSession.rawAbiMode
     val prevFinalStructs = TranslationSession.finalStructs
     val prevRelDir = TranslationSession.currentRelativeSourceDir
+    val prevForeignTraits = TranslationSession.foreignTraits
+    val prevReturnDispatchedTraits = TranslationSession.returnDispatchedTraits
     TranslationSession.rawAbiMode = rawAbiMode
     TranslationSession.finalStructs = finalStructs
     return try {
@@ -801,6 +805,8 @@ internal fun buildCrateRawAbiMetadataFromSources(
         TranslationSession.rawAbiMode = prevRawAbi
         TranslationSession.finalStructs = prevFinalStructs
         TranslationSession.currentRelativeSourceDir = prevRelDir
+        TranslationSession.foreignTraits = prevForeignTraits
+        TranslationSession.returnDispatchedTraits = prevReturnDispatchedTraits
     }
 }
 
@@ -1078,6 +1084,7 @@ private class CrateAbiSessionScanner(
             }
         val byRelPath = normalizedSources.toMap()
         TranslationSession.foreignTraits = ForeignTraitInstances(normalizedSources)
+        TranslationSession.returnDispatchedTraits = ReturnDispatchedTraits(rawNormalizedSources)
         val sharedInlineRelFiles = discoverSharedInlineModuleRelFiles(byRelPath)
         val rootFile = (byRelPath["lib.rs"] ?: byRelPath["main.rs"])?.let(::recognizeRustOrNull)?.file
 
@@ -1295,6 +1302,8 @@ private class CrateAbiSessionScanner(
             symbolSubpackages = symbolSubpackages.mapValues { it.value.toList() },
             subpackageRawLeafNames = subpkgToRawLeaf,
             flattenedInlineModules = flattenedInlineModules,
+            foreignTraits = TranslationSession.foreignTraits,
+            returnDispatchedTraits = TranslationSession.returnDispatchedTraits,
             moduleUseAliases = moduleUseAliases,
             valueParamPackTemplates = valueParamPackTemplates,
             valueReturnUnpackTemplates = valueReturnUnpackTemplates,

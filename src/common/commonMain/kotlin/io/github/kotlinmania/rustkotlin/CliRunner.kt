@@ -2188,6 +2188,8 @@ private fun executeTranslate(
         val sharedInlineFiles = plan.sharedInlineFiles
         val modRootOutDir = plan.modRootOutDir
         val outputPath = plan.outputPath
+        TranslationSession.foreignTraits = crateMetadata.foreignTraits
+        TranslationSession.returnDispatchedTraits = crateMetadata.returnDispatchedTraits
 
         val source = read(entry.inputPath)
         val inferredHeader =
@@ -2731,12 +2733,114 @@ private fun executeTranslate(
             }
         }
 
+        fun headerFor(profile: CfgTargetProfile, path: String): FileHeaderContext {
+            val metadata = obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, profile)
+            return headerContext
+                .withCrateMetadata(metadata)
+                .withExternalCrateAbi(externalCrateAbi(profile))
+                .copy(
+                    cfgTargetProfile = profile,
+                    kotlinOutputPath = path,
+                    rustPathDependencyAbis = rustPathDependencyAbis(profile),
+                    rustStdStaticTraitAbi = rustStdStaticTraitAbi(profile),
+                    selfCrateAliases = metadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
+                    crateSymbolSubpackages = dispatcherSymbolSubpackages(metadata),
+                    crateSubpackageRawLeafNames =
+                        metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + metadata.subpackageRawLeafNames,
+                    cratePubUseReexports = metadata.pubUseReexports - dispatcherReexports,
+                )
+        }
+
+        /** Writes a common file whose items differ by architecture: each such item goes to each architecture's own source set. */
+        fun emitForArchitectures(): Boolean {
+            val mainRoot = CfgSourcePartition.Core.mainRoot
+            val commonPath = outputPath
+            if (entryPartition != CfgSourcePartition.Core ||
+                entryDirective == "tests" ||
+                plan.cfgDispatcher != null ||
+                commonPath == null ||
+                mainRoot !in commonPath ||
+                parsed.toStdout ||
+                "target_arch" !in source
+            ) {
+                return false
+            }
+            val profiles =
+                architectureTargets.map { target ->
+                    entryCfgProfile.copy(targetArch = target.partition.cfgHints.targetArch)
+                }
+            val file = recognizeRustOrNull(source)?.file ?: return false
+            val items = findArchitectureItems(profiles) { expandFileMacroRules(file, headerContext).file } ?: return false
+            val modulePascalName = if (isModRoot) computeModuleRootPascalName(entry, finalNamespace, isTestRoot = false) else null
+
+            fun render(header: FileHeaderContext, emission: ArchitectureEmission): List<ModuleRootChunkTranslation> {
+                TranslationSession.architectureEmission = emission
+                try {
+                    if (modulePascalName != null) return translateModuleRootIntoFocusedChunks(source, modulePascalName, header)
+                    val unit = renderSingleKotlinFile(source, header)
+                    unit.diagnostics.forEach(report)
+                    val name = requireNotNull(header.kotlinOutputPath).substringAfterLast('/')
+                    return listOf(ModuleRootChunkTranslation(name, unit.text, file.items.size, unit.companionFiles))
+                } finally {
+                    TranslationSession.architectureEmission = null
+                }
+            }
+
+            val headers =
+                architectureTargets.zip(profiles) { target, profile ->
+                    val directory = commonPath.replace(mainRoot, target.partition.mainRoot).substringBeforeLast('/')
+                    val stem = modulePascalName ?: commonPath.substringAfterLast('/').removeSuffix(".kt")
+                    headerFor(profile, "$directory/$stem${target.suffix}.kt")
+                }
+            val versions =
+                headers.map { header ->
+                    val emission = ArchitectureEmission.Divided(items, surface = null)
+                    emission to render(header, emission)
+                }
+            val surface = ArchitectureSurface.of(versions.map { (emission, _) -> emission.written })
+            val imports =
+                versions.map { (_, chunks) ->
+                    chunks.flatMapTo(linkedSetOf()) { chunk -> chunk.text.lineSequence().filter { it.startsWith("import ") } }
+                }
+
+            fun emit(chunks: List<ModuleRootChunkTranslation>, directory: String, partition: CfgSourcePartition) {
+                for (chunk in chunks) {
+                    // A native target is always compiled for one architecture, so the portable code has none to be bound for.
+                    val companionFiles = chunk.companionFiles.filterNot { partition == portableTargetPartition() && it.kind.isNativeOnly }
+                    if (!hasEmittedKotlinDeclarations(chunk.text) && companionFiles.isEmpty()) continue
+                    val path = "$directory/${chunk.fileName}"
+                    artifactWriter.emitRenderedUnit(
+                        targetPath = path,
+                        text = chunk.text,
+                        companionFiles = companionFiles,
+                        defaultFfiNamePascal = defaultFfiPascal,
+                        dryRunSummary = "${entry.inputPath} -> $path; ${chunk.itemCount} items translated",
+                        partition = partition,
+                    )
+                }
+            }
+            for ((target, header) in architectureTargets.zip(headers)) {
+                val chunks =
+                    render(header, ArchitectureEmission.Divided(items, surface)).map { chunk ->
+                        if (modulePascalName == null) chunk else chunk.copy(fileName = chunk.fileName.removeSuffix(".kt") + target.suffix + ".kt")
+                    }
+                emit(chunks, requireNotNull(header.kotlinOutputPath).substringBeforeLast('/'), target.partition)
+            }
+            val common = headerFor(profiles.last(), commonPath)
+            emit(render(common, ArchitectureEmission.Shared(items, surface.expected(), imports)), commonPath.substringBeforeLast('/'), entryPartition)
+            return true
+        }
+
         val prevRawAbi = TranslationSession.rawAbiMode
         val prevFinalStructs = TranslationSession.finalStructs
         TranslationSession.rawAbiMode = rawAbiMode
         TranslationSession.finalStructs = finalStructs
         try {
             emitConstantReexports()
+            if (emitForArchitectures()) {
+                emitInlineTestsIfPresent()
+                return
+            }
             if (isModRoot) {
                 val isTestRoot = entryDirective == "tests"
                 val modulePascalName = computeModuleRootPascalName(entry, finalNamespace, isTestRoot = isTestRoot)
@@ -2758,22 +2862,7 @@ private fun executeTranslate(
                                 .orEmpty()
                         dispatcher.targets.map { target ->
                             val path = "$root${target.sourceRoot}/kotlin/$packagePath$modulePascalName${target.name}Actuals.kt"
-                            val actualMetadata = obtainCrateMetadata(entry, metadataRoot, rawAbiMode, finalStructs, target.profile)
-                            val actualHeader =
-                                headerContext
-                                    .withCrateMetadata(actualMetadata)
-                                    .withExternalCrateAbi(externalCrateAbi(target.profile))
-                                    .copy(
-                                        cfgTargetProfile = target.profile,
-                                        kotlinOutputPath = path,
-                                        rustPathDependencyAbis = rustPathDependencyAbis(target.profile),
-                                        rustStdStaticTraitAbi = rustStdStaticTraitAbi(target.profile),
-                                        selfCrateAliases = actualMetadata.selfCrateAliases + cargoDiscovery.localWorkspaceCrateAliases,
-                                        crateSymbolSubpackages = dispatcherSymbolSubpackages(actualMetadata),
-                                        crateSubpackageRawLeafNames =
-                                            metadataRoot?.let { batchSiblingSubpkgLeavesByRoot[it] }.orEmpty() + actualMetadata.subpackageRawLeafNames,
-                                        cratePubUseReexports = actualMetadata.pubUseReexports - dispatcherReexports,
-                                    )
+                            val actualHeader = headerFor(target.profile, path)
                             val actual =
                                 translateModuleRootIntoFocusedChunks(
                                     source,

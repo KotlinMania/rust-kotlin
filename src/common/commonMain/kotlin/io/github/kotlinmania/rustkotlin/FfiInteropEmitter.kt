@@ -44,6 +44,10 @@ public sealed class CompanionInteropKind {
 
     public val isFfiChannelArtifact: Boolean
         get() = this !is CommonKotlinSupport
+
+    /** Whether only Kotlin/Native uses the file: its actuals, and the C that cinterop compiles for them. */
+    internal val isNativeOnly: Boolean
+        get() = this is CInteropDef || this is CHeader || this is CSource || this is NativeKotlinActuals
 }
 
 public data class CompanionInteropFile(
@@ -79,7 +83,10 @@ private fun ffiPlatformForSourceRoot(root: String): FfiKotlinPlatform? =
  * An `expect` there has its actuals in that build's `ffi` folder, not in the platforms' shared source sets.
  */
 private fun isSelectiveBuildSourceRoot(root: String): Boolean =
-    root.startsWith("src/features/") || cArchitectureConditionForSourceRoot(root) != null
+    root.startsWith("src/features/") || isArchitectureSourceRoot(root)
+
+private fun isArchitectureSourceRoot(root: String?): Boolean =
+    root?.startsWith("$PORTABLE_SOURCE_DIR/") == true || cArchitectureConditionForSourceRoot(root) != null
 
 /**
  * The C preprocessor condition for the architecture a source root is compiled for, or null when every
@@ -882,7 +889,7 @@ internal class FfiInteropCollector(
     private val isSharedTestSourceSet = kotlinPlatform == null && kotlinSourceSet.endsWith("Test")
 
     // Two architectures can hold the same module, and every C file of the port is in one folder and one library.
-    private val isArchitectureSourceSet = cArchitectureConditionForSourceRoot(kotlinSourceRoot) != null
+    private val isArchitectureSourceSet = isArchitectureSourceRoot(kotlinSourceRoot)
     private val sourceSetSuffix =
         when {
             kotlinPlatform == FfiKotlinPlatform.WasmWasi -> ""
