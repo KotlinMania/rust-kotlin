@@ -4,6 +4,7 @@ import io.github.kotlinmania.syn.Block
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.ExprList
 import io.github.kotlinmania.syn.Stmt
+import io.github.kotlinmania.syn.SynType
 import io.github.kotlinmania.syn.token.As
 import io.github.kotlinmania.syn.token.Paren
 
@@ -205,7 +206,14 @@ internal fun KotlinJ2KEmitter.onRustNumber(
 ): Expr.MethodCall? {
     if (call.method.cleanIdent() !in activeRules().words("methodsOfRustNumbers")) return null
     val number = inferExprNumericKind(call.receiver, selfTypeName)?.cNumber ?: return null
-    val ofRust = Expr.Cast(emptyList(), call.receiver, As.default(), requireNotNull(parseRustTypeOrNull(rustNameOf(number))))
+    val targetRustName = rustNameOf(number)
+    val unwrappedReceiver = unwrapParenOrGroupExpr(call.receiver)
+    if (unwrappedReceiver is Expr.Cast &&
+        (unwrappedReceiver.ty as? SynType.Path)?.path?.lastCleanIdent() == targetRustName
+    ) {
+        return null
+    }
+    val ofRust = Expr.Cast(emptyList(), call.receiver, As.default(), requireNotNull(parseRustTypeOrNull(targetRustName)))
     return call.copy(receiver = Expr.Paren(emptyList(), Paren.default(), ofRust))
 }
 

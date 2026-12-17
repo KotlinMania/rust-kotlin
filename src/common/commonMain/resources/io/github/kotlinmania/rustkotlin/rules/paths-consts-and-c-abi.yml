@@ -88,19 +88,29 @@ selfTypeToRustPrim:
   Float: f32
   kotlin.Float: f32
   Double: f64
+  kotlin.Double: f64
   F16: f16
   F128: f128
   Byte: i8
+  kotlin.Byte: i8
   UByte: u8
+  kotlin.UByte: u8
   Short: i16
+  kotlin.Short: i16
   UShort: u16
+  kotlin.UShort: u16
   Int: i32
+  kotlin.Int: i32
   UInt: u32
+  kotlin.UInt: u32
   Long: i64
+  kotlin.Long: i64
   ULong: u64
+  kotlin.ULong: u64
   I128: i128
   U128: u128
   Char: char
+  kotlin.Char: char
 
 # Optional `syn::ParseStream::parse::<Option<T>>()` peek-token mappings.
 synOptionalParsePeekTokenAliases:
@@ -489,14 +499,22 @@ synForwardedWitnessRules:
 # `bool as Numeric` cast replacement templates (`{cond}` = unwrapped boolean condition).
 booleanToNumericCastTemplates:
   Byte: "(if ({cond}) 1 else 0).toByte()"
+  "kotlin.Byte": "(if ({cond}) 1 else 0).toByte()"
   Short: "(if ({cond}) 1 else 0).toShort()"
+  "kotlin.Short": "(if ({cond}) 1 else 0).toShort()"
   Int: "(if ({cond}) 1 else 0)"
+  "kotlin.Int": "(if ({cond}) 1 else 0)"
   Long: "(if ({cond}) 1L else 0L)"
+  "kotlin.Long": "(if ({cond}) 1L else 0L)"
   I128: "(if ({cond}) I128.ONE else I128.ZERO)"
   UByte: "(if ({cond}) 1u else 0u).toUByte()"
+  "kotlin.UByte": "(if ({cond}) 1u else 0u).toUByte()"
   UShort: "(if ({cond}) 1u else 0u).toUShort()"
+  "kotlin.UShort": "(if ({cond}) 1u else 0u).toUShort()"
   UInt: "(if ({cond}) 1u else 0u)"
+  "kotlin.UInt": "(if ({cond}) 1u else 0u)"
   ULong: "(if ({cond}) 1uL else 0uL)"
+  "kotlin.ULong": "(if ({cond}) 1uL else 0uL)"
   U128: "(if ({cond}) U128.ONE else U128.ZERO)"
   Isize: "(if ({cond}) 1 else 0).toIsize()"
   Usize: "(if ({cond}) 1u else 0u).toUsize()"
@@ -516,7 +534,9 @@ booleanToNumericCastTemplates:
   Float: "(if ({cond}) 1.0f else 0.0f)"
   "kotlin.Float": "(if ({cond}) 1.0f else 0.0f)"
   Double: "(if ({cond}) 1.0 else 0.0)"
+  "kotlin.Double": "(if ({cond}) 1.0 else 0.0)"
   Char: "(if ({cond}) 1 else 0).toChar()"
+  "kotlin.Char": "(if ({cond}) 1 else 0).toChar()"
   RustChar: "(if ({cond}) RustChar(1u) else RustChar(0u))"
 
 # `#[repr(...)]` enum zero/offset discriminant literal templates (`{offset}` = decimal offset).

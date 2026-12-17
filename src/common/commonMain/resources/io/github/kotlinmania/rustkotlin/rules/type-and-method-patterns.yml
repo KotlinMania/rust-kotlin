@@ -149,15 +149,24 @@ builtinScalarTypes:
 
 primitiveLayoutsByKtType:
   Boolean: BOOL
+  kotlin.Boolean: BOOL
   Byte: I8
+  kotlin.Byte: I8
   UByte: U8
+  kotlin.UByte: U8
   CVoid: U8
   Short: I16
+  kotlin.Short: I16
   UShort: U16
+  kotlin.UShort: U16
   Int: I32
+  kotlin.Int: I32
   UInt: U32
+  kotlin.UInt: U32
   Long: I64
+  kotlin.Long: I64
   ULong: U64
+  kotlin.ULong: U64
   I128: I128
   U128: U128
   Isize: ISIZE
@@ -165,11 +174,14 @@ primitiveLayoutsByKtType:
   Float: F32
   kotlin.Float: F32
   Double: F64
+  kotlin.Double: F64
   F16: F16_LAYOUT
   F128: F128_LAYOUT
   Char: CHAR
+  kotlin.Char: CHAR
   RustChar: RUST_CHAR
   Unit: UNIT
+  kotlin.Unit: UNIT
 
 integerBitCountMethods:
   count_ones: countOnes
@@ -894,13 +906,21 @@ primitiveArraySpecs:
 
 numericKindByElem:
   Byte: I8
+  kotlin.Byte: I8
   UByte: U8
+  kotlin.UByte: U8
   Short: I16
+  kotlin.Short: I16
   UShort: U16
+  kotlin.UShort: U16
   Int: I32
+  kotlin.Int: I32
   UInt: U32
+  kotlin.UInt: U32
   Long: I64
+  kotlin.Long: I64
   ULong: U64
+  kotlin.ULong: U64
   I128: I128
   U128: U128
   Isize: ISIZE
@@ -909,23 +929,34 @@ numericKindByElem:
   Float: F32
   kotlin.Float: F32
   Double: F64
+  kotlin.Double: F64
   F128: F128
 
 strPrimitiveParseMethods:
   Boolean: "toBooleanStrictOrNull()"
+  kotlin.Boolean: "toBooleanStrictOrNull()"
   Byte: "toByteOrNull()"
+  kotlin.Byte: "toByteOrNull()"
   UByte: "toUByteOrNull()"
+  kotlin.UByte: "toUByteOrNull()"
   Short: "toShortOrNull()"
+  kotlin.Short: "toShortOrNull()"
   UShort: "toUShortOrNull()"
+  kotlin.UShort: "toUShortOrNull()"
   Int: "toIntOrNull()"
+  kotlin.Int: "toIntOrNull()"
   UInt: "toUIntOrNull()"
+  kotlin.UInt: "toUIntOrNull()"
   Long: "toLongOrNull()"
+  kotlin.Long: "toLongOrNull()"
   ULong: "toULongOrNull()"
+  kotlin.ULong: "toULongOrNull()"
   Isize: "toLongOrNull()?.takeIf { it in Isize.MIN.toLong()..Isize.MAX.toLong() }?.toIsize()"
   Usize: "toULongOrNull()?.takeIf { it <= Usize.MAX.toULong() }?.toUsize()"
   Float: "toFloatOrNull()"
   kotlin.Float: "toFloatOrNull()"
   Double: "toDoubleOrNull()"
+  kotlin.Double: "toDoubleOrNull()"
 
 mapSimpleNames: "MutableMap Map LinkedHashMap HashMap"
 setSimpleNames: "MutableSet Set LinkedHashSet HashSet"

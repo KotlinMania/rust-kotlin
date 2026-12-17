@@ -672,7 +672,10 @@ internal fun KotlinJ2KEmitter.convertNumericReceiver(
         return recv
     }
     return when (canonicalNumericTarget) {
-        "Byte", "Short", "Int", "Long", "UByte", "UShort", "UInt", "ULong", "Isize", "Usize", "Double" ->
+        "Byte", "kotlin.Byte", "Short", "kotlin.Short", "Int", "kotlin.Int", "Long", "kotlin.Long",
+        "UByte", "kotlin.UByte", "UShort", "kotlin.UShort", "UInt", "kotlin.UInt", "ULong", "kotlin.ULong",
+        "Isize", "Usize", "Double", "kotlin.Double",
+        ->
             "$recv${NUMERIC_SUFFIX_BY_KIND.getValue(requireNotNull(targetKind))}"
         "Float", "kotlin.Float" -> "$recv.toFloat()"
         "U128" ->
@@ -3354,21 +3357,21 @@ internal fun KotlinJ2KEmitter.resolveNumericKind(kotlinType: String, depth: Int 
     when (base) {
         "Boolean", "kotlin.Boolean", "Char", "kotlin.Char", "String", "kotlin.String" -> return null
         "Unit", "kotlin.Unit", "Any", "kotlin.Any", "Nothing", "kotlin.Nothing" -> return null
-        "Byte" -> return NumericKind.I8
-        "Short" -> return NumericKind.I16
-        "Int" -> return NumericKind.I32
-        "Long" -> return NumericKind.I64
+        "Byte", "kotlin.Byte" -> return NumericKind.I8
+        "Short", "kotlin.Short" -> return NumericKind.I16
+        "Int", "kotlin.Int" -> return NumericKind.I32
+        "Long", "kotlin.Long" -> return NumericKind.I64
         "I128" -> return NumericKind.I128
-        "UByte" -> return NumericKind.U8
-        "UShort" -> return NumericKind.U16
-        "UInt" -> return NumericKind.U32
-        "ULong" -> return NumericKind.U64
+        "UByte", "kotlin.UByte" -> return NumericKind.U8
+        "UShort", "kotlin.UShort" -> return NumericKind.U16
+        "UInt", "kotlin.UInt" -> return NumericKind.U32
+        "ULong", "kotlin.ULong" -> return NumericKind.U64
         "U128" -> return NumericKind.U128
         "Isize" -> return NumericKind.ISIZE
         "Usize" -> return NumericKind.USIZE
         "kotlin.Float" -> return NumericKind.F32
         "Float" -> return if (isKotlinFloatShadowed()) null else NumericKind.F32
-        "Double" -> return NumericKind.F64
+        "Double", "kotlin.Double" -> return NumericKind.F64
         "F16" -> return NumericKind.F16
         "F128" -> return NumericKind.F128
     }

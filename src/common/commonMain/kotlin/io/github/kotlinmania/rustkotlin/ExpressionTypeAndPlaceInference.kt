@@ -118,7 +118,7 @@ internal object PrimitiveArrayTypeCatalog {
                     specs
                         .mapNotNull { spec -> spec.numericKind?.let { it to spec.layoutFactory } }
                         .toMap(),
-                arrayByElem = specs.associate { it.elemType to it.arrayType } + ("kotlin.Float" to "FloatArray"),
+                arrayByElem = specs.associate { it.elemType to it.arrayType } + specs.associate { "kotlin.${it.elemType}" to it.arrayType },
             )
         }
 

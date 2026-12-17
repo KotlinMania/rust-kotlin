@@ -470,4 +470,30 @@ class TranslatorSemanticsFixesTest {
         assertContains(primitivesKt, "public typealias CUlong = io.github.kotlinmania.rustlang.core.ffi.primitives.CUlong")
         assertFalse(SystemFileSystem.exists(KmPath(repo, "src/targets")), "src/targets should not be created in non-recursive mode")
     }
+
+    @Test
+    fun shadowedUnsignedAliasDoesNotRecurseOnCountOnes() {
+        val kt =
+            renderSingleKotlinFile(
+                """
+                pub type u_short = core::ffi::c_ushort;
+                pub type u_int = core::ffi::c_uint;
+                pub type u_long = core::ffi::c_ulong;
+
+                pub struct CpuSet {
+                    bits: [u64; 4],
+                }
+
+                pub fn count_bits(n: usize, cpuset: &CpuSet) -> core::ffi::c_int {
+                    let mut s: u32 = 0;
+                    for i in cpuset.bits[..n].iter() {
+                        s += i.count_ones();
+                    }
+                    s as core::ffi::c_int
+                }
+                """.trimIndent(),
+            ).text
+        assertContains(kt, "i.countOnes()")
+        assertFalse("toCUlong().toULong()" in kt, kt)
+    }
 }
