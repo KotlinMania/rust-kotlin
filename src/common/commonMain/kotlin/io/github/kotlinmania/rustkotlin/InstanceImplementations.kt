@@ -1,5 +1,6 @@
 package io.github.kotlinmania.rustkotlin
 
+import io.github.kotlinmania.syn.Attribute
 import io.github.kotlinmania.syn.Expr
 import io.github.kotlinmania.syn.Fields
 import io.github.kotlinmania.syn.File
@@ -9,6 +10,7 @@ import io.github.kotlinmania.syn.GenericParam
 import io.github.kotlinmania.syn.Generics
 import io.github.kotlinmania.syn.ImplItem
 import io.github.kotlinmania.syn.Item
+import io.github.kotlinmania.syn.Meta
 import io.github.kotlinmania.syn.ModContent
 import io.github.kotlinmania.syn.PathArguments
 import io.github.kotlinmania.syn.Signature
@@ -116,7 +118,28 @@ private fun widened(impl: Item.Impl, struct: Item.Struct): Item.Impl {
                     .startsWith("&")
             fn.copy(block = ofInstance.foldBlock(fn.block))
         }
-    return impl.copy(generics = Generics(struct.generics), selfType = parseRustTypeOrNull("${struct.ident}<$parameters>")!!, items = written)
+    return impl.copy(
+        attrs =
+            impl.attrs +
+                recognizeRust("#[$INSTANCE($instance)] struct Of;")
+                    .file.items
+                    .single()
+                    .attributes(),
+        generics = Generics(struct.generics),
+        selfType = parseRustTypeOrNull("${struct.ident}<$parameters>")!!,
+        items = written,
+    )
+}
+
+private fun Item.attributes(): List<Attribute> = (this as Item.Struct).attrs
+
+/** Marks an implementation that is written for every instance of its type with the one that the Rust has it for. */
+private const val INSTANCE = "__km_instance"
+
+/** The type that the Rust has the implementation for: `My<usize>`, also where it is written for `My<T>`. */
+internal fun Item.Impl.implementedType(): SynType {
+    val mark = attrs.firstOrNull { it.path().isIdent(INSTANCE) }?.meta as? Meta.List ?: return selfType
+    return parseRustTypeOrNull(mark.tokens.toString()) ?: selfType
 }
 
 private fun Generics(of: Generics): Generics =

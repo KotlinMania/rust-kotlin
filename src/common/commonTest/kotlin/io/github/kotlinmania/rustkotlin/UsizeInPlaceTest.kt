@@ -36,6 +36,13 @@ class UsizeInPlaceTest {
     }
 
     @Test
+    fun anOwnedStringIsCutByAUsize() {
+        assertContains(text, "line.truncate(0u.toUsize())")
+        assertContains(text, "line.remove(1u.toUsize())")
+        assertContains(text, "line.insert(2u.toUsize(), ")
+    }
+
+    @Test
     fun aRangeWrittenAsAStructHasTheTypeOfItsField() {
         val constants = renderSingleKotlinFile(STATICS).text
         assertContains(constants, "held = Range(start = 2u.toUsize(), end = 5u.toUsize())")
@@ -46,6 +53,21 @@ class UsizeInPlaceTest {
     fun theMethodOfAVariantIsKnown() {
         assertContains(text, "Length.Short.size() == 64u.toUsize()")
         assertFalse("size() == 64)" in text, text)
+    }
+
+    @Test
+    fun theOnlyImplementationTellsTheTypeOfALiteral() {
+        assertContains(text, "size(expand(My(4u.toUsize())))")
+    }
+
+    @Test
+    fun aNumberInATupleIsOfTheTypeBesideIt() {
+        assertContains(text, "Pair(at, rest.size.toUsize()) == Pair(len, 0u.toUsize())")
+    }
+
+    @Test
+    fun anArrayWrittenAsAListIsGivenOnAsOne() {
+        assertContains(text, "val block = listOf(1u.toUByte(), 2u.toUByte())\n    return head(block)")
     }
 
     private companion object {
@@ -67,6 +89,22 @@ pub fn squares() -> [u64; 4] { core::array::from_fn(|i| square(i + 1)) }
 pub fn named() -> [u64; 4] { core::array::from_fn(square) }
 pub fn same() -> [u8; 3] { core::array::from_fn(|_| 7) }
 pub fn number(text: String) -> usize { text.parse::<usize>().unwrap() }
+pub trait KeyType { fn size(&self) -> usize; }
+pub struct My<T>(pub T);
+impl KeyType for My<usize> { fn size(&self) -> usize { self.0 } }
+pub fn expand<L: KeyType>(len: L) -> L { len }
+pub fn size(of: My<usize>) -> usize { of.0 }
+pub fn expanded() -> usize { size(expand(My(4))) }
+pub fn is_whole(at: usize, rest: &[u8], len: usize) -> bool {
+    assert_eq!((at, rest.len()), (len, 0));
+    true
+}
+pub fn head(data: &[u8]) -> u8 { data[0] }
+pub fn head_of_two() -> u8 {
+    let block = [1u8, 2];
+    head(&block)
+}
+pub fn cut(line: &mut String) { line.truncate(0); line.remove(1); line.insert(2, 'x'); }
 pub fn signed_number(text: String) -> isize { text.parse::<isize>().unwrap() }
 """
 

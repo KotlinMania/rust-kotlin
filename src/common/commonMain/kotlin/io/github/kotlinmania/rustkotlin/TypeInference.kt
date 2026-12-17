@@ -411,8 +411,13 @@ internal class TypeInference(
      * The type that is given for an `impl Trait<Limb>`. Where the crate implements the trait in one way for such a type, that
      * tells what is open in it: `(&mut [Limb], &[_])` is a pair of `Limb`s by `impl<T, RA> Slices<T> for (RA, &[T])`.
      */
-    private fun implementor(bounds: List<TypeParamBound>, scope: TypeScope): RustType {
-        val given = unknown()
+    private fun implementor(bounds: List<TypeParamBound>, scope: TypeScope): RustType = unknown().also { implements(it, bounds, scope) }
+
+    /**
+     * What the [bounds] of [given] tell of it: `My(2)` is a `My<usize>` for an `L: KeyType` where that is the one `My` which
+     * implements `KeyType`.
+     */
+    private fun implements(given: RustType, bounds: List<TypeParamBound>, scope: TypeScope) {
         for (path in bounds.mapNotNull { (it as? TypeParamBound.Trait)?.path }) {
             val trait = itemAt(path.cleanIdentStrings(), scope.module)?.takeIf { it.item is Item.Trait } ?: continue
             whenKnown(given) { type ->
@@ -439,7 +444,6 @@ internal class TypeInference(
                 unify(self, type)
             }
         }
-        return given
     }
 
     private fun fnBound(bounds: List<TypeParamBound>, scope: TypeScope): RustType? {
@@ -578,7 +582,9 @@ internal class TypeInference(
         val within = TypeScope(module, outer + arguments, self)
         for (parameter in generics.params.toList()) {
             if (parameter !is GenericParam.TypeParam) continue
-            fnBound(parameter.bounds.toList(), within)?.let { unify(arguments.getValue(parameter.ident.cleanIdent()), it) }
+            val argument = arguments.getValue(parameter.ident.cleanIdent())
+            fnBound(parameter.bounds.toList(), within)?.let { unify(argument, it) }
+            implements(argument, parameter.bounds.toList(), within)
         }
         for (predicate in generics.whereClause
             ?.predicates
@@ -588,6 +594,7 @@ internal class TypeInference(
             val name = (predicate.boundedTy as? SynType.Path)?.path?.singleSegment()?.cleanIdent()
             val bounded = within.names[name] ?: continue
             fnBound(predicate.bounds.toList(), within)?.let { unify(bounded, it) }
+            implements(bounded, predicate.bounds.toList(), within)
         }
         return arguments
     }
@@ -1314,7 +1321,7 @@ internal class TypeInference(
 
     private fun selfOf(impl: CrateImpl): Pair<RustType, Map<String, RustType>> {
         val names = instantiate(impl.item.generics, emptyList(), scope, impl.module)
-        return typeOf(impl.item.selfType, TypeScope(impl.module, names)) to names
+        return typeOf(impl.item.implementedType(), TypeScope(impl.module, names)) to names
     }
 
     private fun implScope(impl: CrateImpl, self: RustType, names: Map<String, RustType>) = TypeScope(impl.module, names, self, impl.item.associatedTypes())
@@ -1507,6 +1514,7 @@ internal class TypeInference(
         if (receiver.name == RustType.ARRAY && arrayMethod(e, receiver, arguments, result)) return
         val elem = elementOf(receiver)
         val text = if (receiver.name in TEXTS) textMethod(name) else null
+        if (receiver.name in TEXTS) countIn(name, arguments)
         when {
             name in CONVERSIONS -> {}
             text != null -> unify(result, text)
@@ -1699,10 +1707,14 @@ internal class TypeInference(
         if (name == "load" || name == "swap" || name.startsWith("fetch_")) unify(result, of)
     }
 
+    private fun countIn(name: String, arguments: List<RustType>) {
+        COUNTS[name]?.forEach { at -> arguments.getOrNull(at)?.let { unify(it, named("usize")) } }
+    }
+
     private fun sequence(name: String, elem: RustType, receiver: RustType.Named, arguments: List<RustType>, result: RustType) {
         val given = arguments.firstOrNull() ?: unknown()
         val slice = named(if ("_mut" in name) RustType.MUT_SLICE else RustType.SLICE, elem)
-        COUNTS[name]?.forEach { at -> arguments.getOrNull(at)?.let { unify(it, named("usize")) } }
+        countIn(name, arguments)
         when (name) {
             "iter", "iter_mut", "into_iter", "rev", "skip", "take", "step_by", "by_ref", "copied", "cloned", "peekable", "fuse", "filter" ->
                 unify(result, named(RustType.ITERATOR, elem))
@@ -1797,12 +1809,12 @@ internal class TypeInference(
             setOf("wrapping", "checked", "overflowing", "saturating").flatMap { way -> listOf("add", "sub", "mul", "div", "rem").map { "${way}_$it" } } +
                 listOf("min", "max", "abs_diff", "next_multiple_of", "checked_next_multiple_of", "div_ceil")
 
-        /** Which arguments of a method of a slice, a `Vec` or an iterator are `usize`. */
+        /** Which arguments of a method of a slice, a `Vec`, a `String` or an iterator are `usize`. */
         val COUNTS: Map<String, List<Int>> =
             listOf("split_at", "split_at_mut", "split_at_checked", "split_at_mut_checked", "split_off", "chunks", "chunks_mut", "chunks_exact")
                 .plus(listOf("chunks_exact_mut", "rchunks", "rchunks_mut", "rchunks_exact", "windows", "rotate_left", "rotate_right", "repeat"))
                 .plus(listOf("skip", "take", "step_by", "nth", "nth_back", "advance_by", "truncate", "reserve", "reserve_exact", "remove", "swap_remove"))
-                .plus(listOf("insert", "resize", "splitn", "rsplitn", "select_nth_unstable"))
+                .plus(listOf("insert", "resize", "splitn", "rsplitn", "select_nth_unstable", "shrink_to", "insert_str", "is_char_boundary"))
                 .associateWith { listOf(0) } + mapOf("swap" to listOf(0, 1), "copy_within" to listOf(1))
         val INTEGER_PREFIXES = listOf("wrapping_", "rotate_", "saturating_")
     }

@@ -55,7 +55,7 @@ internal fun recognizeRust(source: String): RecognizedRust {
 
 /** The file with what Kotlin cannot express as Rust writes it already written in another way. */
 private fun normalizeCrateFile(file: File, source: String): File {
-    val normalized = separateShadowedPrimitives(RustNextAstNormalizer.foldFile(withUsizeWidthInTests(withDebugTests(file, source), source)), source)
+    val normalized = separateShadowedPrimitives(RustNextAstNormalizer.foldFile(withDebugTests(file, source)), source)
     return TranslationSession.foreignTraits.rewrite(withWidenedImplementations(withSteppedPatterns(withWrittenElements(withWritableBoxes(withSeparateBounds(withWholeImports(separateCaseOnlyNames(normalized))))), source)))
 }
 

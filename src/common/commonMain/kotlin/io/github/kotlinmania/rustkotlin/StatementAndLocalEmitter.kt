@@ -1695,6 +1695,8 @@ private fun isSameCollection(type: String, other: String): Boolean =
 
 private val LISTS = listOf("List<", "MutableList<")
 
+private val LIST_LITERAL = Regex("^(?:listOf|mutableListOf|List|MutableList)\\(")
+
 internal fun KotlinJ2KEmitter.recordLocalInferredType(
     patText: String,
     typeAnnotation: String?,
@@ -1867,7 +1869,10 @@ internal fun KotlinJ2KEmitter.recordLocalInferredType(
             rhs.startsWith("MutableList(") ||
                 rhs.startsWith("mutableListOf(") ||
                 (rhs.startsWith("run { val repeatElem") && "; MutableList(" in rhs)
-        val adjustedTy = if (isMutListInit && inferredRenderedTy.startsWith("List<")) "Mutable$inferredRenderedTy" else inferredRenderedTy
+        // `[1u8, 2]` is written as a list where a function takes the local as one.
+        val arrayElement = if (inferredRenderedTy in PRIMITIVE_ARRAY_TYPES && LIST_LITERAL.containsMatchIn(rhs)) extractIndexedElementRenderedType(inferredRenderedTy, selfTypeName) else null
+        val writtenTy = if (arrayElement == null) inferredRenderedTy else "List<$arrayElement>"
+        val adjustedTy = if (isMutListInit && writtenTy.startsWith("List<")) "Mutable$writtenTy" else writtenTy
         val refinedTy = refineStarProjectedCallReturnTypeFromRhs(adjustedTy, rhs)
         currentTypedLocals = currentTypedLocals + (patText to refinedTy)
         return

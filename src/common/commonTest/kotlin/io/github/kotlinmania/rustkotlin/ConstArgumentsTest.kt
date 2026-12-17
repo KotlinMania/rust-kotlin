@@ -83,7 +83,32 @@ class ConstArgumentsTest {
         assertContains(bytes, ".each(): Usize where I : Iterator<Item> = len")
     }
 
+    @Test
+    fun aTraitsFunctionForAnArrayIsGivenItsLength() {
+        val lib = translate("arrays", "lib.rs" to ARRAYS)("common/commonMain:DemoFunctions.kt")
+        assertContains(lib, "public fun three(): UByteArray = fresh<UByteArray>({ zeroedUByteArrayn(3u.toUsize()) })")
+        assertContains(lib, "public fun zeroedUByteArrayn(n: Usize): UByteArray = UByteArray(n.toIndex()) { 0u.toUByte() }")
+    }
+
     private companion object {
+        val ARRAYS =
+            """
+            pub trait Zeroed {
+                fn zeroed() -> Self;
+            }
+            impl<const N: usize> Zeroed for [u8; N] {
+                fn zeroed() -> Self {
+                    [0; N]
+                }
+            }
+            pub fn fresh<T: Zeroed>() -> T {
+                T::zeroed()
+            }
+            pub fn three() -> [u8; 3] {
+                fresh()
+            }
+            """.trimIndent()
+
         val CHUNKS =
             """
             #[derive(Clone)]

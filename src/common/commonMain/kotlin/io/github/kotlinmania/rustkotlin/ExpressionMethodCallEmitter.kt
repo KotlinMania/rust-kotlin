@@ -1921,21 +1921,8 @@ private class MethodCallLoweringContext(
                             }
                         }
                     }
-                "idx0" ->
-                    if (preArg) {
-                        null
-                    } else {
-                        allMethodArgs.getOrNull(0)?.let { indexExpr ->
-                            renderedValueArgs.getOrNull(0)?.let { renderedIdx ->
-                                val idxKind = emitter.inferExprNumericKind(indexExpr, selfTypeName)
-                                if (idxKind != null && idxKind != NumericKind.I32) {
-                                    emitter.normalizeArrayLengthToIntExpr(renderedIdx, indexExpr, selfTypeName)
-                                } else {
-                                    renderedIdx
-                                }
-                            }
-                        }
-                    }
+                "idx0" -> if (preArg) null else allMethodArgs.firstOrNull()?.let { emitter.renderKotlinBound(it, indent, selfTypeName) }
+                "count0" -> if (preArg) null else allMethodArgs.firstOrNull()?.let { emitter.renderKotlinCount(it, indent, selfTypeName) }
                 "charArg0" ->
                     if (preArg) {
                         null

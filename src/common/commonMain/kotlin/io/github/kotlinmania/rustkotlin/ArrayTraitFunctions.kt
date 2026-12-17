@@ -41,7 +41,7 @@ internal fun KotlinJ2KEmitter.arrayTraitFunction(type: SynType?, name: String, s
             .filterIsInstance<FnArg.Typed>()
             .indices
             .map { "value$it" }
-    val arguments = values + listOfNotNull(length?.let { renderExpr(array.len, "", selfTypeName) })
+    val arguments = values + listOfNotNull(length?.let { renderConstArgument(array.len, "", selfTypeName) })
     val self = if (length == null) implemented else implemented.copy(len = parseRustExpr(rustValueIdentToKotlin(length)))
     val trait = impl.item.traitPath!!.path
     if (fn.sig.hasSelfReceiver()) {

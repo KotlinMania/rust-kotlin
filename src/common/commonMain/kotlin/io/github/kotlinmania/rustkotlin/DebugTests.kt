@@ -23,14 +23,10 @@ internal fun withDebugTests(file: File, source: String): File =
 private val DEBUG_FLAGS = setOf(DEBUG_ASSERTIONS)
 
 /** Every condition of a `cfg` in test code as [rewritten]. */
-internal open class ConditionsInTests(
+private class ConditionsInTests(
     private val rewritten: (List<TokenTree>) -> List<TokenTree>,
 ) : Fold() {
-    protected var isTest: Boolean = false
-        private set
-
-    /** Whether the conditions at this place are to be rewritten. */
-    protected open val rewrites: Boolean get() = isTest
+    private var isTest: Boolean = false
 
     private fun <T> within(attributes: List<Attribute>, fold: () -> T): T {
         val outer = isTest
@@ -40,17 +36,15 @@ internal open class ConditionsInTests(
 
     override fun foldItemMod(item: Item.Mod): Item.Mod = within(item.attrs) { super.foldItemMod(item) }
 
-    override fun foldItemFn(item: Item.Fn): Item.Fn = within(item.attrs) { foldTestFn(item) }
-
-    protected open fun foldTestFn(item: Item.Fn): Item.Fn = super.foldItemFn(item)
+    override fun foldItemFn(item: Item.Fn): Item.Fn = within(item.attrs) { super.foldItemFn(item) }
 
     override fun foldAttribute(a: Attribute): Attribute {
-        val predicate = a.cfgPredicate()?.takeIf { rewrites } ?: return super.foldAttribute(a)
+        val predicate = a.cfgPredicate()?.takeIf { isTest } ?: return super.foldAttribute(a)
         return a.copy(meta = (a.meta as Meta.List).copy(tokens = TokenStream.fromTokenTrees(rewritten(predicate))))
     }
 
     override fun foldMacro(mac: Macro): Macro {
-        if (!rewrites || mac.path.lastCleanIdent() != "cfg") return super.foldMacro(mac)
+        if (!isTest || mac.path.lastCleanIdent() != "cfg") return super.foldMacro(mac)
         return mac.copy(tokens = TokenStream.fromTokenTrees(rewritten(mac.tokens.clone().toList())))
     }
 }

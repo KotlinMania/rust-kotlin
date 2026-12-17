@@ -11,7 +11,7 @@ import kotlin.test.assertFalse
 import io.github.kotlinmania.io.files.Path as KmPath
 
 /**
- * The tests of a crate are those of a debug build whose `usize` has 32 bits, and one that gives a `Result` fails with it.
+ * The tests of a crate are those of a debug build, with a `usize` as wide as the crate's, and one that gives a `Result` fails with it.
  */
 class TestConditionsTest {
     private val root = KmPath("build/test-scratch/test-conditions-test")
@@ -83,10 +83,11 @@ class TestConditionsTest {
     }
 
     @Test
-    fun aTestExpectsWhatA32BitUsizeGives() {
+    fun aTestExpectsWhatTheCratesUsizeGives() {
         val tests = widths("common/commonTest:DemoInlineTests.kt").replace(Regex("\\s+"), " ")
-        assertContains(tests, "internal fun check(len: Usize, expected: UByteArray) { check(len > 0u) }")
-        assertContains(tests, "if (false) { check(r == null) } else {")
+        assertContains(tests, "(len shr 40).toUByte()")
+        assertFalse("val unused = expected" in tests)
+        assertContains(tests, "if (true) { check(r == null) } else {")
     }
 
     @Test
@@ -153,7 +154,7 @@ mod tests {
 
     #[test]
     fn widths() {
-        check(LIMIT, &[0x1f, 0]);
+        check(LIMIT, &[0xff, 0]);
         let r = bits(LIMIT + 1);
         if cfg!(target_pointer_width = "64") {
             assert!(r.is_none());

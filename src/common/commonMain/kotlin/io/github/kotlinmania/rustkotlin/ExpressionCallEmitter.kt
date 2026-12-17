@@ -2367,9 +2367,11 @@ internal class CallLoweringContext(
                         emitter.currentClosureExpectedReturnType = closureExpectation.second
                     }
                 }
-                val identityNumKind = identityReturnTarget?.let(emitter::resolveNumericKind)
-                if (identityNumKind != null) {
-                    emitter.renderTypedNumericInitializer(argExpr, identityNumKind, indent, selfTypeName)
+                // The parameter is of no number's type itself: what `2` is in `expand(My(2))`, only the inference knows.
+                val literalType = if (emitter.isNumericLiteralOperand(argExpr)) emitter.inferredRenderedType(argExpr, selfTypeName) else null
+                val numKind = (identityReturnTarget ?: literalType)?.let(emitter::resolveNumericKind)
+                if (numKind != null) {
+                    emitter.renderTypedNumericInitializer(argExpr, numKind, indent, selfTypeName)
                 } else {
                     emitter.renderExpr(argExpr, indent, selfTypeName)
                 }

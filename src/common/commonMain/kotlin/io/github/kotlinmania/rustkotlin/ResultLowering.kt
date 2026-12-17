@@ -512,13 +512,30 @@ private fun KotlinJ2KEmitter.qualifyResultErrorType(type: String): String {
     return "$pkg.${type.trim()}"
 }
 
+/**
+ * The type of [expr], which is compared with [other]. A bare `0` in a tuple tells nothing of its type, so that is the type
+ * of what stands at its place in the other tuple: `(at, rest.len()) == (block_len, 0)` is of two `usize`.
+ */
+private fun KotlinJ2KEmitter.typeBeside(expr: Expr, other: Expr, selfType: String?): String? {
+    val type = inferExprRenderedType(expr, selfType)
+    val elements = (unwrapParenOrGroupExpr(expr) as? Expr.Tuple)?.elems?.toList() ?: return type
+    val others = (unwrapParenOrGroupExpr(other) as? Expr.Tuple)?.elems?.toList()?.takeIf { it.size == elements.size } ?: return type
+    if (type == null || elements.none(::isNumericLiteralOperand)) return type
+    val types =
+        elements.zip(others) { own, beside ->
+            val telling = if (isNumericLiteralOperand(own) && !isNumericLiteralOperand(beside)) beside else own
+            inferExprNumericKind(telling, selfType)?.let(::numericKindToPureTypeName) ?: inferExprRenderedType(telling, selfType) ?: return type
+        }
+    return "${type.substringBefore('<')}<${types.joinToString(", ")}>"
+}
+
 /** The typed derived-equality method preserves Rust's equality type constraints.
  * Kotlin's Any?.equals context would otherwise erase an Ok/Err constructor's
  * other generic parameter before the compiler can infer it from the left side.
  */
 internal fun KotlinJ2KEmitter.renderSourceEquality(left: Expr, right: Expr, negate: Boolean, indent: String, selfType: String?): String {
-    val leftType = inferExprRenderedType(left, selfType)
-    val rightType = inferExprRenderedType(right, selfType)
+    val leftType = typeBeside(left, right, selfType)
+    val rightType = typeBeside(right, left, selfType)
     val resultEquality =
         usesTaggedCoreResult() && (
             isSourceResultConstructor(left) || isSourceResultConstructor(right) ||
